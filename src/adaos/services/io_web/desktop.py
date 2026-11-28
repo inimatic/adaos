@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.yjs.doc import async_get_ydoc, async_read_ydoc, get_ydoc, mutate_live_room
-from adaos.services.yjs.json_merge import set_map_value_if_changed
+from adaos.services.yjs.scenario_projection import effective_branch, set_effective_branch
 from adaos.services.yjs.store import ystore_write_metadata, ystore_write_metadata_sync
 from adaos.services.yjs.webspace import default_webspace_id
 from adaos.services.workspaces import index as workspace_index
@@ -115,10 +115,6 @@ def _iter_ids(value: Any) -> List[str]:
     return out
 
 
-def _set_json_map_value(y_map: Any, txn: Any, key: str, value: Any) -> None:
-    set_map_value_if_changed(y_map, txn, key, value)
-
-
 @dataclass(slots=True)
 class WebDesktopInstalled:
     apps: List[str]
@@ -206,8 +202,7 @@ def _clone_text_list(value: Any) -> List[str]:
     return out
 
 
-def _catalog_widgets_by_id_from_data_map(data_map: Any) -> Dict[str, Dict[str, Any]]:
-    catalog_raw = data_map.get("catalog") if hasattr(data_map, "get") else None
+def _catalog_widgets_by_id(catalog_raw: Any) -> Dict[str, Dict[str, Any]]:
     catalog = _coerce_dict(catalog_raw)
     widgets = catalog.get("widgets")
     if not isinstance(widgets, list):
@@ -316,20 +311,19 @@ class WebDesktopService:
 
     @staticmethod
     def _apply_installed_state(ydoc: Any, txn: Any, installed: WebDesktopInstalled) -> None:
-        data_map = ydoc.get_map("data")
         next_installed = {
             "apps": list(dict.fromkeys(installed.apps)),
             "widgets": list(dict.fromkeys(installed.widgets)),
         }
-        _set_json_map_value(data_map, txn, "installed", next_installed)
-        desktop_raw = data_map.get("desktop") or {}
+        set_effective_branch(ydoc, txn, "data", "installed", next_installed)
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_installed_raw = desktop_next.get("installed") or {}
         desktop_installed = _coerce_dict(desktop_installed_raw)
         desktop_installed["apps"] = next_installed["apps"]
         desktop_installed["widgets"] = next_installed["widgets"]
         desktop_next["installed"] = desktop_installed
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _read_overlay_installed(webspace_id: str) -> tuple[WebDesktopInstalled, bool]:
@@ -454,97 +448,87 @@ class WebDesktopService:
 
     @staticmethod
     def _apply_pinned_widgets_state(ydoc: Any, txn: Any, pinned_widgets: List[Dict[str, Any]]) -> None:
-        data_map = ydoc.get_map("data")
         next_pinned = _refresh_pinned_widgets_from_catalog(
             _clone_pinned_widgets(pinned_widgets),
-            _catalog_widgets_by_id_from_data_map(data_map),
+            _catalog_widgets_by_id(effective_branch(ydoc, "data", "catalog")),
         )
-        ui_map = ydoc.get_map("ui")
-        application_raw = ui_map.get("application") or {}
+        application_raw = effective_branch(ydoc, "ui", "application") or {}
         application_next = _coerce_dict(application_raw)
         app_desktop_raw = application_next.get("desktop") or {}
         app_desktop = _coerce_dict(app_desktop_raw)
         app_desktop["pinnedWidgets"] = next_pinned
         application_next["desktop"] = app_desktop
-        _set_json_map_value(ui_map, txn, "application", application_next)
+        set_effective_branch(ydoc, txn, "ui", "application", application_next)
 
-        desktop_raw = data_map.get("desktop") or {}
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_next["pinnedWidgets"] = next_pinned
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _apply_pinned_applications_state(
         ydoc: Any, txn: Any, pinned_applications: List[str]
     ) -> None:
-        data_map = ydoc.get_map("data")
-        desktop_raw = data_map.get("desktop") or {}
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_next["pinnedApplications"] = _clone_text_list(pinned_applications)
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _apply_topbar_state(ydoc: Any, txn: Any, topbar: List[Any]) -> None:
         next_topbar = _clone_json_list(topbar)
-        ui_map = ydoc.get_map("ui")
-        application_raw = ui_map.get("application") or {}
+        application_raw = effective_branch(ydoc, "ui", "application") or {}
         application_next = _coerce_dict(application_raw)
         app_desktop_raw = application_next.get("desktop") or {}
         app_desktop = _coerce_dict(app_desktop_raw)
         app_desktop["topbar"] = next_topbar
         application_next["desktop"] = app_desktop
-        _set_json_map_value(ui_map, txn, "application", application_next)
+        set_effective_branch(ydoc, txn, "ui", "application", application_next)
 
-        data_map = ydoc.get_map("data")
-        desktop_raw = data_map.get("desktop") or {}
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_next["topbar"] = next_topbar
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _apply_page_schema_state(ydoc: Any, txn: Any, page_schema: Dict[str, Any]) -> None:
         next_schema = _clone_json_dict(page_schema)
-        ui_map = ydoc.get_map("ui")
-        application_raw = ui_map.get("application") or {}
+        application_raw = effective_branch(ydoc, "ui", "application") or {}
         application_next = _coerce_dict(application_raw)
         app_desktop_raw = application_next.get("desktop") or {}
         app_desktop = _coerce_dict(app_desktop_raw)
         app_desktop["pageSchema"] = next_schema
         application_next["desktop"] = app_desktop
-        _set_json_map_value(ui_map, txn, "application", application_next)
+        set_effective_branch(ydoc, txn, "ui", "application", application_next)
 
-        data_map = ydoc.get_map("data")
-        desktop_raw = data_map.get("desktop") or {}
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_next["pageSchema"] = next_schema
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _apply_icon_order_state(ydoc: Any, txn: Any, icon_order: List[str]) -> None:
         next_order = _clone_text_list(icon_order)
-        data_map = ydoc.get_map("data")
-        desktop_raw = data_map.get("desktop") or {}
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_next["iconOrder"] = next_order
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _apply_widget_order_state(ydoc: Any, txn: Any, widget_order: List[str]) -> None:
         next_order = _clone_text_list(widget_order)
-        data_map = ydoc.get_map("data")
-        desktop_raw = data_map.get("desktop") or {}
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_next["widgetOrder"] = next_order
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _apply_hidden_sections_state(ydoc: Any, txn: Any, hidden_sections: List[str]) -> None:
         next_hidden_sections = _clone_text_list(hidden_sections)
-        data_map = ydoc.get_map("data")
-        desktop_raw = data_map.get("desktop") or {}
+        desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
         desktop_next["hiddenSections"] = next_hidden_sections
-        _set_json_map_value(data_map, txn, "desktop", desktop_next)
+        set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
     @staticmethod
     def _apply_snapshot_state(ydoc: Any, txn: Any, snapshot: WebDesktopSnapshot) -> None:
@@ -575,10 +559,8 @@ class WebDesktopService:
         widget_order: List[str],
         hidden_sections: List[str],
     ) -> WebDesktopSnapshot:
-        data_map = ydoc.get_map("data")
-        ui_map = ydoc.get_map("ui")
 
-        installed_raw = _coerce_dict(data_map.get("installed") or {})
+        installed_raw = _coerce_dict(effective_branch(ydoc, "data", "installed") or {})
         if installed_explicit:
             # Workspace installation overlays are the durable authority.  A
             # live YDoc can temporarily lag after package activation or a
@@ -598,13 +580,13 @@ class WebDesktopService:
                 removed_widgets=list(installed.removed_widgets),
             )
 
-        desktop_raw = _coerce_dict(data_map.get("desktop") or {})
+        desktop_raw = _coerce_dict(effective_branch(ydoc, "data", "desktop") or {})
         pinned_next = _clone_pinned_widgets(desktop_raw.get("pinnedWidgets"))
         if not pinned_next:
             pinned_next = _clone_pinned_widgets(pinned_widgets)
         pinned_next = _refresh_pinned_widgets_from_catalog(
             pinned_next,
-            _catalog_widgets_by_id_from_data_map(data_map),
+            _catalog_widgets_by_id(effective_branch(ydoc, "data", "catalog")),
         )
         if pinned_applications_explicit:
             # Workspace overlays are the durable authority.  A freshly
@@ -618,7 +600,7 @@ class WebDesktopService:
         else:
             pinned_applications_next = _clone_text_list(installed_next.apps)
 
-        application_raw = _coerce_dict(ui_map.get("application") or {})
+        application_raw = _coerce_dict(effective_branch(ydoc, "ui", "application") or {})
         app_desktop = _coerce_dict(application_raw.get("desktop") or {})
         topbar_next = _clone_json_list(app_desktop.get("topbar"))
         if not topbar_next:
@@ -804,12 +786,11 @@ class WebDesktopService:
         workspace_index.set_workspace_desktop_overlay(webspace, overlay)
 
         def apply(doc: Any, txn: Any) -> None:
-            data = doc.get_map("data")
-            desktop = _coerce_dict(data.get("desktop") or {})
+            desktop = _coerce_dict(effective_branch(doc, "data", "desktop") or {})
             desktop["iconMediaOverrides"] = overrides
-            _set_json_map_value(data, txn, "desktop", desktop)
+            set_effective_branch(doc, txn, "data", "desktop", desktop)
 
-        mutate_live_room(webspace, apply, root_names=["data"], source="io_web.desktop",
+        mutate_live_room(webspace, apply, root_names=["data", "ui"], source="io_web.desktop",
                          owner="core:desktop", channel="core.desktop.live_room")
         async with _desktop_async_write_meta():
             async with async_get_ydoc(webspace) as doc:
@@ -1496,7 +1477,7 @@ class WebDesktopService:
         live_applied = mutate_live_room(
             webspace,
             _mutator,
-            root_names=["data"],
+            root_names=["data", "ui"],
             source="io_web.desktop",
             owner="core:desktop",
             channel="core.desktop.live_room",

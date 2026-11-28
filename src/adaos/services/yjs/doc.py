@@ -13,6 +13,7 @@ from typing import Iterator, AsyncIterator, Awaitable, Optional, TypeVar, Callab
 import y_py as Y
 
 from adaos.services.agent_context import get_ctx
+from adaos.services.yjs.scenario_projection import effective_branch, effective_map_snapshot
 from adaos.services.yjs.store import (
     YDocNotFound,
     YStoreSnapshotValidationDeferred,
@@ -619,8 +620,7 @@ def try_read_live_map_value(webspace_id: str, map_name: str, key: str) -> tuple[
     if not _can_access_live_room_directly(room):
         return False, None
     try:
-        y_map = room.ydoc.get_map(cache_key[1])
-        value = y_map.get(cache_key[2])
+        value = effective_branch(room.ydoc, cache_key[1], cache_key[2])
         if _cacheable_live_map_value(value):
             if len(_LIVE_MAP_VALUE_CACHE) >= _LIVE_MAP_VALUE_CACHE_MAX:
                 _LIVE_MAP_VALUE_CACHE.pop(next(iter(_LIVE_MAP_VALUE_CACHE)), None)
@@ -656,11 +656,8 @@ def read_live_maps_snapshot_sync(
     def _capture() -> None:
         try:
             for name in names:
-                raw = room.ydoc.get_map(name).to_json()
-                value = json.loads(raw) if isinstance(raw, str) else raw
-                # A JSON round trip guarantees no native Y types escape the
-                # owner thread even if a backend returns a mapping directly.
-                result[name] = json.loads(json.dumps(value, ensure_ascii=False))
+                values = effective_map_snapshot(room.ydoc, name)
+                result[name] = json.loads(json.dumps(values, default=lambda item: json.loads(item.to_json())))
         except BaseException as exc:
             error.append(exc)
         finally:

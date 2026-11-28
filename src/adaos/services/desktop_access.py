@@ -34,6 +34,7 @@ ADMIN_COMMANDS = frozenset({
     "desktop.webspace.share", "desktop.webspace.revoke", "desktop.webspace.access.set",
 })
 _CREDENTIAL_PREFIX = "adaos-desktop-v1."
+_DESKTOP_DATA_TOPICS = ("webio.stream.", "webio.yjs.")
 
 
 def _active(record: Mapping[str, Any], now: float) -> bool:
@@ -336,6 +337,14 @@ def resolve_sdk_desktop(desktop_id: str | None = None) -> str:
     return target
 
 
+def _desktop_topic_target(kind: str) -> str | None:
+    if kind.startswith(_DESKTOP_DATA_TOPICS):
+        parts = kind.split(".", 3)
+        if len(parts) > 3:
+            return parts[2] or None
+    return None
+
+
 def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[str, Any]) -> bool:
     """Global administrative events cannot leak through wildcard subscriptions."""
     if principal is None:
@@ -345,16 +354,12 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
     meta = meta if isinstance(meta, Mapping) else {}
     target = str(payload.get("webspace_id") or meta.get("webspace_id") or "") if isinstance(payload, Mapping) else ""
     kind = str(message.get("kind") or message.get("type") or "")
-    topic_target = None
-    if kind.startswith(("webio.stream.", "webio.yjs.")):
-        parts = kind.split(".")
-        if len(parts) > 3:
-            topic_target = parts[2]
-            target = target or topic_target
+    topic_target = _desktop_topic_target(kind)
+    target = target or topic_target
     try:
         policy = DesktopAccessService()
         return policy.allowed(principal, target or None, administer=not bool(target)) and (
-            not topic_target or policy.allowed(principal, topic_target))
+            not topic_target or topic_target == target or policy.allowed(principal, topic_target))
     except (PermissionError, ValueError, RuntimeError):
         return False
 
@@ -362,9 +367,18 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
 def filter_desktop_topics(principal: DesktopPrincipal | None, raw_topics: Any) -> list[str]:
     if not isinstance(raw_topics, list):
         return []
-    return [str(topic) for topic in raw_topics[:128] if (
-        not str(topic).startswith(("webio.stream.", "webio.yjs."))
-        or desktop_event_allowed(principal, {"kind": str(topic), "payload": {}}))]
+    approved = []
+    decisions: dict[str | None, bool] = {}
+    for raw_topic in raw_topics[:128]:
+        topic = str(raw_topic)
+        if topic.startswith(_DESKTOP_DATA_TOPICS):
+            target = _desktop_topic_target(topic)
+            if target not in decisions:
+                decisions[target] = desktop_event_allowed(principal, {"kind": topic})
+            if not decisions[target]:
+                continue
+        approved.append(topic)
+    return approved
 
 
 def require_desktop_command(kind: str, payload: Mapping[str, Any], desktop_id: str,

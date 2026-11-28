@@ -1,0 +1,252 @@
+"""Storage for generated scenario branches in a shared Webspace document."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import json
+import math
+import time
+import uuid
+import zlib
+from collections.abc import Mapping
+from typing import Any
+
+import y_py as Y
+
+from adaos.services.yjs.json_merge import set_map_value_if_changed
+
+
+PROJECTIONS_KEY = "application_projections"
+POINTER_KEY = "active_projection"
+PROJECTED_BRANCHES = (
+    "ui.application",
+    "data.catalog",
+    "data.installed",
+    "data.desktop",
+    "data.webio",
+    "data.routing",
+    "registry.merged",
+)
+_MAX_RETAINED_BYTES = 8 * 1024 * 1024
+_MAX_DECODED_BYTES = 16 * 1024 * 1024
+_COMPRESSED_PREFIX = "gzip:"
+
+
+def active_projection(ui: Any) -> tuple[bool, Y.YMap | None]:
+    pointer = ui.get(POINTER_KEY)
+    if pointer is None:
+        return False, None
+    scenario = pointer.get("scenario_id") if isinstance(pointer, Mapping) else None
+    if not isinstance(scenario, str) or scenario != (ui.get("current_scenario") or ""):
+        return True, None
+    projections = ui.get(PROJECTIONS_KEY)
+    node = projections.get(scenario) if isinstance(projections, Y.YMap) else None
+    if not isinstance(node, Y.YMap) or not pointer.get("payload_hash") or node.get("payload_hash") != pointer["payload_hash"]:
+        return True, None
+    return True, node
+
+
+def effective_branch(doc: Any, root: str, key: str) -> Any:
+    target, name = effective_branch_target(doc, root, key)
+    if target is None:
+        return None
+    value = target.get(name)
+    return decode_projection_branch(value) if name != key else value
+
+
+def effective_branch_target(doc: Any, root: str, key: str) -> tuple[Any, str]:
+    path = f"{root}.{key}"
+    if path in PROJECTED_BRANCHES:
+        selected, node = active_projection(doc.get_map("ui"))
+        if selected:
+            return node, path
+    return doc.get_map(root), key
+
+
+def set_effective_branch(doc: Any, txn: Any, root: str, key: str, value: Any) -> bool:
+    target, name = effective_branch_target(doc, root, key)
+    if target is None:
+        return False
+    if name == key:
+        changed, _ = set_map_value_if_changed(target, txn, name, value)
+        return changed
+    if not write_projection_branch(target, txn, name, value):
+        return False
+    notify_projection_write(doc, txn, target)
+    return True
+
+
+def has_effective_branch(doc: Any, root: str, key: str) -> bool:
+    target, name = effective_branch_target(doc, root, key)
+    if target is None:
+        return False
+    return target.get(name) is not None if name == key else name in target.keys()
+
+
+def effective_map_snapshot(doc: Any, root: str) -> dict[str, Any]:
+    node = doc.get_map(root)
+    values = {key: value for key, value in node.items() if root != "ui" or key not in {PROJECTIONS_KEY, POINTER_KEY}}
+    selected, projection = active_projection(doc.get_map("ui"))
+    if selected:
+        for path in PROJECTED_BRANCHES:
+            branch_root, key = path.split(".")
+            if branch_root == root:
+                values.pop(key, None)
+                if projection is not None and path in projection.keys():
+                    values[key] = decode_projection_branch(projection.get(path))
+    return values
+
+
+def projection_can_be_retained(identity: Mapping[str, Any]) -> bool:
+    # Retained nodes are part of a document shared with every Webspace peer.
+    # Do not retain projections with a user, role or private data binding.
+    return identity.get("user_id") in (None, "guest") and not (identity.get("roles") or identity.get("data_binding"))
+
+
+def projection_scope(identity: Mapping[str, Any], source_mode: str) -> str | None:
+    if not identity.get("policy_fingerprint") and not identity.get("dependencies_fingerprint"):
+        # Room repair can supply the active payload without rediscovering the
+        # whole dependency graph. Drop other nodes when a new scope is known.
+        return None
+    return json.dumps([
+        source_mode, identity.get("policy_fingerprint"), identity.get("dependencies_fingerprint"),
+    ], separators=(",", ":"))
+
+
+def open_projection(
+    ui: Any, txn: Any, scenario_id: str, scope: str | None, *, retain: bool = True,
+) -> tuple[Y.YMap, Y.YMap]:
+    projections = ui.get(PROJECTIONS_KEY)
+    if not isinstance(projections, Y.YMap):
+        ui.set(txn, PROJECTIONS_KEY, Y.YMap({}))
+        projections = ui.get(PROJECTIONS_KEY)
+    for key in list(projections.keys()):
+        node = projections.get(key)
+        if not isinstance(node, Y.YMap):
+            projections.pop(txn, key)
+            continue
+        existing_scope = node.get("scope")
+        private = node.get("private") is True
+        if (
+            (key != scenario_id and (not retain or private or existing_scope is None))
+            or (key == scenario_id and private == retain)
+            or (scope is not None and existing_scope != scope)
+        ):
+            projections.pop(txn, key)
+    node = projections.get(scenario_id)
+    if not isinstance(node, Y.YMap):
+        projections.set(txn, scenario_id, Y.YMap({"scope": scope, "seeded_at": time.time(), "private": not retain}))
+        node = projections.get(scenario_id)
+    return projections, node
+
+
+def decode_projection_branch(value: Any) -> Any:
+    if not isinstance(value, str) or not value.startswith(_COMPRESSED_PREFIX):
+        return value
+    try:
+        packed = base64.b64decode(value[len(_COMPRESSED_PREFIX):], validate=True)
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        plain = decoder.decompress(packed, _MAX_DECODED_BYTES + 1)
+        if decoder.eof and not decoder.unused_data and len(plain) <= _MAX_DECODED_BYTES:
+            return json.loads(plain)
+    except (ValueError, zlib.error):
+        pass
+    return None
+
+
+def write_projection_branch(node: Y.YMap, txn: Any, path: str, value: Any) -> bool:
+    plain = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if 1024 < len(plain) <= _MAX_DECODED_BYTES:
+        packed = base64.b64encode(gzip.compress(plain, compresslevel=1, mtime=0)).decode("ascii")
+        if len(packed) + len(_COMPRESSED_PREFIX) < len(plain):
+            value = _COMPRESSED_PREFIX + packed
+    if node.get(path) == value:
+        return False
+    node.set(txn, path, value)
+    return True
+
+
+def _save_projection_size(node: Y.YMap, txn: Any) -> None:
+    size = 0
+    for path in PROJECTED_BRANCHES:
+        branch = node.get(path)
+        size += len(branch) if isinstance(branch, str) else len(json.dumps(branch, default=str))
+    if node.get("bytes") != size:
+        node.set(txn, "bytes", size)
+
+
+def _numeric_metadata(node: Y.YMap, key: str) -> int | float:
+    value = node.get(key)
+    return value if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0 else 0
+
+
+def commit_projection(
+    doc: Any, txn: Any, scenario_id: str, projections: Y.YMap, node: Y.YMap,
+    projection_hash: str,
+) -> None:
+    _save_projection_size(node, txn)
+    if node.get("payload_hash") != projection_hash:
+        node.set(txn, "payload_hash", projection_hash)
+    resident = [(key, projections.get(key)) for key in projections.keys()]
+    size = sum(_numeric_metadata(entry, "bytes") for _, entry in resident)
+    if size > _MAX_RETAINED_BYTES:
+        for key, entry in sorted(resident, key=lambda item: _numeric_metadata(item[1], "seeded_at")):
+            if key == scenario_id:
+                continue
+            size -= _numeric_metadata(entry, "bytes")
+            projections.pop(txn, key)
+            if size <= _MAX_RETAINED_BYTES:
+                break
+
+    ui = doc.get_map("ui")
+    previous_pointer = ui.get(POINTER_KEY)
+    pointer = {"scenario_id": scenario_id, "payload_hash": projection_hash}
+    if previous_pointer != pointer:
+        ui.set(txn, POINTER_KEY, pointer)
+    if previous_pointer is None:
+        for path in PROJECTED_BRANCHES:
+            root, key = path.split(".")
+            target = doc.get_map(root)
+            if key in target.keys():
+                target.pop(txn, key)
+
+
+def migrate_effective_branches(doc: Any) -> bool:
+    """Move a persisted flat projection into the selected scenario on load."""
+    ui = doc.get_map("ui")
+    if ui.get(POINTER_KEY) is not None or ui.get("application") is None:
+        return False
+    scenario = str(ui.get("current_scenario") or "")
+    branches = {}
+    for path in PROJECTED_BRANCHES:
+        root, key = path.split(".")
+        value = doc.get_map(root).get(key)
+        if value is not None:
+            branches[path] = json.loads(value.to_json()) if isinstance(value, (Y.YMap, Y.YArray, Y.YText)) else value
+    runtime = doc.get_map("runtime")
+    contract = runtime.get("materialization")
+    if not isinstance(contract, Mapping):
+        environment = runtime.get("environment")
+        contract = environment.get("materialization") if isinstance(environment, Mapping) else None
+    identity = contract.get("identity") if isinstance(contract, Mapping) else None
+    retain = not isinstance(identity, Mapping) or projection_can_be_retained(identity)
+    payload_hash = contract.get("payload_hash") if isinstance(contract, Mapping) else None
+    if not isinstance(payload_hash, str) or not payload_hash:
+        serialized = json.dumps(branches, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        payload_hash = hashlib.sha256(serialized.encode("ascii")).hexdigest()
+    with doc.begin_transaction() as txn:
+        projections, node = open_projection(ui, txn, scenario, None, retain=retain)
+        for path, value in branches.items():
+            write_projection_branch(node, txn, path, value)
+        commit_projection(doc, txn, scenario, projections, node, payload_hash)
+    return True
+
+
+def notify_projection_write(doc: Any, txn: Any, target: Y.YMap) -> None:
+    _save_projection_size(target, txn)
+    ui = doc.get_map("ui")
+    pointer = dict(ui.get(POINTER_KEY))
+    pointer["edit"] = uuid.uuid4().hex
+    ui.set(txn, POINTER_KEY, pointer)

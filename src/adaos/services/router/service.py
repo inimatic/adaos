@@ -37,6 +37,7 @@ from adaos.services.yjs.doc import (
     async_read_ydoc,
     submit_live_room_mutation,
 )
+from adaos.services.yjs.scenario_projection import effective_branch
 from adaos.services.yjs.store import ystore_write_metadata
 from adaos.services.scenario.node_data_scope import node_scope_data_path
 from adaos.services.scenario.projection_service import _merge_nested_path
@@ -1064,8 +1065,7 @@ class RouterService:
 
             try:
                 async with async_read_ydoc(src_ws) as ydoc:
-                    data = ydoc.get_map("data")
-                    routing = _coerce_y(data.get("routing")) or {}
+                    routing = _coerce_y(effective_branch(ydoc, "data", "routing")) or {}
                     routes = routing.get("routes") if isinstance(routing, dict) else {}
                     if not isinstance(routes, dict):
                         routes = {}

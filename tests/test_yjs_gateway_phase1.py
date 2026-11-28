@@ -2166,6 +2166,7 @@ def test_get_room_replaces_native_doc_after_corrupt_replay(monkeypatch) -> None:
         # This test owns document replacement, not semantic materialization.
         # The seed stub intentionally supplies no real scenario/update log.
         materialized_docs.append(room.ydoc)
+        room._diag_effective_branch_snapshot = {"ready": True}
 
     class _Scheduler:
         async def ensure_every(self, **kwargs) -> None:  # noqa: ARG002
@@ -2209,9 +2210,10 @@ def test_get_room_does_not_cancel_slow_durable_materialization(monkeypatch) -> N
             "scenario_id": kwargs["default_scenario_id"],
         }
 
-    async def _fake_effective(*_args, **_kwargs):
+    async def _fake_effective(_webspace_id, _ystore, room, **_kwargs):
         await asyncio.sleep(0.02)
         completed.append("effective")
+        room._diag_effective_branch_snapshot = {"ready": True}
 
     class _Scheduler:
         async def ensure_every(self, **kwargs) -> None:  # noqa: ARG002
@@ -2275,6 +2277,7 @@ def test_get_room_bootstraps_from_materialized_payload_without_semantic_rebuild(
         raise AssertionError("materialized room bootstrap must not run the semantic materializer")
 
     async def _fake_finalize_ready(webspace_id_arg, ystore, room, **kwargs):  # noqa: ANN001
+        room._diag_effective_branch_snapshot = {"ready": True}
         ready_calls.append(
             {
                 "webspace_id": webspace_id_arg,
@@ -2390,6 +2393,11 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch) -> Non
 
     captured: list[dict[str, object]] = []
     fake_store = _FakeYStore()
+
+    async def _write_update(_update, **_kwargs):
+        pass
+
+    monkeypatch.setattr(fake_store, "write_update", _write_update, raising=False)
 
     async def _fake_seed(
         ystore,
@@ -3546,8 +3554,6 @@ def test_materialized_payload_establishes_selector_authority_before_room_mutatio
     ydoc = y_py.YDoc()
     room = SimpleNamespace(ydoc=ydoc, clients=[])
     observed_authority: list[str | None] = []
-    observed_verification: list[bool] = []
-    observed_branch_replacement: list[bool] = []
 
     class _FakeStore:
         def __init__(self) -> None:
@@ -3567,8 +3573,6 @@ def test_materialized_payload_establishes_selector_authority_before_room_mutatio
         **_kwargs,
     ) -> None:
         observed_authority.append(gateway_module._authoritative_current_scenario(webspace_id))
-        observed_verification.append(bool(_kwargs.get("verify_branch_fingerprints")))
-        observed_branch_replacement.append(bool(_kwargs.get("replace_changed_branches")))
         with target_ydoc.begin_transaction() as txn:
             target_ydoc.get_map("ui").set(txn, "current_scenario", "test04_recipes")
         self._last_apply_summary = {"failed_branches": 0, "changed_branches": 0}
@@ -3606,8 +3610,6 @@ def test_materialized_payload_establishes_selector_authority_before_room_mutatio
     assert marker is not None
     assert marker["already_persisted"] is True
     assert observed_authority == ["test04_recipes"]
-    assert observed_verification == [True]
-    assert observed_branch_replacement == [True]
     assert gateway_module._authoritative_current_scenario(key) == "test04_recipes"
     gateway_module._AUTHORITATIVE_SCENARIO_LEASES.clear()
     reset_backend_room_update_markers()
@@ -3641,7 +3643,6 @@ def test_materialized_payload_force_full_state_replaces_ystore_snapshot(monkeypa
             return {"ok": True, "snapshot_bytes": len(snapshot)}
 
     store = _FakeStore()
-    observed_verification: list[bool] = []
 
     def _fake_apply(
         self,
@@ -3650,10 +3651,7 @@ def test_materialized_payload_force_full_state_replaces_ystore_snapshot(monkeypa
         _payload,
         *,
         materialization_identity=None,  # noqa: ARG001
-        previous_payload=None,  # noqa: ARG001
-        verify_branch_fingerprints=False,
     ) -> None:
-        observed_verification.append(bool(verify_branch_fingerprints))
         with target_ydoc.begin_transaction() as txn:
             target_ydoc.get_map("ui").set(
                 txn,
@@ -3697,7 +3695,6 @@ def test_materialized_payload_force_full_state_replaces_ystore_snapshot(monkeypa
     assert update
     assert result["ready"] is True
     assert result["force_full_state_update"] is True
-    assert observed_verification == [True]
     assert result["full_state_snapshot_persisted"] is True
     assert store.replace_calls
     assert result["broadcast_update_bytes"] == len(update)
@@ -4066,7 +4063,7 @@ def test_room_bootstrap_rebuilds_ready_effective_branches_after_seed_override(mo
 
     assert result is True
     assert seen_current == ["web_desktop"]
-    assert dict(ydoc.get_map("ui").get("application") or {})["desktop"]["pageSchema"]["id"] == "web_desktop"
+    assert gateway_module.effective_branch(ydoc, "ui", "application")["desktop"]["pageSchema"]["id"] == "web_desktop"
     assert store.writes
 
 
@@ -4142,7 +4139,7 @@ def test_room_bootstrap_reuses_matching_rebuild_payload_before_resolving(monkeyp
     assert result is True
     assert seed_result["mode"] == "rebuild_cached_payload"
     assert seed_result["room_resolver_timings_ms"]["cache_hit"] is True
-    assert dict(ydoc.get_map("ui").get("application") or {})["desktop"]["pageSchema"]["id"] == "management"
+    assert gateway_module.effective_branch(ydoc, "ui", "application")["desktop"]["pageSchema"]["id"] == "management"
 
 
 def test_room_bootstrap_stuck_incident_is_sticky_until_ready() -> None:
@@ -7118,19 +7115,24 @@ def test_register_ws_event_subscriptions_installs_forwarder_once(monkeypatch) ->
         gateway_module._WS_EVENT_SUBSCRIBERS.clear()
         gateway_module._WS_EVENT_FORWARDER_INSTALLED = False
 
-    assert added == {"core.update.status"}
-    assert second == set()
+    assert added == ({"core.update.status"}, set())
+    assert second == (set(), set())
     assert [(prefix, getattr(handler, "__name__", "")) for prefix, handler in bus.subscriptions] == [
         ("*", "_forward_ws_bus_event")
     ]
 
 
 def test_events_ws_refreshes_snapshots_for_new_shared_consumer_without_duplicate_demand(monkeypatch) -> None:
+    from adaos.services import desktop_access
+
     bus = _FakeBus()
     snapshots: list[set[str]] = []
     stream_snapshots: list[set[str]] = []
     projection_snapshots: list[set[str]] = []
     demand_changes: list[str] = []
+    owner_thread = threading.get_ident()
+    approval_threads: list[int] = []
+    demand_threads: list[int] = []
 
     class SharedConsumersWebSocket:
         query_params: dict[str, str] = {}
@@ -7159,11 +7161,20 @@ def test_events_ws_refreshes_snapshots_for_new_shared_consumer_without_duplicate
     async def send_snapshots(_websocket, topics):
         snapshots.append(topics)
 
+    def approve_topics(_principal, topics):
+        approval_threads.append(threading.get_ident())
+        return topics
+
+    def change_demand(_topics, *, action, **_kwargs):
+        demand_threads.append(threading.get_ident())
+        demand_changes.append(action)
+
+    monkeypatch.setattr(desktop_access, "filter_desktop_topics", approve_topics)
     monkeypatch.setattr(gateway_module, "get_agent_ctx", lambda: SimpleNamespace(bus=bus))
     monkeypatch.setattr(gateway_module, "_send_initial_ws_event_messages", send_snapshots)
     monkeypatch.setattr(gateway_module, "_request_webio_stream_snapshots", lambda topics, **_kwargs: stream_snapshots.append(topics))
     monkeypatch.setattr(gateway_module, "_request_webio_yjs_projection_snapshots", lambda topics, **_kwargs: projection_snapshots.append(topics))
-    monkeypatch.setattr(gateway_module, "_publish_webio_stream_subscription_change", lambda topics, **kwargs: demand_changes.append(kwargs["action"]))
+    monkeypatch.setattr(gateway_module, "_publish_webio_stream_subscription_change", change_demand)
 
     gateway_module._WS_EVENT_SUBSCRIBERS.clear()
     gateway_module._WS_EVENT_FORWARDER_INSTALLED = False
@@ -7176,7 +7187,9 @@ def test_events_ws_refreshes_snapshots_for_new_shared_consumer_without_duplicate
     assert snapshots == [{"node.status"}, {"node.status"}]
     assert stream_snapshots == snapshots
     assert projection_snapshots == snapshots
-    assert demand_changes.count("subscribed") == 1
+    assert demand_changes == ["subscribed", "unsubscribed"]
+    assert len(approval_threads) == 3
+    assert all(thread != owner_thread for thread in approval_threads + demand_threads)
 
 
 def test_iter_initial_ws_event_messages_includes_hub_node_status(monkeypatch) -> None:

@@ -346,9 +346,11 @@ def _collect_from_manifest(
 
 
 def _collect_from_live_doc(buckets: dict[str, dict[str, dict[str, Any]]], ydoc: Any, *, source: str) -> None:
+    from adaos.services.yjs.scenario_projection import effective_branch
+
     try:
         ui = ydoc.get_map("ui")
-        application = _as_mapping(ui.get("application"))
+        application = _as_mapping(effective_branch(ydoc, "ui", "application"))
         for key, modal in _iter_mapping_values(application.get("modals")):
             _add_modal_entry(buckets, key, modal, source=f"{source}.ui.application.modals")
         _add(buckets, "scenario_id", ui.get("current_scenario"), source=f"{source}.ui.current_scenario")
@@ -356,8 +358,7 @@ def _collect_from_live_doc(buckets: dict[str, dict[str, dict[str, Any]]], ydoc: 
         _log.debug("failed to collect live NLU lookups from ui map", exc_info=True)
 
     try:
-        registry = ydoc.get_map("registry")
-        merged = _as_mapping(registry.get("merged"))
+        merged = _as_mapping(effective_branch(ydoc, "registry", "merged"))
         for key, modal in _iter_mapping_values(merged.get("modals")):
             _add_modal_entry(buckets, key, modal, source=f"{source}.registry.merged.modals")
     except Exception:
@@ -365,11 +366,11 @@ def _collect_from_live_doc(buckets: dict[str, dict[str, dict[str, Any]]], ydoc: 
 
     try:
         data = ydoc.get_map("data")
-        catalog = _as_mapping(data.get("catalog"))
+        catalog = _as_mapping(effective_branch(ydoc, "data", "catalog"))
         for key, app in _iter_mapping_values(catalog.get("apps")):
             _add_app_entry(buckets, key, app, source=f"{source}.data.catalog.apps")
 
-        installed = _as_mapping(data.get("installed"))
+        installed = _as_mapping(effective_branch(ydoc, "data", "installed"))
         for key, app in _iter_mapping_values(installed.get("apps")):
             app_value = (key or app.get("id")) if isinstance(app, Mapping) else (key or app)
             _add(buckets, "app_id", app_value, source=f"{source}.data.installed.apps")

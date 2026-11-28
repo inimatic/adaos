@@ -59,6 +59,7 @@ from adaos.services.workspaces import ensure_workspace, get_workspace, workspace
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
+from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
     current_ystore_write_metadata,
     evict_ystore_for_webspace,
@@ -3757,7 +3758,8 @@ async def _send_ws_event_message(websocket: WebSocket, message: dict[str, Any]) 
     try:
         await websocket.send_text(json.dumps(message))
     except (WebSocketDisconnect, RuntimeError):
-        _unregister_ws_event_subscriptions(websocket)
+        topics = _unregister_ws_event_subscriptions(websocket)
+        await _notify_ws_subscription_change(websocket, topics, "unsubscribed")
         raise
 
 
@@ -3932,33 +3934,6 @@ def _verified_builder_preview_control_payload(
             authority.get("relation_id"),
             authority.get("relation_generation"),
         )
-    else:
-        try:
-            from adaos.services.workspaces.relations import (
-                BUILDER_PROJECT_PREVIEW,
-                WebspaceRelationshipRegistry,
-            )
-
-            relation = WebspaceRelationshipRegistry.from_context().get_incoming(
-                webspace_id
-            )
-            if relation is not None and relation.purpose == BUILDER_PROJECT_PREVIEW:
-                _ylog.warning(
-                    "builder preview control missing attestation event=%s webspace=%s active_scenario=%s relation_scenario=%s relation=%s generation=%s",
-                    event_type,
-                    webspace_id,
-                    _authoritative_current_scenario(webspace_id) or "-",
-                    relation.metadata.get("scenario_id") or "-",
-                    relation.relation_id,
-                    relation.generation,
-                )
-        except Exception:
-            _ylog.debug(
-                "failed to diagnose missing builder preview control attestation event=%s webspace=%s",
-                event_type,
-                webspace_id,
-                exc_info=True,
-            )
     return verified
 
 
@@ -4201,14 +4176,12 @@ def _ensure_ws_event_forwarder() -> None:
 def _register_ws_event_subscriptions(
     websocket: WebSocket,
     loop: asyncio.AbstractEventLoop,
-    raw_topics: Any,
-) -> set[str]:
-    from adaos.services.desktop_access import filter_desktop_topics
-    raw_topics = filter_desktop_topics(getattr(websocket, "scope", {}).get("adaos_desktop_principal"), raw_topics)
+    raw_topics: list[str],
+) -> tuple[set[str], set[str]]:
     topics = _normalize_ws_event_topics(raw_topics)
     aliases = _webio_stream_node_aliases(raw_topics)
     if not topics:
-        return set()
+        return set(), set()
     _ensure_ws_event_forwarder()
     with _WS_EVENT_SUBSCRIPTIONS_LOCK:
         entry = _WS_EVENT_SUBSCRIBERS.setdefault(
@@ -4242,40 +4215,45 @@ def _register_ws_event_subscriptions(
                 ):
                     rows.append({"target": target_topic, "node_id": target_node_id})
                     alias_added.add(source_topic)
-    if added:
-        _publish_webio_stream_subscription_change(
-            added,
-            action="subscribed",
-            transport="ws",
-            connection_id=str(id(websocket)),
-        )
-        _publish_webio_yjs_projection_subscription_change(
-            added,
-            action="subscribed",
-            transport="ws",
-            connection_id=str(id(websocket)),
-        )
-    return added | alias_added
+    return added, alias_added
 
 
-def _unregister_ws_event_subscriptions(websocket: WebSocket) -> None:
+def _unregister_ws_event_subscriptions(websocket: WebSocket) -> set[str]:
     with _WS_EVENT_SUBSCRIPTIONS_LOCK:
         entry = _WS_EVENT_SUBSCRIBERS.pop(id(websocket), None)
     _drop_ws_event_send_state(websocket)
-    topics = set(entry.get("topics") or []) if isinstance(entry, dict) else set()
-    if topics:
-        _publish_webio_stream_subscription_change(
-            topics,
-            action="unsubscribed",
-            transport="ws",
-            connection_id=str(id(websocket)),
-        )
-        _publish_webio_yjs_projection_subscription_change(
-            topics,
-            action="unsubscribed",
-            transport="ws",
-            connection_id=str(id(websocket)),
-        )
+    return set(entry.get("topics") or []) if isinstance(entry, dict) else set()
+
+
+def _publish_ws_subscription_change(topics: set[str], action: str, connection_id: str) -> None:
+    if not topics:
+        return
+    _publish_webio_stream_subscription_change(topics, action=action, transport="ws", connection_id=connection_id)
+    _publish_webio_yjs_projection_subscription_change(topics, action=action, transport="ws", connection_id=connection_id)
+
+
+async def _notify_ws_subscription_change(websocket: WebSocket, topics: set[str], action: str) -> None:
+    if not topics:
+        return
+    lock = getattr(websocket, "_adaos_subscription_notification_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        setattr(websocket, "_adaos_subscription_notification_lock", lock)
+    async with lock:
+        notification = asyncio.create_task(asyncio.to_thread(
+            _publish_ws_subscription_change, topics, action, str(id(websocket)),
+        ))
+        try:
+            await asyncio.shield(notification)
+        except asyncio.CancelledError:
+            # Finish publishing before teardown emits the corresponding unsubscribe.
+            await notification
+            raise
+
+
+def _request_ws_subscription_snapshots(topics: set[str], connection_id: str) -> None:
+    _request_webio_stream_snapshots(topics, transport="ws")
+    _request_webio_yjs_projection_snapshots(topics, transport="ws", connection_id=connection_id)
 
 
 def _unregister_ws_event_subscription_topics(websocket: WebSocket, raw_topics: Any) -> set[str]:
@@ -4315,19 +4293,6 @@ def _unregister_ws_event_subscription_topics(websocket: WebSocket, raw_topics: A
         if not tracked:
             _WS_EVENT_SUBSCRIBERS.pop(id(websocket), None)
             _drop_ws_event_send_state(websocket)
-    if removed:
-        _publish_webio_stream_subscription_change(
-            removed,
-            action="unsubscribed",
-            transport="ws",
-            connection_id=str(id(websocket)),
-        )
-        _publish_webio_yjs_projection_subscription_change(
-            removed,
-            action="unsubscribed",
-            transport="ws",
-            connection_id=str(id(websocket)),
-        )
     return removed
 
 
@@ -4376,7 +4341,8 @@ def _forward_ws_bus_event(ev: DomainEvent) -> None:
             for item in messages:
                 loop.call_soon_threadsafe(_enqueue_ws_event_message, websocket, item)
         except Exception:
-            _unregister_ws_event_subscriptions(websocket)
+            topics = _unregister_ws_event_subscriptions(websocket)
+            _publish_ws_subscription_change(topics, "unsubscribed", str(id(websocket)))
 
 
 def _track_yws_connection(webspace_id: str, websocket: WebSocket, *, device_id: str | None = None) -> None:
@@ -6571,11 +6537,15 @@ async def reset_live_webspace_room(
         from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
         ystore = getattr(room, "ystore", None)
+        checkpoint_projected_room = (
+            ystore is not None and persist_ystore_snapshot and close_reason in {"idle_room_eviction", "y_server_shutdown"}
+            and runtime_shared_state_write_authorized() and active_projection(room.ydoc.get_map("ui"))[1] is not None
+        )
         verify_checkpoint = (
             ystore is not None and persist_ystore_snapshot and close_reason == "y_server_shutdown"
             and runtime_shared_state_write_authorized()
         )
-        if verify_checkpoint and isinstance(room, DiagnosticYRoom):
+        if (verify_checkpoint or checkpoint_projected_room) and isinstance(room, DiagnosticYRoom):
             await room.drain_pending_ystore_writes()
         stop_room = getattr(room, "stop", None)
         if callable(stop_room):
@@ -6588,6 +6558,24 @@ async def reset_live_webspace_room(
                 room_stopped = False
         if ystore is not None:
             expected_checkpoint = None
+            if checkpoint_projected_room:
+                try:
+                    import y_py as Y
+
+                    # The log can omit derived updates during room repair.
+                    # Merge the owner's checkpoint with any already queued updates.
+                    async with ystore_write_metadata(
+                        root_names=["ui", "data", "registry", "runtime"],
+                        source="yjs.gateway_ws.scenario_projection_checkpoint",
+                        owner="core:yjs_gateway",
+                        channel="core.yjs.gateway.retiring_room",
+                        governed=True,
+                    ):
+                        await ystore.write_update(
+                            Y.encode_state_as_update(room.ydoc), update_kind="snapshot", notify=False,
+                        )
+                except Exception:
+                    _ylog.warning("could not retain scenario projections on room retirement webspace=%s", key, exc_info=True)
             if verify_checkpoint:
                 try:
                     from adaos.services.yjs.sync_protocol import document_checkpoint_fingerprint
@@ -7756,10 +7744,10 @@ def _room_effective_branch_value(ydoc: Any, path: str) -> Any:
     if len(parts) < 2:
         return None
     try:
-        current = ydoc.get_map(parts[0])
+        current = effective_branch(ydoc, *parts[:2])
     except Exception:
         return None
-    for part in parts[1:]:
+    for part in parts[2:]:
         try:
             current = _room_branch_get(current, part)
         except Exception:
@@ -7829,13 +7817,13 @@ def _room_effective_top_level_ready(ydoc: Any) -> bool:
             if branch in checked:
                 continue
             checked.add(branch)
-            if _room_branch_get(ydoc.get_map(root_name), key) is None:
+            if not has_effective_branch(ydoc, root_name, key):
                 return False
         # Installed state is small and its arrays are part of the public
         # desktop contract, so retain this shallow semantic check without
         # decoding the large application/catalog branches.
         if "data.installed" in _room_effective_required_branches(ydoc):
-            installed = ydoc.get_map("data").get("installed")
+            installed = effective_branch(ydoc, "data", "installed")
             if not _room_effective_installed_ready(installed):
                 return False
         return True
@@ -7916,12 +7904,12 @@ def _room_effective_branch_snapshot(ydoc: Any) -> dict[str, Any]:
         ui_keys = [str(key) for key in list(ui_map.keys())[:40]]
         data_keys = [str(key) for key in list(data_map.keys())[:80]]
         registry_keys = [str(key) for key in list(registry_map.keys())[:40]]
-        application = ui_map.get("application")
+        application = effective_branch(ydoc, "ui", "application")
         application_desktop = _room_branch_get(application, "desktop")
         modals = _room_branch_get(application, "modals")
-        catalog = data_map.get("catalog")
-        installed = data_map.get("installed")
-        desktop = data_map.get("desktop")
+        catalog = effective_branch(ydoc, "data", "catalog")
+        installed = effective_branch(ydoc, "data", "installed")
+        desktop = effective_branch(ydoc, "data", "desktop")
         required_branches = list(_room_effective_required_branches(ydoc))
         missing_required_branches = _room_effective_missing_required_branches(ydoc)
         current_scenario = _room_current_scenario(ydoc)
@@ -8185,9 +8173,6 @@ async def _apply_room_materialized_payload(
         phase_timings_ms["persist_suppression_setup"] = _elapsed_ms_since(stage_started)
         try:
             stage_started = time.perf_counter()
-            previous_payload = getattr(room, "_last_materialized_payload", None)
-            if not isinstance(previous_payload, Mapping):
-                previous_payload = None
             try:
                 with ystore_write_metadata_sync(
                     root_names=["ui", "data", "registry", "runtime"],
@@ -8198,19 +8183,7 @@ async def _apply_room_materialized_payload(
                 ):
                     apply_kwargs: dict[str, Any] = {
                         "materialization_identity": materialization_identity,
-                        "previous_payload": previous_payload,
-                        # Scenario navigation is an explicit projection
-                        # boundary. Do not let a stale persisted fingerprint
-                        # turn mere branch presence into proof that the live
-                        # room contains the requested scenario. Other rebuilds
-                        # retain the bounded fingerprint fast path.
-                        "verify_branch_fingerprints": (
-                            bool(force_full_state_update)
-                            or "scenario_switch" in str(reason or "").lower()
-                        ),
                     }
-                    if "scenario_switch" in str(reason or "").lower():
-                        apply_kwargs["replace_changed_branches"] = True
                     if navigation_id:
                         apply_kwargs["expected_request_id"] = navigation_id
                     runtime.apply_materialized_payload_to_doc(
@@ -8569,7 +8542,6 @@ def _apply_materialized_payload_detached_sync(
                     webspace_id,
                     payload,
                     materialization_identity=materialization_identity,
-                    verify_branch_fingerprints="scenario_switch" in str(reason or "").lower(),
                     **({"expected_request_id": str(payload["navigation_id"])} if payload.get("navigation_id") else {}),
                 )
             phase_timings_ms["branch_apply"] = _elapsed_ms_since(stage_started)
@@ -12162,30 +12134,24 @@ async def events_ws(websocket: WebSocket):
                 continue
 
             if msg.get("type") == "subscribe":
-                added = _register_ws_event_subscriptions(
-                    websocket,
-                    ws_loop,
-                    msg.get("topics"),
-                )
-                # Shared browser connections attach new consumers to existing
-                # demand. Refresh snapshots without dropping another tab's
-                # subscription or recording a duplicate demand registration.
-                snapshot_topics = added
+                from adaos.services.desktop_access import filter_desktop_topics
+
+                approved = await asyncio.to_thread(filter_desktop_topics, desktop_principal, msg.get("topics"))
+                added, aliases = _register_ws_event_subscriptions(websocket, ws_loop, approved)
+                connection_id = str(id(websocket))
+                await _notify_ws_subscription_change(websocket, added, "subscribed")
+                # Shared consumers can request snapshots for already registered topics.
+                snapshot_topics = added | aliases
                 if msg.get("refresh") is True:
-                    from adaos.services.desktop_access import filter_desktop_topics
-                    snapshot_topics = added | _normalize_ws_event_topics(filter_desktop_topics(desktop_principal, msg.get("topics")))
+                    snapshot_topics |= _normalize_ws_event_topics(approved)
                 if snapshot_topics:
                     await _send_initial_ws_event_messages(websocket, snapshot_topics)
-                    _request_webio_stream_snapshots(snapshot_topics, transport="ws")
-                    _request_webio_yjs_projection_snapshots(
-                        snapshot_topics,
-                        transport="ws",
-                        connection_id=str(id(websocket)),
-                    )
+                    await asyncio.to_thread(_request_ws_subscription_snapshots, snapshot_topics, connection_id)
                 continue
 
             if msg.get("type") == "unsubscribe":
-                _unregister_ws_event_subscription_topics(websocket, msg.get("topics"))
+                removed = _unregister_ws_event_subscription_topics(websocket, msg.get("topics"))
+                await _notify_ws_subscription_change(websocket, removed, "unsubscribed")
                 continue
 
             ch = msg.get("ch")
@@ -12227,7 +12193,8 @@ async def events_ws(websocket: WebSocket):
             await asyncio.gather(*command_tasks, return_exceptions=True)
         _transport_mark_close("ws")
         _untrack_events_ws_connection(websocket)
-        _unregister_ws_event_subscriptions(websocket)
+        topics = _unregister_ws_event_subscriptions(websocket)
+        await _notify_ws_subscription_change(websocket, topics, "unsubscribed")
         _ = device_id
         if _ws_trace_enabled():
             try:

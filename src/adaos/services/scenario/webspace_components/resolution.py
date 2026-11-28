@@ -11,6 +11,15 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Dict, List
 
+from adaos.services.yjs.scenario_projection import (
+    commit_projection,
+    effective_branch,
+    open_projection,
+    projection_can_be_retained,
+    projection_scope,
+    write_projection_branch,
+)
+
 
 _SHARED_UI_CACHE_LOCK = RLock()
 _SHARED_UI_CACHE: OrderedDict[tuple, str] = OrderedDict()
@@ -137,13 +146,10 @@ class WebspaceResolutionOperations:
     elapsed_ms: Any
     fingerprint_json_like: Any
     extract_scenario_sections_from_content: Any
-    has_effective_branch_value: Any
-    is_y_map_value: Any
     load_config: Any
     local_node_id: Any
     log_webui_contract_issues: Any
     logger: Any
-    mapping_items: Any
     mapping_get: Any
     mark_entry: Any
     mark_modal_def: Any
@@ -159,7 +165,6 @@ class WebspaceResolutionOperations:
     node_scoped_modal_ids: Any
     normalize_materialization_required_branches: Any
     normalize_overlay_widget_entries: Any
-    patch_map_value_from_previous: Any
     preserve_live_remote_catalog_entries: Any
     preserve_live_remote_modals: Any
     preserve_live_remote_registry_tokens: Any
@@ -169,7 +174,6 @@ class WebspaceResolutionOperations:
     read_node_scoped_scenario_entry: Any
     record_timing: Any
     refresh_pinned_widgets_from_catalog_entries: Any
-    replace_map_value: Any
     resolved_output_branch_fingerprints: Any
     resolve_scenario_sections_in_doc: Any
     resolver_inputs_type: Any
@@ -181,9 +185,7 @@ class WebspaceResolutionOperations:
     scenarios_loader: Any
     set_map_value_if_changed: Any
     set_webspace_rebuild_status_if_current: Any
-    trust_previous_materialized_branch_fingerprints_enabled: Any
     validate_application_ui_contract: Any
-    whole_branch_replace_paths: Any
     write_effective_branch_fingerprints: Any
     workspace_index: Any
 
@@ -349,13 +351,12 @@ class WebspaceResolutionService:
         effective_fingerprint = str(skill_decls_fingerprint or "").strip()
         effective_identity = dict(materialization_identity or {})
         scenario_content: dict[str, Any] | None = None
+        verified_scenario_root = None
         trial = _selected_ui_trial(runtime.ctx, webspace_id, "scenario", scenario_id)
         if trial is not None:
-            import json
-
-            source = trial.verified_source(trial.component("scenario", scenario_id))
+            verified_scenario_root = trial.verified_source(trial.component("scenario", scenario_id))
             scenario_content = json.loads(
-                (source / "webui.json").read_text(encoding="utf-8")
+                (verified_scenario_root / "webui.json").read_text(encoding="utf-8")
             )
             effective_decls = _merge_trial_and_ambient_skill_decls(
                 runtime._collect_skill_decls_from_root(trial.root / "skills"),
@@ -364,7 +365,6 @@ class WebspaceResolutionService:
                     runtime._collect_skill_decls(mode=source_mode),
                 ),
             )
-            effective_fingerprint = operations.fingerprint_json_like(effective_decls)
             effective_identity |= {
                 "webspace_id": webspace_id,
                 "scenario_id": scenario_id,
@@ -412,6 +412,7 @@ class WebspaceResolutionService:
             "prepared": True,
             "trial_active": trial is not None,
             "scenario_content": scenario_content,
+            "verified_scenario_root": verified_scenario_root,
             "materialization_identity": effective_identity,
             "trial_apps": launchers,
             "trial_icon_resources": icons,
@@ -459,6 +460,7 @@ class WebspaceResolutionService:
         )
         trial_ambient_prepared = external_inputs is not None
         trial_active = bool(external_inputs and external_inputs.get("trial_active"))
+        verified_scenario_root = external_inputs.get("verified_scenario_root") if external_inputs else None
         if external_inputs is not None:
             prepared_scenario_content = external_inputs.get("scenario_content")
             if isinstance(prepared_scenario_content, Mapping):
@@ -471,10 +473,8 @@ class WebspaceResolutionService:
             trial_active = trial is not None
         if external_inputs is None and trial_active:
             ambient_skill_decls = skill_decls_override
-            source = trial.verified_source(trial.component("scenario", scenario_id))
-            import json
-
-            scenario_content_override = json.loads((source / "webui.json").read_text(encoding="utf-8"))
+            verified_scenario_root = trial.verified_source(trial.component("scenario", scenario_id))
+            scenario_content_override = json.loads((verified_scenario_root / "webui.json").read_text(encoding="utf-8"))
             trial_skill_decls = runtime._collect_skill_decls_from_root(trial.root / "skills")
             if ambient_skill_decls is None:
                 skill_decls_override = trial_skill_decls
@@ -596,23 +596,23 @@ class WebspaceResolutionService:
         stage_started = time.perf_counter()
         if preserve_live_state:
             live_application = operations.coerce_live_branch_subset(
-                operations.mapping_get(ui_map, "application") or {},
+                effective_branch(ydoc, "ui", "application") or {},
                 ("modals", "interfaces"),
             )
             live_catalog = operations.coerce_live_branch_subset(
-                operations.mapping_get(data_map, "catalog") or {},
+                effective_branch(ydoc, "data", "catalog") or {},
                 ("apps", "widgets"),
             )
             live_registry = operations.coerce_live_branch_subset(
-                operations.mapping_get(registry_map, "merged") or {},
+                effective_branch(ydoc, "registry", "merged") or {},
                 ("modals", "widgets"),
             )
             live_desktop = operations.coerce_live_branch_subset(
-                operations.mapping_get(data_map, "desktop") or {},
+                effective_branch(ydoc, "data", "desktop") or {},
                 ("installed", "topbar", "pageSchema", "pinnedWidgets", "pinnedApplications", "iconOrder", "widgetOrder", "hiddenSections"),
             )
             live_routing = operations.coerce_live_branch_subset(
-                operations.mapping_get(data_map, "routing") or {},
+                effective_branch(ydoc, "data", "routing") or {},
                 ("routes",),
             )
         else:
@@ -646,11 +646,8 @@ class WebspaceResolutionService:
                     skill_decls,
                     ambient_skill_decls,
                 )
-            skill_decls_fingerprint = (
-                operations.fingerprint_json_like(skill_decls)
-                if trial_active
-                else str(skill_decls_fingerprint_override or "").strip()
-            )
+                skill_decls_fingerprint_override = None
+            skill_decls_fingerprint = str(skill_decls_fingerprint_override or "").strip()
             if not skill_decls_fingerprint:
                 skill_decls_fingerprint = operations.fingerprint_json_like(skill_decls)
             runtime._last_skill_decls_fingerprint = skill_decls_fingerprint
@@ -707,6 +704,7 @@ class WebspaceResolutionService:
             desktop_scenarios=desktop_scenarios,
             scenario_source=scenario_source,
             legacy_scenario_fallback=legacy_fallback,
+            verified_scenario_root=verified_scenario_root,
         )
 
 
@@ -734,7 +732,16 @@ class WebspaceResolutionService:
             selected = selected_trial(runtime.ctx, inputs.webspace_id, "scenario", scenario_id)
             if selected is None:
                 raise ValueError("Selected Trial disappeared before resource materialization")
-            scenario_dir = selected.verified_source(selected.component("scenario", scenario_id))
+            if inputs.verified_scenario_root is not None:
+                identity = inputs.metadata.get("materialization", {}).get("identity", {})
+                if (
+                    identity.get("application_release_digest") != selected.release_digest
+                    or identity.get("revision") != selected.candidate_id
+                ):
+                    raise ValueError("Selected Trial changed during materialization")
+                scenario_dir = inputs.verified_scenario_root
+            elif raw_scenario_resources:
+                scenario_dir = selected.verified_source(selected.component("scenario", scenario_id))
         for key, value in raw_scenario_resources.items():
             token = str(key or "").strip()
             if token:
@@ -1311,15 +1318,9 @@ class WebspaceResolutionService:
         resolved: Any,
         *,
         inputs: Any | None = None,
-        previous_resolved: Any | None = None,
         resolved_branch_fingerprints_override: Mapping[str, Any] | None = None,
-        previous_branch_fingerprints_override: Mapping[str, Any] | None = None,
         expected_request_id: str | None = None,
-        single_transaction: bool = False,
-        materialization_status_per_phase: bool = True,
         force_selector_write: bool = False,
-        verify_branch_fingerprints: bool = False,
-        replace_changed_branches: bool = False,
     ) -> None:
         operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
         effective_inputs = inputs or operations.resolver_inputs_type(
@@ -1328,7 +1329,6 @@ class WebspaceResolutionService:
             source_mode=str(resolved.source_mode or ""),
         )
         ui_map = ydoc.get_map("ui")
-        data_map = ydoc.get_map("data")
         registry_map = ydoc.get_map("registry")
         runtime_map = ydoc.get_map("runtime")
         materialization_contract = operations.coerce_dict(effective_inputs.metadata.get("materialization") or {})
@@ -1341,21 +1341,8 @@ class WebspaceResolutionService:
         runtime_environment["materialization"] = materialization_contract
         target_paths = operations.effective_branch_paths
         changed_paths: List[str] = []
-        diff_applied_paths: List[str] = []
-        patch_applied_paths: List[str] = []
-        patch_actual_verified_paths: List[str] = []
-        patch_fingerprint_mismatch_paths: List[str] = []
-        patch_fallback_paths: List[str] = []
-        patch_fallback_reasons: Dict[str, str] = {}
-        replaced_paths: List[str] = []
-        failed_paths: List[str] = []
-        fingerprint_unchanged_paths: List[str] = []
-        trusted_fingerprint_unchanged_paths: List[str] = []
-        trusted_previous_fingerprint_patch_paths: List[str] = []
-        stale_fingerprint_paths: List[str] = []
         defaults_failed = False
         selector_changed = False
-        selector_reasserted = False
         selector_apply_mode = "not_attempted"
         phase_summaries: Dict[str, Dict[str, Any]] = {}
         phase_timings_ms: Dict[str, float] = {}
@@ -1379,6 +1366,8 @@ class WebspaceResolutionService:
         # A generation covers the server projection, not unrelated presence or
         # collaborative edits. Reuse it on idempotent same-payload rebuilds.
         identity = operations.coerce_dict(materialization_contract.get("identity") or {})
+        projection_scenario = str(resolved.scenario_id or ui_map.get("current_scenario") or "").strip()
+        scope = projection_scope(identity, resolved.source_mode)
         payload_hash = operations.fingerprint_json_like({
             "scenario_id": resolved.scenario_id,
             "identity": identity,
@@ -1392,7 +1381,7 @@ class WebspaceResolutionService:
             "generation": generation or uuid.uuid4().hex,
             "payload_hash": payload_hash,
             "navigation_id": expected_request_id or materialization_contract.get("navigation_id") or previous_contract.get("navigation_id"),
-            "complete": bool(single_transaction or (generation and previous_contract.get("complete") is True)),
+            "complete": True,
         }
         runtime_environment["materialization"] = materialization_contract
         effective_inputs.metadata["materialization"] = materialization_contract
@@ -1404,31 +1393,7 @@ class WebspaceResolutionService:
         resolved_branch_fingerprints["runtime.materialization"] = (
             operations.fingerprint_json_like(materialization_contract)
         )
-        previous_branch_values: Dict[str, Any] = {}
-        previous_branch_fingerprints: Dict[str, str] = {}
-        if previous_resolved is not None:
-            previous_branch_values = {
-                "ui.application": previous_resolved.application,
-                "data.catalog": previous_resolved.catalog,
-                "data.installed": previous_resolved.installed,
-                "data.desktop": previous_resolved.desktop,
-                "data.webio": previous_resolved.webio,
-                "data.routing": previous_resolved.routing,
-                "registry.merged": previous_resolved.registry,
-            }
-            previous_branch_fingerprints = {
-                str(key): str(value)
-                for key, value in (previous_branch_fingerprints_override or {}).items()
-                if str(key).strip() and str(value or "").strip()
-            }
-            if not all(path in previous_branch_fingerprints for path in previous_branch_values):
-                fallback_previous_fingerprints = operations.resolved_output_branch_fingerprints(previous_resolved)
-                for path, fingerprint in fallback_previous_fingerprints.items():
-                    previous_branch_fingerprints.setdefault(path, fingerprint)
         persisted_branch_fingerprints = operations.read_effective_branch_fingerprints(registry_map)
-        effective_branch_fingerprints = dict(persisted_branch_fingerprints)
-        pending_fingerprint_updates: Dict[str, str] = {}
-        transaction_total = 0
 
         def _update_materialization_snapshot(phase_name: str) -> None:
             application = operations.coerce_dict(resolved.application or {})
@@ -1477,386 +1442,101 @@ class WebspaceResolutionService:
                 materialization=snapshot,
             )
 
-        def _apply_branch(
-            txn: Any,
-            path: str,
-            y_map: Any,
-            key: str,
-            value: Any,
-            *,
-            fingerprint_updates: Dict[str, str],
-            ignore_errors: bool = False,
-        ) -> None:
-            branch_started = time.perf_counter()
-            branch_timing = branch_timings_ms.setdefault(path, {})
-            fingerprint = ""
-            changed = False
-            apply_mode = "unknown"
-            stale_branch = False
+        def _write_runtime_state(txn: Any) -> None:
+            for key, value in (("environment", runtime_environment), ("materialization", materialization_contract)):
+                branch_started = time.perf_counter()
+                path = f"runtime.{key}"
+                changed, mode = operations.set_map_value_if_changed(runtime_map, txn, key, value)
+                branch_timings_ms[path] = {"apply": operations.elapsed_ms(branch_started)}
+                branch_apply_modes[path] = f"{'changed' if changed else 'unchanged'}:{mode}"
+                if changed and path not in changed_paths:
+                    changed_paths.append(path)
+
+        def _publish_branch_fingerprints(txn: Any, fingerprints: dict[str, str]) -> None:
+            operations.write_effective_branch_fingerprints(
+                registry_map, txn, current=persisted_branch_fingerprints | fingerprints, updates=fingerprints,
+            )
+
+        def _mark_incomplete(txn: Any) -> None:
+            # A y-py transaction commits even if an exception leaves its body.
+            materialization_contract["complete"] = False
+            _write_runtime_state(txn)
+            _publish_branch_fingerprints(txn, {
+                "runtime.environment": operations.fingerprint_json_like(runtime_environment),
+                "runtime.materialization": operations.fingerprint_json_like(materialization_contract),
+            })
+
+        def _record_phase(name: str, paths: tuple[str, ...], started: float) -> None:
+            changed = [path for path in paths if path in changed_paths]
+            phase_summaries[name] = {
+                "branch_count": len(paths),
+                "changed_branches": len(changed),
+                "unchanged_branches": len(paths) - len(changed),
+                "failed_branches": 0,
+                "changed_paths": changed,
+                "branch_timings_ms": {path: branch_timings_ms[path] for path in paths},
+                "branch_apply_modes": {path: branch_apply_modes[path] for path in paths},
+            }
+            phase_timings_ms[f"apply_{name}"] = operations.elapsed_ms(started)
+
+        combined_started = time.perf_counter()
+        with ydoc.begin_transaction() as txn:
             try:
-                stage_started = time.perf_counter()
-                fingerprint = str(resolved_branch_fingerprints.get(path) or "").strip()
-                branch_timing["fingerprint_lookup"] = operations.elapsed_ms(stage_started)
-                actual_branch_fingerprint: str | None = None
-                if (
-                    fingerprint
-                    and str(effective_branch_fingerprints.get(path) or "").strip() == fingerprint
-                ):
-                    stage_started = time.perf_counter()
-                    trusted_previous_fingerprint = str(previous_branch_fingerprints.get(path) or "").strip()
-                    if (
-                        trusted_previous_fingerprint == fingerprint
-                        and not verify_branch_fingerprints
-                        and operations.trust_previous_materialized_branch_fingerprints_enabled()
-                    ):
-                        has_value = operations.has_effective_branch_value(y_map, key)
-                        branch_timing["presence_check"] = operations.elapsed_ms(stage_started)
-                        if has_value:
-                            fingerprint_unchanged_paths.append(path)
-                            trusted_fingerprint_unchanged_paths.append(path)
-                            fingerprint_updates[path] = fingerprint
-                            pending_fingerprint_updates[path] = fingerprint
-                            branch_apply_modes[path] = "trusted_previous_fingerprint_unchanged"
-                            return
-                    else:
-                        try:
-                            actual_branch_fingerprint = operations.fingerprint_json_like(y_map.get(key))
-                        except Exception:
-                            actual_branch_fingerprint = ""
-                        branch_timing["actual_fingerprint"] = operations.elapsed_ms(stage_started)
-                        if actual_branch_fingerprint == fingerprint:
-                            fingerprint_unchanged_paths.append(path)
-                            fingerprint_updates[path] = fingerprint
-                            pending_fingerprint_updates[path] = fingerprint
-                            branch_apply_modes[path] = "fingerprint_unchanged"
-                            return
-                    if path not in stale_fingerprint_paths:
-                        stale_fingerprint_paths.append(path)
-                    stale_branch = True
-
-                # Continue into previous-payload patching when the stored
-                # fingerprint was trusted but the branch is missing, or when
-                # the verified live branch did not match the stored token.
-                stage_started = time.perf_counter()
-                previous_fingerprint = str(previous_branch_fingerprints.get(path) or "").strip()
-                previous_fingerprint_matches = False
-                if previous_fingerprint and path in previous_branch_values and path not in operations.whole_branch_replace_paths:
-                    verify_started = time.perf_counter()
-                    trusted_previous_state = (
-                        not verify_branch_fingerprints
-                        and operations.trust_previous_materialized_branch_fingerprints_enabled()
-                        and str(effective_branch_fingerprints.get(path) or "").strip() == previous_fingerprint
-                    )
-                    if trusted_previous_state:
-                        previous_fingerprint_matches = True
-                        trusted_previous_fingerprint_patch_paths.append(path)
-                        branch_timing["previous_fingerprint_trusted"] = operations.elapsed_ms(verify_started)
-                    elif actual_branch_fingerprint is None:
-                        try:
-                            actual_branch_fingerprint = operations.fingerprint_json_like(y_map.get(key))
-                        except Exception:
-                            actual_branch_fingerprint = ""
-                        branch_timing["previous_actual_fingerprint"] = operations.elapsed_ms(verify_started)
-                    else:
-                        branch_timing["previous_actual_fingerprint_reused"] = operations.elapsed_ms(verify_started)
-                    if trusted_previous_state or actual_branch_fingerprint == previous_fingerprint:
-                        previous_fingerprint_matches = True
-                        patch_actual_verified_paths.append(path)
-                    else:
-                        patch_fingerprint_mismatch_paths.append(path)
-                branch_timing["previous_check"] = operations.elapsed_ms(stage_started)
-
-                stage_started = time.perf_counter()
+                projections, node = open_projection(
+                    ui_map, txn, projection_scenario, scope, retain=projection_can_be_retained(identity),
+                )
+                phase_started = time.perf_counter()
                 try:
-                    if replace_changed_branches:
-                        # A scenario switch is an explicit projection
-                        # boundary. Replacing the changed top-level branch is
-                        # substantially cheaper than recursively reconciling a
-                        # large tree on the YDoc owner loop, and avoids holding
-                        # every HTTP/WS task behind that traversal.
-                        changed, apply_mode = operations.replace_map_value(y_map, txn, key, value)
-                    elif stale_branch:
-                        changed, apply_mode = operations.replace_map_value(y_map, txn, key, value)
-                    elif (
-                        path in previous_branch_values
-                        and previous_fingerprint
-                        and previous_fingerprint_matches
-                        and path not in operations.whole_branch_replace_paths
-                    ):
-                        try:
-                            current_for_patch = y_map.get(key)
-                        except Exception:
-                            current_for_patch = None
-                        if not operations.is_y_map_value(current_for_patch):
-                            patch_fallback_paths.append(path)
-                            patch_fallback_reasons[path] = f"current_not_y_map:{type(current_for_patch).__name__}"
-                            changed, apply_mode = operations.set_map_value_if_changed(y_map, txn, key, value)
-                        elif operations.mapping_items(value) is None or operations.mapping_items(previous_branch_values[path]) is None:
-                            patch_fallback_paths.append(path)
-                            patch_fallback_reasons[path] = "non_mapping_payload"
-                            changed, apply_mode = operations.set_map_value_if_changed(y_map, txn, key, value)
-                        else:
-                            changed, apply_mode = operations.patch_map_value_from_previous(
-                                y_map,
-                                txn,
-                                key,
-                                value,
-                                previous_branch_values[path],
-                            )
-                    elif path in operations.whole_branch_replace_paths:
-                        changed, apply_mode = operations.replace_map_value(y_map, txn, key, value)
-                    else:
-                        changed, apply_mode = operations.set_map_value_if_changed(y_map, txn, key, value)
-                finally:
-                    branch_timing["apply"] = operations.elapsed_ms(stage_started)
-            except Exception:
-                branch_apply_modes[path] = "failed"
-                if not ignore_errors:
-                    raise
-                failed_paths.append(path)
-                return
-            finally:
-                branch_timing["total"] = operations.elapsed_ms(branch_started)
-            if fingerprint:
-                effective_branch_fingerprints[path] = fingerprint
-                fingerprint_updates[path] = fingerprint
-                pending_fingerprint_updates[path] = fingerprint
-            branch_apply_modes[path] = f"{'changed' if changed else 'unchanged'}:{apply_mode}"
-            if changed:
-                changed_paths.append(path)
-                if apply_mode == "diff":
-                    diff_applied_paths.append(path)
-                elif apply_mode == "patch":
-                    patch_applied_paths.append(path)
+                    runtime._apply_ydoc_defaults_in_txn(ydoc, txn, resolved.skill_decls)
+                except Exception:
+                    defaults_failed = True
+                    operations.logger.warning("failed to apply ydoc_defaults for webspace=%s", webspace_id, exc_info=True)
+                for phase, branches in (
+                    ("structure", {"ui.application": resolved.application, "registry.merged": resolved.registry}),
+                    ("interactive", {
+                        "data.catalog": resolved.catalog,
+                        "data.installed": resolved.installed,
+                        "data.desktop": resolved.desktop,
+                        "data.webio": resolved.webio,
+                        "data.routing": resolved.routing,
+                    }),
+                ):
+                    operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
+                    for path, value in branches.items():
+                        branch_started = time.perf_counter()
+                        changed = write_projection_branch(node, txn, path, value)
+                        branch_timings_ms[path] = {"apply": operations.elapsed_ms(branch_started)}
+                        branch_apply_modes[path] = "changed:projection_node" if changed else "retained:projection_node"
+                        if changed:
+                            changed_paths.append(path)
+                    paths = tuple(branches)
+                    if phase == "structure":
+                        _write_runtime_state(txn)
+                        paths += ("runtime.environment", "runtime.materialization")
+                    _record_phase(phase, paths, phase_started)
+                    phase_started = time.perf_counter()
+                if defaults_failed:
+                    _mark_incomplete(txn)
                 else:
-                    replaced_paths.append(path)
-
-        def _apply_phase(
-            name: str,
-            branch_specs: tuple[tuple[str, Any, str, Any, bool], ...],
-            *,
-            apply_defaults: bool = False,
-            flush_fingerprints: bool = False,
-            shared_txn: Any | None = None,
-        ) -> None:
-            nonlocal defaults_failed
-            nonlocal transaction_total
-            nonlocal selector_changed
-            nonlocal selector_reasserted
-            nonlocal selector_apply_mode
-            operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
-            phase_started = time.perf_counter()
-            phase_changed_before = len(changed_paths)
-            phase_diff_before = len(diff_applied_paths)
-            phase_patch_before = len(patch_applied_paths)
-            phase_replaced_before = len(replaced_paths)
-            phase_failed_before = len(failed_paths)
-            phase_fingerprint_unchanged_before = len(fingerprint_unchanged_paths)
-            phase_trusted_fingerprint_unchanged_before = len(trusted_fingerprint_unchanged_paths)
-            phase_stale_fingerprint_before = len(stale_fingerprint_paths)
-            phase_defaults_failed = False
-
-            def _apply_phase_body(txn: Any) -> None:
-                nonlocal defaults_failed
-                nonlocal selector_changed
-                nonlocal selector_reasserted
-                nonlocal selector_apply_mode
-                phase_fingerprint_updates: Dict[str, str] = {}
-                if apply_defaults:
-                    try:
-                        runtime._apply_ydoc_defaults_in_txn(ydoc, txn, resolved.skill_decls)
-                    except Exception:
-                        defaults_failed = True
-                        operations.logger.warning("failed to apply ydoc_defaults for webspace=%s", webspace_id, exc_info=True)
-
-                if name == "structure":
-                    selector_target = str(resolved.scenario_id or "").strip()
-                    if selector_target:
+                    operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
+                    if projection_scenario:
                         if force_selector_write:
-                            selector_changed = ui_map.get("current_scenario") != selector_target
-                            ui_map.set(txn, "current_scenario", selector_target)
-                            selector_reasserted = True
+                            selector_changed = ui_map.get("current_scenario") != projection_scenario
+                            ui_map.set(txn, "current_scenario", projection_scenario)
                             selector_apply_mode = "reasserted"
                         else:
                             selector_changed, selector_apply_mode = operations.set_map_value_if_changed(
-                                ui_map,
-                                txn,
-                                "current_scenario",
-                                selector_target,
+                                ui_map, txn, "current_scenario", projection_scenario,
                             )
+                    commit_projection(ydoc, txn, projection_scenario, projections, node, payload_hash)
+                    _publish_branch_fingerprints(txn, resolved_branch_fingerprints)
+            except BaseException:
+                _mark_incomplete(txn)
+                raise
+        phase_timings_ms["apply_combined_transaction"] = operations.elapsed_ms(combined_started)
+        _update_materialization_snapshot("interactive")
 
-                for path, y_map, key, value, ignore_errors in branch_specs:
-                    _apply_branch(
-                        txn,
-                        path,
-                        y_map,
-                        key,
-                        value,
-                        fingerprint_updates=phase_fingerprint_updates,
-                        ignore_errors=ignore_errors,
-                    )
-                if name == "interactive" and not single_transaction and not failed_paths and not defaults_failed and not materialization_contract["complete"]:
-                    # Legacy same-scenario/default reconciliation remains phased
-                    # for yrs compatibility. Only the final transaction releases
-                    # the render/ACK barrier for a newly published generation.
-                    materialization_contract["complete"] = True
-                    runtime_environment["materialization"] = materialization_contract
-                    operations.set_map_value_if_changed(runtime_map, txn, "materialization", materialization_contract)
-                    operations.set_map_value_if_changed(runtime_map, txn, "environment", runtime_environment)
-                    for path, value in (("runtime.materialization", materialization_contract), ("runtime.environment", runtime_environment)):
-                        fingerprint = operations.fingerprint_json_like(value)
-                        resolved_branch_fingerprints[path] = fingerprint
-                        effective_branch_fingerprints[path] = fingerprint
-                        pending_fingerprint_updates[path] = fingerprint
-                if flush_fingerprints and pending_fingerprint_updates:
-                    operations.write_effective_branch_fingerprints(
-                        registry_map,
-                        txn,
-                        current=effective_branch_fingerprints,
-                        updates=pending_fingerprint_updates,
-                    )
-
-            if shared_txn is None:
-                with ydoc.begin_transaction() as txn:
-                    transaction_total += 1
-                    _apply_phase_body(txn)
-            else:
-                _apply_phase_body(shared_txn)
-
-            phase_changed_paths = list(changed_paths[phase_changed_before:])
-            phase_diff_paths = list(diff_applied_paths[phase_diff_before:])
-            phase_patch_paths = list(patch_applied_paths[phase_patch_before:])
-            phase_replaced_paths = list(replaced_paths[phase_replaced_before:])
-            phase_failed_paths = list(failed_paths[phase_failed_before:])
-            phase_fingerprint_unchanged_paths = list(fingerprint_unchanged_paths[phase_fingerprint_unchanged_before:])
-            phase_trusted_fingerprint_unchanged_paths = list(
-                trusted_fingerprint_unchanged_paths[phase_trusted_fingerprint_unchanged_before:]
-            )
-            phase_stale_fingerprint_paths = list(stale_fingerprint_paths[phase_stale_fingerprint_before:])
-            phase_paths = [path for path, _y_map, _key, _value, _ignore_errors in branch_specs]
-            phase_branch_timings = {
-                path: dict(branch_timings_ms.get(path) or {})
-                for path in phase_paths
-                if branch_timings_ms.get(path)
-            }
-            phase_branch_modes = {
-                path: str(branch_apply_modes.get(path) or "")
-                for path in phase_paths
-                if str(branch_apply_modes.get(path) or "")
-            }
-            branch_count = len(branch_specs)
-            phase_summary: Dict[str, Any] = {
-                "branch_count": branch_count,
-                "changed_branches": len(phase_changed_paths),
-                "unchanged_branches": branch_count - len(phase_changed_paths) - len(phase_failed_paths),
-                "failed_branches": len(phase_failed_paths),
-                "changed_paths": phase_changed_paths,
-            }
-            if phase_diff_paths:
-                phase_summary["diff_applied_branches"] = len(phase_diff_paths)
-                phase_summary["diff_applied_paths"] = phase_diff_paths
-            if phase_patch_paths:
-                phase_summary["patch_applied_branches"] = len(phase_patch_paths)
-                phase_summary["patch_applied_paths"] = phase_patch_paths
-            if phase_replaced_paths:
-                phase_summary["replaced_branches"] = len(phase_replaced_paths)
-                phase_summary["replaced_paths"] = phase_replaced_paths
-            if phase_fingerprint_unchanged_paths:
-                phase_summary["fingerprint_unchanged_branches"] = len(phase_fingerprint_unchanged_paths)
-                phase_summary["fingerprint_unchanged_paths"] = phase_fingerprint_unchanged_paths
-            if phase_trusted_fingerprint_unchanged_paths:
-                phase_summary["trusted_fingerprint_unchanged_branches"] = len(
-                    phase_trusted_fingerprint_unchanged_paths
-                )
-                phase_summary["trusted_fingerprint_unchanged_paths"] = phase_trusted_fingerprint_unchanged_paths
-            if phase_stale_fingerprint_paths:
-                phase_summary["stale_fingerprint_branches"] = len(phase_stale_fingerprint_paths)
-                phase_summary["stale_fingerprint_paths"] = phase_stale_fingerprint_paths
-            if phase_failed_paths:
-                phase_summary["failed_paths"] = phase_failed_paths
-            if phase_defaults_failed:
-                phase_summary["defaults_failed"] = True
-            if phase_branch_timings:
-                phase_summary["branch_timings_ms"] = phase_branch_timings
-            if phase_branch_modes:
-                phase_summary["branch_apply_modes"] = phase_branch_modes
-            phase_summaries[name] = phase_summary
-            phase_timings_ms[f"apply_{name}"] = operations.elapsed_ms(phase_started)
-            if materialization_status_per_phase:
-                _update_materialization_snapshot(name)
-
-        structure_specs = (
-            ("ui.application", ui_map, "application", resolved.application, False),
-            ("registry.merged", registry_map, "merged", resolved.registry, False),
-            ("runtime.environment", runtime_map, "environment", runtime_environment, False),
-            (
-                "runtime.materialization",
-                runtime_map,
-                "materialization",
-                materialization_contract,
-                False,
-            ),
-        )
-        if not single_transaction and not materialization_contract["complete"]:
-            # Fence even a structure-branch failure before it can expose a
-            # partly replaced application under the previous complete marker.
-            structure_specs = (*structure_specs[2:], *structure_specs[:2])
-        interactive_specs = (
-            ("data.catalog", data_map, "catalog", resolved.catalog, False),
-            ("data.installed", data_map, "installed", resolved.installed, False),
-            ("data.desktop", data_map, "desktop", resolved.desktop, True),
-            ("data.webio", data_map, "webio", resolved.webio, True),
-            ("data.routing", data_map, "routing", resolved.routing, True),
-        )
-        if single_transaction:
-            combined_started = time.perf_counter()
-            with ydoc.begin_transaction() as txn:
-                transaction_total += 1
-                def mark_projection_incomplete() -> None:
-                    # Yjs transactions commit even when a Python branch raises.
-                    # Publish the failure marker in that same transaction, never
-                    # a complete generation over partially applied branches.
-                    materialization_contract["complete"] = False
-                    runtime_environment["materialization"] = materialization_contract
-                    operations.set_map_value_if_changed(runtime_map, txn, "materialization", materialization_contract)
-                    operations.set_map_value_if_changed(runtime_map, txn, "environment", runtime_environment)
-                    operations.write_effective_branch_fingerprints(registry_map, txn,
-                        current=effective_branch_fingerprints, updates={
-                            "runtime.materialization": operations.fingerprint_json_like(materialization_contract),
-                            "runtime.environment": operations.fingerprint_json_like(runtime_environment),
-                        })
-
-                try:
-                    _apply_phase(
-                        "structure", structure_specs, apply_defaults=True,
-                        flush_fingerprints=False, shared_txn=txn,
-                    )
-                    _apply_phase(
-                        "interactive", interactive_specs,
-                        flush_fingerprints=True, shared_txn=txn,
-                    )
-                except BaseException:
-                    mark_projection_incomplete()
-                    raise
-                if failed_paths or defaults_failed:
-                    mark_projection_incomplete()
-            phase_timings_ms["apply_combined_transaction"] = operations.elapsed_ms(combined_started)
-        else:
-            _apply_phase(
-                "structure",
-                structure_specs,
-                apply_defaults=True,
-                flush_fingerprints=False,
-            )
-            _apply_phase(
-                "interactive",
-                interactive_specs,
-                flush_fingerprints=True,
-            )
-        if not materialization_status_per_phase:
-            _update_materialization_snapshot("interactive")
-
-        if not failed_paths and not defaults_failed:
+        if not defaults_failed:
             from adaos.services.yjs.projection_convergence import publish
 
             publish(webspace_id, materialization_contract)
@@ -1864,57 +1544,18 @@ class WebspaceResolutionService:
         runtime._last_apply_summary = {
             "branch_count": len(target_paths),
             "changed_branches": len(changed_paths),
-            "unchanged_branches": len(target_paths) - len(changed_paths) - len(failed_paths),
-            "failed_branches": len(failed_paths),
+            "unchanged_branches": len(target_paths) - len(changed_paths),
+            "failed_branches": 0,
             "changed_paths": list(changed_paths),
             "defaults_failed": defaults_failed,
-            "transaction_total": transaction_total,
+            "transaction_total": 1,
             "phases": phase_summaries,
-            "branch_timings_ms": {path: dict(values) for path, values in branch_timings_ms.items()},
-            "branch_apply_modes": dict(branch_apply_modes),
+            "branch_timings_ms": branch_timings_ms,
+            "branch_apply_modes": branch_apply_modes,
             "selector_changed": bool(selector_changed),
-            "selector_reasserted": bool(selector_reasserted),
+            "selector_reasserted": selector_apply_mode == "reasserted",
             "selector_apply_mode": selector_apply_mode,
-            "verified_branch_fingerprints": bool(verify_branch_fingerprints),
+            "projection_layout": "by_scenario",
         }
-        if diff_applied_paths:
-            runtime._last_apply_summary["diff_applied_branches"] = len(diff_applied_paths)
-            runtime._last_apply_summary["diff_applied_paths"] = list(diff_applied_paths)
-        if patch_applied_paths:
-            runtime._last_apply_summary["patch_applied_branches"] = len(patch_applied_paths)
-            runtime._last_apply_summary["patch_applied_paths"] = list(patch_applied_paths)
-        if patch_actual_verified_paths:
-            runtime._last_apply_summary["patch_actual_verified_branches"] = len(patch_actual_verified_paths)
-            runtime._last_apply_summary["patch_actual_verified_paths"] = list(patch_actual_verified_paths)
-        if patch_fingerprint_mismatch_paths:
-            runtime._last_apply_summary["patch_fingerprint_mismatch_branches"] = len(patch_fingerprint_mismatch_paths)
-            runtime._last_apply_summary["patch_fingerprint_mismatch_paths"] = list(patch_fingerprint_mismatch_paths)
-        if patch_fallback_paths:
-            runtime._last_apply_summary["patch_fallback_branches"] = len(patch_fallback_paths)
-            runtime._last_apply_summary["patch_fallback_paths"] = list(patch_fallback_paths)
-            runtime._last_apply_summary["patch_fallback_reasons"] = dict(patch_fallback_reasons)
-        if replaced_paths:
-            runtime._last_apply_summary["replaced_branches"] = len(replaced_paths)
-            runtime._last_apply_summary["replaced_paths"] = list(replaced_paths)
-        if fingerprint_unchanged_paths:
-            runtime._last_apply_summary["fingerprint_unchanged_branches"] = len(fingerprint_unchanged_paths)
-            runtime._last_apply_summary["fingerprint_unchanged_paths"] = list(fingerprint_unchanged_paths)
-        if trusted_fingerprint_unchanged_paths:
-            runtime._last_apply_summary["trusted_fingerprint_unchanged_branches"] = len(
-                trusted_fingerprint_unchanged_paths
-            )
-            runtime._last_apply_summary["trusted_fingerprint_unchanged_paths"] = list(trusted_fingerprint_unchanged_paths)
-        if trusted_previous_fingerprint_patch_paths:
-            runtime._last_apply_summary["trusted_previous_fingerprint_patch_branches"] = len(
-                trusted_previous_fingerprint_patch_paths
-            )
-            runtime._last_apply_summary["trusted_previous_fingerprint_patch_paths"] = list(
-                trusted_previous_fingerprint_patch_paths
-            )
-        if stale_fingerprint_paths:
-            runtime._last_apply_summary["stale_fingerprint_branches"] = len(stale_fingerprint_paths)
-            runtime._last_apply_summary["stale_fingerprint_paths"] = list(stale_fingerprint_paths)
-        if failed_paths:
-            runtime._last_apply_summary["failed_paths"] = list(failed_paths)
         runtime._last_apply_phase_timings_ms = phase_timings_ms or None
 

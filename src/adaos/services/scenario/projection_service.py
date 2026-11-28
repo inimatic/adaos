@@ -19,6 +19,13 @@ from adaos.services.runtime_paths import current_state_dir
 from adaos.services.scenario.node_data_scope import node_scope_data_path
 from adaos.services.yjs.doc import run_detached_ydoc_mutation, submit_live_room_mutation
 from adaos.services.yjs.json_merge import set_map_value_if_changed
+from adaos.services.yjs.scenario_projection import (
+    POINTER_KEY as SCENARIO_PROJECTION_POINTER,
+    PROJECTIONS_KEY as SCENARIO_PROJECTIONS,
+    decode_projection_branch,
+    effective_branch_target,
+    set_effective_branch,
+)
 from adaos.services.user.profile import UserProfileService
 from .projection_registry import ProjectionRegistry, ProjectionTarget
 
@@ -1509,24 +1516,42 @@ def apply_yjs_projection_value_to_doc(
     segments = [s for s in str(path or "").split("/") if s]
     if len(segments) < 2:
         return False
-    root = doc.get_map(segments[0])
-    if len(segments) == 2:
-        changed, _mode = set_map_value_if_changed(root, txn, segments[1], value)
+    root_name, branch = segments[:2]
+    if root_name == "ui" and branch in {SCENARIO_PROJECTION_POINTER, SCENARIO_PROJECTIONS}:
+        return False
+    root, key = effective_branch_target(doc, root_name, branch)
+    if root is None:
+        return False
+    if key == branch:
+        return _apply_projection_branch(root, txn, [branch, *segments[2:]], value, write_context=write_context)
+    if len(segments) > 2:
+        current = decode_projection_branch(root.get(key))
+        changed, value = _merge_nested_path(current, segments[2:], value)
+        if not changed:
+            return False
+    return set_effective_branch(doc, txn, root_name, branch, value)
+
+
+def _apply_projection_branch(
+    root: Any, txn: Any, segments: list[str], value: Any, *, write_context: dict[str, int] | None,
+) -> bool:
+    top_key, *nested = segments
+    if not nested:
+        changed, _mode = set_map_value_if_changed(root, txn, top_key, value)
         return bool(changed)
 
     changed_y_map = _set_nested_y_map_path(
         root,
         txn,
-        segments[1:],
+        segments,
         value,
         write_context=write_context,
     )
     if changed_y_map is not None:
         return bool(changed_y_map)
 
-    top_key = segments[1]
     current_top = root.get(top_key)
-    changed, merged = _merge_nested_path(current_top, segments[2:], value)
+    changed, merged = _merge_nested_path(current_top, nested, value)
     if not changed:
         return False
     root.set(txn, top_key, merged)

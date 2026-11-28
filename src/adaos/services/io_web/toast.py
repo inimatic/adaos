@@ -8,7 +8,8 @@ from typing import Any, Dict, List, Optional
 
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.yjs.doc import async_get_ydoc
-from adaos.services.yjs.json_merge import clone_json_like, set_map_value_if_changed
+from adaos.services.yjs.json_merge import clone_json_like
+from adaos.services.yjs.scenario_projection import effective_branch, set_effective_branch
 from adaos.services.yjs.store import ystore_write_metadata
 from adaos.services.yjs.webspace import default_webspace_id
 
@@ -59,15 +60,14 @@ class WebToastService:
         toast = WebToast(level=level, message=message, code=code, source=source)
 
         async with ystore_write_metadata(
-            root_names=["data"],
+            root_names=["data", "ui"],
             source="io_web.toast",
             owner="core:toast",
             channel="core.toast.async",
         ):
             async with async_get_ydoc(webspace) as ydoc:
-                data_map = ydoc.get_map("data")
                 with ydoc.begin_transaction() as txn:
-                    desktop = clone_json_like(data_map.get("desktop"))
+                    desktop = clone_json_like(effective_branch(ydoc, "data", "desktop"))
                     if not isinstance(desktop, dict):
                         desktop = {}
                     raw_toasts = desktop.get("toasts") or []
@@ -79,6 +79,6 @@ class WebToastService:
                     if max_items > 0 and len(items) > max_items:
                         items = items[-max_items:]
                     desktop["toasts"] = json.loads(json.dumps(items))
-                    set_map_value_if_changed(data_map, txn, "desktop", desktop)
+                    set_effective_branch(ydoc, txn, "data", "desktop", desktop)
 
         _log.debug("toast pushed webspace=%s level=%s code=%s", webspace, level, code)

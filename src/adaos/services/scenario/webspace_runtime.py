@@ -48,6 +48,7 @@ from adaos.services.browser_assets import (
 )
 from adaos.services.yjs.webspace import default_webspace_id
 from adaos.services.workspaces import index as workspace_index
+from adaos.services.yjs.scenario_projection import effective_branch
 from adaos.services.yjs.store import get_ystore_for_webspace, ystore_write_metadata, ystore_write_metadata_sync
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario
 from adaos.services.yjs.seed import SEED
@@ -243,14 +244,11 @@ def _resolution_operations(ctx: Any | None = None) -> WebspaceResolutionOperatio
         elapsed_ms=_elapsed_ms,
         extract_scenario_sections_from_content=_extract_scenario_sections_from_content,
         fingerprint_json_like=_fingerprint_json_like,
-        has_effective_branch_value=_has_effective_branch_value,
-        is_y_map_value=_is_y_map_value,
         load_config=lambda: _runtime_node_config(ctx),
         local_node_id=_local_node_id,
         log_webui_contract_issues=log_webui_contract_issues,
         logger=_log,
         mapping_get=_mapping_get,
-        mapping_items=_mapping_items,
         mark_entry=_mark_entry,
         mark_modal_def=_mark_modal_def,
         materialize_scenario_resource_descriptor=_materialize_scenario_resource_descriptor,
@@ -265,7 +263,6 @@ def _resolution_operations(ctx: Any | None = None) -> WebspaceResolutionOperatio
         node_scoped_modal_ids=_node_scoped_modal_ids,
         normalize_materialization_required_branches=_normalize_materialization_required_branches,
         normalize_overlay_widget_entries=_normalize_overlay_widget_entries,
-        patch_map_value_from_previous=_patch_map_value_from_previous,
         preserve_live_remote_catalog_entries=_preserve_live_remote_catalog_entries,
         preserve_live_remote_modals=_preserve_live_remote_modals,
         preserve_live_remote_registry_tokens=_preserve_live_remote_registry_tokens,
@@ -275,7 +272,6 @@ def _resolution_operations(ctx: Any | None = None) -> WebspaceResolutionOperatio
         read_node_scoped_scenario_entry=_read_node_scoped_scenario_entry,
         record_timing=_record_timing,
         refresh_pinned_widgets_from_catalog_entries=_refresh_pinned_widgets_from_catalog_entries,
-        replace_map_value=_replace_map_value,
         resolved_output_branch_fingerprints=_resolved_output_branch_fingerprints,
         resolve_scenario_sections_in_doc=_resolve_scenario_sections_in_doc,
         resolver_inputs_type=WebspaceResolverInputs,
@@ -287,11 +283,7 @@ def _resolution_operations(ctx: Any | None = None) -> WebspaceResolutionOperatio
         scenarios_loader=scenarios_loader,
         set_map_value_if_changed=_set_map_value_if_changed,
         set_webspace_rebuild_status_if_current=_set_webspace_rebuild_status_if_current,
-        trust_previous_materialized_branch_fingerprints_enabled=(
-            _trust_previous_materialized_branch_fingerprints_enabled
-        ),
         validate_application_ui_contract=validate_application_ui_contract,
-        whole_branch_replace_paths=_WHOLE_BRANCH_REPLACE_PATHS,
         write_effective_branch_fingerprints=_write_effective_branch_fingerprints,
         workspace_index=workspace_index,
     )
@@ -409,7 +401,8 @@ def canonical_materialization_identity(
         )
     key = f"{webspace_token}:{scenario_token}:{version_token}:{user_token}:roles-{roles_hash}"
     if policy_token:
-        key = f"{key}:policy-{policy_token[:12]}"
+        policy_hash = hashlib.sha256(policy_token.encode("utf-8")).hexdigest()[:16]
+        key = f"{key}:policy-{policy_hash}"
     if dependencies_token:
         key = f"{key}:dependencies-{dependencies_token[:12]}"
     if application_token:
@@ -970,7 +963,6 @@ def _webspace_runtime_sync_write_meta(*, root_names: list[str], source: str):
         owner="core:webspace_runtime",
         channel="core.webspace_runtime.sync",
     )
-_WHOLE_BRANCH_REPLACE_PATHS = frozenset()
 _RUNTIME_META_EFFECTIVE_BRANCH_FINGERPRINTS_KEY = "effective_branch_fingerprints"
 _MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY = "branch_fingerprints"
 _WEBUI_LOAD_PHASES = frozenset({"eager", "visible", "interaction", "deferred"})
@@ -1262,6 +1254,7 @@ class WebspaceResolverInputs:
     scenario_source: str = "legacy_yjs"
     legacy_scenario_fallback: bool = False
     skill_decls_fingerprint: str = ""
+    verified_scenario_root: Path | None = None
 
 
 @dataclass(slots=True)
@@ -1269,8 +1262,7 @@ class WebspaceResolverOutputs:
     """
     Materialized effective UI state computed from resolver inputs.
 
-    These values are still written to the existing Yjs compatibility paths,
-    but the merge result itself is now an explicit architectural layer.
+    The effective Yjs paths expose these values through the selected scenario projection.
     """
 
     webspace_id: str
@@ -1663,8 +1655,10 @@ def _read_current_ydoc_path_value(ydoc: Any, path: str) -> Any:
     segments = [str(seg or "").strip() for seg in str(path or "").split("/") if str(seg or "").strip()]
     if len(segments) < 2:
         return _YDOC_PATH_MISSING
-    current: Any = ydoc.get_map(segments[0])
-    for seg in segments[1:]:
+    current: Any = effective_branch(ydoc, *segments[:2])
+    if current is None:
+        return _YDOC_PATH_MISSING
+    for seg in segments[2:]:
         getter = getattr(current, "get", None)
         if not callable(getter):
             return _YDOC_PATH_MISSING
@@ -2774,13 +2768,6 @@ def _write_effective_branch_fingerprints(
     return True
 
 
-def _has_effective_branch_value(y_map: Any, key: str) -> bool:
-    try:
-        return y_map.get(key) is not None
-    except Exception:
-        return False
-
-
 def _resolver_cache_keys(inputs: WebspaceResolverInputs) -> Dict[str, str]:
     scenario_snapshot = {
         "scenario_id": inputs.scenario_id,
@@ -3462,94 +3449,6 @@ def _set_map_value_if_changed(y_map: Any, txn: Any, key: str, value: Any) -> tup
     return True, "replace"
 
 
-def _replace_map_value(y_map: Any, txn: Any, key: str, value: Any) -> tuple[bool, str]:
-    y_map.set(txn, key, _clone_json_like(value))
-    return True, "replace"
-
-
-def _changed_direct_mapping_keys(previous_value: Any, next_value: Any) -> set[str] | None:
-    previous_items = _mapping_items(previous_value)
-    next_items = _mapping_items(next_value)
-    if previous_items is None or next_items is None:
-        return None
-    previous_lookup = {key: item for key, item in previous_items}
-    next_lookup = {key: item for key, item in next_items}
-    changed: set[str] = set()
-    for child_key in set(previous_lookup) | set(next_lookup):
-        if child_key not in previous_lookup or child_key not in next_lookup:
-            changed.add(child_key)
-            continue
-        if not _json_like_equal(previous_lookup[child_key], next_lookup[child_key]):
-            changed.add(child_key)
-    return changed
-
-
-def _patch_attached_y_map_from_previous(
-    node: Any,
-    txn: Any,
-    next_value: Any,
-    previous_value: Any,
-    *,
-    depth: int = 0,
-) -> bool:
-    if depth > 16:
-        return False
-    changed_keys = _changed_direct_mapping_keys(previous_value, next_value)
-    if changed_keys is None:
-        return False
-    if not changed_keys:
-        return False
-    next_items = _mapping_items(next_value) or []
-    previous_items = _mapping_items(previous_value) or []
-    next_lookup = {key: item for key, item in next_items}
-    previous_lookup = {key: item for key, item in previous_items}
-    changed = False
-    for child_key in sorted(changed_keys):
-        if child_key not in next_lookup:
-            try:
-                node.pop(txn, child_key)
-                changed = True
-            except Exception:
-                continue
-            continue
-        raw_child = next_lookup[child_key]
-        previous_child = previous_lookup.get(child_key)
-        try:
-            current_child = node.get(child_key)
-        except Exception:
-            current_child = None
-        if (
-            _is_y_map_value(current_child)
-            and _mapping_items(raw_child) is not None
-            and _mapping_items(previous_child) is not None
-        ):
-            if _patch_attached_y_map_from_previous(
-                current_child,
-                txn,
-                raw_child,
-                previous_child,
-                depth=depth + 1,
-            ):
-                changed = True
-            continue
-        node.set(txn, child_key, _clone_json_like(raw_child))
-        changed = True
-    return changed
-
-
-def _patch_map_value_from_previous(y_map: Any, txn: Any, key: str, value: Any, previous_value: Any) -> tuple[bool, str]:
-    try:
-        current = y_map.get(key)
-    except Exception:
-        current = None
-    if not _is_y_map_value(current):
-        return _set_map_value_if_changed(y_map, txn, key, value)
-    if _mapping_items(value) is None or _mapping_items(previous_value) is None:
-        return _set_map_value_if_changed(y_map, txn, key, value)
-    changed = _patch_attached_y_map_from_previous(current, txn, value, previous_value)
-    return changed, "patch"
-
-
 def _merge_installed_with_auto(installed: Dict[str, Any], *, auto_apps: set[str], auto_widgets: set[str]) -> Dict[str, List[str]]:
     """
     Merge existing installed apps/widgets with auto-installed ids while
@@ -3915,32 +3814,10 @@ def _materialization_content_stamp(path: Path) -> dict[str, Any] | None:
     """
 
     try:
-        if not path.is_file():
-            return None
-        return {
-            "name": path.name,
-            "digest": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "size": int(path.stat().st_size),
-        }
+        content = path.read_bytes()
+        return {"name": path.name, "digest": hashlib.sha256(content).hexdigest(), "size": len(content)}
     except Exception:
         return None
-
-
-def _skill_source_dir_for_materialization(paths: Any, skill_name: str, *, space: str) -> Path:
-    base = paths.dev_skills_dir() if space == "dev" else paths.skills_dir()
-    skill_dir = Path(base) / skill_name
-    if (skill_dir / "webui.json").exists():
-        return skill_dir
-    try:
-        repo_root_attr = getattr(paths, "repo_root", None)
-        repo_root = repo_root_attr() if callable(repo_root_attr) else repo_root_attr
-        if repo_root:
-            fallback = Path(repo_root).expanduser().resolve() / ".adaos" / "workspace" / "skills" / skill_name
-            if (fallback / "webui.json").exists():
-                return fallback
-    except Exception:
-        pass
-    return skill_dir
 
 
 def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
@@ -3979,19 +3856,28 @@ def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
         selected.append({"name": "web_desktop_skill", "version": "built-in", "dev": False})
     selected.sort(key=lambda item: str(item.get("name") or ""))
 
+    skill_roots = {}
+    for space in (["dev", "default"] if mode == "dev" else ["default"]):
+        try:
+            skill_roots[space] = Path(paths.dev_skills_dir() if space == "dev" else paths.skills_dir())
+        except Exception:
+            continue
+    try:
+        repo_root_attr = getattr(paths, "repo_root", None)
+        repo_root = repo_root_attr() if callable(repo_root_attr) else repo_root_attr
+        fallback_root = Path(repo_root).expanduser().resolve() / ".adaos/workspace/skills" if repo_root else None
+    except Exception:
+        fallback_root = None
+
     stamps: list[dict[str, Any]] = []
     for item in selected:
-        skill_name = str(item.get("name") or "").strip()
-        if not skill_name:
-            continue
-        spaces = ["default"]
-        if mode == "dev":
-            spaces = ["dev", "default"]
-        for space in spaces:
-            try:
-                skill_dir = _skill_source_dir_for_materialization(paths, skill_name, space=space)
-            except Exception:
-                continue
+        skill_name = item["name"]
+        for space, root in skill_roots.items():
+            skill_dir = root / skill_name
+            if fallback_root is not None and not (skill_dir / "webui.json").exists():
+                fallback = fallback_root / skill_name
+                if (fallback / "webui.json").exists():
+                    skill_dir = fallback
             for candidate in (skill_dir / "skill.yaml", skill_dir / "webui.json"):
                 stamp = _materialization_content_stamp(Path(candidate))
                 if stamp is not None:
@@ -4183,10 +4069,6 @@ def _skill_source_fingerprint_cache_ttl_s() -> float:
         except Exception:
             pass
     return _SKILL_SOURCE_FINGERPRINT_CACHE_TTL_S
-
-
-def _trust_previous_materialized_branch_fingerprints_enabled() -> bool:
-    return _env_flag_default_enabled("ADAOS_WEBSPACE_TRUST_PREVIOUS_MATERIALIZED_BRANCH_FINGERPRINTS")
 
 
 def _preserve_live_state_on_rebuild_enabled() -> bool:
@@ -5566,6 +5448,53 @@ class WebspaceScenarioRuntime:
 
     # --- scenario helpers -------------------------------------------------
 
+    def _desktop_catalog_source_stamp(
+        self, root: Path, state: Path, *, space: str,
+    ) -> tuple[tuple[str, int, int], ...]:
+        applications = state / "applications"
+        rows: list[tuple[str, int, int]] = []
+
+        def add(path: str, stat) -> None:
+            try:
+                stamp = stat()
+            except FileNotFoundError:
+                return
+            rows.append((path, stamp.st_mtime_ns, stamp.st_size))
+
+        def scan(directory: str | Path) -> list[os.DirEntry[str]]:
+            try:
+                with os.scandir(directory) as entries:
+                    return list(entries)
+            except (FileNotFoundError, NotADirectoryError):
+                return []
+
+        manifest_roots = [root]
+        if space == "dev":
+            manifest_roots.append(Path(self.ctx.paths.dev_scenarios_dir()))
+        for parent in manifest_roots:
+            for child in scan(parent):
+                if child.is_dir():
+                    for entry in scan(child.path):
+                        if entry.name in {"scenario.yaml", "scenario.json"}:
+                            add(entry.path, entry.stat)
+        for collection in ("definitions", "installations", "runtime_selections"):
+            for child in scan(applications / collection):
+                if child.is_dir():
+                    current = Path(child.path) / "current.json"
+                    add(str(current), current.stat)
+        for directory, suffixes in (
+            (applications / "runtime_channels", (".sqlite3", ".sqlite3-wal")),
+            (applications / "local_beta_admissions", (".json",)),
+            (state / "artifact_pipeline/trial-activations", (".json",)),
+        ):
+            for entry in scan(directory):
+                if entry.name.endswith(suffixes):
+                    add(entry.path, entry.stat)
+        for name in ("registry.sqlite3", "registry.sqlite3-wal"):
+            path = applications / name
+            add(str(path), path.stat)
+        return tuple(sorted(rows))
+
     def _list_desktop_scenarios(
         self,
         space: str,
@@ -5585,27 +5514,18 @@ class WebspaceScenarioRuntime:
         """
         entries: List[Tuple[str, ...]] = []
         try:
-            root = self.ctx.paths.scenarios_dir()
-            now = time.monotonic()
+            root = Path(self.ctx.paths.scenarios_dir())
+            state_dir = Path(self.ctx.paths.state_dir())
+            now = time.time()
+            expires_at = now + _DESKTOP_SCENARIOS_CACHE_TTL_S
             target_webspace = str(webspace_id or "").strip()
-            cache_key = f"{space}:{root}:{target_webspace or '*'}"
+            cache_key = f"{space}:{root}:{state_dir}:{target_webspace or '*'}"
+            stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space)
+            cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
+            if cached is not None and cached[0] <= now < cached[1] and cached[2] == stamp:
+                return list(cached[3])
             children = [child for child in root.iterdir() if child.is_dir()] if root.is_dir() else []
-            stamp_rows = [
-                (
-                    str(child),
-                    int(
-                        (child / "scenario.yaml").stat().st_mtime_ns
-                        if (child / "scenario.yaml").exists()
-                        else 0
-                    ),
-                    int(
-                        (child / "scenario.json").stat().st_mtime_ns
-                        if (child / "scenario.json").exists()
-                        else 0
-                    ),
-                )
-                for child in children
-            ]
+            cacheable = True
             project_rows: list[tuple[int, dict[str, Any]]] = []
             selected_releases: list[tuple[str, str, int]] = []
             immutable_scenarios: set[str] = set()
@@ -5618,19 +5538,21 @@ class WebspaceScenarioRuntime:
             try:
                 from adaos.services.applications.store import ApplicationStore
 
-                application_store = ApplicationStore(Path(self.ctx.paths.state_dir()))
+                application_store = ApplicationStore(state_dir)
                 installations = application_store.list_installations()
                 runtime_selections = application_store.list_runtime_selections()
             except Exception:
                 installations = ()
                 runtime_selections = ()
                 application_store = None
+                cacheable = False
                 _log.debug(
                     "failed to list selected Application desktop metadata",
                     exc_info=True,
                 )
 
             def reserve_application(application_id: str) -> None:
+                nonlocal cacheable
                 authoritative_applications.add(application_id)
                 if application_id in application_records or application_store is None:
                     return
@@ -5638,12 +5560,8 @@ class WebspaceScenarioRuntime:
                     application = application_store.get_application(application_id)
                     application_records[application_id] = application
                     authoritative_applications.add(str(getattr(application, "legacy_project_id", "")))
-                    stamp_rows.append(("application:" + application_id + ":" + _fingerprint_json_like({
-                        "entrypoints": application.entrypoints,
-                        "lifecycle": application.lifecycle,
-                        "display": getattr(application, "display", {}),
-                    }), int(getattr(application, "revision", 0)), 0))
                 except (OSError, ValueError, RuntimeError):
+                    cacheable = False
                     _log.debug("unavailable Application launcher definition application=%s", application_id, exc_info=True)
 
             def append_release(
@@ -5652,51 +5570,42 @@ class WebspaceScenarioRuntime:
                 *,
                 source_priority: int,
             ) -> None:
+                nonlocal cacheable
                 if application_store is None:
                     return
                 try:
-                    projection = getattr(application_store, "get_verified_release_projection", None)
-                    if callable(projection):
-                        catalog = dict(projection(application_id, release_digest)["catalog"] or {})
-                    else:
-                        release = application_store.get_release(application_id, release_digest)
-                        catalog = dict(release.project_release.catalog or {})
                     application = application_records.get(application_id)
-                    if application is None:
+                    if application is None or application.lifecycle != "active":
                         return
-                    if application.lifecycle != "active":
-                        return
-                    declared_icon = str(catalog.get("icon") or (getattr(application, "display", {}) or {}).get("icon") or "").strip()
                     from adaos.services.applications.presentation import primary_scenario_entrypoint
 
                     primary = primary_scenario_entrypoint(application.entrypoints)
-                    for entrypoint in (primary,) if primary else ():
-                        kind, separator, component_id = str(
-                            entrypoint.get("presentation_ref") or ""
-                        ).partition(":")
-                        if separator and kind == "scenario" and component_id:
-                            if not application_store.release_has_component(
-                                application_id, release_digest, kind="scenario", artifact_id=component_id,
-                            ):
-                                continue
-                            immutable_scenarios.add(component_id)
-                            project_rows.append(
-                                (
-                                    source_priority,
-                                    {
-                                        "id": application_id,
-                                        "primary_ref": f"scenario:{component_id}",
-                                        "title": str(
-                                            catalog.get("title")
-                                            or application_id
-                                        ),
-                                        "icon": declared_icon,
-                                        "icon_defined": bool(declared_icon),
-                                        "visibility": "listed",
-                                    },
-                                )
-                            )
+                    kind, _, component_id = str((primary or {}).get("presentation_ref") or "").partition(":")
+                    if kind != "scenario" or not component_id:
+                        return
+                    release = application_store.get_verified_release_projection(
+                        application_id, release_digest, include_components=True
+                    )
+                    if (kind, component_id) not in release["component_keys"]:
+                        return
+                    catalog = release["catalog"]
+                    declared_icon = str(catalog.get("icon") or (getattr(application, "display", {}) or {}).get("icon") or "").strip()
+                    immutable_scenarios.add(component_id)
+                    project_rows.append(
+                        (
+                            source_priority,
+                            {
+                                "id": application_id,
+                                "primary_ref": f"scenario:{component_id}",
+                                "title": str(catalog.get("title") or application_id),
+                                "icon": declared_icon,
+                                "icon_defined": bool(declared_icon),
+                                "visibility": "listed",
+                            },
+                        )
+                    )
                 except Exception:
+                    cacheable = False
                     _log.debug(
                         "failed to resolve Application release desktop metadata "
                         "application=%s release=%s",
@@ -5715,31 +5624,26 @@ class WebspaceScenarioRuntime:
 
                 try:
                     admission = observe_runtime_admission(
-                        Path(self.ctx.paths.state_dir()), selection, store=application_store,
+                        state_dir, selection, store=application_store,
                     )
                 except (OSError, ValueError, RuntimeError):
+                    cacheable = False
                     admission = {"admission": "unavailable"}
                     _log.debug("unavailable Application launcher admission application=%s", application_id, exc_info=True)
                 placed = any(item.application_id == application_id and item.webspace_id == target_webspace
                              for item in runtime_selections)
                 admitted = (admission.get("admission") in {"admitted", "expiring"}
                             and (placed or admission.get("admission_kind") == "installed_local_beta"))
-                stamp_rows.append((f"trial:{application_id}:{selection.release_digest}",
-                                   int(selection.revision), int(admitted)))
                 if admitted:
                     selected_releases.append((application_id, selection.release_digest, 3))
+                    remaining = admission.get("remaining_seconds")
+                    if isinstance(remaining, int):
+                        expires_at = min(expires_at, now + remaining)
 
             for installation in installations:
                 reserve_application(installation.application_id)
                 if installation.status != "active":
                     continue
-                stamp_rows.append(
-                    (
-                        f"installation:{installation.application_id}:{installation.installed_release_digest}",
-                        int(installation.revision),
-                        0,
-                    )
-                )
                 if installation.application_id not in trials_by_application:
                     selected_releases.append((installation.application_id, installation.installed_release_digest, 2))
             for selection in runtime_selections:
@@ -5750,21 +5654,12 @@ class WebspaceScenarioRuntime:
                 if selection.application_id in trials_by_application:
                     continue
                 reserve_application(selection.application_id)
-                stamp_rows.append(
-                    (
-                        "runtime:"
-                        f"{selection.webspace_id}:{selection.application_id}:"
-                        f"{selection.source}:{selection.release_digest}",
-                        int(selection.revision),
-                        0,
-                    )
-                )
                 selected_releases.append((selection.application_id, selection.release_digest,
                     3 if selection.source == "local_trial" else 2))
             try:
                 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
-                projection = ApplicationRegistryProjection(Path(self.ctx.paths.state_dir()))
+                projection = ApplicationRegistryProjection(state_dir)
                 project_rows.extend(
                     (0, project)
                     for project in projection.list_workspace_projects(include_hidden=False, limit=5000)
@@ -5776,14 +5671,8 @@ class WebspaceScenarioRuntime:
                         for project in projection.list_development_projects(limit=5000)
                     )
             except Exception:
+                cacheable = False
                 _log.debug("failed to resolve desktop Application metadata", exc_info=True)
-            stamp_rows.append(("applications:" + _fingerprint_json_like(project_rows), 0, 0))
-            stamp = tuple(sorted(stamp_rows))
-            cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
-            if (cached is not None and cached[1] == stamp
-                    and now - float(cached[0]) <= _DESKTOP_SCENARIOS_CACHE_TTL_S):
-                return list(cached[2])
-            # Warm discovery never reopens immutable release archives.
             for application_id, release_digest, priority in dict.fromkeys(selected_releases):
                 append_release(application_id, release_digest, source_priority=priority)
             application_by_scenario: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
@@ -5847,7 +5736,10 @@ class WebspaceScenarioRuntime:
                     entries.append((scenario_id, title, icon, icon_fallback(title)["iconText"], str(project["id"])))
                 else:
                     entries.append((scenario_id, title, icon, "", str(project["id"])))
-            _RUNTIME.cache.put_desktop_scenarios(cache_key, now, stamp, entries)
+            # A concurrent installation or Trial change invalidates the read as
+            # a reusable snapshot even if this request completed successfully.
+            if cacheable and stamp == self._desktop_catalog_source_stamp(root, state_dir, space=space):
+                _RUNTIME.cache.put_desktop_scenarios(cache_key, now, expires_at, stamp, entries)
         except Exception:
             _log.debug("failed to list desktop scenarios", exc_info=True)
         return entries
@@ -6060,15 +5952,9 @@ class WebspaceScenarioRuntime:
         resolved: WebspaceResolverOutputs,
         *,
         inputs: WebspaceResolverInputs | None = None,
-        previous_resolved: WebspaceResolverOutputs | None = None,
         resolved_branch_fingerprints_override: Mapping[str, Any] | None = None,
-        previous_branch_fingerprints_override: Mapping[str, Any] | None = None,
         expected_request_id: str | None = None,
-        single_transaction: bool = False,
-        materialization_status_per_phase: bool = True,
         force_selector_write: bool = False,
-        verify_branch_fingerprints: bool = False,
-        replace_changed_branches: bool = False,
     ) -> None:
         _RUNTIME.resolution.apply(
             self,
@@ -6077,15 +5963,9 @@ class WebspaceScenarioRuntime:
             webspace_id,
             resolved,
             inputs=inputs,
-            previous_resolved=previous_resolved,
             resolved_branch_fingerprints_override=resolved_branch_fingerprints_override,
-            previous_branch_fingerprints_override=previous_branch_fingerprints_override,
             expected_request_id=expected_request_id,
-            single_transaction=single_transaction,
-            materialization_status_per_phase=materialization_status_per_phase,
             force_selector_write=force_selector_write,
-            verify_branch_fingerprints=verify_branch_fingerprints,
-            replace_changed_branches=replace_changed_branches,
         )
 
     def apply_materialized_payload_to_doc(
@@ -6096,9 +5976,6 @@ class WebspaceScenarioRuntime:
         *,
         expected_request_id: str | None = None,
         materialization_identity: Mapping[str, Any] | None = None,
-        previous_payload: Mapping[str, Any] | None = None,
-        verify_branch_fingerprints: bool = False,
-        replace_changed_branches: bool = False,
     ) -> WebUIRegistryEntry:
         apply_started = time.perf_counter()
         timings: Dict[str, float] = {}
@@ -6110,15 +5987,6 @@ class WebspaceScenarioRuntime:
         stage_started = time.perf_counter()
         payload_branch_fingerprints = _materialized_payload_branch_fingerprints(payload)
         resolved = _resolved_outputs_from_cache_payload(payload)
-        previous_resolved: WebspaceResolverOutputs | None = None
-        previous_payload_branch_fingerprints: Dict[str, str] = {}
-        if isinstance(previous_payload, Mapping) and previous_payload:
-            try:
-                previous_payload_branch_fingerprints = _materialized_payload_branch_fingerprints(previous_payload)
-                previous_resolved = _resolved_outputs_from_cache_payload(previous_payload)
-            except Exception:
-                previous_resolved = None
-                previous_payload_branch_fingerprints = {}
         inputs = _materialized_payload_inputs(
             webspace_id,
             payload,
@@ -6134,15 +6002,9 @@ class WebspaceScenarioRuntime:
             webspace_id,
             resolved,
             inputs=inputs,
-            previous_resolved=previous_resolved,
             resolved_branch_fingerprints_override=payload_branch_fingerprints,
-            previous_branch_fingerprints_override=previous_payload_branch_fingerprints,
             expected_request_id=expected_request_id,
-            single_transaction=True,
-            materialization_status_per_phase=False,
             force_selector_write=True,
-            verify_branch_fingerprints=verify_branch_fingerprints,
-            replace_changed_branches=replace_changed_branches,
         )
         _record_timing(timings, "apply", stage_started)
         apply_phase_timings = _copy_timing_map(self._last_apply_phase_timings_ms) or {}
