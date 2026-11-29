@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager, asynccontextmanager
+from collections.abc import Mapping, Sequence
 from typing import Iterator, AsyncIterator, Awaitable, Optional, TypeVar, Callable, Any
 
 import y_py as Y
@@ -635,6 +636,7 @@ def read_live_maps_snapshot_sync(
     map_names: list[str] | tuple[str, ...],
     *,
     timeout_s: float = 2.0,
+    keys_by_map: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Copy selected live YDoc maps on the room owner thread.
 
@@ -656,7 +658,11 @@ def read_live_maps_snapshot_sync(
     def _capture() -> None:
         try:
             for name in names:
-                values = effective_map_snapshot(room.ydoc, name)
+                keys = keys_by_map.get(name) if keys_by_map is not None else None
+                if keys is None:
+                    values = effective_map_snapshot(room.ydoc, name)
+                else:
+                    values = {key: effective_branch(room.ydoc, name, key) for key in keys}
                 result[name] = json.loads(json.dumps(values, default=lambda item: json.loads(item.to_json())))
         except BaseException as exc:
             error.append(exc)

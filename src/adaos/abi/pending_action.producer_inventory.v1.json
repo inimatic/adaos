@@ -1,7 +1,7 @@
 {
   "schema": "adaos.pending_action.producer_inventory.v1",
-  "inventory_version": 1,
-  "observed_at": "2026-10-07",
+  "inventory_version": 2,
+  "observed_at": "2026-11-29",
   "families": [
     {
       "roadmap_id": "PA6-01",
@@ -226,6 +226,20 @@
       "outcome": "none",
       "status": "missing_consumer",
       "gaps": ["No response-topic subscriber binds the PA to decide.", "Digest validation is not a signer trust policy."]
+    },
+    {
+      "roadmap_id": "PA6-17",
+      "name": "Site Studio Trial timing",
+      "kind": "site_studio_beta_performance",
+      "publisher": {"path": "src/adaos/services/applications/journey_observation.py", "symbol": "request_site_studio_allowance"},
+      "choices": ["approve", "refuse"],
+      "response_topic": "site_studio.beta_performance.responded",
+      "consumer": {"status": "verified", "source": {"path": "src/adaos/services/applications/journey_observation.py", "symbol": "site_studio_beta_evidence"}, "binding": "projection_poll"},
+      "responder_admission": "server_transport",
+      "delivery": "projection_poll",
+      "outcome": "decision_only",
+      "status": "verified",
+      "gaps": []
     }
   ]
 }

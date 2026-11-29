@@ -7164,6 +7164,37 @@ def test_trial_catalog_survives_resolution_cache_and_stays_in_selected_webspace(
     assert "scenario:example" not in removed.installed["apps"]
 
 
+def test_selected_trial_keeps_its_scope_when_the_launcher_catalog_is_empty(monkeypatch, tmp_path):
+    from adaos.services.applications import runtime_selection
+
+    webspace_runtime_module._RUNTIME.cache.clear_resolved_webspaces()
+    digest = "sha256:" + "e" * 64
+    candidate = "review-candidate"
+    scopes = []
+
+    def selected_trial(_ctx, webspace_id, _kind, _scenario_id):
+        scopes.append(webspace_id)
+        return SimpleNamespace(candidate_id=candidate, release_digest=digest)
+
+    monkeypatch.setattr(runtime_selection, "selected_trial", selected_trial)
+    runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())
+    inputs = webspace_runtime_module.WebspaceResolverInputs(
+        webspace_id="review-space",
+        scenario_id="trial-page",
+        source_mode="workspace",
+        scenario_source="application_trial",
+        verified_scenario_root=tmp_path,
+        scenario_application={"desktop": {"pageSchema": {"id": "trial-page"}}},
+        metadata={"trial_apps": [], "materialization": {"identity": {
+            "revision": candidate, "application_release_digest": digest,
+        }}},
+    )
+    resolved = runtime.resolve_webspace(inputs)
+    assert resolved.scenario_id == "trial-page"
+    assert scopes == ["review-space"]
+    assert runtime._last_resolver_debug["core_cache_bypass"] == "runtime_selection"
+
+
 def test_selection_refresh_updates_live_room_without_reseed_policy():
     assert webspace_runtime_module._publish_live_room_for_rebuild("runtime_selection_refresh")
 

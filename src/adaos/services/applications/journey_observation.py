@@ -175,7 +175,7 @@ async def request_site_studio_allowance(
         "en": f"Verified preview took {measured} ms against {budget} ms. Allow up to {measured} ms for this Trial and run profile.",
         "ru": f"Превью подтверждено за {measured} мс при бюджете {budget} мс. Согласуйте до {measured} мс для этого Trial и профиля.",
     }
-    return await publish_pending_action_async(
+    action = await publish_pending_action_async(
         webspace_id=webspace_id,
         action_id=f"site-studio-performance-{observation_id}",
         kind="site_studio_beta_performance",
@@ -186,10 +186,12 @@ async def request_site_studio_allowance(
         owner_scope={"type": "webspace", "id": webspace_id},
         domain_ref={"kind": "site_studio_observation", "id": str(observation_id)},
         allowed_actions=["approve", "refuse"],
+        response_topic="site_studio.beta_performance.responded",
         expires_at=expiry,
         metadata={"observation": record, "max_elapsed_ms": measured},
         retain_existing=True,
     )
+    return {"action_id": action["id"], "status": action["status"]}
 
 
 def site_studio_beta_evidence(state_dir: Path, candidate_id: str, release_digest: str) -> str:
@@ -214,20 +216,22 @@ def site_studio_beta_evidence(state_dir: Path, candidate_id: str, release_digest
         return evidence
 
     actions = list_pending_actions(webspace_id=webspace_id)["by_id"]
-    for action in actions.values():
+    for action_id, action in actions.items():
         if action.get("kind") != "site_studio_beta_performance" or action.get("status") != "responded":
             continue
         metadata = action.get("metadata") or {}
         basis = metadata.get("observation") or {}
         response = action.get("response") or {}
         if (basis.get("profile") == record["profile"]
+                and basis.get("projection_cache") == record["projection_cache"]
+                and basis.get("renderer") == record["renderer"]
                 and basis in rows
-                and action.get("action_id") == f"site-studio-performance-{basis.get('observation_id')}"
+                and action_id == f"site-studio-performance-{basis.get('observation_id')}"
                 and _matches(basis, selection, record["client_build"])
                 and response.get("response_action_id") == "approve"
                 and min(action.get("expires_at") or 0, expiry) > datetime.now(timezone.utc).timestamp()
                 and record["elapsed_ms"] <= (metadata.get("max_elapsed_ms") or 0)):
-            return f"{evidence}:allowance:{action['action_id']}"
+            return f"{evidence}:allowance:{action_id}"
     raise ValueError("Review the Site Studio timing allowance in Pending Actions or request changes")
 
 
