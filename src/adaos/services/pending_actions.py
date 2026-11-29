@@ -15,7 +15,7 @@ from adaos.domain import Event
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.pending_action_inventory import validate_legacy_publication
 from adaos.services.root_mcp.opaque_cursor import decode_opaque_cursor, encode_opaque_cursor
-from adaos.services.yjs.doc import async_get_ydoc, get_ydoc, submit_live_room_mutation
+from adaos.services.yjs.doc import async_get_ydoc, get_ydoc, read_live_maps_snapshot_sync, submit_live_room_mutation
 from adaos.services.yjs.store import ystore_write_metadata, ystore_write_metadata_sync
 from adaos.services.yjs.webspace import default_webspace_id
 
@@ -1006,8 +1006,10 @@ async def respond_pending_action_async(
         raise ValueError("response_action_id is required")
     with _LOCK:
         async with _pending_actions_async_write_meta():
+            # Publication can reach the owner room before a detached snapshot is current.
             async with async_get_ydoc(
                 ws,
+                prefer_live_room=True,
                 load_mark_roots=["data"],
                 governed=True,
                 write_source="pending_actions.core",
@@ -1041,9 +1043,13 @@ def list_pending_actions(
     include_terminal: bool = True,
 ) -> dict[str, Any]:
     ws = _resolve_webspace_id(webspace_id)
-    with get_ydoc(ws, read_only=True, load_mark_roots=["data"], governed=True) as ydoc:
-        _, projection = _read_projection(ydoc)
-        snapshot = _build_projection(projection, updated_at=_now_ts())
+    live, maps = read_live_maps_snapshot_sync(ws, ["data"], keys_by_map={"data": ("pending_actions",)})
+    if live:
+        projection = _normalize_projection(maps["data"].get("pending_actions"))
+    else:
+        with get_ydoc(ws, read_only=True, load_mark_roots=["data"], governed=True) as ydoc:
+            _, projection = _read_projection(ydoc)
+    snapshot = _build_projection(projection, updated_at=_now_ts())
     if include_terminal:
         return snapshot
     active_by_id = {action_id: snapshot["by_id"][action_id] for action_id in snapshot["active"]}

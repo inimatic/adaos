@@ -1703,6 +1703,7 @@ async def test_sync_live_map_snapshot_hands_read_to_owner_loop(monkeypatch) -> N
         room.ydoc = Y.YDoc()
         with room.ydoc.begin_transaction() as txn:
             room.ydoc.get_map("data").set(txn, "status", "ready")
+            room.ydoc.get_map("data").set(txn, "unrelated", "unchanged")
         room.ystore = object()
         room._task_group = object()
         room._thread_id = threading.get_ident()
@@ -1728,7 +1729,15 @@ async def test_sync_live_map_snapshot_hands_read_to_owner_loop(monkeypatch) -> N
             ("data",),
         )
         assert hit is True
-        assert maps == {"data": {"status": "ready"}}
+        assert maps == {"data": {"status": "ready", "unrelated": "unchanged"}}
+        hit, narrow = await asyncio.to_thread(
+            ydoc_module.read_live_maps_snapshot_sync,
+            webspace_id,
+            ("data",),
+            keys_by_map={"data": ("status",)},
+        )
+        assert hit is True
+        assert narrow == {"data": {"status": "ready"}}
         with pytest.raises(RuntimeError, match="requires_owner_handoff"):
             with get_ydoc(webspace_id, read_only=True):
                 pass
