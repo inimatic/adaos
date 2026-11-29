@@ -22,7 +22,7 @@ from typing import Any, Iterator, Literal, Mapping, Optional
 
 import anyio
 import requests
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Path as PathParam, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,7 @@ from adaos.services.bootstrap import (
     switch_role,
 )
 from adaos.services.node_display import node_display_from_config
+from adaos.services.desktop_access import DesktopAccessService
 from adaos.services.env_policy import env_bool
 from adaos.services.io_web.desktop import WebDesktopInstalled, WebDesktopService
 from adaos.services.media_library import (
@@ -109,6 +110,13 @@ from adaos.services.realtime_sidecar import (
 )
 from adaos.services.root_mcp.logs import list_local_logs, normalize_log_category
 from adaos.services.ui_runtime_diagnostics import ingest_ui_runtime_diagnostics
+from adaos.services.applications.journey_observation import (
+    SiteStudioObservation,
+    create_site_studio_ticket,
+    read_site_studio_observation,
+    record_site_studio_observation,
+    request_site_studio_allowance,
+)
 from adaos.services.webui_contract import webui_contract_diagnostic_catalog
 from adaos.services.runtime_lifecycle import runtime_lifecycle_snapshot
 from adaos.services.system_model.service import (
@@ -5798,6 +5806,55 @@ async def node_ui_runtime_diagnostics(payload: UiRuntimeDiagnosticsRequest) -> d
         {"webspace_id": payload.webspace_id, "events": payload.events},
         webspace_id=payload.webspace_id,
     )
+
+
+@router.get("/ui/site-studio-observation/{webspace_id}", dependencies=[Depends(require_desktop_caller)])
+def node_read_site_studio_observation(
+    webspace_id: str = PathParam(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$"),
+    client_build: str = Query(min_length=1, max_length=128),
+) -> dict[str, Any]:
+    return read_site_studio_observation(Path(get_ctx().paths.state_dir()), webspace_id, client_build)
+
+
+@router.post("/ui/site-studio-observation/{webspace_id}", dependencies=[Depends(require_desktop_caller)])
+async def node_record_site_studio_observation(
+    payload: SiteStudioObservation,
+    webspace_id: str = PathParam(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$"),
+) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(record_site_studio_observation, Path(get_ctx().paths.state_dir()), webspace_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/ui/site-studio-observation/{webspace_id}/{observation_id}/ticket", dependencies=[Depends(require_desktop_caller)])
+def node_propose_site_studio_ticket(
+    observation_id: uuid.UUID,
+    webspace_id: str = PathParam(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$"),
+    client_build: str = Query(min_length=1, max_length=128),
+) -> dict[str, Any]:
+    try:
+        DesktopAccessService().require(current_desktop_principal(), webspace_id, administer=True)
+        return create_site_studio_ticket(
+            Path(get_ctx().paths.state_dir()), webspace_id, observation_id, client_build,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/ui/site-studio-observation/{webspace_id}/{observation_id}/allowance", dependencies=[Depends(require_desktop_caller)])
+async def node_request_site_studio_allowance(
+    observation_id: uuid.UUID,
+    webspace_id: str = PathParam(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$"),
+    client_build: str = Query(min_length=1, max_length=128),
+) -> dict[str, Any]:
+    try:
+        await asyncio.to_thread(DesktopAccessService().require, current_desktop_principal(), webspace_id, administer=True)
+        return await request_site_studio_allowance(
+            Path(get_ctx().paths.state_dir()), webspace_id, observation_id, client_build,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/events/publish", dependencies=[Depends(require_token)])

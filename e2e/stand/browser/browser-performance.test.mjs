@@ -1,6 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {readIdentity,readPerformance,performanceBudgetsForProfile} from './browser-performance.mjs'
+import {isObservedRead,readIdentity,readPerformance,performanceBudgetsForProfile,reportPerformanceFindings} from './browser-performance.mjs'
+
+test('counts an explicit skill read after Core has admitted its intent', () => {
+  assert.equal(isObservedRead('POST', '/api/tools/call', {intent: 'read'}, 200), true)
+  assert.equal(isObservedRead('POST', '/api/tools/call', {intent: 'read'}, 403), false)
+  assert.equal(isObservedRead('POST', '/api/tools/call', {intent: 'mutation'}, 200), false)
+})
+
+test('Alpha keeps timing findings separate from functional postconditions', () => {
+  const sample = {
+    performance: {violations: ['first_useful_data_budget_exceeded']},
+    warnings: [],
+    hard_failures: ['Required data is missing'],
+  }
+  reportPerformanceFindings(sample, 'development')
+  assert.deepEqual(sample.warnings, ['performance.first_useful_data_budget_exceeded'])
+  assert.deepEqual(sample.hard_failures, ['Required data is missing'])
+})
 
 test('slow first data cannot pass because rendering eventually succeeds', () => {
   const report=readPerformance([], {initial_data_wait_ms:8000,first_useful_data_ms:9000})

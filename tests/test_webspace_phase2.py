@@ -4314,6 +4314,8 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
     }
 
     release_reads = []
+    registry_wal = tmp_path / "state/applications/registry.sqlite3-wal"
+    registry_wal.parent.mkdir(parents=True)
 
     class FakeApplicationStore:
         def __init__(self, _root: Path) -> None:
@@ -4338,8 +4340,14 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
             assert application_id == "site_studio"
             return application
 
+    def read_workspace_projects(**_kwargs):
+        # SQLite may create an empty WAL while it serves a catalogue read.
+        if not registry_wal.exists():
+            registry_wal.touch()
+        return []
+
     projection = SimpleNamespace(
-        list_workspace_projects=lambda **_kwargs: [],
+        list_workspace_projects=read_workspace_projects,
         list_development_projects=lambda **_kwargs: [],
     )
     monkeypatch.setattr(
@@ -4369,6 +4377,7 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
         ("site_studio", "Site Studio", "color-wand-outline", "", "site_studio")
     ]
     assert len(release_reads) == 1
+    registry_wal.unlink()
     assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop") == [
         ("site_studio", "Site Studio", "color-wand-outline", "", "site_studio")
     ]
@@ -4379,6 +4388,9 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
     selections[0].revision = 2
     runtime._list_desktop_scenarios("workspace", webspace_id="desktop")
     assert len(release_reads) == 2, "Runtime selection revisions must invalidate cache"
+    registry_wal.write_bytes(b"committed catalogue changes")
+    runtime._list_desktop_scenarios("workspace", webspace_id="desktop")
+    assert len(release_reads) == 3, "A nonempty WAL remains a catalogue invalidation input"
     assert (
         runtime._list_desktop_scenarios("workspace", webspace_id="another-desktop")
         == []

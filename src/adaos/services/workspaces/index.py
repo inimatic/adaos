@@ -969,6 +969,18 @@ def workspace_catalog_version() -> int:
     return int(row[0] if row else 0)
 
 
+def get_workspace_kind(workspace_id: str) -> str | None:
+    """Classify the current row without loading or normalizing its UI overlay."""
+    workspace_id = _normalize_workspace_id(workspace_id)
+    with get_ctx().sql.connect() as con:
+        _ensure_schema(con)
+        row = con.execute(
+            "SELECT display_name, kind FROM y_workspaces WHERE workspace_id=?",
+            (workspace_id,),
+        ).fetchone()
+    return _infer_kind(workspace_id, row[0], row[1]) if row is not None else None
+
+
 def get_workspace(workspace_id: str) -> Optional[WebspaceManifest]:
     workspace_id = _normalize_workspace_id(workspace_id)
     sql = get_ctx().sql

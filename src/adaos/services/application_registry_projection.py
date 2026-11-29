@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -1693,7 +1694,7 @@ class ApplicationRegistryProjection:
         where = ["source_kind=?", "validation_status=?"]
         if not include_hidden:
             where.append("visibility!='hidden'")
-        with self._connect() as con:
+        with closing(self._connect()) as con, con:
             fts_available = bool(self._get_meta(con, "fts5_available", False))
             if query_token and fts_available:
                 fts = _fts_query(query_token)

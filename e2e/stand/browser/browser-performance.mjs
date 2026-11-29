@@ -1,11 +1,27 @@
 import crypto from 'node:crypto'
+import { readFileSync } from 'node:fs'
+
+const profiles = JSON.parse(readFileSync(
+  new URL('../../../src/adaos/abi/browser-performance-profiles.v1.json', import.meta.url), 'utf8',
+))
 
 // Trusted browser observations. No response bodies or request arguments enter
 // this report, and candidates cannot change the acceptance budget.
 export function performanceBudgetsForProfile(profile='strict') {
-  if(profile==='strict')return {profile,initialDataBudgetMs:5000,firstUsefulBudgetMs:15000}
-  if(profile==='shared_local')return {profile,initialDataBudgetMs:15000,firstUsefulBudgetMs:30000}
-  throw new Error('Unknown operator browser performance profile')
+  if (!Object.hasOwn(profiles, profile)) throw new Error('Unknown operator browser performance profile')
+  return { profile, ...profiles[profile] }
+}
+
+export function isObservedRead(method, pathname, contract, status = 0) {
+  return method === 'GET' || contract?.dry_run === true
+    || (method === 'POST' && pathname === '/api/tools/call' && contract?.intent === 'read'
+      && status >= 200 && status < 300)
+}
+
+export function reportPerformanceFindings(sample, spaceKind) {
+  const findings = sample.performance.violations.map(violation => `performance.${violation}`)
+  const destination = spaceKind === 'development' ? sample.warnings : sample.hard_failures
+  destination.push(...findings)
 }
 
 export function readIdentity(url, method, body) {

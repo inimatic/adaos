@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { redactDiagnosticValue } from './diagnostic-redaction.mjs'
 import { isOptionalLocalDiscoveryRequest } from './controlled-faults.mjs'
-import { readIdentity, readPerformance, performanceBudgetsForProfile } from './browser-performance.mjs'
+import { isObservedRead, readIdentity, readPerformance, performanceBudgetsForProfile, reportPerformanceFindings } from './browser-performance.mjs'
 import { missingRequiredData, presentRuntimeDataStates } from './browser-data-readiness.mjs'
 
 if (process.env.ENV_TYPE !== 'dev') {
@@ -512,14 +512,16 @@ try {
       if (!target.pathname.startsWith('/api/')) return
       let body
       try { body = request.postDataJSON() } catch {}
-      const identity = readIdentity(request.url(),request.method(),body)
+      const method = request.method()
+      const contract = { dry_run: body?.dry_run, intent: body?.intent }
+      const identity = readIdentity(request.url(), method, body)
       const row = {identity, path:target.pathname, tool:body?.tool_id || body?.tool || null,
-        readOnly:request.method() === 'GET' || body?.dry_run === true,
+        readOnly:isObservedRead(method, target.pathname, contract),
         startedAt:Date.now()}
-      observedReads.push(row); readStarts.set(request,row)
+      observedReads.push(row); readStarts.set(request, { row, contract })
     })
     page.on('requestfinished', request => {
-      const row = readStarts.get(request)
+      const row = readStarts.get(request)?.row
       if (row) { row.duration_ms=Date.now()-row.startedAt; delete row.startedAt }
     })
     report.samples.push(sample)
@@ -572,6 +574,13 @@ try {
     })
     page.on('response', response => {
       const request = response.request()
+      const observation = readStarts.get(request)
+      if (observation) {
+        // An explicit read is admitted by Core against the selected tool manifest.
+        observation.row.readOnly = isObservedRead(
+          request.method(), observation.row.path, observation.contract, response.status(),
+        )
+      }
       let target
       try {
         target = new URL(response.url())
@@ -1283,7 +1292,7 @@ try {
       await Promise.allSettled(responseDiagnosticTasks)
       sample.performance = readPerformance(observedReads.map(({startedAt,...row}) => row), paintTimings,
         performanceBudgetsForProfile(process.env.ADAOS_E2E_PERFORMANCE_PROFILE || 'strict'))
-      for (const violation of sample.performance.violations) sample.hard_failures.push(`performance.${violation}`)
+      reportPerformanceFindings(sample, spaceKind)
       sample.client_assets.sort((a, b) => a.path.localeCompare(b.path) || String(a.digest).localeCompare(String(b.digest)))
       const trace = `private-trace-${layout}.zip`
       await context.tracing.stop({path: path.join(output, trace)})

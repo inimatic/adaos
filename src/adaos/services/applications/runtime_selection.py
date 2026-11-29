@@ -167,18 +167,18 @@ def selection_snapshot(ctx: AgentContext, webspace_id: str) -> list[dict]:
 def application_workspace_is_dev(ctx: AgentContext, webspace_id: str) -> bool | None:
     """Read the host classification once for a batch of Application lookups."""
     from adaos.services.agent_context import use_ctx
-    from adaos.services.workspaces.index import get_workspace
+    from adaos.services.workspaces.index import KIND_DEV, get_workspace_kind
 
     target_webspace = str(webspace_id or "").strip()
     if not target_webspace:
         return False
     try:
         with use_ctx(ctx):
-            workspace = get_workspace(target_webspace)
+            kind = get_workspace_kind(target_webspace)
     except (AttributeError, RuntimeError):
         # Bounded recovery and materialization tests may have no SQL catalog.
         return None
-    return workspace is not None and workspace.is_dev
+    return kind == KIND_DEV
 
 
 def selected_application(

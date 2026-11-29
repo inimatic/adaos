@@ -5459,6 +5459,10 @@ class WebspaceScenarioRuntime:
                 stamp = stat()
             except FileNotFoundError:
                 return
+            # Reads can create and remove an empty SQLite journal. Keep the
+            # database stamp and nonempty journals to detect committed changes.
+            if path.endswith(".sqlite3-wal") and stamp.st_size == 0:
+                return
             rows.append((path, stamp.st_mtime_ns, stamp.st_size))
 
         def scan(directory: str | Path) -> list[os.DirEntry[str]]:
