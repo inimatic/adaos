@@ -4400,10 +4400,12 @@ def get_users_access_surface(
     personalization: Mapping[str, Any] | None = None,
     *,
     activity_limit: int = 50,
+    sections: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     return _access_management().users_access(
         personalization,
         activity_limit=activity_limit,
+        sections=sections,
     )
 
 

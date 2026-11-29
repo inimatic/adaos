@@ -1600,6 +1600,7 @@ async def _artifact_delayed_verification_worker(ctx: Any) -> None:
 from adaos.services.runtime_memory_profile import finish_active_runtime_memory_profile
 from adaos.services.personalization_runtime import current_user_id
 from adaos.services.root_mcp.logs import aggregate_subnet_logs, list_local_logs, normalize_log_category
+from adaos.services.root_mcp.model import RootMcpResponseEnvelope
 from adaos.services.root_mcp.service import invoke_tool as invoke_root_mcp_tool
 from adaos.services.supervisor_memory import supervisor_memory_session_artifacts_dir
 from adaos.services.subnet_alias import display_subnet_alias, load_subnet_alias, save_subnet_alias
@@ -3815,6 +3816,61 @@ async def admin_root_mcp_logs(
     }
 
 
+class _UsersAccessRead:
+    def __init__(self, slot: asyncio.Lock, arguments: dict[str, Any]) -> None:
+        self.waiters = 0
+        self.admitted = False
+        self.task = asyncio.create_task(self._invoke(slot, arguments))
+
+    async def _invoke(self, slot: asyncio.Lock, arguments: dict[str, Any]) -> RootMcpResponseEnvelope:
+        from adaos.services.runtime_executor import run_runtime_interactive
+
+        queued_at = time.perf_counter()
+        async with slot:
+            self.admitted = True
+            wait_ms = (time.perf_counter() - queued_at) * 1000
+            if wait_ms >= 250:
+                _runtime_log.warning(
+                    "local Root MCP admission wait tool=users_access.summary request_id=%s wait_ms=%.3f",
+                    arguments["request_id"],
+                    wait_ms,
+                )
+            return await run_runtime_interactive(invoke_root_mcp_tool, "users_access.summary", **arguments)
+
+
+class _UsersAccessReads:
+    """Admit one summary at a time before any work reaches the shared pool."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.slot = asyncio.Lock()
+        self.pending: dict[object, _UsersAccessRead] = {}
+
+    def _forget(self, key: object, read: _UsersAccessRead) -> None:
+        if self.pending.get(key) is read:
+            del self.pending[key]
+        if not read.task.cancelled():
+            read.task.exception()
+
+    async def run(self, arguments: dict[str, Any]) -> RootMcpResponseEnvelope:
+        # Match the entire authorized call so a retry cannot cross actors or scopes.
+        key = json.dumps(arguments, sort_keys=True) if arguments["request_id"] else object()
+        read = self.pending.get(key)
+        if read is None:
+            read = _UsersAccessRead(self.slot, arguments)
+            self.pending[key] = read
+            read.task.add_done_callback(lambda _: self._forget(key, read))
+        read.waiters += 1
+        try:
+            # Once admitted, the thread keeps running after a caller disconnects.
+            return await asyncio.shield(read.task)
+        finally:
+            read.waiters -= 1
+            if read.waiters == 0 and not read.admitted and not read.task.done():
+                del self.pending[key]
+                read.task.cancel()
+
+
 @app.post("/api/admin/root_mcp/call", dependencies=[Depends(require_token)])
 async def admin_root_mcp_call(body: AdminRootMcpCallRequest):
     from adaos.services.companion.plane import TOOLS as companion_lab_tools
@@ -3943,9 +3999,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest):
         grant_source = "local_capability_profile"
     from adaos.services.runtime_executor import run_runtime_interactive
 
-    response = await run_runtime_interactive(
-        invoke_root_mcp_tool,
-        tool_id,
+    call_arguments = dict(
         arguments=dict(body.arguments or {}),
         request_id=body.request_id,
         trace_id=body.trace_id,
@@ -3963,6 +4017,13 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest):
             "subnet_id": scope.get("subnet_id"),
         },
     )
+    if tool_id == "users_access.summary":
+        reads = getattr(app.state, "users_access_reads", None)
+        if reads is None or reads.loop is not asyncio.get_running_loop():
+            reads = app.state.users_access_reads = _UsersAccessReads()
+        response = await reads.run(call_arguments)
+    else:
+        response = await run_runtime_interactive(invoke_root_mcp_tool, tool_id, **call_arguments)
     return {"ok": response.ok, "scope": scope, "response": response.to_dict()}
 
 

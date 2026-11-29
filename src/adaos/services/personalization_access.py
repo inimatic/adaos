@@ -8,7 +8,7 @@ from functools import wraps
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 from adaos.services.artifact_pipeline.storage import mutation_lock
@@ -311,8 +311,10 @@ class PersonalizationAccessStore:
                     active.pop(key, None)
 
     @_access_transaction
-    def snapshot(self) -> dict[str, Any]:
-        return self._data
+    def snapshot(self, *, buckets: Iterable[str] | None = None) -> dict[str, Any]:
+        if buckets is None:
+            return self._data
+        return {key: self._data[key] for key in buckets}
 
     @_access_transaction
     def put_user(self, subject: SubjectRef, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -1626,13 +1628,17 @@ class PersonalizationAccessService:
         self.put_user(subject, actor=actor, metadata={"source": "admin_grant"})
         return {"grant": grant_data, "membership": membership_data}
 
-    def admin_summary(self, *, actor: SubjectRef, audit_limit: int = 50) -> dict[str, Any]:
+    def admin_summary(
+        self, *, actor: SubjectRef, audit_limit: int = 50, include_audit: bool = True
+    ) -> dict[str, Any]:
         # Root MCP records the admitted read. Avoid adding one successful
         # policy event per visible widget while preserving denied-read audit.
         decision = self.evaluate(actor=actor, action="users.manage", audit_success=False)
         if decision.decision != "allow":
             raise PermissionError(f"policy denied: {decision.reason_code or 'users.manage'}")
-        snapshot = self.store.snapshot()
+        snapshot = self.store.snapshot(
+            buckets=("users", "profiles", "device_keys", "sessions", "memberships", "grants", "invites", "recovery_actions")
+        )
 
         def values(bucket: str) -> list[dict[str, Any]]:
             raw = snapshot.get(bucket)
@@ -1662,7 +1668,7 @@ class PersonalizationAccessService:
             "grants": values("grants"),
             "invites": values("invites"),
             "recovery_actions": values("recovery_actions"),
-            "audit": self.store.list_audit(limit=audit_limit),
+            "audit": self.store.list_audit(limit=audit_limit) if include_audit else [],
         }
 
     def admin_audit(self, *, actor: SubjectRef, audit_limit: int = 50) -> list[dict[str, Any]]:

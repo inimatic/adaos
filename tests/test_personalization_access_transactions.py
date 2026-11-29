@@ -92,6 +92,9 @@ def test_access_returns_detached_nested_records():
     returned["metadata"]["nested"]["value"] = 2
     snapshot = store.snapshot()
     snapshot["users"]["reader"]["metadata"]["nested"]["value"] = 3
+    users_only = store.snapshot(buckets=("users",))
+    assert set(users_only) == {"users"}
+    users_only["users"]["reader"]["metadata"]["nested"]["value"] = 4
     assert store.get_user("reader")["metadata"]["nested"]["value"] == 1
 
 

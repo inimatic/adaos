@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import sqlite3
 import sys
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.services.agent_context import get_ctx
+from adaos.services.yjs.scenario_projection import effective_branch
 
 try:
     import y_py as _real_y_py  # noqa: F401
@@ -979,8 +981,7 @@ def test_member_catalog_projection_missing_repairs_live_room_when_persisted_cata
             self.catalog = catalog
 
         def get_map(self, name: str) -> dict[str, object]:
-            assert name == "data"
-            return {"catalog": self.catalog}
+            return {"catalog": self.catalog} if name == "data" else {}
 
     class _AsyncDoc:
         async def __aenter__(self) -> _Doc:
@@ -1029,8 +1030,7 @@ def test_member_catalog_projection_missing_rebuilds_when_live_and_persisted_cata
             self.catalog = catalog
 
         def get_map(self, name: str) -> dict[str, object]:
-            assert name == "data"
-            return {"catalog": self.catalog}
+            return {"catalog": self.catalog} if name == "data" else {}
 
     class _AsyncDoc:
         async def __aenter__(self) -> _Doc:
@@ -3142,25 +3142,24 @@ def test_materialized_payload_apply_replaces_existing_effective_branches(monkeyp
         "desktop-dev",
         payload,
         materialization_identity={"key_hash": "test-key", "key": "test-key"},
-        replace_changed_branches=True,
     )
 
     assert entry.scenario_id == "prompt_engineer_scenario"
     assert ui_map.get("current_scenario") == "prompt_engineer_scenario"
-    application = ui_map.get("application")
+    application = effective_branch(ydoc, "ui", "application")
     assert application["desktop"]["pageSchema"]["id"] == "new-page"
     assert "old_modal" not in application["modals"]
-    assert data_map.get("catalog")["apps"][0]["id"] == "new-app"
-    assert data_map.get("installed")["apps"] == ["new-app"]
-    assert registry_map.get("merged")["modals"] == ["apps_catalog", "widgets_catalog"]
+    assert effective_branch(ydoc, "data", "catalog")["apps"][0]["id"] == "new-app"
+    assert effective_branch(ydoc, "data", "installed")["apps"] == ["new-app"]
+    assert effective_branch(ydoc, "registry", "merged")["modals"] == ["apps_catalog", "widgets_catalog"]
     assert runtime._last_rebuild_timings_ms["load_materialized_payload"] >= 0.0
     assert runtime._last_apply_summary["changed_branches"] >= 1
     assert runtime._last_apply_summary["selector_changed"] is True
     assert runtime._last_apply_summary["selector_reasserted"] is True
     assert runtime._last_apply_summary["selector_apply_mode"] == "reasserted"
     assert runtime._last_apply_summary["transaction_total"] == 1
-    assert runtime._last_apply_summary["branch_apply_modes"]["ui.application"] == "changed:replace"
-    assert runtime._last_apply_summary["branch_apply_modes"]["data.catalog"] == "changed:replace"
+    assert runtime._last_apply_summary["branch_apply_modes"]["ui.application"] == "changed:projection_node"
+    assert runtime._last_apply_summary["branch_apply_modes"]["data.catalog"] == "changed:projection_node"
     assert "apply_combined_transaction" in runtime._last_apply_phase_timings_ms
 
 
@@ -4309,12 +4308,10 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
             },
         )
     )
-    release = SimpleNamespace(
-        application_id="site_studio",
-        project_release=SimpleNamespace(
-            catalog={"title": "Site Studio", "icon": "color-wand-outline"}
-        ),
-    )
+    release_projection = {
+        "catalog": {"title": "Site Studio", "icon": "color-wand-outline"},
+        "component_keys": (("scenario", "site_studio"),),
+    }
 
     release_reads = []
 
@@ -4328,20 +4325,18 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
         def list_runtime_selections(self):
             return tuple(selections)
 
-        def get_release(self, application_id: str, release_digest: str):
+        def get_verified_release_projection(self, application_id: str, release_digest: str, *, include_components=False):
             release_reads.append((application_id, release_digest))
             assert (application_id, release_digest) == (
                 "site_studio",
                 "sha256:trial",
             )
-            return release
+            assert include_components
+            return release_projection
 
         def get_application(self, application_id: str):
             assert application_id == "site_studio"
             return application
-
-        def release_has_component(self, *_args, **_kwargs):
-            return True
 
     projection = SimpleNamespace(
         list_workspace_projects=lambda **_kwargs: [],
@@ -4378,6 +4373,9 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
         ("site_studio", "Site Studio", "color-wand-outline", "", "site_studio")
     ]
     assert len(release_reads) == 1, "Warm launcher cache must not reopen release archives"
+    selection_record = tmp_path / "state/applications/runtime_selections/site_studio/current.json"
+    selection_record.parent.mkdir(parents=True)
+    selection_record.write_text('{"revision": 2}', encoding="utf-8")
     selections[0].revision = 2
     runtime._list_desktop_scenarios("workspace", webspace_id="desktop")
     assert len(release_reads) == 2, "Runtime selection revisions must invalidate cache"
@@ -4387,6 +4385,7 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
     )
 
     selections.clear()
+    selection_record.unlink()
     assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop") == []
 
 
@@ -6712,6 +6711,16 @@ def test_phase4_rebuild_from_sources_succeeds_without_materialized_yjs_scenario_
         "data": _FakeMap(),
     }
 
+    doc = pytest.importorskip("y_py").YDoc()
+    with doc.begin_transaction() as txn:
+        for name, values in fake_state.items():
+            for key, value in values.items():
+                doc.get_map(name).set(txn, key, value)
+
+    @asynccontextmanager
+    async def _get_doc(_webspace_id):
+        yield doc
+
     async def _fake_refresh(
         ctx,
         webspace_id: str,
@@ -6727,7 +6736,7 @@ def test_phase4_rebuild_from_sources_succeeds_without_materialized_yjs_scenario_
             "rules_loaded": 0,
         }
 
-    monkeypatch.setattr(webspace_runtime_module, "async_get_ydoc", lambda _webspace_id: _FakeAsyncDoc(fake_state))
+    monkeypatch.setattr(webspace_runtime_module, "async_get_ydoc", _get_doc)
     monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", _fake_refresh)
     monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "_collect_skill_decls", lambda self, mode="mixed": [])
     monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "_list_desktop_scenarios", lambda self, space, webspace_id=None: [])
@@ -6756,11 +6765,11 @@ def test_phase4_rebuild_from_sources_succeeds_without_materialized_yjs_scenario_
     assert result["accepted"] is True
     assert result["resolver"]["source"] == "loader:workspace"
     assert result["resolver"]["legacy_fallback"] is False
-    assert fake_state["ui"]["application"]["desktop"]["pageSchema"]["id"] == "loader-page"
-    assert fake_state["data"]["catalog"]["apps"][0]["id"] == "loader-app"
-    assert "scenarios" not in fake_state["ui"]
-    assert "scenarios" not in fake_state["data"]
-    assert "scenarios" not in fake_state["registry"]
+    assert effective_branch(doc, "ui", "application")["desktop"]["pageSchema"]["id"] == "loader-page"
+    assert effective_branch(doc, "data", "catalog")["apps"][0]["id"] == "loader-app"
+    assert doc.get_map("ui").get("scenarios") is None
+    assert doc.get_map("data").get("scenarios") is None
+    assert doc.get_map("registry").get("scenarios") is None
 
 
 def test_phase3_resolver_outputs_are_explicit_and_reusable(monkeypatch) -> None:
@@ -7260,11 +7269,6 @@ def test_resolver_reuses_scenario_core_across_webspaces_without_overlay_leakage(
 
 def test_phase5_apply_summary_reports_changed_and_unchanged_top_level_branches() -> None:
     runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())
-    fake_state = {
-        "ui": _CountingMap(),
-        "registry": _CountingMap(),
-        "data": _CountingMap(),
-    }
     resolved = webspace_runtime_module.WebspaceResolverOutputs(
         webspace_id="phase5-apply-summary",
         scenario_id="prompt_engineer_scenario",
@@ -7277,17 +7281,17 @@ def test_phase5_apply_summary_reports_changed_and_unchanged_top_level_branches()
         routing={"routes": {"home": "/apply"}},
         skill_decls=[],
     )
-    fake_doc = _FakeDoc(fake_state)
+    doc = pytest.importorskip("y_py").YDoc()
 
-    runtime._apply_resolved_state_in_doc(fake_doc, "phase5-apply-summary", resolved)
+    runtime._apply_resolved_state_in_doc(doc, "phase5-apply-summary", resolved)
     first_summary = dict(runtime._last_apply_summary or {})
 
-    runtime._apply_resolved_state_in_doc(fake_doc, "phase5-apply-summary", resolved)
+    runtime._apply_resolved_state_in_doc(doc, "phase5-apply-summary", resolved)
     second_summary = dict(runtime._last_apply_summary or {})
 
     assert first_summary["changed_branches"] == 9
     assert first_summary["unchanged_branches"] == 0
-    assert first_summary["changed_paths"] == [
+    assert set(first_summary["changed_paths"]) == {
         "runtime.environment",
         "runtime.materialization",
         "ui.application",
@@ -7297,12 +7301,12 @@ def test_phase5_apply_summary_reports_changed_and_unchanged_top_level_branches()
         "data.desktop",
         "data.webio",
         "data.routing",
-    ]
+    }
     assert first_summary["phases"]["structure"]["changed_paths"] == [
-        "runtime.environment",
-        "runtime.materialization",
         "ui.application",
         "registry.merged",
+        "runtime.environment",
+        "runtime.materialization",
     ]
     assert first_summary["phases"]["interactive"]["changed_paths"] == [
         "data.catalog",
@@ -7314,276 +7318,25 @@ def test_phase5_apply_summary_reports_changed_and_unchanged_top_level_branches()
     assert second_summary["changed_branches"] == 0
     assert second_summary["unchanged_branches"] == 9
     assert second_summary["failed_branches"] == 0
-    assert second_summary["transaction_total"] == 2
+    assert second_summary["transaction_total"] == 1
     assert second_summary["changed_paths"] == []
     assert second_summary["phases"]["structure"]["unchanged_branches"] == 4
     assert second_summary["phases"]["interactive"]["unchanged_branches"] == 5
-    assert second_summary["branch_apply_modes"]["ui.application"] == "fingerprint_unchanged"
-    assert second_summary["branch_apply_modes"]["data.catalog"] == "fingerprint_unchanged"
-    assert "total" in second_summary["branch_timings_ms"]["ui.application"]
+    assert second_summary["branch_apply_modes"]["ui.application"] == "retained:projection_node"
+    assert second_summary["branch_apply_modes"]["data.catalog"] == "retained:projection_node"
+    assert "apply" in second_summary["branch_timings_ms"]["ui.application"]
     assert "branch_timings_ms" in second_summary["phases"]["structure"]
     assert "branch_apply_modes" in second_summary["phases"]["interactive"]
     assert runtime._last_apply_phase_timings_ms is not None
     assert "apply_structure" in runtime._last_apply_phase_timings_ms
     assert "apply_interactive" in runtime._last_apply_phase_timings_ms
-    assert fake_state["ui"].set_count == 2
-    assert fake_state["data"].set_count == 5
-    assert fake_state["registry"].set_count == 2
-    assert fake_doc.transaction_count == 4
-    assert "runtime_meta" in fake_state["registry"]
+    assert doc.get_map("registry").get("runtime_meta")
 
 
-def test_phase5_apply_trusts_previous_materialized_fingerprint_without_live_branch_hash(monkeypatch) -> None:
-    runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())
-    monkeypatch.setattr(runtime, "_apply_ydoc_defaults_in_txn", lambda ydoc, txn, skill_decls: None)
-
-    live_webio_sentinel = object()
-    original_fingerprint = webspace_runtime_module._fingerprint_json_like
-
-    def _fingerprint(value):
-        if value is live_webio_sentinel:
-            raise AssertionError("trusted fast path should not fingerprint live data.webio")
-        return original_fingerprint(value)
-
-    monkeypatch.setattr(webspace_runtime_module, "_fingerprint_json_like", _fingerprint)
-    monkeypatch.setattr(
-        webspace_runtime_module,
-        "_trust_previous_materialized_branch_fingerprints_enabled",
-        lambda: True,
-    )
-
-    resolved = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id="phase5-trusted-fingerprint",
-        scenario_id="prompt_engineer_scenario",
-        source_mode="workspace",
-        application={"desktop": {"pageSchema": {"id": "next"}}},
-        catalog={"apps": [], "widgets": []},
-        registry={"modals": [], "widgets": []},
-        installed={"apps": [], "widgets": []},
-        desktop={"installed": {"apps": [], "widgets": []}},
-        webio={"receivers": {"voice_chat.messages": {"mode": "append"}}},
-        routing={"routes": {}},
-        skill_decls=[],
-    )
-    previous = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id=resolved.webspace_id,
-        scenario_id="web_desktop",
-        source_mode="workspace",
-        application={"desktop": {"pageSchema": {"id": "prev"}}},
-        catalog={"apps": [], "widgets": []},
-        registry={"modals": [], "widgets": []},
-        installed={"apps": [], "widgets": []},
-        desktop={"installed": {"apps": [], "widgets": []}},
-        webio=resolved.webio,
-        routing={"routes": {}},
-        skill_decls=[],
-    )
-    branch_fingerprints = {
-        "ui.application": "app-next",
-        "data.catalog": "catalog-next",
-        "data.installed": "installed-next",
-        "data.desktop": "desktop-next",
-        "data.webio": "webio-same",
-        "data.routing": "routing-next",
-        "registry.merged": "registry-next",
-    }
-    fake_state = {
-        "ui": _CountingMap({"application": previous.application, "current_scenario": previous.scenario_id}),
-        "registry": _CountingMap(
-            {
-                "merged": previous.registry,
-                "runtime_meta": {
-                    webspace_runtime_module._RUNTIME_META_EFFECTIVE_BRANCH_FINGERPRINTS_KEY: {
-                        "data.webio": "webio-same",
-                    }
-                },
-            }
-        ),
-        "data": _CountingMap(
-            {
-                "catalog": previous.catalog,
-                "installed": previous.installed,
-                "desktop": previous.desktop,
-                "webio": live_webio_sentinel,
-                "routing": previous.routing,
-            }
-        ),
-        "runtime": _CountingMap({"environment": webspace_runtime_module.runtime_environment_payload()}),
-    }
-
-    runtime._apply_resolved_state_in_doc(
-        _FakeDoc(fake_state),
-        "phase5-trusted-fingerprint",
-        resolved,
-        previous_resolved=previous,
-        resolved_branch_fingerprints_override=branch_fingerprints,
-        previous_branch_fingerprints_override={"data.webio": "webio-same"},
-    )
-
-    summary = runtime._last_apply_summary or {}
-    assert summary["branch_apply_modes"]["data.webio"] == "trusted_previous_fingerprint_unchanged"
-    assert summary["trusted_fingerprint_unchanged_paths"] == ["data.webio"]
-    assert summary["branch_timings_ms"]["data.webio"]["presence_check"] >= 0.0
 
 
-def test_scenario_switch_verifies_and_repairs_stale_branch_behind_matching_fingerprint(monkeypatch) -> None:
-    runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())
-    monkeypatch.setattr(runtime, "_apply_ydoc_defaults_in_txn", lambda ydoc, txn, skill_decls: None)
-    monkeypatch.setattr(
-        webspace_runtime_module,
-        "_trust_previous_materialized_branch_fingerprints_enabled",
-        lambda: True,
-    )
-
-    resolved = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id="scenario-switch-verification",
-        scenario_id="web_desktop",
-        source_mode="workspace",
-        application={"desktop": {"pageSchema": {"id": "desktop", "title": "Desktop"}}},
-        catalog={"apps": [], "widgets": []},
-        registry={"modals": [], "widgets": []},
-        installed={"apps": [], "widgets": []},
-        desktop={"installed": {"apps": [], "widgets": []}},
-        webio={"receivers": {}},
-        routing={"routes": {}},
-        skill_decls=[],
-    )
-    fingerprints = webspace_runtime_module._resolved_output_branch_fingerprints(resolved)
-    fake_state = {
-        "ui": _CountingMap(
-            {
-                "current_scenario": "web_desktop",
-                # Reproduces the observed split state: the selector and stored
-                # fingerprint already name home, while the effective UI branch
-                # still contains the previous scenario.
-                "application": {"desktop": {"pageSchema": {"id": "research", "title": "Research Workbench"}}},
-            }
-        ),
-        "registry": _CountingMap(
-            {
-                "merged": resolved.registry,
-                "runtime_meta": {
-                    webspace_runtime_module._RUNTIME_META_EFFECTIVE_BRANCH_FINGERPRINTS_KEY: dict(fingerprints),
-                },
-            }
-        ),
-        "data": _CountingMap(
-            {
-                "catalog": resolved.catalog,
-                "installed": resolved.installed,
-                "desktop": resolved.desktop,
-                "webio": resolved.webio,
-                "routing": resolved.routing,
-            }
-        ),
-        "runtime": _CountingMap({"environment": webspace_runtime_module.runtime_environment_payload()}),
-    }
-
-    runtime._apply_resolved_state_in_doc(
-        _FakeDoc(fake_state),
-        resolved.webspace_id,
-        resolved,
-        previous_resolved=resolved,
-        resolved_branch_fingerprints_override=fingerprints,
-        previous_branch_fingerprints_override=fingerprints,
-        force_selector_write=True,
-        verify_branch_fingerprints=True,
-    )
-
-    assert fake_state["ui"].get("application")["desktop"]["pageSchema"]["id"] == "desktop"
-    summary = runtime._last_apply_summary or {}
-    assert summary["verified_branch_fingerprints"] is True
-    assert "ui.application" in summary["stale_fingerprint_paths"]
-    assert summary["branch_apply_modes"]["ui.application"] == "changed:replace"
 
 
-def test_phase5_apply_trusts_previous_materialized_fingerprint_for_patch_base(monkeypatch) -> None:
-    runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())
-    monkeypatch.setattr(runtime, "_apply_ydoc_defaults_in_txn", lambda ydoc, txn, skill_decls: None)
-
-    live_catalog_sentinel = object()
-    original_fingerprint = webspace_runtime_module._fingerprint_json_like
-
-    def _fingerprint(value):
-        if value is live_catalog_sentinel:
-            raise AssertionError("trusted patch base should not fingerprint live data.catalog")
-        return original_fingerprint(value)
-
-    monkeypatch.setattr(webspace_runtime_module, "_fingerprint_json_like", _fingerprint)
-    monkeypatch.setattr(
-        webspace_runtime_module,
-        "_trust_previous_materialized_branch_fingerprints_enabled",
-        lambda: True,
-    )
-
-    previous_catalog = {"apps": [{"id": "old"}], "widgets": []}
-    next_catalog = {"apps": [{"id": "new"}], "widgets": []}
-    previous_catalog_fingerprint = original_fingerprint(previous_catalog)
-    next_catalog_fingerprint = original_fingerprint(next_catalog)
-    resolved = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id="phase5-trusted-patch-base",
-        scenario_id="builder",
-        source_mode="workspace",
-        application={"desktop": {"pageSchema": {"id": "next"}}},
-        catalog=next_catalog,
-        registry={"modals": [], "widgets": []},
-        installed={"apps": [], "widgets": []},
-        desktop={"installed": {"apps": [], "widgets": []}},
-        webio={"receivers": {}},
-        routing={"routes": {}},
-        skill_decls=[],
-    )
-    previous = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id=resolved.webspace_id,
-        scenario_id="web_desktop",
-        source_mode="workspace",
-        application=resolved.application,
-        catalog=previous_catalog,
-        registry=resolved.registry,
-        installed=resolved.installed,
-        desktop=resolved.desktop,
-        webio=resolved.webio,
-        routing=resolved.routing,
-        skill_decls=[],
-    )
-    fake_state = {
-        "ui": _CountingMap({"application": previous.application, "current_scenario": previous.scenario_id}),
-        "registry": _CountingMap(
-            {
-                "merged": previous.registry,
-                "runtime_meta": {
-                    webspace_runtime_module._RUNTIME_META_EFFECTIVE_BRANCH_FINGERPRINTS_KEY: {
-                        "data.catalog": previous_catalog_fingerprint,
-                    }
-                },
-            }
-        ),
-        "data": _CountingMap(
-            {
-                "catalog": live_catalog_sentinel,
-                "installed": previous.installed,
-                "desktop": previous.desktop,
-                "webio": previous.webio,
-                "routing": previous.routing,
-            }
-        ),
-        "runtime": _CountingMap({"environment": webspace_runtime_module.runtime_environment_payload()}),
-    }
-
-    runtime._apply_resolved_state_in_doc(
-        _FakeDoc(fake_state),
-        "phase5-trusted-patch-base",
-        resolved,
-        previous_resolved=previous,
-        resolved_branch_fingerprints_override={"data.catalog": next_catalog_fingerprint},
-        previous_branch_fingerprints_override={"data.catalog": previous_catalog_fingerprint},
-    )
-
-    summary = runtime._last_apply_summary or {}
-    assert summary["trusted_previous_fingerprint_patch_paths"] == ["data.catalog"]
-    assert summary["branch_timings_ms"]["data.catalog"]["previous_fingerprint_trusted"] >= 0.0
-    assert "previous_actual_fingerprint" not in summary["branch_timings_ms"]["data.catalog"]
-    assert fake_state["data"].get("catalog") == next_catalog
 
 
 def test_phase5_derive_phase_timings_uses_semantic_phase_breakdown() -> None:
@@ -7762,6 +7515,16 @@ def test_phase4_rebuild_status_exposes_legacy_resolver_fallback(monkeypatch) -> 
         ),
     }
 
+    doc = pytest.importorskip("y_py").YDoc()
+    with doc.begin_transaction() as txn:
+        for name, values in fake_state.items():
+            for key, value in values.items():
+                doc.get_map(name).set(txn, key, value)
+
+    @asynccontextmanager
+    async def _get_doc(_webspace_id):
+        yield doc
+
     async def _fake_refresh(
         ctx,
         webspace_id: str,
@@ -7777,7 +7540,7 @@ def test_phase4_rebuild_status_exposes_legacy_resolver_fallback(monkeypatch) -> 
             "rules_loaded": 0,
         }
 
-    monkeypatch.setattr(webspace_runtime_module, "async_get_ydoc", lambda _webspace_id: _FakeAsyncDoc(fake_state))
+    monkeypatch.setattr(webspace_runtime_module, "async_get_ydoc", _get_doc)
     monkeypatch.setattr(webspace_runtime_module, "_local_node_id", lambda: "hub")
     monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", _fake_refresh)
     monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "_collect_skill_decls", lambda self, mode="mixed": [])

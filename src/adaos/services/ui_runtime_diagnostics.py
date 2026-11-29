@@ -12,6 +12,7 @@ import anyio
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.yjs.doc import async_read_ydoc
+from adaos.services.yjs.scenario_projection import effective_branch
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id
 
 _SAFE_LOG_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -284,8 +285,7 @@ async def _resolve_skill_from_yjs(
         return None
     try:
         async with async_read_ydoc(webspace_id, prefer_live_room=False) as ydoc:
-            ui_map = ydoc.get_map("ui")
-            application = _coerce_dict(ui_map.get("application"))
+            application = _coerce_dict(effective_branch(ydoc, "ui", "application"))
             modals = _coerce_dict(application.get("modals"))
             for candidate in modal_ids:
                 modal = _coerce_dict(modals.get(candidate))

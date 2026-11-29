@@ -8309,16 +8309,16 @@ def _live_yjs_materialization_snapshot(webspace_id: str | None) -> dict[str, Any
         return None
     try:
         from adaos.services.yjs.doc import _can_access_live_room_directly, _resolve_live_room  # noqa: PLC2701
+        from adaos.services.yjs.scenario_projection import effective_branch
 
         room = _resolve_live_room(target_webspace_id)
         if not _can_access_live_room_directly(room):
             return None
         ui_map = room.ydoc.get_map("ui")
-        data_map = room.ydoc.get_map("data")
-        application = _as_runtime_dict(ui_map.get("application") or {})
+        application = _as_runtime_dict(effective_branch(room.ydoc, "ui", "application") or {})
         desktop = _as_runtime_dict(application.get("desktop") or {})
         modals = _as_runtime_dict(application.get("modals") or {})
-        catalog = _as_runtime_dict(data_map.get("catalog") or {})
+        catalog = _as_runtime_dict(effective_branch(room.ydoc, "data", "catalog") or {})
         apps = _as_runtime_list(catalog.get("apps"))
         widgets = _as_runtime_list(catalog.get("widgets"))
         page_schema = _as_runtime_dict(desktop.get("pageSchema") or {})

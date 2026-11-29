@@ -168,7 +168,7 @@ class WebspaceCacheState:
         self._materialized_lock = threading.RLock()
         self._desktop_scenarios: dict[
             str,
-            tuple[float, tuple[tuple[str, int, int], ...], list[tuple[str, ...]]],
+            tuple[float, float, tuple[tuple[str, int, int], ...], list[tuple[str, ...]]],
         ] = {}
         self._local_node_display: tuple[float, dict[str, Any]] = (0.0, {})
 
@@ -293,7 +293,7 @@ class WebspaceCacheState:
     def get_desktop_scenarios(
         self,
         key: str,
-    ) -> tuple[float, tuple[tuple[str, int, int], ...], list[tuple[str, ...]]] | None:
+    ) -> tuple[float, float, tuple[tuple[str, int, int], ...], list[tuple[str, ...]]] | None:
         return self._desktop_scenarios.get(key)
 
     @_source_cache_locked
@@ -301,10 +301,11 @@ class WebspaceCacheState:
         self,
         key: str,
         cached_at: float,
+        expires_at: float,
         stamp: tuple[tuple[str, int, int], ...],
         entries: list[tuple[str, ...]],
     ) -> None:
-        self._desktop_scenarios[key] = (float(cached_at), stamp, list(entries))
+        self._desktop_scenarios[key] = (cached_at, expires_at, stamp, list(entries))
 
     @_source_cache_locked
     def clear_desktop_scenarios(self) -> int:

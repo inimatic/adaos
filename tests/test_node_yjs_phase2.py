@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import copy
 import importlib
 import sys
@@ -1622,6 +1623,7 @@ def test_node_yjs_webspace_rebuild_state_endpoint_returns_lightweight_snapshot(m
 
 
 def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_snapshot(monkeypatch) -> None:
+    webspace_id = "lightweight-materialization-probe"
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
     monkeypatch.setattr(
         node_api_module,
@@ -1655,23 +1657,23 @@ def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_sn
         lambda **kwargs: {"role": kwargs.get("role"), "webspace_id": kwargs.get("webspace_id")},
     )
 
-    result = asyncio.run(node_api_module.node_yjs_webspace_materialization_state("default"))
+    result = asyncio.run(node_api_module.node_yjs_webspace_materialization_state(webspace_id))
 
     assert result.pop("convergence")["state"] == "unpublished"
     assert result == {
         "ok": True,
         "accepted": True,
-        "webspace_id": "desktop",
+        "webspace_id": webspace_id,
         "materialization": {
             "ready": False,
-            "webspace_id": "desktop",
+            "webspace_id": webspace_id,
             "current_scenario": "infrascope",
             "readiness_state": "interactive",
             "missing_branches": ["data.desktop"],
         },
         "live_verification": False,
         "rebuild": {
-            "webspace_id": "desktop",
+            "webspace_id": webspace_id,
             "status": "running",
             "pending": True,
             "background": True,
@@ -1729,7 +1731,10 @@ def test_materialization_preflight_recovers_ready_persisted_snapshot_when_proces
     assert result["snapshot_source"] == "disk_snapshot_preflight"
 
 
-def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkeypatch) -> None:
+@pytest.mark.parametrize("migrate", [False, True])
+def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkeypatch, migrate) -> None:
+    from adaos.services.yjs.scenario_projection import migrate_effective_branches
+
     fake_state = {
         "ui": _FakeMap(
             {
@@ -1799,9 +1804,19 @@ def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkey
     )
     read_calls: list[dict[str, object]] = []
 
-    def _fake_async_read_ydoc(*_args, **kwargs):
+    doc = pytest.importorskip("y_py").YDoc()
+    with doc.begin_transaction() as txn:
+        for root, entries in fake_state.items():
+            target = doc.get_map(root)
+            for key, value in entries.items():
+                target.set(txn, key, value)
+    if migrate:
+        assert migrate_effective_branches(doc)
+
+    @asynccontextmanager
+    async def _fake_async_read_ydoc(*_args, **kwargs):
         read_calls.append(dict(kwargs))
-        return _FakeAsyncDoc(fake_state)
+        yield doc
 
     monkeypatch.setattr(node_api_module, "async_read_ydoc", _fake_async_read_ydoc)
     monkeypatch.setattr(
@@ -1820,6 +1835,7 @@ def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkey
     assert result["snapshot_scope"] == "full"
     assert result["materialization"]["ready"] is True
     assert result["snapshot"]["ui"]["application"]["desktop"]["pageSchema"]["id"] == "desktop"
+    assert "application_projections" not in result["snapshot"]["ui"]
     assert result["snapshot"]["data"]["catalog"]["widgets"][0]["id"] == "w1"
     assert result["snapshot"]["data"]["installed"]["widgets"] == ["w1"]
     assert result["snapshot"]["registry"]["scenarios"]["hub-1"]["web_desktop"]["title"] == "Desktop"
@@ -4314,401 +4330,10 @@ def test_node_cli_benchmark_scenario_falls_back_to_active_runtime_from_superviso
     assert any("summary.diff_applied_branches: avg=1.000 min=1.000 max=1.000" in line for line in echoed)
 
 
-def test_webspace_runtime_apply_uses_effective_branch_fingerprints_fast_path(monkeypatch) -> None:
-    class _Txn:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb) -> bool:
-            return False
-
-    class _TrackingMap(dict):
-        def __init__(self, initial: dict | None = None, *, forbidden_get_keys: set[str] | None = None) -> None:
-            super().__init__(initial or {})
-            self.forbidden_get_keys = set(forbidden_get_keys or set())
-
-        def get(self, key, default=None):
-            if key in self.forbidden_get_keys:
-                raise AssertionError(f"unexpected get for {key}")
-            return dict.get(self, key, default)
-
-        def set(self, txn, key, value):
-            self[key] = value
-
-    class _TrackingDoc:
-        def __init__(self, state: dict[str, _TrackingMap]) -> None:
-            self._state = state
-
-        def get_map(self, name: str) -> _TrackingMap:
-            return self._state[name]
-
-        def begin_transaction(self):
-            return _Txn()
-
-    runtime = webspace_runtime_module.WebspaceScenarioRuntime(ctx=SimpleNamespace())
-    monkeypatch.setattr(runtime, "_apply_ydoc_defaults_in_txn", lambda ydoc, txn, skill_decls: None)
-    monkeypatch.setattr(
-        webspace_runtime_module,
-        "describe_webspace_rebuild_state",
-        lambda webspace_id: {"webspace_id": webspace_id, "status": "ready", "pending": False},
-    )
-
-    resolved = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id="default",
-        scenario_id="infrascope",
-        source_mode="workspace",
-        application={
-            "desktop": {"topbar": [], "pageSchema": {"widgets": []}, "pinnedWidgets": []},
-            "modals": {"apps_catalog": {}, "widgets_catalog": {}},
-        },
-        catalog={"apps": [], "widgets": []},
-        registry={"modals": [], "widgets": []},
-        installed={"apps": [], "widgets": []},
-        desktop={"installed": {"apps": [], "widgets": []}, "topbar": [], "pageSchema": {"widgets": []}, "pinnedWidgets": []},
-        routing={"routes": {}},
-        skill_decls=[],
-    )
-    fingerprints = webspace_runtime_module._resolved_output_branch_fingerprints(resolved)
-    runtime_environment = webspace_runtime_module.runtime_environment_payload()
-    runtime_environment["materialization"] = webspace_runtime_module._scenario_materialization_contract(
-        resolved.scenario_id,
-        source_mode=resolved.source_mode,
-    )
-    fingerprints["runtime.environment"] = webspace_runtime_module._fingerprint_json_like(runtime_environment)
-    ydoc = _TrackingDoc(
-        {
-            "ui": _TrackingMap(
-                {"application": resolved.application},
-            ),
-            "data": _TrackingMap(
-                {
-                    "catalog": resolved.catalog,
-                    "installed": resolved.installed,
-                    "desktop": resolved.desktop,
-                    "webio": resolved.webio,
-                    "routing": resolved.routing,
-                },
-            ),
-            "registry": _TrackingMap(
-                {
-                    "merged": resolved.registry,
-                    "runtime_meta": {
-                        webspace_runtime_module._RUNTIME_META_EFFECTIVE_BRANCH_FINGERPRINTS_KEY: dict(fingerprints)
-                    },
-                },
-            ),
-            "runtime": _TrackingMap({"environment": runtime_environment}),
-        }
-    )
-    inputs = webspace_runtime_module.WebspaceResolverInputs(
-        webspace_id="default",
-        scenario_id="infrascope",
-        source_mode="workspace",
-        metadata={},
-        scenario_application={},
-        scenario_catalog={},
-        scenario_registry={},
-        overlay_snapshot={},
-        live_state={"desktop": {}, "routing": {}},
-        compatibility_cache_presence={
-            "scenario_ui_application": False,
-            "scenario_registry_entry": False,
-            "scenario_catalog": False,
-        },
-        skill_decls=[],
-        desktop_scenarios=[],
-        scenario_source="loader:workspace",
-        legacy_scenario_fallback=False,
-    )
-
-    stable_identity = {
-        "ui.application": ydoc.get_map("ui")["application"],
-        "data.catalog": ydoc.get_map("data")["catalog"],
-        "data.desktop": ydoc.get_map("data")["desktop"],
-        "data.webio": ydoc.get_map("data")["webio"],
-    }
-    # A reload/reconnect producer is free to reconstruct equal Python objects.
-    # Semantic equality must still hit the no-op path and retain live Yjs
-    # identities instead of replacing four coarse roots on every observation.
-    for _ in range(32):
-        runtime._apply_resolved_state_in_doc(
-            ydoc,
-            "default",
-            copy.deepcopy(resolved),
-            inputs=copy.deepcopy(inputs),
-        )
-
-    assert ydoc.get_map("ui")["application"] is stable_identity["ui.application"]
-    assert ydoc.get_map("data")["catalog"] is stable_identity["data.catalog"]
-    assert ydoc.get_map("data")["desktop"] is stable_identity["data.desktop"]
-    assert ydoc.get_map("data")["webio"] is stable_identity["data.webio"]
-
-    summary = runtime._last_apply_summary or {}
-    assert summary["branch_count"] == 9
-    assert summary["changed_branches"] == 0
-    assert summary["unchanged_branches"] == 9
-    assert summary["failed_branches"] == 0
-    assert summary["changed_paths"] == []
-    assert summary["defaults_failed"] is False
-    assert summary["transaction_total"] == 2
-    assert summary["fingerprint_unchanged_branches"] == 9
-    assert summary["fingerprint_unchanged_paths"] == [
-        "ui.application",
-        "registry.merged",
-        "runtime.environment",
-        "runtime.materialization",
-        "data.catalog",
-        "data.installed",
-        "data.desktop",
-        "data.webio",
-        "data.routing",
-    ]
-    assert summary["phases"]["structure"]["fingerprint_unchanged_paths"] == [
-        "ui.application",
-        "registry.merged",
-        "runtime.environment",
-        "runtime.materialization",
-    ]
-    assert summary["phases"]["interactive"]["fingerprint_unchanged_paths"] == [
-        "data.catalog",
-        "data.installed",
-        "data.desktop",
-        "data.webio",
-        "data.routing",
-    ]
 
 
-def test_webspace_runtime_apply_rewrites_missing_effective_branch_even_when_fingerprint_matches(monkeypatch) -> None:
-    class _Txn:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb) -> bool:
-            return False
-
-    class _TrackingMap(dict):
-        def set(self, txn, key, value):
-            self[key] = value
-
-    class _TrackingDoc:
-        def __init__(self, state: dict[str, _TrackingMap]) -> None:
-            self._state = state
-
-        def get_map(self, name: str) -> _TrackingMap:
-            return self._state[name]
-
-        def begin_transaction(self):
-            return _Txn()
-
-    runtime = webspace_runtime_module.WebspaceScenarioRuntime(ctx=SimpleNamespace())
-    monkeypatch.setattr(runtime, "_apply_ydoc_defaults_in_txn", lambda ydoc, txn, skill_decls: None)
-    monkeypatch.setattr(
-        webspace_runtime_module,
-        "describe_webspace_rebuild_state",
-        lambda webspace_id: {"webspace_id": webspace_id, "status": "ready", "pending": False},
-    )
-
-    resolved = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id="default",
-        scenario_id="web_desktop",
-        source_mode="workspace",
-        application={
-            "desktop": {"topbar": [], "pageSchema": {"widgets": []}, "pinnedWidgets": []},
-            "modals": {"apps_catalog": {}, "widgets_catalog": {}},
-        },
-        catalog={"apps": [], "widgets": []},
-        registry={"modals": [], "widgets": []},
-        installed={"apps": [], "widgets": []},
-        desktop={"installed": {"apps": [], "widgets": []}, "topbar": [], "pageSchema": {"widgets": []}, "pinnedWidgets": []},
-        routing={"routes": {}},
-        skill_decls=[],
-    )
-    fingerprints = webspace_runtime_module._resolved_output_branch_fingerprints(resolved)
-    ydoc = _TrackingDoc(
-        {
-            "ui": _TrackingMap(
-                {
-                    "application": resolved.application,
-                }
-            ),
-            "data": _TrackingMap(
-                {
-                    "installed": resolved.installed,
-                    "desktop": resolved.desktop,
-                    "routing": resolved.routing,
-                }
-            ),
-            "registry": _TrackingMap(
-                {
-                    "merged": resolved.registry,
-                    "runtime_meta": {
-                        webspace_runtime_module._RUNTIME_META_EFFECTIVE_BRANCH_FINGERPRINTS_KEY: dict(fingerprints)
-                    },
-                }
-            ),
-            "runtime": _TrackingMap({"environment": webspace_runtime_module.runtime_environment_payload()}),
-        }
-    )
-    inputs = webspace_runtime_module.WebspaceResolverInputs(
-        webspace_id="default",
-        scenario_id="web_desktop",
-        source_mode="workspace",
-        metadata={},
-        scenario_application={},
-        scenario_catalog={},
-        scenario_registry={},
-        overlay_snapshot={},
-        live_state={"desktop": {}, "routing": {}},
-        compatibility_cache_presence={
-            "scenario_ui_application": False,
-            "scenario_registry_entry": False,
-            "scenario_catalog": False,
-        },
-        skill_decls=[],
-        desktop_scenarios=[],
-        scenario_source="loader:workspace",
-        legacy_scenario_fallback=False,
-    )
-
-    runtime._apply_resolved_state_in_doc(ydoc, "default", resolved, inputs=inputs)
-
-    assert ydoc.get_map("data")["catalog"] == {"apps": [], "widgets": []}
-    assert "data.catalog" in runtime._last_apply_summary["changed_paths"]
-    assert "data.webio" in runtime._last_apply_summary["changed_paths"]
-    interactive = runtime._last_apply_summary["phases"]["interactive"]
-    assert "data.catalog" in interactive["changed_paths"]
-    assert "data.webio" in interactive["changed_paths"]
-    assert "data.catalog" not in interactive.get("fingerprint_unchanged_paths", [])
 
 
-def test_webspace_runtime_apply_rewrites_stale_branch_when_registry_fingerprint_matches(monkeypatch) -> None:
-    class _Txn:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb) -> bool:
-            return False
-
-    class _TrackingMap(dict):
-        def set(self, txn, key, value):
-            self[key] = value
-
-    class _TrackingDoc:
-        def __init__(self, state: dict[str, _TrackingMap]) -> None:
-            self._state = state
-
-        def get_map(self, name: str) -> _TrackingMap:
-            return self._state[name]
-
-        def begin_transaction(self):
-            return _Txn()
-
-    runtime = webspace_runtime_module.WebspaceScenarioRuntime(ctx=SimpleNamespace())
-    monkeypatch.setattr(runtime, "_apply_ydoc_defaults_in_txn", lambda ydoc, txn, skill_decls: None)
-    monkeypatch.setattr(
-        webspace_runtime_module,
-        "_trust_previous_materialized_branch_fingerprints_enabled",
-        lambda: False,
-    )
-    monkeypatch.setattr(
-        webspace_runtime_module,
-        "describe_webspace_rebuild_state",
-        lambda webspace_id: {"webspace_id": webspace_id, "status": "ready", "pending": False},
-    )
-
-    resolved = webspace_runtime_module.WebspaceResolverOutputs(
-        webspace_id="desktop",
-        scenario_id="web_desktop",
-        source_mode="workspace",
-        application={
-            "desktop": {"topbar": [], "pageSchema": {"widgets": []}, "pinnedWidgets": []},
-            "modals": {"apps_catalog": {}, "widgets_catalog": {}},
-        },
-        catalog={"apps": [{"id": "files"}], "widgets": [{"id": "desktop-icons"}]},
-        registry={"modals": ["apps_catalog", "widgets_catalog"], "widgets": ["desktop-icons"]},
-        installed={"apps": [{"id": "files"}], "widgets": [{"id": "desktop-icons"}]},
-        desktop={"icons": [{"id": "files"}], "pageSchema": {"widgets": []}},
-        webio={"receivers": {}},
-        routing={"routes": {}},
-        skill_decls=[],
-    )
-    fingerprints = webspace_runtime_module._resolved_output_branch_fingerprints(resolved)
-    runtime_environment = webspace_runtime_module.runtime_environment_payload()
-    runtime_environment["materialization"] = webspace_runtime_module._scenario_materialization_contract(
-        resolved.scenario_id,
-        source_mode=resolved.source_mode,
-    )
-    fingerprints["runtime.environment"] = webspace_runtime_module._fingerprint_json_like(runtime_environment)
-    ydoc = _TrackingDoc(
-        {
-            "ui": _TrackingMap(
-                {
-                    "application": resolved.application,
-                    "current_scenario": resolved.scenario_id,
-                }
-            ),
-            "data": _TrackingMap(
-                {
-                    "catalog": resolved.catalog,
-                    "installed": {"apps": [], "widgets": []},
-                    "desktop": {"notebook": {}},
-                    "webio": resolved.webio,
-                    "routing": resolved.routing,
-                }
-            ),
-            "registry": _TrackingMap(
-                {
-                    "merged": resolved.registry,
-                    "runtime_meta": {
-                        webspace_runtime_module._RUNTIME_META_EFFECTIVE_BRANCH_FINGERPRINTS_KEY: dict(fingerprints)
-                    },
-                }
-            ),
-            "runtime": _TrackingMap({"environment": runtime_environment}),
-        }
-    )
-    inputs = webspace_runtime_module.WebspaceResolverInputs(
-        webspace_id="desktop",
-        scenario_id="web_desktop",
-        source_mode="workspace",
-        metadata={},
-        scenario_application={},
-        scenario_catalog={},
-        scenario_registry={},
-        overlay_snapshot={},
-        live_state={"desktop": {}, "routing": {}},
-        compatibility_cache_presence={
-            "scenario_ui_application": False,
-            "scenario_registry_entry": False,
-            "scenario_catalog": False,
-        },
-        skill_decls=[],
-        desktop_scenarios=[],
-        scenario_source="loader:workspace",
-        legacy_scenario_fallback=False,
-    )
-
-    runtime._apply_resolved_state_in_doc(
-        ydoc,
-        "desktop",
-        resolved,
-        inputs=inputs,
-        previous_resolved=resolved,
-        resolved_branch_fingerprints_override=fingerprints,
-        previous_branch_fingerprints_override=fingerprints,
-    )
-
-    assert ydoc.get_map("data")["installed"] == resolved.installed
-    assert ydoc.get_map("data")["desktop"] == resolved.desktop
-    summary = runtime._last_apply_summary or {}
-    assert "data.installed" in summary["changed_paths"]
-    assert "data.desktop" in summary["changed_paths"]
-    assert "data.installed" in summary["patch_fingerprint_mismatch_paths"]
-    assert "data.desktop" in summary["patch_fingerprint_mismatch_paths"]
-    assert "data.installed" in summary["replaced_paths"]
-    assert "data.desktop" in summary["replaced_paths"]
-    assert summary["branch_apply_modes"]["data.installed"] == "changed:replace"
-    assert summary["branch_apply_modes"]["data.desktop"] == "changed:replace"
 
 
 def test_node_cli_ensure_dev_posts_requested_id_and_title(monkeypatch) -> None:

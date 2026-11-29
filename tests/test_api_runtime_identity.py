@@ -1077,6 +1077,82 @@ def test_admin_root_mcp_call_runs_tool_off_event_loop(monkeypatch) -> None:
     assert invoked_on and invoked_on[0] != main_thread_id
 
 
+def test_users_access_summary_keeps_interactive_worker_free_and_joins_retry(monkeypatch) -> None:
+    from adaos.services import runtime_executor
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    class Response:
+        ok = True
+
+        def to_dict(self) -> dict[str, object]:
+            return {"ok": True}
+
+    def invoke_summary(tool_id, *, scope, **_kwargs):
+        assert tool_id == "users_access.summary"
+        calls.append(scope["target_id"])
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(timeout=5)
+        return Response()
+
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: types.SimpleNamespace(config=types.SimpleNamespace(subnet_id="sn-test")),
+    )
+    monkeypatch.setattr(api_server, "current_user_id", lambda _: "owner-test")
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", invoke_summary)
+    monkeypatch.setenv("ADAOS_RUNTIME_INTERACTIVE_EXECUTOR_WORKERS", "2")
+    runtime_executor._reset_runtime_default_executor_for_tests()
+
+    async def run() -> None:
+        def request(target_id):
+            return api_server.AdminRootMcpCallRequest(
+                tool_id="users_access.summary",
+                arguments={"sections": ["people"]},
+                request_id="browser-read-1",
+                scope={"target_id": target_id},
+            )
+
+        body = request("hub:first")
+        first = asyncio.create_task(api_server.admin_root_mcp_call(body))
+        tasks = [first]
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            retry = asyncio.create_task(api_server.admin_root_mcp_call(body))
+            other_scope = asyncio.create_task(api_server.admin_root_mcp_call(request("hub:second")))
+            abandoned = asyncio.create_task(api_server.admin_root_mcp_call(request("hub:abandoned")))
+            tasks.extend((retry, other_scope, abandoned))
+            await asyncio.sleep(0)
+            abandoned.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await abandoned
+
+            assert await asyncio.wait_for(runtime_executor.run_runtime_interactive(lambda: "ready"), 2) == "ready"
+            assert runtime_executor.runtime_default_executor_snapshot()["interactive_submitted_total"] == 2
+            assert calls == ["hub:first"]
+            assert not retry.done() and not other_scope.done()
+            release.set()
+            assert (await retry)["scope"]["target_id"] == "hub:first"
+            assert (await other_scope)["scope"]["target_id"] == "hub:second"
+            assert calls == ["hub:first", "hub:second"]
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    try:
+        asyncio.run(run())
+    finally:
+        runtime_executor._reset_runtime_default_executor_for_tests()
+
+
 @pytest.mark.parametrize(
     "tool_id",
     ["development.search_descriptors", "development.get_descriptor_item"],

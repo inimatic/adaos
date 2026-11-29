@@ -8,6 +8,7 @@ import y_py as Y
 from adaos.services.io_web import desktop as desktop_module
 from adaos.services.io_web import toast as toast_module
 from adaos.services.yjs.json_merge import set_map_value_if_changed
+from adaos.services.yjs.scenario_projection import effective_branch, migrate_effective_branches
 
 
 class _AsyncDoc:
@@ -91,3 +92,35 @@ def test_toast_writer_preserves_attached_desktop_y_map(monkeypatch) -> None:
     assert isinstance(desktop, Y.YMap)
     assert isinstance(desktop.get("pageSchema"), Y.YMap)
     assert [item["message"] for item in desktop.get("toasts")] == ["old", "hello"]
+
+
+def test_desktop_preferences_and_toast_update_the_selected_projection(monkeypatch) -> None:
+    ydoc = Y.YDoc()
+    ui = ydoc.get_map("ui")
+    data = ydoc.get_map("data")
+    service = desktop_module.WebDesktopService
+    with ydoc.begin_transaction() as txn:
+        ui.set(txn, "current_scenario", "desktop")
+        ui.set(txn, "application", {"desktop": {"pageSchema": {"id": "desktop"}}})
+        data.set(txn, "desktop", {"pageSchema": {"id": "desktop"}, "toasts": [{"message": "old"}]})
+        data.set(txn, "catalog", {"widgets": [{"id": "weather", "title": "Weather"}]})
+    assert migrate_effective_branches(ydoc)
+    with ydoc.begin_transaction() as txn:
+        service._apply_installed_state(ydoc, txn, desktop_module.WebDesktopInstalled(apps=["app"], widgets=["weather"]))
+        service._apply_pinned_widgets_state(ydoc, txn, [{"id": "weather"}])
+        service._apply_topbar_state(ydoc, txn, [{"id": "menu"}])
+        service._apply_icon_order_state(ydoc, txn, ["app"])
+    monkeypatch.setattr(toast_module, "async_get_ydoc", lambda _webspace_id: _AsyncDoc(ydoc))
+    monkeypatch.setattr(toast_module, "ystore_write_metadata", lambda **_kwargs: _AsyncNullContext())
+    asyncio.run(toast_module.WebToastService().push("hello", webspace_id="desktop"))
+
+    application = effective_branch(ydoc, "ui", "application")
+    desktop = effective_branch(ydoc, "data", "desktop")
+    assert application["desktop"]["pageSchema"]["id"] == "desktop"
+    assert application["desktop"]["topbar"] == [{"id": "menu"}]
+    assert desktop["pinnedWidgets"][0]["id"] == "weather"
+    assert desktop["installed"]["apps"] == ["app"]
+    assert desktop["iconOrder"] == ["app"]
+    assert [item["message"] for item in desktop["toasts"]] == ["old", "hello"]
+    assert ui.get("application") is None
+    assert data.get("desktop") is None

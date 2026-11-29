@@ -10,6 +10,11 @@ import y_py as Y
 from ypy_websocket.ystore import YDocNotFound
 
 from adaos.services.yjs.seed import SEED
+from adaos.services.yjs.scenario_projection import (
+    effective_branch,
+    has_effective_branch,
+    migrate_effective_branches,
+)
 from adaos.adapters.db import SqliteScenarioRegistry
 from adaos.services.agent_context import get_ctx
 from adaos.services.node_config import load_config
@@ -364,22 +369,13 @@ def _persisted_effective_state_status(
         required = materialization.get("required_branches")
         if not isinstance(required, list) or not required:
             return False, "missing_required_branches_contract", details
-        root_keys: dict[str, set[str]] = {}
         for raw_path in required:
             parts = [part for part in str(raw_path or "").split(".") if part]
             if len(parts) < 2:
                 details["invalid_required_branch"] = str(raw_path or "")[:160]
                 return False, "invalid_required_branch", details
             root_name, key = parts[:2]
-            keys = root_keys.get(root_name)
-            if keys is None:
-                # y-py 0.6.2 key views borrow the YMap wrapper. Keep it
-                # alive until iteration finishes; a temporary wrapper is
-                # freed before the borrowed view is consumed.
-                root_map = ydoc.get_map(root_name)
-                keys = {str(item) for item in root_map.keys()}
-                root_keys[root_name] = keys
-            if key not in keys:
+            if not has_effective_branch(ydoc, root_name, key):
                 details["missing_required_branch"] = f"{root_name}.{key}"
                 return False, "missing_required_branch", details
         details["required_branch_count"] = len(required)
@@ -603,7 +599,8 @@ async def ensure_webspace_seeded_from_scenario(
     if not current_scenario_overridden and persisted_ready:
         result["persisted_effective_state_ready"] = True
         result["persisted_effective_state_reason"] = persisted_reason
-        if runtime_environment_changed:
+        projection_migrated = migrate_effective_branches(target_doc)
+        if runtime_environment_changed or projection_migrated:
             result["persisted_via"] = await _persist_bootstrap_seed_update(
                 ystore,
                 target_doc,
@@ -616,7 +613,7 @@ async def ensure_webspace_seeded_from_scenario(
     )
     result["persisted_effective_state_details"] = persisted_details
 
-    application = ui_map.get("application")
+    application = effective_branch(target_doc, "ui", "application")
     bootstrap_marker_changed = write_runtime_bootstrap_state(
         target_doc,
         webspace_id=webspace_id,
@@ -631,7 +628,10 @@ async def ensure_webspace_seeded_from_scenario(
             "prefer_default_scenario": bool(prefer_default_scenario),
         },
     )
-    if not apply_updates_failed and not current_scenario_overridden and _is_seeded_state(application, data_map.get("catalog")):
+    if not apply_updates_failed and not current_scenario_overridden and _is_seeded_state(
+        application, effective_branch(target_doc, "data", "catalog")
+    ):
+        projection_migrated = migrate_effective_branches(target_doc)
         bootstrap_marker_changed = write_runtime_bootstrap_state(
             target_doc,
             webspace_id=webspace_id,
@@ -642,7 +642,7 @@ async def ensure_webspace_seeded_from_scenario(
             mode="already_seeded",
             extra={"space": result["space"]},
         ) or bootstrap_marker_changed
-        if runtime_environment_changed or bootstrap_marker_changed:
+        if runtime_environment_changed or bootstrap_marker_changed or projection_migrated:
             result["persisted_via"] = await _persist_bootstrap_seed_update(
                 ystore,
                 target_doc,

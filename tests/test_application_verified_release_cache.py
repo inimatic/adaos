@@ -48,8 +48,9 @@ def test_only_validated_parsing_is_reused_and_nested_mutation_is_isolated(cached
 
 def test_verified_projection_is_detached_and_keeps_byte_bound_validation(cached_release):
     store, digest, path, calls = cached_release
-    first = store.get_verified_release_projection("application", digest)
+    first = store.get_verified_release_projection("application", digest, include_components=True)
     first["catalog"]["title"]["title"] = "caller mutation"
+    assert first["component_keys"] == (("skill", "worker"),)
     assert store.get_verified_release_projection("application", digest)["catalog"]["title"]["title"] == "original"
     assert store.release_component_keys("application", digest) == (("skill", "worker"),)
     stamp = path.stat()

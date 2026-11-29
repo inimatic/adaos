@@ -187,6 +187,7 @@ from adaos.services.status_projection import (
     platform_emitter_contract_snapshot,
 )
 from adaos.services.yjs.doc import async_read_ydoc
+from adaos.services.yjs.scenario_projection import effective_branch, effective_map_snapshot
 from adaos.services.yjs.store import get_ystore_for_webspace
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id
 
@@ -579,8 +580,10 @@ def _read_ydoc_json_path(ydoc: Any, path: str) -> tuple[bool, Any]:
     segments = [segment for segment in str(path or "").split("/") if segment]
     if len(segments) < 2:
         return False, None
-    current: Any = ydoc.get_map(segments[0])
-    for segment in segments[1:]:
+    current: Any = effective_branch(ydoc, *segments[:2])
+    if current is None:
+        return False, None
+    for segment in segments[2:]:
         getter = getattr(current, "get", None)
         if callable(getter):
             current = getter(segment)
@@ -3332,14 +3335,14 @@ async def _describe_yjs_materialization(
             ui_map = ydoc.get_map("ui")
             data_map = ydoc.get_map("data")
             registry_map = ydoc.get_map("registry")
-            application = _coerce_dict(ui_map.get("application") or {})
+            application = _coerce_dict(effective_branch(ydoc, "ui", "application") or {})
             desktop = _coerce_dict(application.get("desktop") or {})
             modals = _coerce_dict(application.get("modals") or {})
-            catalog = _coerce_dict(data_map.get("catalog") or {})
+            catalog = _coerce_dict(effective_branch(ydoc, "data", "catalog") or {})
             apps = _coerce_list(catalog.get("apps"))
             widgets = _coerce_list(catalog.get("widgets"))
-            data_desktop_raw = data_map.get("desktop")
-            installed_raw = data_map.get("installed")
+            data_desktop_raw = effective_branch(ydoc, "data", "desktop")
+            installed_raw = effective_branch(ydoc, "data", "installed")
             installed = _coerce_dict(installed_raw or {})
             installed_apps = _coerce_list(installed.get("apps"))
             installed_widgets = _coerce_list(installed.get("widgets"))
@@ -3493,7 +3496,6 @@ async def _read_yjs_materialization_snapshot(
     async with async_read_ydoc(target_webspace_id, prefer_live_room=prefer_live_room) as ydoc:
         ui_map = ydoc.get_map("ui")
         data_map = ydoc.get_map("data")
-        registry_map = ydoc.get_map("registry")
         runtime_map = ydoc.get_map("runtime")
         if normalized_scope != "full":
             runtime_environment = _coerce_dict(
@@ -3505,12 +3507,12 @@ async def _read_yjs_materialization_snapshot(
             return {
                 "ui": {
                     "current_scenario": _clone_json_like(ui_map.get("current_scenario")),
-                    "application": _coerce_dict(_clone_json_like(ui_map.get("application") or {})),
+                    "application": _coerce_dict(_clone_json_like(effective_branch(ydoc, "ui", "application") or {})),
                 },
                 "data": {
-                    "catalog": _coerce_dict(_clone_json_like(data_map.get("catalog") or {})),
-                    "desktop": _coerce_dict(_clone_json_like(data_map.get("desktop") or {})),
-                    "installed": _coerce_dict(_clone_json_like(data_map.get("installed") or {})),
+                    "catalog": _coerce_dict(_clone_json_like(effective_branch(ydoc, "data", "catalog") or {})),
+                    "desktop": _coerce_dict(_clone_json_like(effective_branch(ydoc, "data", "desktop") or {})),
+                    "installed": _coerce_dict(_clone_json_like(effective_branch(ydoc, "data", "installed") or {})),
                     "nodes": _coerce_dict(_clone_json_like(data_map.get("nodes") or {})),
                     "webspaces": _coerce_dict(_clone_json_like(data_map.get("webspaces") or {})),
                 },
@@ -3526,9 +3528,9 @@ async def _read_yjs_materialization_snapshot(
                 },
             }
         return {
-            "ui": _coerce_dict(_clone_json_like(ui_map)),
-            "data": _coerce_dict(_clone_json_like(data_map)),
-            "registry": _coerce_dict(_clone_json_like(registry_map)),
+            "ui": _clone_json_like(effective_map_snapshot(ydoc, "ui")),
+            "data": _clone_json_like(effective_map_snapshot(ydoc, "data")),
+            "registry": _clone_json_like(effective_map_snapshot(ydoc, "registry")),
             "runtime": _coerce_dict(_clone_json_like(runtime_map)),
         }
 
@@ -3825,8 +3827,7 @@ async def _read_live_catalog_items(webspace_id: str, kind: str) -> list[dict[str
     bucket = "widgets" if str(kind or "").strip().lower() == "widgets" else "apps"
     try:
         async with async_read_ydoc(target_webspace_id) as ydoc:
-            data_map = ydoc.get_map("data")
-            catalog = _coerce_dict(_clone_json_like(data_map.get("catalog") or {}))
+            catalog = _coerce_dict(_clone_json_like(effective_branch(ydoc, "data", "catalog") or {}))
             items = _clone_json_like(catalog.get(bucket))
             return [dict(it) for it in _coerce_list(items) if isinstance(it, dict)]
     except Exception:
@@ -5739,8 +5740,7 @@ async def _read_webui_contract_diagnostics(webspace_id: str) -> dict[str, Any]:
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     try:
         async with async_read_ydoc(target_webspace_id, prefer_live_room=True) as ydoc:
-            ui_map = ydoc.get_map("ui")
-            application = _coerce_dict(_clone_json_like(ui_map.get("application")))
+            application = _coerce_dict(_clone_json_like(effective_branch(ydoc, "ui", "application")))
     except Exception as exc:
         return {
             "ok": False,

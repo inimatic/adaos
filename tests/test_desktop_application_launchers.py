@@ -15,21 +15,22 @@ def desktop_catalog(tmp_path, monkeypatch):
 
     scenarios = tmp_path / "scenarios"
     scenarios.mkdir()
+    state = tmp_path / "state"
     installations, selections, projects, developments = [], [], [], []
     releases, applications, reads = {}, {}, []
     admission = {"admission": "admitted", "admission_kind": "temporary_trial"}
 
-    def release(app, digest):
+    def release(app, digest, *, include_components=False):
         reads.append((app, digest))
-        return releases[digest]
+        value = releases[digest]
+        assert include_components
+        return {**value, "component_keys": tuple(("scenario", item) for item in value["scenarios"])}
 
     store = SimpleNamespace(
         list_installations=lambda: installations,
         list_runtime_selections=lambda: selections,
         get_application=lambda app: applications[app],
         get_verified_release_projection=release,
-        release_has_component=lambda app, digest, **component:
-            component["artifact_id"] in releases[digest]["scenarios"],
     )
     projection = SimpleNamespace(
         list_workspace_projects=lambda **_: projects,
@@ -44,7 +45,13 @@ def desktop_catalog(tmp_path, monkeypatch):
                         lambda name, **_: yaml.safe_load((scenarios / name / "scenario.yaml").read_text()))
     webspace_runtime._RUNTIME.cache.clear_desktop_scenarios()
     runtime = webspace_runtime.WebspaceScenarioRuntime(SimpleNamespace(paths=SimpleNamespace(
-        scenarios_dir=lambda: scenarios, state_dir=lambda: tmp_path / "state")))
+        scenarios_dir=lambda: scenarios, dev_scenarios_dir=lambda: scenarios, state_dir=lambda: state)))
+
+    def change_source(relative_path):
+        path = state / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as changed:
+            changed.write(b"revision\n")
 
     def scenario(name):
         path = scenarios / name
@@ -61,14 +68,16 @@ def desktop_catalog(tmp_path, monkeypatch):
                                  "scenarios": {"builder", "prompt_ide"}}
         installations.append(SimpleNamespace(application_id="builder", status="active", revision=1,
                                              installed_release_digest="installed"))
+        change_source("applications/installations/builder/current.json")
 
     def trial():
         releases["trial"] = {"catalog": {"title": "Builder Beta", "icon": "construct-outline"},
                              "scenarios": {"builder"}}
         selections.append(SimpleNamespace(application_id="builder", webspace_id="trial-desktop",
             source="local_trial", release_digest="trial", revision=1, runtime_root_ref="trial:candidate"))
+        change_source("applications/runtime_selections/trial-desktop/current.json")
 
-    return SimpleNamespace(runtime=runtime, scenario=scenario, install=install, trial=trial,
+    return SimpleNamespace(runtime=runtime, scenario=scenario, install=install, trial=trial, change_source=change_source,
         projects=projects, developments=developments, releases=releases, applications=applications,
         installations=installations, selections=selections, admission=admission, reads=reads,
         list=lambda host="desktop", space="workspace": runtime._list_desktop_scenarios(space, webspace_id=host))
@@ -161,11 +170,17 @@ def test_installed_beta_can_offer_its_exact_release_on_another_desktop(desktop_c
     assert catalog.reads == [("builder", "trial")]
 
 
-def test_expired_trial_is_hidden_even_with_warm_launcher_cache(desktop_catalog):
+def test_expired_trial_is_hidden_even_with_warm_launcher_cache(desktop_catalog, monkeypatch):
     catalog = desktop_catalog
+    observed = [1_795_000_000.0]
+    monkeypatch.setattr(webspace_runtime.time, "time", lambda: observed[0])
     catalog.install()
     catalog.trial()
+    catalog.admission["remaining_seconds"] = 2
     assert catalog.list(host="trial-desktop")
+    assert catalog.list(host="trial-desktop")
+    assert catalog.reads == [("builder", "trial")]
+    observed[0] += 3
     catalog.admission["admission"] = "expired"
     assert catalog.list(host="trial-desktop") == []
 
@@ -176,6 +191,7 @@ def test_project_visibility_changes_invalidate_warm_launcher_cache(desktop_catal
     catalog.projects.append(project())
     assert catalog.list()
     catalog.projects[0]["visibility"] = "hidden"
+    catalog.change_source("applications/registry.sqlite3-wal")
     assert catalog.list() == []
 
 
@@ -184,6 +200,7 @@ def test_retired_application_invalidates_its_cached_launcher(desktop_catalog):
     catalog.install()
     assert catalog.list()
     catalog.applications["builder"].lifecycle = "retired"
+    catalog.change_source("applications/definitions/builder/current.json")
     assert catalog.list() == []
 
 

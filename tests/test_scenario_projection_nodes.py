@@ -1,0 +1,174 @@
+import hashlib
+import traceback
+from types import SimpleNamespace
+
+import pytest
+import y_py as Y
+
+from adaos.services.scenario.projection_service import apply_yjs_projection_value_to_doc
+from adaos.services.scenario.webspace_components import resolution
+from adaos.services.scenario.webspace_runtime import (
+    WebspaceResolverOutputs,
+    WebspaceScenarioRuntime,
+    _resolved_outputs_to_materialized_payload,
+    canonical_materialization_identity,
+)
+from adaos.services.yjs.gateway_ws import _room_effective_top_level_ready
+from adaos.services.yjs.scenario_projection import active_projection, effective_branch, effective_map_snapshot, migrate_effective_branches
+
+
+def _publish(doc, scenario, *, version="original", dependencies="desktop-catalog", user_id=None):
+    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+    desktop = {"pageSchema": {"id": scenario, "widgets": []}}
+    text = scenario + version + "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(1_000))
+    payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
+        webspace_id="desktop", scenario_id=scenario, source_mode="workspace",
+        application={"desktop": desktop, "modals": {"apps_catalog": {}, "widgets_catalog": {},
+            "details": {"text": text}}},
+        catalog={"apps": [{"id": scenario}], "widgets": []},
+        installed={"apps": [scenario], "widgets": []}, desktop=desktop,
+        registry={"modals": ["details"], "widgets": []},
+    ))
+    before = Y.encode_state_vector(doc)
+    runtime.apply_materialized_payload_to_doc(
+        doc, "desktop", payload,
+        materialization_identity=canonical_materialization_identity(
+            webspace_id="desktop", scenario_id=scenario, source_fingerprint=version,
+            dependencies_fingerprint=dependencies, user_id=user_id,
+        ),
+    )
+    return Y.encode_state_as_update(doc, before), runtime._last_apply_summary
+
+
+def test_reentry_switches_pointer_and_leaves_application_nodes_in_place():
+    doc = Y.YDoc()
+    data = doc.get_map("data")
+    with doc.begin_transaction() as txn:
+        data.set(txn, "project_state", {"selection": "kept"})
+    _publish(doc, "home")
+    seed, _ = _publish(doc, "editor")
+    replica = Y.YDoc()
+    Y.apply_update(replica, Y.encode_state_as_update(doc))
+
+    update, summary = _publish(doc, "home")
+    assert set(summary["changed_paths"]) <= {"runtime.materialization", "runtime.environment"}
+    assert len(update) < len(seed) / 10
+    Y.apply_update(replica, update)
+    assert replica.get_map("ui").get("current_scenario") == "home"
+    assert replica.get_map("ui").get("application") is None
+    assert set(replica.get_map("ui").get("application_projections").keys()) == {"home", "editor"}
+    assert _room_effective_top_level_ready(replica)
+    assert effective_branch(replica, "ui", "application")["desktop"]["pageSchema"]["id"] == "home"
+    assert effective_map_snapshot(replica, "data")["installed"]["apps"] == ["home"]
+    assert effective_map_snapshot(replica, "data")["project_state"] == {"selection": "kept"}
+
+
+def test_exact_revision_prunes_old_scope_and_supports_effective_path_writes():
+    doc = Y.YDoc()
+    _publish(doc, "home")
+    _publish(doc, "editor")
+    _publish(doc, "editor", version="new", dependencies="new-catalog")
+    ui = doc.get_map("ui")
+    assert set(ui.get("application_projections").keys()) == {"editor"}
+    assert effective_branch(doc, "ui", "application")["modals"]["details"]["text"].startswith("editornew")
+
+    with doc.begin_transaction() as txn:
+        assert apply_yjs_projection_value_to_doc(doc, txn, "data/desktop/pageSchema/id", "edited")
+    assert effective_branch(doc, "data", "desktop")["pageSchema"]["id"] == "edited"
+
+    reopened = Y.YDoc()
+    Y.apply_update(reopened, Y.encode_state_as_update(doc))
+    assert reopened.get_map("ui").get("current_scenario") == "editor"
+    assert effective_branch(reopened, "data", "desktop")["pageSchema"]["id"] == "edited"
+    assert _room_effective_top_level_ready(reopened)
+
+
+def test_migration_preserves_existing_projection_and_runtime_data():
+    doc = Y.YDoc()
+    ui = doc.get_map("ui")
+    data = doc.get_map("data")
+    with doc.begin_transaction() as txn:
+        ui.set(txn, "current_scenario", "editor")
+        ui.set(txn, "application", Y.YMap({"desktop": {"pageSchema": {"id": "old"}}}))
+        data.set(txn, "installed", {"apps": ["editor"], "widgets": []})
+        data.set(txn, "user_state", {"selection": "retained"})
+        doc.get_map("runtime").set(txn, "materialization", {"payload_hash": "old-hash"})
+    assert migrate_effective_branches(doc)
+    assert not migrate_effective_branches(doc)
+    assert ui.get("application") is None
+    assert data.get("installed") is None
+    assert ui.get("active_projection") == {"scenario_id": "editor", "payload_hash": "old-hash"}
+    assert effective_branch(doc, "ui", "application")["desktop"]["pageSchema"]["id"] == "old"
+    assert effective_branch(doc, "data", "installed")["apps"] == ["editor"]
+    assert data.get("user_state") == {"selection": "retained"}
+
+
+def test_private_projection_is_removed_on_switch():
+    doc = Y.YDoc()
+    ui = doc.get_map("ui")
+    _publish(doc, "home")
+    _publish(doc, "editor", user_id="person")
+    assert set(ui.get("application_projections").keys()) == {"editor"}
+    assert ui.get("application") is None
+    assert _room_effective_top_level_ready(doc)
+    _publish(doc, "home")
+    assert set(ui.get("application_projections").keys()) == {"home"}
+
+
+def test_exact_payload_repairs_missing_and_stale_node_branches():
+    doc = Y.YDoc()
+    _publish(doc, "editor")
+    _, node = active_projection(doc.get_map("ui"))
+    with doc.begin_transaction() as txn:
+        node.pop(txn, "data.desktop")
+        node.set(txn, "data.installed", {"apps": ["other"], "widgets": []})
+    _, summary = _publish(doc, "editor")
+    assert summary["changed_paths"] == ["data.installed", "data.desktop"]
+    assert effective_branch(doc, "data", "installed")["apps"] == ["editor"]
+    assert effective_branch(doc, "data", "desktop")["pageSchema"]["id"] == "editor"
+
+
+def test_failed_branch_does_not_publish_a_complete_target(monkeypatch):
+    doc = Y.YDoc()
+    _publish(doc, "home")
+    write = resolution.write_projection_branch
+
+    def fail_catalog(node, txn, path, value):
+        if path == "data.catalog":
+            raise RuntimeError("injected write failure")
+        return write(node, txn, path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resolution, "write_projection_branch", fail_catalog)
+        with pytest.raises(RuntimeError, match="injected write failure") as failure:
+            _publish(doc, "editor")
+        # Release references to the native YDoc on its owner thread.
+        traceback.clear_frames(failure.value.__traceback__)
+        failure.value.__traceback__ = None
+        del failure
+    assert doc.get_map("ui").get("current_scenario") == "home"
+    assert doc.get_map("runtime").get("materialization")["complete"] is False
+    _publish(doc, "editor")
+    assert _room_effective_top_level_ready(doc)
+
+
+def test_same_policy_prefix_with_different_skill_sources_changes_cache_key():
+    first, second = (
+        canonical_materialization_identity(
+            webspace_id="desktop", scenario_id="editor", policy_fingerprint=f"resolver:2:skills:{source}",
+        )
+        for source in ("before", "after")
+    )
+    assert first["key_hash"] != second["key_hash"]
+
+
+def test_repair_without_dependency_identity_keeps_previous_scoped_nodes():
+    doc = Y.YDoc()
+    _publish(doc, "home")
+    _publish(doc, "editor")
+    _publish(doc, "editor", dependencies=None)
+
+    nodes = doc.get_map("ui").get("application_projections")
+    assert set(nodes.keys()) == {"home", "editor"}
+    _, summary = _publish(doc, "home")
+    assert set(summary["changed_paths"]) <= {"runtime.materialization", "runtime.environment"}

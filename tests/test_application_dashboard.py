@@ -281,6 +281,28 @@ def test_public_beta_can_be_the_same_release_as_private_stable_before_marketplac
     assert value['active_position_id'] == 'public_beta'
 
 
+def test_selected_local_trial_keeps_finalize_when_the_same_beta_is_public():
+    model = dashboard_model()
+    model['lifecycle'].pop('transition')
+    model['lifecycle']['revision'] = 'reviewed-lifecycle'
+    model['lifecycle']['actions']['promote_stable'] = {'eligible': True}
+    model['channels']['prerelease'] = 'local-beta'
+    model['prerelease_release'] = model['active_release']
+
+    value = project_application_dashboard(model, local_subnet_ref='subnet:owner')
+
+    positions = {row['id']: row for row in value['positions']}
+    assert value['active_position_id'] == 'private_beta'
+    assert not positions['public_beta']['active']
+    finalize = positions['private_beta']['actions']['finalize']
+    assert finalize['eligible']
+    assert finalize['tool_id'] == 'applications.lifecycle.finalize'
+    assert finalize['arguments'] == {
+        'application_id': 'app', 'candidate_id': 'candidate-48',
+        'release_digest': 'local-beta', 'expected_revision': 'reviewed-lifecycle',
+    }
+
+
 def test_finalize_reports_root_outage_and_failed_stage_without_resetting_progress():
     model = dashboard_model()
     model['lifecycle']['operation'] = {'operation_id': 'original-finalize', 'action': 'promote_stable',

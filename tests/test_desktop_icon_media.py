@@ -5,6 +5,7 @@ from y_py import YDoc
 
 from adaos.services.io_web import desktop
 from adaos.services.workspaces import index
+from adaos.services.yjs.scenario_projection import effective_branch, migrate_effective_branches, set_effective_branch
 
 
 MEDIA = {"path": "/media/files/content/approved.png", "mime": "image/png", "sha256": "a" * 64}
@@ -16,7 +17,10 @@ async def test_icon_override_survives_reopen_and_other_preferences_without_chang
     index.ensure_workspace("other-test")
     doc = YDoc()
     with doc.begin_transaction() as txn:
-        desktop._set_json_map_value(doc.get_map("data"), txn, "desktop", {"pageSchema": {"id": "active-app"}})
+        doc.get_map("ui").set(txn, "current_scenario", "active-app")
+        set_effective_branch(doc, txn, "ui", "application", {"desktop": {"pageSchema": {"id": "active-app"}}})
+        set_effective_branch(doc, txn, "data", "desktop", {"pageSchema": {"id": "active-app"}})
+    assert migrate_effective_branches(doc)
 
     @asynccontextmanager
     async def get_doc(_):
@@ -31,7 +35,7 @@ async def test_icon_override_survives_reopen_and_other_preferences_without_chang
     row = index.get_workspace("icon-test")
     assert row.desktop_overlay["iconMediaOverrides"] == {"scenario:example": MEDIA}
     assert service.get_icon_media("other-test") == {}
-    state = desktop._coerce_dict(doc.get_map("data").get("desktop"))
+    state = effective_branch(doc, "data", "desktop")
     assert state["pageSchema"] == {"id": "active-app"}
     assert state["iconMediaOverrides"] == {"scenario:example": MEDIA}
     await service.set_icon_media("scenario:other", MEDIA, "icon-test")

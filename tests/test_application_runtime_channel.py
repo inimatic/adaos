@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timezone
 import multiprocessing
 from pathlib import Path
 import threading
@@ -405,6 +406,45 @@ def test_trial_resolution_is_node_wide_but_never_overrides_dev(tmp_path, monkeyp
     assert runtime_selection.selected_trial(get_ctx(), "preview", "scenario", "screen") is None
     assert len(calls) == 1
     assert len(fingerprints) == 1
+
+
+def test_scenario_trial_cache_expires_without_a_channel_update(tmp_path, monkeypatch):
+    from adaos.services.applications import runtime_selection
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+    from adaos.services.artifact_pipeline.trial_activation import TRIAL_ACTIVATION_SCHEMA, TrialActivationStore
+
+    candidate_id = "candidate"
+    deadline = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    TrialActivationStore(tmp_path / "artifact_pipeline/trial-activations").save(
+        {
+            "schema": TRIAL_ACTIVATION_SCHEMA,
+            "candidate_ref": {"candidate_id": candidate_id},
+            "expires_at": deadline.isoformat(),
+        }
+    )
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    runtime = SimpleNamespace(candidate_id=candidate_id, release_digest=DIGEST)
+    wall_time = deadline.timestamp() - 1
+    resolutions = 0
+
+    def resolve(*_args):
+        nonlocal resolutions
+        resolutions += 1
+        if wall_time >= deadline.timestamp():
+            raise TrialRuntimeUnavailable("Trial has expired")
+        return runtime
+
+    monkeypatch.setattr(runtime_selection.time, "time", lambda: wall_time)
+    monkeypatch.setattr(runtime_selection, "_selected_trial_uncached", resolve)
+
+    assert runtime_selection.selected_trial(ctx, "desktop", "scenario", "screen") is runtime
+    assert runtime_selection.selected_trial(ctx, "desktop", "scenario", "screen") is runtime
+    assert resolutions == 1
+
+    wall_time = deadline.timestamp()
+    with pytest.raises(TrialRuntimeUnavailable, match="Trial has expired"):
+        runtime_selection.selected_trial(ctx, "desktop", "scenario", "screen")
+    assert resolutions == 2
 
 
 def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monkeypatch):
