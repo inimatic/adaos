@@ -68,6 +68,12 @@ def test_explicit_workspace_kind_is_not_overridden_by_legacy_suffix(monkeypatch,
     WebspaceRelationshipRegistry(sql).ensure("named", purpose=BUILDER_PROJECT_PREVIEW)
     legacy = workspace_index.ensure_workspace("named-dev")
     assert legacy.effective_kind == "dev"
+    with sql.connect() as con:
+        con.execute("UPDATE y_workspaces SET kind=NULL WHERE workspace_id=?", ("named-dev",))
+    version = workspace_index.workspace_catalog_version()
+    assert workspace_index.get_workspace_kind("named-dev") == "dev"
+    assert workspace_index.get_workspace_kind("missing") is None
+    assert workspace_index.workspace_catalog_version() == version
 
     explicit = workspace_index.set_workspace_manifest(
         "named-dev",
@@ -75,6 +81,7 @@ def test_explicit_workspace_kind_is_not_overridden_by_legacy_suffix(monkeypatch,
         source_mode="workspace",
     )
     assert explicit.effective_kind == "workspace"
+    assert workspace_index.get_workspace_kind("named-dev") == "workspace"
 
 
 def test_workspace_delete_removes_explicit_preview_relations(monkeypatch, tmp_path: Path) -> None:

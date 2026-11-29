@@ -580,7 +580,8 @@ class ApplicationStore:
         if value.application_id != application_id or value.release_digest != release_digest:
             raise ApplicationStoreError("ApplicationRelease path identity mismatch")
         with _VERIFIED_RELEASE_CACHE_LOCK:
-            _VERIFIED_RELEASE_CACHE[key] = (copy.deepcopy(value), len(content))
+            # The verified object stays private. Public readers copy only the fields they return.
+            _VERIFIED_RELEASE_CACHE[key] = (value, len(content))
             _VERIFIED_RELEASE_CACHE.move_to_end(key)
             while len(_VERIFIED_RELEASE_CACHE) > _VERIFIED_RELEASE_CACHE_LIMIT or sum(
                 item[1] for item in _VERIFIED_RELEASE_CACHE.values()

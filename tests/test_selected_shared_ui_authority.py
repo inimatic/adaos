@@ -69,11 +69,11 @@ def test_materialization_classifies_workspace_once_for_shared_ui(monkeypatch, tm
 
     workspace_reads = []
 
-    def get_workspace(webspace_id):
+    def get_workspace_kind(webspace_id):
         workspace_reads.append(webspace_id)
-        return SimpleNamespace(is_dev=False)
+        return "workspace"
 
-    monkeypatch.setattr(index, "get_workspace", get_workspace)
+    monkeypatch.setattr(index, "get_workspace_kind", get_workspace_kind)
     monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
         list_runtime_selections=lambda: (), list_installations=lambda: (),
     ))
