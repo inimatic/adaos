@@ -65,6 +65,9 @@ async def test_beta_allowance_is_scoped_to_a_verified_result_and_expires(tmp_pat
 
     async def publish(**kwargs):
         route = pending_actions._normalize_response_route(response_topic=kwargs.get("response_topic"), ctx=None)
+        from adaos.services.pending_action_inventory import validate_legacy_publication
+
+        validate_legacy_publication(kind=kwargs["kind"], response_topic=route["topic"], choices=kwargs["allowed_actions"])
         action_id = kwargs.pop("action_id")
         actions[action_id] = kwargs | {"id": action_id, "status": "pending", "response_route": route}
         return actions[action_id]

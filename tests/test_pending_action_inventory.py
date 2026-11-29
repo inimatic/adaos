@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ABI = ROOT / "src" / "adaos" / "abi"
 
 
-def test_inventory_covers_all_sixteen_roadmap_families_and_validates() -> None:
+def test_inventory_covers_all_seventeen_roadmap_families_and_validates() -> None:
     schema = json.loads(
         (ABI / "pending_action.producer_inventory.v1.schema.json").read_text(encoding="utf-8")
     )
@@ -29,7 +29,7 @@ def test_inventory_covers_all_sixteen_roadmap_families_and_validates() -> None:
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema).validate({key: value for key, value in inventory.items() if key != "digest"})
     assert {item["roadmap_id"] for item in inventory["families"]} == {
-        f"PA6-{index:02d}" for index in range(1, 17)
+        f"PA6-{index:02d}" for index in range(1, 18)
     }
     assert inventory["digest"].startswith("sha256:")
 
