@@ -64,8 +64,10 @@ async def test_beta_allowance_is_scoped_to_a_verified_result_and_expires(tmp_pat
     actions = {}
 
     async def publish(**kwargs):
-        actions[kwargs["action_id"]] = kwargs | {"status": "pending"}
-        return kwargs
+        route = pending_actions._normalize_response_route(response_topic=kwargs.get("response_topic"), ctx=None)
+        action_id = kwargs.pop("action_id")
+        actions[action_id] = kwargs | {"id": action_id, "status": "pending", "response_route": route}
+        return actions[action_id]
 
     monkeypatch.setattr(pending_actions, "publish_pending_action_async", publish)
     monkeypatch.setattr(pending_actions, "list_pending_actions", lambda **kwargs: {"by_id": actions})
