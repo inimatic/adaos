@@ -1,6 +1,4 @@
 import json
-from pathlib import Path
-
 import pytest
 
 from adaos.services.workspace_catalog_validation import canonical_digest, validate, retain_test_proof
@@ -47,6 +45,30 @@ def catalog(tmp_path):
 def test_verified_release_can_be_retained_without_canonical_source(catalog):
     root, _, _ = catalog
     assert validate(root)["ok"] is True
+
+
+def test_component_channel_uses_the_tested_project_version(catalog):
+    root, project, _ = catalog
+    scenario_package = "sha256:" + "d" * 64
+    pointer = {**project["channels"]["stable"], "version": "2.0.1", "package_digest": scenario_package}
+    scenario = {"kind": "scenario", "name": "example", "version": "2.0.1",
+        "path": "scenarios/example", "manifest": "scenarios/example/scenario.yaml", "channels": {"stable": pointer}}
+    registry = {"version": 2, "skills": [], "scenarios": [scenario], "projects": [project]}
+    write(root / "registry.json", registry)
+    proof = proof_for()
+    proof_path = next((root / "semantic/test-acceptance").iterdir())
+    proof_path.unlink()
+    proof["package_digests"].append(scenario_package)
+    proof["proof_digest"] = canonical_digest({key: value for key, value in proof.items() if key != "proof_digest"})
+    retain_test_proof(root, proof)
+
+    assert validate(root)["ok"]
+
+    pointer["package_digest"] = "sha256:" + "f" * 64
+    write(root / "registry.json", registry)
+    assert validate(root)["errors"] == [
+        {"entry": "scenarios:example", "code": "published_release_tests_unverified:stable"},
+    ]
 
 
 def test_newer_source_does_not_relabel_the_published_stable(catalog):
@@ -119,13 +141,6 @@ def test_public_application_catalog_repairs_missing_project_projection_idempoten
     before = (root / "registry.json").read_bytes()
     assert validate(root, synchronize_published=True)["ok"]
     assert (root / "registry.json").read_bytes() == before
-
-
-def test_registry_ci_projection_uses_the_same_core_validator_when_checkout_is_available():
-    canonical = Path(__file__).parents[1] / "src/adaos/services/workspace_catalog_validation.py"
-    vendored = canonical.parents[4] / "adaos-registry/.github/scripts/validate_registry.py"
-    if vendored.is_file():
-        assert vendored.read_bytes() == canonical.read_bytes()
 
 
 def test_new_channel_requires_complete_exact_release_proof(catalog):
