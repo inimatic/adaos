@@ -1,0 +1,4 @@
+{
+  "strict": {"initialDataBudgetMs": 5000, "firstUsefulBudgetMs": 15000},
+  "shared_local": {"initialDataBudgetMs": 15000, "firstUsefulBudgetMs": 30000}
+}

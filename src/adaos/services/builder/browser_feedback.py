@@ -61,6 +61,7 @@ _LOADED_OWNER_DIGEST = _file_digest(Path(__file__))
 def _verifier_snapshot(script_path: Path, *, loaded_owner: bool = False) -> dict[str, Any]:
     return {'python_owner': _LOADED_OWNER_DIGEST if loaded_owner else _file_digest(Path(__file__)),
             'registered_profiles': _file_digest(Path(__file__).with_name('journey_profiles.py')),
+            'performance_profiles': _file_digest(Path(__file__).resolve().parents[2] / 'abi/browser-performance-profiles.v1.json'),
             'failure_normalizer': _file_digest(Path(__file__).with_name('browser_failure_analysis.py')),
             'constraint_analyzer': _file_digest(Path(__file__).with_name('failure_analysis.py')),
             'browser_runner': _file_digest(script_path),

@@ -609,6 +609,16 @@ def decide_trial(
     candidate_id, candidate_digest = _candidate_identity(state)
     if expected_candidate_id is not None and (candidate_id, candidate_digest) != (expected_candidate_id, expected_candidate_digest):
         raise ValueError("The reviewed Candidate changed; reopen its changelog")
+    evidence_refs: list[str] = []
+    if accepted and _mapping(state.get("delivery")).get("status") == "trial":
+        from adaos.services.applications.journey_observation import SITE_STUDIO, site_studio_beta_evidence
+
+        if object_type in {"project", "scenario"} and object_id == SITE_STUDIO:
+            from adaos.sdk.core._ctx import require_ctx
+
+            state_dir = Path(require_ctx("sdk.builder.lifecycle").paths.state_dir())
+            release_digest = str(_mapping(state.get("delivery")).get("release_digest") or "")
+            evidence_refs.append(site_studio_beta_evidence(state_dir, candidate_id, release_digest))
     try:
         decided = projects.decide_candidate(
             candidate_id,
@@ -620,6 +630,7 @@ def decide_trial(
                     if accepted
                     else "changes_requested",
                     "idempotency_key": idempotency_key,
+                    "evidence_refs": evidence_refs,
                 }
             ],
         )
@@ -686,6 +697,7 @@ def decide_trial(
             "candidate_id": candidate_id,
             "candidate_digest": candidate_digest,
             "observations": _mapping(decided.get("candidate")).get("trials") or [],
+            "evidence_refs": evidence_refs,
             "run_id": f"candidate:{candidate_id}:decision",
             "idempotency_key": idempotency_key,
         },
