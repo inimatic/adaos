@@ -121,6 +121,7 @@ def test_webspace_cache_owner_clears_desktop_scenario_discovery() -> None:
     caches.put_desktop_scenarios(
         cache_key,
         1.0,
+        31.0,
         (("C:/workspace/scenarios/alpha", 1, 0),),
         [("alpha", "Alpha")],
     )
