@@ -5913,12 +5913,12 @@ class WebspaceScenarioRuntime:
             self._last_resolver_debug = resolver_debug
             return cached
 
-        # Scenario and active-skill resolution is invariant across webspaces.
-        # Keep webspace customization as a small overlay so two DEV previews of
-        # the same generated scenario do not repeat the expensive merge.
-        shared_core_eligible = not any(
+        # A Trial is selected per Webspace, even when the catalog contains no
+        # Trial launchers. Its selected release must reach the resolver intact.
+        has_trial_selection = inputs.scenario_source == "application_trial" or bool(inputs.metadata.get("trial_apps"))
+        shared_core_eligible = not has_trial_selection and not any(
             bool(value) for value in _coerce_dict(inputs.live_state or {}).values()
-        ) and not inputs.metadata.get("trial_apps")
+        )
         if shared_core_eligible:
             core_inputs = replace(
                 inputs,
@@ -5939,7 +5939,7 @@ class WebspaceScenarioRuntime:
         else:
             resolved = self._resolve_webspace_uncached(inputs)
             resolver_debug["core_cache_hit"] = False
-            resolver_debug["core_cache_bypass"] = "runtime_selection" if inputs.metadata.get("trial_apps") else "live_state"
+            resolver_debug["core_cache_bypass"] = "runtime_selection" if has_trial_selection else "live_state"
 
         _remember_resolved_outputs(resolver_fingerprint, resolved)
         resolver_debug["resolved_page"] = _debug_page_signature_from_application(resolved.application)
