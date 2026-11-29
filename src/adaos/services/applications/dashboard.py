@@ -230,13 +230,13 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                     capability="applications.publish", reason="ExactAcceptedPublicationDigestRequired",
                     tool="applications.development.publish_to_registry", arguments={"release_digest": digest})
 
-    # Availability is public once the exact immutable artifact is published.
-    # Keep the runtime/data source in lifecycle; do not duplicate its version
-    # merely because a local installation still references that artifact.
+    # Prefer public availability for a shared artifact. A selected local Trial
+    # still owns its separate lifecycle commands and data adoption.
     public_digests = {row["release_digest"] for row in positions
                       if row["scope"] == "public" and row.get("release_digest")}
     positions = [row for row in positions if row["scope"] == "public"
-                 or row.get("release_digest") not in public_digests]
+                 or row.get("release_digest") not in public_digests
+                 or (row["id"] == "private_beta" and row["active"] and runtime.get("source") == "local_trial")]
     active_id = None
     preferred = "private_beta" if selected_beta else (
         "private_stable" if publisher and selected == stable_digest else
