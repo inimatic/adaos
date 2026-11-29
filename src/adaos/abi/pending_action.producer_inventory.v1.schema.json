@@ -10,8 +10,8 @@
     "observed_at": { "type": "string", "format": "date" },
     "families": {
       "type": "array",
-      "minItems": 16,
-      "maxItems": 16,
+      "minItems": 17,
+      "maxItems": 17,
       "items": { "$ref": "#/$defs/family" }
     }
   },
@@ -33,7 +33,7 @@
         "consumer", "responder_admission", "delivery", "outcome", "status", "gaps"
       ],
       "properties": {
-        "roadmap_id": { "type": "string", "pattern": "^PA6-(0[1-9]|1[0-6])$" },
+        "roadmap_id": { "type": "string", "pattern": "^PA6-(0[1-9]|1[0-7])$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 160 },
         "kind": { "type": ["string", "null"], "maxLength": 200 },
         "publisher": { "$ref": "#/$defs/source" },
