@@ -1362,9 +1362,15 @@ class ApplicationAccessManagementService:
         personalization: Mapping[str, Any] | None = None,
         *,
         activity_limit: int = 50,
+        sections: Iterable[str] | None = None,
     ) -> dict[str, Any]:
-        grants = self.store.list_application_access_grants()
-        permission_usage = self._permission_usage(grants)
+        requested = frozenset(sections) if sections is not None else None
+        grant_sections = {"people", "guests", "children", "subjects", "sessions", "application_access", "permissions"}
+        grants = (
+            self.store.list_application_access_grants()
+            if requested is None or not requested.isdisjoint(grant_sections)
+            else ()
+        )
         people: dict[str, dict[str, Any]] = {}
         for grant in grants:
             item = people.setdefault(
@@ -1500,16 +1506,12 @@ class ApplicationAccessManagementService:
                 or subject_ref.partition(":")[2]
                 or subject_ref
             )
-        audit_limit = max(1, min(int(activity_limit), 200))
-        activity_values = self.store.list_application_access_audit(
-            limit=audit_limit + 1
-        )
         person_values = sorted(
             (_person_projection(item) for item in people.values()),
             key=lambda item: item["subject_ref"],
         )
         pending_guests = [_person_projection(item) for item in pending_guests]
-        return {
+        result = {
             "schema": "adaos.users_access.surface.v1",
             "people": [item for item in person_values if item["kind"] == "user"],
             "guests": [
@@ -1521,12 +1523,6 @@ class ApplicationAccessManagementService:
             "devices": devices,
             "sessions": sessions,
             "application_access": [item.to_dict() for item in grants],
-            "permissions": permission_usage,
-            "activity": list(activity_values[:audit_limit]),
-            "activity_page": {
-                "limit": audit_limit,
-                "has_more": len(activity_values) > audit_limit,
-            },
             "diagnostics": {
                 "content_redacted": True,
                 "source": "personalization_metadata_and_application_access",
@@ -1542,6 +1538,19 @@ class ApplicationAccessManagementService:
                 ],
             },
         }
+        if requested is None or "permissions" in requested:
+            result["permissions"] = self._permission_usage(grants)
+        if requested is None or not requested.isdisjoint({"activity", "activity_page"}):
+            audit_limit = max(1, min(int(activity_limit), 200))
+            activity_values = self.store.list_application_access_audit(limit=audit_limit + 1)
+            result["activity"] = list(activity_values[:audit_limit])
+            result["activity_page"] = {
+                "limit": audit_limit,
+                "has_more": len(activity_values) > audit_limit,
+            }
+        if requested is None:
+            return result
+        return {key: value for key, value in result.items() if key in requested or key in {"schema", "diagnostics"}}
 
     def _permission_usage(self, grants: Sequence[Any]) -> list[dict[str, Any]]:
         """Project current Application permission declarations by permission id."""

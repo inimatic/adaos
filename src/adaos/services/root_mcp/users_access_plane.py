@@ -723,8 +723,9 @@ def _handle_summary(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, An
     directory = service.admin_summary(
         actor=_actor(arguments),
         audit_limit=audit_limit,
+        include_audit="audit" in requested,
     )
-    surface = applications_sdk.get_users_access_surface(directory)
+    surface = applications_sdk.get_users_access_surface(directory, sections=requested)
 
     def compact_people(items: Any) -> list[dict[str, Any]]:
         if detail != "compact" or not isinstance(items, list):

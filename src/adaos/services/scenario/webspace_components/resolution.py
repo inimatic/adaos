@@ -272,18 +272,20 @@ def _merge_trial_and_ambient_skill_decls(
     return merged
 
 
-def _selected_ui_trial(ctx, webspace_id, kind, component_id):
+def _selected_ui_trial(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
     """UI follows this host's exact channel, never another host's legacy Trial."""
     from adaos.services.applications.runtime_selection import selected_application, selected_trial_exact
-    authority = selected_application(ctx, webspace_id, kind, component_id, installed_compatibility=False)
+    authority = selected_application(ctx, webspace_id, kind, component_id,
+        installed_compatibility=False, workspace_is_dev=workspace_is_dev)
     if authority is None or authority.runtime_root_ref == "workspace":
         return None
     return selected_trial_exact(ctx, webspace_id, authority.application_id,
-        authority.release_digest, kind, component_id)
+        authority.release_digest, kind, component_id, workspace_classified=workspace_is_dev is not None)
 
 
 def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, declarations,
-                                 *, required_skills: set[str] | None = None):
+                                 *, required_skills: set[str] | None = None,
+                                 workspace_is_dev: bool | None = None):
     """Read shared UI from the host-selected immutable provider, without starting it."""
     if str(source_mode).strip().lower() == "dev":
         return declarations
@@ -299,7 +301,8 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
         from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 
         try:
-            provider = _selected_ui_trial(runtime.ctx, webspace_id, "skill", skill)
+            provider = _selected_ui_trial(runtime.ctx, webspace_id, "skill", skill,
+                workspace_is_dev=workspace_is_dev)
             if provider is None:
                 result.append(declaration)
                 continue
@@ -339,6 +342,7 @@ class WebspaceResolutionService:
         """Collect filesystem-backed Application inputs outside the owner loop."""
 
         from adaos.services.applications.runtime_selection import (
+            application_workspace_is_dev,
             trial_launcher_entries,
             trial_launcher_icon_resources,
         )
@@ -352,7 +356,11 @@ class WebspaceResolutionService:
         effective_identity = dict(materialization_identity or {})
         scenario_content: dict[str, Any] | None = None
         verified_scenario_root = None
-        trial = _selected_ui_trial(runtime.ctx, webspace_id, "scenario", scenario_id)
+        # The workspace read normalizes the UI overlay. Share this classification
+        # across the scenario and its providers within this materialization.
+        workspace_is_dev = application_workspace_is_dev(runtime.ctx, webspace_id)
+        trial = _selected_ui_trial(runtime.ctx, webspace_id, "scenario", scenario_id,
+            workspace_is_dev=workspace_is_dev)
         if trial is not None:
             verified_scenario_root = trial.verified_source(trial.component("scenario", scenario_id))
             scenario_content = json.loads(
@@ -383,7 +391,8 @@ class WebspaceResolutionService:
             from adaos.services.applications.store import ApplicationStore
 
             authority = selected_application(
-                runtime.ctx, webspace_id, "scenario", scenario_id, installed_compatibility=False,
+                runtime.ctx, webspace_id, "scenario", scenario_id,
+                installed_compatibility=False, workspace_is_dev=workspace_is_dev,
             )
             if authority is not None:
                 store = ApplicationStore(Path(runtime.ctx.paths.state_dir()))
@@ -394,7 +403,7 @@ class WebspaceResolutionService:
                 }
         effective_decls = _selected_shared_skill_decls(
             runtime, operations, webspace_id, source_mode, effective_decls,
-            required_skills=required_skills,
+            required_skills=required_skills, workspace_is_dev=workspace_is_dev,
         )
         effective_fingerprint = operations.fingerprint_json_like(effective_decls)
         source_timings["shared_ui"] = round((time.perf_counter() - stage_started) * 1000, 3)

@@ -17,7 +17,7 @@ def scoped_provider(monkeypatch, resolve):
     monkeypatch.setattr(runtime_selection, "presentation_metadata", lambda *_, **__: None)
     monkeypatch.setattr(runtime_selection, "selected_application", lambda ctx, host, kind, name, **kwargs:
         SimpleNamespace(application_id=name, release_digest="selected-release", runtime_root_ref="trial:selected"))
-    monkeypatch.setattr(runtime_selection, "selected_trial_exact", lambda ctx, host, app, digest, kind, name:
+    monkeypatch.setattr(runtime_selection, "selected_trial_exact", lambda ctx, host, app, digest, kind, name, **kwargs:
         resolve(ctx, host, kind, name))
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_:
         pytest.fail("UI cannot use an unqualified/global Trial"))
@@ -62,6 +62,36 @@ def test_dev_ui_never_uses_production_shared_selection(monkeypatch):
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *args: pytest.fail("DEV cannot use production authority"))
     declarations = [{"skill": "provider", "ui_owner": "shared"}]
     assert _selected_shared_skill_decls(object(), object(), "desktop-dev", "dev", declarations) is declarations
+
+
+def test_materialization_classifies_workspace_once_for_shared_ui(monkeypatch, tmp_path):
+    from adaos.services.workspaces import index
+
+    workspace_reads = []
+
+    def get_workspace(webspace_id):
+        workspace_reads.append(webspace_id)
+        return SimpleNamespace(is_dev=False)
+
+    monkeypatch.setattr(index, "get_workspace", get_workspace)
+    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
+        list_runtime_selections=lambda: (), list_installations=lambda: (),
+    ))
+    monkeypatch.setattr(runtime_selection, "presentation_metadata", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime_selection, "trial_launcher_entries", lambda *_args: [])
+    monkeypatch.setattr(runtime_selection, "trial_launcher_icon_resources", lambda *_args: {})
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    operations = SimpleNamespace(local_node_id=lambda: "local", fingerprint_json_like=json.dumps,
+        scenario_materialization_contract=lambda *_args, **_kwargs: {})
+    declarations = [{"skill": name, "ui_owner": "shared"} for name in ("first", "second", "third")]
+
+    result, _, _ = WebspaceResolutionService().prepare_external_inputs(
+        SimpleNamespace(ctx=ctx), operations, "desktop", "chat", source_mode="workspace",
+        skill_decls=declarations, skill_decls_fingerprint="workspace",
+    )
+
+    assert result == declarations
+    assert workspace_reads == ["desktop"]
 
 
 def test_scenario_navigation_preserves_admission_failure_without_workspace_fallback(monkeypatch):

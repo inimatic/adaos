@@ -616,6 +616,28 @@ def test_runtime_context_resolves_shared_skill_dependency(
     assert resolved["installation_revision"] == 1
 
 
+def test_users_access_people_does_not_compute_permissions_or_read_activity(tmp_path, monkeypatch) -> None:
+    applications, management, _ = _services(tmp_path)
+    directory = {
+        "users": [{"user_id": "sasha"}, {"user_id": "olga"}],
+        "memberships": [{"subject": {"kind": "user", "id": "sasha"}, "role": "child"}],
+        "invites": [{"invite_id": "guest-link-1", "kind": "guest_join_link", "status": "pending"}],
+    }
+    sections = {"people", "guests", "children"}
+    full = management.users_access(directory)
+    assert all(full[section] for section in sections)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("People projection read an unrelated permission or activity source")
+
+    monkeypatch.setattr(management, "_permission_usage", unexpected)
+    monkeypatch.setattr(applications.store, "list_application_access_audit", unexpected)
+
+    people = management.users_access(directory, sections=sections)
+
+    assert people == {key: full[key] for key in sections | {"schema", "diagnostics"}}
+
+
 def test_applications_and_users_access_share_grants_roles_and_redacted_accounts(
     tmp_path: Path,
 ) -> None:

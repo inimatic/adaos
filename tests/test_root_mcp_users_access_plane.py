@@ -50,8 +50,8 @@ class _Service:
         self.store = _Store()
         self.calls: list[tuple] = []
 
-    def admin_summary(self, *, actor, audit_limit: int) -> dict:
-        self.calls.append(("summary", actor.ref(), audit_limit))
+    def admin_summary(self, *, actor, audit_limit: int, include_audit: bool = True) -> dict:
+        self.calls.append(("summary", actor.ref(), audit_limit, include_audit))
         return {
             "users": [{"user_id": "owner", "subject": {"kind": "user", "id": "owner"}}],
             "profiles": [{"user_id": "owner", "display_name": "Owner"}],
@@ -234,7 +234,7 @@ def service(monkeypatch: pytest.MonkeyPatch) -> _Service:
     monkeypatch.setattr(
         plane.applications_sdk,
         "get_users_access_surface",
-        lambda directory: {
+        lambda directory, *, sections: {
             "schema": "adaos.users_access.surface.v1",
             "people": directory["users"],
         },
@@ -303,7 +303,7 @@ def test_summary_combines_personalization_and_application_access(
     )
     assert result["users_access"]["people"][0]["user_id"] == "owner"
     assert result["administration"]["invites"] == []
-    assert service.calls == [("summary", "user:owner", 20)]
+    assert service.calls == [("summary", "user:owner", 20, True)]
 
 
 def test_audit_projection_resolves_skill_to_installed_applications(monkeypatch) -> None:
@@ -388,7 +388,7 @@ def test_summary_projects_requested_compact_sections(
     monkeypatch.setattr(
         plane.applications_sdk,
         "get_users_access_surface",
-        lambda directory: {
+        lambda directory, *, sections: {
             "schema": "adaos.users_access.surface.v1",
             "people": [
                 {
@@ -427,6 +427,7 @@ def test_summary_projects_requested_compact_sections(
     )
 
     assert set(result["users_access"]) == {"schema", "people", "diagnostics"}
+    assert service.calls == [("summary", "user:owner", 50, False)]
     assert result["users_access"]["people"] == [
         {
             "subject_ref": "user:owner",

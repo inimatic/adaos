@@ -19,7 +19,7 @@ from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialR
 _SELECTED_TRIAL_CACHE_LOCK = threading.Lock()
 _SELECTED_TRIAL_CACHE: dict[
     tuple[object, ...],
-    tuple[tuple[tuple[str, int, int], ...], NativeTrialRuntime | None],
+    tuple[tuple[tuple[str, int, int], ...], NativeTrialRuntime | None, float | None],
 ] = {}
 _SELECTED_TRIAL_CACHE_MAX = 128
 _TRIAL_SELECTION_FINGERPRINT_TTL_SECONDS = 1.0
@@ -164,32 +164,38 @@ def selection_snapshot(ctx: AgentContext, webspace_id: str) -> list[dict]:
     return [item.to_dict() for item in store.list_runtime_selections() if item.webspace_id == webspace_id]
 
 
+def application_workspace_is_dev(ctx: AgentContext, webspace_id: str) -> bool | None:
+    """Read the host classification once for a batch of Application lookups."""
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.workspaces.index import get_workspace
+
+    target_webspace = str(webspace_id or "").strip()
+    if not target_webspace:
+        return False
+    try:
+        with use_ctx(ctx):
+            workspace = get_workspace(target_webspace)
+    except (AttributeError, RuntimeError):
+        # Bounded recovery and materialization tests may have no SQL catalog.
+        return None
+    return workspace is not None and workspace.is_dev
+
+
 def selected_application(
     ctx: AgentContext,
     webspace_id: str,
     kind: str,
     component_id: str,
     *, installed_compatibility: bool = True,
+    workspace_is_dev: bool | None = None,
 ):
     """Resolve one selected Application which delivers a materialized component."""
 
     target_webspace = str(webspace_id or "").strip()
-    if target_webspace:
-        from adaos.services.agent_context import use_ctx
-        from adaos.services.workspaces.index import get_workspace
-
-        try:
-            with use_ctx(ctx):
-                workspace = get_workspace(target_webspace)
-        except (AttributeError, RuntimeError):
-            # Runtime component resolution is also used by bounded recovery and
-            # materialization tests whose context deliberately has no SQL
-            # catalog. Missing workspace classification must not make stable
-            # Application authority unreadable; an explicitly classified DEV
-            # workspace still fails closed below.
-            workspace = None
-        if workspace is not None and workspace.is_dev:
-            return None
+    if workspace_is_dev is None:
+        workspace_is_dev = application_workspace_is_dev(ctx, target_webspace)
+    if workspace_is_dev:
+        return None
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
     cache_key = (
         id(ctx),
@@ -395,12 +401,15 @@ def selected_trial(ctx: AgentContext, webspace_id: str, kind: str, component_id:
             fingerprint = _trial_selection_fingerprint(state_dir)
             _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (now, fingerprint)
         cached = _SELECTED_TRIAL_CACHE.get(cache_key)
-        if cached is not None and cached[0] == fingerprint:
-            return cached[1]
+        if cached is not None:
+            cached_fingerprint, runtime, expires_at = cached
+            if cached_fingerprint == fingerprint and (expires_at is None or time.time() < expires_at):
+                return runtime
         resolved = _selected_trial_uncached(ctx, webspace_id, kind, component_id)
-        if len(_SELECTED_TRIAL_CACHE) >= _SELECTED_TRIAL_CACHE_MAX:
+        expires_at = _trial_expiry_timestamp(state_dir, resolved)
+        if cache_key not in _SELECTED_TRIAL_CACHE and len(_SELECTED_TRIAL_CACHE) >= _SELECTED_TRIAL_CACHE_MAX:
             _SELECTED_TRIAL_CACHE.pop(next(iter(_SELECTED_TRIAL_CACHE)))
-        _SELECTED_TRIAL_CACHE[cache_key] = (fingerprint, resolved)
+        _SELECTED_TRIAL_CACHE[cache_key] = (fingerprint, resolved, expires_at)
         # Start the short collapse window after the expensive cold resolution,
         # so callers waiting on the single-flight lock reuse the same result.
         _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (time.monotonic(), fingerprint)
@@ -509,7 +518,7 @@ def selected_trial_exact(
             target_release,
             resolved,
         )
-        expires_at = _exact_trial_expiry_timestamp(state_dir, resolved)
+        expires_at = _trial_expiry_timestamp(state_dir, resolved)
         with _EXACT_TRIAL_CACHE_LOCK:
             if cache_key not in _EXACT_TRIAL_CACHE and len(_EXACT_TRIAL_CACHE) >= _SELECTED_TRIAL_CACHE_MAX:
                 retired_key = next(iter(_EXACT_TRIAL_CACHE))
@@ -651,7 +660,7 @@ def _exact_trial_selection_fingerprint(
     return tuple(rows)
 
 
-def _exact_trial_expiry_timestamp(
+def _trial_expiry_timestamp(
     state_dir: Path,
     runtime: NativeTrialRuntime | None,
 ) -> float | None:
