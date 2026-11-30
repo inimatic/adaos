@@ -378,14 +378,20 @@ def test_retention_removes_only_terminal_promoted_trial_workspace(
     now = time.time()
     for path in (trial, trial_state, activation_path, promotion_path):
         _old(path, now=now)
+
+    def unavailable_package_projection():
+        raise RuntimeError("protected package metadata is unavailable")
+
     retention = ArtifactPipelineRetentionManager(
         state_root=state_root,
         workspace_root=workspace_root,
         policy=_policy(),
+        protected_digests_provider=unavailable_package_projection,
     )
 
-    plan = retention.run(dry_run=True, now=now)
+    plan = retention.run(dry_run=True, now=now, trials_only=True)
 
+    assert plan["scope"] == "trials"
     terminal_targets = {
         item["path"]
         for item in plan["actions"]
@@ -393,7 +399,7 @@ def test_retention_removes_only_terminal_promoted_trial_workspace(
     }
     assert terminal_targets == {str(trial.resolve()), str(trial_state.resolve())}
 
-    retention.run(dry_run=False, now=now)
+    retention.run(dry_run=False, now=now, trials_only=True)
     assert not trial.exists()
     assert not trial_state.exists()
 

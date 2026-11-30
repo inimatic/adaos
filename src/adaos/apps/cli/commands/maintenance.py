@@ -388,11 +388,16 @@ def artifact_retention_cmd(
         "--apply",
         help="Apply the exact conservative cleanup plan; otherwise only report it.",
     ),
+    trials_only: bool = typer.Option(
+        False,
+        "--trials-only",
+        help="Collect derived Trial copies with terminal or supersession evidence.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
-    """Plan or explicitly apply artifact staging/package retention."""
+    """Plan or explicitly apply artifact and Trial retention."""
 
-    payload = run_artifact_retention(get_ctx(), dry_run=not apply)
+    payload = run_artifact_retention(get_ctx(), dry_run=not apply, trials_only=trials_only)
     _emit(payload, json_output=json_output)
 
 
