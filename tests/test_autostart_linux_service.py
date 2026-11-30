@@ -30,6 +30,7 @@ def test_linux_autostart_service_restarts_after_clean_exit(monkeypatch, tmp_path
     monkeypatch.setattr(autostart, "_is_windows", lambda: False)
     monkeypatch.setattr(autostart, "_is_linux", lambda: True)
     monkeypatch.setattr(autostart, "_is_macos", lambda: False)
+    monkeypatch.setattr(autostart, "_linux_is_root", lambda: False)
     monkeypatch.setattr(autostart, "_home", lambda: home)
     monkeypatch.setattr(autostart, "shutil_which", lambda cmd: None)
     monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda ctx, token=None: None)

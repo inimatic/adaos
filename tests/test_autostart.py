@@ -10,6 +10,13 @@ from adaos.apps.autostart_runner import _slot_launch_spec
 from adaos.services.autostart import default_spec, disable, enable, status
 
 
+@pytest.fixture(autouse=True)
+def _local_cli_shim(monkeypatch, tmp_path: Path) -> None:
+    from adaos.services import autostart
+
+    monkeypatch.setattr(autostart, "_linux_cli_shim_path", lambda: tmp_path / "bin" / "adaos")
+
+
 @pytest.mark.parametrize(
     "argv,managed,child,same_base,expected",
     [
@@ -603,6 +610,7 @@ def test_linux_status_without_user_bus_uses_service_file(monkeypatch, tmp_path: 
     monkeypatch.setattr(autostart, "_is_windows", lambda: False)
     monkeypatch.setattr(autostart, "_is_macos", lambda: False)
     monkeypatch.setattr(autostart, "_is_linux", lambda: True)
+    monkeypatch.setattr(autostart, "_linux_is_root", lambda: False)
     monkeypatch.setattr(autostart, "_home", lambda: tmp_path)
     monkeypatch.setattr(autostart, "shutil_which", lambda cmd: "/bin/systemctl" if cmd == "systemctl" else None)
     monkeypatch.setattr(autostart, "_linux_user_bus_path", lambda: None)
@@ -1011,6 +1019,7 @@ def test_linux_enable_system_can_create_user(monkeypatch, tmp_path: Path) -> Non
     monkeypatch.setattr(autostart, "_linux_has_systemd_pid1", lambda: True)
     monkeypatch.setattr(autostart, "_linux_is_root", lambda: True)
     monkeypatch.setattr(autostart, "_linux_service_path_system", lambda: (tmp_path / "etc" / "systemd" / "system" / "adaos.service").resolve())
+    monkeypatch.setattr(autostart, "_linux_paths_safe_for_run_as", lambda *args, **kwargs: (True, ""))
 
     created: list[str] = []
     monkeypatch.setattr(autostart, "_linux_user_exists", lambda u: False)
