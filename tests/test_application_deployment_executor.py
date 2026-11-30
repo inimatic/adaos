@@ -889,6 +889,129 @@ def test_local_reviewed_update_commits_lock_before_managed_runtime_hook(tmp_path
     assert hooks.calls == ["1.0.0", "1.1.0"]
 
 
+def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub(tmp_path):
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+
+    from adaos.domain.application import Application, ApplicationRelease
+    from adaos.services.applications import ApplicationService, ApplicationStore
+    from adaos.services.applications.dashboard import project_application_dashboard
+    from adaos.services.applications.lifecycle import workspace_release_kind
+    from adaos.services.applications.release_links import ApplicationReleaseLinks
+    from adaos.services.project_deployment.default_runtime import CachedReleaseProvider
+
+    publisher_state, guest_state = tmp_path / "publisher", tmp_path / "guest"
+    publisher_executor, _, plans, _ = _local_guarded_executor(publisher_state)
+    guest = ApplicationService(ApplicationStore(guest_state))
+    publisher = ApplicationService(ApplicationStore(publisher_state))
+    app = publisher.register(Application(application_id="private-release-example", legacy_project_id="app",
+        publisher_ref="subnet:publisher", slug="release-example", display={"title": "Private Release"},
+        visibility="private", entrypoints=({"entrypoint_id": "main", "presentation_ref": "skill:worker"},),
+        publisher={"publisher_ref": "subnet:publisher", "display_name": "Publisher", "subnet_short_ref": "publisher",
+                   "release_key_ref": "subnet-key:release", "release_key_fingerprint": "sha256:" + "a" * 64,
+                   "home_zone": "zone-a", "trust_relation": "local"}))
+    for stage, plan in zip(("beta", "stable"), plans, strict=True):
+        publisher.register_release(ApplicationRelease(app.application_id, app.publisher_ref, plan.release,
+            "accepted-" + stage, ({"status": "accepted"},), ("sha256:" + "b" * 64,)))
+
+    class Root:
+        verify = True
+        cert = None
+
+        def __init__(self):
+            self.client = self
+            self.entries = {}
+
+        def issue_application_release_link(self, link_id, *, archive, **values):
+            entry = (archive, values)
+            assert self.entries.setdefault(link_id, entry) == entry
+            return {"ok": True, "link_id": link_id, "zone": "zone-a"}
+
+        def redeem_application_release_link(self, link_id, *, token, **_):
+            archive, values = self.entries[link_id]
+            assert values["token_hash"] == "sha256:" + hashlib.sha256(token.encode()).hexdigest()
+            return archive
+
+    root = Root()
+    issuer = ApplicationReleaseLinks(publisher, state_dir=publisher_state, release_provider=SimpleNamespace(
+        get_release=publisher_executor.runtime.releases.get_release,
+        fetch_package=lambda package: publisher_executor.package_store.read(package.digest)), root=root, source_branch="main")
+    receiver = ApplicationReleaseLinks(guest, state_dir=guest_state, release_provider=None, root=root, source_branch="main")
+    # Reuse the production Workspace adapter on the clean Hub. This hook
+    # represents a ready service, and verifies the files installed there.
+    class GuestHooks:
+        version = None
+
+        def activate(self, **value):
+            self.version = value["version"]
+            return {"activated": True}
+
+        def health(self, **value):
+            return {"ready": self.version == value["version"]}
+
+    from adaos.services.project_deployment import LocalComponentDeploymentAdapter
+
+    guest_hooks = GuestHooks()
+    workspace = guest_state / "workspace"
+    adapter = LocalComponentDeploymentAdapter(local_node_id="node-local",
+        workspace_root=workspace, state_root=guest_state, package_store=receiver.packages,
+        fetch_package=lambda package: receiver.packages.read(package.digest), hooks=guest_hooks)
+    runtime = ProjectDeploymentRuntime(store=ProjectDeploymentStore(state_dir=guest_state),
+        releases=CachedReleaseProvider(receiver.releases, package_store=receiver.packages),
+        inventory=Inventory(), adapter=adapter, local_node_id="node-local")
+    guest.executor = ApplicationDeploymentExecutor(runtime=runtime, state_dir=guest_state, workspace_root=workspace)
+    assert guest.store.list_applications() == ()
+    now = datetime.now(timezone.utc)
+    data = guest.executor.snapshots.data_root / app.application_id / "example.json"
+    for stage, plan in zip(("beta", "stable"), plans, strict=True):
+        digest = plan.release.release_digest
+        if stage == "stable":
+            publisher.store.set_channel(app.application_id, "stable", digest,
+                                        expected_release_digest=plans[0].release.release_digest)
+        lifecycle = {"runtime": {"source": "local_trial", "release_digest": digest, "admission": "admitted"},
+                     "candidate": {"candidate_id": "accepted-" + stage, "release_digest": digest, "accepted": True}}
+        invitation = dict(stage=stage, release_digest=digest, expected_revision=app.revision,
+            publisher_ref="subnet:publisher", recipient_ref="subnet:guest", expires_at=(now + timedelta(days=1)).isoformat(),
+            idempotency_key="share-" + stage, lifecycle=lifecycle, verify_beta=lambda candidate: candidate == "accepted-beta")
+        issued = issuer.issue(app.application_id, **invitation)
+        assert issuer.issue(app.application_id, **invitation) == issued
+        review = receiver.plan_install(issued["link"], actor_ref="user:guest", subnet_ref="subnet:guest")
+        operation = review["operation"]
+        assert review["release_digest"] == digest and review["stage"] == stage
+        assert guest.store.get_application(app.application_id).visibility == "link"
+        assert guest.store.get_application(app.application_id).publisher["trust_relation"] == "unverified"
+        assert not guest.store.get_channels(app.application_id)["channels"]
+        assert publisher.store.get_application(app.application_id).visibility == "private"
+        assert receiver.plan_install(issued["link"], actor_ref="user:guest", subnet_ref="subnet:guest")["operation"] == operation
+        applied = guest.apply_operation(operation["operation_id"], plan_digest=operation["plan_digest"],
+            idempotency_key=operation["idempotency_key"], actor_ref="user:guest", subnet_ref="subnet:guest", capability="applications.apply")
+        assert applied.status == "succeeded", applied
+        assert guest.store.get_installation(app.application_id).installed_release_digest == digest
+        assert guest_hooks.version == plan.release.version
+        assert receiver.plan_install(issued["link"], actor_ref="user:guest", subnet_ref="subnet:guest")["status"] == "already_installed"
+        kind = workspace_release_kind(guest.store, app.application_id, digest)
+        assert kind == ("prerelease" if stage == "beta" else "stable")
+        dashboard = project_application_dashboard({
+            "application": guest.store.get_application(app.application_id).to_dict(),
+            "installed_release": guest.store.get_release(app.application_id, digest).to_dict(),
+            "lifecycle": {"runtime": {"release_digest": digest, "source": "stable_installation",
+                                     "admission_kind": "installed_prerelease" if stage == "beta" else "stable"}},
+        }, local_subnet_ref="subnet:guest")
+        assert dashboard["active_position_id"] == f"private_{stage}"
+        if stage == "beta":
+            data.parent.mkdir(parents=True, exist_ok=True)
+            data.write_text('{"guest": "retained"}', encoding="utf-8")
+            publisher.store.set_channel(app.application_id, "stable", digest, expected_release_digest=None)
+            stable_invitation = issuer.issue(app.application_id, **{**invitation, "stage": "stable",
+                "idempotency_key": "share-same-digest-as-stable"})
+            stable_review = receiver.plan_install(stable_invitation["link"], actor_ref="user:guest", subnet_ref="subnet:guest")
+            assert stable_review["status"] == "already_installed" and stable_review["stage"] == "stable"
+            assert guest.store.get_installation(app.application_id).revision == 1
+            receiver.plan_install(issued["link"], actor_ref="user:guest", subnet_ref="subnet:guest")
+            assert workspace_release_kind(guest.store, app.application_id, digest) == "stable"
+    assert data.read_text(encoding="utf-8") == '{"guest": "retained"}'
+
+
 def test_local_health_failure_restores_lock_source_runtime_and_data(tmp_path):
     from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
     executor, hooks, plans, plan = _local_guarded_executor(tmp_path)

@@ -7,7 +7,7 @@ def dashboard_schema():
         "eligible": {"type": "boolean"}, "reason": nullable_text,
         "required_capability": nullable_text, "requires_authorization": {"type": "boolean"},
         "requires_review": {"type": "boolean"}, "mode": {"enum": ["open", "switch_and_open", "navigate"]},
-        "tool_id": nullable_text, "arguments": {"type": "object"}},
+        "tool_id": nullable_text, "host_target": nullable_text, "arguments": {"type": "object"}},
         "required": ["eligible"], "additionalProperties": True}
     def bound(tool, properties, required):
         return {'allOf': [action, {'if': {'properties': {'eligible': {'const': True}}, 'required': ['eligible']},
@@ -50,6 +50,13 @@ def dashboard_schema():
     actions['publish_beta'] = bound('applications.development.publish_prerelease',
         {'candidate_id': nullable_text, 'expected_prerelease_digest': nullable_text},
         ['candidate_id', 'expected_prerelease_digest'])
+    actions['share_release'] = bound('applications.release_links.issue', {
+        'application_id': {'type': 'string'}, 'release_digest': {'type': 'string'},
+        'stage': {'enum': ['beta', 'stable']}, 'expected_revision': {'type': 'integer', 'minimum': 1}},
+        ['application_id', 'release_digest', 'stage', 'expected_revision'])
+    actions['share_release']['description'] = ('Open callHost applications.release_link.share with the exact arguments '
+        'and optional displayed version. The system dialog owns recipient review, expiry, issuance, copy and revocation. '
+        'The link never enters declarative WebUI state.')
     actions['select_release'] = bound('applications.list_releases', {}, [])
     for name in ('preview', 'builder', 'dev_tickets'):
         actions[name] = {'allOf': [action], 'description': 'Navigate to the selected Application development context; this grants no runtime selection or mutation.'}

@@ -10,6 +10,7 @@ from typing import Any
 from packaging.version import InvalidVersion, Version
 from adaos.domain.artifact_release import canonical_payload_digest
 from .release_contract import installation_plan_kind
+from .release_links import share_candidate
 from .transition_observation import operation_task, operation_task_action, runtime_transition_task
 
 
@@ -173,10 +174,27 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
         append("public_stable", "public", "stable", public_stable,
                available_at=public_stable.get("published_at") or receipt.get("published_at"), source="marketplace")
 
+    if not publisher and application.get("visibility") == "link" and runtime.get("source") == "stable_installation":
+        installed_stage = "beta" if selected_beta else "stable"
+        row = append(f"private_{installed_stage}", "private", installed_stage, find(selected), source="release_link")
+        if row is not None:
+            row["actions"]["open"] = dict((lifecycle.get("actions") or {}).get("open") or {"eligible": False})
+
     exact_stable = lifecycle.get("stable_candidate") or {}
     publishable = bool(exact_stable.get("release_digest") == stable_digest and not exact_stable.get("publication_blocker"))
     for row in positions:
         digest = row.get("release_digest")
+        if (publisher and application.get("kind", "application") == "application" and application.get("revision")
+                and not (application.get("protection") or {}).get("system_application")
+                and row["id"] in {"private_beta", "private_stable"}):
+            beta_share = row["stage"] == "beta" and share_candidate(lifecycle, digest) == row.get("candidate_id") and bool(row.get("candidate_id"))
+            stable_share = row["stage"] == "stable" and bool(digest and channels.get("stable") == digest)
+            if beta_share or stable_share:
+                row["actions"]["share_release"] = action(True, capability="applications.publish",
+                    reason="ReviewPrivateReleaseRecipient", tool="applications.release_links.issue", arguments={
+                        "application_id": application["application_id"], "release_digest": digest,
+                        "stage": row["stage"], "expected_revision": application.get("revision")})
+                row["actions"]["share_release"]["host_target"] = "applications.release_link.share"
         if row["id"] == "private_beta":
             publication_reason = (
                 "RuntimeOperationPending" if busy else

@@ -4679,6 +4679,58 @@ def record_prerelease_health(
     )
 
 
+def _release_links():
+    from adaos.services.applications.release_links import ApplicationReleaseLinks
+    from adaos.services.project_deployment import get_project_deployment_runtime
+    from adaos.services.root.service import RootDeveloperService
+    from adaos.services.source_policy import source_policy
+
+    ctx = require_ctx("sdk.applications")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    remote = RootDeveloperService(ctx=owner).artifact_release_repository(role="hub")
+    return ApplicationReleaseLinks(
+        _service(), state_dir=_state_dir(), release_provider=get_project_deployment_runtime().releases,
+        root=remote, source_branch=str(source_policy(owner.config)["branch"]),
+    )
+
+
+def issue_release_link(application_id: str, *, stage: str, release_digest: str, expected_revision: int,
+                       recipient_ref: str, expires_at: str, actor_ref: str, subnet_ref: str,
+                       capability: str, idempotency_key: str, webspace_id: str = "desktop") -> dict[str, Any]:
+    from adaos.services.applications.lifecycle import ApplicationLifecycleService
+    from adaos.services.applications.test_acceptance import require_candidate_test_acceptance
+    from adaos.services.artifact_pipeline.candidates import CandidateStore
+
+    _, subnet, _, key = _mutation_identity(actor_ref, subnet_ref, capability, idempotency_key,
+                                           required_capability="applications.publish")
+    ctx = require_ctx("sdk.applications")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    lifecycle = ApplicationLifecycleService(owner, store=_service().store).snapshot(application_id, webspace_id=webspace_id)
+
+    def verify_beta(candidate_id: str):
+        candidate = CandidateStore(_state_dir() / "artifact_pipeline" / "candidates").load(candidate_id)
+        require_candidate_test_acceptance(owner, candidate)
+
+    return _release_links().issue(application_id, stage=stage, release_digest=release_digest,
+        expected_revision=expected_revision, publisher_ref=subnet, recipient_ref=recipient_ref, expires_at=expires_at,
+        idempotency_key=key, lifecycle=lifecycle, verify_beta=verify_beta)
+
+
+def plan_release_link_install(link: str, *, actor_ref: str, subnet_ref: str, capability: str,
+                              webspace_id: str = "desktop") -> dict[str, Any]:
+    from adaos.services.applications.release_links import parse_release_link
+
+    _, link_id, _ = parse_release_link(link)
+    actor, subnet, _, _ = _mutation_identity(actor_ref, subnet_ref, capability, link_id,
+                                              required_capability="applications.plan")
+    return _release_links().plan_install(link, actor_ref=actor, subnet_ref=subnet, webspace_id=webspace_id)
+
+
+def revoke_release_link(link_id: str, *, actor_ref: str, subnet_ref: str, capability: str) -> dict[str, Any]:
+    _mutation_identity(actor_ref, subnet_ref, capability, link_id, required_capability="applications.publish")
+    return _release_links().revoke(link_id)
+
+
 def issue_trial_access(
     application_id: str,
     *,
@@ -5609,6 +5661,9 @@ __all__ = [
     "plan_relocate_component",
     "plan_remove",
     "plan_remove_component",
+    "issue_release_link",
+    "plan_release_link_install",
+    "revoke_release_link",
     "plan_trial_link_install",
     "plan_update",
     "plan_available_updates",

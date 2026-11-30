@@ -71,6 +71,10 @@ def workspace_release_kind(store, application_id: str, digest: str) -> str:
         return "stable"
     if channels.get("prerelease") == digest:
         return "prerelease"
+    if hasattr(store, "get_release_link_stage"):
+        stage = store.get_release_link_stage(application_id, digest)
+        if stage is not None:
+            return "stable" if stage == "stable" else "prerelease"
     release = store.get_release(application_id, digest)
     return "stable" if getattr(release, "lifecycle", "stable") == "stable" else "prerelease"
 

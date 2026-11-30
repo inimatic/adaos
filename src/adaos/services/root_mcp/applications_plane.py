@@ -8,6 +8,7 @@ from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
     RootMcpSurface,
     RootMcpToolContract,
+    RootMcpToolError,
     schema_object,
 )
 
@@ -489,7 +490,56 @@ def _lifecycle_contracts() -> list[RootMcpToolContract]:
 
 def local_lifecycle_tool_capabilities() -> dict[str, str]:
     """Exact built-in Core contracts admitted by the authenticated node bridge."""
-    return {contract.id: contract.required_capability for contract in _lifecycle_contracts()}
+    return {contract.id: contract.required_capability for contract in [*_lifecycle_contracts(), *_release_link_contracts()]}
+
+
+def _release_link_contracts() -> list[RootMcpToolContract]:
+    from adaos.services.applications.lifecycle_contract import lifecycle_operation_schema
+
+    text = {"type": "string"}
+    webspace = {"type": "string", "minLength": 1, "maxLength": 160}
+    link_id = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+    release = {"release_digest": text, "version": text, "stage": {"enum": ["beta", "stable"]}}
+    outputs = {
+        "issue": ({**release, "link": text, "link_id": link_id, "recipient_ref": text, "zone": text,
+                   "expires_at": {"type": "string", "format": "date-time"}}, "would_create_invitation"),
+        "plan_install": ({**release, "title": text, "publisher_ref": text, "application_id": text,
+                          "status": text, "operation": lifecycle_operation_schema()}, "would_prepare_installation"),
+        "revoke": ({"ok": {"const": True}, "link_id": link_id}, "would_revoke_invitation"),
+    }
+
+    def output(suffix: str) -> dict[str, Any]:
+        properties, simulation = outputs[suffix]
+        envelope = deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
+        envelope["properties"]["result"] = {
+            "type": "object", "properties": {**properties, simulation: {"const": True}},
+            "anyOf": [{"required": [key for key in properties if key != "operation"]}, {"required": [simulation]}],
+        }
+        return envelope
+
+    specs = [
+        ("issue", "Create a private Beta or Stable invitation", {
+            "application_id": {"type": "string", "minLength": 1}, "stage": {"enum": ["beta", "stable"]},
+            "release_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "expected_revision": {"type": "integer", "minimum": 1}, "webspace_id": webspace,
+            "recipient_ref": {"type": "string", "pattern": "^subnet:[a-z0-9][a-z0-9_.-]{0,127}$"},
+            "expires_at": {"type": "string", "format": "date-time"},
+            "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 240},
+        }, "applications.publish", {"sensitive_output_paths": ["result.link"],
+                                      "webui_dialog_host_target": "applications.release_link.share"}),
+        ("plan_install", "Review installation of a private release link", {
+            "link": {"type": "string", "minLength": 1, "maxLength": 512}, "webspace_id": webspace,
+        }, "applications.plan", {"sensitive_input_paths": ["link"],
+                                 "webui_dialog_host_target": "applications.release_link.install"}),
+        ("revoke", "Revoke a private release invitation", {"link_id": link_id}, "applications.publish", {}),
+    ]
+    return [RootMcpToolContract(id=f"applications.release_links.{suffix}", title=title,
+        surface=RootMcpSurface.OPERATIONS, summary=title, side_effects="write", required_capability=capability,
+        input_schema=schema_object(properties=properties, required=[key for key in properties if key != "webspace_id"]),
+        output_schema=output(suffix),
+        metadata={"published_by": "plane:applications", "adapter": "adaos.sdk.applications",
+                  "handler": f"applications_release_links_{suffix}", **metadata})
+        for suffix, title, properties, capability, metadata in specs]
 
 
 def contracts() -> list[RootMcpToolContract]:
@@ -3105,6 +3155,7 @@ def contracts() -> list[RootMcpToolContract]:
         ),
         *_builder_contracts(),
         *_lifecycle_contracts(),
+        *_release_link_contracts(),
     ]
 
 
@@ -4345,6 +4396,52 @@ def _handle_explain(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, An
     return {"explanation": _sdk().explain_plan(operation_id)}
 
 
+def _call_release_link_tool(handler, *args, **kwargs) -> dict[str, Any]:
+    from adaos.services.root.client import RootHttpError
+
+    try:
+        return handler(*args, **kwargs)
+    except RootHttpError as exc:
+        remedies = {
+            "release_link_recipient_unavailable": "Choose a registered recipient Hub in the same zone.",
+            "release_link_hub_zone_required": "Check this Hub's registration with Root and retry.",
+            "release_link_inactive": "Ask the publisher for a fresh invitation.",
+            "release_link_unavailable": "Check the recipient Hub and ask the publisher for a fresh invitation.",
+            "release_link_used": "Ask the publisher for another invitation.",
+            "release_link_conflict": "Open the release again to review a fresh invitation.",
+            "archive_too_large": "Ask the publisher for a smaller Application package.",
+        }
+        code = exc.error_code if exc.error_code in remedies else "release_link_service_unavailable"
+        raise RootMcpToolError(code, remedies.get(code, "Check the Hub connection to Root and retry.")) from exc
+
+
+def _handle_issue_release_link(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return {"would_create_invitation": True}
+    actor, subnet = _context(arguments)
+    return _call_release_link_tool(_sdk().issue_release_link, _application_id(arguments), stage=arguments["stage"],
+        release_digest=arguments["release_digest"], expected_revision=arguments["expected_revision"],
+        recipient_ref=arguments["recipient_ref"], expires_at=arguments["expires_at"],
+        actor_ref=actor, subnet_ref=subnet, capability="applications.publish",
+        idempotency_key=arguments["idempotency_key"], webspace_id=_webspace_id(arguments))
+
+
+def _handle_plan_release_link_install(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return {"would_prepare_installation": True}
+    actor, subnet = _context(arguments)
+    return _call_release_link_tool(_sdk().plan_release_link_install, arguments["link"], actor_ref=actor, subnet_ref=subnet,
+        capability="applications.plan", webspace_id=_webspace_id(arguments))
+
+
+def _handle_revoke_release_link(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return {"would_revoke_invitation": True}
+    actor, subnet = _context(arguments)
+    return _call_release_link_tool(_sdk().revoke_release_link, arguments["link_id"], actor_ref=actor, subnet_ref=subnet,
+        capability="applications.publish")
+
+
 def _handle_issue_trial_access(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
@@ -4666,6 +4763,9 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.plan": _handle_plan,
         "applications.apply": _handle_apply,
         "applications.explain_plan": _handle_explain,
+        "applications.release_links.issue": _handle_issue_release_link,
+        "applications.release_links.plan_install": _handle_plan_release_link_install,
+        "applications.release_links.revoke": _handle_revoke_release_link,
         "applications.issue_trial_access": _handle_issue_trial_access,
         "applications.revoke_trial_access": _handle_revoke_trial_access,
         "applications.resolve_trial_link": _handle_resolve_trial_link,

@@ -3872,7 +3872,7 @@ class _UsersAccessReads:
 
 
 @app.post("/api/admin/root_mcp/call", dependencies=[Depends(require_token)])
-async def admin_root_mcp_call(body: AdminRootMcpCallRequest):
+async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Response = None):
     from adaos.services.companion.plane import TOOLS as companion_lab_tools
     from adaos.services.root_mcp.applications_plane import local_lifecycle_tool_capabilities
     from adaos.services.root_mcp.public_sites_plane import local_tool_capabilities as public_site_tool_capabilities
@@ -4024,6 +4024,8 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest):
         response = await reads.run(call_arguments)
     else:
         response = await run_runtime_interactive(invoke_root_mcp_tool, tool_id, **call_arguments)
+    if tool_id == "applications.release_links.issue" and http_response is not None:
+        http_response.headers["Cache-Control"] = "no-store"
     return {"ok": response.ok, "scope": scope, "response": response.to_dict()}
 
 
