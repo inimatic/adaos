@@ -49,6 +49,8 @@ def producer_admission(path):
                  or (p.name == "e2e-runs" and p.parent.name == "artifacts")), None)
     if root is None:
         for parent in (path, *path.parents):
+            if not parent.is_dir():
+                continue
             marker = read(parent / ".adaos-migration-owner.json", {})
             if marker.get("admission_root"):
                 root = Path(marker["admission_root"])

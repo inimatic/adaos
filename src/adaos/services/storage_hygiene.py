@@ -1025,9 +1025,9 @@ def _resume_storage_cleanup(workspace: Path, base: Path, job_id: str, *, max_sec
             continue
         quarantine = Path(str(item["quarantine_path"]))
         if item.get("quarantine_volume_id"):
-            from adaos.services.node_maintenance.storage import ancestor
+            from adaos.services.node_maintenance.storage import volume
             try:
-                if str(ancestor(quarantine).stat().st_dev) != item["quarantine_volume_id"]:
+                if volume(quarantine)["id"] != item["quarantine_volume_id"]:
                     raise ValueError("Quarantine volume identity changed")
             except (OSError, ValueError) as exc:
                 item.update(status="paused", error=str(exc), updated_at=_utc_now())
