@@ -90,6 +90,7 @@ class AgentContext:
     # Node-level read models still need the bootstrap repositories and SQL;
     # isolated Trial paths alone cannot reconstruct that authority.
     authority_context: Optional["AgentContext"] = field(default=None, repr=False)
+    application_log_identity: tuple[str, str] | None = field(default=None, repr=False)
     # Bootstrap-owned vault; unlike legacy ctx.secrets it is never rebound per skill.
     credential_vault: Optional[Secrets] = field(default=None, repr=False)
     # Node configuration (loaded once during bootstrap and reused to avoid expensive reloads)

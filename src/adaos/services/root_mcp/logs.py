@@ -9,6 +9,7 @@ import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -270,6 +271,7 @@ def search_text_content(
     cursor: str | None,
     page_size: int,
     cursor_scope: str,
+    relative_to: Path | None = None,
 ) -> dict[str, Any]:
     """Search bounded tails of service-resolved text files.
 
@@ -320,7 +322,7 @@ def search_text_content(
             matches.append(
                 {
                     "file": path.name,
-                    "rel": path.name,
+                    "rel": path.relative_to(relative_to).as_posix() if relative_to is not None else path.name,
                     "modified_at": modified_at,
                     "line_from_end": line_from_end,
                     "text": clipped,
@@ -393,7 +395,7 @@ def list_local_logs(
     source_mode: str = "root_local_logs_dir",
 ) -> dict[str, Any]:
     category_token = normalize_log_category(category)
-    target_logs_dir = logs_dir or root_logs_dir()
+    target_logs_dir = (logs_dir or root_logs_dir()).resolve()
     max_files = max(1, min(int(limit), 50))
     max_lines = max(1, min(int(lines), 2000))
     requested_file = str(file or "").strip().replace("\\", "/")
@@ -403,7 +405,9 @@ def list_local_logs(
 
     if requested_file:
         path = (target_logs_dir / requested_file).resolve()
-        if target_logs_dir.resolve() not in [path, *path.parents]:
+        if not path.is_file() and Path(requested_file).name == requested_file and category_token != "skills":
+            path = (target_logs_dir / "core" / requested_file).resolve()
+        if not path.is_relative_to(target_logs_dir):
             return _annotate_log_payload({
                 "category": category_token,
                 "source_mode": source_mode,
@@ -415,17 +419,24 @@ def list_local_logs(
         if path.exists() and path.is_file() and match_log_category(category_token, path.name, contains=contains, skill=skill):
             candidates.append(path)
     else:
-        for entry in target_logs_dir.iterdir():
+        entries = chain(target_logs_dir.glob("*"), target_logs_dir.glob("core/*"))
+        if category_token == "skills":
+            entries = chain(
+                entries,
+                target_logs_dir.glob("skills/*/*/service.*.log"),
+                target_logs_dir.glob("applications/*/*/*/service.*.log"),
+            )
+        for entry in entries:
             if not entry.is_file():
                 continue
-            if match_log_category(category_token, entry.name, contains=contains, skill=skill):
+            if match_log_category(category_token, entry.name, contains=contains, skill=skill) and entry.resolve().is_relative_to(target_logs_dir):
                 candidates.append(entry)
     candidates.sort(key=lambda item: item.stat().st_mtime if item.exists() else 0.0, reverse=True)
     for path in candidates[:max_files]:
         stat = path.stat()
         item = {
             "name": path.name,
-            "rel": requested_file or path.name,
+            "rel": path.relative_to(target_logs_dir).as_posix(),
             "size_bytes": int(stat.st_size),
             "modified_at": float(stat.st_mtime),
         }
@@ -445,6 +456,7 @@ def list_local_logs(
             query=content_query,
             cursor=cursor,
             page_size=page_size,
+            relative_to=target_logs_dir,
             cursor_scope="|".join(
                 (
                     category_token,

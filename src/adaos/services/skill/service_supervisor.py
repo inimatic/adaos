@@ -144,6 +144,7 @@ class ServiceSpec:
     startup_ready_timeout_s: float = 10.0
     startup_allowed: bool = False
     activation_mode: str = "eager"
+    version: str = ""
 
     @property
     def base_url(self) -> str:
@@ -433,6 +434,7 @@ def _resolve_service_spec(skill_name: str, skill_root: Path, manifest: Mapping[s
     return ServiceSpec(
         skill=skill_name,
         skill_root=skill_root,
+        version=str(manifest.get("version") or "").strip(),
         host=host,
         port=port,
         command=command,
@@ -1138,7 +1140,7 @@ class ServiceSkillSupervisor:
         # A child never inherits another service's AI lease.
         for key in ('ADAOS_AI_BRIDGE_URL', 'ADAOS_AI_BRIDGE_TOKEN'):
             env.pop(key, None)
-        for key in ("ADAOS_APPLICATION_ID", "ADAOS_APPLICATION_RELEASE_DIGEST", "ADAOS_APPLICATION_RUNTIME_ROOT"):
+        for key in ("ADAOS_APPLICATION_ID", "ADAOS_APPLICATION_RELEASE_DIGEST", "ADAOS_APPLICATION_RUNTIME_ROOT", "ADAOS_APPLICATION_RELEASE_VERSION"):
             env.pop(key, None)
         env.update(getattr(self, "_application_services", {}).get(name, {}))
         env["ADAOS_SERVICE_SKILL"] = name
@@ -1196,11 +1198,20 @@ class ServiceSkillSupervisor:
         env["PYTHONPATH"] = _service_pythonpath(self._ctx.paths, spec.skill_root, env.get("PYTHONPATH", ""))
 
         cmd = self._build_command(python, spec.command)
-        logs_dir = self._ctx.paths.logs_dir()
-        logs_dir = Path(logs_dir() if callable(logs_dir) else logs_dir)
-        log_path_fn = getattr(self._ctx.paths, "skill_service_log_path", None)
-        log_path = Path(log_path_fn(name)) if callable(log_path_fn) else logs_dir / f"service.{name}.log"
-        return cmd, env, log_path
+        return cmd, env, self._service_log_path(name, spec)
+
+    def _service_log_path(self, name: str, spec: ServiceSpec | None) -> Path:
+        paths = self._ctx.paths
+        log_path_fn = getattr(paths, "skill_service_log_path", None)
+        original = Path(log_path_fn(name)) if callable(log_path_fn) else (
+            Path(_path_value(paths.logs_dir)) / f"service.{name}.log"
+        )
+        application = getattr(self, "_application_services", {}).get(name, {})
+        version = application.get("ADAOS_APPLICATION_RELEASE_VERSION") or (spec.version if spec else "")
+        versioned_dir = getattr(paths, "versioned_skill_logs_dir", None)
+        if version and callable(versioned_dir):
+            return Path(versioned_dir(name, version, application.get("ADAOS_APPLICATION_ID"))) / original.name
+        return original
 
     def list(self) -> list[str]:
         return sorted(self._specs.keys())
@@ -2043,10 +2054,10 @@ class ServiceSkillSupervisor:
     def _read_service_log_tail(self, skill: str, *, max_lines: int) -> list[str]:
         if max_lines <= 0:
             return []
-        logs_dir = self._ctx.paths.logs_dir()
-        logs_dir = Path(logs_dir() if callable(logs_dir) else logs_dir)
-        log_path_fn = getattr(self._ctx.paths, "skill_service_log_path", None)
-        path = Path(log_path_fn(skill)) if callable(log_path_fn) else logs_dir / f"service.{skill}.log"
+        path = self._service_log_path(skill, self._specs.get(skill))
+        legacy = getattr(self._ctx.paths, "skill_service_log_path", None)
+        if not path.is_file() and callable(legacy):
+            path = Path(legacy(skill))
         if not path.exists():
             return []
         try:
@@ -2199,6 +2210,7 @@ print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
     def _spec_key(spec: ServiceSpec) -> tuple[Any, ...]:
         return (
             str(spec.skill_root.resolve()),
+            spec.version,
             str(spec.workdir.resolve()),
             str(spec.venv_dir.resolve()) if spec.venv_dir else "",
             spec.host,
@@ -2874,6 +2886,7 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
     with channel.execution(selection.runtime_root_ref, selection.release_digest, legacy=legacy):
         projection = {"ADAOS_APPLICATION_ID": selection.application_id,
                       "ADAOS_APPLICATION_RELEASE_DIGEST": selection.release_digest,
+                      "ADAOS_APPLICATION_RELEASE_VERSION": store.get_release(selection.application_id, selection.release_digest).project_release.version,
                       "ADAOS_APPLICATION_RUNTIME_ROOT": selection.runtime_root_ref}
         if selection.runtime_root_ref == "workspace":
             if not hasattr(default, "_application_services"):

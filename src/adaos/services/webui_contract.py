@@ -8,6 +8,8 @@ import re
 import time
 
 from adaos.services.agent_context import get_ctx
+from adaos.services.runtime_paths import current_logs_dir
+from adaos.services.skill.log_paths import active_skill_ui_log_path
 from adaos.services.storage.upload_context import MAX_TOOL_ATTACHMENT_BYTES
 
 _log = logging.getLogger("adaos.webui.contract")
@@ -1378,10 +1380,6 @@ def _append_skill_ui_record(skill_id: str, record: Mapping[str, Any]) -> None:
 def _skill_ui_log_path(skill_id: str) -> Path:
     safe_skill = _SAFE_TOKEN_RE.sub("_", str(skill_id or "__ui_runtime__").strip()) or "__ui_runtime__"
     try:
-        paths = get_ctx().paths
-        fn = getattr(paths, "skill_ui_diagnostics_log_path", None)
-        if callable(fn):
-            return Path(fn(safe_skill))
-        return Path(paths.logs_dir()) / f"service.{safe_skill}.ui_runtime.log"
+        return active_skill_ui_log_path(get_ctx(), safe_skill)
     except Exception:
-        return Path(".adaos/logs") / f"service.{safe_skill}.ui_runtime.log"
+        return current_logs_dir() / f"service.{safe_skill}.ui_runtime.log"

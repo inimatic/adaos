@@ -894,7 +894,7 @@ def setup_logging(paths: PathProvider, level: str = "INFO") -> logging.Logger:
       - файл {logs_dir}/adaos.log (ротация)
     JSON формат, чтобы легко парсить.
     """
-    logs_dir = Path(paths.logs_dir())
+    logs_dir = Path(paths.logs_dir()) / "core"
     logs_dir.mkdir(parents=True, exist_ok=True)
     logfile = logs_dir / "adaos.log"
 

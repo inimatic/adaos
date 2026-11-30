@@ -218,6 +218,8 @@ def _logrotate_config(logs_dir: Path, policy: dict[str, Any]) -> str:
         [
             _path_for_unit((logs_dir / "*.log").resolve()),
             _path_for_unit((logs_dir / "*.jsonl").resolve()),
+            _path_for_unit((logs_dir / "core" / "*.log").resolve()),
+            _path_for_unit((logs_dir / "core" / "*.jsonl").resolve()),
         ]
     )
     return (
