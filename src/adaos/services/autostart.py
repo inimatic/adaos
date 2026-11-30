@@ -761,6 +761,12 @@ def _autostart_process_match_reason(proc: psutil.Process, *, base_dir: Path, wra
     cmdline = _safe_proc_cmdline(proc)
     if _cmdline_references_path(cmdline, wrapper):
         return "wrapper"
+    if _is_windows() and any(
+        _cmdline_references_path(cmdline, path)
+        for path in (_windows_wrapper_path(base_dir), _legacy_windows_wrapper_path(base_dir))
+        if path != wrapper
+    ):
+        return "wrapper"
     joined = " ".join(part.lower() for part in cmdline)
     python_sidecar = any(
         cmdline[index] == "-m" and cmdline[index + 1] == "adaos.services.realtime_sidecar"
@@ -1552,6 +1558,14 @@ def _windows_task_name() -> str:
     return "AdaOS"
 
 
+def _windows_wrapper_path(base_dir: Path) -> Path:
+    return (base_dir / "runtime" / "autostart" / "adaos-autostart.ps1").resolve()
+
+
+def _legacy_windows_wrapper_path(base_dir: Path) -> Path:
+    return (base_dir / "bin" / "adaos-autostart.ps1").resolve()
+
+
 def _parse_windows_task_info(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw_line in str(text or "").splitlines():
@@ -1915,11 +1929,8 @@ def enable(
             ok, hint = _linux_paths_safe_for_run_as(spec, run_as=run_as_user)
             if not ok:
                 raise RuntimeError(hint)
-    bin_dir = (base_dir / "bin").resolve()
-    bin_dir.mkdir(parents=True, exist_ok=True)
-
     if _is_windows():
-        wrapper = (bin_dir / "adaos-autostart.ps1").resolve()
+        wrapper = _windows_wrapper_path(base_dir)
         _write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
         name = _windows_task_name()
         task_cmd = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"'
@@ -1939,6 +1950,7 @@ def enable(
             "reliability": reliability,
         }
 
+    bin_dir = (base_dir / "bin").resolve()
     if _is_linux():
         run_as_user = str(run_as or "").strip() or None
         prefer_system_scope = _linux_should_prefer_system_scope(scope, run_as=run_as_user)
@@ -2088,7 +2100,7 @@ def refresh_wrapper(ctx: AgentContext, spec: AutostartSpec) -> dict[str, object]
     if wrapper_raw:
         wrapper = Path(wrapper_raw).expanduser().resolve()
     elif _is_windows():
-        wrapper = (base_dir / "bin" / "adaos-autostart.ps1").resolve()
+        wrapper = _windows_wrapper_path(base_dir)
     else:
         wrapper = (base_dir / "bin" / "adaos-autostart.sh").resolve()
     before = _wrapper_control_plane_payload(wrapper, base_dir=base_dir)
@@ -2147,13 +2159,14 @@ def disable(ctx: AgentContext) -> dict:
         name = _windows_task_name()
         proc = _run(["schtasks", "/Delete", "/F", "/TN", name])
         ok = proc.returncode == 0
-        wrapper = (bin_dir / "adaos-autostart.ps1").resolve()
+        wrapper = _windows_wrapper_path(base_dir)
         worker = _stop_live_autostart_worker(base_dir=base_dir, wrapper=wrapper)
-        if wrapper.exists():
-            try:
-                wrapper.unlink()
-            except Exception:
-                pass
+        if ok:
+            for path in (wrapper, _legacy_windows_wrapper_path(base_dir)):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return {"ok": ok, "platform": "windows", "task": name, "worker": worker}
 
     if _is_linux():
@@ -2224,11 +2237,15 @@ def status(ctx: AgentContext) -> dict:
         name = _windows_task_name()
         proc = _run(["schtasks", "/Query", "/TN", name, "/V", "/FO", "LIST"])
         task_info = _parse_windows_task_info(proc.stdout or "")
-        expected_wrapper = (bin_dir / "adaos-autostart.ps1").resolve()
+        expected_wrapper = _windows_wrapper_path(base_dir)
         task_to_run = task_info.get("task to run") or ""
         registered_wrapper_raw = _extract_task_wrapper_from_command(task_to_run)
         registered_wrapper = Path(registered_wrapper_raw).expanduser().resolve() if registered_wrapper_raw else None
         wrapper = registered_wrapper or expected_wrapper
+        if registered_wrapper is None and proc.returncode == 0 and not wrapper.is_file():
+            legacy_wrapper = _legacy_windows_wrapper_path(base_dir)
+            if legacy_wrapper.is_file():
+                wrapper = legacy_wrapper
         wrapper_env = _parse_wrapper_env(wrapper) if wrapper.exists() else {}
         scheduled_state_raw = str(task_info.get("scheduled task state") or "").strip().lower()
         run_state_raw = str(task_info.get("status") or "").strip().lower()
@@ -2474,7 +2491,7 @@ def restart_service(ctx: AgentContext) -> dict[str, object]:
     if _is_windows():
         task_name = str(info.get("task") or _windows_task_name()).strip() or _windows_task_name()
         wrapper = Path(
-            str(info.get("wrapper") or (ctx.paths.base_dir() / "bin" / "adaos-autostart.ps1"))
+            str(info.get("wrapper") or _windows_wrapper_path(ctx.paths.base_dir()))
         ).expanduser().resolve()
         base_dir = Path(str(info.get("base_dir") or ctx.paths.base_dir())).expanduser().resolve()
         configured_host = str(info.get("configured_host") or info.get("host") or DEFAULT_LOOPBACK_HOST).strip()

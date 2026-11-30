@@ -44,7 +44,7 @@ def test_run_uses_safe_text_decoding(monkeypatch) -> None:
 
 
 def test_windows_status_detects_disabled_stale_task(monkeypatch, tmp_path: Path) -> None:
-    current_wrapper = tmp_path / "bin" / "adaos-autostart.ps1"
+    current_wrapper = tmp_path / "runtime" / "autostart" / "adaos-autostart.ps1"
     current_wrapper.parent.mkdir(parents=True, exist_ok=True)
     current_wrapper.write_text("", encoding="utf-8")
 
@@ -80,7 +80,7 @@ def test_windows_status_detects_disabled_stale_task(monkeypatch, tmp_path: Path)
 
 
 def test_windows_status_reports_wrapper_context(monkeypatch, tmp_path: Path) -> None:
-    current_wrapper = tmp_path / "bin" / "adaos-autostart.ps1"
+    current_wrapper = tmp_path / "runtime" / "autostart" / "adaos-autostart.ps1"
     current_wrapper.parent.mkdir(parents=True, exist_ok=True)
     current_wrapper.write_text("", encoding="utf-8")
 

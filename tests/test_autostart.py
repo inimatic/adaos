@@ -156,6 +156,29 @@ def test_windows_wrapper_keeps_managed_supervisor_restartable(tmp_path: Path) ->
     assert "Start-Sleep -Seconds 2" in text
 
 
+def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -> None:
+    from adaos.services import autostart
+
+    calls = []
+    monkeypatch.setattr(autostart, "_is_windows", lambda: True)
+    monkeypatch.setattr(autostart, "_is_linux", lambda: False)
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autostart, "_configure_windows_task_reliability", lambda name: {})
+    monkeypatch.setattr(autostart, "_run", lambda cmd: calls.append(cmd) or SimpleNamespace(returncode=0))
+    ctx = _FakeCtx(tmp_path)
+
+    result = enable(ctx, default_spec(ctx, host="127.0.0.1", port=8779, token="test-token"))
+
+    wrapper = tmp_path / "runtime" / "autostart" / "adaos-autostart.ps1"
+    assert wrapper.is_file()
+    assert result["wrapper"] == str(wrapper)
+    assert f'-File "{wrapper}"' in calls[0][calls[0].index("/TR") + 1]
+    assert not (tmp_path / "bin").exists()
+    process = _FakeProc(100, cmdline=["powershell.exe", "-File", str(wrapper)])
+    legacy_wrapper = tmp_path / "bin" / "adaos-autostart.ps1"
+    assert autostart._autostart_process_match_reason(process, base_dir=tmp_path, wrapper=legacy_wrapper) == "wrapper"
+
+
 def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeypatch) -> None:
     import adaos.services.autostart as autostart
 

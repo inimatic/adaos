@@ -44,6 +44,10 @@ Useful options:
 Windows uses corresponding PowerShell names such as `-JoinCode`, `-NodeName`,
 `-Role`, `-InstallService`, and `-NoCoreUpdate`.
 
+Windows autostart writes its node-specific launcher under `runtime/autostart/`
+in the node home. Existing scheduled tasks can continue using their registered
+launchers. Enabling autostart again registers the current path.
+
 ## Node Logs and Diagnostics
 
 `ADAOS_BASE_DIR` selects the node home. Core logs are under `logs/core/`.
