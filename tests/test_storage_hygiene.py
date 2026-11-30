@@ -235,6 +235,20 @@ def test_managed_storage_run_records_success_and_failure(tmp_path: Path) -> None
     assert failed_manifest["retain_seconds"] == 120
 
 
+def test_old_unmanaged_build_data_is_protected(tmp_path: Path) -> None:
+    workspace, base = _workspace(tmp_path)
+    legacy = base / "build" / "legacy"
+    legacy.mkdir(parents=True)
+    (legacy / "application.sqlite3").touch()
+    old = time.time() - 10 * 86400
+    os.utime(legacy, (old, old))
+
+    plan = storage_hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base)
+
+    assert plan["candidate_total"] == 0
+    assert plan["skipped_counts"]["legacy_missing_manifest"] == 1
+
+
 def test_legacy_repository_temp_requires_explicit_inclusion(tmp_path: Path) -> None:
     workspace, base = _workspace(tmp_path)
     legacy = workspace / ".tmp" / "legacy"

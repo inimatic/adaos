@@ -25,6 +25,10 @@ def test_bootstrap_excludes_source_integrations_and_generated_caches(tmp_path):
     root, candidate = tmp_path / 'root', tmp_path / 'candidate'
     root.mkdir()
     candidate.mkdir()
+    for checkout in (root, candidate):
+        (checkout / '.gitmodules').write_text(
+            '[submodule "client"]\n\tpath = src/adaos/integrations/client\n', encoding='utf-8'
+        )
     for relative in ('src/adaos/integrations/client/client.json', 'src/adaos/__pycache__/cache.pyc',
                      'docs-development/private.md', 'tests/test_core.py'):
         path = candidate / relative

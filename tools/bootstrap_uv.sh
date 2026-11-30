@@ -697,7 +697,7 @@ fi
 # 2) Python deps
 if [[ "$BUILD_VENDORED_Y_PY" == "1" ]]; then
   command -v cargo >/dev/null 2>&1 || die "Rust/Cargo >=1.72 is required with --build-vendored-y-py. Install Rust with rustup."
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.adaos/build/y-py-target}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/vendor/y-py/target}"
   if [[ -f uv.lock ]]; then
     log "Syncing development environment from uv.lock..."
     set +e

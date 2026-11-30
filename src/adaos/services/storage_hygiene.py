@@ -95,7 +95,12 @@ STORAGE_CATALOG: tuple[StorageSpec, ...] = (
     StorageSpec("stand_evidence", "artifacts/e2e-runs", "workspace", "evidence", "release-validation", cleanup="children", retention_seconds=30 * 86400, pressure_retention_seconds=7 * 86400, manifest_required=True),
     StorageSpec("adaos_tmp", "tmp", "base", "ephemeral", "adaos-runtime", cleanup="children", retention_seconds=86400, pressure_retention_seconds=6 * 3600),
     StorageSpec("adaos_cache", "cache", "base", "cache", "adaos-runtime", cleanup="children", retention_seconds=7 * 86400, pressure_retention_seconds=86400),
-    StorageSpec("adaos_build", "build", "base", "derived", "adaos-build", cleanup="children", retention_seconds=7 * 86400, pressure_retention_seconds=86400),
+    StorageSpec(
+        "adaos_build", "build", "base", "derived", "adaos-build",
+        cleanup="children", retention_seconds=7 * 86400,
+        pressure_retention_seconds=86400, manifest_required=True,
+        description="Legacy build storage; builds belong to the owning source project.",
+    ),
     StorageSpec(
         "adaos_logs",
         "logs",
@@ -1020,9 +1025,9 @@ def _resume_storage_cleanup(workspace: Path, base: Path, job_id: str, *, max_sec
             continue
         quarantine = Path(str(item["quarantine_path"]))
         if item.get("quarantine_volume_id"):
-            from adaos.services.node_maintenance.storage import volume
+            from adaos.services.node_maintenance.storage import ancestor
             try:
-                if volume(quarantine)["id"] != item["quarantine_volume_id"]:
+                if str(ancestor(quarantine).stat().st_dev) != item["quarantine_volume_id"]:
                     raise ValueError("Quarantine volume identity changed")
             except (OSError, ValueError) as exc:
                 item.update(status="paused", error=str(exc), updated_at=_utc_now())
