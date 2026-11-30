@@ -185,10 +185,11 @@ def test_diagnostics_and_root_snapshots_follow_node_home(monkeypatch, tmp_path):
     with root_log_capture("root.log") as snapshot:
         snapshot.write_text("root log\n", encoding="utf-8")
 
-    assert report.parent == node_home / "diagnostics"
-    assert snapshot == node_home / "logs" / "snapshots" / "root" / "root.log"
+    assert report.parent.parent == node_home / "diagnostics"
+    assert snapshot.parent.parent == node_home / "logs" / "snapshots" / "root"
+    assert snapshot.name == "root.log"
     for path in (report, snapshot):
-        manifest = path.with_name(path.name + "..adaos-storage.json")
+        manifest = path.parent / ".adaos-storage.json"
         assert json.loads(manifest.read_text(encoding="utf-8"))["status"] == "complete"
     assert not (tmp_path / ".adaos").exists()
 

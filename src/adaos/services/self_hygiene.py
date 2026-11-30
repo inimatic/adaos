@@ -35,7 +35,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "full_hygiene_on_calendar": "Sun *-*-* 05:20:00 UTC",
     "full_hygiene_randomized_delay": "30min",
     "managed_backup_keep_days": 7,
-    "managed_backup_keep_latest": 3,
+    "managed_backup_keep_latest": 2,
 }
 
 _GLOBAL_TMP_PATTERNS = (
@@ -220,6 +220,8 @@ def _logrotate_config(logs_dir: Path, policy: dict[str, Any]) -> str:
             _path_for_unit((logs_dir / "*.jsonl").resolve()),
             _path_for_unit((logs_dir / "core" / "*.log").resolve()),
             _path_for_unit((logs_dir / "core" / "*.jsonl").resolve()),
+            _path_for_unit((logs_dir / "skills/*/*/*.log").resolve()),
+            _path_for_unit((logs_dir / "applications/*/*/*/*.log").resolve()),
         ]
     )
     return (

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from adaos.services.mutation_lock import mutation_lock
 
 CATALOG_VERSION = 1
 MANIFEST_SCHEMA = "adaos.storage.entry.v1"
@@ -107,6 +108,7 @@ STORAGE_CATALOG: tuple[StorageSpec, ...] = (
         selector="rotated_logs",
         description="Only rotated logs are eligible; active log names remain owner-managed.",
     ),
+    StorageSpec("adaos_core_logs", "logs/core", "base", "logs", "logging", cleanup="children", retention_seconds=7 * 86400, pressure_retention_seconds=2 * 86400, selector="rotated_logs"),
     StorageSpec("adaos_diagnostics", "diagnostics", "base", "evidence", "diagnostics", cleanup="children", retention_seconds=14 * 86400, pressure_retention_seconds=3 * 86400, manifest_required=True),
     StorageSpec("adaos_test_runs", "test_runs", "base", "evidence", "test-tools", cleanup="children", retention_seconds=7 * 86400, pressure_retention_seconds=86400, manifest_required=True),
     StorageSpec("adaos_test_artifacts", "test-artifacts", "base", "evidence", "test-tools", cleanup="children", retention_seconds=7 * 86400, pressure_retention_seconds=86400, manifest_required=True),
@@ -363,7 +365,7 @@ def managed_storage_run(
     *,
     owner: str,
     retention_class: str,
-    success_retain_seconds: int = 0,
+    success_retain_seconds: int | None = 0,
     failure_retain_seconds: int = 3 * 86400,
     lease_ttl_seconds: int = 24 * 3600,
     metadata: dict[str, Any] | None = None,
@@ -957,6 +959,29 @@ def _job_status(job: dict[str, Any]) -> str:
     return "pending"
 
 
+def _prune_empty_quarantine(base: Path, job_id: str, budget: _DeleteBudget) -> None:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        return
+    directory = base / "gc" / "quarantine" / job_id
+    try:
+        if directory.resolve() != directory or not directory.is_dir():
+            return
+        for child in directory.iterdir():
+            if budget.exhausted():
+                return
+            if child.is_dir() and child.resolve() == child:
+                try:
+                    child.rmdir()
+                    budget.entries += 1
+                except OSError:
+                    pass
+        if not budget.exhausted():
+            directory.rmdir()
+            budget.entries += 1
+    except (OSError, RuntimeError):
+        pass
+
+
 def resume_storage_cleanup(
     job_id: str,
     *,
@@ -966,12 +991,21 @@ def resume_storage_cleanup(
     max_entries: int = 500,
 ) -> dict[str, Any]:
     workspace, base = _resolve_roots(workspace_root=workspace_root, base_dir=base_dir)
+    with mutation_lock(_maintenance_state(base) / "storage-worker.lock"):
+        return _resume_storage_cleanup(workspace, base, job_id, max_seconds=max_seconds, max_entries=max_entries)
+
+
+def _resume_storage_cleanup(workspace: Path, base: Path, job_id: str, *, max_seconds: float, max_entries: int) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise FileNotFoundError("invalid storage cleanup job id")
     job_path = _maintenance_state(base) / "jobs" / f"{job_id}.json"
     job = _read_json(job_path)
     if not job or job.get("schema") != JOB_SCHEMA:
         raise FileNotFoundError(f"cleanup job not found: {job_id}")
     if Path(str(job.get("workspace_root"))).resolve() != workspace:
         raise ValueError("cleanup job belongs to another workspace")
+    if job.get("status") == "preparing":
+        raise ValueError("cleanup job preparation requires reconciliation")
     budget = _DeleteBudget(max_entries=max(1, int(max_entries)), deadline=time.monotonic() + max(0.05, float(max_seconds)))
     for item in job.get("items", []):
         if budget.exhausted():
@@ -1011,6 +1045,8 @@ def resume_storage_cleanup(
             item["stalled_slices"] = 0
         _write_job(base, job)
     job["status"] = _job_status(job)
+    if job["status"] in {"complete", "blocked"}:
+        _prune_empty_quarantine(base, job_id, budget)
     job["updated_at"] = _utc_now()
     job["last_slice"] = {"entries": budget.entries, "bytes": budget.bytes, "errors": budget.errors}
     _write_job(base, job)
@@ -1037,6 +1073,7 @@ def list_storage_cleanup_jobs(
                     "job_id": payload.get("job_id"),
                     "status": payload.get("status"),
                     "plan_digest": payload.get("plan_digest"),
+                    "workspace_root": payload.get("workspace_root"),
                     "created_at": payload.get("created_at"),
                     "updated_at": payload.get("updated_at"),
                     "item_count": len(payload.get("items") or []),
@@ -1063,7 +1100,8 @@ def resume_pending_storage_jobs(
 ) -> dict[str, Any]:
     workspace, base = _resolve_roots(workspace_root=workspace_root, base_dir=base_dir)
     inventory = list_storage_cleanup_jobs(workspace_root=workspace, base_dir=base, limit=1000)
-    active = [item for item in inventory["jobs"] if item.get("status") in {"pending", "preparing", "running"}]
+    owned = [item for item in inventory["jobs"] if item.get("workspace_root") and Path(item["workspace_root"]).resolve() == workspace]
+    active = [item for item in owned if item.get("status") in {"pending", "running"}]
     results = []
     deadline = time.monotonic() + max(0.05, float(max_seconds))
     remaining_entries = max(1, int(max_entries))
@@ -1088,6 +1126,17 @@ def resume_pending_storage_jobs(
                 "last_slice": result.get("last_slice"),
             }
         )
+    pruned = _DeleteBudget(max_entries=remaining_entries, deadline=deadline)
+    if not pruned.exhausted():
+        terminal = {str(item["job_id"]) for item in owned if item.get("status") in {"complete", "blocked"}}
+        root = base / "gc" / "quarantine"
+        with mutation_lock(_maintenance_state(base) / "storage-worker.lock"):
+            if root.resolve() == root and root.is_dir():
+                for directory in root.iterdir():
+                    if pruned.exhausted():
+                        break
+                    if directory.name in terminal:
+                        _prune_empty_quarantine(base, directory.name, pruned)
     return {
         "ok": True,
         "workspace_root": str(workspace),
@@ -1095,6 +1144,7 @@ def resume_pending_storage_jobs(
         "active_before": len(active),
         "resumed": results,
         "resumed_count": len(results),
+        "quarantine_directories_pruned": pruned.entries,
     }
 
 

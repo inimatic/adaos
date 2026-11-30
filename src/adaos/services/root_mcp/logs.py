@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import chain
@@ -17,7 +18,7 @@ import requests
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.runtime_paths import current_root_log_snapshots_dir
-from adaos.services.storage_hygiene import write_storage_manifest
+from adaos.services.storage_hygiene import managed_storage_run
 
 LOG_CATEGORIES: set[str] = {"adaos", "events", "yjs", "skills"}
 _MAX_SEARCH_QUERY_CHARS = 512
@@ -43,12 +44,15 @@ def root_logs_dir() -> Path:
 
 @contextmanager
 def root_log_capture(filename: str, *, save_dir: str | None = None) -> Iterator[Path]:
-    directory = Path(save_dir).expanduser() if save_dir else current_root_log_snapshots_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / filename.replace("/", "_").replace("\\", "_")
-    yield path
-    if not save_dir:
-        write_storage_manifest(path, owner="root-operations", status="complete", retention_class="log-snapshot")
+    safe_name = filename.replace("/", "_").replace("\\", "_")
+    if save_dir:
+        directory = Path(save_dir).expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        yield directory / safe_name
+        return
+    run = current_root_log_snapshots_dir() / f"capture-{uuid.uuid4().hex}"
+    with managed_storage_run(run, owner="root-operations", retention_class="log-snapshot", success_retain_seconds=None) as directory:
+        yield directory / safe_name
 
 
 def _get_directory():

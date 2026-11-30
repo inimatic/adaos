@@ -26,7 +26,7 @@ from adaos.services.core_slots import active_slot_manifest
 from adaos.services.node_config import load_config, save_config
 from adaos.services.runtime_dotenv import apply_runtime_dotenv_overrides, merged_runtime_dotenv_env
 from adaos.services.runtime_paths import current_base_dir
-from adaos.services.storage_hygiene import write_storage_manifest
+from adaos.services.storage_hygiene import managed_storage_run
 from adaos.apps.cli.active_control import resolve_control_token
 
 apply_runtime_dotenv_overrides()
@@ -296,12 +296,12 @@ def _tcp_exclusion_for_port(host: str, port: int) -> tuple[int, int] | None:
 def _write_api_bind_diagnostic(payload: dict[str, object]) -> str | None:
     try:
         root = current_base_dir() / "diagnostics"
-        root.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         port = int(payload.get("port") or 0)
-        path = root / f"api-bind-preflight-{stamp}-{port}-{uuid.uuid4().hex[:8]}.json"
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-        write_storage_manifest(path, owner="api.bind_preflight", status="complete", retention_class="evidence")
+        run = root / f"api-bind-preflight-{stamp}-{port}-{uuid.uuid4().hex[:8]}"
+        with managed_storage_run(run, owner="api.bind_preflight", retention_class="evidence", success_retain_seconds=None) as directory:
+            path = directory / "report.json"
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
         return str(path)
     except Exception:
         return None
