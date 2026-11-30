@@ -7,12 +7,16 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import requests
 
 from adaos.services.agent_context import get_ctx
+from adaos.services.runtime_paths import current_root_log_snapshots_dir
+from adaos.services.storage_hygiene import write_storage_manifest
 
 LOG_CATEGORIES: set[str] = {"adaos", "events", "yjs", "skills"}
 _MAX_SEARCH_QUERY_CHARS = 512
@@ -34,6 +38,16 @@ def root_logs_dir() -> Path:
     path = Path(raw() if callable(raw) else raw)
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+@contextmanager
+def root_log_capture(filename: str, *, save_dir: str | None = None) -> Iterator[Path]:
+    directory = Path(save_dir).expanduser() if save_dir else current_root_log_snapshots_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / filename.replace("/", "_").replace("\\", "_")
+    yield path
+    if not save_dir:
+        write_storage_manifest(path, owner="root-operations", status="complete", retention_class="log-snapshot")
 
 
 def _get_directory():

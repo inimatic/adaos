@@ -25,6 +25,8 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.core_slots import active_slot_manifest
 from adaos.services.node_config import load_config, save_config
 from adaos.services.runtime_dotenv import apply_runtime_dotenv_overrides, merged_runtime_dotenv_env
+from adaos.services.runtime_paths import current_base_dir
+from adaos.services.storage_hygiene import write_storage_manifest
 from adaos.apps.cli.active_control import resolve_control_token
 
 apply_runtime_dotenv_overrides()
@@ -291,19 +293,15 @@ def _tcp_exclusion_for_port(host: str, port: int) -> tuple[int, int] | None:
     return None
 
 
-def _runtime_preflight_diagnostics_dir(repo_root: Path) -> Path:
-    root = Path(repo_root).expanduser().resolve() / ".adaos" / "diagnostics"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
-def _write_api_bind_diagnostic(repo_root: Path, payload: dict[str, object]) -> str | None:
+def _write_api_bind_diagnostic(payload: dict[str, object]) -> str | None:
     try:
-        root = _runtime_preflight_diagnostics_dir(repo_root)
+        root = current_base_dir() / "diagnostics"
+        root.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         port = int(payload.get("port") or 0)
-        path = root / f"api-bind-preflight-{stamp}-{port}.json"
+        path = root / f"api-bind-preflight-{stamp}-{port}-{uuid.uuid4().hex[:8]}.json"
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        write_storage_manifest(path, owner="api.bind_preflight", status="complete", retention_class="evidence")
         return str(path)
     except Exception:
         return None
@@ -427,7 +425,7 @@ def _should_attempt_api_port_repair(host: str, port: int, probe: dict[str, objec
     return normalized_host in {"", "127.0.0.1", "localhost", "0.0.0.0"}
 
 
-def _repair_windows_api_port_exclusion(host: str, port: int, probe: dict[str, object], repo_root: Path) -> dict[str, object]:
+def _repair_windows_api_port_exclusion(host: str, port: int, probe: dict[str, object]) -> dict[str, object]:
     report: dict[str, object] = {
         "schema_version": "adaos.api_bind_repair.v1",
         "attempted": False,
@@ -442,7 +440,7 @@ def _repair_windows_api_port_exclusion(host: str, port: int, probe: dict[str, ob
         return report
     if not _is_windows_admin():
         report["skipped_reason"] = "not_admin"
-        _write_api_bind_diagnostic(repo_root, _api_bind_diagnostic_snapshot(host, int(port), probe=probe, repair=report))
+        _write_api_bind_diagnostic(_api_bind_diagnostic_snapshot(host, int(port), probe=probe, repair=report))
         return report
 
     report["attempted"] = True
@@ -485,7 +483,6 @@ def _repair_windows_api_port_exclusion(host: str, port: int, probe: dict[str, ob
     report["after"] = _api_bind_diagnostic_snapshot(host, target, probe=after_probe).get("windows", {})
     report["repaired"] = after_probe.get("ok") is True and not after_probe.get("occupied_by")
     diagnostic_path = _write_api_bind_diagnostic(
-        repo_root,
         _api_bind_diagnostic_snapshot(host, target, probe=after_probe, repair=report),
     )
     if diagnostic_path:
@@ -515,15 +512,13 @@ def _resolve_implicit_api_port_fallback(host: str, port: int, *, explicit_port: 
     probe = _probe_api_bind_availability(host, int(port))
     if probe.get("ok") is True:
         return host, int(port)
-    repo_root = _repo_root_for_runtime_preflight()
-    repair = _repair_windows_api_port_exclusion(host, int(port), probe, repo_root)
+    repair = _repair_windows_api_port_exclusion(host, int(port), probe)
     if repair.get("repaired") is True:
         typer.secho(f"[AdaOS] repaired local API port {int(port)}; continuing on the standard port.", fg=typer.colors.GREEN)
         return host, int(port)
     if probe.get("error") not in {"PortExcluded", "PermissionDenied"}:
         return host, int(port)
     diagnostic_path = _write_api_bind_diagnostic(
-        repo_root,
         _api_bind_diagnostic_snapshot(host, int(port), probe=probe, repair=repair),
     )
     for candidate in _api_port_fallback_candidates(int(port)):
@@ -687,14 +682,13 @@ def _run_api_pre_stop_preflight(
         return {**native, "repo_root": str(repo_root), "host": host, "port": int(port)}
     bind_probe = _probe_api_bind_availability(host, port)
     if bind_probe.get("ok") is not True:
-        repair = _repair_windows_api_port_exclusion(host, int(port), bind_probe, repo_root)
+        repair = _repair_windows_api_port_exclusion(host, int(port), bind_probe)
         if repair.get("repaired") is True:
             bind_probe = _probe_api_bind_availability(host, port)
         if bind_probe.get("ok") is True:
             typer.secho(f"[AdaOS] repaired local API port {int(port)} before startup.", fg=typer.colors.GREEN)
         else:
             diagnostic_path = _write_api_bind_diagnostic(
-                repo_root,
                 _api_bind_diagnostic_snapshot(host, int(port), probe=bind_probe, repair=repair),
             )
             error = dict(bind_probe)

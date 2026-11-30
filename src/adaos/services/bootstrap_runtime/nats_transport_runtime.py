@@ -46,6 +46,7 @@ from adaos.services.nats_errors import (
     nats_error_summary,
 )
 from adaos.services.node_config import load_config
+from adaos.services.root_mcp.logs import root_log_capture
 from adaos.services.realtime_sidecar import (
     probe_realtime_sidecar_ready,
     realtime_sidecar_diag_path,
@@ -3401,9 +3402,6 @@ async def _run_nats_root_transport(
                     if snapshot_lines < 50:
                         snapshot_lines = 50
 
-                    out_dir = Path(".adaos") / "root_log_snapshots"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-
                     def _fetch_one(fname: str) -> tuple[str, str]:
                         import urllib.parse as _up
                         import urllib.request as _ureq
@@ -3523,13 +3521,14 @@ async def _run_nats_root_transport(
                     for fname in want:
                         try:
                             url, body = await asyncio.to_thread(_fetch_one, fname)
-                            fn = out_dir / f"{ts}__{(tag0 or 'no_tag')}__{fname.replace('/', '_')}"
-                            fn.write_text(body, encoding="utf-8", errors="replace")
+                            filename = f"{ts}__{tag0 or 'no_tag'}__{fname}"
+                            with root_log_capture(filename) as fn:
+                                fn.write_text(body, encoding="utf-8", errors="replace")
                             try:
                                 ex = _extract_tag_lines(body, tag0)
                                 if ex:
-                                    fn2 = out_dir / f"{ts}__{(tag0 or 'no_tag')}__{fname.replace('/', '_')}__extract.log"
-                                    fn2.write_text(ex, encoding="utf-8", errors="replace")
+                                    with root_log_capture(f"{filename}__extract.log") as fn2:
+                                        fn2.write_text(ex, encoding="utf-8", errors="replace")
                                     try:
                                         if os.getenv("HUB_ROOT_LOG_SNAPSHOT_EXTRACT_PRINT", "0") == "1":
                                             try:

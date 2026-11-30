@@ -1263,6 +1263,9 @@ def test_sparse_sync_keeps_runtime_scenarios_and_materializes_required_skills(tm
     assert result["patterns"] == [
         "registry.json",
         "semantic",
+        "/.gitignore",
+        "/skills/.gitignore",
+        "/scenarios/.gitignore",
         "skills/media_center_skill",
         "skills/mediaserver",
         "skills/voice_chat_skill",

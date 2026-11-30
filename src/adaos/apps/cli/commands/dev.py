@@ -52,6 +52,7 @@ from adaos.services.root_mcp.codex_bridge import (
     write_codex_bridge_profile,
 )
 from adaos.services.root_mcp.client import RootMcpClient, RootMcpClientConfig
+from adaos.services.root_mcp.logs import root_log_capture
 from adaos.services.root_mcp.smoke import run_root_mcp_smoke
 from adaos.services.nats_config import normalize_nats_ws_url
 from adaos.services.node_runtime_state import save_nats_runtime_config
@@ -1113,8 +1114,8 @@ def root_logs(
         help="ROOT_TOKEN used for dev logs. Falls back to ROOT_TOKEN/ADAOS_ROOT_TOKEN environment variables.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Output raw JSON."),
-    save_dir: str = typer.Option(".adaos/root_logs", "--save-dir", help="Save logs snapshot into this directory."),
-    save: bool = typer.Option(False, "--save", help="Save logs snapshot to a file in --save-dir."),
+    save_dir: Optional[str] = typer.Option(None, "--save-dir", help="Override the node's Root log snapshot directory."),
+    save: bool = typer.Option(False, "--save", help="Save logs snapshot to a file."),
 ) -> None:
     service = _service()
     cfg = get_ctx().config
@@ -1142,15 +1143,11 @@ def root_logs(
     if save:
         try:
             from datetime import datetime
-            from pathlib import Path
 
-            out_dir = Path(save_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
             ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
             hub_tag = (hub_id if hub_id is not None else "auto") or "all"
             fname = f"root_logs_{ts}_min{int(minutes)}_hub{hub_tag}.log"
-            out_path = out_dir / fname
-            with out_path.open("w", encoding="utf-8") as f:
+            with root_log_capture(fname, save_dir=save_dir) as out_path, out_path.open("w", encoding="utf-8") as f:
                 for it in items:
                     if not isinstance(it, dict):
                         continue
@@ -1224,8 +1221,8 @@ def root_log_tail(
         help="ROOT_TOKEN used for dev logs. Falls back to ROOT_TOKEN/ADAOS_ROOT_TOKEN environment variables.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Output raw JSON."),
-    save_dir: str = typer.Option(".adaos/root_logs", "--save-dir", help="Save log tail into this directory."),
-    save: bool = typer.Option(False, "--save", help="Save log tail to a file in --save-dir."),
+    save_dir: Optional[str] = typer.Option(None, "--save-dir", help="Override the node's Root log snapshot directory."),
+    save: bool = typer.Option(False, "--save", help="Save log tail to a file."),
 ) -> None:
     service = _service()
     try:
@@ -1244,14 +1241,9 @@ def root_log_tail(
     if save:
         try:
             from datetime import datetime
-            from pathlib import Path
 
-            out_dir = Path(save_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
             ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-            safe_rel = str(rel).replace("/", "_").replace("\\", "_")
-            out_path = out_dir / f"log_tail_{ts}_{safe_rel}.log"
-            with out_path.open("w", encoding="utf-8") as f:
+            with root_log_capture(f"log_tail_{ts}_{rel}.log", save_dir=save_dir) as out_path, out_path.open("w", encoding="utf-8") as f:
                 for ln in out_lines:
                     f.write(str(ln) + "\n")
             typer.echo(f"Saved: {out_path}")

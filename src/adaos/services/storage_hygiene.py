@@ -129,6 +129,7 @@ STORAGE_CATALOG: tuple[StorageSpec, ...] = (
     ),
     StorageSpec("adaos_root_logs", "root_logs", "base", "logs", "root-operations", cleanup="children", retention_seconds=14 * 86400, pressure_retention_seconds=3 * 86400, selector="rotated_logs"),
     StorageSpec("adaos_root_log_snapshots", "root_log_snapshots", "base", "evidence", "root-operations", cleanup="children", retention_seconds=30 * 86400, pressure_retention_seconds=7 * 86400, manifest_required=True),
+    StorageSpec("adaos_logs_root_snapshots", "logs/snapshots/root", "base", "evidence", "root-operations", cleanup="children", retention_seconds=30 * 86400, pressure_retention_seconds=7 * 86400, manifest_required=True),
     StorageSpec("adaos_chrome_profile", "chrome-headless-profile", "base", "cache", "browser-runtime", cleanup="self", retention_seconds=7 * 86400, pressure_retention_seconds=86400, manifest_required=True, legacy_cleanup_allowed=True),
     StorageSpec("adaos_runtime", "runtime", "base", "operational", "runtime"),
     StorageSpec("adaos_models", "models", "base", "models", "model-runtime"),

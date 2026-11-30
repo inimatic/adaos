@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -33,6 +34,8 @@ from adaos.apps.cli.commands import api as api_cmd
 from adaos.apps.cli.commands import dev as dev_cmd
 from adaos.services.runtime_dotenv import merged_runtime_dotenv_env
 from adaos.services.node_config import NodeConfig
+from adaos.services import runtime_paths
+from adaos.services.root_mcp.logs import root_log_capture
 from typer.testing import CliRunner
 
 
@@ -172,6 +175,24 @@ def test_bind_preflight_reports_windows_excluded_port(monkeypatch):
     assert result["range"] == [8730, 8829]
 
 
+def test_diagnostics_and_root_snapshots_follow_node_home(monkeypatch, tmp_path):
+    node_home = tmp_path / "node-home"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(node_home))
+    monkeypatch.setattr(runtime_paths, "_ctx_path", lambda _: None)
+
+    report = Path(api_cmd._write_api_bind_diagnostic({"port": 8777}))
+    with root_log_capture("root.log") as snapshot:
+        snapshot.write_text("root log\n", encoding="utf-8")
+
+    assert report.parent == node_home / "diagnostics"
+    assert snapshot == node_home / "logs" / "snapshots" / "root" / "root.log"
+    for path in (report, snapshot):
+        manifest = path.with_name(path.name + "..adaos-storage.json")
+        assert json.loads(manifest.read_text(encoding="utf-8"))["status"] == "complete"
+    assert not (tmp_path / ".adaos").exists()
+
+
 def test_implicit_api_port_repair_precedes_fallback(monkeypatch):
     monkeypatch.setattr(
         api_cmd,
@@ -182,13 +203,13 @@ def test_implicit_api_port_repair_precedes_fallback(monkeypatch):
     monkeypatch.setattr(
         api_cmd,
         "_repair_windows_api_port_exclusion",
-        lambda host, port, probe, repo_root: {"attempted": True, "repaired": True},
+        lambda host, port, probe: {"attempted": True, "repaired": True},
     )
 
     assert _resolve_implicit_api_port_fallback("127.0.0.1", 8777, explicit_port=False) == ("127.0.0.1", 8777)
 
 
-def test_implicit_api_port_fallback_skips_windows_reserved_port(monkeypatch):
+def test_implicit_api_port_fallback_skips_windows_reserved_port(monkeypatch, tmp_path):
     def _probe(host, port):
         if int(port) == 8779:
             return {"ok": False, "error": "PortExcluded"}
@@ -197,6 +218,7 @@ def test_implicit_api_port_fallback_skips_windows_reserved_port(monkeypatch):
         return {"ok": False, "error": "PermissionDenied"}
 
     monkeypatch.setattr("adaos.apps.cli.commands.api._probe_api_bind_availability", _probe)
+    monkeypatch.setattr(api_cmd, "current_base_dir", lambda: tmp_path)
 
     assert _resolve_implicit_api_port_fallback("127.0.0.1", 8779, explicit_port=False) == ("127.0.0.1", 8877)
     assert _resolve_implicit_api_port_fallback("127.0.0.1", 8779, explicit_port=True) == ("127.0.0.1", 8779)
@@ -218,7 +240,7 @@ def test_api_preflight_uses_successful_port_repair(monkeypatch, tmp_path):
     monkeypatch.setattr(
         api_cmd,
         "_repair_windows_api_port_exclusion",
-        lambda host, port, probe, repo_root: {"attempted": True, "repaired": True},
+        lambda host, port, probe: {"attempted": True, "repaired": True},
     )
     monkeypatch.setattr(api_cmd, "_skills_root_for_runtime_preflight", lambda repo_root: tmp_path / "skills")
     monkeypatch.setattr(api_cmd, "_run_runtime_import_preflight", lambda repo_root, skills_root: {"ok": True})
