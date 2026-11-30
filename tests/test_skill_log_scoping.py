@@ -19,6 +19,7 @@ from adaos.services.logging import (
     setup_logging,
 )
 from adaos.services.root_mcp.logs import list_local_logs
+from adaos.services.policy.application import bind_application, clear_application
 from adaos.services.skill.service_supervisor import ServiceSkillSupervisor
 from adaos.services.ui_runtime_diagnostics import ingest_ui_runtime_diagnostics
 import adaos.services.ui_runtime_diagnostics as ui_runtime_diagnostics
@@ -159,13 +160,18 @@ def test_application_logs_survive_slot_changes_and_keep_release_identity(tmp_pat
         }}
         assert supervisor._service_log_path("example", None).parent == log.parent
 
-        ctx.application_log_identity = ("media", "1.3.3")
+        ctx.application_log_identity = None
+        bind_application({
+            "application_id": "media", "application_release_version": "1.3.3",
+            "component_ref": "skill:example",
+        })
         assert skill_context.set("example", source)
-        assert skill_context.get().runtime_log_path.parent != log.parent
+        assert skill_context.get().runtime_log_path.parent == paths.logs_dir() / "applications/media/1.3.3/example"
         payload = list_local_logs(category="skills", logs_dir=paths.logs_dir(), query="slot")
         assert payload["items"][0]["rel"] == "applications/media/1.3.2/example/service.example.runtime.log"
         assert payload["content_search"]["matches"][0]["rel"] == payload["items"][0]["rel"]
     finally:
+        clear_application()
         skill_context.clear()
         clear_ctx()
 

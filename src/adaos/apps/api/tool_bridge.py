@@ -2841,6 +2841,7 @@ async def _authorize_application_tool_call(
         "application_id": runtime["application_id"],
         "application_title": application.display["title"],
         "release_digest": runtime["release_digest"],
+        "application_release_version": runtime["release"].project_release.version if component is not None else None,
         "runtime_source": runtime_source,
         "runtime_root_ref": runtime_root_ref,
         "package_digest": component.digest if component is not None else "",

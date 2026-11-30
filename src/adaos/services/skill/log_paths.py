@@ -5,6 +5,7 @@ from pathlib import Path
 
 from yaml import YAMLError
 
+from adaos.services.policy.application import current_application
 from adaos.services.yaml_documents import load_safe_yaml
 
 
@@ -18,7 +19,7 @@ def skill_log_directory(paths, name: str, version: str | None, application_id: s
 
 def bound_skill_log_paths(ctx, name: str, skill_root: Path) -> dict[str, Path | None]:
     """Resolve the log target while binding the exact loaded skill source."""
-    owner = getattr(ctx, "application_log_identity", None)
+    owner = _application_log_identity(ctx, name)
     if owner:
         application_id, version = owner
     else:
@@ -39,6 +40,16 @@ def bound_skill_log_paths(ctx, name: str, skill_root: Path) -> dict[str, Path | 
     return resolved
 
 
+def _application_log_identity(ctx, name: str) -> tuple[str, str] | None:
+    verified = current_application() or {}
+    if verified.get("component_ref") == f"skill:{name}":
+        application_id = verified.get("application_id")
+        version = verified.get("application_release_version")
+        if isinstance(application_id, str) and application_id and isinstance(version, str) and version:
+            return application_id, version
+    return getattr(ctx, "application_log_identity", None)
+
+
 def active_skill_ui_log_path(ctx, name: str) -> Path:
     paths = ctx.paths
     path_fn = getattr(paths, "skill_ui_diagnostics_log_path", None)
@@ -52,7 +63,7 @@ def active_skill_ui_log_path(ctx, name: str) -> Path:
     versioned = getattr(paths, "versioned_skill_logs_dir", None)
     if not callable(versioned) or safe_name != name:
         return fallback
-    owner = getattr(ctx, "application_log_identity", None)
+    owner = _application_log_identity(ctx, name)
     if owner:
         return Path(versioned(name, owner[1], owner[0])) / fallback.name
 

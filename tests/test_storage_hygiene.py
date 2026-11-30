@@ -408,6 +408,23 @@ def test_periodic_cleanup_prunes_only_empty_owned_quarantine(tmp_path):
     assert unknown.is_dir()
 
 
+def test_cleanup_supports_managed_diagnostic_in_separate_node_home(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    base = tmp_path / "node-home"
+    run = base / "diagnostics" / "bind-preflight"
+    with storage_hygiene.managed_storage_run(run, owner="test", retention_class="evidence"):
+        (run / "report.json").write_text("{}", encoding="utf-8")
+
+    plan = storage_hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base, spec_ids={"adaos_diagnostics"})
+    assert [item["workspace_path"] for item in plan["candidates"]] == [".adaos/diagnostics/bind-preflight"]
+    job = storage_hygiene.apply_storage_cleanup_plan(plan["plan_digest"], workspace_root=workspace, base_dir=base)
+
+    assert job["status"] == "complete"
+    assert not run.exists()
+    assert workspace.is_dir() and base.is_dir()
+
+
 def test_cleanup_plan_digest_rejects_tampering(tmp_path: Path) -> None:
     workspace, base = _workspace(tmp_path)
     cache = workspace / ".ruff_cache"

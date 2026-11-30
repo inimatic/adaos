@@ -132,6 +132,7 @@ STORAGE_CATALOG: tuple[StorageSpec, ...] = (
     StorageSpec("adaos_root_logs", "root_logs", "base", "logs", "root-operations", cleanup="children", retention_seconds=14 * 86400, pressure_retention_seconds=3 * 86400, selector="rotated_logs"),
     StorageSpec("adaos_root_log_snapshots", "root_log_snapshots", "base", "evidence", "root-operations", cleanup="children", retention_seconds=30 * 86400, pressure_retention_seconds=7 * 86400, manifest_required=True),
     StorageSpec("adaos_logs_root_snapshots", "logs/snapshots/root", "base", "evidence", "root-operations", cleanup="children", retention_seconds=30 * 86400, pressure_retention_seconds=7 * 86400, manifest_required=True),
+    StorageSpec("adaos_legacy_logs", "logs/legacy", "base", "evidence", "logging", cleanup="children", retention_seconds=30 * 86400, pressure_retention_seconds=7 * 86400, manifest_required=True),
     StorageSpec("adaos_chrome_profile", "chrome-headless-profile", "base", "cache", "browser-runtime", cleanup="self", retention_seconds=7 * 86400, pressure_retention_seconds=86400, manifest_required=True, legacy_cleanup_allowed=True),
     StorageSpec("adaos_runtime", "runtime", "base", "operational", "runtime"),
     StorageSpec("adaos_models", "models", "base", "models", "model-runtime"),
@@ -239,6 +240,8 @@ def _external_storage_root(path: Path, workspace: Path, base: Path | None = None
 def _workspace_key(path: Path, workspace: Path, base: Path | None = None) -> str:
     resolved = path.expanduser().resolve()
     if not _is_relative_to(resolved, workspace):
+        if base is not None and resolved.is_relative_to(base):
+            return (Path(".adaos") / resolved.relative_to(base)).as_posix()
         external = _external_storage_root(resolved, workspace, base)
         if external:
             root, relative, _ = external
@@ -700,6 +703,9 @@ def plan_storage_cleanup(
         if spec.cleanup not in {"self", "children"}:
             continue
         root = _spec_path(spec, workspace, base)
+        if spec.scope == "base" and root != base / spec.relative_path:
+            skipped_counts["linked_cleanup_root"] = skipped_counts.get("linked_cleanup_root", 0) + 1
+            continue
         if not root.exists():
             continue
         paths: Iterable[Path]
@@ -1186,7 +1192,7 @@ def apply_storage_cleanup_plan(
         job["items"].append(item)
         _write_job(base, job)
         external = _external_storage_root(source, workspace, base)
-        if (not _is_relative_to(source, workspace) and not external) or source in {workspace, base} or (external and source == external[0]):
+        if (not source.is_relative_to(workspace) and not source.is_relative_to(base) and not external) or source in {workspace, base} or (external and source == external[0]):
             item["status"] = "error"
             item["error"] = "unsafe_source_path"
             _write_job(base, job)
@@ -1255,6 +1261,10 @@ def apply_storage_cleanup_plan(
                 _write_job(base, job)
                 continue
         destination = selected_quarantine / str(candidate["spec_id"]) / _safe_destination_name(candidate)
+        if selected_quarantine.resolve() != selected_quarantine or not destination.resolve().is_relative_to(selected_quarantine):
+            item.update(status="error", error="unsafe_quarantine_path")
+            _write_job(base, job)
+            continue
         destination.parent.mkdir(parents=True, exist_ok=True)
         try:
             if source.stat().st_dev != destination.parent.stat().st_dev:
