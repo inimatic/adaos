@@ -865,8 +865,11 @@ def _local_guarded_executor(tmp_path):
     hooks = Hooks()
     adapter = LocalComponentDeploymentAdapter(local_node_id="node-local", workspace_root=workspace,
         state_root=tmp_path, package_store=store, fetch_package=lambda p: store.read(p.digest), hooks=hooks)
+    from adaos.services.project_deployment.workspace_admission import workspace_admission_warnings
+
     runtime = ProjectDeploymentRuntime(store=ProjectDeploymentStore(state_dir=tmp_path),
-        releases=Releases(*plans), inventory=Inventory(), adapter=adapter, local_node_id="node-local")
+        releases=Releases(*plans), inventory=Inventory(), adapter=adapter, local_node_id="node-local",
+        local_admission_policy=lambda plan: workspace_admission_warnings(workspace, plan.changes, "node-local"))
     executor = ApplicationDeploymentExecutor(runtime=runtime, state_dir=tmp_path, workspace_root=workspace)
 
     def plan(kind, index):
@@ -887,6 +890,30 @@ def test_local_reviewed_update_commits_lock_before_managed_runtime_hook(tmp_path
     assert updated["workspace_activation"]["status"] == "completed"
     assert hooks.active == "1.1.0"
     assert hooks.calls == ["1.0.0", "1.1.0"]
+
+
+def test_local_reviewed_update_rolls_back_if_the_new_workspace_plan_is_blocked(tmp_path):
+    from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
+
+    executor, hooks, plans, plan = _local_guarded_executor(tmp_path)
+    assert executor(plan("install", 0))["status"] == "active"
+    lock_path = executor.workspace_root / ".adaos/workspace.lock.json"
+    old_lock = load_workspace_lock(lock_path).to_dict()
+    target_digest = plans[1].release.release_digest
+    original_policy = executor.runtime.local_admission_policy
+
+    def reject_new_plan(deployment):
+        if deployment.release_digest == target_digest:
+            assert load_workspace_lock(lock_path).slots[0].release_digest == target_digest
+            return ("blocked:skill:worker:stand_policy",)
+        return original_policy(deployment)
+
+    executor.runtime.local_admission_policy = reject_new_plan
+    result = executor(plan("update", 1))
+    assert result["status"] == "failed"
+    assert "blocked:skill:worker:stand_policy" in result["message"]
+    assert load_workspace_lock(lock_path).to_dict() == old_lock
+    assert hooks.calls == ["1.0.0"]
 
 
 def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub(tmp_path):

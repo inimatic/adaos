@@ -108,7 +108,7 @@ def project_pending_action(
     semantic = _mapping(interaction)
     view = _mapping(presentation)
     metadata = _mapping(semantic.get("metadata"))
-    if metadata.get("interaction_role") == "action_menu":
+    if conversation_store.is_conversation_action_menu(semantic):
         raise PendingActionProjectionError("action menus belong to their conversation")
     interaction_id = str(semantic.get("interaction_id") or "").strip()
     generation = int(semantic.get("generation") or 0)
@@ -181,6 +181,13 @@ def project_pending_action(
         }
     )
     owner = str(semantic.get("owner") or "").strip()
+    task_id = _mapping(semantic.get("task_ref")).get("id")
+    workflow_id = _mapping(semantic.get("workflow_ref")).get("id")
+    process = {
+        "id": str(task_id or workflow_id or "").strip()[:300],
+        "title": str(metadata.get("process_title") or metadata.get("workflow_type") or "").strip()[:300],
+        "stage": str(metadata.get("process_stage") or metadata.get("state") or "").strip()[:300],
+    }
     message_receipts = _mapping(_mapping(view.get("metadata")).get("message_receipts"))
     receipt_values = [message_receipts.get("prompt")]
     receipt_values.extend(_mapping(message_receipts.get("actions")).values())
@@ -204,6 +211,7 @@ def project_pending_action(
         "subject_digest": _digest(subject),
         "plan_digest": _digest(view.get("plan") or {}),
         "owner": owner,
+        "process": {key: value for key, value in process.items() if value},
         "participants": list(dict.fromkeys([owner, *participant_scopes])),
         "prompt": str(view.get("prompt") or semantic.get("prompt") or "").strip(),
         "locale_context": _mapping(semantic.get("locale_context")) or None,

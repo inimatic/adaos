@@ -108,6 +108,37 @@ def _operate(service: ResourceWorkbenchService, operation_id: str, **values) -> 
     )
 
 
+def test_owned_resource_receipt_is_observed_after_restart_without_a_second_write(tmp_path):
+    LocalCrudResourceService(state_dir=tmp_path).materialize(_bundle())
+    request = {
+        "schema": "adaos.resource.operation.v1",
+        "resource_type": "skill.flowboard_skill.work_items",
+        "operation_id": "update",
+        "idempotency_key": "item-one-first-update",
+        "record_id": "one",
+        "expected_revision": 1,
+        "payload": {"title": "Saved once"},
+        "context": {},
+        "actor": {"id": "owner:test", "role": "owner"},
+        "subject": {},
+        "delegation": {},
+    }
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+    assert workbench.observe_operation(request)["status"] == "unknown"
+    written = workbench.operate(request, recovery_key="verified-browser-recovery")["result"]
+    reopened = ResourceWorkbenchService(state_dir=tmp_path)
+    assert reopened.observe_operation(request)["result"] == written
+    assert reopened.recover_operation(request["resource_type"], "update", "verified-browser-recovery") == {
+        "ok": True, "status": "completed", "resource_type": request["resource_type"], "operation_id": "update",
+    }
+    replay = reopened.operate(request)
+    assert replay["replayed"] and replay["result"]["record"]["revision"] == 2
+    with pytest.raises(ResourceConflict, match="different intent"):
+        reopened.operate({**request, "payload": {"title": "Changed intent"}})
+    foreign = {**request, "actor": {"id": "another", "role": "owner"}}
+    assert reopened.observe_operation(foreign)["status"] == "unknown"
+
+
 def test_resolved_manifest_without_resource_declarations_is_a_noop() -> None:
     assert declaration_paths({"resource_runtime": {}}) == []
     with pytest.raises(ValueError, match="must be an array"):

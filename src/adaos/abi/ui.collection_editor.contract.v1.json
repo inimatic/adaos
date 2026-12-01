@@ -1,7 +1,7 @@
 {
   "schema": "adaos.ui.component_contract.v1",
   "contract_id": "ui.collection_editor",
-  "version": "1.2.1",
+  "version": "1.4.0",
   "owner": "adaos.core.ui",
   "projection_version": "1",
   "applicability": {
@@ -560,6 +560,12 @@
         "declared_action"
       ],
       "authority": "declared_command"
+    },
+    "client.widget_interaction": {
+      "owner": "adaos.client.renderer",
+      "implementation": "PageWidgetHostComponent",
+      "effects": ["read_status", "command_status"],
+      "authority": "presentation_only"
     }
   },
   "mappings": [
@@ -633,6 +639,12 @@
         "modal",
         "side_sheet"
       ],
+      "choice": {
+        "source_field": "surface",
+        "default": "inline",
+        "default_owner": "compiler",
+        "material_change": "author_acceptance"
+      },
       "obligations": [
         "editor.reachable",
         "editor.cancel_no_write"
@@ -673,6 +685,21 @@
         "collection.metadata_realized",
         "collection.preview_realized"
       ]
+    },
+    {
+      "id": "collection.presentation",
+      "relation": "alternative",
+      "source_roles": ["collection"],
+      "condition": "collection.presentation",
+      "required": ["client.widget_interaction"],
+      "alternatives": ["list", "table", "cards"],
+      "choice": {
+        "source_field": "presentation",
+        "default": "list",
+        "default_owner": "compiler",
+        "material_change": "author_acceptance"
+      },
+      "obligations": ["selection.stable_id", "collection.metadata_realized", "collection.preview_realized"]
     }
   ],
   "constraints": {

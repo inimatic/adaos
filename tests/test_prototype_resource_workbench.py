@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi import Request
 
 from adaos.sdk.developer import prototypes as developer_prototypes
 from adaos.sdk.developer.prototypes import derive_board_resource_spec
@@ -79,6 +80,55 @@ def test_materialization_cannot_replace_another_projects_resource(tmp_path):
     with pytest.raises(PrototypeResourceConflict, match="another Project"):
         service.materialize(foreign)
     assert service.snapshot(original["resource_type"]) == original
+
+
+def test_prototype_create_receipt_is_correlated_and_replays_without_creating_again(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from adaos.apps.api import resources
+    from adaos.domain.personalization_access import SubjectRef
+
+    state = PrototypeResourceService(state_dir=tmp_path).materialize(_bundle())["state"]
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+    request = {
+        "schema": "adaos.resource.operation.v1",
+        "resource_type": state["resource_type"],
+        "operation_id": "create",
+        "idempotency_key": "new-card",
+        "payload": {"title": "One new card", "status": "planned"},
+        "context": {},
+        "actor": {"id": "author", "role": "owner"},
+        "subject": {},
+        "delegation": {},
+    }
+    recovery = {name: request[name] for name in ("resource_type", "operation_id", "idempotency_key")}
+    recovery["resume_ref"] = "a" * 32
+    caller = "local-owner"
+
+    def authenticate(http_request: Request) -> None:
+        http_request.state.adaos_verified_caller = SubjectRef("user", caller)
+
+    app = FastAPI()
+    app.include_router(resources.router, prefix="/api/resources")
+    app.dependency_overrides[resources.require_token] = authenticate
+    app.dependency_overrides[resources._get_service] = lambda: ResourceWorkbenchService(state_dir=tmp_path)
+    with TestClient(app) as client:
+        assert client.post("/api/resources/operation-recovery", json=recovery).json() == {"ok": False, "status": "unknown"}
+        committed = client.post("/api/resources/operate", json={**request, "resume_ref": recovery["resume_ref"]})
+        assert committed.status_code == 200
+        first = committed.json()["result"]
+        observed = client.post("/api/resources/operation-outcome", json=request)
+        assert observed.status_code == 200 and observed.json()["result"] == first
+        recovered = client.post("/api/resources/operation-recovery", json=recovery)
+        assert recovered.json() == {
+            "ok": True, "status": "completed", "resource_type": state["resource_type"], "operation_id": "create",
+        }
+        caller = "another-owner"
+        assert client.post("/api/resources/operation-recovery", json=recovery).json() == {"ok": False, "status": "unknown"}
+    assert workbench.operate(request)["result"] == first
+    rows = workbench.query({"resource_type": state["resource_type"]})["items"]
+    assert [row["id"] for row in rows if row["title"] == "One new card"] == [first["record_id"]]
 
 
 def _record_schema() -> dict:

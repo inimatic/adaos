@@ -9,6 +9,7 @@ from dataclasses import asdict
 import hashlib
 from importlib import metadata
 import json
+import logging
 import os
 from pathlib import Path
 import platform
@@ -52,6 +53,26 @@ class SourceValidationUnavailable(RuntimeError):
     code = "project_source_validation_environment_unavailable"
 
 
+class SourceValidationEnvironmentChanged(SourceValidationUnavailable):
+    code = "project_source_validation_environment_changed"
+
+
+_LOG = logging.getLogger(__name__)
+_TEST_PROCESS_ENV: dict[str, str] | None = None
+_TEST_DEPENDENCY_PATHS: tuple[str, ...] | None = None
+
+
+def configure_source_validation_process() -> None:
+    """Capture the Core process inputs before activation binds individual skills."""
+    global _TEST_PROCESS_ENV, _TEST_DEPENDENCY_PATHS
+    _TEST_PROCESS_ENV = dict(os.environ)
+    _TEST_DEPENDENCY_PATHS = tuple(sys.path)
+
+
+def _process_env() -> dict[str, str]:
+    return dict(os.environ) if _TEST_PROCESS_ENV is None else _TEST_PROCESS_ENV
+
+
 def _core_input_digest(source: Path) -> str:
     """ABI schemas, compiler rules, prompts and templates are executable inputs too."""
     from adaos.services.bootstrap_update import core_runtime_inputs
@@ -77,13 +98,24 @@ def validation_environment() -> dict:
         for path in core_build_inputs(repo):
             if path.is_file():
                 build_configuration[path.relative_to(repo).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-    config = dict(os.environ)
+    config = _process_env()
+    distributions = (metadata.distributions() if _TEST_DEPENDENCY_PATHS is None
+                     else metadata.distributions(path=_TEST_DEPENDENCY_PATHS))
     return {"schema": "adaos.project.source_test_environment.v1",
             "python": sys.version, "interpreter": sys.executable,
             "platform": platform.platform(), "core_digest": _core_input_digest(source),
             "core_build_configuration_digest": canonical_payload_digest(build_configuration),
-            "dependencies": sorted([d.metadata.get("Name", ""), d.version] for d in metadata.distributions()),
+            "dependencies": sorted([d.metadata.get("Name", ""), d.version] for d in distributions),
             "configuration_digest": canonical_payload_digest(config)}
+
+
+def _assert_environment(expected: dict, checkpoint: str) -> None:
+    observed = validation_environment()
+    if observed != expected:
+        changed = sorted(key for key in expected.keys() | observed.keys() if expected.get(key) != observed.get(key))
+        _LOG.warning("Frozen Project validation inputs changed checkpoint=%s fields=%s", checkpoint, ",".join(changed))
+        raise SourceValidationEnvironmentChanged(
+            f"Core or test environment changed during validation; {checkpoint} not reusable")
 
 
 def _cached_record(path: Path) -> dict:
@@ -133,6 +165,7 @@ def validate_restored_project(*, workspace: Path, project_id: str,
                member["ref"].split(":")[1] / "tests").is_dir()]
     test_plan = {"schema": "adaos.project.test_plan.v1",
                  "suites": [member["ref"] for member in suites], "complete_suite": True}
+    test_env = _process_env()
     identity = {"schema": "adaos.project.source_validation.v1", "project_id": project_id,
                 "source_snapshot_digest": snapshot_digest, "test_plan": test_plan,
                 "environment": validation_environment()}
@@ -176,7 +209,7 @@ def validate_restored_project(*, workspace: Path, project_id: str,
                     interpreter=Path(sys.executable),
                     python_paths=[str(workspace), str(Path(__file__).resolve().parents[3])],
                     dev_mode=True, complete_suite=True, timeout_seconds=min(timeout_seconds, remaining),
-                    extra_env={"ADAOS_DEV_DIR": str(workspace), "PYTHONDONTWRITEBYTECODE": "1"},
+                    base_env=test_env, extra_env={"ADAOS_DEV_DIR": str(workspace), "PYTHONDONTWRITEBYTECODE": "1"},
                     skill_name=name if kind == "skill" else None)
             except subprocess.TimeoutExpired:
                 raise SourceValidationTimeout("Frozen test package timed out; source and completed package receipts retained") from None
@@ -184,8 +217,7 @@ def validate_restored_project(*, workspace: Path, project_id: str,
                 raise SourceValidationUnavailable("Frozen test process unavailable; inspect retained private logs") from None
             if capture_project(workspace, project_id).digest != before.digest:
                 raise SourceValidationError("Test package changed its frozen source; its result cannot be reused")
-            if validation_environment() != identity['environment']:
-                raise SourceValidationUnavailable("Core or test environment changed during validation; package result not reusable")
+            _assert_environment(identity['environment'], "package result")
             row = {"ref": member["ref"], "identity_digest": key,
                    "results": [asdict(r) for r in results.values()], "log": log_name,
                    "log_sha256": hashlib.sha256((root / log_name).read_bytes()).hexdigest()}
@@ -193,8 +225,7 @@ def validate_restored_project(*, workspace: Path, project_id: str,
             atomic_write_json(row_path, row)
             rows.append(row)
         unchanged = capture_project(workspace, project_id).digest == before.digest
-        if validation_environment() != identity['environment']:
-            raise SourceValidationUnavailable('Core or test environment changed during validation; aggregate not reusable')
+        _assert_environment(identity['environment'], "aggregate")
         passed = (unchanged and bool(rows) and all(row["results"] and
                   all(r["status"] == "passed" for r in row["results"]) for row in rows))
         receipt = {"identity": identity, "status": "passed" if passed else "failed",

@@ -48,7 +48,8 @@
             "subnet_ref": {"type": "string", "minLength": 1, "maxLength": 240},
             "application_id": {"type": "string", "minLength": 1, "maxLength": 240},
             "category_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "source_id": {"type": "string", "minLength": 1, "maxLength": 240}
+            "source_id": {"type": "string", "minLength": 1, "maxLength": 240},
+            "pending_actions": {"const": true}
           }
         },
         "choice": {"$ref": "#/$defs/choice"}

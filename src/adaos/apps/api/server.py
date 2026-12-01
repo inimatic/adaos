@@ -2355,6 +2355,24 @@ async def _runtime_context(app: FastAPI):
         name="runtime-reconcile-conversation-interactions",
     )
 
+    async def _reconcile_semantic_options() -> None:
+        await _wait_for_runtime_boot_task()
+        if get_ctx().config.role != "hub" or not runtime_shared_state_write_authorized():
+            return
+        from adaos.services.builder.semantic_options import reconcile_dispatches
+
+        try:
+            delay = await asyncio.to_thread(reconcile_dispatches)
+            if delay:
+                await asyncio.sleep(min(31.0, delay + 0.1))
+                await asyncio.to_thread(reconcile_dispatches)
+        except Exception:
+            logging.getLogger("adaos.conversation.interactions").warning(
+                "semantic option restart reconciliation failed", exc_info=True,
+            )
+
+    _schedule_startup_tail(_reconcile_semantic_options(), name="runtime-reconcile-semantic-options")
+
     async def _restore_trial_permission_projections() -> None:
         await _wait_for_runtime_boot_task()
         try:

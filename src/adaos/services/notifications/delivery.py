@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from adaos.domain.notifications import NotificationError, digest, dump, endpoint_probe_authority
 from adaos.services import durable_delivery
 from adaos.services.agent_context import get_ctx
-from adaos.services.notifications.policy import evaluate, explain
+from adaos.services.notifications.policy import evaluate, evaluate_output, explain
 
 
 def _row_record(con, notification_id):
@@ -19,7 +19,8 @@ def _row_record(con, notification_id):
         "SELECT * FROM notification_records WHERE notification_id=?", (notification_id,)).fetchone())
 
 
-def _enqueue(service, con, record, endpoint, *, text=None, window_id=None, members=None):
+def _enqueue(service, con, record, endpoint, *, text=None, window_id=None, members=None, one_shot=None,
+             trial_labels=None, presentation_locale=None, message_update=None):
     """One existing envelope/intent per exact content revision and endpoint."""
     route_row = con.execute("SELECT payload_json FROM conversation_reply_routes WHERE route_id=?",
                             (endpoint["route_id"],)).fetchone()
@@ -29,12 +30,20 @@ def _enqueue(service, con, record, endpoint, *, text=None, window_id=None, membe
     identity = [record["notification_id"], record["content_revision"], endpoint["endpoint_id"]]
     if window_id:
         identity = [window_id, members, endpoint["endpoint_id"]]
+    if one_shot is not None:
+        identity += ["one-shot", endpoint["revision"], one_shot]
+    if message_update is not None:
+        identity += ["message-update", message_update]
     intent_id = "notification-output:" + digest(identity)
     if con.execute("SELECT 1 FROM conversation_output_intents WHERE intent_id=?", (intent_id,)).fetchone():
         return intent_id
     data = {"notification_ref": record["notification_id"], "endpoint_id": endpoint["endpoint_id"],
             "notification_revision": record["content_revision"], "expires_at": record["expires_at"],
             "route_digest": endpoint["binding_digest"], "window_id": window_id, "members": members}
+    if one_shot is not None:
+        data["one_shot"] = one_shot
+    if message_update is not None:
+        data["message_update"] = message_update
     relay_token = secrets.token_hex(24)
     data["relay_guard"] = {"schema": "adaos.notifications.relay_guard.v1", "intent_id": intent_id,
         "token": relay_token, "expires_at": record["expires_at"],
@@ -42,8 +51,9 @@ def _enqueue(service, con, record, endpoint, *, text=None, window_id=None, membe
     from adaos.services.trial_permission_notifications import notice_authority
 
     review = notice_authority(record)
-    if review and not window_id and route["transport"] in {"telegram", "max"}:
-        data["trial_permission_buttons"] = review["labels"]
+    if review and not window_id and message_update is None and route["transport"] in {"telegram", "max"}:
+        data["trial_permission_buttons"] = trial_labels if trial_labels is not None else review["labels"]
+        data["presentation_locale"] = presentation_locale or review.get("locale")
     label = f"[{record['subnet_ref'].removeprefix('subnet:')}] {record['author_label']}: "
     envelope = durable_delivery.enqueue_response(route["conversation_id"], "notification",
         text=(text if text is not None else label + record["text"]), data=data,
@@ -59,7 +69,8 @@ def _enqueue(service, con, record, endpoint, *, text=None, window_id=None, membe
         (intent_id,notification_id,endpoint_id,content_revision,policy_revision,endpoint_revision,digest_window_id,relay_grant_digest)
         VALUES(?,?,?,?,?,?,?,?)""",
         (intent_id, record["notification_id"], endpoint["endpoint_id"], record["content_revision"],
-         record["decision"]["policy_revision"], endpoint["revision"], window_id, digest(relay_token)))
+          one_shot["policy_revision"] if one_shot else record["decision"]["policy_revision"],
+          endpoint["revision"], window_id, digest(relay_token)))
     con.executemany("INSERT INTO notification_output_members VALUES(?,?,?)",
         [(intent_id, member["notification_id"], member["content_revision"]) for member in (members or [
             {"notification_id": record["notification_id"], "content_revision": record["content_revision"]}])])
@@ -179,7 +190,8 @@ def gate(item, envelope, route, *, now=None) -> bool:
     from adaos.services.notifications.runtime import NotificationService
     service = NotificationService()
     current = time.time() if now is None else now
-    endpoint_id = envelope["payload"]["data"]["endpoint_id"]
+    data = envelope["payload"]["data"]
+    endpoint_id = data["endpoint_id"]
     with service.store.connect() as con:
         con.execute("BEGIN IMMEDIATE")
         record = _row_record(con, envelope["payload"]["data"]["notification_ref"])
@@ -192,8 +204,18 @@ def gate(item, envelope, route, *, now=None) -> bool:
             reason = "notification_revision_superseded"
         elif endpoint["revision"] != link["endpoint_revision"] or endpoint["binding_digest"] != envelope["payload"]["data"]["route_digest"]:
             reason = "endpoint_binding_changed"
+        elif data.get("message_update"):
+            from adaos.services.notifications.message_updates import authorize_edit
+            if authorize_edit(con, record, endpoint, route, envelope, service.ctx, now=current):
+                con.commit()
+                return True
+            reason = "message_update_target_unavailable"
         elif not live_application_authority(record, service.ctx):
             reason = "permission_denied"
+        elif data.get("one_shot"):
+            from adaos.services.notifications.actions import one_shot_current
+            if not one_shot_current(con, record, data["one_shot"], now=current):
+                reason = "decision_changed"
         members = envelope["payload"]["data"].get("members") or []
         for member in (members if reason is None else []):
             source = _row_record(con, member["notification_id"])
@@ -216,12 +238,11 @@ def gate(item, envelope, route, *, now=None) -> bool:
             con.commit()
             return False
         prefs = service.preferences.read(record["principal_ref"], record["subnet_ref"], connection=con)
-        endpoints = service._endpoints(con, record["principal_ref"], record["subnet_ref"])
-        decision = evaluate(record, prefs, endpoints, now=current)
+        decision = evaluate_output(record, prefs, dict(endpoint), data, now=current)
         if not decision["alert"] or endpoint_id not in decision["endpoint_ids"]:
             due = decision["next_eligible_at"]
             _set_intent(con, item, "retry_wait" if due else "suppressed", decision["reason"], due=due)
-            if due is None:
+            if due is None and not data.get("one_shot"):
                 record["cancelled_endpoint_ids"] = sorted(set(record.get("cancelled_endpoint_ids", [])) | {endpoint_id})
                 service._save(con, record)
             con.commit()
@@ -296,6 +317,8 @@ def tick(*, now: float | None = None) -> bool:
     work += retire_authority_metadata(service)
     work += service.schedule_due()
     work += flush_digests(service)
+    from adaos.services.notifications.message_updates import reconcile_message_updates
+    work += reconcile_message_updates(service)
     from adaos.services.notifications.admission import retire
     retire(service)
     return bool(work)

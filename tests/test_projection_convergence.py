@@ -201,9 +201,11 @@ def test_obsolete_read_is_fenced_without_cancelling_a_business_operation():
 
 
 def test_partial_branch_failure_cannot_publish_a_complete_generation(monkeypatch):
+    import traceback
     import y_py as Y
     from types import SimpleNamespace
     from adaos.services.scenario import webspace_runtime as runtime_module
+    from adaos.services.scenario.webspace_components import resolution
 
     resolved = runtime_module.WebspaceResolverOutputs(
         webspace_id="isolated-apply-failure", scenario_id="applications", source_mode="workspace",
@@ -211,26 +213,29 @@ def test_partial_branch_failure_cannot_publish_a_complete_generation(monkeypatch
         catalog={"apps": [], "widgets": []}, registry={}, installed={"apps": [], "widgets": []},
         desktop={}, webio={}, routing={}, skill_decls=[])
     payload = runtime_module._resolved_outputs_to_materialized_payload(resolved)
-    replace = runtime_module._replace_map_value
+    replace = resolution.write_projection_branch
 
     def fail_catalog(y_map, txn, key, value):
-        if key == "catalog":
+        if key == "data.catalog":
             raise ValueError("injected_branch_failure")
         return replace(y_map, txn, key, value)
 
-    monkeypatch.setattr(runtime_module, "_replace_map_value", fail_catalog)
+    monkeypatch.setattr(resolution, "write_projection_branch", fail_catalog)
     doc = Y.YDoc()
     runtime = runtime_module.WebspaceScenarioRuntime(SimpleNamespace())
-    with pytest.raises(ValueError, match="injected_branch_failure"):
-        runtime.apply_materialized_payload_to_doc(doc, "isolated-apply-failure", payload, replace_changed_branches=True)
+    with pytest.raises(ValueError, match="injected_branch_failure") as failure:
+        runtime.apply_materialized_payload_to_doc(doc, "isolated-apply-failure", payload)
+    traceback.clear_frames(failure.value.__traceback__)
+    failure.value.__traceback__ = None
     assert doc.get_map("runtime").get("materialization")["complete"] is False
     assert convergence.snapshot("isolated-apply-failure")["state"] == "unpublished"
 
 
-def test_phased_default_reconciliation_releases_generation_only_in_the_final_transaction():
+def test_default_reconciliation_publishes_selector_and_complete_projection_atomically():
     import y_py as Y
     from types import SimpleNamespace
     from adaos.services.scenario import webspace_runtime as runtime_module
+    from adaos.services.yjs.scenario_projection import active_projection
 
     resolved = runtime_module.WebspaceResolverOutputs(
         webspace_id="isolated-phased", scenario_id="applications", source_mode="workspace",
@@ -242,8 +247,11 @@ def test_phased_default_reconciliation_releases_generation_only_in_the_final_tra
     doc.observe_after_transaction(lambda event: updates.append(bytes(event.get_update())))
     runtime_module.WebspaceScenarioRuntime(SimpleNamespace())._apply_resolved_state_in_doc(doc, "isolated-phased", resolved)
     nonempty = [update for update in updates if len(update) > 2]
-    assert len(nonempty) == 2
+    assert len(nonempty) == 1
     Y.apply_update(browser, nonempty[0])
-    assert browser.get_map("runtime").get("materialization")["complete"] is False
-    Y.apply_update(browser, nonempty[1])
-    assert browser.get_map("runtime").get("materialization")["complete"] is True
+    ui = browser.get_map("ui")
+    materialization = browser.get_map("runtime").get("materialization")
+    _, node = active_projection(ui)
+    assert ui.get("current_scenario") == "applications"
+    assert materialization["complete"] is True
+    assert node.get("payload_hash") == materialization["payload_hash"]

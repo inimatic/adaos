@@ -160,9 +160,9 @@ def request(
 ) -> HumanDecisionRequestResult:
     """Persist and present a capability-negotiated human decision.
 
-    Optional conversational controls use meta.interaction_role=action_menu.
-    For a workflow awaiting a decision, pass the interaction returned by
-    workflow.create_interaction.
+    Conversational requests default to action menus with a one-hour lifetime.
+    A workflow waiting for an answer declares required_decision with an exact
+    workflow or task reference and a deadline.
 
     This call never holds a process-local waiter. The returned handle can be
     resumed later through :func:`respond`, including after process restart.
@@ -170,6 +170,11 @@ def request(
 
     specification = dict(interaction) if isinstance(interaction, Mapping) else {}
     prompt = str(specification.get("prompt") or interaction or "").strip()
+    task = specification.get("task_ref") if isinstance(specification.get("task_ref"), Mapping) else task_ref
+    workflow = specification.get("workflow_ref") if isinstance(specification.get("workflow_ref"), Mapping) else workflow_ref
+    metadata = {**dict(specification.get("metadata") or {}), **dict(meta or {})}
+    if not metadata.get("pending_action_kind") and not metadata.get("continuation"):
+        metadata.setdefault("interaction_role", "action_menu")
     created = conversation_interactions.create_interaction(
         interaction_id=str(specification.get("interaction_id") or "").strip() or None,
         conversation_id=conversation_id,
@@ -192,8 +197,8 @@ def request(
         required_capabilities=specification.get("required_capabilities") or required_capabilities,
         optional_capabilities=specification.get("optional_capabilities") or optional_capabilities,
         fallbacks=specification.get("fallbacks") or fallbacks,
-        task_ref=specification.get("task_ref") if isinstance(specification.get("task_ref"), Mapping) else task_ref,
-        workflow_ref=specification.get("workflow_ref") if isinstance(specification.get("workflow_ref"), Mapping) else workflow_ref,
+        task_ref=task,
+        workflow_ref=workflow,
         reply_route_ref=specification.get("reply_route_ref") if isinstance(specification.get("reply_route_ref"), Mapping) else reply_route_ref,
         expires_at=str(specification.get("expires_at") or expires_at or "").strip() or None,
         content_retention_until_epoch=(
@@ -206,7 +211,7 @@ def request(
             if specification.get("audit_retention_until_epoch") is not None
             else audit_retention_until_epoch
         ),
-        metadata={**dict(specification.get("metadata") or {}), **dict(meta or {})},
+        metadata=metadata,
     )
     return present(
         created,

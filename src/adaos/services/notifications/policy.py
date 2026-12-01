@@ -6,8 +6,9 @@ from typing import Any, Mapping
 
 from adaos.services.attention_schedule import instant, quiet_period
 from adaos.domain.notifications import endpoint_probe_authority
+from adaos.services.notifications.actions import decision_application, decision_refs
 
-_WEIGHTS = {"subnet_ref": 1, "application_id": 2, "category_id": 4, "source_id": 8}
+_WEIGHTS = {"subnet_ref": 1, "application_id": 2, "category_id": 4, "source_id": 8, "pending_actions": 16}
 _TEXT = {
     "immediate": ("Ready for selected destinations", "Готово к отправке выбранным получателям"),
     "center_only": ("Only in Notification Center", "Только в центре уведомлений"),
@@ -36,9 +37,20 @@ def effective_choice(record: Mapping[str, Any], preferences: Mapping[str, Any]) 
                 "matched_scopes": [], "hard_mutes": []}
     choice = copy.deepcopy(preferences["defaults"])
     rules = []
+    decision_facts = None
     for item in preferences["rules"]:
         scope = item["scope"]
-        if all(record.get(key) == value for key, value in scope.items()):
+        facts = record
+        if scope.get("pending_actions"):
+            if decision_facts is None:
+                decision_facts = (
+                    {**record, "pending_actions": True, "application_id": decision_application(record)}
+                    if record.get("pending_actions") or decision_refs(record) else {}
+                )
+            if not decision_facts:
+                continue
+            facts = decision_facts
+        if all(facts.get(key) == value for key, value in scope.items()):
             rules.append((sum(_WEIGHTS[key] for key in scope), item))
     hard_mutes = []
     for _, item in sorted(rules, key=lambda pair: pair[0]):
@@ -113,3 +125,17 @@ def evaluate(
         "escalate_after_seconds": choice.get("escalate_after_seconds"),
         "explanation": explain(reason),
     }
+
+
+def evaluate_output(record, preferences, endpoint, data, *, now):
+    """Check the frozen explicit delivery at both local and provider dispatch."""
+    one_shot = data.get("one_shot")
+    if one_shot is None:
+        return evaluate(record, preferences, [endpoint], now=now)
+    if one_shot["policy_revision"] != preferences["revision"]:
+        return {"alert": False, "endpoint_ids": [], "next_eligible_at": None, "reason": "one_shot_policy_changed"}
+    return evaluate(
+        {**record, "snoozed_until": None, "archived": False, "suppress_if_read": False, "admission_muted": False},
+        {**preferences, "defaults": {"mode": "immediate", "endpoint_ids": [endpoint["endpoint_id"]]}, "rules": []},
+        [endpoint], now=now, admission=True,
+    )

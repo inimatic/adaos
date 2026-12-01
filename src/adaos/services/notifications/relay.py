@@ -13,7 +13,15 @@ from contextlib import nullcontext
 
 from adaos.domain.notifications import digest
 from adaos.services.notifications.runtime import NotificationService
-from adaos.services.notifications.policy import evaluate
+from adaos.services.notifications.actions import one_shot_current
+from adaos.services.notifications.policy import evaluate_output
+
+
+def _proof(intent_id, record, current, reason=None, due=None, *, update_digest=None):
+    return {"schema": "adaos.notifications.relay_authorization.v1", "intent_id": intent_id,
+            "allowed": reason is None, "reason": reason or "authorized", "next_eligible_at": due,
+            "valid_until": min(current + 1, record["expires_at"]) if reason is None else current,
+            **({"message_update_digest": update_digest} if update_digest else {})}
 
 
 def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
@@ -38,8 +46,6 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
             reason = "notification_revision_superseded"
         elif endpoint["revision"] != link["endpoint_revision"]:
             reason = "endpoint_revision_changed"
-        elif not live_application_authority(record, service.ctx):
-            reason = "permission_denied"
         if reason is None:
             raw = con.execute("SELECT payload_json FROM conversation_response_outbox WHERE envelope_id=?", (item["envelope_id"],)).fetchone()
             envelope = json.loads(raw[0]) if raw else None
@@ -51,9 +57,19 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
             else:
                 from adaos.services import durable_delivery
                 from datetime import datetime, timezone
+                data = envelope["payload"]["data"]
+                if data.get("message_update"):
+                    from adaos.services.notifications.message_updates import authorize_edit
+                    proof = authorize_edit(con, record, endpoint, route, envelope, service.ctx, now=current)
+                    return _proof(intent_id, record, current, None if proof else "message_update_target_unavailable",
+                                  update_digest=proof)
+                if not live_application_authority(record, service.ctx):
+                    return _proof(intent_id, record, current, "permission_denied")
                 if durable_delivery._expired(route.get("expires_at"), now=datetime.fromtimestamp(current, timezone.utc).isoformat()):
                     reason = "route_expired"
-                sources = envelope["payload"]["data"].get("members") or [
+                if data.get("one_shot") and not one_shot_current(con, record, data["one_shot"], now=current):
+                    reason = "decision_changed"
+                sources = data.get("members") or [
                     {"notification_id": record["notification_id"], "content_revision": record["content_revision"]}]
                 caps = json.loads(endpoint["capabilities_json"])
                 if caps.get("source_audience") != "personal":
@@ -66,7 +82,7 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
                         reason = "source_changed"
                         break
                     prefs = service.preferences.read(notice["principal_ref"], notice["subnet_ref"], connection=con)
-                    plan = evaluate(notice, prefs, [dict(endpoint)], now=current)
+                    plan = evaluate_output(notice, prefs, dict(endpoint), data, now=current)
                     if not plan["alert"] or endpoint["endpoint_id"] not in plan["endpoint_ids"]:
                         reason, due = plan["reason"], plan["next_eligible_at"]
                         break
@@ -76,9 +92,7 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
                         break
                 if route["transport"] == "web" and caps.get("permission") != "granted":
                     reason = "device_permission_not_granted"
-    return {"schema": "adaos.notifications.relay_authorization.v1", "intent_id": intent_id,
-        "allowed": reason is None, "reason": reason or "authorized", "next_eligible_at": due,
-        "valid_until": min(current + 1, record["expires_at"]) if reason is None else current}
+    return _proof(intent_id, record, current, reason, due)
 
 
 def authorize_attempt(durable_attempt_id: str) -> dict | None:
@@ -105,3 +119,4 @@ def require_root_guard(client, *, trial_permission_buttons: bool = False):
         raise NotificationUnavailable("Root notification disclosure guard/source-authority routing v1 is unavailable")
     if trial_permission_buttons and response.get("trial_permission_buttons") is not True:
         raise NotificationUnavailable("Root does not yet support guarded Trial permission buttons")
+    return response

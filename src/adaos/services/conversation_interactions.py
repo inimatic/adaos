@@ -7,7 +7,7 @@ import re
 import uuid
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -872,6 +872,15 @@ def create_interaction(
         "sensitive": False,
         **copy.deepcopy(dict(input_spec or {})),
     }
+    interaction_metadata = copy.deepcopy(dict(metadata or {}))
+    if "interaction_role" not in interaction_metadata and conversation_store.is_conversation_action_menu({
+        "owner": owner, "metadata": interaction_metadata, "input_spec": spec, "task_ref": task_ref,
+        "expires_at": expires_at,
+    }):
+        interaction_metadata["interaction_role"] = "action_menu"
+    role = interaction_metadata.get("interaction_role")
+    if role == "action_menu" and not expires_at:
+        expires_at = (datetime.fromisoformat(timestamp.replace("Z", "+00:00")) + timedelta(hours=1)).isoformat()
     normalized_actions = []
     for item in actions or []:
         action = {
@@ -918,7 +927,7 @@ def create_interaction(
         except ActionSemanticsError as exc:
             raise ConversationInteractionError(str(exc)) from exc
         normalized_actions.append(action)
-    if (metadata or {}).get("interaction_role") == "required_decision":
+    if role == "required_decision":
         if not any(str((ref or {}).get("id") or "").strip() for ref in (task_ref, workflow_ref)):
             raise ConversationInteractionError("required_decision needs a task_ref or workflow_ref")
         if not expires_at or _is_expired(expires_at, now=timestamp):
@@ -972,7 +981,7 @@ def create_interaction(
             "created_at": timestamp,
             "updated_at": timestamp,
             "completed_at": None,
-            "metadata": copy.deepcopy(dict(metadata or {})),
+            "metadata": interaction_metadata,
             "turn_trace_id": (
                 str(turn_trace_id or dict(metadata or {}).get("turn_trace_id") or "").strip()
                 or None
@@ -2042,7 +2051,15 @@ def submit_exact_action_label(
     if not live:
         return {"status": "unbound", "reason_code": "no_pending_interaction", "candidates": []}
     interaction = live[0]
-    presentation = conversation_store.latest_interaction_presentation(str(interaction["interaction_id"]))
+    frozen_options = (
+        interaction.get("owner") == "builder.semantic_options"
+        and (interaction.get("metadata") or {}).get("pending_action_kind") == "builder_semantic_option_set"
+    )
+    principal_kind, _, principal = actor_id.partition(":")
+    channel = principal.partition(":")[0] if frozen_options and principal_kind == "transport" else None
+    presentation = conversation_store.latest_interaction_presentation(
+        str(interaction["interaction_id"]), transport=channel,
+    )
     if (
         presentation is None
         or int(presentation.get("interaction_generation") or 0) != int(interaction.get("generation") or 0)
@@ -2057,6 +2074,11 @@ def submit_exact_action_label(
         for item in presentation.get("actions") or []
         if isinstance(item, Mapping) and _normalized_action_label(item.get("label")) == normalized
     ]
+    if not matches and frozen_options and channel and len(live) == 1 and normalized in {"1", "2", "3", "4"}:
+        matches = [
+            item for item in presentation.get("actions") or []
+            if item.get("index") == int(normalized) and str(item.get("action_id") or "").startswith("option-")
+        ]
     if not matches:
         return {"status": "unbound", "reason_code": "action_label_not_available", "candidates": []}
     if len(matches) != 1:

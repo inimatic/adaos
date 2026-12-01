@@ -58,6 +58,32 @@ def test_same_navigation_retry_joins_pending_atomic_projection_before_selector_c
 
 
 @pytest.mark.asyncio
+async def test_slow_home_resolution_cannot_supersede_a_newer_navigation(monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs.projection_convergence import claim_navigation
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def describe(_webspace):
+        entered.set()
+        await finish.wait()
+        return SimpleNamespace(effective_home_scenario="desktop", source_mode="workspace")
+
+    switch = Mock()
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_operational_state", describe)
+    monkeypatch.setattr(webspace_runtime, "_preflight_validated_scenario",
+                        lambda *_args, **_kwargs: ("desktop", "manifest_home", {}))
+    monkeypatch.setattr(webspace_runtime, "switch_webspace_scenario", switch)
+    home = asyncio.create_task(webspace_runtime.go_home_webspace("isolated-home-fence", request_id="nav:home"))
+    await entered.wait()
+    assert claim_navigation("isolated-home-fence", "nav:newer")
+    finish.set()
+    with pytest.raises(RuntimeError, match="navigation_superseded"):
+        await home
+    switch.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_synchronous_navigation_keeps_request_identity_and_rejects_slow_older_admission():
     service = WebspaceScenarioSwitchingService()
     entered, release = asyncio.Event(), asyncio.Event()
@@ -320,8 +346,9 @@ async def test_existing_scenario_is_rebuilt_after_runtime_placement_changes(mode
     owner = threading.get_ident()
     preparations = []
 
-    def prepare(room, scenario):
+    def prepare(room, scenario, *, workspace):
         assert threading.get_ident() != owner
+        assert workspace is row
         preparations.append((room, scenario))
         if mode == "blocked":
             from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable

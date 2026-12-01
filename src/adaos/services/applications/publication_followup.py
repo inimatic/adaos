@@ -95,9 +95,11 @@ def record_test_qualification_ticket(
     state: Path, *, project_id: str, application_id: str, version: str,
     operation_id: str, input_digest: str, failure: dict, effects_started: bool,
     candidate_id: str | None = None,
+    source: str = "applications.lifecycle.finalize",
 ) -> str:
     reason = failure["code"]
-    key = f"application-finalization:{application_id}:{candidate_id or input_digest}:{reason}"
+    namespace = "application-finalization" if source == "applications.lifecycle.finalize" else "application-public-beta"
+    key = f"{namespace}:{application_id}:{candidate_id or input_digest}:{reason}"
     if effects_started:
         key += f":{operation_id}"
     summary = f"{project_id} {version}. {PublicationPreconditionFailed.MESSAGES[reason]}"
@@ -116,10 +118,10 @@ def record_test_qualification_ticket(
         metadata["failed_suites"] = failure["failed_suites"]
     service = DevelopmentTicketService(state_dir=state)
     signal = service.capture_signal(
-        kind="development_request", summary=summary, source="applications.lifecycle.finalize",
+        kind="development_request", summary=summary, source=source,
         severity="high", blocking=True, dedup_key=key, owner_area="project",
         component_ref=f"project:{project_id}",
-        origin_scope={"type": "runtime", "surface": "applications.lifecycle.finalize"},
+        origin_scope={"type": "runtime", "surface": source},
         target_scope={"type": "project", "id": project_id, "project_id": project_id,
                       "project_ref": f"project:{project_id}", "application_id": application_id,
                       "version": version, "digest": input_digest, "source": "dev"},

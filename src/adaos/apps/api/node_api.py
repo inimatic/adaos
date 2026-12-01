@@ -7562,6 +7562,8 @@ async def node_yjs_go_home(
     result = await go_home_webspace(
         target_webspace_id,
         wait_for_rebuild=effective_wait_for_rebuild,
+        request_id=str((payload.navigation_id or payload.request_id or "") if payload else "").strip() or None,
+        request_source="api.node.yjs.go_home",
     )
     result = _attach_wait_for_rebuild_guard(
         result,

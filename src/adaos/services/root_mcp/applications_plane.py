@@ -102,7 +102,8 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             summary="Recover one unknown Builder operation by replaying only its stored bounded intent.",
             input_schema=schema_object(
                 properties={
-                    "operation_id": {"type": "string", "minLength": 1, "maxLength": 180}
+                    "operation_id": {"type": "string", "minLength": 1, "maxLength": 180},
+                    "background": {"type": "boolean"},
                 },
                 required=["operation_id"],
             ),
@@ -326,6 +327,8 @@ def _builder_contracts() -> list[RootMcpToolContract]:
                     "candidate_id": candidate_id,
                     "expected_prerelease_digest": digest_or_null,
                     "addresses_report_ids": reports,
+                    "background": {"type": "boolean"},
+                    "source_webspace_id": source_webspace,
                 },
                 required=[
                     *mutation_required,
@@ -4039,6 +4042,7 @@ def _handle_development_reconcile_operation(
             actor_ref=actor_ref,
             subnet_ref=subnet_ref,
             capability="applications.recover",
+            **({"queue": True} if arguments.get("background") else {}),
         )
     }
 
@@ -4220,6 +4224,8 @@ def _handle_development_publish_prerelease(
         ),
         addresses_report_ids=tuple(arguments.get("addresses_report_ids") or ()),
         expected_revision=int(arguments.get("expected_revision") or 0),
+        **({"queue": True, "source_webspace_id": str(arguments.get("source_webspace_id") or "desktop")}
+           if arguments.get("background") else {}),
         **_mcp_mutation_context(arguments, "applications.publish"),
     )
 

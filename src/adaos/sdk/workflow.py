@@ -182,11 +182,11 @@ def create_interaction(
     executor_registrations: Iterable[WorkflowExecutorRegistration] = (),
     metadata: HumanDecisionMetadata | None = None,
 ) -> ConversationInteraction:
-    """Project one authoritative workflow snapshot into a durable human decision.
+    """Present workflow choices for the current snapshot.
 
-    Set metadata.interaction_role to required_decision for work awaiting an
-    answer across turns or channels and supply expires_at. Use action_menu
-    for optional workflow commands presented in the conversation.
+    Workflow choices default to action_menu. Set metadata.interaction_role to
+    required_decision and supply expires_at when the workflow must wait for an
+    answer across turns or channels.
     """
 
     compiled = load_definition(definition)
@@ -198,6 +198,9 @@ def create_interaction(
         executor_registrations=executor_registrations,
     )
     instance = ensure_instance(compiled, instance_id)
+    interaction_metadata = dict(metadata or {})
+    if not interaction_metadata.get("pending_action_kind"):
+        interaction_metadata.setdefault("interaction_role", "action_menu")
     return conversation_interactions.interaction_from_workflow_description(
         description,
         conversation_id=conversation_id,
@@ -224,7 +227,7 @@ def create_interaction(
         audit_retention_until_epoch=audit_retention_until_epoch,
         action_labels=action_labels,
         action_semantics=action_semantics,
-        metadata=dict(metadata or {}),
+        metadata=interaction_metadata,
     )
 
 

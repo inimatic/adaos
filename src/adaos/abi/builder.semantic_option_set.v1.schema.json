@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.builder.semantic_option_set.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "option_set_id", "admission_id", "project_ref", "source_revision", "base_hash", "compiler_digest", "requirement_delta_digest", "evidence_refs", "expires_epoch", "options"],
+  "properties": {
+    "schema": {"const": "adaos.builder.semantic_option_set.v1"},
+    "option_set_id": {"type": "string", "pattern": "^options-[0-9a-f]{32}$"},
+    "admission_id": {"type": "string", "pattern": "^admission-[0-9a-f]{48}$"},
+    "project_ref": {"type": "string", "pattern": "^scenario:[A-Za-z0-9_.-]+$", "maxLength": 180},
+    "source_revision": {"type": "string", "minLength": 1, "maxLength": 80},
+    "base_hash": {"$ref": "#/$defs/digest"},
+    "compiler_digest": {"$ref": "#/$defs/digest"},
+    "requirement_delta_digest": {"$ref": "#/$defs/digest"},
+    "evidence_refs": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 260}},
+    "expires_epoch": {"type": "integer", "minimum": 1},
+    "options": {"type": "array", "minItems": 2, "maxItems": 4, "uniqueItems": true,
+      "items": {"$ref": "#/$defs/option"}}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["option_id", "ordinal", "description", "write_refs", "semantic_digest", "projected_webui_digest", "operation_digest"],
+      "properties": {
+        "option_id": {"type": "string", "pattern": "^option-[0-9a-f]{32}$"},
+        "ordinal": {"type": "integer", "minimum": 1, "maximum": 4},
+        "description": {"type": "string", "maxLength": 512},
+        "write_refs": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 250}},
+        "semantic_digest": {"$ref": "#/$defs/digest"},
+        "projected_webui_digest": {"$ref": "#/$defs/digest"},
+        "operation_digest": {"$ref": "#/$defs/digest"}
+      }
+    }
+  }
+}

@@ -74,6 +74,35 @@ def test_editable_core_build_configuration_invalidates_environment_identity(tmp_
     assert before['core_build_configuration_digest'] != after['core_build_configuration_digest']
 
 
+def test_core_skills_cannot_change_the_test_process_inputs(source, tmp_path, monkeypatch):
+    workspace, _, _ = source
+    monkeypatch.setattr(validation, '_TEST_PROCESS_ENV', None)
+    monkeypatch.setattr(validation, '_TEST_DEPENDENCY_PATHS', None)
+    monkeypatch.setattr(validation.sys, 'path', list(validation.sys.path))
+    monkeypatch.delenv('ADAOS_SKILL_ENV_PATH', raising=False)
+    dependency_paths = tuple(validation.sys.path)
+    validation.configure_source_validation_process()
+    monkeypatch.setattr(validation, '_core_input_digest', lambda _source: 'fixed-core')
+
+    def distributions(*, path):
+        assert path == dependency_paths
+        return []
+
+    def run(_root, *, log_path, base_env, **_kwargs):
+        assert 'ADAOS_SKILL_ENV_PATH' not in base_env
+        monkeypatch.setenv('ADAOS_SKILL_ENV_PATH', str(tmp_path / 'active-skill'))
+        validation.sys.path.insert(0, str(tmp_path / 'vendor'))
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('verified\n')
+        return {'suite': Result('suite', 'passed')}
+
+    monkeypatch.setattr(validation.metadata, 'distributions', distributions)
+    monkeypatch.setattr(validation, 'run_tests', run)
+    result = validation.validate_restored_project(workspace=workspace, project_id='demo',
+        snapshot_digest=capture_project(workspace, 'demo').digest, state_root=tmp_path / 'validation')
+    assert result['status'] == 'passed'
+
+
 def test_repaired_aggregate_cannot_pass_if_environment_changes_while_reusing_packages(source, tmp_path, monkeypatch):
     workspace, _, _ = source
     monkeypatch.setattr(validation, 'validation_environment', lambda: {'fixture': 'same'})
@@ -92,7 +121,7 @@ def test_repaired_aggregate_cannot_pass_if_environment_changes_while_reusing_pac
     environments = iter([{'fixture': 'same'}, {'fixture': 'changed'}])
     monkeypatch.setattr(validation, 'validation_environment', lambda: next(environments))
     calls.clear()
-    with pytest.raises(validation.SourceValidationUnavailable, match='aggregate not reusable'):
+    with pytest.raises(validation.SourceValidationEnvironmentChanged, match='aggregate not reusable'):
         validation.validate_restored_project(**args)
     assert not calls
 

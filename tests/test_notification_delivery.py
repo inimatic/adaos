@@ -60,6 +60,53 @@ def test_shared_outbox_multicast_and_no_second_transcript(notification_runtime, 
         assert con.execute("SELECT COUNT(*) FROM conversation_output_intents WHERE status='delivered'").fetchone()[0] == 2
 
 
+def test_one_shot_canonical_decision_is_retired_when_interaction_changes(notification_runtime, monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+
+    from adaos.services import conversation_interactions
+    from adaos.services.notifications import pending_actions
+    from adaos.services.notifications.relay import authorize
+
+    service, binding, _, clock = notification_runtime
+    clock[0] = datetime.now(timezone.utc).timestamp()
+    binding, _, (endpoint,) = configure(service, binding, transports=("max",))
+    binding = replace(binding, instance_id="decision-example")
+    manifest_path = Path(__file__).resolve().parents[1] / "examples/notification-decision/notifications.json"
+    service.admit_catalog(binding, json.loads(manifest_path.read_text(encoding="utf-8")))
+    interaction = conversation_interactions.create_interaction(
+        conversation_id="decision-delivery", owner=binding.author_ref, prompt="Review tomorrow's plan",
+        actions=[{"action_id": "approve", "label": "Approve", "command": "approve", "value": "approve",
+                  "principal_scope": [binding.principal_ref]}],
+        task_ref={"kind": "task", "id": "review-plan"},
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        metadata={"interaction_role": "required_decision"},
+    )
+    action_id = interaction["interaction_id"]
+    routes = pending_actions.PendingActionChannels(binding.principal_ref, binding.subnet_ref, service=service)
+    routes.write(binding.application_id, {"mode": "center_only", "endpoint_ids": []}, expected_revision=1)
+    service.emit(binding, category_id="decision.required", event_id="plan-review", source_id="plan-review",
+                 source_revision=1, payload={"title": "Plan review", "interaction_id": action_id})
+    monkeypatch.setattr(pending_actions, "live_application_authority", lambda *_: True)
+    monkeypatch.setattr(delivery, "live_application_authority", lambda *_: True)
+
+    view = routes.send(action_id, canonical=True, endpoint_id=endpoint["endpoint_id"], expected_revision=endpoint["revision"])
+    assert view["items"][0]["response_surface"] == "desktop"
+    with service.store.connect() as con:
+        output = con.execute("SELECT intent_id FROM notification_outputs").fetchone()
+    guard = durable_delivery.get_envelope(output["intent_id"])["payload"]["data"]["relay_guard"]
+    assert authorize(guard["intent_id"], guard["token"])["allowed"] is True
+    conversation_interactions.transition_interaction(
+        action_id, "cancel", expected_generation=interaction["generation"], reason="test_decision_changed",
+    )
+    assert authorize(guard["intent_id"], guard["token"])["reason"] == "decision_changed"
+    adapter = Adapter()
+    assert conversation_delivery.dispatch_once(adapter, now=clock[0])
+    assert adapter.sent == []
+    assert routes.delivery(action_id, canonical=True)["items"][0]["delivery_status"] == "suppressed"
+
+
 def test_latest_mute_and_source_withdrawal_stop_queued_sends(notification_runtime, monkeypatch):
     service, binding, _, clock = notification_runtime
     binding, _, _ = configure(service, binding)

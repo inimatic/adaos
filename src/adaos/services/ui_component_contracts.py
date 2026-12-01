@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from jsonschema import Draft202012Validator
 
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.webui_interaction import webui_interaction_identity
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "abi" / "ui.collection_editor.contract.v1.json"
 _DECLARATION_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar("component_declaration_scope", default=None)
@@ -87,6 +88,8 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("component_contract.obligation_unknown")
         if (mapping["relation"] == "alternative") != bool(mapping["alternatives"]):
             raise ValueError("component_contract.alternative_mismatch")
+        if "choice" in mapping and mapping["choice"]["default"] not in mapping["alternatives"]:
+            raise ValueError("component_contract.choice_default_unavailable")
     return result
 
 
@@ -117,6 +120,25 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
             "field_types": contract["field_types"], "validation_index": {unit["id"]: unit["content"] for unit in units},
             "retrieval_units": units, "mappings": contract["mappings"], "fixtures": contract["fixtures"],
             "discovery_policy": contract["discovery_policy"]}
+
+
+def semantic_realization_choices() -> dict[str, Any]:
+    contract = load_component_contract()
+    return {
+        "contract_id": contract["contract_id"],
+        "version": contract["version"],
+        "source_digest": canonical_payload_digest(contract),
+        "mappings": {
+            mapping["id"]: {
+                **mapping["choice"],
+                "applies_to": mapping["source_roles"],
+                "alternatives": mapping["alternatives"],
+                "preserve": mapping["obligations"],
+            }
+            for mapping in contract["mappings"]
+            if "choice" in mapping
+        },
+    }
 
 
 def component_registration_types(value: Mapping[str, Any] | None = None) -> str:
@@ -180,9 +202,18 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
     """Validate owned shapes, without claiming coverage of other renderers."""
     index = project_component_contract()["validation_index"]
     findings = []
-    declared = webui.get("ui", {}).get("application", {}).get("desktop", {}).get("pageSchema", {}).get("meta", {}).get("builder", {}).get("component_contract")
+    builder = webui.get("ui", {}).get("application", {}).get("desktop", {}).get("pageSchema", {}).get("meta", {}).get("builder", {})
+    declared = builder.get("component_contract")
     if declared is not None and declared != project_component_contract()["provenance"]:
         findings.append({"code": "component.projection_snapshot_incompatible", "severity": "error", "path": "$.ui.application.desktop.pageSchema.meta.builder.component_contract", "message": "Rebuild this projection under a new explicit admission; retain the running snapshot."})
+    interaction = builder.get("interaction_contract")
+    if interaction is not None and interaction != webui_interaction_identity():
+        findings.append({
+            "code": "component.interaction_contract_incompatible",
+            "severity": "error",
+            "path": "$.ui.application.desktop.pageSchema.meta.builder.interaction_contract",
+            "message": "Rebuild the WebUI projection under the admitted interaction contract.",
+        })
     def visit(value: Any, path: str) -> None:
         if isinstance(value, Mapping):
             component = index.get(value.get("type")) if isinstance(value.get("type"), str) else None
@@ -223,6 +254,7 @@ def lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any]) -> d
             raise ValueError("component.required_realization_missing:" + mapping_id)
         rows.append({"mapping_id": mapping_id, "relation": declaration["relation"], "source_refs": refs,
                      "required_members": members, "observable_obligations": declaration["obligations"],
+                     **({"choice": declaration["choice"]} if "choice" in declaration else {}),
                      "status": "lowered_requires_independent_conformance"})
     for view in document["views"]:
         ref = "view:" + view["id"]
@@ -264,11 +296,13 @@ def lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any]) -> d
                         and command["id"] in buttons and action.get("on") == "submit"
                         and action.get("params", {}).get("operation_id") == operation
                         and action.get("params", {}).get("context", {}).get("prototype_command_id") == command["id"]
-                        and set(action.get('params', {})) <= {'operation_id', 'context', 'payload', 'record_id'}
+                        and set(action.get('params', {})) <= {'operation_id', 'context', 'payload', 'record_id', 'expected_revision'}
                         and action.get('params', {}).get('context') == {'prototype_command_id': command['id'],
                             **({'guard_draft': '$event.values'} if command.get('guard') else {})}
                         and (('record_id' not in action.get('params', {})) if operation == 'create'
                              else record_id is not None and action.get('params', {}).get('record_id') == record_id)
+                        and action.get('params', {}).get('expected_revision') == (
+                            None if operation == 'create' else '$event.record.revision')
                         and action.get("target") == widget.get("dataSource", {}).get("resourceType")
                         and action.get("params", {}).get("payload", {}) == payload]
                 coverage = []

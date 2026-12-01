@@ -204,7 +204,7 @@ def _tmpfiles_config(base_dir: Path, policy: dict[str, Any]) -> str:
     base_tmp = (base_dir / "tmp").resolve()
     lines = [
         MANAGED_HEADER.rstrip("\n"),
-        f"d {_path_for_unit(base_tmp)} 0755 root root {policy['adaos_tmp_max_age']}",
+        f"e {_path_for_unit(base_tmp)} - - - {policy['adaos_tmp_max_age']}",
     ]
     for pattern in _GLOBAL_TMP_PATTERNS:
         lines.append(f"R /tmp/{pattern} - - - {policy['system_tmp_max_age']}")

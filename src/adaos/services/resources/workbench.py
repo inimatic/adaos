@@ -17,6 +17,7 @@ from adaos.services.development_feedback import DevelopmentFeedbackService
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict
+from adaos.services.resources.operation_receipts import OperationIntentConflict, operation_intent
 from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
 from adaos.services.resources.storage import ResourceStorage
 
@@ -829,7 +830,7 @@ class ResourceWorkbenchService:
             self._append_trace(trace)
             raise
 
-    def operate(self, operation: Mapping[str, Any]) -> dict[str, Any]:
+    def operate(self, operation: Mapping[str, Any], *, recovery_key: str | None = None) -> dict[str, Any]:
         request = {
             "schema": RESOURCE_OPERATION_SCHEMA,
             "payload": {},
@@ -885,7 +886,10 @@ class ResourceWorkbenchService:
             self._append_trace(trace)
             raise ResourceAccessDenied(access.get("reason") or "resource access denied")
         try:
-            result = self._operate(resource_type, operation_id, request)
+            result = self._operate(resource_type, operation_id, request, recovery_key=recovery_key)
+            if result.pop("_replayed", False):
+                return {"ok": True, "resource_type": resource_type, "operation_id": operation_id,
+                        "result": result, "replayed": True}
             trace = {
                 **trace_base,
                 "status": "completed",
@@ -972,6 +976,51 @@ class ResourceWorkbenchService:
 
     def _locals(self) -> LocalCrudResourceService:
         return self.local_service or LocalCrudResourceService(state_dir=self.state_dir)
+
+    def observe_operation(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        _validate("resource.operation.v1", request)
+        resource_type = _text(request.get("resource_type"))
+        operation_id = _text(request.get("operation_id"))
+        intent = operation_intent(request)
+        if intent is None or not self._admit_operation_observation(resource_type, operation_id, request):
+            return {"ok": False, "status": "unknown"}
+        try:
+            if self._locals().definition(resource_type) is not None:
+                result = self._locals().observe_operation(resource_type, intent)
+            elif resource_type.startswith("prototype."):
+                result = self._prototypes().observe_operation(resource_type, intent)
+            else:
+                result = None
+        except (LocalResourceConflict, PrototypeResourceConflict, OperationIntentConflict) as exc:
+            raise ResourceConflict(str(exc)) from exc
+        if result is None:
+            return {"ok": False, "status": "unknown"}
+        return {"ok": True, "resource_type": resource_type, "operation_id": operation_id,
+                "result": result, "status": "completed"}
+
+    def recover_operation(self, resource_type: str, operation_id: str, recovery_key: str) -> dict[str, Any]:
+        if self._locals().definition(resource_type) is not None:
+            authority = self._locals().recover_operation(resource_type, recovery_key, operation_id)
+        elif resource_type.startswith("prototype."):
+            authority = self._prototypes().recover_operation(resource_type, recovery_key, operation_id)
+        else:
+            authority = None
+        if authority is None or not self._admit_operation_observation(resource_type, operation_id, authority):
+            return {"ok": False, "status": "unknown"}
+        return {"ok": True, "resource_type": resource_type, "operation_id": operation_id, "status": "completed"}
+
+    def _admit_operation_observation(self, resource_type: str, operation_id: str, request: Mapping[str, Any]) -> bool:
+        definition = self.definition(resource_type)
+        if not definition:
+            return False
+        operations = _operation_map(definition)
+        operation = operations.get(operation_id)
+        read = operations.get("show") or operations.get("list")
+        if operation is None or read is None:
+            return False
+        if any(not self._access_decision(definition, spec, request)["allowed"] for spec in (operation, read)):
+            raise ResourceAccessDenied("resource operation observation denied")
+        return True
 
     def _query_items(
         self,
@@ -1103,7 +1152,9 @@ class ResourceWorkbenchService:
             return _filter_records(records, {key: value for key, value in filters.items() if key in {"plan_ref", "execution_route"}}, search)
         raise ValueError(f"unknown resource_type: {resource_type}")
 
-    def _operate(self, resource_type: str, operation_id: str, request: Mapping[str, Any]) -> dict[str, Any]:
+    def _operate(
+        self, resource_type: str, operation_id: str, request: Mapping[str, Any], *, recovery_key: str | None = None,
+    ) -> dict[str, Any]:
         if self._locals().definition(resource_type) is not None:
             try:
                 return self._locals().operate(
@@ -1114,8 +1165,9 @@ class ResourceWorkbenchService:
                     expected_revision=request.get("expected_revision"),
                     command_id=_mapping(request.get('context')).get('command_id') or _mapping(request.get('context')).get('prototype_command_id'),
                     guard_draft=_mapping(request.get('context')).get('guard_draft'),
+                    intent=operation_intent(request, recovery_key),
                 )
-            except LocalResourceConflict as exc:
+            except (LocalResourceConflict, OperationIntentConflict) as exc:
                 raise ResourceConflict(str(exc)) from exc
         if resource_type.startswith("prototype."):
             try:
@@ -1127,8 +1179,9 @@ class ResourceWorkbenchService:
                     expected_revision=request.get("expected_revision"),
                     command_id=_mapping(request.get("context")).get("prototype_command_id"),
                     guard_draft=_mapping(request.get('context')).get('guard_draft'),
+                    intent=operation_intent(request, recovery_key),
                 )
-            except PrototypeResourceConflict as exc:
+            except (PrototypeResourceConflict, OperationIntentConflict) as exc:
                 raise ResourceConflict(str(exc)) from exc
         if resource_type == "adaos.dev.ticket":
             return self._operate_dev_ticket(operation_id, request)

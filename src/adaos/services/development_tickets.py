@@ -8845,13 +8845,14 @@ class DevelopmentTicketService:
     def publication_permission_request(ticket: Mapping[str, Any]) -> dict[str, Any] | None:
         meta = _mapping(ticket.get("metadata"))
         scope = _mapping(ticket.get("target_scope"))
+        decision = _mapping(meta.get("publication_permission_decision"))
         if (
             ticket.get("source") != "builder_publication_gate"
             or ticket.get("status") not in {"accepted", "waiting_for_user"}
             or meta.get("requires_user_decision") is not True
             or meta.get("decision_kind") != "trial_permission"
-            or meta.get("publication_permission_decision")
             or not all(meta.get(field) for field in ("task_id", "package_digest", "webspace_id"))
+            or all(decision.get(field) == meta[field] for field in ("task_id", "package_digest"))
             or scope.get("type") not in {"scenario", "skill"}
             or not scope.get("id")
         ):
@@ -8879,8 +8880,7 @@ class DevelopmentTicketService:
 
     def restore_publication_permission_projections(self) -> None:
         for ticket in self.list_tickets(status="accepted,waiting_for_user", source="builder_publication_gate"):
-            meta = _mapping(ticket.get("metadata"))
-            if meta.get("decision_kind") != "trial_permission" or meta.get("publication_permission_decision"):
+            if self.publication_permission_request(ticket) is None:
                 continue
             ticket_id = ticket["ticket_id"]
             try:
@@ -8907,6 +8907,14 @@ class DevelopmentTicketService:
         ticket = self.get_ticket(ticket_id)
         if not ticket:
             raise KeyError(ticket_id)
+        metadata = _mapping(ticket.get("metadata"))
+        scope = _mapping(ticket.get("target_scope"))
+        if (
+            metadata.get("decision_kind") != "trial_permission"
+            or (metadata.get("task_id"), metadata.get("package_digest")) != (_text(task_id), _text(package_digest))
+            or (scope.get("type"), scope.get("id")) != (_text(object_type), _text(object_id))
+        ):
+            raise ValueError("Trial permission request is no longer current")
         action = _text(response_action_id)
         actor = (
             _text(_mapping(responder).get("actor") or _mapping(responder).get("id"))
@@ -8915,6 +8923,7 @@ class DevelopmentTicketService:
         if action == "postpone":
             updated = self._update_ticket(
                 ticket_id,
+                expected_revision=ticket.get("revision"),
                 pending_action_refs=_with_pending_action_ref_status(
                     ticket.get("pending_action_refs") or [],
                     action_id=pending_action_id,
@@ -8942,10 +8951,10 @@ class DevelopmentTicketService:
             "task_id": _text(task_id),
             "package_digest": _text(package_digest) or None,
         }
-        metadata = _mapping(ticket.get("metadata"))
         metadata["publication_permission_decision"] = decision
         updated = self._update_ticket(
             ticket_id,
+            expected_revision=ticket.get("revision"),
             pending_action_refs=_with_pending_action_ref_status(
                 ticket.get("pending_action_refs") or [],
                 action_id=pending_action_id,

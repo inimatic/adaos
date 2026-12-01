@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 
 // A successful response/DOM echo is not a persistence oracle. The caller must
 // perform an independent provider read and reopen the real editor.
-export async function assertContractWriteProof({ response, resourceType, recordId, expected, readRecord, reopen, commandId = 'complete' }) {
-  const body = response.request().postDataJSON()
+export async function assertContractWriteProof({ response, mutation, resourceType, recordId, expected, readRecord, reopen, commandId = 'complete' }) {
+  const { resume_ref: _resumeRef, ...body } = mutation ?? response.request().postDataJSON()
   assert.equal(response.ok(), true, 'Confirmed write was rejected')
   const result = await response.json()
   assert.equal(result.ok, true, 'Confirmed write did not succeed')

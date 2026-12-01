@@ -162,7 +162,7 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             task["progress"] = {"completed": len(completed), "total": total}
         task["stage_id"] = transition.get("phase") or ""
         labels = {"protect_and_adopt_data": "Preserve and adopt data", "adopt_configuration": "Apply configuration",
-                  "publish_verify": "Publish and verify Stable"}
+                  "publish_verify": "Publish and verify Stable", "confirm_stable_channel": "Confirm Stable channel"}
         steps = list(transition.get("steps") or completed)
         task["stages"] = [{"id": step, "label": labels.get(step, step.replace("_", " ")),
             "status": "completed" if step in completed else "running" if step == task["stage_id"]
@@ -205,7 +205,7 @@ def observed_finalization_task(operation: Any, state: Any) -> dict[str, Any]:
 
     execution = operation.result.get('execution') or {}
     projection = {'operation_id': operation.operation_id, 'status': operation.status,
-        'revision': operation.revision, 'started_at': operation.created_at,
+        'revision': operation.revision, 'started_at': execution.get('started_at') or operation.created_at,
         'updated_at': operation.updated_at, 'execution_status': execution.get('status'),
         'execution_failure': execution.get('failure')}
     progress = None
@@ -222,6 +222,13 @@ def observed_finalization_task(operation: Any, state: Any) -> dict[str, Any]:
                 and (review.get('review_id') == operation.operation_id
                      or not review and record.get('operation_id') == base and _matches_original_cutover(record, operation))):
             progress = observe_transition(record)
+            if progress['total_steps']:
+                progress['steps'].append('confirm_stable_channel')
+                progress['total_steps'] += 1
+                if operation.status == 'succeeded':
+                    progress['completed_steps'].append('confirm_stable_channel')
+                if progress['status'] == 'succeeded':
+                    progress['phase'] = 'confirm_stable_channel'
     return operation_task(projection, progress)
 
 

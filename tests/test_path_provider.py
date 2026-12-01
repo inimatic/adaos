@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from adaos.adapters.fs.path_provider import PathProvider
+from adaos.sdk.data import fs as sdk_fs
 from adaos.services.agent_context import get_ctx
 from adaos.services.settings import Settings
 
@@ -57,6 +59,19 @@ def test_path_provider_resolves_base_only_once(tmp_path, monkeypatch):
     assert provider.skills_workspace_dir() == provider.base / "workspace" / "skills"
     assert provider.repo_root() == provider.package_dir.parents[1]
     assert provider.skill_runtime_log_path("demo") == provider.base / "logs" / "service.demo.runtime.log"
+
+
+def test_temporary_storage_is_created_on_demand(tmp_path, monkeypatch):
+    provider = PathProvider(tmp_path / "adaos-test")
+    provider.ensure_tree()
+
+    assert not provider.cache_dir().exists()
+    assert not provider.tmp_dir().exists()
+
+    monkeypatch.setattr(sdk_fs, "require_ctx", lambda _: SimpleNamespace(paths=provider))
+    path = sdk_fs.save_bytes("sample.bin", b"sample")
+    assert path == provider.tmp_dir() / "sample.bin"
+    assert path.read_bytes() == b"sample"
 
 
 def test_path_provider_dev_dir_uses_attached_config_subnet_when_settings_is_empty(tmp_path):

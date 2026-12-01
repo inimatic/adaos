@@ -35,6 +35,7 @@ def test_apply_retention_policy_writes_linux_policy_files(monkeypatch, tmp_path:
     assert (systemd_dir / "adaos-hygiene-full.service").exists()
     assert (systemd_dir / "adaos-hygiene-full.timer").exists()
     tmpfiles_text = (etc_dir / "tmpfiles.d" / "adaos.conf").read_text(encoding="utf-8")
+    assert f"e {self_hygiene._path_for_unit(base_dir.resolve() / 'tmp')} - - - 3d" in tmpfiles_text.splitlines()
     assert "R /tmp/pip-target-* - - - 3d" in tmpfiles_text
     assert "R /tmp/pip-build-env-* - - - 3d" in tmpfiles_text
     assert "R /tmp/adaos-rasa-nlu-* - - - 3d" in tmpfiles_text

@@ -106,22 +106,7 @@ class ProjectDeploymentRuntime:
     ) -> DeploymentPlan:
         principal.require("project.deployment.inspect")
         desired = self.store.get_deployment(deployment_id)
-        release_plan = self._release(desired)
-        inventory = tuple(self.inventory.list_nodes(desired.subnet_id))
-        activations = self._all_activations(deployment_id)
-        admission_warnings = (
-            tuple(self.admission_policy(desired, release_plan))
-            if self.admission_policy is not None
-            else ()
-        )
-        plan = ProjectDeploymentPlanner().plan(
-            desired,
-            release_plan=release_plan,
-            inventory=inventory,
-            activations=activations,
-            local_node_id=self.local_node_id,
-            admission_warnings=admission_warnings,
-        )
+        plan = self._plan_topology(desired)
         if self.local_admission_policy is not None:
             local_warnings = tuple(self.local_admission_policy(plan))
             if local_warnings:
@@ -132,6 +117,36 @@ class ProjectDeploymentRuntime:
         saved = self.store.put_plan(plan)
         self._publish_projection()
         return saved
+
+    def can_activate_local_workspace(
+        self, desired: ProjectDeployment, *, principal: DeploymentPrincipal,
+    ) -> bool:
+        """Check topology before a reviewed Application replaces its Workspace lock."""
+        principal.require("project.deployment.inspect")
+        if self.local_node_id is None:
+            return False
+        preview = self._plan_topology(desired)
+        return preview.status == "ready" and all(
+            change.node_id == self.local_node_id for change in preview.changes
+        )
+
+    def _plan_topology(self, desired: ProjectDeployment) -> DeploymentPlan:
+        release_plan = self._release(desired)
+        inventory = tuple(self.inventory.list_nodes(desired.subnet_id))
+        activations = self._all_activations(desired.deployment_id)
+        admission_warnings = (
+            tuple(self.admission_policy(desired, release_plan))
+            if self.admission_policy is not None
+            else ()
+        )
+        return ProjectDeploymentPlanner().plan(
+            desired,
+            release_plan=release_plan,
+            inventory=inventory,
+            activations=activations,
+            local_node_id=self.local_node_id,
+            admission_warnings=admission_warnings,
+        )
 
     def apply(
         self,

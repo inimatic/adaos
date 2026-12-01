@@ -142,22 +142,55 @@ def open_projection(
     return projections, node
 
 
-def decode_projection_branch(value: Any) -> Any:
-    if not isinstance(value, str) or not value.startswith(_COMPRESSED_PREFIX):
-        return value
+def _projection_branch_bytes(value: str) -> bytes | None:
     try:
         packed = base64.b64decode(value[len(_COMPRESSED_PREFIX):], validate=True)
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
         plain = decoder.decompress(packed, _MAX_DECODED_BYTES + 1)
         if decoder.eof and not decoder.unused_data and len(plain) <= _MAX_DECODED_BYTES:
-            return json.loads(plain)
+            return plain
     except (ValueError, zlib.error):
         pass
     return None
 
 
+def decode_projection_branch(value: Any) -> Any:
+    if not isinstance(value, str) or not value.startswith(_COMPRESSED_PREFIX):
+        return value
+    plain = _projection_branch_bytes(value)
+    if plain is not None:
+        try:
+            return json.loads(plain)
+        except ValueError:
+            pass
+    return None
+
+
+def retained_projection_matches(
+    node: Y.YMap, payload_hash: str, branches: Mapping[str, Any],
+) -> bool:
+    """Verify the resident branches against the freshly admitted payload."""
+    if node.get("private") or node.get("payload_hash") != payload_hash:
+        return False
+    keys = set(node.keys())
+    for path in PROJECTED_BRANCHES:
+        if path not in branches or path not in keys:
+            return False
+        existing, expected = node.get(path), branches[path]
+        if isinstance(existing, str) and existing.startswith(_COMPRESSED_PREFIX):
+            if _projection_branch_bytes(existing) != _encode_branch(expected):
+                return False
+        elif existing != expected:
+            return False
+    return True
+
+
+def _encode_branch(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
 def write_projection_branch(node: Y.YMap, txn: Any, path: str, value: Any) -> bool:
-    plain = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    plain = _encode_branch(value)
     if 1024 < len(plain) <= _MAX_DECODED_BYTES:
         packed = base64.b64encode(gzip.compress(plain, compresslevel=1, mtime=0)).decode("ascii")
         if len(packed) + len(_COMPRESSED_PREFIX) < len(plain):

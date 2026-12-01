@@ -28,6 +28,56 @@ def test_cli_apply_uses_recovery_authority_for_runtime_recovery_plan():
     )
 
 
+@pytest.mark.parametrize(('status_code', 'retryable', 'failure_code'), [
+    (0, True, 'ReleaseServiceUnavailable'),
+    (403, False, 'ReleaseServiceRejected'),
+])
+def test_finalize_uses_the_root_failure_wrapped_by_attestation_verification(status_code, retryable, failure_code):
+    from adaos.services.applications.finalization_runtime import finalization_failure, retryable_finalization_error
+    from adaos.services.artifact_pipeline.attestations import ArtifactAttestationVerificationError
+    from adaos.services.root.client import RootHttpError
+
+    error = ArtifactAttestationVerificationError('release attestation binding verification failed')
+    assert retryable_finalization_error(error) is False
+    error.__cause__ = RootHttpError('attestation fetch failed', status_code=status_code)
+    assert retryable_finalization_error(error) is retryable
+    assert finalization_failure(error) == {'code': failure_code, 'status_code': status_code}
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_observation_runs_while_a_confirmed_operation_is_executing(monkeypatch):
+    import asyncio
+    from contextlib import suppress
+    from threading import Event
+
+    from adaos.services.applications import finalization_runtime, lifecycle_runtime, promotion_reconciliation
+
+    release_operation = Event()
+    started = Event()
+    event_loop = asyncio.get_running_loop()
+    observed_during_operation = asyncio.Event()
+
+    def run_operation(_owner):
+        started.set()
+        release_operation.wait(timeout=10)
+
+    def observe(_owner):
+        if started.wait(timeout=5) and not release_operation.is_set():
+            event_loop.call_soon_threadsafe(observed_during_operation.set)
+
+    monkeypatch.setattr(promotion_reconciliation, "reconcile_completed_workspace_promotions", lambda _: None)
+    monkeypatch.setattr(finalization_runtime, "reconcile_finalizations", run_operation)
+    monkeypatch.setattr(lifecycle_runtime, "observe_lifecycle_leases", observe)
+    task = asyncio.create_task(lifecycle_runtime._run(object(), "test-observer"))
+    try:
+        await asyncio.wait_for(observed_during_operation.wait(), timeout=6)
+    finally:
+        task.cancel()
+        release_operation.set()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 @pytest.fixture
 def operations(activation_record, monkeypatch):
     activations, release, package = activation_record
@@ -475,6 +525,22 @@ def test_confirmed_acceptance_waits_for_recovery_relocation_and_resumes_original
     assert result == [{"operation_id": planned["operation_id"], "status": "succeeded"}]
     assert calls == [candidate.candidate_id]
     assert ops.store.get_operation(planned["operation_id"]).result["confirmation"] == confirmation
+
+
+def test_interrupted_stable_preflight_can_retry_the_original_confirmation(verified_operations):
+    ops, subnet, _, candidate = verified_operations
+    submitted = ops.finalize("example", candidate_id=candidate.candidate_id, release_digest=candidate.release_digest,
+        expected_revision=ops.observer.snapshot("example")["revision"], actor_ref="user:owner", subnet_ref=subnet,
+        capability="applications.publish", idempotency_key="retry-exact")
+    op = ops.store.get_operation(submitted["operation_id"])
+    failed = ops.service._transition_operation(op, "failed", result={
+        **op.result, "execution": {"status": "blocked", "attempts": 1, "effects_started": False,
+            "failure": {"code": "CandidateTestExecutionUnavailable"}}})
+    resumed = ops.retry_finalization_checks(failed.operation_id, actor_ref="user:owner", subnet_ref=subnet,
+        release_digest=candidate.release_digest, candidate_id=candidate.candidate_id)
+    assert resumed["operation_id"] == failed.operation_id
+    assert resumed["result"]["confirmation"] == failed.result["confirmation"]
+    assert resumed["result"]["execution"] == {"status": "queued", "attempts": 0, "effects_started": False}
 
 
 def test_beta_renewal_does_not_bypass_package_integrity(operations, monkeypatch):

@@ -164,7 +164,9 @@ def execute(inputs, context, *, repo_root: Path):
         write(output / 'final-materialization.json', final_materialization)
         if not final_materialization.get('ok'):
             raise ValueError('Undo revision was not materialized by the live Preview owner')
-        final_environment = {**environment, 'ADAOS_E2E_OUTPUT': str(output / 'browser-after-undo')}
+        final_environment = {**environment, 'ADAOS_E2E_OUTPUT': str(output / 'browser-after-undo'),
+                             'ADAOS_E2E_DROP_CONTRACT_WRITE_ACK': '1',
+                             'ADAOS_E2E_CONTRACT_RELOAD_AFTER_WRITE': '1'}
         final_probe = subprocess.run(['node', str(repo_root / 'e2e/stand/browser/component-contract-conformance.mjs')],
             cwd=repo_root, env=final_environment, capture_output=True, text=True, encoding='utf-8', timeout=240)
         (output / 'browser-after-undo.log').write_text(final_probe.stdout + final_probe.stderr, encoding='utf-8')

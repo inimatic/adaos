@@ -177,9 +177,7 @@ class PathProvider:
             self.models_dir(),
             self.mcp_dir(),
             self.logs_dir(),
-            self.cache_dir(),
             self.state_dir(),
             self.root_mcp_state_dir(),
-            self.tmp_dir(),
         ):
             p.mkdir(parents=True, exist_ok=True)

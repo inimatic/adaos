@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from adaos.services.ui_component_contracts import component_registration_types, load_component_contract  # noqa: E402
+from adaos.services.webui_interaction import interaction_client_types  # noqa: E402
 
 
 def main() -> int:
@@ -17,7 +18,9 @@ def main() -> int:
     parser.add_argument("--client", type=Path, default=ROOT / "src/adaos/integrations/adaos-client")
     args = parser.parse_args()
     output = args.client / "src/app/runtime/component-contract.generated.ts"
+    interaction_output = args.client / "src/app/runtime/webui-interaction.generated.ts"
     rendered = component_registration_types()
+    rendered_interaction = interaction_client_types()
     abi_path = ROOT / "src/adaos/abi/webui.v1.schema.json"
     abi_text = abi_path.read_text(encoding="utf-8")
     abi = json.loads(abi_text)
@@ -27,12 +30,16 @@ def main() -> int:
         if not output.is_file() or output.read_text(encoding="utf-8") != rendered:
             print("Component contract projection is missing/stale: " + str(output))
             return 1
+        if not interaction_output.is_file() or interaction_output.read_text(encoding="utf-8") != rendered_interaction:
+            print("Interaction contract projection is missing/stale: " + str(interaction_output))
+            return 1
         if actual_metadata != metadata:
             print("WebUI list metadata projection is stale: " + str(abi_path))
             return 1
         print("Component contract projection is current.")
     else:
         output.write_text(rendered, encoding="utf-8", newline="\n")
+        interaction_output.write_text(rendered_interaction, encoding="utf-8", newline="\n")
         if actual_metadata != metadata:
             # Preserve the formatting of unrelated ABI declarations.
             meta_at = abi_text.index('"meta":', abi_text.index('"listInputs":'))

@@ -15,6 +15,7 @@ from typing import Any, Iterable
 ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_LOGS = [
+    ".adaos/logs/core/adaos.log",
     ".adaos/logs/adaos.log",
     ".adaos/logs/events.log",
     ".adaos/logs/service.__ui_runtime__.ui_runtime.log",
@@ -25,6 +26,7 @@ DEFAULT_LOGS = [
     ".adaos/logs/service.browsers_skill.runtime.log",
     ".adaos/logs/service.conversation_companions.runtime.log",
     ".adaos/logs/service.cv_descriptor.runtime.log",
+    ".adaos/logs/core/realtime_sidecar.log",
     ".adaos/diagnostics/realtime_sidecar.log",
 ]
 

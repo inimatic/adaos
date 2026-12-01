@@ -18,6 +18,8 @@ const config = { collectionId: 'records-list', editorId: 'record-editor', openCo
   recordId: 'record-1', rowText: 'First task', hiddenText: 'Second task', nameField: 'name', noteField: 'review_note', stateField: 'state',
   beforeState: 'open', afterState: 'done', afterChoice: 'Done', basePayload: { name: 'First task', state: 'open', team_id: 'team-1', review_note: '' }, ...oracle }
 const collection = widgets.find(widget => widget.id === config.collectionId)
+const dropWriteAcknowledgement = process.env.ADAOS_E2E_DROP_CONTRACT_WRITE_ACK === '1'
+const recoverAfterReload = dropWriteAcknowledgement && process.env.ADAOS_E2E_CONTRACT_RELOAD_AFTER_WRITE === '1'
 const report = { ok: false, scenario, webspace, modelCalls: 0, samples: [] }
 const browser = await chromium.launch({ headless: true })
 try {
@@ -34,6 +36,9 @@ try {
       subnet: process.env.ADAOS_E2E_SUBNET_ID, webspace })
     const page = await context.newPage()
     const sample = { layout, checks: [], errors: [], mutations: [] }
+    let committedWrite
+    let signalCommit
+    const observedCommit = new Promise(resolve => { signalCommit = resolve })
     report.samples.push(sample)
     if (process.env.ADAOS_E2E_REJECT_CONTRACT_WRITES === '1') {
       sample.injectedFault = 'confirmed-command-always-rejected'
@@ -41,6 +46,25 @@ try {
         if (route.request().postDataJSON()?.context?.prototype_command_id === config.mutationCommand) {
           await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ ok: false, detail: 'injected_write_rejection' }) })
         } else await route.continue()
+      })
+    }
+    if (dropWriteAcknowledgement) {
+      sample.injectedFault = recoverAfterReload ? 'reload-after-lost-acknowledgement' : 'lost-committed-write-acknowledgement'
+      if (recoverAfterReload) await page.route('**/api/resources/operation-outcome', route => route.abort('connectionreset'))
+      await page.route('**/api/resources/operate', async route => {
+        const body = route.request().postDataJSON()
+        if (body?.context?.prototype_command_id !== config.mutationCommand || committedWrite) {
+          await route.continue()
+          return
+        }
+        const response = await route.fetch()
+        if (!response.ok() || (await response.json()).ok !== true) {
+          await route.fulfill({ response })
+          return
+        }
+        committedWrite = body
+        await route.abort('connectionreset')
+        signalCommit()
       })
     }
     page.on('pageerror', error => sample.errors.push(String(error)))
@@ -164,12 +188,34 @@ try {
       await note.fill('Contract approved')
       await complete.click()
       await expect(alert).toBeVisible()
-      const pending = page.waitForResponse(response => new URL(response.url()).pathname === '/api/resources/operate'
-        && response.request().postDataJSON()?.context?.prototype_command_id === config.mutationCommand, { timeout: 30_000 })
+      const completionPath = recoverAfterReload ? '/api/resources/operation-recovery'
+        : dropWriteAcknowledgement ? '/api/resources/operation-outcome' : '/api/resources/operate'
+      const pending = page.waitForResponse(response => {
+        if (new URL(response.url()).pathname !== completionPath) return false
+        const request = response.request().postDataJSON()
+        return recoverAfterReload ? !!committedWrite?.resume_ref && request?.resume_ref === committedWrite.resume_ref
+          : request?.context?.prototype_command_id === config.mutationCommand
+      }, { timeout: 60_000 })
       void pending.catch(() => {})
       await alert.locator('button').last().click()
+      if (recoverAfterReload) {
+        await Promise.race([observedCommit, pending])
+        if (!committedWrite?.resume_ref) throw new Error('The committed write did not retain a browser recovery reference')
+        await page.reload({ waitUntil: 'domcontentloaded' })
+      }
       const response = await pending
-      const body = response.request().postDataJSON()
+      const observedRequest = response.request().postDataJSON()
+      const body = recoverAfterReload ? committedWrite : observedRequest
+      if (dropWriteAcknowledgement && (!committedWrite?.idempotency_key
+        || observedRequest.idempotency_key !== committedWrite.idempotency_key)) {
+        throw new Error('The browser did not observe the exact committed intent after losing its acknowledgement')
+      }
+      if (recoverAfterReload) {
+        const receipt = await response.json()
+        if (receipt.status !== 'completed' || 'result' in receipt || 'payload' in observedRequest) {
+          throw new Error('Reload recovery must acknowledge the committed write using only receipt references')
+        }
+      }
       const headers = Object.fromEntries(Object.entries(await response.request().allHeaders())
         .filter(([key]) => !['content-length', 'host', 'origin'].includes(key)))
       const readRecord = async () => {
@@ -180,7 +226,8 @@ try {
         return (result.items ?? result.records ?? []).find(item => item.id === config.recordId)
       }
       try {
-        sample.writeProof = await assertContractWriteProof({ response, resourceType: collection.dataSource.resourceType,
+        sample.writeProof = await assertContractWriteProof({ response, mutation: recoverAfterReload ? body : undefined,
+          resourceType: collection.dataSource.resourceType,
           recordId: config.recordId, commandId: config.mutationCommand, expected: { [config.noteField]: 'Contract approved', [config.stateField]: config.afterState }, readRecord,
           reopen: async () => {
             await expect(page.locator('ion-modal').filter({ visible: true })).toHaveCount(0)
@@ -193,12 +240,15 @@ try {
           } })
         if (sample.mutations.length !== 1) throw new Error('Confirmation must cause exactly one write')
         sample.checks.push('confirmed-write-persisted-and-reopened')
+        if (dropWriteAcknowledgement) sample.checks.push('lost-acknowledgement-reconciled-without-replay')
+        if (recoverAfterReload) sample.checks.push('reload-recovered-exact-committed-intent')
       } finally {
         // Restore only this owned fixture through its declared save command.
         // Cleanup is evidence, not a claimed UI success, and never hides failure.
         if (body.resource_type !== collection.dataSource.resourceType || !body.resource_type.startsWith('prototype.')) throw new Error('Unsafe fixture restoration')
+        const { resume_ref: _resumeRef, ...mutation } = body
         const restored = await context.request.post(`${process.env.ADAOS_E2E_HUB_URL}/api/resources/operate`, {
-          headers, data: { ...body, context: { ...body.context, prototype_command_id: config.saveCommand }, expected_revision: null,
+          headers, data: { ...mutation, context: { ...body.context, prototype_command_id: config.saveCommand }, expected_revision: null,
             idempotency_key: '', payload: config.basePayload } })
         if (!restored.ok() || (await restored.json()).ok !== true) throw new Error('Owned fixture restoration failed')
         const stored = await readRecord()

@@ -268,6 +268,8 @@ def test_sdk_refusal_is_durable_without_external_executor(
         command_context_id="test:sdk-refuse",
         action_semantics={"refuse": {"preset": "refuse"}},
     )
+    assert interaction["metadata"]["interaction_role"] == "action_menu"
+    assert interaction["expires_at"]
     presented = sdk_chat.request(
         interaction,
         conversation_id="conversation:sdk-refuse",

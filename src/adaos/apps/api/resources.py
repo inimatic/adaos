@@ -8,6 +8,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
 from adaos.apps.api.auth import require_token
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.resources import ResourceAccessDenied, ResourceConflict, ResourceWorkbenchService
 from adaos.services.resources.prototype import PrototypeResourceService
 from adaos.services.resources.prototype_attachments import MAX_ATTACHMENT_BYTES, PrototypeAttachmentStore
@@ -88,6 +89,22 @@ class ResourceOperationRequest(BaseModel):
     evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
     locale: str = ""
     context: dict[str, Any] = Field(default_factory=dict)
+    resume_ref: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
+class ResourceOperationRecoveryRequest(BaseModel):
+    resource_type: str = Field(..., min_length=1)
+    operation_id: str = Field(..., min_length=1)
+    idempotency_key: str = Field(..., min_length=1)
+    resume_ref: str = Field(..., pattern=r"^[a-f0-9]{32}$")
+
+
+def _recovery_key(request: Request, idempotency_key: str, resume_ref: str) -> str:
+    return canonical_payload_digest({
+        "caller": request.state.adaos_verified_caller.ref(),
+        "intent": idempotency_key.strip(),
+        "resume_ref": resume_ref,
+    })
 
 
 @router.get("/definitions")
@@ -130,10 +147,14 @@ def query_resources(
 @router.post("/operate")
 def operate_resource(
     body: ResourceOperationRequest,
+    request: Request,
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
     try:
-        return service.operate(body.model_dump(by_alias=True))
+        payload = body.model_dump(by_alias=True, exclude={"resume_ref"})
+        if body.resume_ref:
+            return service.operate(payload, recovery_key=_recovery_key(request, body.idempotency_key, body.resume_ref))
+        return service.operate(payload)
     except ResourceAccessDenied as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ResourceConflict as exc:
@@ -142,6 +163,34 @@ def operate_resource(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/operation-outcome")
+def observe_resource_operation(
+    body: ResourceOperationRequest,
+    service: ResourceWorkbenchService = Depends(_get_service),
+) -> dict[str, Any]:
+    try:
+        return service.observe_operation(body.model_dump(by_alias=True, exclude={"resume_ref"}))
+    except ResourceAccessDenied as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ResourceConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/operation-recovery")
+def recover_resource_operation(
+    body: ResourceOperationRecoveryRequest,
+    request: Request,
+    service: ResourceWorkbenchService = Depends(_get_service),
+) -> dict[str, Any]:
+    try:
+        key = _recovery_key(request, body.idempotency_key, body.resume_ref)
+        return service.recover_operation(body.resource_type, body.operation_id, key)
+    except ResourceAccessDenied as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
 @router.get("/traces")

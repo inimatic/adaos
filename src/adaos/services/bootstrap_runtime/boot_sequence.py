@@ -365,6 +365,7 @@ class BootstrapBootCoordinator:
             # before the global subscription registry is materialized. Trial
             # Application modules are intentionally not imported globally.
             import adaos.services.system_hardware_stream  # noqa: F401
+            import adaos.services.applications.publication_runtime  # noqa: F401
 
             from adaos.services.system_model.service import (
                 current_node_status_push_payload as _current_node_status_push_payload,
@@ -390,6 +391,9 @@ class BootstrapBootCoordinator:
 
         _prepare_started = _startup_stage_mark("bootstrap_prepare_environment")
         service._prepare_environment()
+        from adaos.services.artifact_pipeline.source_validation import configure_source_validation_process
+
+        configure_source_validation_process()
         _startup_stage_mark("bootstrap_prepare_environment", started=_prepare_started)
         _distributed_started = _startup_stage_mark("bootstrap_distributed_runtimes")
         try:
@@ -416,6 +420,9 @@ class BootstrapBootCoordinator:
         # local adapter over LocalEventBus
         _io_bus_started = _startup_stage_mark("bootstrap_connect_io_bus")
         core_bus = service.ctx.bus if isinstance(service.ctx.bus, operations.local_event_bus_type) else operations.local_event_bus_type()
+        from adaos.services.applications.operation_activity import bind_operation_activity
+
+        bind_operation_activity(core_bus, service.ctx)
         io_bus: Any = operations.local_io_bus_type(core=core_bus)
         await io_bus.connect()
         _startup_stage_mark("bootstrap_connect_io_bus", started=_io_bus_started)

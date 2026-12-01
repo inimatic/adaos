@@ -27,6 +27,15 @@
     "subject_digest": { "$ref": "#/$defs/digest" },
     "plan_digest": { "$ref": "#/$defs/digest" },
     "owner": { "$ref": "#/$defs/token" },
+    "process": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/token" },
+        "title": { "$ref": "#/$defs/token" },
+        "stage": { "$ref": "#/$defs/token" }
+      },
+      "additionalProperties": false
+    },
     "participants": {
       "type": "array",
       "minItems": 1,

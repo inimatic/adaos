@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -58,21 +59,86 @@ def notice_authority(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
-def _current_notice_request(record: Mapping[str, Any], ctx: Any) -> dict[str, Any] | None:
+def _current_notice(record: Mapping[str, Any], ctx: Any) -> tuple[dict, dict] | None:
     from adaos.services.development_tickets import DevelopmentTicketService
 
     authority = notice_authority(record)
-    if not authority or record.get("principal_ref") != owner_ref(ctx):
+    if (not authority or record.get("principal_ref") != owner_ref(ctx)
+            or authority.get("expires_at") and authority["expires_at"] <= time.time()):
         return None
     ticket = DevelopmentTicketService().get_ticket(authority["ticket_id"])
     request = active_request(ticket) if ticket else None
     if request and all(request[key] == authority.get(key) for key in ("action_id", "task_id", "package_digest")):
-        return request
+        return ticket, request
     return None
 
 
 def notice_is_current(record: Mapping[str, Any], ctx: Any) -> bool:
-    return _current_notice_request(record, ctx) is not None
+    return _current_notice(record, ctx) is not None
+
+
+def message_outcome(record: Mapping[str, Any], ctx: Any) -> tuple[str, str | None] | None:
+    """Resolve the exact published Trial decision without replaying its consumer."""
+    from adaos.services.development_tickets import DevelopmentTicketService, PUBLICATION_PERMISSION_PENDING_ACTION_KIND
+    from adaos.services.pending_actions import list_pending_actions
+
+    authority = notice_authority(record)
+    if not authority or record["principal_ref"] != owner_ref(ctx):
+        return None
+    ticket = DevelopmentTicketService().get_ticket(authority["ticket_id"])
+    if not ticket:
+        return None
+    meta = ticket.get("metadata") or {}
+    action_id = authority["action_id"]
+    decision = meta.get("publication_permission_decision") or {}
+    if (
+        decision.get("approval_id") == f"pending-action:{action_id}"
+        and decision.get("actor") == record["principal_ref"]
+        and type(decision.get("approved")) is bool
+        and all(decision.get(key) == authority.get(key) for key in ("task_id", "package_digest"))
+    ):
+        return "responded", "approve" if decision["approved"] else "refuse"
+
+    # PA may have committed the answer just before the ticket consumer stopped.
+    # Read that exact card without starting its business operation again.
+    webspace = authority.get("webspace_id") or meta.get("webspace_id")
+    if not webspace:
+        return None
+    action = list_pending_actions(webspace_id=webspace)["by_id"].get(action_id)
+    if not action or action.get("kind") != PUBLICATION_PERMISSION_PENDING_ACTION_KIND:
+        return None
+    domain = action.get("domain_ref") or {}
+    if any(domain.get(key) != authority.get(key) for key in ("ticket_id", "task_id", "package_digest")):
+        return None
+    status = action.get("status")
+    if status == "cancelled":
+        reason = (action.get("cancellation") or {}).get("reason")
+        return ("superseded" if reason == "superseded" else status), None
+    if status == "expired":
+        return status, None
+    response = action.get("response") or {}
+    responder = response.get("responder") or {}
+    choice = response.get("response_action_id")
+    if (status == "responded" and responder.get("verified") is True
+        and responder.get("actor") == record["principal_ref"] and choice in _CHOICES.values()):
+        return status, choice
+    return None
+
+
+def _notice_content(ticket: Mapping[str, Any], request: Mapping[str, Any], locale: str):
+    copy = decision_copy(ticket, request, locale=locale)
+    message = f"{copy['title']}\n\n{copy['request_text']}"
+    if len(message.encode("utf-16-le")) // 2 > 2900:
+        return None  # The complete question remains available in the owner's desktop.
+    return message, copy["labels"]
+
+
+def notice_content(record: Mapping[str, Any], ctx: Any, *, locale: str | None = None):
+    current = _current_notice(record, ctx)
+    if not current:
+        return None
+    ticket, request = current
+    return _notice_content(ticket, request, locale or notice_authority(record).get("locale") or "en")
 
 
 def publish_notice(ctx: Any, ticket: Mapping[str, Any], action: Mapping[str, Any], *, locale: str | None = None) -> dict | None:
@@ -86,13 +152,15 @@ def publish_notice(ctx: Any, ticket: Mapping[str, Any], action: Mapping[str, Any
         return None
     if locale is None:
         profile = current_user_profile_service(ctx).get_profile()
-        locale = profile.locale or profile.language or "en"
+        locale = profile.language or profile.locale or "en"
     locale = "ru" if locale.lower().startswith("ru") else "en"
-    copy = decision_copy(ticket, request, locale=locale)
-    message = f"{copy['title']}\n\n{copy['request_text']}"
-    if len(message.encode("utf-16-le")) // 2 > 2900:
-        return None  # The complete question remains available in the owner's desktop.
-    authority = {"origin": ORIGIN, "labels": copy["labels"], **{
+    content = _notice_content(ticket, request, locale)
+    if not content:
+        return None
+    message, labels = content
+    authority = {"origin": ORIGIN, "labels": labels, "application_id": request["object_id"],
+                 "webspace_id": request["webspace_id"],
+                 "locale": locale, "expires_at": action.get("expires_at"), **{
         key: request[key] for key in ("action_id", "ticket_id", "task_id", "package_digest")
     }}
     binding = ProducerBinding(APPLICATION, f"core-pending-actions:{hub_id}", "pending-actions",
@@ -163,13 +231,10 @@ def _authorized_button(ctx: Any, token: str, metadata: Mapping[str, Any]) -> tup
         ):
             raise PermissionError("Trial decision destination is no longer active")
         preferences = service.preferences.read(record["principal_ref"], record["subnet_ref"], connection=con)
-        choice = effective_choice(record, preferences)
-        if choice["mode"] not in {"immediate", "digest"} or endpoint["endpoint_id"] not in choice["endpoint_ids"]:
-            raise PermissionError("Trial decision destination was deselected")
-
     envelope = durable_delivery.get_envelope(intent_id)
     route = durable_delivery.get_reply_route(endpoint["route_id"])
-    request = _current_notice_request(record, ctx)
+    current = _current_notice(record, ctx)
+    request = current[1] if current else None
     transport = metadata.get("io_type")
     if (
         not request or not envelope or not route or route["status"] != "active"
@@ -186,6 +251,14 @@ def _authorized_button(ctx: Any, token: str, metadata: Mapping[str, Any]) -> tup
         "route_id", "conversation_id", "transport", "destination_ref", "principal_scope",
     )})
     data = envelope["payload"]["data"]
+    one_shot = data.get("one_shot")
+    if one_shot:
+        if one_shot["policy_revision"] != preferences["revision"] or one_shot["decision_ref"] != request["action_id"]:
+            raise PermissionError("Trial decision delivery is no longer authorized")
+    else:
+        choice = effective_choice(record, preferences)
+        if choice["mode"] not in {"immediate", "digest"} or endpoint["endpoint_id"] not in choice["endpoint_ids"]:
+            raise PermissionError("Trial decision destination was deselected")
     if (
         route_digest != endpoint["binding_digest"] or data.get("route_digest") != route_digest
         or not data.get("trial_permission_buttons")

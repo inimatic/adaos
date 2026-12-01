@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
 
+from adaos.services.runtime_executor import run_runtime_interactive
+
 from .state import WebspaceTaskState
 
 
@@ -347,8 +349,8 @@ class WebspaceScenarioSwitchingService:
         if prepare_runtime is not None and self.loader_space(row) != "dev":
             stage_started = time.perf_counter()
             try:
-                placement_changed = await asyncio.to_thread(
-                    prepare_runtime, webspace_id, scenario_id,
+                placement_changed = await run_runtime_interactive(
+                    prepare_runtime, webspace_id, scenario_id, workspace=row,
                 )
             except (TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
                 placement_error = exc

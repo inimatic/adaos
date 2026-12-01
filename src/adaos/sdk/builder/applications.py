@@ -344,6 +344,7 @@ def verify_candidate_access(
     actor_ref: str,
     webspace_id: str = "desktop",
     application_id: str | None = None,
+    publication_webspace_id: str | None = None,
 ) -> dict[str, Any]:
     """Run access-aware Builder verification before a Candidate becomes Trial."""
 
@@ -385,7 +386,7 @@ def verify_candidate_access(
             _state_dir() / "artifact_pipeline/trial-activations"
         ).load(candidate_id)
         target_webspace_id = str(
-            (activation.get("target") or {}).get("webspace_id") or ""
+            publication_webspace_id or (activation.get("target") or {}).get("webspace_id") or ""
         ).strip()
         candidate_digest = str(
             (activation.get("candidate_ref") or {}).get("package_digest") or ""
@@ -895,7 +896,7 @@ def _promote_local_trial_final_verification(
     from adaos.services.applications.publication_readiness import (
         PublicationPreconditionFailed, verify_trial_publication,
     )
-    if runtime.project_id != application_id:
+    if runtime.project_id != management.applications.store.get_application(application_id).legacy_project_id:
         raise PublicationPreconditionFailed("TrialIdentityMismatch")
     lock_digest = verify_trial_publication(
         management.applications.store, activation or {}, application_id=application_id,
@@ -1583,6 +1584,8 @@ def _publish_trial(
     expected_revision: int,
     idempotency_key: str,
     release_notes: str = "",
+    queue: bool = False,
+    source_webspace_id: str = "desktop",
 ) -> dict[str, Any]:
     if not isinstance(release_notes, str) or len(release_notes) > 20_000:
         raise ValueError('release_notes must be text of at most 20000 characters')
@@ -1598,6 +1601,10 @@ def _publish_trial(
     }
     if release_notes:
         intent['release_notes'] = release_notes
+    if queue:
+        # A queued acknowledgement also confirms the exact runtime review scope.
+        _application(application_id, expected_revision)
+        intent["source_webspace_id"] = source_webspace_id
 
     def execute() -> Mapping[str, Any]:
         application = _application(application_id, expected_revision)
@@ -1620,7 +1627,7 @@ def _publish_trial(
     return _execute_development(
         action, application_id, actor_ref=actor_ref, subnet_ref=subnet_ref,
         capability=capability, expected_revision=expected_revision,
-        idempotency_key=idempotency_key, intent=intent, callback=execute,
+        idempotency_key=idempotency_key, intent=intent, callback=execute, queue=queue,
     )
 
 
@@ -1655,6 +1662,8 @@ def publish_prerelease(
     expected_revision: int,
     idempotency_key: str,
     release_notes: str = "",
+    queue: bool = False,
+    source_webspace_id: str = "desktop",
 ) -> dict[str, Any]:
     return _publish_trial(
         application_id, candidate_id, mode="prerelease",
@@ -1662,7 +1671,7 @@ def publish_prerelease(
         addresses_report_ids=addresses_report_ids, actor_ref=actor_ref,
         subnet_ref=subnet_ref, capability=capability,
         expected_revision=expected_revision, idempotency_key=idempotency_key,
-        release_notes=release_notes,
+        release_notes=release_notes, queue=queue, source_webspace_id=source_webspace_id,
     )
 
 
@@ -2584,6 +2593,42 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
             raise ValueError("only the local Application publisher may recover publication")
         distribution = _distribution_service()
         candidate_id = str(intent.get("candidate_id") or "")
+        if action == "publish_prerelease" and operation.get("queued_for_core"):
+            from adaos.services.applications.access_management import ApplicationAccessError
+            from adaos.services.applications.development import publication_stage
+            from adaos.services.applications.publication_readiness import (
+                PublicationPreconditionFailed, verify_candidate_publication_tests,
+            )
+            from adaos.services.applications.trial_runtime import reviewed_beta_runtime
+
+            publication_stage("testing")
+            try:
+                with reviewed_beta_runtime(_ctx(), candidate_id, candidate.release_digest):
+                    verify_candidate_publication_tests(_ctx(), candidate)
+            except PublicationPreconditionFailed as exc:
+                if exc.code not in {"CandidateTestsFailed", "CandidateTestPlanMissing", "CandidateTestSourceUnavailable"}:
+                    raise
+                from adaos.services.applications.publication_followup import record_test_qualification_ticket
+
+                try:
+                    ticket = record_test_qualification_ticket(_state_dir(), project_id=candidate.project_id,
+                        application_id=application_id, version=candidate.version, operation_id=operation["operation_id"],
+                        input_digest=candidate.release_digest, failure={"code": exc.code, **exc.evidence},
+                        effects_started=bool(operation.get("effects_started")), candidate_id=candidate_id,
+                        source="applications.development.publish_prerelease")
+                except (OSError, ValueError, RuntimeError):
+                    raise exc
+                raise PublicationPreconditionFailed(exc.code, evidence={
+                    **exc.evidence, "development_ticket_id": ticket,
+                }) from exc
+            publication_stage("verification")
+            try:
+                verify_candidate_access(application.legacy_project_id, candidate_id,
+                    evidence={"release_scope": "publication"}, actor_ref=actor_ref,
+                    application_id=application_id, publication_webspace_id=intent.get("source_webspace_id"))
+            except ApplicationAccessError as exc:
+                raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
+            publication_stage("publishing")
         try:
             distribution.reconcile(candidate_id)
         except FileNotFoundError:
@@ -2611,6 +2656,8 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
             **({"release_notes": str(intent.get("release_notes") or "")} if action == "publish_prerelease" else {}),
         )
         if action == "publish_prerelease":
+            from adaos.services.applications.development import publication_stage
+            publication_stage("confirming")
             result = _complete_prerelease_publication(application_id, result, subnet_ref=subnet_ref,
                 release_notes=str(intent.get('release_notes') or ''))
         return result
@@ -2641,6 +2688,7 @@ def reconcile_development_operation(
     actor_ref: str,
     subnet_ref: str,
     capability: str,
+    queue: bool = False,
 ) -> dict[str, Any]:
     coordinator = _coordinator()
     operation = coordinator.get(operation_id)
@@ -2650,6 +2698,9 @@ def reconcile_development_operation(
         subnet_ref=subnet_ref,
         capability=capability,
     )
+    if queue:
+        return coordinator.queue_publication_recovery(
+            operation_id, actor_ref=actor_ref, subnet_ref=subnet_ref, capability=capability)
     return coordinator.recover(
         operation_id,
         actor_ref=actor_ref,

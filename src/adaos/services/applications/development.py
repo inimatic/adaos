@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -27,11 +28,28 @@ class ApplicationDevelopmentOutcomeUnknown(ApplicationDevelopmentError):
     pass
 
 
+_PUBLICATION_PROGRESS: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "application_publication_progress", default=None,
+)
+
+
+def publication_stage(stage: str) -> None:
+    report = _PUBLICATION_PROGRESS.get()
+    if report:
+        report(stage)
+
+
 def _publication_preflight_rejection(error):
     from adaos.services.capability_binding_state.default_distribution import DefaultDistributionPreflightError
     from adaos.services.artifact_pipeline.publication import TrialPermissionReviewRequired
+    from .publication_readiness import PublicationPreconditionFailed
     cause = error
     for _ in range(8):
+        if isinstance(cause, PublicationPreconditionFailed):
+            result = {"ok": False, "status": "blocked", "error": {"code": cause.code, "message": str(cause)}}
+            if ticket_id := cause.evidence.get("development_ticket_id"):
+                result["development_ticket_id"] = ticket_id
+            return result
         if isinstance(cause, (DefaultDistributionPreflightError, TrialPermissionReviewRequired)):
             return {'ok': False, 'status': 'qualification_required', 'message': str(cause),
                     'error': {'code': cause.code, 'message': str(cause),
@@ -142,7 +160,8 @@ class ApplicationDevelopmentCoordinator:
             def project():
                 operation = self._read(path)
                 summary = {key: operation.get(key) for key in (
-                    "operation_id", "application_id", "action", "status", "subnet_ref", "created_at", "updated_at")}
+                    "operation_id", "application_id", "action", "status", "subnet_ref", "created_at", "updated_at",
+                    "queued_for_core")}
                 summary["intent"] = {"source_webspace_id": (operation.get("intent") or {}).get("source_webspace_id")}
                 return summary
             values.append(stat_bound_projection(path, cached_path, project))
@@ -187,11 +206,14 @@ class ApplicationDevelopmentCoordinator:
         idempotency_key: str,
         intent: Mapping[str, Any],
         callback: Callable[[], Mapping[str, Any]],
+        queue: bool = False,
     ) -> dict[str, Any]:
         action_id = self._identity(action, "action").lower()
         required = self._CAPABILITIES.get(action_id)
         if required is None:
             raise ApplicationDevelopmentError("unsupported Application development action")
+        if queue and action_id != "publish_prerelease":
+            raise ApplicationDevelopmentError("Only confirmed Public Beta publication can be queued here.")
         actor = self._identity(actor_ref, "actor_ref")
         subnet = self._identity(subnet_ref, "subnet_ref").lower()
         application = self._identity(application_id, "application_id")
@@ -228,7 +250,7 @@ class ApplicationDevelopmentCoordinator:
                     raise ApplicationDevelopmentError(
                         "idempotency key names another development authority or intent"
                     )
-                if existing["status"] in {"succeeded", "failed"}:
+                if existing.get("queued_for_core") or existing["status"] in {"succeeded", "failed"}:
                     return existing
                 raise ApplicationDevelopmentOutcomeUnknown(
                     "development operation requires reconciliation before retry"
@@ -256,6 +278,15 @@ class ApplicationDevelopmentCoordinator:
             if action_id == "promote_stable" and bounded_intent.get("candidate_id"):
                 operation["recovered_adoption_digest"] = observed_recovered_adoption(
                     self.state_dir, application, str(bounded_intent["candidate_id"]))
+            if queue:
+                for prior in self.list(application):
+                    if (prior.get("queued_for_core") and prior.get("status") in {"planned", "applying"}
+                            and prior.get("intent", {}).get("candidate_id") == bounded_intent.get("candidate_id")):
+                        if all(prior.get(field) == operation.get(field) for field in (
+                                "actor_ref", "subnet_ref", "capability", "intent_digest", "expected_revision")):
+                            return prior
+                        raise ApplicationDevelopmentError("A publication of this Candidate is already in progress.")
+                operation.update(queued_for_core=True, stage="queued", effects_started=False)
             self._persist(path, operation)
             atomic_write_json(
                 index_path,
@@ -266,6 +297,8 @@ class ApplicationDevelopmentCoordinator:
                     "intent_digest": intent_digest,
                 },
             )
+            if queue:
+                return operation
             operation.update(status="applying", revision=2, updated_at=utc_now())
             self._persist(path, operation)
         try:
@@ -335,7 +368,42 @@ class ApplicationDevelopmentCoordinator:
         callback: Callable[[Mapping[str, Any]], Mapping[str, Any]],
     ) -> dict[str, Any]:
         """Retry one stored intent after its bounded adapter outcome became unknown."""
+        identity = hashlib.sha256(self._identity(operation_id, "operation_id").encode()).hexdigest()
+        with mutation_lock(self.root_path / "execution-leases" / f"{identity}.lock", timeout_s=.25):
+            return self._recover(operation_id, actor_ref=actor_ref, subnet_ref=subnet_ref,
+                capability=capability, callback=callback)
 
+    def queue_publication_recovery(self, operation_id: str, *, actor_ref: str,
+                                   subnet_ref: str, capability: str) -> dict[str, Any]:
+        if capability != "applications.recover":
+            raise ApplicationDevelopmentError("applications.recover capability is required")
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            operation = self.get(operation_id)
+            if (operation["action"] != "publish_prerelease" or operation["actor_ref"] != actor_ref
+                    or operation["subnet_ref"] != subnet_ref):
+                raise ApplicationDevelopmentError("The original Public Beta confirmation is required.")
+            if operation["status"] in {"planned", "applying", "succeeded"}:
+                return operation
+            result = operation.get("result") or {}
+            if operation["status"] != "unknown" and not (
+                    operation["status"] == "failed" and result.get("status") == "blocked"):
+                return operation
+            latest = next((record for record in self.list(operation["application_id"])
+                           if record["action"] == "publish_prerelease"), None)
+            if not latest or latest["operation_id"] != operation_id:
+                raise ApplicationDevelopmentError("A newer Public Beta request exists. Open that operation.")
+            before_effects = str(operation.get("recovery_reason") or "")
+            effects_started = operation.get("effects_started", not (
+                "SourceValidationUnavailable:" in before_effects
+                or "passed Application Final Verification for publication is required" in before_effects))
+            operation.update(queued_for_core=True, status="planned", stage="queued", result={},
+                effects_started=effects_started,
+                recovery_reason=None, revision=operation["revision"] + 1, updated_at=utc_now())
+            self._persist(self._path(operation_id), operation)
+            return operation
+
+    def _recover(self, operation_id: str, *, actor_ref: str, subnet_ref: str, capability: str,
+                 callback: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> dict[str, Any]:
         actor = self._identity(actor_ref, "actor_ref")
         subnet = self._identity(subnet_ref, "subnet_ref").lower()
         if capability != "applications.recover":
@@ -346,7 +414,8 @@ class ApplicationDevelopmentCoordinator:
                 raise ApplicationDevelopmentError(
                     "only the original actor and publisher subnet may recover this operation"
                 )
-            if operation["status"] not in {"applying", "unknown"}:
+            if operation["status"] not in {"applying", "unknown"} and not (
+                    operation.get("queued_for_core") and operation["status"] == "planned"):
                 return operation
             if operation["status"] == "applying":
                 try:
@@ -370,13 +439,25 @@ class ApplicationDevelopmentCoordinator:
                 updated_at=utc_now(),
             )
             self._persist(self._path(operation_id), operation)
+        def report(stage: str) -> None:
+            if operation.get("stage") == stage:
+                return
+            with mutation_lock(self.lock_path, timeout_s=30.0):
+                current = self.get(operation_id)
+                current.update(stage=stage, revision=current["revision"] + 1, updated_at=utc_now())
+                if stage == "publishing":
+                    current["effects_started"] = True
+                self._persist(self._path(operation_id), current)
+                operation.update(current)
+
+        progress = _PUBLICATION_PROGRESS.set(report if operation.get("queued_for_core") else None)
         try:
             with reviewed_publication(operation):
                 result = dict(callback(operation))
         except PublicationReviewRequired as exc:
             result = exc.result()
         except Exception as exc:
-            rejection = _publication_preflight_rejection(exc)
+            rejection = _publication_preflight_rejection(exc) if not operation.get("effects_started") else None
             with mutation_lock(self.lock_path, timeout_s=30.0):
                 current = self.get(operation_id)
                 current.update(
@@ -391,6 +472,8 @@ class ApplicationDevelopmentCoordinator:
             if rejection:
                 return current
             raise
+        finally:
+            _PUBLICATION_PROGRESS.reset(progress)
         terminal = "succeeded" if bool(result.get("ok", True)) and not result.get("error") else "failed"
         with mutation_lock(self.lock_path, timeout_s=30.0):
             current = self.get(operation_id)

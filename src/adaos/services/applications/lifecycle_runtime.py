@@ -99,19 +99,34 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
     return {"applications": len(grouped), "changed": changed}
 
 
+async def _reconcile(owner):
+    from .finalization_runtime import reconcile_finalizations
+    from .promotion_reconciliation import reconcile_completed_workspace_promotions
+
+    while True:
+        try:
+            await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
+            await asyncio.to_thread(reconcile_finalizations, owner)
+            await reconcile_materializations(owner)
+        except Exception:
+            _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)
+        await asyncio.sleep(15)
+
+
+async def _observe(owner):
+    while True:
+        try:
+            await asyncio.to_thread(observe_lifecycle_leases, owner)
+        except Exception:
+            _LOG.warning("Core lifecycle observation failed", exc_info=True)
+        await asyncio.sleep(15)
+
+
 async def _run(owner, key: str):
     try:
-        while True:
-            try:
-                from .finalization_runtime import reconcile_finalizations
-                from .promotion_reconciliation import reconcile_completed_workspace_promotions
-                await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
-                await asyncio.to_thread(reconcile_finalizations, owner)
-                await asyncio.to_thread(observe_lifecycle_leases, owner)
-                await reconcile_materializations(owner)
-            except Exception:
-                _LOG.warning("Core lifecycle observation/reconciliation failed", exc_info=True)
-            await asyncio.sleep(15)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(_observe(owner), name="application-lifecycle-observation")
+            tasks.create_task(_reconcile(owner), name="application-lifecycle-reconciliation")
     finally:
         _TASKS.pop(key, None)
 

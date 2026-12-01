@@ -84,7 +84,8 @@ def apply_receipt(payload: dict[str, Any]) -> bool:
         return True  # Unproven legacy sends remain queryable, never guessed from content.
     error = str(value.get("error") or "")
     permanent_rejection = bool(re.search(r"telegram_http_non_ok status=(?:400|401|403|404|405|406|410|413|415|422)\b", error))
-    if error.startswith(("telegram_rate_limited", "notification_authority_unavailable", "notification_deferred")):
+    if error.startswith(("telegram_rate_limited", "notification_authority_unavailable", "notification_deferred",
+                         "notification_message_update_retry")):
         # Root retains this exact queued operation and owns the safe retry.
         status = "reconciling"
     elif (value["delivered"] and not value["external_message_ids"]) or (not value["delivered"] and not permanent_rejection):
@@ -130,16 +131,24 @@ class TelegramAdapter:
         # Hub-only legacy routes keep the address-free pairing contract.
         mode = None if has_bot else "hub_pairing"
         guard = envelope["payload"]["data"].get("relay_guard")
+        update = envelope["payload"]["data"].get("message_update")
+        options = {"edit_message_id": int(update["external_message_id"])} if update else None
+        if update and (not guard or len(messages) != 1 or buttons):
+            raise ValueError("interactive message update needs one guarded edit")
         guarded_client = None
         if guard:
             from adaos.services.max_delivery import root_client
             from adaos.services.notifications.relay import require_root_guard
             guarded_client = root_client()
-            require_root_guard(guarded_client, trial_permission_buttons=bool(buttons))
+            capabilities = require_root_guard(guarded_client, trial_permission_buttons=bool(buttons))
+            if update and capabilities.get("telegram_message_updates") is not True:
+                # An older Root can drop edit options and send a new message.
+                return {"deferred": True, "error": "telegram_message_updates_unavailable"}
+        material = {"messages": messages, "options": options} if update else messages if buttons else chunks
         transport = telegram_delivery.claim_outbound(attempt["idempotency_key"],
             hub_id=str(destination["hub_id"]), routing_mode=mode,
             bot_id=destination.get("bot_id"), chat_id=destination.get("chat_id"),
-            message_count=len(chunks), content_digest="sha256:" + publication._digest(messages if buttons else chunks),
+            message_count=len(chunks), content_digest="sha256:" + publication._digest(material),
             response_envelope_id=envelope["envelope_id"], durable_attempt_id=attempt["attempt_id"])
         with ctx.sql.connect() as con:
             changed = con.execute("""UPDATE conversation_output_intents SET transport_attempt_id=?
@@ -160,7 +169,7 @@ class TelegramAdapter:
             protocol["notification_guard"] = guard
             result = guarded_client.request("POST", "/v1/hub/communication/notifications/telegram/send", json={
                 "hub_id": destination["hub_id"], "bot_id": destination["bot_id"], "chat_id": destination["chat_id"],
-                "messages": messages, "_protocol": protocol}, timeout=5)
+                "messages": messages, "_protocol": protocol, **({"options": options} if options else {})}, timeout=5)
             return {"accepted": result.get("accepted") is True and result.get("guard_version") == 1}
         response = requests.post(root.rstrip("/") + "/io/tg/send", json={
             "hub_id": destination["hub_id"], "messages": messages,
@@ -242,6 +251,8 @@ def dispatch_once(adapter: Any = None, *, now: float | None = None, transport: s
             if result.get("accepted_state", "accepted_by_root") == "accepted_by_root":
                 durable_delivery.record_root_acceptance(attempt["attempt_id"])
             _finish(item, result.get("accepted_state", "accepted_by_root"))
+        elif result.get("deferred"):
+            _finish(item, "retry_wait", result.get("error"))
         elif result.get("retry_safe"):
             if item["attempt_count"] >= 6:
                 durable_delivery.complete_delivery(attempt["attempt_id"], delivered=False, error=result.get("error"))
@@ -263,7 +274,7 @@ def dispatch_once(adapter: Any = None, *, now: float | None = None, transport: s
 
 
 def reconcile_once() -> bool:
-    """Query one exact stored operation. An absent receipt never authorizes resend."""
+    """Query one exact operation. Only a guarded edit may be resubmitted."""
     ctx = get_ctx()
     now = time.time()
     with ctx.sql.connect() as con:
@@ -274,9 +285,13 @@ def reconcile_once() -> bool:
         if not due:
             return False
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("""SELECT i.intent_id,t.payload_json FROM conversation_output_intents i
+        row = con.execute("""SELECT i.intent_id,t.payload_json,
+            json_type(e.payload_json,'$.payload.data.message_update')='object'
+              AND json_type(e.payload_json,'$.payload.data.relay_guard')='object' AS guarded_edit
+            FROM conversation_output_intents i
             JOIN telegram_outbound_attempts t
             ON t.attempt_id=i.transport_attempt_id
+            LEFT JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
             WHERE i.status='reconciling' AND i.next_attempt_at<=? LIMIT 1""", (now,)).fetchone()
         if not row:
             con.commit()
@@ -300,14 +315,18 @@ def reconcile_once() -> bool:
         if response and response.get("receipt"):
             apply_receipt(response["receipt"])
         elif response:
-            # A restored endpoint returning a truthful miss must replace a
-            # stale "root_upgrade_required" diagnostic, without authorizing
-            # replay or closing the still-unproven operation.
             error = ("receipt_not_found" if response.get("ok") else
                      "receipt_query:" + str(response.get("status") or "unavailable"))
             with ctx.sql.connect() as con:
-                con.execute("UPDATE conversation_output_intents SET last_error=? WHERE intent_id=? AND status='reconciling'",
-                    (error, row["intent_id"]))
+                if row["guarded_edit"] and response.get("ok") and response.get("found") is False:
+                    # The normal dispatch gate reauthorizes the target. The
+                    # existing delivery attempt retains the same operation key.
+                    con.execute("""UPDATE conversation_output_intents SET status='retry_wait',
+                        last_error=?,next_attempt_at=? WHERE intent_id=? AND status='reconciling'""",
+                        (error, now + 5, row["intent_id"]))
+                else:
+                    con.execute("""UPDATE conversation_output_intents SET last_error=?
+                        WHERE intent_id=? AND status='reconciling'""", (error, row["intent_id"]))
                 con.commit()
     except Exception:
         _LOG.debug("exact receipt reconciliation unavailable intent=%s", row["intent_id"], exc_info=True)

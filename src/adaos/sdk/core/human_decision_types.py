@@ -240,6 +240,8 @@ class HumanDecisionContext(TypedDict, total=False):
 
 class HumanDecisionMetadata(TypedDict, total=False):
     interaction_role: Literal["action_menu", "required_decision"]
+    process_title: str
+    process_stage: str
     source_message_ref: EntityRef
     turn_trace_id: str
     trace: dict[str, str | None]

@@ -176,9 +176,11 @@ class SemanticProposer:
         effort = (retained['request'].get('reasoning') or {}).get('effort')
         if effort:
             metrics.setdefault('reasoning_effort', effort)
+        option_planning = 'options' in retained['request']['text']['format']['schema']['properties']
+        run_id = record['admission_id'] + ('.options' if option_planning else '')
         return self.admission.graph.workflow.record_semantic_model_observation(
             record['project_ref'].removeprefix('scenario:'), change_id=record['change_id'],
-            run_id=record['admission_id'], activity='prototype_semantic_model_' + activity,
+            run_id=run_id, activity='prototype_semantic_model_' + activity,
             execution_metrics=metrics, source_message_id=record['source_request']['source_message_id'])
 
     def propose(self, *, project_ref: str, admission_id: str, model: str, reasoning_effort: str = 'high',
@@ -188,7 +190,7 @@ class SemanticProposer:
         from .model_controls import reasoning_for_model
         if not model or isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1024 <= max_tokens <= 65536:
             raise BuilderWorkflowError('Explicit model and bounded output capacity are required')
-        if output_mode not in ('bounded_ops', 'full_document'):
+        if output_mode not in ('bounded_ops', 'full_document', 'option_set'):
             raise BuilderWorkflowError('unsupported semantic proposal output mode')
         reasoning = reasoning_for_model(model, reasoning_effort)
         root, path = self.admission._location(project_ref, admission_id)
@@ -205,10 +207,8 @@ class SemanticProposer:
             submit, wait = client.submit, client.wait
         if 'component_snapshot' not in record and not observed_request.get('job_id'):
             raise BuilderWorkflowError('An unpinned legacy admission requires explicit new admission before inference')
-        immutable = {key: value for key, value in record.items() if key not in
-                     ('admission_digest', 'prepared_request', 'proposal', 'prepared_digest')}
-        if (digest(immutable) != record['admission_digest']
-                or (compiler_digest() != record['compiler_digest'] and not observed_request.get('job_id'))):
+        self.admission._verify_admission_digest(record)
+        if compiler_digest() != record['compiler_digest'] and not observed_request.get('job_id'):
             raise BuilderWorkflowError('Proposal admission integrity/compiler dependency mismatch')
         gate = self.admission.graph.workflow.prototype_edit_context('scenario', project_ref.partition(':')[2])
         if record['change_id'] != gate['change']['change_id'] or not gate['capabilities']['can_edit_prototype']:
@@ -227,6 +227,22 @@ class SemanticProposer:
                 'properties': {'status': {'type': 'string', 'enum': ['proposed', 'clarification', 'unsupported']},
                     'message': {'type': 'string'}, 'semantic_document': {'anyOf': [document_shape(source), {'type': 'null'}]}}}
             instructions += '\nFor this full-document mode, return the complete semantic_document with only admitted values changed. Preserve all other values and array order exactly. Nonproposals use null.'
+        elif output_mode == 'option_set':
+            contract = {
+                'type': 'object', 'additionalProperties': False, 'required': ['status', 'message', 'options'],
+                'properties': {
+                    'status': {'type': 'string', 'enum': ['proposed', 'clarification', 'unsupported']},
+                    'message': {'type': 'string'},
+                    'options': {'type': 'array', 'maxItems': 4, 'items': contract},
+                },
+            }
+            instructions += (
+                '\nThe author asked to compare alternatives. Return two to four applicable, materially distinct '
+                'proposals for the same admitted request. Describe the observable effect of each in its message. '
+                'Use the choice owner and default rules in authoring_discovery. Leave equivalent defaults to Core. '
+                'Return options=[] with clarification or unsupported if there are fewer than two valid choices. '
+                'You may describe trade-offs. The author accepts an option after Core verifies it.'
+            )
         messages = [{'role': 'system', 'content': instructions}, {'role': 'user', 'content': json.dumps(
             user_input, ensure_ascii=False, separators=(',', ':'))}]
         text = {'format': {'type': 'json_schema', 'name': 'builder_semantic_op_proposal', 'strict': True,
@@ -257,7 +273,10 @@ class SemanticProposer:
             retained = _read(model_path) if model_path.is_file() else {}
             if retained:
                 frozen = retained['request']
-                frozen_mode = 'full_document' if 'semantic_document' in frozen['text']['format']['schema']['properties'] else 'bounded_ops'
+                frozen_properties = frozen['text']['format']['schema']['properties']
+                frozen_mode = next((mode for field, mode in (
+                    ('semantic_document', 'full_document'), ('options', 'option_set'),
+                ) if field in frozen_properties), 'bounded_ops')
                 if (digest(frozen) != retained['request_digest'] or frozen_mode != output_mode
                         or any(frozen.get(key) != envelope.get(key) for key in
                                ('model', 'reasoning', 'max_tokens', 'tools', 'tool_choice', 'profile_scope',
@@ -314,13 +333,18 @@ class SemanticProposer:
                 raise BuilderWorkflowError('Proposal job is incomplete, refused or failed; no source was changed')
             try:
                 proposal = json.loads(output)
-                prepared = (self.admission.prepare_document if output_mode == 'full_document' else self.admission.prepare)(
-                    project_ref=project_ref, admission_id=admission_id,
-                    **({'candidate': proposal} if output_mode == 'full_document' else {'proposal': proposal}))
+                if output_mode == 'option_set':
+                    prepared = self._prepare_options(project_ref, admission_id, proposal)
+                elif output_mode == 'full_document':
+                    prepared = self.admission.prepare_document(
+                        project_ref=project_ref, admission_id=admission_id, candidate=proposal)
+                else:
+                    prepared = self.admission.prepare(
+                        project_ref=project_ref, admission_id=admission_id, proposal=proposal)
             except Exception as exc:
                 self._observe_run(record, retained, 'failed')
                 raise BuilderWorkflowError('The model returned no valid semantic proposal') from exc
-            self._observe_run(record, retained, 'ready' if prepared['status'] == 'planned' else prepared['status'])
+            self._observe_run(record, retained, 'ready' if prepared['status'] in {'planned', 'options_ready'} else prepared['status'])
             result = {**prepared, 'proposal': proposal, 'execution_metrics': metrics, 'root_job_id': retained['job_id'],
                 'provider_job_id': retained['job_id'], 'ai_resource_ref': ai_resource_ref,
                 'admission_id': admission_id, 'model_calls': metrics['llm_calls'], 'requested_model': model,
@@ -328,3 +352,16 @@ class SemanticProposer:
                 'input_bytes': len(json.dumps(envelope['messages'], ensure_ascii=False).encode('utf-8'))}
             atomic_write_json(model_path, {**retained, 'status': 'completed', 'result': result})
             return result
+
+    def _prepare_options(self, project_ref, admission_id, proposal):
+        if not isinstance(proposal, dict) or set(proposal) != {'status', 'message', 'options'}:
+            raise BuilderWorkflowError('invalid semantic option proposal envelope')
+        status, message, options = proposal['status'], proposal['message'], proposal['options']
+        if not isinstance(message, str) or len(message) > 512 or not isinstance(options, list):
+            raise BuilderWorkflowError('invalid semantic option proposal content')
+        if status in ('clarification', 'unsupported') and not options:
+            return {'status': status, 'message': message}
+        if status != 'proposed':
+            raise BuilderWorkflowError('nonproposal must not contain options')
+        option_set = self.admission.prepare_options(project_ref=project_ref, admission_id=admission_id, proposals=options)
+        return {'status': 'options_ready', 'option_set': option_set}

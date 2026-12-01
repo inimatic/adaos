@@ -210,6 +210,7 @@ class NotificationService:
                 "release_digest": binding.release_digest, "catalog_key": key, "catalog_digest": catalog["digest"],
                 "sensitivity": category["sensitivity"], "urgency": urgency, "text": text,
                 "actions": actions, "test_only": binding.test_only,
+                "decision_refs": [action["target"] for action in actions if action["kind"] == "interaction"],
                 "producer_binding": asdict(binding), "admitted_endpoint_ids": [], "admission_muted": False,
             }
             if old and not category["material_updates"]:
@@ -285,7 +286,7 @@ class NotificationService:
     @staticmethod
     def public_record(record: dict) -> dict:
         result = {key: value for key, value in record.items()
-                if key not in {"producer_binding", "catalog_key", "admitted_endpoint_ids", "admission_muted",
+                if key not in {"producer_binding", "catalog_key", "decision_refs", "admitted_endpoint_ids", "admission_muted",
                                "admitted_endpoint_revisions", "cancelled_endpoint_ids", "escalation_due", "suppress_if_read"}}
         result["unread"] = result["read_revision"] < result["content_revision"]
         return result

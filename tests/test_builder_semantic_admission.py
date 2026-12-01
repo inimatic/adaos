@@ -131,6 +131,72 @@ def test_prepared_request_cannot_escape_admission_by_changing_payload(graph_proj
         graph_project[0].apply(request)
 
 
+@pytest.mark.parametrize("route", ["web", "telegram_button", "telegram_label", "telegram_ordinal", "restart"])
+def test_frozen_options_apply_the_same_candidate_through_canonical_channel_actions(graph_project, route, monkeypatch):
+    import time
+
+    from adaos.services import conversation_interactions
+    from adaos.services import conversation_store
+    from adaos.services.builder.semantic_options import execute_response, present_options
+
+    graph, workflow, root, _document = graph_project
+    service, packet = begin(graph_project, write_properties={'view:work-list': ['title.en']})
+    project_ref, admission_id = packet['project_ref'], packet['admission_id']
+    proposals = [{
+        'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': title,
+        'ops': [{'kind': 'label.set', 'ref': 'view:work-list', 'locale': 'en', 'text': title}],
+    } for title in ('Work to complete', 'Tasks for review')]
+    bound = present_options(
+        service, project_ref=project_ref, admission_id=admission_id, proposals=proposals,
+        conversation_id='conv.semantic.options', principal_scope=['user:author', 'transport:telegram:author'],
+    )
+    interaction = bound['interaction']
+    options = bound['option_set']
+    assert workflow.current_prototype_revision('scenario', root.name) == '001'
+    assert [row['ordinal'] for row in options['options']] == [1, 2]
+    chosen = options['options'][1]
+    _root, path = service._location(project_ref, admission_id)
+    unpublished = json.loads(path.read_text(encoding='utf-8'))['option_set']['requests'][chosen['option_id']]
+    with pytest.raises(BuilderWorkflowError, match='Core-issued admission'):
+        graph.apply(unpublished)
+    telegram = route.startswith("telegram")
+    channel, actor = ("telegram", "transport:telegram:author") if telegram else ("web", "user:author")
+    presentation = conversation_interactions.negotiate_presentation(
+        interaction, conversation_interactions.standard_capability_profile(channel),
+    )
+    action = next(row for row in presentation['actions'] if row['action_id'] == chosen['option_id'])
+    with pytest.raises(conversation_interactions.ConversationInteractionError, match='not authorized'):
+        conversation_interactions.submit_action_token(action['token'], actor_id='user:other', idempotency_key='denied')
+    if route in {'telegram_label', 'telegram_ordinal'}:
+        answered = conversation_interactions.submit_exact_action_label(
+            interaction['conversation_id'], action['label'] if route == 'telegram_label' else '2',
+            actor_id=actor, idempotency_key='accept-option',
+        )
+        assert answered['status'] == 'resolved'
+    else:
+        answered = conversation_interactions.submit_action_token(action['token'], actor_id=actor, idempotency_key='accept-option')
+    response_id = answered['response']['response_id']
+    if route == 'restart':
+        with monkeypatch.context() as interrupted:
+            def lost_dispatch_receipt(*args, **kwargs):
+                raise OSError("process exited after commit")
+
+            interrupted.setattr(conversation_store, 'complete_interaction_dispatch', lost_dispatch_receipt)
+            with pytest.raises(OSError, match='after commit'):
+                execute_response(service, interaction['interaction_id'], response_id)
+        assert workflow.current_prototype_revision('scenario', root.name) == '002'
+        resumed_at = time.time() + 31
+        monkeypatch.setattr(time, 'time', lambda: resumed_at)
+    response = execute_response(service, interaction['interaction_id'], response_id)
+    assert response['status'] == 'succeeded'
+    assert response['outcome']['option_id'] == chosen['option_id']
+    assert response['outcome']['semantic_digest'] == chosen['semantic_digest']
+    assert response['outcome']['model_calls'] == 0
+    assert response['outcome']['artifact_digest'] == digest(json.loads((root / 'webui.json').read_text(encoding='utf-8')))
+    assert execute_response(service, interaction['interaction_id'], response_id) == response
+    assert workflow.current_prototype_revision('scenario', root.name) == '002'
+
+
 @pytest.mark.parametrize('status', ['clarification', 'unsupported'])
 def test_nonproposal_outcome_is_nonmutating(graph_project, status):
     service, packet = begin(graph_project)

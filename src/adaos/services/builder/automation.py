@@ -17549,17 +17549,29 @@ class BuilderAutomationService:
     def _with_trial_permission_review(self, payload: dict[str, Any]) -> dict[str, Any]:
         session = payload["session"]
         ticket_id = session.get("publication_permission_ticket_id") or self._publication_permission_ticket_id(session)
-        if not ticket_id:
+        failure = session.get("last_failure") or session.get("failure") or {}
+        interrupted_projection = (
+            session.get("status") == "failed"
+            and str(failure.get("message") or "").startswith("TrialPermissionReviewRequired")
+        )
+        if not ticket_id and not interrupted_projection:
             return payload
         from adaos.services.development_tickets import DevelopmentTicketService
 
         tickets = DevelopmentTicketService(state_dir=self.state_dir)
-        ticket = tickets.get_ticket(ticket_id)
-        request = tickets.publication_permission_request(ticket) if ticket else None
-        if not request or any(request[key] != session.get(field) for key, field in (
-            ("object_type", "object_type"), ("object_id", "object_id"), ("task_id", "current_task_id"),
-            ("webspace_id", "webspace_id"),
-        )) or ticket["metadata"].get("session_id") != session.get("session_id"):
+        candidates = [tickets.get_ticket(ticket_id)] if ticket_id else tickets.list_tickets(
+            source="builder_publication_gate", status="accepted,waiting_for_user",
+            target_id=session.get("object_id"),
+        )
+        for ticket in candidates:
+            request = tickets.publication_permission_request(ticket) if ticket else None
+            if request and all(request[key] == session.get(field) for key, field in (
+                ("object_type", "object_type"), ("object_id", "object_id"), ("task_id", "current_task_id"),
+                ("webspace_id", "webspace_id"),
+            )) and ticket["metadata"].get("session_id") == session.get("session_id"):
+                ticket_id = ticket["ticket_id"]
+                break
+        else:
             return payload
 
         automation = payload["automation"]

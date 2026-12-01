@@ -3,6 +3,39 @@
   "$id": "adaos.webui.v1",
   "title": "AdaOS Skill WebUI Manifest (webui.json)",
   "description": "Declarative UI contributions for a skill. Merged by WebspaceScenarioRuntime into ui.application / data.catalog / registry.merged.",
+  "x-adaos-interaction": {
+    "version": 1,
+    "data_sources": {
+      "api": "request",
+      "mcp": "request",
+      "projection": "projection",
+      "resource": "live",
+      "resourceQuery": "request",
+      "skill": "request",
+      "static": "immediate",
+      "stream": "stream",
+      "y": "live"
+    },
+    "actions": {
+      "callHost": "request",
+      "callMcp": "request",
+      "callSkill": "request",
+      "closeModal": "surface",
+      "copyToClipboard": "local",
+      "mutateState": "local",
+      "navigate": "surface",
+      "navigateModal": "surface",
+      "none": "local",
+      "openDevTickets": "surface",
+      "openModal": "surface",
+      "openOverlay": "surface",
+      "openUrl": "surface",
+      "openWorkspace": "surface",
+      "resourceOperation": "receipt",
+      "setLanguage": "local",
+      "updateState": "local"
+    }
+  },
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -1631,6 +1664,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "collection": {
+          "type": "boolean",
+          "description": "Render the task entries from a subscribed activity feed."
+        },
         "taskKey": {
           "type": "string"
         },
@@ -1690,7 +1727,7 @@
       "additionalProperties": true,
       "required": ["kind"],
       "properties": {
-        "kind": { "type": "string", "enum": ["skill", "api", "mcp", "static", "resource", "resourceQuery", "y", "stream"] },
+        "kind": { "type": "string", "enum": ["skill", "api", "mcp", "static", "resource", "resourceQuery", "y", "stream", "projection"] },
         "name": {
           "type": "string",
           "description": "Skill data source target in '<skill>.<method>' form."
@@ -1773,6 +1810,16 @@
           "description": "Typed Resource Workbench query. Values may reference page state through declarative expressions."
         },
         "path": { "type": "string" },
+        "projectionKey": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Key or state template of the demanded ProjectionRecord when kind='projection'."
+        },
+        "select": {
+          "type": "string",
+          "enum": ["record", "data", "lifecycle"],
+          "description": "Select part of a ProjectionRecord. Readiness is still derived from its lifecycle."
+        },
         "nodeId": {
           "type": "string",
           "description": "Optional node id or state template for node-scoped stream/Yjs sources."
@@ -1827,6 +1874,10 @@
         {
           "if": { "properties": { "kind": { "const": "stream" } } },
           "then": { "required": ["receiver"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "projection" } } },
+          "then": { "required": ["projectionKey"] }
         }
       ]
     },

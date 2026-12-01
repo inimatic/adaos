@@ -21,7 +21,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.error import URLError
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 from urllib.request import Request as UrlRequest
@@ -1149,28 +1149,29 @@ def _media_proxy_guess_media_type(filename: str) -> str:
     return guess_media_type(filename)
 
 
+def _realtime_sidecar_output_path(raw: str, filename: str, *, relative_base: Path | None = None) -> Path:
+    if not raw:
+        return current_base_dir() / "logs" / "core" / filename
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    if path.parts and path.parts[0] == ".adaos":
+        return current_base_dir().joinpath(*path.parts[1:])
+    return (relative_base or _safe_realtime_relative_base()) / path
+
+
 def realtime_sidecar_log_path() -> Path:
-    raw = str(os.getenv("ADAOS_REALTIME_LOG", ".adaos/diagnostics/realtime_sidecar.log") or "").strip()
-    path = Path(raw)
-    if not path.is_absolute():
-        if path.parts and path.parts[0] == ".adaos":
-            path = current_base_dir().joinpath(*path.parts[1:])
-        else:
-            path = _safe_realtime_relative_base() / path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    return _realtime_sidecar_output_path(os.getenv("ADAOS_REALTIME_LOG", "").strip(), "realtime_sidecar.log")
 
 
-def realtime_sidecar_diag_path() -> Path:
-    raw = str(os.getenv("ADAOS_REALTIME_DIAG_FILE", ".adaos/diagnostics/realtime_sidecar.jsonl") or "").strip()
-    path = Path(raw)
-    if not path.is_absolute():
-        if path.parts and path.parts[0] == ".adaos":
-            path = current_base_dir().joinpath(*path.parts[1:])
-        else:
-            path = _safe_realtime_relative_base() / path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+def realtime_sidecar_diag_path(
+    *,
+    env: Mapping[str, str] | None = None,
+    relative_base: Path | None = None,
+) -> Path:
+    values = os.environ if env is None else env
+    raw = values.get("ADAOS_REALTIME_DIAG_FILE", "").strip() or values.get("ADAOS_REALTIME_DIAG", "").strip()
+    return _realtime_sidecar_output_path(raw, "realtime_sidecar.jsonl", relative_base=relative_base)
 
 
 def _realtime_sidecar_diag_executor() -> ThreadPoolExecutor:
@@ -2263,7 +2264,12 @@ async def start_realtime_sidecar_subprocess(
     if len(remote_candidates) > 1:
         env["ADAOS_REALTIME_REMOTE_WS_ALT"] = ",".join(remote_candidates[1:])
     _configure_go_sidecar_lifecycle_env(env, role=role)
+    diag_path = str(realtime_sidecar_diag_path(env=env, relative_base=launch_cwd))
+    env["ADAOS_REALTIME_DIAG_FILE"] = diag_path
+    # Older adaosd binaries read this setting.
+    env["ADAOS_REALTIME_DIAG"] = diag_path
     log_path = realtime_sidecar_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     _rotate_realtime_sidecar_log_if_needed(log_path)
     stdout_handle = log_path.open("ab")
     args = _realtime_sidecar_launch_command(

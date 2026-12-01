@@ -18,7 +18,7 @@ from adaos.services.artifact_pipeline.trial_activation import TrialActivationSto
 from .runtime_channel import ApplicationRuntimeChannel, selected_edition
 from .runtime_transition import ApplicationRuntimeTransition
 from .store import ApplicationStore
-from .transition_observation import observe_transition
+from .transition_observation import observe_transition, observed_finalization_task
 from .publication_readiness import candidate_publication_blocker, missing_trial_package
 
 
@@ -432,6 +432,8 @@ class ApplicationLifecycleService:
             if error is not None:
                 operation_projection["error"] = error
                 operation_projection["message"] = error["message"]
+            if operation_projection["action"] == "promote_stable" and operation_projection["automatic"]:
+                operation_projection["task"] = observed_finalization_task(operation, self.state)
         from .retained_betas import observe_retained_betas
         retained_betas = observe_retained_betas(self.owner, self.store, application_id)
         stable_candidate = None

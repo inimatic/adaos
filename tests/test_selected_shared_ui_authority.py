@@ -179,15 +179,24 @@ def test_prepared_trial_snapshot_keeps_available_ambient_shared_providers(monkey
 
 
 @pytest.mark.parametrize("provider_required", [False, True])
-def test_workspace_application_uses_exact_release_to_scope_shared_ui(monkeypatch, tmp_path, provider_required):
+@pytest.mark.parametrize("runtime_selected", [True, False], ids=["selected", "installed"])
+def test_workspace_application_uses_exact_release_to_scope_shared_ui(
+    monkeypatch, tmp_path, provider_required, runtime_selected,
+):
     def expired(*args):
         raise TrialRuntimeUnavailable("shared provider expired")
 
     scoped_provider(monkeypatch, expired)
     selected = runtime_selection.selected_application
-    monkeypatch.setattr(runtime_selection, "selected_application", lambda ctx, host, kind, name, **kwargs:
-        SimpleNamespace(application_id="chat", release_digest="chat-release", runtime_root_ref="workspace")
-        if kind == "scenario" else selected(ctx, host, kind, name, **kwargs))
+
+    def application_authority(ctx, host, kind, name, **kwargs):
+        if kind != "scenario":
+            return selected(ctx, host, kind, name, **kwargs)
+        if not runtime_selected and not kwargs["installed_compatibility"]:
+            return None
+        return SimpleNamespace(application_id="chat", release_digest="chat-release", runtime_root_ref="workspace")
+
+    monkeypatch.setattr(runtime_selection, "selected_application", application_authority)
     component_reads = []
     def component_keys(app, release):
         component_reads.append((app, release))

@@ -2357,6 +2357,29 @@ def start_autonomous_repair(
     automation_service: Any = Depends(_get_automation_service),
 ) -> dict[str, Any]:
     try:
+        ticket = service.get_ticket(ticket_id)
+        if not ticket:
+            raise KeyError(ticket_id)
+        finalization = (ticket.get("metadata") or {}).get("application_finalization") or {}
+        if (ticket.get("source") == "applications.lifecycle.finalize"
+                and finalization.get("reason") == "CandidateTestExecutionUnavailable"
+                and finalization.get("effects_started") is False
+                and finalization.get("candidate_id")):
+            from adaos.services.agent_context import get_ctx
+            from adaos.services.applications.lifecycle_operations import ApplicationLifecycleOperations
+            from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+
+            ctx = get_ctx()
+            subnet = str(getattr(ctx.config, "subnet_id_value", None) or ctx.config.subnet_id).removeprefix("subnet:")
+            try:
+                operation = ApplicationLifecycleOperations(ctx).retry_finalization_checks(
+                    finalization["operation_id"], actor_ref=f"user:{subnet}", subnet_ref=f"subnet:{subnet}",
+                    release_digest=finalization["release_digest"], candidate_id=finalization["candidate_id"],
+                )
+            except (PermissionError, RuntimeChannelConflict) as exc:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            return {"ok": True, "started": True, "reason": "finalization_checks_queued",
+                    "operation": operation, "detail": _ticket_detail(service, ticket), "ticket": ticket}
         result = service.start_autonomous_repair(
             ticket_id,
             actor=body.actor,

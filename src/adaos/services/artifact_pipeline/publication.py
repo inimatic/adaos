@@ -1047,6 +1047,20 @@ class ArtifactPublicationService:
             candidate = self.candidate_store.load(candidate_id)
             plan = self.get_candidate_release(candidate_id)
             stable = self.current_stable(candidate.project_id)
+            promotion = self.load_promotion(candidate_id) or {}
+            receipts = promotion.get("receipts") or {}
+            pointer = (receipts.get("channel_moved") or {}).get("pointer") or {}
+            # A completed publication can still be waiting for its Application
+            # channel. Its own Stable pointer is evidence of that publication.
+            if (candidate.status == "accepted" and stable is not None
+                    and stable.release.release_digest == candidate.release_digest
+                    and promotion.get("status") == promotion.get("phase") == "completed"
+                    and promotion.get("project_id") == pointer.get("project_id") == candidate.project_id
+                    and promotion.get("release_digest") == pointer.get("release_digest") == candidate.release_digest
+                    and pointer.get("channel") == "stable"
+                    and (receipts.get("workspace_activated") or {}).get("lock_digest")
+                    and (receipts.get("subscription_saved") or {}).get("subscription")):
+                return
             candidate, _receipt = self._admit_candidate_base(candidate, plan, stable)
             for package in plan.packages:
                 if not self.package_store.has(package.digest):

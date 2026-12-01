@@ -87,11 +87,17 @@ async function picker(){
  console.log(JSON.stringify({phase:'picker',durationMs:Date.now()-started}))
  await page.keyboard.press('Escape')
 }
-async function home(entryMode){
+async function home(entryMode, source='shell'){
  const started=Date.now()
- await page.evaluate(()=>window.ng.getComponent(document.querySelector('app-root')).onClickHome())
+ if(source==='shell'){
+  await page.evaluate(()=>window.ng.getComponent(document.querySelector('app-root')).onClickHome())
+ }else{
+  assert.equal(await page.evaluate(()=>window.ng.getComponent(document.querySelector('ada-desktop')).pageActions.handle({
+   on:'click',type:'callHost',target:'desktop.webspace.go_home',
+  })),true)
+ }
  await ready('web_desktop')
- report.steps.push({action:'shell-home',entryMode,durationMs:Date.now()-started,state:await inspect()})
+ report.steps.push({action:`${source}-home`,entryMode,durationMs:Date.now()-started,state:await inspect()})
 }
 try{
  await page.goto(`${client}/?webspace_id=${encodeURIComponent(webspace)}&scenario_id=applications`,{waitUntil:'domcontentloaded',timeout:90000})
@@ -115,6 +121,7 @@ try{
  assert.equal(report.postNavigationStartup.active,false,'ordinary navigation rearmed an obsolete startup intent')
  await home('unaddressed')
  await scenario('builder');await picker()
+ await home('after-builder-picker','declarative')
  assert.equal(report.snapshotRequests,0);assert.equal(report.repairRequests,0)
  assert.deepEqual(report.failedReads,[])
  assert.deepEqual(report.navigationRejections,[])

@@ -36,7 +36,10 @@ SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA = (
 )
 SEMANTIC_COMPILE_RESULT_SCHEMA = "adaos.builder.semantic_compile_result.v1"
 _ABI_ROOT = Path(__file__).resolve().parents[2] / "abi"
-from adaos.services.ui_component_contracts import load_component_contract, project_component_contract, lowering_receipt
+from adaos.services.ui_component_contracts import (
+    load_component_contract, lowering_receipt, project_component_contract, semantic_realization_choices,
+)
+from adaos.services.webui_interaction import webui_interaction_identity
 
 
 
@@ -950,6 +953,11 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         contract["$defs"]["selectionFilter"]["required"].append("source_field_ref")
         contract["$defs"]["presentationOptions"]["required"].append("order_field_ref")
         contract["$defs"]["view"]["required"].append("surface")
+        surface_choice = semantic_realization_choices()["mappings"]["editor.surface"]
+        contract["$defs"]["view"]["properties"]["surface"].update({
+            "type": ["string", "null"],
+            "enum": [*surface_choice["alternatives"], None],
+        })
         contract["$defs"]["view"]["required"].append("media")
         if _strict_objects:
             contract["$defs"]["view"]["required"].append("preview_actions")
@@ -1082,6 +1090,7 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
         },
         "records_per_resource": contract["$defs"]["resource"]["properties"]["records"]["maxItems"],
         "authoring_constraints": constraints,
+        "interaction_choices": semantic_realization_choices(),
         "fixture_values": {
             "id": "Record id is implicit read-only string metadata; do not add an id field unless it is needed for display. If declared, it must be noneditable short_text and match record.id. It is not a business field to rename or edit.",
             "number": "JSON number, e.g. 12.5, not the string \"12.5\"; optional missing values use null",
@@ -1136,7 +1145,7 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
             "query_scope": "scope_filters define permanent equality constraints for a collection, not user filter defaults. They survive reset. Use them when a tab must always show only a subset. Query controls narrow that scope on other fields; never reuse its field for a resettable filter. Representative states count records inside the permanent scope. A section title alone does not filter records.",
             "editor_inputs": "Only fields consumed by this editor's command input_field_refs are writable here. Other listed fields are read-only context; fixed_values are not editable inputs. A field may be writable in one editor and read-only in another.",
             "layout": "A legacy layout string remains valid for simple flow/split/grid/focus-detail screens. For a workspace, use the explicit layout object and name each region. Sizes are usable inline pixels after the application shell: choose min/preferred/max from the content that must fit, keep one main region flexible with grow>0, and ensure fixed preferred widths leave that main region at least 480px at the target wide viewport. region_role references the exact region id. Use compact drawer/sheet/route for secondary panes that cannot remain alongside main content.",
-            "editor_surface": "Use surface=modal for a short focused create/edit task, side_sheet for an overlay while surrounding context remains visible, and inline for a persistent work area. An explicit wide supporting pane or in-place selected detail requires surface=inline: side_sheet/modal is an overlay and does not satisfy that request. Collections and details stay inline. The compiler owns openers, selection, form hydration, save/error and dismissal. No surface is mandatory unless the requested interaction names or entails it.",
+            "editor_surface": "Set editor surface=null to delegate an equivalent default. Use surface=modal for a short focused create/edit task, side_sheet for an overlay while surrounding context remains visible, and inline for a persistent work area. An explicit wide supporting pane or in-place selected detail requires surface=inline: side_sheet/modal is an overlay and does not satisfy that request. Collections and details stay inline. The compiler owns openers, selection, form hydration, save/error and dismissal. No surface is mandatory unless the requested interaction names or entails it.",
             "progressive_disclosure": "Keep the main screen focused on the user's primary job. Put secondary fields in details and consider an on-demand editor instead of showing every form at once. Do not add hypothetical features or multiply views only to look complete.",
         },
     }
@@ -2642,6 +2651,7 @@ def _compile_semantic_prototype_v1(
                 )
                 if command["kind"] != "create":
                     action["params"]["record_id"] = f"$state.{selection_ref}"
+                    action["params"]["expected_revision"] = "$event.record.revision"
                 if command["kind"] == "delete":
                     action["params"].pop("payload", None)
                 if isinstance(command.get("guard"), Mapping):
@@ -3007,6 +3017,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
                         ),
                     }
                 )
+    realization_choices = semantic_realization_choices()
     for view_index, view in enumerate(candidate.get("views") or []):
         if isinstance(view, dict):
             # Legacy flow has exactly one main region.  The newer explicit
@@ -3020,7 +3031,28 @@ def _canonicalize_semantic_prototype_candidate_v2(
                     "to": "primary",
                     "target": f"$.views[{view_index}].region_role",
                 })
-            view.setdefault("surface", "inline")
+            if view.get("surface") is None:
+                choice = realization_choices["mappings"]["editor.surface"]
+                view["surface"] = choice["default"] if view.get("role") == "editor" else "inline"
+                if view.get("role") == "editor":
+                    normalizations.append({
+                        "kind": "editor_surface_default",
+                        "target": f"$.views[{view_index}].surface",
+                        "to": view["surface"],
+                        "contract_version": realization_choices["version"],
+                        "source_digest": realization_choices["source_digest"],
+                    })
+            if view.get("role") == "collection" and view.get("presentation") is None:
+                choice = realization_choices["mappings"]["collection.presentation"]
+                view["presentation"] = choice["default"]
+                normalizations.append({
+                    "kind": "view_presentation_for_role",
+                    "target": f"$.views.@{view.get('id')}.presentation",
+                    "from": "None",
+                    "to": view["presentation"],
+                    "contract_version": realization_choices["version"],
+                    "source_digest": realization_choices["source_digest"],
+                })
             view.setdefault("compact_presentation", None)
             view.setdefault("presentation_options", None)
             view.setdefault("field_display", [])
@@ -5420,6 +5452,7 @@ def _compile_semantic_prototype_v2(
                 "prototype_record_schemas": record_schemas,
                 "prototype_resource_policies": resource_policies,
                 "component_contract": project_component_contract()["provenance"],
+                "interaction_contract": webui_interaction_identity(),
                 "semantic_digest": _digest(document),
                 "brief_ref": document["brief_ref"],
                 "relationships": copy.deepcopy(document["relationships"]),

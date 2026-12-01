@@ -24,7 +24,9 @@ class PublicationPreconditionFailed(ValueError):
         "CandidateTestSourceUnavailable": "This Beta lacks a verified full-Project test snapshot. Qualify the Project in Builder.",
         "CandidateTestPlanMissing": "The frozen Project is missing a complete executable test plan.",
         "CandidateTestsFailed": "Tests failed for the exact Candidate. Inspect the retained test evidence in Builder.",
+        "CandidateTestEnvironmentChanged": "Core or the test environment changed during validation. Resume publication to repeat checks for this release.",
         "CandidateTestExecutionUnavailable": "The full test plan could not run in this environment. Inspect the test execution.",
+        "PublicationVerificationRequired": "Verify the exact active Beta for publication and retry.",
         "RecoveryRelocationInProgress": "Application recovery relocation is in progress. The confirmed acceptance will resume after storage admission reopens.",
     }
 
@@ -91,7 +93,7 @@ def verify_candidate_publication_tests(owner, candidate) -> dict[str, Any]:
     """Qualify before publication effects; health evidence is a separate gate."""
     from .test_acceptance import CandidateTestSourceListChanged, CandidateTestSourceUnavailable, require_candidate_test_acceptance
     from adaos.services.artifact_pipeline.source_validation import (
-        SourceValidationError, SourceValidationTimeout, SourceValidationUnavailable,
+        SourceValidationEnvironmentChanged, SourceValidationError, SourceValidationTimeout, SourceValidationUnavailable,
     )
     try:
         return require_candidate_test_acceptance(owner, candidate)
@@ -99,6 +101,8 @@ def verify_candidate_publication_tests(owner, candidate) -> dict[str, Any]:
         raise PublicationPreconditionFailed("CandidateTestSourceUnavailable") from exc
     except CandidateTestSourceListChanged as exc:
         raise PublicationPreconditionFailed("CandidateTestSourceListChanged") from exc
+    except SourceValidationEnvironmentChanged as exc:
+        raise PublicationPreconditionFailed("CandidateTestEnvironmentChanged") from exc
     except (SourceValidationTimeout, SourceValidationUnavailable) as exc:
         raise PublicationPreconditionFailed("CandidateTestExecutionUnavailable") from exc
     except SourceValidationError as exc:

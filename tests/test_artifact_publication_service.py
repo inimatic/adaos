@@ -28,6 +28,7 @@ from adaos.services.artifact_pipeline import (
 )
 from adaos.services.artifact_pipeline import packages as package_module
 from adaos.services.artifact_pipeline import publication as publication_module
+from adaos.services.artifact_pipeline.candidates import CandidateError
 from adaos.services.artifact_pipeline.project_build import (
     build_workspace_project_release,
     project_release_build_evidence,
@@ -2477,6 +2478,14 @@ def test_completed_promotion_replays_only_terminal_receipts(
         health_check=lambda _lock: True,
     )
     channel_writes = remote.channel_writes
+    candidate_id = prepared.candidate.candidate_id
+    service.preflight_candidate_publication(candidate_id)
+    unrelated = service.load_promotion(candidate_id)
+    unrelated['receipts']['channel_moved']['pointer']['release_digest'] = 'sha256:' + '0' * 64
+    with monkeypatch.context() as scoped:
+        scoped.setattr(service, 'load_promotion', lambda _: unrelated)
+        with pytest.raises(CandidateError, match='base_release_moved'):
+            service.preflight_candidate_publication(candidate_id)
     monkeypatch.setattr(
         remote,
         "get_channel",

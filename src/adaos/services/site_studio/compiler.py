@@ -15,11 +15,13 @@ from .contracts import (
     validate_contract,
 )
 from .presentation import DESCRIPTIONS, artwork_definitions, presentation_properties, validate_artwork
+from .analytics import derived_field_schema, derive_analytics_data
 
 
 RENDERER_ABI = "adaos.public-renderer.v1"
 THEME_CONTRACT = "adaos.site-theme.v1"
 PACKAGE_VERSION = "1.2.0"
+ANALYTICS_PACKAGE_VERSION = "1.3.0"
 PACKAGE_QUALIFIED_AT = "2026-11-16T00:00:00+00:00"
 THEME_TOKENS = {
     "color.canvas": "--ada-site-canvas",
@@ -288,12 +290,15 @@ def _analytics_properties() -> dict[str, Any]:
     column = {
         "type": "object", "required": ["field", "label"],
         "properties": {"field": field, "label": field,
+                       **{name: {"type": "string", "maxLength": 1200 if name in {"source", "coverage"} else 240}
+                          for name in ["group", "unit", "period", "territory", "source", "coverage"]},
                        "scale": {"type": "number", "exclusiveMinimum": 0},
                        "decimals": {"type": "integer", "minimum": 0, "maximum": 8}},
         "additionalProperties": False,
     }
     return {
         "rows": {"type": "array", "maxItems": 10000, "items": {"type": "object"}},
+        "derivedFields": derived_field_schema(),
         "mapSaturation": {"type": "number", "minimum": -1, "maximum": 1},
         "mapLightness": {"type": "number", "minimum": -1, "maximum": 1},
         "markerOpacity": {"type": "number", "minimum": 0, "maximum": 1},
@@ -422,6 +427,14 @@ def compile_site_revision(
     asset_paths = {asset["id"]: asset["public_path"] for asset in source["assets"]}
     render_resources = deepcopy(resources)
     for resource in render_resources.values():
+        if resource["type"] in {"site.dashboard", "site.map"} and resource["data"].get("derivedFields"):
+            analytics_component = components.get(resource["type"])
+            if not analytics_component:
+                raise SiteStudioContractError("missing analytics component contract")
+            errors = list(Draft202012Validator(analytics_component["data_schema"]).iter_errors(resource["data"]))
+            if errors:
+                raise SiteStudioContractError(f"invalid {resource['id']} data: {errors[0].message}")
+            resource["data"] = derive_analytics_data(resource["data"])
         resource["data"] = _resolve_asset_references(resource["data"], asset_paths)
         if resource["id"] not in draft_resources and hidden_links:
             resource["data"] = _without_draft_links(resource["data"], hidden_links)
@@ -841,13 +854,14 @@ def _compile_packages(catalog):
     catalog_digest = digest(catalog)
     for family in sorted(families):
         components = sorted(families[family], key=lambda item: item["id"])
+        version = ANALYTICS_PACKAGE_VERSION if family == "site.analytics" else PACKAGE_VERSION
         body = {
             "schema": "adaos.site_component_package.v1",
-            "package_id": f"{family}@{PACKAGE_VERSION}",
+            "package_id": f"{family}@{version}",
             "family": family,
-            "version": PACKAGE_VERSION,
+            "version": version,
             "renderer_abi": {"minimum": RENDERER_ABI, "maximum": RENDERER_ABI},
-            "module_ref": f"builtin:{family}@{PACKAGE_VERSION}",
+            "module_ref": f"builtin:{family}@{version}",
             "style_refs": ["builtin:adaos.public-site.v1"],
             "asset_refs": [],
             "catalog_digest": catalog_digest,
@@ -881,7 +895,7 @@ def _compile_packages(catalog):
         validate_contract("site_component_package.v1.schema.json", artifact)
         result.append(
             {
-                "artifact_ref": f"components/packages/{family}-{PACKAGE_VERSION}.package.json",
+                "artifact_ref": f"components/packages/{family}-{version}.package.json",
                 "artifact": artifact,
             }
         )
