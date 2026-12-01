@@ -1,8 +1,13 @@
 name: Bootstrap release kit
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified Windows kit as a technical release
+        type: boolean
+        default: false
   workflow_run:
-    workflows: [AdaOS nightly regression]
+    workflows: [AdaOS qualification]
     types: [completed]
     branches: [main]
 permissions:
@@ -12,19 +17,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build-kit:
+    name: Build and verify Windows bootstrap kit
     if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - profile: linux-x86_64-gnu
-            runner: ubuntu-24.04
-          - profile: linux-aarch64-gnu
-            runner: ubuntu-24.04-arm
-          - profile: windows-x86_64
-            runner: windows-latest
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      BOOTSTRAP_PROFILE: windows-x86_64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,11 +33,16 @@ jobs:
           python-version: '3.11'
       - name: Build exact platform kit and run managed offline admission
         shell: bash
-        run: python tools/build_bootstrap_release.py --profile '${{ matrix.profile }}' --output .tmp/bootstrap-release --release "$(git rev-parse HEAD)" --revision "$(git rev-parse HEAD)"
+        run: |
+          source_revision="$(git rev-parse HEAD)"
+          python tools/build_bootstrap_release.py --profile "$BOOTSTRAP_PROFILE" --output .tmp/bootstrap-release --release "$source_revision" --revision "$source_revision"
+      - name: Record verified source and kit digests
+        shell: bash
+        run: cat .tmp/bootstrap-release/release.json >> "$GITHUB_STEP_SUMMARY"
       - name: Publish exact kit for regional publication
+        if: github.event_name == 'workflow_run' || inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-          BOOTSTRAP_PROFILE: ${{ matrix.profile }}
         shell: bash
         run: |
           set -euo pipefail
