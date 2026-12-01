@@ -341,7 +341,7 @@ if ($BuildVendoredYPy) {
     throw "Rust/Cargo >=1.72 is required with -BuildVendoredYPy. Install Rust with rustup."
   }
   if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-    $env:CARGO_TARGET_DIR = Join-Path $PWD ".adaos\build\y-py-target"
+    $env:CARGO_TARGET_DIR = Join-Path $PWD "vendor\y-py\target"
   }
   if (Test-Path "uv.lock") {
     Write-Host "Syncing development environment from uv.lock..."

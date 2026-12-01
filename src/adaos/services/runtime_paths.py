@@ -202,5 +202,9 @@ def current_logs_dir() -> Path:
     return (current_base_dir() / "logs").resolve()
 
 
+def current_root_log_snapshots_dir() -> Path:
+    return current_logs_dir() / "snapshots" / "root"
+
+
 def current_repo_root() -> Path | None:
     return current_control_repo_root()

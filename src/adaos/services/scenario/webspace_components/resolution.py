@@ -17,6 +17,7 @@ from adaos.services.yjs.scenario_projection import (
     open_projection,
     projection_can_be_retained,
     projection_scope,
+    retained_projection_matches,
     write_projection_branch,
 )
 
@@ -390,9 +391,11 @@ class WebspaceResolutionService:
             from adaos.services.applications.runtime_selection import selected_application
             from adaos.services.applications.store import ApplicationStore
 
+            # An installed release supplies the dependency scope even when
+            # the desktop has no explicit runtime selection for this scenario.
             authority = selected_application(
                 runtime.ctx, webspace_id, "scenario", scenario_id,
-                installed_compatibility=False, workspace_is_dev=workspace_is_dev,
+                installed_compatibility=True, workspace_is_dev=workspace_is_dev,
             )
             if authority is not None:
                 store = ApplicationStore(Path(runtime.ctx.paths.state_dir()))
@@ -1488,11 +1491,26 @@ class WebspaceResolutionService:
             }
             phase_timings_ms[f"apply_{name}"] = operations.elapsed_ms(started)
 
+        structure_branches = {"ui.application": resolved.application, "registry.merged": resolved.registry}
+        interactive_branches = {
+            "data.catalog": resolved.catalog,
+            "data.installed": resolved.installed,
+            "data.desktop": resolved.desktop,
+            "data.webio": resolved.webio,
+            "data.routing": resolved.routing,
+        }
         combined_started = time.perf_counter()
         with ydoc.begin_transaction() as txn:
             try:
                 projections, node = open_projection(
                     ui_map, txn, projection_scenario, scope, retain=projection_can_be_retained(identity),
+                )
+                reuse_projection = (
+                    scope is not None
+                    and ui_map.get("current_scenario") != projection_scenario
+                    and retained_projection_matches(
+                        node, payload_hash, structure_branches | interactive_branches,
+                    )
                 )
                 phase_started = time.perf_counter()
                 try:
@@ -1500,22 +1518,16 @@ class WebspaceResolutionService:
                 except Exception:
                     defaults_failed = True
                     operations.logger.warning("failed to apply ydoc_defaults for webspace=%s", webspace_id, exc_info=True)
-                for phase, branches in (
-                    ("structure", {"ui.application": resolved.application, "registry.merged": resolved.registry}),
-                    ("interactive", {
-                        "data.catalog": resolved.catalog,
-                        "data.installed": resolved.installed,
-                        "data.desktop": resolved.desktop,
-                        "data.webio": resolved.webio,
-                        "data.routing": resolved.routing,
-                    }),
-                ):
+                for phase, branches in (("structure", structure_branches), ("interactive", interactive_branches)):
                     operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
                     for path, value in branches.items():
                         branch_started = time.perf_counter()
-                        changed = write_projection_branch(node, txn, path, value)
+                        changed = not reuse_projection and write_projection_branch(node, txn, path, value)
                         branch_timings_ms[path] = {"apply": operations.elapsed_ms(branch_started)}
-                        branch_apply_modes[path] = "changed:projection_node" if changed else "retained:projection_node"
+                        branch_apply_modes[path] = (
+                            "retained:verified_projection" if reuse_projection
+                            else "changed:projection_node" if changed else "retained:projection_node"
+                        )
                         if changed:
                             changed_paths.append(path)
                     paths = tuple(branches)

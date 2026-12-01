@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from .workflow import BuilderWorkflowError, _LOCK
 
 ADMISSION_SCHEMA = 'adaos.builder.semantic_admission.v1'
 PROPOSAL_SCHEMA = 'adaos.builder.semantic_op_proposal.v1'
+OPTION_SET_SCHEMA = 'adaos.builder.semantic_option_set.v1'
 SUPPORTED = ('label.set', 'view.fields.reorder', 'view.scope.value.set', 'command.guard.value.set')
 
 
@@ -30,7 +32,8 @@ def compiler_digest():
                    'semantic_edit_requests.py', 'semantic_label_requests.py'}
     paths = sorted(path for path in source.glob('semantic_*.py') if path.name not in noncompiler) + [abi / name for name in (
         'webui.semantic.v2.schema.json', 'builder.semantic_graph_change.v1.schema.json',
-        'builder.semantic_graph.v1.schema.json', 'builder.semantic_op_proposal.v1.schema.json')]
+        'builder.semantic_graph.v1.schema.json', 'builder.semantic_op_proposal.v1.schema.json',
+        'builder.semantic_option_set.v1.schema.json')]
     paths.extend(source / name for name in ('task_acceptance.py', 'task_preservation.py', 'task_assertions.py',
         'task_interpretation.py', 'task_spec.py', 'prototype_context.py','task_realization.py', 'prototype_stage.py', 'prototype_contracts.py',
         'source_literals.py', 'source_operators.py', 'source_relations.py', 'source_obligations.py', 'timestamp_labels.py',
@@ -41,12 +44,19 @@ def compiler_digest():
     paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.component_contract.v1.schema.json',
                   source.parent / 'ui_component_contracts.py'])
     from adaos.services.ui_component_contracts import project_component_contract
+    from adaos.services.webui_interaction import webui_interaction_policy
     return digest({**{str(path.relative_to(source.parents[1])): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths},
-        'selected_component_declaration': project_component_contract()['provenance']['source_digest']})
+        'selected_component_declaration': project_component_contract()['provenance']['source_digest'],
+        'webui_interaction_policy': webui_interaction_policy()['source_digest']})
 
 
 def proposal_contract() -> dict[str, Any]:
     return json.loads((Path(__file__).resolve().parents[2] / 'abi/builder.semantic_op_proposal.v1.schema.json').read_text(encoding='utf-8'))
+
+
+def option_set_contract() -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / 'abi/builder.semantic_option_set.v1.schema.json'
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 @dataclass(slots=True)
@@ -194,61 +204,191 @@ class SemanticAdmissionService:
         root, path = self._location(project_ref, admission_id)
         with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
             retained = _read(path)
-            immutable = {key: value for key, value in retained.items() if key not in ('admission_digest', 'prepared_request', 'proposal', 'prepared_digest')}
-            if digest(immutable) != retained['admission_digest']:
-                raise BuilderWorkflowError('semantic admission integrity mismatch')
+            self._verify_admission_digest(retained)
             gate = self.graph.workflow.prototype_edit_context('scenario', project_ref.partition(':')[2])
             if retained['change_id'] != gate['change']['change_id'] or not gate['capabilities']['can_edit_prototype']:
                 raise BuilderWorkflowError('semantic proposal requires its active editable Change')
+            if 'option_set' in retained:
+                raise BuilderWorkflowError('semantic admission already owns a frozen option set')
             if 'proposal' in retained:
                 if retained['proposal'] != proposal:
                     raise BuilderWorkflowError('conflicting proposal under the same semantic admission')
                 return {'status': 'planned', 'request': copy.deepcopy(retained['prepared_request']), 'replayed': True}
             root, gate, document, runtime, locales = self._base(project_ref)
-            if (gate['change']['change_id'] != retained['change_id'] or gate['generation'] != retained['expected_generation']
-                    or self.graph.workflow.current_prototype_revision('scenario', gate['object_id']) != retained['source_revision']
-                    or digest(document) != retained['base_hash'] or digest(runtime) != retained['runtime_hash']
-                    or {locale: digest(value) for locale, value in locales.items()} != retained['locale_hashes']
-                    or compiler_digest() != retained['compiler_digest']):
-                raise BuilderWorkflowError('stale immutable semantic admission; explicit new scope is required')
+            self._require_admitted_base(retained, gate, document, runtime, locales)
             if proposal['status'] != 'proposed':
                 if proposal['ops']:
                     raise BuilderWorkflowError('clarification or unsupported proposal cannot carry operations')
                 return {'status': proposal['status'], 'message': proposal['message'], 'model_calls': 0}
             if not proposal['ops']:
                 return {'status': 'noop', 'message': proposal['message'] or 'The proposal changes no admitted property.'}
-            if len(proposal['ops']) > retained['max_ops']:
-                raise BuilderWorkflowError('proposal exceeds admitted operation capacity')
-            masks = {row['ref']: set(row['properties']) for row in retained['write_masks']}
-            ops = []
-            working = copy.deepcopy(document)
-            for seq, proposed in enumerate(proposal['ops'], 1):
-                kind, ref = proposed['kind'], proposed['ref']
-                prop = (('title' if ref.startswith('view:') else 'label') + '.' + proposed.get('locale', '') if kind == 'label.set'
-                    else 'guard.when.value' if kind == 'command.guard.value.set'
-                    else scope_property(proposed['field_ref']) if kind == 'view.scope.value.set' else 'field_refs')
-                if kind not in retained['operation_kinds'] or prop not in masks.get(ref, set()):
-                    raise BuilderWorkflowError('proposal is outside the Core-admitted property write set')
-                op = {'seq': seq, 'kind': kind, 'ref': ref}
-                if kind == 'label.set':
-                    op.update(locale=proposed['locale'], expected=_label(working, ref)[proposed['locale']], text=proposed['text'])
-                elif kind == 'view.scope.value.set':
-                    op.update(field_ref=proposed['field_ref'], expected=copy.deepcopy(scope_filter(working, ref, proposed['field_ref'])['value']), value=copy.deepcopy(proposed['value']))
-                elif kind == 'command.guard.value.set':
-                    op.update(expected=copy.deepcopy(guard_condition(working, ref)['value']), value=copy.deepcopy(proposed['value']))
-                else:
-                    op.update(expected=copy.deepcopy(_view(working, ref)['field_refs']), field_refs=copy.deepcopy(proposed['field_refs']))
-                working = reduce_graph(working, [dict(op, seq=1)], write_refs=[ref])['semantic_document']
-                ops.append(op)
-            request = {'schema': 'adaos.builder.semantic_graph_change.v1', 'project_ref': project_ref,
-                'change_id': retained['change_id'], 'transaction_id': admission_id, 'source_revision': retained['source_revision'],
-                'base_hash': retained['base_hash'], 'expected_generation': retained['expected_generation'],
-                'write_refs': sorted({op['ref'] for op in ops}), 'ops': ops, 'source_request': retained['source_request'],
-                'admission': {'id': admission_id, 'digest': retained['admission_digest']}}
+            request, working = self._plan_proposal(project_ref, admission_id, proposal, retained, document)
             if digest(working) == retained['base_hash']:
                 return {'status': 'noop', 'message': 'The proposal changes no admitted semantic property.'}
             atomic_write_json(path, {**retained, 'proposal': dict(proposal), 'prepared_request': request, 'prepared_digest': digest(request)})
             return {'status': 'planned', 'request': request, 'replayed': False}
+
+    def _plan_proposal(self, project_ref, admission_id, proposal, retained, document):
+        if len(proposal['ops']) > retained['max_ops']:
+            raise BuilderWorkflowError('proposal exceeds admitted operation capacity')
+        masks = {row['ref']: set(row['properties']) for row in retained['write_masks']}
+        ops = []
+        working = copy.deepcopy(document)
+        for seq, proposed in enumerate(proposal['ops'], 1):
+            kind, ref = proposed['kind'], proposed['ref']
+            prop = (('title' if ref.startswith('view:') else 'label') + '.' + proposed.get('locale', '') if kind == 'label.set'
+                else 'guard.when.value' if kind == 'command.guard.value.set'
+                else scope_property(proposed['field_ref']) if kind == 'view.scope.value.set' else 'field_refs')
+            if kind not in retained['operation_kinds'] or prop not in masks.get(ref, set()):
+                raise BuilderWorkflowError('proposal is outside the Core-admitted property write set')
+            op = {'seq': seq, 'kind': kind, 'ref': ref}
+            if kind == 'label.set':
+                op.update(locale=proposed['locale'], expected=_label(working, ref)[proposed['locale']], text=proposed['text'])
+            elif kind == 'view.scope.value.set':
+                op.update(field_ref=proposed['field_ref'], expected=copy.deepcopy(scope_filter(working, ref, proposed['field_ref'])['value']), value=copy.deepcopy(proposed['value']))
+            elif kind == 'command.guard.value.set':
+                op.update(expected=copy.deepcopy(guard_condition(working, ref)['value']), value=copy.deepcopy(proposed['value']))
+            else:
+                op.update(expected=copy.deepcopy(_view(working, ref)['field_refs']), field_refs=copy.deepcopy(proposed['field_refs']))
+            working = reduce_graph(working, [dict(op, seq=1)], write_refs=[ref])['semantic_document']
+            ops.append(op)
+        request = {'schema': 'adaos.builder.semantic_graph_change.v1', 'project_ref': project_ref,
+            'change_id': retained['change_id'], 'transaction_id': admission_id, 'source_revision': retained['source_revision'],
+            'base_hash': retained['base_hash'], 'expected_generation': retained['expected_generation'],
+            'write_refs': sorted({op['ref'] for op in ops}), 'ops': ops, 'source_request': retained['source_request'],
+            'admission': {'id': admission_id, 'digest': retained['admission_digest']}}
+        return request, working
+
+    def prepare_options(self, *, project_ref: str, admission_id: str, proposals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        from .semantic_prototype import compile_semantic_prototype
+
+        if not 2 <= len(proposals) <= 4:
+            raise BuilderWorkflowError('present two to four semantic alternatives for acceptance')
+        for proposal in proposals:
+            Draft202012Validator(proposal_contract()).validate(proposal)
+        root, path = self._location(project_ref, admission_id)
+        with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
+            retained = _read(path)
+            self._verify_admission_digest(retained)
+            existing = retained.get('option_set')
+            proposal_digest = digest(proposals)
+            if existing:
+                if existing['proposal_digest'] != proposal_digest:
+                    raise BuilderWorkflowError('conflicting proposals under the same semantic option set')
+                if digest(existing['descriptor']) != existing['descriptor_digest']:
+                    raise BuilderWorkflowError('semantic option set integrity mismatch')
+                return copy.deepcopy(existing['descriptor'])
+            if 'prepared_request' in retained:
+                raise BuilderWorkflowError('semantic admission already owns one prepared request')
+            root, gate, document, runtime, locales = self._base(project_ref)
+            self._require_admitted_base(retained, gate, document, runtime, locales)
+            compilation_ref = f"project:{gate['object_id']}"
+            baseline = verify_baseline(document, runtime, project_ref=compilation_ref, runtime_root=root)
+            self.graph.verify_locale_assets(root, baseline)
+            options = []
+            requests = {}
+            for proposal in proposals:
+                if proposal['status'] != 'proposed' or not proposal['ops']:
+                    raise BuilderWorkflowError('a semantic alternative requires an applicable proposal')
+                request, candidate = self._plan_proposal(project_ref, admission_id, proposal, retained, document)
+                candidate_digest = digest(candidate)
+                if candidate_digest == retained['base_hash']:
+                    continue
+                option_id = 'option-' + candidate_digest.removeprefix('sha256:')[:32]
+                if option_id in requests:
+                    continue
+                compiled = compile_semantic_prototype(
+                    candidate, project_ref=compilation_ref, primary_locale=baseline['primary_locale'],
+                )
+                if compiled['semantic_digest'] != candidate_digest:
+                    raise BuilderWorkflowError('option compilation changed semantics outside the admitted write set')
+                requests[option_id] = request
+                options.append({
+                    'option_id': option_id,
+                    'ordinal': len(options) + 1,
+                    'description': proposal['message'],
+                    'write_refs': request['write_refs'],
+                    'semantic_digest': candidate_digest,
+                    'projected_webui_digest': digest(compiled['webui']),
+                    'operation_digest': digest(request),
+                })
+            if len(options) < 2:
+                raise BuilderWorkflowError('option set requires two distinct applicable effects')
+            descriptor = {
+                'schema': OPTION_SET_SCHEMA,
+                'option_set_id': 'options-' + digest([admission_id, options]).removeprefix('sha256:')[:32],
+                'admission_id': admission_id,
+                'project_ref': project_ref,
+                'source_revision': retained['source_revision'],
+                'base_hash': retained['base_hash'],
+                'compiler_digest': retained['compiler_digest'],
+                'requirement_delta_digest': digest([retained['source_request'], retained['write_masks']]),
+                'evidence_refs': ['message:' + retained['source_request']['source_message_id']],
+                'expires_epoch': int(time.time()) + 3600,
+                'options': options,
+            }
+            Draft202012Validator(option_set_contract()).validate(descriptor)
+            atomic_write_json(path, {**retained, 'option_set': {
+                'descriptor': descriptor, 'descriptor_digest': digest(descriptor),
+                'proposal_digest': proposal_digest, 'requests': requests,
+            }})
+            return copy.deepcopy(descriptor)
+
+    def apply_option_selection(
+        self, *, project_ref: str, admission_id: str, option_set_id: str, option_id: str,
+        response_id: str, operation_digest: str,
+    ) -> dict[str, Any]:
+        _root, path = self._location(project_ref, admission_id)
+        with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
+            retained = _read(path)
+            self._verify_admission_digest(retained)
+            frozen = retained.get('option_set')
+            descriptor = (frozen or {}).get('descriptor') or {}
+            if descriptor.get('option_set_id') != option_set_id:
+                raise BuilderWorkflowError('selection does not identify this frozen option set')
+            request = self._option_request(frozen, option_id)
+            if digest(request) != operation_digest:
+                raise BuilderWorkflowError('author response does not bind the retained operation')
+            selection = {'option_id': option_id, 'response_id': response_id}
+            existing = retained.get('option_selection')
+            if existing is not None and existing != selection:
+                raise BuilderWorkflowError('the semantic option set already has a decision')
+            if existing is None:
+                if time.time() >= descriptor['expires_epoch']:
+                    raise BuilderWorkflowError('semantic option set has expired')
+                _root, gate, document, runtime, locales = self._base(project_ref)
+                self._require_admitted_base(retained, gate, document, runtime, locales)
+                atomic_write_json(path, {**retained, 'option_selection': selection})
+            result = self.graph.apply(request)
+            selected = next(row for row in descriptor['options'] if row['option_id'] == option_id)
+            if result['semantic_digest'] != selected['semantic_digest']:
+                raise BuilderWorkflowError('applied effect does not match the retained option')
+            return {**result, 'option_set_id': option_set_id, 'option_id': option_id, 'response_id': response_id}
+
+    @staticmethod
+    def _option_request(frozen, option_id):
+        descriptor = frozen['descriptor']
+        if digest(descriptor) != frozen['descriptor_digest']:
+            raise BuilderWorkflowError('semantic option set integrity mismatch')
+        selected = next((row for row in descriptor['options'] if row['option_id'] == option_id), None)
+        request = frozen['requests'].get(option_id)
+        if selected is None or request is None or digest(request) != selected['operation_digest']:
+            raise BuilderWorkflowError('selection does not match a retained semantic option')
+        return request
+
+    @staticmethod
+    def _verify_admission_digest(retained: Mapping[str, Any]) -> None:
+        mutable = ('admission_digest', 'prepared_request', 'proposal', 'prepared_digest', 'option_set', 'option_selection')
+        if digest({key: value for key, value in retained.items() if key not in mutable}) != retained['admission_digest']:
+            raise BuilderWorkflowError('semantic admission integrity mismatch')
+
+    def _require_admitted_base(self, retained, gate, document, runtime, locales) -> None:
+        if (gate['change']['change_id'] != retained['change_id'] or gate['generation'] != retained['expected_generation']
+                or self.graph.workflow.current_prototype_revision('scenario', gate['object_id']) != retained['source_revision']
+                or digest(document) != retained['base_hash'] or digest(runtime) != retained['runtime_hash']
+                or {locale: digest(value) for locale, value in locales.items()} != retained['locale_hashes']
+                or compiler_digest() != retained['compiler_digest']):
+            raise BuilderWorkflowError('stale immutable semantic admission; explicit new scope is required')
 
     def prepare_document(self, *, project_ref: str, admission_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
         """Controlled full-document reference with the same authority and commit gate."""
@@ -303,9 +443,14 @@ class SemanticAdmissionService:
         permit = request['admission']
         _root, path = self._location(request['project_ref'], permit['id'])
         retained = _read(path)
-        immutable = {key: value for key, value in retained.items() if key not in ('admission_digest', 'prepared_request', 'proposal', 'prepared_digest')}
-        if (digest(immutable) != permit['digest'] or permit['digest'] != retained.get('admission_digest')
-                or retained.get('prepared_request') != request or retained.get('prepared_digest') != digest(request)):
+        self._verify_admission_digest(retained)
+        selected = retained.get('option_selection')
+        if selected:
+            prepared = self._option_request(retained['option_set'], selected['option_id'])
+        else:
+            prepared = retained.get('prepared_request')
+        if (permit['digest'] != retained.get('admission_digest') or prepared != request
+                or (not selected and retained.get('prepared_digest') != digest(request))):
             raise BuilderWorkflowError('semantic request does not match its Core-issued admission')
         if compiler_digest() != retained['compiler_digest']:
             raise BuilderWorkflowError('compiler contracts changed since semantic admission; explicit new scope is required')

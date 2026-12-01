@@ -222,6 +222,35 @@ def test_finalize_replaces_the_accepted_private_beta_position():
     assert value["active_position_id"] == "private_stable"
 
 
+def test_private_beta_remains_visible_until_the_exact_acceptance_finishes():
+    model = dashboard_model()
+    model['lifecycle'].pop('transition')
+    model['channels']['prerelease'] = 'local-beta'
+    model['prerelease_release'] = model['active_release']
+    runtime = model['lifecycle']['runtime']
+    runtime.update(source='stable_installation', admission_kind='installed_prerelease')
+    operation = model['lifecycle']['operation'] = {'operation_id': 'acceptance', 'action': 'promote_stable',
+        'status': 'reconciling', 'candidate_id': 'candidate-48', 'release_digest': 'local-beta'}
+    published = model['marketplace_release']
+    value = project_application_dashboard(model, local_subnet_ref='subnet:owner', public_stable=published)
+    rows = {row['id']: row for row in value['positions']}
+    beta = rows['private_beta']
+    assert beta['release_digest'] == rows['public_beta']['release_digest'] == 'local-beta'
+    assert beta['candidate_id'] == operation['candidate_id']
+    assert not beta['active']
+    assert all(not button['eligible'] for button in beta['actions'].values())
+    assert beta['finalization_blocker'] == 'RuntimeOperationPending'
+
+    model['channels'] = {'stable': 'local-beta'}
+    runtime['admission_kind'] = 'stable'
+    operation['status'] = 'succeeded'
+    value = project_application_dashboard(model, local_subnet_ref='subnet:owner', public_stable=published)
+    rows = {row['id']: row for row in value['positions']}
+    assert 'private_beta' not in rows and 'public_beta' not in rows
+    assert rows['private_stable']['release_digest'] == 'local-beta'
+    assert value['active_position_id'] == 'private_stable'
+
+
 def test_unpublished_private_stable_does_not_manufacture_publication():
     model = dashboard_model()
     model["channels"].pop("prerelease")

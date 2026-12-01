@@ -45,6 +45,7 @@ def run_tests(
     python_paths: Sequence[str] | None = None,
     skill_env_path: Path | None = None,
     extra_env: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
     skill_name: str | None = None,
     skill_version: str | None = None,
     slot_current_dir: Path | None = None,
@@ -60,7 +61,7 @@ def run_tests(
         else None
     )
 
-    env_template = os.environ.copy()
+    env_template = os.environ.copy() if base_env is None else dict(base_env)
     if extra_env:
         env_template.update({k: str(v) for k, v in extra_env.items()})
     if skill_env_path:

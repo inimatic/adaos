@@ -99,6 +99,14 @@ class PathProvider:
     def logs_dir(self) -> Path:
         return self.base / "logs"
 
+    def versioned_skill_logs_dir(self, skill_name: str, version: str, application_id: str | None = None) -> Path:
+        skill = _safe_log_token(skill_name)
+        # A SemVer build identifier is part of the release's log identity.
+        release = re.sub(r"[^A-Za-z0-9_.+-]+", "_", version).strip(".") or "unknown"
+        if application_id:
+            return self.logs_dir() / "applications" / _safe_log_token(application_id) / release / skill
+        return self.logs_dir() / "skills" / skill / release
+
     def skill_service_log_path(self, skill_name: str) -> Path:
         return self.logs_dir() / f"service.{_safe_log_token(skill_name)}.log"
 
@@ -169,9 +177,7 @@ class PathProvider:
             self.models_dir(),
             self.mcp_dir(),
             self.logs_dir(),
-            self.cache_dir(),
             self.state_dir(),
             self.root_mcp_state_dir(),
-            self.tmp_dir(),
         ):
             p.mkdir(parents=True, exist_ok=True)

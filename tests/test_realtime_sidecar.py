@@ -540,14 +540,16 @@ def test_realtime_sidecar_paths_survive_deleted_runtime_cwd(
     monkeypatch.setenv("ADAOS_BASE_DIR", str(base_dir))
     monkeypatch.delenv("ADAOS_REALTIME_LOG", raising=False)
     monkeypatch.delenv("ADAOS_REALTIME_DIAG_FILE", raising=False)
+    monkeypatch.delenv("ADAOS_REALTIME_DIAG", raising=False)
 
     def missing_cwd() -> Path:
         raise FileNotFoundError("deleted cwd")
 
     monkeypatch.setattr(realtime_sidecar_mod.Path, "cwd", staticmethod(missing_cwd))
 
-    assert realtime_sidecar_mod.realtime_sidecar_log_path() == base_dir / "diagnostics" / "realtime_sidecar.log"
-    assert realtime_sidecar_mod.realtime_sidecar_diag_path() == base_dir / "diagnostics" / "realtime_sidecar.jsonl"
+    assert realtime_sidecar_mod.realtime_sidecar_log_path() == base_dir / "logs" / "core" / "realtime_sidecar.log"
+    assert realtime_sidecar_mod.realtime_sidecar_diag_path() == base_dir / "logs" / "core" / "realtime_sidecar.jsonl"
+    assert not (base_dir / "diagnostics").exists()
 
 
 def test_realtime_sidecar_enabled_respects_explicit_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2767,6 +2769,8 @@ async def test_realtime_sidecar_subprocess_forces_dedicated_direct_path(
 
     monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
     monkeypatch.setenv("ADAOS_BASE_DIR", "")
+    monkeypatch.delenv("ADAOS_REALTIME_DIAG", raising=False)
+    monkeypatch.delenv("ADAOS_REALTIME_DIAG_FILE", raising=False)
     monkeypatch.setenv("ADAOS_REALTIME_LOG", str(tmp_path / "sidecar.log"))
     monkeypatch.setattr(realtime_sidecar_mod, "_is_port_open", _fake_is_port_open)
     monkeypatch.setattr(realtime_sidecar_mod, "wait_realtime_sidecar_bound", _fake_wait_bound)
@@ -2783,6 +2787,8 @@ async def test_realtime_sidecar_subprocess_forces_dedicated_direct_path(
     assert popen_env["ADAOS_REALTIME_ALLOW_API_FALLBACK"] == "0"
     assert popen_env["ADAOS_REALTIME_WIN_LOOP"] == "proactor"
     assert popen_env["ADAOS_BASE_DIR"] == str(tmp_path / "base")
+    assert popen_env["ADAOS_REALTIME_DIAG_FILE"] == str(tmp_path / "base" / "logs" / "core" / "realtime_sidecar.jsonl")
+    assert popen_env["ADAOS_REALTIME_DIAG"] == popen_env["ADAOS_REALTIME_DIAG_FILE"]
     if realtime_sidecar_mod.os.name == "nt":
         assert popen_creationflags & int(realtime_sidecar_mod.subprocess.CREATE_NEW_PROCESS_GROUP)
 
@@ -2821,6 +2827,8 @@ async def test_realtime_sidecar_subprocess_can_launch_go_binary(
     monkeypatch.setenv("ADAOS_REALTIME_REMOTE_WS_URL", "wss://ru.api.inimatic.com/nats")
     monkeypatch.setenv("ADAOS_REALTIME_ALLOW_API_FALLBACK", "0")
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path / "base"))
+    monkeypatch.setenv("ADAOS_REALTIME_DIAG", str(tmp_path / "legacy-override.jsonl"))
+    monkeypatch.delenv("ADAOS_REALTIME_DIAG_FILE", raising=False)
     monkeypatch.setenv("ADAOS_REALTIME_LOG", str(tmp_path / "sidecar.log"))
     monkeypatch.setattr(realtime_sidecar_mod, "_is_port_open", _fake_is_port_open)
     monkeypatch.setattr(realtime_sidecar_mod, "wait_realtime_sidecar_bound", _fake_wait_bound)
@@ -2832,6 +2840,8 @@ async def test_realtime_sidecar_subprocess_can_launch_go_binary(
     assert proc is not None
     assert popen_args == [str(binary.resolve()), "realtime-sidecar", "--host", "127.0.0.1", "--port", "7422"]
     assert popen_env["ADAOS_REALTIME_REMOTE_WS_URL"] == "wss://ru.api.inimatic.com/nats"
+    assert popen_env["ADAOS_REALTIME_DIAG"] == str(tmp_path / "legacy-override.jsonl")
+    assert popen_env["ADAOS_REALTIME_DIAG_FILE"] == popen_env["ADAOS_REALTIME_DIAG"]
 
 
 def test_realtime_sidecar_go_selection_requires_binary(

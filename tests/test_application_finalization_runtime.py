@@ -165,7 +165,7 @@ def test_retained_test_block_after_effects_exposes_one_recovery_ticket(verified_
     observed = applications.get_operation(operation.operation_id)
     assert observed["status"] == "unknown"
     assert observed["next_action"] == {"type": "open_dev_ticket", "ticket_id": ticket["ticket_id"]}
-    assert observed["task"]["progress"] == {"completed": 2, "total": 3}
+    assert observed["task"]["progress"] == {"completed": 2, "total": 4}
     assert "Continue the exact Stable operation" in observed["task"]["error"]
 
 
@@ -213,8 +213,36 @@ def test_exact_progress_ignores_a_transition_for_another_intent(tmp_path, monkey
     task = observed_finalization_task(operation, tmp_path)
     assert ('progress' in task) is visible
     if visible:
-        assert task['progress'] == {'completed': 1, 'total': 2}
+        assert task['progress'] == {'completed': 1, 'total': 3}
     assert set(tmp_path.rglob('*')) == before  # Observation does not create channel state.
+
+
+def test_finalize_shows_channel_confirmation_after_workspace_cutover(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition
+    from adaos.services.applications.transition_observation import observed_finalization_task
+
+    steps = ['protect_and_adopt_data', 'adopt_configuration', 'publish_verify']
+    operation = SimpleNamespace(operation_id='acceptance', application_id='sample', status='reconciling',
+        revision=8, created_at='2026-11-30T10:00:00Z', updated_at='2026-12-01T10:00:01Z',
+        result={'execution': {'status': 'running', 'effects_started': True, 'started_at': '2026-12-01T10:00:01Z'}},
+        plan={'candidate_id': 'candidate', 'release_digest': 'sha256:reviewed'})
+    record = {'intent': {'publication_review': {'review_id': operation.operation_id},
+        'target': {'release_digest': 'sha256:reviewed'}, 'steps': steps},
+        'receipts': {step: {'ok': True} for step in steps}, 'completed': True}
+    monkeypatch.setattr(ApplicationRuntimeTransition, 'get', lambda self, key: record)
+
+    running = observed_finalization_task(operation, tmp_path)
+    assert running['started_at'] == '2026-12-01T10:00:01Z'
+    assert running['stage_id'] == 'confirm_stable_channel'
+    assert running['progress'] == {'completed': 3, 'total': 4}
+    assert running['stages'][-1]['status'] == 'running'
+
+    operation.status = 'succeeded'
+    operation.result['execution']['status'] = 'completed'
+    completed = observed_finalization_task(operation, tmp_path)
+    assert completed['progress'] == {'completed': 4, 'total': 4}
+    assert completed['stages'][-1]['status'] == 'completed'
 
 
 @pytest.mark.parametrize('publication_started', [False, True])
@@ -289,9 +317,10 @@ def test_exact_legacy_cutover_progress_uses_the_retained_original_review(verifie
     assert reconcile_finalizations(ops.owner) == []
     monkeypatch.setattr(applications, '_service', lambda: ops.service)
     task = applications.get_operation(operation.operation_id)['task']
-    assert task['progress'] == {'completed': 1, 'total': 2}
+    assert task['progress'] == {'completed': 1, 'total': 3}
     assert task['stage_id'] == 'publish_verify'
-    assert task['stages'][-1]['status'] == 'failed'
+    assert task['stages'][-2]['status'] == 'failed'
+    assert task['stages'][-1]['status'] == 'pending'
 
 
 def test_shared_dependency_rejection_before_transition_is_terminal_not_an_unknown_fence(verified_operations, monkeypatch):
@@ -548,7 +577,9 @@ def test_root_unavailability_stops_after_bounded_retries_with_retained_receipts(
         assert reconcile_finalizations(ops.owner, now=datetime.now(timezone.utc) + timedelta(hours=1))
     op = ops.store.get_operation(admitted['operation_id'])
     assert op.result['confirmation'] == admitted['result']['confirmation']
-    assert op.result['execution'] == {'attempts': 5, 'status': 'blocked',
+    execution = dict(op.result['execution'])
+    assert datetime.fromisoformat(execution.pop('started_at')).replace(microsecond=0) <= datetime.fromisoformat(op.updated_at)
+    assert execution == {'attempts': 5, 'status': 'blocked',
         'effects_started': True,
         'failure': {'code': 'ReleaseServiceUnavailable', 'status_code': 0}}
     assert reconcile_finalizations(ops.owner, now=datetime.now(timezone.utc) + timedelta(hours=2)) == []

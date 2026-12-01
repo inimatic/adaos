@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 from datetime import datetime, timezone
@@ -50,7 +51,9 @@ def volume(path):
     """Read capacity without creating, probing or enumerating destination data."""
     nearest = ancestor(path)
     info = nearest.stat()
-    capacity = shutil.disk_usage(nearest)
+    # Windows requires a directory for the free-space probe, even when checking an existing file.
+    capacity_path = nearest.resolve().parent if os.name == "nt" and nearest.is_file() else nearest
+    capacity = shutil.disk_usage(capacity_path)
     mount = nearest
     while mount.parent != mount and mount.parent.exists() and mount.parent.stat().st_dev == info.st_dev:
         mount = mount.parent

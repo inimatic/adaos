@@ -2355,6 +2355,24 @@ async def _runtime_context(app: FastAPI):
         name="runtime-reconcile-conversation-interactions",
     )
 
+    async def _reconcile_semantic_options() -> None:
+        await _wait_for_runtime_boot_task()
+        if get_ctx().config.role != "hub" or not runtime_shared_state_write_authorized():
+            return
+        from adaos.services.builder.semantic_options import reconcile_dispatches
+
+        try:
+            delay = await asyncio.to_thread(reconcile_dispatches)
+            if delay:
+                await asyncio.sleep(min(31.0, delay + 0.1))
+                await asyncio.to_thread(reconcile_dispatches)
+        except Exception:
+            logging.getLogger("adaos.conversation.interactions").warning(
+                "semantic option restart reconciliation failed", exc_info=True,
+            )
+
+    _schedule_startup_tail(_reconcile_semantic_options(), name="runtime-reconcile-semantic-options")
+
     async def _restore_trial_permission_projections() -> None:
         await _wait_for_runtime_boot_task()
         try:
@@ -3872,7 +3890,7 @@ class _UsersAccessReads:
 
 
 @app.post("/api/admin/root_mcp/call", dependencies=[Depends(require_token)])
-async def admin_root_mcp_call(body: AdminRootMcpCallRequest):
+async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Response = None):
     from adaos.services.companion.plane import TOOLS as companion_lab_tools
     from adaos.services.root_mcp.applications_plane import local_lifecycle_tool_capabilities
     from adaos.services.root_mcp.public_sites_plane import local_tool_capabilities as public_site_tool_capabilities
@@ -4024,6 +4042,8 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest):
         response = await reads.run(call_arguments)
     else:
         response = await run_runtime_interactive(invoke_root_mcp_tool, tool_id, **call_arguments)
+    if tool_id == "applications.release_links.issue" and http_response is not None:
+        http_response.headers["Cache-Control"] = "no-store"
     return {"ok": response.ok, "scope": scope, "response": response.to_dict()}
 
 

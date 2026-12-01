@@ -1786,7 +1786,7 @@ def test_publication_permission_gate_waits_for_user_and_records_exact_decision(
     def publish_pending_action(**kwargs):
         published.append(kwargs)
         return {
-            "id": "pa.permission.1",
+            "id": kwargs["action_id"] or f"pa.permission.{len(published)}",
             "kind": kwargs["kind"],
             "status": "pending",
             "created_at": 1.0,
@@ -1856,6 +1856,27 @@ def test_publication_permission_gate_waits_for_user_and_records_exact_decision(
         if item["id"] == "pa.permission.1"
     )
     assert ref["status"] == "responded"
+
+    next_digest = "sha256:" + "5" * 64
+    next_failure = service.report_publication_gate_failure(
+        component_type="scenario", component_id="automation_manager", gate="trial_projection",
+        error="activation introduces permissions but has no explicit permission decision",
+        task_id="task.2", autonomous_repair_eligible=False, design_time_fixable=False,
+        run_policy="await_user_permission_decision",
+        metadata={"requires_user_decision": True, "decision_kind": "trial_permission",
+                  "package_digest": next_digest, "declared_permissions": ["workspace.read"]},
+    )
+    assert next_failure["ticket"]["ticket_id"] == failure["ticket"]["ticket_id"]
+    service.restore_publication_permission_projections()
+    assert published[-1]["domain_ref"]["task_id"] == "task.2"
+    assert published[-1]["domain_ref"]["package_digest"] == next_digest
+    assert published[-1]["action_id"] is None
+    with pytest.raises(ValueError, match="no longer current"):
+        service.handle_publication_permission_response(
+            ticket_id=failure["ticket"]["ticket_id"], response_action_id="approve",
+            object_type="scenario", object_id="automation_manager", task_id="task.1",
+            package_digest="sha256:" + "4" * 64, pending_action_id="pa.permission.1", resume=False,
+        )
 
 
 def test_runtime_activation_observation_respects_policy_and_closes_on_retry(

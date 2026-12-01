@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
+from datetime import datetime
 import json
 from pathlib import Path
 
@@ -385,10 +386,13 @@ def test_app_authored_menu_stays_in_its_conversation() -> None:
         conversation_id=conversation_id,
         owner="skill:reports",
         actions=[{"action_id": "open", "label": "Open report", "command": "report.open", "value": "report"}],
-        meta={"interaction_role": "action_menu"},
         bus=LocalEventBus(),
     )
-    interaction_id = result["interaction"]["interaction_id"]
+    interaction = result["interaction"]
+    interaction_id = interaction["interaction_id"]
+    assert interaction["metadata"]["interaction_role"] == "action_menu"
+    assert (datetime.fromisoformat(interaction["expires_at"]) -
+            datetime.fromisoformat(interaction["created_at"])).total_seconds() == 3600
     assert result["presentation"]["actions"][0]["token"]
     principal = {"kind": "user", "id": "owner"}
     assert [
@@ -404,3 +408,38 @@ def test_app_authored_menu_stays_in_its_conversation() -> None:
         assert page["items"] == page["skipped"] == []
     with pytest.raises(PendingActionProjectionError, match="action menus belong to their conversation"):
         project_pending_action_from_store(interaction_id, principal=principal)
+    conversation_interactions.expire_due_interactions(now=interaction["expires_at"])
+    assert conversation_store.get_interaction(interaction_id)["status"] == "expired"
+
+
+def test_legacy_lab_drafts_stay_in_chat_and_explicit_gates_keep_their_process():
+    base, _ = _projection_fixture()
+    common = {
+        "owner": "skill:conversational_workflow_lab_skill",
+        "task_ref": None,
+        "status": "awaiting_input",
+    }
+    metadata = {"workflow_type": "conversational_lab.request", "state": "collecting"}
+    draft = {**base, **common, "interaction_id": "lab-draft", "metadata": metadata}
+    gate = {
+        **base, **common, "interaction_id": "lab-gate", "expires_at": "2026-10-08T00:00:00+00:00",
+        "metadata": {**metadata, "interaction_role": "required_decision",
+                     "process_title": "Release request", "process_stage": "Review"},
+    }
+    for interaction in (draft, gate):
+        conversation_store.save_interaction(interaction)
+    page = conversation_store.list_interactions(conversation_id=base["conversation_id"], projection_view="active")
+    assert [item["interaction_id"] for item in page] == ["lab-gate"]
+    assert conversation_store.get_interaction("lab-draft")["status"] == "awaiting_input"
+    profile = conversation_interactions.standard_capability_profile("web", persist=False)
+    for interaction in (draft, gate):
+        presentation = conversation_interactions.negotiate_presentation(
+            interaction, profile, persist=False, now="2026-10-07T01:00:00+00:00",
+        )
+        if interaction is draft:
+            with pytest.raises(PendingActionProjectionError, match="action menus belong to their conversation"):
+                project_pending_action(interaction, presentation)
+        else:
+            action = project_pending_action(interaction, presentation)
+            assert action["process"] == {"id": "repair.eval.1", "title": "Release request", "stage": "Review"}
+            assert action["owner"] == common["owner"]

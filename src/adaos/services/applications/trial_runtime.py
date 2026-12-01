@@ -108,6 +108,7 @@ class NativeTrialRuntime:
     packages: tuple[ArtifactPackageRef, ...]
     project_id: str = ""
     recovery_only: bool = False
+    release_version: str = ""
 
     @classmethod
     def resolve(cls, owner: AgentContext, candidate_id: str, release_digest: str) -> "NativeTrialRuntime":
@@ -170,7 +171,8 @@ class NativeTrialRuntime:
         if release.release_digest != release_digest or any(item not in packages for item in release.components):
             raise TrialRuntimeUnavailable("Trial release differs from its locked packages")
         return cls(owner, candidate_id, release_digest, root, packages,
-                   project_id=release.project_id, recovery_only=for_data_recovery)
+                   project_id=release.project_id, recovery_only=for_data_recovery,
+                   release_version=release.version)
 
     def component(self, kind: str, name: str) -> ArtifactPackageRef:
         matches = [item for item in self.packages if item.kind == kind and item.artifact_id == name]
@@ -198,10 +200,12 @@ class NativeTrialRuntime:
             raise TrialRuntimeUnavailable("Data-recovery Trial cannot execute code")
         paths = TrialPaths(self.owner, self.root)
         sql = SQLite(paths)
+        log_identity = (self.project_id, self.release_version) if self.project_id and self.release_version else None
         ctx = replace(self.owner, paths=paths, sql=sql, kv=SQLiteKV(sql),
                       settings=self.owner.settings.with_overrides(base_dir=paths.base_dir()),
                       authority_state_dir=self.owner.paths.state_dir(),
                       authority_context=self.owner,
+                      application_log_identity=log_identity,
                       relational_storage=None, blob_storage=None, execution_provider=None)
         ctx.config = self.owner.config
         paths.ctx = ctx

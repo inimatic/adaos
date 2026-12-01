@@ -823,6 +823,7 @@ def _application_contracts() -> dict[str, Any]:
                 "applications.revoke_trial_access",
                 "applications.resolve_trial_link",
                 "applications.plan_trial_link_install",
+                *{tool_id for tool_id in tools if tool_id.startswith("applications.release_links.")},
                 "applications.get_prerelease_rollout",
                 "applications.set_prerelease_rollout",
                 "applications.record_prerelease_health",

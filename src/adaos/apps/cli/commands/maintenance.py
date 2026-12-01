@@ -8,6 +8,7 @@ import typer
 import adaos.services.self_hygiene as self_hygiene
 import adaos.services.storage_hygiene as storage_hygiene
 from adaos.services.agent_context import get_ctx
+from adaos.services.runtime_paths import current_control_repo_root
 from adaos.services.artifact_pipeline import run_artifact_retention
 from adaos.services.artifact_identity import (
     ArtifactIdentityDiagnosticError,
@@ -116,14 +117,15 @@ def run_cmd(
         pressure_only=pressure_only,
         include_pip_cache=include_pip_cache,
     )
+    workspace_root = current_control_repo_root() or Path.cwd()
     if dry_run:
         payload["storage_jobs"] = storage_hygiene.list_storage_cleanup_jobs(
-            workspace_root=Path.cwd(),
+            workspace_root=workspace_root,
             base_dir=payload.get("base_dir"),
         )
     else:
         payload["storage_jobs"] = storage_hygiene.resume_pending_storage_jobs(
-            workspace_root=Path.cwd(),
+            workspace_root=workspace_root,
             base_dir=payload.get("base_dir"),
             max_jobs=3,
             max_seconds=2.0,
@@ -386,11 +388,16 @@ def artifact_retention_cmd(
         "--apply",
         help="Apply the exact conservative cleanup plan; otherwise only report it.",
     ),
+    trials_only: bool = typer.Option(
+        False,
+        "--trials-only",
+        help="Collect derived Trial copies with terminal or supersession evidence.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
-    """Plan or explicitly apply artifact staging/package retention."""
+    """Plan or explicitly apply artifact and Trial retention."""
 
-    payload = run_artifact_retention(get_ctx(), dry_run=not apply)
+    payload = run_artifact_retention(get_ctx(), dry_run=not apply, trials_only=trials_only)
     _emit(payload, json_output=json_output)
 
 

@@ -9,6 +9,7 @@ from adaos.apps.api.notifications import router
 from adaos.domain.personalization_access import SessionKey, SubjectRef
 from adaos.services.agent_context import get_ctx
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+from adaos.services.notifications.endpoints import EndpointService
 from adaos.services.personalization_runtime import personalization_access_service
 from test_notification_runtime import notification_runtime, emit
 
@@ -28,6 +29,35 @@ def notification_clients(notification_runtime):
         credential = policy.issue_credential(DesktopPrincipal(SubjectRef("session", session), session))["access_token"]
         clients.append(TestClient(app, headers={"X-AdaOS-Desktop-Credential": credential}))
     return notification_runtime, clients, policy
+
+
+def test_desktop_pa_rule_is_private_and_revision_checked(notification_clients):
+    _, (one, two), _ = notification_clients
+    path = "/api/notifications/pending-action-channels"
+    initial = one.get(path, params={"application_id": "reviews"})
+    assert initial.status_code == 200 and initial.headers["Cache-Control"] == "private, no-store"
+    assert initial.json()["rule"] is None
+    request = {
+        "application_id": "reviews", "expected_revision": initial.json()["revision"],
+        "choice": {"mode": "off", "endpoint_ids": ["legacy-destination"]},
+    }
+    saved = one.patch(path, json=request)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["effective"]["mode"] == "off"
+    assert saved.json()["rule"]["endpoint_ids"] == []
+    assert one.get(path).json()["effective"]["mode"] == "center_only"
+    assert two.get(path, params={"application_id": "reviews"}).json()["rule"] is None
+    assert one.patch(path, json=request).status_code == 409
+    assert one.patch(path, json={**request, "principal_ref": "user:two"}).status_code == 422
+
+
+def test_pa_timing_without_destinations_saves_as_center_only(notification_clients):
+    _, (one, _), _ = notification_clients
+    path = "/api/notifications/pending-action-channels"
+    revision = one.get(path).json()["revision"]
+    result = one.patch(path, json={"expected_revision": revision, "choice": {"mode": "digest", "endpoint_ids": []}})
+    assert result.status_code == 200, result.text
+    assert result.json()["rule"]["mode"] == "center_only"
 
 
 def test_http_private_state_cas_and_spoofing(notification_clients):
@@ -51,6 +81,26 @@ def test_http_private_state_cas_and_spoofing(notification_clients):
     session = policy.access.store.get_session("notify-api-one")
     policy.access.store.update_session("notify-api-one", {"expires_at": time.time() - 1})
     assert one.get(path).status_code == 401
+
+
+def test_delivery_discovers_bindings_and_retains_the_view_when_discovery_fails(notification_clients, monkeypatch):
+    _, (one, _), _ = notification_clients
+    discovered = []
+
+    def discover(_service, principal, subnet):
+        discovered.append((principal, subnet))
+        raise OSError("Temporary discovery failure")
+
+    monkeypatch.setattr(EndpointService, "discover_messengers", discover)
+    path = "/api/notifications/pending-action-channels"
+    delivery = one.get(path + "/delivery", params={"action_id": "case.1", "discover": True})
+    assert delivery.status_code == 200 and delivery.headers["Cache-Control"] == "private, no-store"
+    assert delivery.json() == {"items": [], "source_available": False, "discovery_failed": True}
+    settings = one.get(path, params={"discover": True})
+    assert settings.status_code == 200
+    assert settings.json()["discovery_failed"] is True
+    assert settings.json()["effective"]["mode"] == "center_only"
+    assert discovered == [("user:one", "subnet:A")] * 2
 
 
 def test_devices_bind_opaque_session_without_exposing_route(notification_clients):

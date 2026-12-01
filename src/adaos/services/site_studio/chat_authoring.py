@@ -147,6 +147,19 @@ set_resource_field targets resources.<resource-id>.data.<field.path>.
 For a multi-field edit, target resources.<resource-id>.data with an object value:
 the adapter expands its provided top-level keys into ordinary field operations and
 preserves every omitted field. Never copy a dataset just to change its presentation.
+For dashboards, derivedFields supports bounded lookup, difference, percentChange and
+compare rules. Inspect site.dashboard for their exact schemas. They create new fields
+only in compiled rows; keep all original rows unchanged. Configure columns/filters/map
+to use these field names. Derivations may reference earlier derived fields. lookup uses
+sourceField, mapping, fallback. Numeric rules use fromField/toField; compare also needs
+labels.increase/decrease/unchanged/missing. Missing is never zero. percentChange uses
+(to-from)/from*100 and returns null for missing inputs or zero base. Do not equate growth
+with an economic profile or heritage with tourism. Keep uncertain classifications explicit.
+Dashboard columns support group, unit, period, territory, source and coverage; the card
+groups fields, displays units/period/territory, and discloses source/coverage on demand.
+Unknown provenance must be labelled as unknown, never invented. Use exact periods.
+When asked to save a prototype in the working draft, keep its existing section visibility;
+draft=true hides a section from preview entirely and is only for an explicit hiding request.
 For adding a block, add_resource value={id,type,public:true,data:{...}} and add_section
 target=routes.<route-id>.sections.<new-id> value={id,component,resource_ref}.
 Get the component contract first. Use its resource_types and required fields.

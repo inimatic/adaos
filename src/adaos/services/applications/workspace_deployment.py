@@ -13,7 +13,7 @@ from adaos.services.applications.store import ApplicationStore
 
 
 def apply_local_workspace_deployment(executor, *, plan, desired, previous,
-                                     deployment_plan, principal, snapshot_receipt,
+                                     principal, snapshot_receipt,
                                      cbs_admission):
     actor = str(plan.get("actor_ref") or "application-core")
     release = executor.runtime.releases.get_release(
@@ -42,7 +42,7 @@ def apply_local_workspace_deployment(executor, *, plan, desired, previous,
                     min_instances=1, max_instances=1)
                     for component in installed.component_refs))
 
-    execution = {"operation": None, "attempted": False, "compensated": False,
+    execution = {"plan": None, "operation": None, "attempted": False, "compensated": False,
                  "compensation_attempted": False}
 
     def reload_runtime(lock):
@@ -50,6 +50,16 @@ def apply_local_workspace_deployment(executor, *, plan, desired, previous,
                        and slot.release_digest == release.release.release_digest
                        for slot in lock.slots)
         if selected:
+            # Only persist and execute a deployment plan checked against the
+            # Workspace lock that has just been committed for this release.
+            deployment_plan = executor.runtime.plan(desired.deployment_id, principal=principal)
+            if (deployment_plan.expected_revision != desired.revision
+                    or deployment_plan.release_digest != desired.release_digest
+                    or any(change.node_id != executor.runtime.local_node_id for change in deployment_plan.changes)):
+                raise RuntimeError("local_application_deployment_plan_changed")
+            if deployment_plan.status == "blocked":
+                raise RuntimeError("; ".join(deployment_plan.warnings) or "local_application_deployment_plan_blocked")
+            execution["plan"] = deployment_plan
             execution["attempted"] = True
             adapter = executor.runtime.adapter
             local = adapter if callable(getattr(adapter, "reconcile_locked_runtimes", None)) else getattr(adapter, "local", None)
@@ -67,6 +77,8 @@ def apply_local_workspace_deployment(executor, *, plan, desired, previous,
             if operation.state != "succeeded":
                 raise RuntimeError("local_application_deployment_not_healthy:" + operation.state)
             return {"status": "completed", "deployment_operation_id": operation.operation_id}
+        if not execution["attempted"]:
+            return {"status": "completed"}
         execution["compensation_attempted"] = True
         adapter = executor.runtime.adapter
         local = adapter if callable(getattr(adapter, "reconcile_locked_runtimes", None)) else getattr(adapter, "local", None)
@@ -113,7 +125,7 @@ def apply_local_workspace_deployment(executor, *, plan, desired, previous,
             reload_runtime(manager.load_lock())
         operation = execution["operation"]
         return {"ok": True, "status": "active", "deployment": desired.to_dict(),
-            "deployment_plan": deployment_plan.to_dict(), "deployment_operation": operation.to_dict(),
+            "deployment_plan": execution["plan"].to_dict(), "deployment_operation": operation.to_dict(),
             "snapshot_receipt": snapshot_receipt, "workspace_activation": activation,
             "cbs_admission": dict(cbs_admission) if cbs_admission else None,
             "cbs_workspace_activation": activation if cbs_admission else None}

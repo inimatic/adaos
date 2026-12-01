@@ -881,3 +881,80 @@ def _change_set(source: dict, *, value: str, identity: str = "change-one") -> di
         "status": "proposed",
         "created_at": source["revision"]["created_at"],
     }
+
+
+def test_analytics_derivations_preserve_source_and_reach_every_compiled_representation():
+    source = _source('analytics-derivations', CREATED)
+    rows = [{'id': 'a', 'name': 'A', 'type': 'Growing', 'start': 100, 'end': 90},
+            {'id': 'b', 'name': 'B', 'type': 'Industrial', 'start': None, 'end': 150}]
+    rules = [
+        {'field': 'profile', 'kind': 'lookup', 'sourceField': 'type',
+         'mapping': {'Industrial': 'Industry'}, 'fallback': 'Needs review'},
+        {'field': 'basis', 'kind': 'lookup', 'sourceField': 'profile',
+         'mapping': {'Industry': 'Original classification'}, 'fallback': 'Unknown'},
+        {'field': 'delta', 'kind': 'percentChange', 'fromField': 'start', 'toField': 'end'},
+        {'field': 'direction', 'kind': 'compare', 'fromField': 'start', 'toField': 'end',
+         'labels': {'increase': 'Up', 'decrease': 'Down', 'unchanged': 'Same', 'missing': 'No data'}},
+    ]
+    data = {'title': 'Cities', 'rows': rows, 'idField': 'id', 'labelField': 'name',
+            'searchFields': ['name'], 'derivedFields': rules, 'categoryField': 'profile',
+            'columns': [{'field': 'end', 'label': 'Population', 'group': 'Statistics',
+                         'unit': 'people', 'period': '2024', 'territory': 'city',
+                         'source': 'Owner data', 'coverage': 'Unverified boundaries'}]}
+    source['resources'].append({'id': 'cities', 'type': 'site.dashboard', 'public': True, 'data': data})
+    source['routes'][0]['sections'].append({'id': 'cities', 'component': 'site.dashboard', 'resource_ref': 'cities'})
+    before = deepcopy(source)
+    compiled = compile_site_revision(source)
+    projected = next(w['inputs']['data'] for w in compiled['preview']['page']['widgets'] if w['id'] == 'cities')
+    assert source == before and compiled['source'] == before
+    assert projected['rows'][0]['profile'] == 'Needs review'
+    assert projected['rows'][0]['direction'] == 'Down' and projected['rows'][0]['delta'] == -10
+    assert projected['rows'][1]['basis'] == 'Original classification'
+    assert projected['rows'][1]['direction'] == 'No data' and projected['rows'][1]['delta'] is None
+    assert compiled['artifacts']['resources/cities.json']['data'] == projected
+    assert projected['columns'] == data['columns']
+    packages = {p['family']: p for p in compiled['component_packages']}
+    assert packages['site.analytics']['module_ref'] == 'builtin:site.analytics@1.3.0'
+    assert packages['site.core']['version'] == '1.2.0'
+    definition = next(c for c in default_component_catalog()['components'] if c['id'] == 'site.dashboard')
+    assert definition['data_schema']['properties']['derivedFields']['x-site-editor'] == 'chat'
+    from adaos.services.site_studio.component_editor import component_editor
+    editor = component_editor(source, 'cities', revision=1)
+    assert 'derivedFields' not in json.dumps(editor['tree'])
+
+
+@pytest.mark.parametrize('start,end,delta,direction', [
+    (0, 0, None, 'same'), (0, 1, None, 'up'), (100, 0, -100, 'down'),
+    (None, 1, None, 'missing'), ('', 1, None, 'missing'),
+    ('100', 110, None, 'missing'), (False, 1, None, 'missing'), (100, 110, 10, 'up'),
+])
+def test_analytics_missing_data_is_not_zero(start, end, delta, direction):
+    from adaos.services.site_studio.analytics import derive_analytics_data
+    result = derive_analytics_data({'rows': [{'start': start, 'end': end}], 'derivedFields': [
+        {'field': 'delta', 'kind': 'percentChange', 'fromField': 'start', 'toField': 'end'},
+        {'field': 'direction', 'kind': 'compare', 'fromField': 'start', 'toField': 'end',
+         'labels': dict(increase='up', decrease='down', unchanged='same', missing='missing')},
+    ]})['rows'][0]
+    assert result['delta'] == delta and result['direction'] == direction
+
+
+@pytest.mark.parametrize('rule', [
+    {'field': 'start', 'kind': 'difference', 'fromField': 'start', 'toField': 'end'},
+    {'field': 'delta', 'kind': 'difference', 'fromField': 'unknown', 'toField': 'end'},
+    {'field': 'delta', 'kind': 'difference', 'fromField': 'delta', 'toField': 'end'},
+])
+def test_analytics_rejects_overwrites_and_unresolved_inputs(rule):
+    from adaos.services.site_studio.analytics import derive_analytics_data
+    with pytest.raises(SiteStudioContractError):
+        derive_analytics_data({'rows': [{'start': 1, 'end': 2}], 'derivedFields': [rule]})
+
+
+def test_analytics_rules_reject_executable_or_unbounded_operations():
+    from jsonschema import Draft202012Validator
+    from adaos.services.site_studio.analytics import derived_field_schema
+    validator = Draft202012Validator(derived_field_schema())
+    assert list(validator.iter_errors([{'field': 'result', 'kind': 'eval', 'expression': '1+1'}]))
+    rule = {'field': 'result', 'kind': 'difference', 'fromField': 'a', 'toField': 'b'}
+    assert not list(validator.iter_errors([rule]))
+    assert not list(validator.iter_errors([{**rule, 'fromField': 'Население 2021'}]))
+    assert list(validator.iter_errors([rule] * 33))

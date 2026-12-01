@@ -497,7 +497,7 @@ class ArtifactPipelineRetentionManager:
             "mtime_ns": stat.st_mtime_ns,
         }
 
-    def _plan_locked(self, *, now: float) -> dict[str, Any]:
+    def _distribution_actions(self, *, now: float) -> tuple[list[dict[str, Any]], set[str]]:
         packages = self._package_inventory()
         protected = self._lock_digests(self.activation.load_lock())
         if self.protected_digests_provider is not None:
@@ -524,8 +524,6 @@ class ArtifactPipelineRetentionManager:
 
         actions.extend(self._operation_actions(now=now))
         actions.extend(self._orphan_tree_actions(now=now))
-        actions.extend(self._terminal_trial_actions(now=now))
-
         release_roots = (
             self.activation.releases_root,
             self.state_root / "release-cache",
@@ -543,13 +541,21 @@ class ArtifactPipelineRetentionManager:
                 if _age_seconds(path, now) < self.policy.record_retention_seconds:
                     continue
                 actions.append(self._file_action(path, "expired_release_record", now))
+        return actions, protected_packages
 
+    def _plan_locked(self, *, now: float, trials_only: bool) -> dict[str, Any]:
+        if trials_only:
+            actions, protected_packages = [], set()
+        else:
+            actions, protected_packages = self._distribution_actions(now=now)
+        actions.extend(self._terminal_trial_actions(now=now))
         unique: dict[str, dict[str, Any]] = {}
         for action in actions:
             unique[str(action["path"])] = action
         ordered = sorted(unique.values(), key=lambda item: (item["action"], item["path"]))
         return {
             "schema": "adaos.artifact.retention_plan.v1",
+            "scope": "trials" if trials_only else "all",
             "dry_run_default": True,
             "generated_at": now,
             "policy": {
@@ -652,12 +658,13 @@ class ArtifactPipelineRetentionManager:
         *,
         dry_run: bool = True,
         now: float | None = None,
+        trials_only: bool = False,
     ) -> dict[str, Any]:
         observed_at = float(time.time() if now is None else now)
         try:
             with mutation_lock(self.retention_lock_path):
                 with mutation_lock(self.activation.writer_lock_path):
-                    plan = self._plan_locked(now=observed_at)
+                    plan = self._plan_locked(now=observed_at, trials_only=trials_only)
                     if dry_run:
                         return {**plan, "ok": True, "dry_run": True, "results": []}
                     results, cleanup_job = self._apply_plan_with_quarantine(plan)
@@ -684,6 +691,7 @@ def run_artifact_retention(
     *,
     dry_run: bool = True,
     policy: ArtifactRetentionPolicy | None = None,
+    trials_only: bool = False,
 ) -> dict[str, Any]:
     from adaos.services.applications import ApplicationRetentionService, ApplicationService, ApplicationStore
 
@@ -695,7 +703,7 @@ def run_artifact_retention(
         workspace_root=Path(ctx.paths.workspace_dir()),
         policy=policy,
         protected_digests_provider=application_retention.protected_digests,
-    ).run(dry_run=dry_run)
+    ).run(dry_run=dry_run, trials_only=trials_only)
 
 
 __all__ = [

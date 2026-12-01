@@ -10,6 +10,7 @@ from typing import Any
 from packaging.version import InvalidVersion, Version
 from adaos.domain.artifact_release import canonical_payload_digest
 from .release_contract import installation_plan_kind
+from .release_links import share_candidate
 from .transition_observation import operation_task, operation_task_action, runtime_transition_task
 
 
@@ -49,7 +50,10 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     retained = list(lifecycle.get("retained_betas") or [])
     releases.extend(_release(row) for row in retained)
     releases.extend(_release(row) for row in model.get("local_beta_releases") or [])
-    busy = bool(lifecycle.get("transition") or (lifecycle.get("operation") or {}).get("status") in {"applying", "unknown", "reconciling"})
+    operation = lifecycle.get("operation") or {}
+    transition = lifecycle.get("transition") or {}
+    operation_pending = operation.get("status") in {"applying", "unknown", "reconciling"}
+    busy = bool(transition or operation_pending)
 
     def action(eligible, *, reason="ExactReviewedOperationRequired", capability="applications.plan", tool=None, arguments=None):
         return {"eligible": bool(eligible and not busy), "reason": "RuntimeOperationPending" if busy else reason,
@@ -99,19 +103,29 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     selected_beta = (runtime.get("source") == "local_trial"
                      or runtime.get("admission_kind") == "installed_prerelease") and selected != stable_digest
     baseline_version = (lifecycle.get('installation') or {}).get('stable_version') or find(stable_digest).get('version')
-    beta_fact = next((row for row in retained if row.get("release_digest") == selected), {}) if selected_beta else next(
+    # The reviewed Beta remains the source of the acceptance while its local
+    # runtime and distribution channel can be at different cutover stages.
+    accepting_beta = operation.get("release_digest") if (
+        operation_pending and operation.get("action") == "promote_stable" and operation.get("candidate_id")) else None
+    selected_private_beta = selected_beta and (not accepting_beta or (
+        runtime.get("source") == "local_trial" and selected == accepting_beta))
+    beta_digest = accepting_beta or (selected if selected_beta else None)
+    beta_fact = next((row for row in retained if row.get("release_digest") == beta_digest), {}) if beta_digest else next(
         (row for row in retained if not baseline_version or _newer_version(row.get('version'), baseline_version)), {})
-    if publisher and (selected_beta or beta_fact):
-        beta = find(selected) if selected_beta else beta_fact
+    if publisher and (selected_beta or beta_fact or accepting_beta):
+        beta = find(beta_digest) if beta_digest else beta_fact
+        if accepting_beta and not beta:
+            beta = {"release_digest": accepting_beta, "version": operation.get("target_version")}
         row = append("private_beta", "private", "beta", beta, source="local_trial",
                      available_at=beta_fact.get("available_at") or candidate.get("created_at") or beta.get("created_at"))
         if row is not None:
-            row["candidate_id"] = candidate.get("candidate_id") if selected_beta else beta_fact.get("candidate_id")
-            row["expires_at"] = runtime.get("expires_at") if selected_beta else None
-            row["admission_kind"] = runtime.get("admission_kind") if selected_beta else "installed_local_beta"
+            row["candidate_id"] = (operation["candidate_id"] if accepting_beta else
+                                   candidate.get("candidate_id") if selected_private_beta else beta_fact.get("candidate_id"))
+            row["expires_at"] = runtime.get("expires_at") if selected_private_beta else None
+            row["admission_kind"] = runtime.get("admission_kind") if selected_private_beta else "installed_local_beta"
             row["availability"] = ("ready" if runtime.get("admission") in {None, "admitted", "expiring"}
-                                   else "expired" if runtime.get("admission") == "expired" else "unavailable") if selected_beta else beta_fact.get("availability", "unavailable")
-            if selected_beta:
+                                   else "expired" if runtime.get("admission") == "expired" else "unavailable") if selected_private_beta else beta_fact.get("availability", "unavailable")
+            if selected_private_beta:
                 row["actions"] = {name: dict((lifecycle.get("actions") or {}).get(command) or {"eligible": False})
                                   for name, command in (("open", "open"), ("finalize", "promote_stable"),
                                                        ("remove_beta", "deactivate_beta"))}
@@ -173,10 +187,27 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
         append("public_stable", "public", "stable", public_stable,
                available_at=public_stable.get("published_at") or receipt.get("published_at"), source="marketplace")
 
+    if not publisher and application.get("visibility") == "link" and runtime.get("source") == "stable_installation":
+        installed_stage = "beta" if selected_beta else "stable"
+        row = append(f"private_{installed_stage}", "private", installed_stage, find(selected), source="release_link")
+        if row is not None:
+            row["actions"]["open"] = dict((lifecycle.get("actions") or {}).get("open") or {"eligible": False})
+
     exact_stable = lifecycle.get("stable_candidate") or {}
     publishable = bool(exact_stable.get("release_digest") == stable_digest and not exact_stable.get("publication_blocker"))
     for row in positions:
         digest = row.get("release_digest")
+        if (publisher and application.get("kind", "application") == "application" and application.get("revision")
+                and not (application.get("protection") or {}).get("system_application")
+                and row["id"] in {"private_beta", "private_stable"}):
+            beta_share = row["stage"] == "beta" and share_candidate(lifecycle, digest) == row.get("candidate_id") and bool(row.get("candidate_id"))
+            stable_share = row["stage"] == "stable" and bool(digest and channels.get("stable") == digest)
+            if beta_share or stable_share:
+                row["actions"]["share_release"] = action(True, capability="applications.publish",
+                    reason="ReviewPrivateReleaseRecipient", tool="applications.release_links.issue", arguments={
+                        "application_id": application["application_id"], "release_digest": digest,
+                        "stage": row["stage"], "expected_revision": application.get("revision")})
+                row["actions"]["share_release"]["host_target"] = "applications.release_link.share"
         if row["id"] == "private_beta":
             publication_reason = (
                 "RuntimeOperationPending" if busy else
@@ -236,9 +267,10 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                       if row["scope"] == "public" and row.get("release_digest")}
     positions = [row for row in positions if row["scope"] == "public"
                  or row.get("release_digest") not in public_digests
-                 or (row["id"] == "private_beta" and row["active"] and runtime.get("source") == "local_trial")]
+                 or (row["id"] == "private_beta" and (accepting_beta or
+                     row["active"] and runtime.get("source") == "local_trial"))]
     active_id = None
-    preferred = "private_beta" if selected_beta else (
+    preferred = "private_beta" if selected_private_beta else (
         "private_stable" if publisher and selected == stable_digest else
         "public_beta" if selected and selected == prerelease_digest and selected != stable_digest else
         "private_stable" if publisher else "public_stable")
@@ -259,8 +291,6 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             row["actions"]["open"]["mode"] = "open" if row.get("release_digest") == selected else "switch_and_open"
         elif "open" in row["actions"]:
             row["actions"]["open"].pop("mode", None)
-    transition = lifecycle.get("transition") or {}
-    operation = lifecycle.get("operation") or {}
     installed_release = _release(model.get("installed_release"))
     selected_release = find(selected)
     usage = {"installed_version": installed_release.get("version"),
@@ -301,10 +331,12 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     )
     if (display_operation.get("action") == "promote_stable" and matches_transition
             and (display_operation is not operation or not historical_terminal)):
+        task = display_operation.get("task") or operation_task(display_operation, transition)
         progress = {"operation_id": display_operation["operation_id"], "action": "finalize", "status": display_operation.get("status"),
                     "candidate_id": display_operation.get("candidate_id"), "release_digest": display_operation.get("release_digest"),
-                    "phase": transition.get("phase") or display_operation.get("execution_status") or display_operation.get("status"),
-                    "target_version": display_operation.get("target_version") or runtime.get("version"), "task": operation_task(display_operation, transition)}
+                    "phase": task.get("stage_id") or display_operation.get("execution_status") or display_operation.get("status"),
+                    "target_version": display_operation.get("target_version") or runtime.get("version"),
+                    "task": task}
         if next_action := operation_task_action(display_operation):
             progress["next_action"] = next_action
     elif transition_id:

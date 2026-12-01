@@ -40,7 +40,7 @@ def _publish(doc, scenario, *, version="original", dependencies="desktop-catalog
     return Y.encode_state_as_update(doc, before), runtime._last_apply_summary
 
 
-def test_reentry_switches_pointer_and_leaves_application_nodes_in_place():
+def test_reentry_switches_pointer_and_leaves_application_nodes_in_place(monkeypatch):
     doc = Y.YDoc()
     data = doc.get_map("data")
     with doc.begin_transaction() as txn:
@@ -50,8 +50,13 @@ def test_reentry_switches_pointer_and_leaves_application_nodes_in_place():
     replica = Y.YDoc()
     Y.apply_update(replica, Y.encode_state_as_update(doc))
 
+    def unexpected_branch_write(*args):
+        pytest.fail("A verified resident projection should switch without encoding its branches")
+
+    monkeypatch.setattr(resolution, "write_projection_branch", unexpected_branch_write)
     update, summary = _publish(doc, "home")
     assert set(summary["changed_paths"]) <= {"runtime.materialization", "runtime.environment"}
+    assert summary["branch_apply_modes"]["ui.application"] == "retained:verified_projection"
     assert len(update) < len(seed) / 10
     Y.apply_update(replica, update)
     assert replica.get_map("ui").get("current_scenario") == "home"
@@ -126,6 +131,24 @@ def test_exact_payload_repairs_missing_and_stale_node_branches():
     assert summary["changed_paths"] == ["data.installed", "data.desktop"]
     assert effective_branch(doc, "data", "installed")["apps"] == ["editor"]
     assert effective_branch(doc, "data", "desktop")["pageSchema"]["id"] == "editor"
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_reentry_checks_resident_projection_against_current_payload(stale):
+    doc = Y.YDoc()
+    _publish(doc, "editor")
+    _, node = active_projection(doc.get_map("ui"))
+    _publish(doc, "home")
+    if stale:
+        with doc.begin_transaction() as txn:
+            node.set(txn, "data.installed", {"apps": ["other"], "widgets": []})
+        _, summary = _publish(doc, "editor")
+        assert summary["branch_apply_modes"]["data.installed"] == "changed:projection_node"
+        assert effective_branch(doc, "data", "installed")["apps"] == ["editor"]
+    else:
+        _, summary = _publish(doc, "editor", version="new")
+        assert summary["branch_apply_modes"]["ui.application"] == "changed:projection_node"
+        assert effective_branch(doc, "ui", "application")["modals"]["details"]["text"].startswith("editornew")
 
 
 def test_failed_branch_does_not_publish_a_complete_target(monkeypatch):

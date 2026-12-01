@@ -542,6 +542,41 @@ class ApplicationLifecycleOperations:
                 expected_revision=expected_revision, webspace_id=webspace_id,
                 candidate_id=candidate_id, _confirmed=True, _expected_release_digest=release_digest)
 
+    def retry_finalization_checks(self, operation_id: str, *, actor_ref: str,
+                                  subnet_ref: str, release_digest: str,
+                                  candidate_id: str) -> dict:
+        """Resume the original confirmed acceptance after a preflight test interruption."""
+        self._authorize(actor_ref, subnet_ref, "applications.publish", "applications.publish")
+        observed = self.store.get_operation(operation_id)
+        token = hashlib.sha256(observed.application_id.encode()).hexdigest()
+        with mutation_lock(self.store.root / "operation-leases" / f"{token}.lock", timeout_s=.25):
+            operation = self.store.get_operation(operation_id)
+            plan = operation.plan
+            confirmation = operation.result.get("confirmation")
+            execution = operation.result.get("execution") or {}
+            if (operation.actor_ref != actor_ref or operation.subnet_ref != subnet_ref
+                    or plan.get("schema") != PLAN_SCHEMA or plan.get("action") != "promote_stable"
+                    or plan.get("release_digest") != release_digest or plan.get("candidate_id") != candidate_id
+                    or canonical_payload_digest(plan) != operation.plan_digest
+                    or confirmation != {"confirmed": True, "plan_digest": operation.plan_digest,
+                        "actor_ref": actor_ref, "subnet_ref": subnet_ref}):
+                raise PermissionError("The exact confirmed Stable acceptance is required.")
+            if operation.status in {"applying", "reconciling", "succeeded"}:
+                return operation.to_dict()
+            failure = execution.get("failure") or {}
+            if (operation.status != "failed" or execution.get("effects_started") is not False
+                    or failure.get("code") != "CandidateTestExecutionUnavailable"):
+                raise RuntimeChannelConflict("This Stable acceptance cannot restart its checks.")
+            self._assert_no_conflicting_operation(operation.application_id, exclude=operation_id)
+            latest = self.store.list_operations(operation.application_id, actions={"promote_stable"},
+                release_digest=release_digest, latest_only=True)
+            if not latest or latest[0].operation_id != operation_id:
+                raise RuntimeChannelConflict("A newer Stable acceptance exists. Open the current operation.")
+            return self.service._transition_operation(operation, "applying", result={
+                **operation.result,
+                "execution": {"status": "queued", "attempts": 0, "effects_started": False},
+            }).to_dict()
+
     def apply(self, operation_id: str, *, plan_digest: str, actor_ref: str, subnet_ref: str,
               capability: str, recover: bool = False) -> dict:
         operation = self.store.get_operation(operation_id)
@@ -587,7 +622,8 @@ class ApplicationLifecycleOperations:
                 result["confirmation"] = {"confirmed": True, "plan_digest": plan_digest,
                     "actor_ref": actor_ref, "subnet_ref": subnet_ref}
                 result["execution"] = {"attempts": int(previous.get("attempts", 0)) + 1,
-                    "status": "running", "effects_started": effects_started}
+                    "status": "running", "effects_started": effects_started,
+                    "started_at": datetime.now(timezone.utc).isoformat()}
             applying = self.service._transition_operation(operation, "reconciling" if recover else "applying", result=result)
             try:
                 from .recovery_storage import ApplicationRecoveryStorage
@@ -635,9 +671,8 @@ class ApplicationLifecycleOperations:
                                 effects_started=effects_started, candidate_id=applying.plan["candidate_id"])
                         except (OSError, ValueError, RuntimeError):
                             _LOG.warning("Could not record Finalize Dev Ticket operation=%s", operation_id, exc_info=True)
-                    result["execution"] = {"attempts": attempts,
+                    result["execution"] = {**applying.result["execution"],
                         "status": "retrying" if retryable else "blocked",
-                        "effects_started": effects_started,
                         "failure": failure}
                     if not result["execution"]["effects_started"]:
                         result["execution"]["failure"]["stage"] = "preflight"
@@ -651,7 +686,7 @@ class ApplicationLifecycleOperations:
                 raise
             if applying.plan.get("action") == "promote_stable":
                 result = {**applying.result, **result,
-                    "execution": {"attempts": applying.result["execution"]["attempts"], "status": "completed", "effects_started": True}}
+                    "execution": {**applying.result["execution"], "status": "completed", "effects_started": True}}
             return self.service._transition_operation(applying, "succeeded", result=result).to_dict()
 
     def _verify_publication_placement(self, application_id, candidate, activation, webspace_id):

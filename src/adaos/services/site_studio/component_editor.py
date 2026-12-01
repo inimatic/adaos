@@ -20,7 +20,9 @@ LABELS = {"title": "Заголовок", "body": "Текст", "label": "Наз�
           "metrics": "Показатели", "layers": "Слои типологии", "distributions": "Статистика",
           "items": "Элементы", "contentWidth": "Ширина блока", "contentAlign": "Выравнивание блока",
           "image": "Изображение", "imageAlt": "Подпись изображения", "price": "Цена", "period": "Период",
-          "status": "Пометка", "note": "Примечание", "monogram": "Инициалы", "quote": "Цитата"}
+          "status": "Пометка", "note": "Примечание", "monogram": "Инициалы", "quote": "Цитата",
+          "group": "Группа показателей", "unit": "Единица измерения", "territory": "Территория данных",
+          "source": "Источник", "coverage": "Охват и ограничения"}
 
 
 def _property_schema(schema, path):

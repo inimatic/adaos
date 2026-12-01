@@ -239,8 +239,9 @@ needed to reopen and finalize the surviving Beta. The collected predecessor is
 no longer an executable rollback edition; pin it before replacement when that
 edition must remain available.
 
-`adaos maintenance artifact-retention --json` previews collection, including
-replacements created before this rule was installed. Add `--apply` to apply the
-current plan. The older retention rule still keeps three recent candidates per
-project and requires seven days plus terminal publication/rejection evidence;
-verified data-preserving replacements are eligible immediately.
+`adaos maintenance artifact-retention --trials-only --json` previews Trial
+collection, including replacements created before this rule was installed.
+Add `--apply` to apply the current plan. Retention keeps three recent
+candidates per project and requires seven days plus terminal publication or
+rejection evidence. Verified data-preserving replacements are eligible
+immediately.

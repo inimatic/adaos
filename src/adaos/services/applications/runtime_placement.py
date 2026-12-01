@@ -5,7 +5,7 @@ from pathlib import Path
 
 from adaos.domain.application import utc_now
 from adaos.services.agent_context import use_ctx
-from adaos.services.workspaces.index import get_workspace
+from adaos.services.workspaces.index import WebspaceManifest, get_workspace
 
 from .lifecycle import observe_runtime_admission
 from .runtime_channel import RuntimeChannelConflict
@@ -13,15 +13,23 @@ from .store import ApplicationRevisionConflict, ApplicationStore
 from .trial_runtime import TrialRuntimeUnavailable
 
 
-def attach_scenario_runtime(ctx, webspace_id: str, scenario_id: str, *, home_navigation: bool = False) -> bool:
+def attach_scenario_runtime(
+    ctx,
+    webspace_id: str,
+    scenario_id: str,
+    *,
+    home_navigation: bool = False,
+    workspace: WebspaceManifest | None = None,
+) -> bool:
     """Join the same installed Beta; never select another edition or copy data.
 
     Home pinning is a presentation operation. Opening its launcher is the point
     at which a previously unused desktop needs an exact runtime placement.
     Temporary Trials remain confined to their explicitly admitted placements.
     """
-    with use_ctx(ctx):
-        workspace = get_workspace(webspace_id)
+    if workspace is None:
+        with use_ctx(ctx):
+            workspace = get_workspace(webspace_id)
     if workspace is None or workspace.is_dev:
         return False
     home_ref = getattr(workspace, "home_scenario_ref_overlay", {})
@@ -35,27 +43,22 @@ def attach_scenario_runtime(ctx, webspace_id: str, scenario_id: str, *, home_nav
         return False
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)
-    selections = store.list_runtime_selections()
-    owners = {}
-    seen = set()
-    for selected in selections:
-        if selected.application_id in seen:
-            continue
-        seen.add(selected.application_id)
-        if not store.release_has_component(selected.application_id, selected.release_digest,
-                                           kind="scenario", artifact_id=scenario_id):
-            continue
-        application = store.get_application(selected.application_id)
-        if any(entry.get("presentation_ref") == f"scenario:{scenario_id}"
-               for entry in application.entrypoints):
-            owners[selected.application_id] = selected
+    owners = []
+    for application_id in store.application_ids_for_entrypoint(f"scenario:{scenario_id}"):
+        placements = store.list_application_runtime_selections(application_id)
+        if placements and store.release_has_component(
+            application_id, placements[0].release_digest, kind="scenario", artifact_id=scenario_id,
+        ):
+            owners.append(placements)
+    if not owners:
+        return False
     if len(owners) > 1:
         raise RuntimeChannelConflict("Ambiguous Application owner for scenario")
-    selected = next(iter(owners.values()), None)
-    if selected is None or selected.runtime_root_ref == "workspace":
+    selections = owners[0]
+    selected = selections[0]
+    if selected.runtime_root_ref == "workspace":
         return False
-    if any(item.application_id == selected.application_id and item.webspace_id == webspace_id
-           for item in selections):
+    if any(item.webspace_id == webspace_id for item in selections):
         return False
     admission = observe_runtime_admission(state, selected, store=store)
     if (home_navigation and scenario_id == "web_desktop" and selected.application_id == "web_desktop"

@@ -10,6 +10,15 @@ from .lifecycle_operations import ApplicationLifecycleOperations, PLAN_SCHEMA
 _LOG = logging.getLogger(__name__)
 
 
+def _release_service_failure(error: Exception) -> RootHttpError | None:
+    from adaos.services.artifact_pipeline.attestations import ArtifactAttestationVerificationError
+
+    # Attestation fetches wrap Root errors. A local signature or binding
+    # rejection has no Root HTTP cause and stays a verification failure.
+    failure = error.__cause__ if isinstance(error, ArtifactAttestationVerificationError) else error
+    return failure if isinstance(failure, RootHttpError) else None
+
+
 def retryable_finalization_error(error: Exception) -> bool:
     """Retry transport/storage interruptions, never a rejected business decision."""
     from .publication_readiness import PublicationPreconditionFailed
@@ -18,10 +27,11 @@ def retryable_finalization_error(error: Exception) -> bool:
         # publication decision and observe admission again after its cutover.
         # Other precondition failures still require their own disposition.
         return error.code == 'RecoveryRelocationInProgress'
-    if isinstance(error, RootHttpError):
+    release_service_failure = _release_service_failure(error)
+    if release_service_failure is not None:
         # Root wraps httpx transport errors (including a lost response) with
         # status 0. Resume the same durable intent, never submit a new effect.
-        return error.status_code in {0, 408, 429, 500, 502, 503, 504}
+        return release_service_failure.status_code in {0, 408, 429, 500, 502, 503, 504}
     if isinstance(error, (TimeoutError, ConnectionError, OSError)):
         return True
     # HTTP adapters retain their own exception types. Authentication, policy and
@@ -50,12 +60,14 @@ def finalization_failure(error: Exception) -> dict:
         cause = cause.__cause__
         if cause is None:
             break
-    if isinstance(error, RootHttpError):
-        if error.error_code == 'draft_store_failed' and error.status_code >= 500:
-            return {'code': 'SourceCheckpointUnavailable', 'status_code': error.status_code}
+    release_service_failure = _release_service_failure(error)
+    if release_service_failure is not None:
+        status_code = release_service_failure.status_code
+        if release_service_failure.error_code == 'draft_store_failed' and status_code >= 500:
+            return {'code': 'SourceCheckpointUnavailable', 'status_code': status_code}
         return {'code': 'ReleaseServiceUnavailable' if retryable_finalization_error(error)
-                else 'ReleaseServiceFailed' if error.status_code >= 500
-                else 'ReleaseServiceRejected', 'status_code': error.status_code}
+                else 'ReleaseServiceFailed' if status_code >= 500
+                else 'ReleaseServiceRejected', 'status_code': status_code}
     return {'code': 'FinalizationInterrupted' if retryable_finalization_error(error)
             else 'FinalizationBlocked'}
 

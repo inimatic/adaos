@@ -47,6 +47,24 @@ def test_proposal_uses_strict_typed_output_and_read_dependencies(graph_project):
     assert graph_project[1].current_prototype_revision('scenario', 'semantic_labels') == '001'
 
 
+def test_opt_in_model_job_freezes_distinct_alternatives_without_selection(graph_project):
+    alternatives = [{
+        'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': title,
+        'ops': [{'kind': 'label.set', 'ref': 'view:work-list', 'locale': 'en', 'text': title}],
+    } for title in ('Pending work', 'Work to review')]
+    proposer, packet, calls, _ = setup_proposer(
+        graph_project, output={'status': 'proposed', 'message': '', 'options': alternatives},
+    )
+    result = run(proposer, packet, output_mode='option_set')
+    assert result['status'] == 'options_ready'
+    assert [option['description'] for option in result['option_set']['options']] == ['Pending work', 'Work to review']
+    assert result['option_set']['requirement_delta_digest'].startswith('sha256:')
+    assert 'authoring_discovery' in json.loads(calls[0]['messages'][1]['content'])
+    assert run(proposer, packet, output_mode='option_set') == result
+    assert len(calls) == 1
+    assert graph_project[1].current_prototype_revision('scenario', 'semantic_labels') == '001'
+
+
 @pytest.mark.parametrize('selected_binding', [None, 'selected-registration'])
 def test_personal_chatgpt_uses_core_sdk_without_root_billing_or_output_cap(graph_project, monkeypatch, selected_binding):
     from adaos.sdk import ai

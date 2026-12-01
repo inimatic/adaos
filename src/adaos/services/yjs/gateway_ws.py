@@ -11186,7 +11186,12 @@ async def _process_events_command_impl(
         try:
             from adaos.services.scenario.webspace_runtime import go_home_webspace
 
-            result = await go_home_webspace(target_webspace, wait_for_rebuild=wait_for_rebuild)
+            result = await go_home_webspace(
+                target_webspace,
+                wait_for_rebuild=wait_for_rebuild,
+                request_id=str(payload.get("navigation_id") or payload.get("request_id") or "").strip() or None,
+                request_source="ws.desktop.webspace.go_home",
+            )
             await _ack(bool(result.get("accepted", result.get("ok", True))), data=result)
         except Exception as exc:
             _log.warning("desktop.webspace.go_home direct switch failed webspace=%s", target_webspace, exc_info=True)

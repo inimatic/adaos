@@ -5908,6 +5908,10 @@ def _redactions_for_tool(tool_id: str) -> list[str]:
     token = str(tool_id or "").strip()
     if token == "applications.issue_trial_access":
         return ["result.trial_access.link"]
+    if token == "applications.release_links.issue":
+        return ["result.link"]
+    if token in {"applications.release_links.plan_install", "applications.resolve_trial_link", "applications.plan_trial_link_install"}:
+        return ["arguments.link"]
     if token == "applications.setup.credential":
         return ["arguments.value"]
     if token in {"hub.issue_access_token", "root.access_tokens.issue"}:

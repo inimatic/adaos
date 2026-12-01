@@ -235,6 +235,20 @@ def test_managed_storage_run_records_success_and_failure(tmp_path: Path) -> None
     assert failed_manifest["retain_seconds"] == 120
 
 
+def test_old_unmanaged_build_data_is_protected(tmp_path: Path) -> None:
+    workspace, base = _workspace(tmp_path)
+    legacy = base / "build" / "legacy"
+    legacy.mkdir(parents=True)
+    (legacy / "application.sqlite3").touch()
+    old = time.time() - 10 * 86400
+    os.utime(legacy, (old, old))
+
+    plan = storage_hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base)
+
+    assert plan["candidate_total"] == 0
+    assert plan["skipped_counts"]["legacy_missing_manifest"] == 1
+
+
 def test_legacy_repository_temp_requires_explicit_inclusion(tmp_path: Path) -> None:
     workspace, base = _workspace(tmp_path)
     legacy = workspace / ".tmp" / "legacy"
@@ -382,6 +396,47 @@ def test_apply_quarantines_and_resumes_bounded_readonly_deletion(tmp_path: Path)
     assert job["status"] == "complete"
     assert job["items"][0]["deleted_entries"] >= 12
     assert Path(job["items"][0]["quarantine_path"]).exists() is False
+
+
+def test_periodic_cleanup_prunes_only_empty_owned_quarantine(tmp_path):
+    workspace, base = _workspace(tmp_path)
+    quarantine = base / "gc" / "quarantine"
+    for job_id, status in (("a" * 32, "complete"), ("b" * 32, "blocked"), ("c" * 32, "preparing")):
+        directory = quarantine / job_id / "adaos_tmp"
+        directory.mkdir(parents=True)
+        storage_hygiene._write_job(base, {
+            "schema": storage_hygiene.JOB_SCHEMA, "job_id": job_id, "status": status,
+            "workspace_root": str(workspace), "items": [],
+        })
+    blocked = quarantine / ("b" * 32) / "adaos_tmp" / "preserve.txt"
+    blocked.write_text("recovery", encoding="utf-8")
+    unknown = quarantine / ("d" * 32)
+    unknown.mkdir()
+
+    result = storage_hygiene.resume_pending_storage_jobs(workspace_root=workspace, base_dir=base)
+
+    assert result["quarantine_directories_pruned"] == 2
+    assert not (quarantine / ("a" * 32)).exists()
+    assert blocked.read_text(encoding="utf-8") == "recovery"
+    assert (quarantine / ("c" * 32)).is_dir()
+    assert unknown.is_dir()
+
+
+def test_cleanup_supports_managed_diagnostic_in_separate_node_home(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    base = tmp_path / "node-home"
+    run = base / "diagnostics" / "bind-preflight"
+    with storage_hygiene.managed_storage_run(run, owner="test", retention_class="evidence"):
+        (run / "report.json").write_text("{}", encoding="utf-8")
+
+    plan = storage_hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base, spec_ids={"adaos_diagnostics"})
+    assert [item["workspace_path"] for item in plan["candidates"]] == [".adaos/diagnostics/bind-preflight"]
+    job = storage_hygiene.apply_storage_cleanup_plan(plan["plan_digest"], workspace_root=workspace, base_dir=base)
+
+    assert job["status"] == "complete"
+    assert not run.exists()
+    assert workspace.is_dir() and base.is_dir()
 
 
 def test_cleanup_plan_digest_rejects_tampering(tmp_path: Path) -> None:

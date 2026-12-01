@@ -15,6 +15,9 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 from adaos.services.resources.command_policy import enforce_command_policy, normalize_mutation_payload, validate_command_policy
+from adaos.services.resources.operation_receipts import (
+    OperationIntent, operation_receipt, recover_operation_authority, retain_operation_receipt,
+)
 
 
 LOCAL_RESOURCE_SCHEMA = "adaos.resource.local_crud.v1"
@@ -360,6 +363,7 @@ class LocalCrudResourceService:
         expected_revision: Any = None,
         command_id: str | None = None,
         guard_draft: Mapping[str, Any] | None = None,
+        intent: OperationIntent | None = None,
     ) -> dict[str, Any]:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             registry = self._read_registry()
@@ -379,6 +383,10 @@ class LocalCrudResourceService:
             if operation is None:
                 raise ValueError(f"unsupported local resource operation: {resource_type}.{operation_id}")
             operation_kind = _text(operation.get("kind") or operation_id)
+            if operation_kind in {"create", "update", "delete"}:
+                retained = operation_receipt(state, intent)
+                if retained is not None:
+                    return {**retained, "_replayed": True}
             values = normalize_mutation_payload(operation_kind, payload)
             records = [dict(item) for item in state.get("records") or [] if isinstance(item, Mapping)]
             identifier = _text(record_id or payload.get("id"))
@@ -444,22 +452,32 @@ class LocalCrudResourceService:
                 deleted = True
             else:
                 raise ValueError(f"unsupported local resource operation kind: {operation_kind}")
-            if operation_kind in {"create", "update", "delete"}:
+            mutating = operation_kind in {"create", "update", "delete"}
+            generation = int(state.get("generation") or 0) + int(mutating)
+            result = {
+                "record": _clone(result_record) if result_record is not None else None,
+                "records": _clone(result_records) if result_records is not None else None,
+                "record_id": _record_id(result_record) if result_record is not None else identifier,
+                "deleted": deleted,
+                "generation": generation,
+                "owner_ref": state["owner_ref"],
+            }
+            if mutating:
                 state["records"] = records
                 candidate_registry = copy.deepcopy(registry)
                 candidate_registry['resources'][resource_type] = state
                 self._validate_relationships(candidate_registry)
-                state["generation"] = int(state.get("generation") or 0) + 1
+                state["generation"] = generation
+                retain_operation_receipt(state, intent, result)
                 registry["resources"][resource_type] = state
                 self._write_registry(registry)
-        return {
-            "record": _clone(result_record) if result_record is not None else None,
-            "records": _clone(result_records) if result_records is not None else None,
-            "record_id": _record_id(result_record) if result_record is not None else identifier,
-            "deleted": deleted,
-            "generation": int(state.get("generation") or 0),
-            "owner_ref": state["owner_ref"],
-        }
+        return result
+
+    def observe_operation(self, resource_type: str, intent: OperationIntent) -> dict[str, Any] | None:
+        return operation_receipt(self._require_state(resource_type), intent)
+
+    def recover_operation(self, resource_type: str, recovery_key: str, operation_id: str) -> dict[str, Any] | None:
+        return recover_operation_authority(self._require_state(resource_type), recovery_key, operation_id)
 
     @staticmethod
     def _validate_relationships(registry: Mapping[str, Any]) -> None:

@@ -35,7 +35,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "full_hygiene_on_calendar": "Sun *-*-* 05:20:00 UTC",
     "full_hygiene_randomized_delay": "30min",
     "managed_backup_keep_days": 7,
-    "managed_backup_keep_latest": 3,
+    "managed_backup_keep_latest": 2,
 }
 
 _GLOBAL_TMP_PATTERNS = (
@@ -204,7 +204,7 @@ def _tmpfiles_config(base_dir: Path, policy: dict[str, Any]) -> str:
     base_tmp = (base_dir / "tmp").resolve()
     lines = [
         MANAGED_HEADER.rstrip("\n"),
-        f"d {_path_for_unit(base_tmp)} 0755 root root {policy['adaos_tmp_max_age']}",
+        f"e {_path_for_unit(base_tmp)} - - - {policy['adaos_tmp_max_age']}",
     ]
     for pattern in _GLOBAL_TMP_PATTERNS:
         lines.append(f"R /tmp/{pattern} - - - {policy['system_tmp_max_age']}")
@@ -218,6 +218,10 @@ def _logrotate_config(logs_dir: Path, policy: dict[str, Any]) -> str:
         [
             _path_for_unit((logs_dir / "*.log").resolve()),
             _path_for_unit((logs_dir / "*.jsonl").resolve()),
+            _path_for_unit((logs_dir / "core" / "*.log").resolve()),
+            _path_for_unit((logs_dir / "core" / "*.jsonl").resolve()),
+            _path_for_unit((logs_dir / "skills/*/*/*.log").resolve()),
+            _path_for_unit((logs_dir / "applications/*/*/*/*.log").resolve()),
         ]
     )
     return (

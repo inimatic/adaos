@@ -3101,6 +3101,28 @@ def test_semantic_v2_provider_candidate_compiles_through_public_sdk() -> None:
     )
 
 
+@pytest.mark.parametrize(("role", "field", "mapping", "normalization_kind"), [
+    ("editor", "surface", "editor.surface", "editor_surface_default"),
+    ("collection", "presentation", "collection.presentation", "view_presentation_for_role"),
+])
+def test_delegated_realization_uses_the_declared_rule_and_retains_its_provenance(role, field, mapping, normalization_kind):
+    from adaos.services.ui_component_contracts import semantic_realization_choices
+
+    brief, semantic = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(semantic)
+    view = next(item for item in candidate["views"] if item["role"] == role)
+    view[field] = None
+    compiled = prototype_sdk.compile_semantic_candidate(candidate, brief=brief)
+    rule = semantic_realization_choices()
+    default = rule["mappings"][mapping]["default"]
+    accepted_view = next(item for item in compiled["semantic_document"]["views"] if item["id"] == view["id"])
+    assert accepted_view[field] == default
+    normalization = next(row for row in compiled["normalizations"]
+                         if row["kind"] == normalization_kind and "contract_version" in row)
+    assert normalization["source_digest"] == rule["source_digest"]
+    assert normalization["to"] == default
+
+
 def test_generation_guidance_matches_capacity_and_executable_state_contract() -> None:
     from adaos.services.builder.semantic_prototype import semantic_prototype_generation_guidance, semantic_prototype_contract
     from adaos.services.builder.prototype_contracts import STATE_PROOF_RULES
@@ -4382,7 +4404,7 @@ def test_semantic_v2_candidate_normalizes_presentation_derived_from_role() -> No
     assert normalized_views[collection["id"]]["presentation"] == "list"
     assert "presentation" not in normalized_views[editor["id"]]
     assert [
-        item for item in result["normalizations"]
+        {key: item[key] for key in ("kind", "from", "to", "target")} for item in result["normalizations"]
         if item["kind"] == "view_presentation_for_role"
     ] == [
         {

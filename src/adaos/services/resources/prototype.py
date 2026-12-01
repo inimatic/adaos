@@ -13,6 +13,9 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.resources.storage import ResourceStorage
+from adaos.services.resources.operation_receipts import (
+    OperationIntent, operation_receipt, recover_operation_authority, retain_operation_receipt,
+)
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 
@@ -433,6 +436,7 @@ class PrototypeResourceService:
         expected_revision: Any = None,
         command_id: str | None = None,
         guard_draft: Mapping[str, Any] | None = None,
+        intent: OperationIntent | None = None,
     ) -> dict[str, Any]:
         from adaos.services.builder.prototype_runtime import PrototypeDataRuntime
 
@@ -457,6 +461,9 @@ class PrototypeResourceService:
                 from .prototype_publication_guard import assert_current_mutation
 
                 assert_current_mutation(state, self.state_dir or current_state_dir())
+                retained = operation_receipt(state, intent)
+                if retained is not None:
+                    return {**retained, "_replayed": True}
             # Normalize once, by the operation actually executed. An unrelated
             # wrapper must never be used as evidence for a different write.
             wrapper = {"create": "record", "update": "patch"}.get(operation_kind)
@@ -555,21 +562,35 @@ class PrototypeResourceService:
                 registry = {"resources": self._store().states(project_ref=state["project_ref"], ui_revision=state["webui_digest"])}
                 registry["resources"][resource_type] = state
                 self._validate_relationships(registry, state)
+            result = execution["result"]
+            outcome = {
+                "record": _clone(result) if isinstance(result, Mapping) else None,
+                "records": _clone(result) if isinstance(result, list) else None,
+                "record_id": _text(_record_id(result) if isinstance(result, Mapping) else identifier),
+                "deleted": operation_kind == "delete",
+                "generation": execution["generation"],
+                "prototype": {
+                    "project_ref": state["project_ref"],
+                    "change_id": state["change_id"],
+                    "revision": state["revision"],
+                    "webui_digest": state["webui_digest"],
+                },
+            }
+            if operation_kind in {"create", "update", "delete", "reset"}:
+                retain_operation_receipt(state, intent, outcome)
             self._store().put(resource_type, state)
-        result = execution["result"]
-        return {
-            "record": _clone(result) if isinstance(result, Mapping) else None,
-            "records": _clone(result) if isinstance(result, list) else None,
-            "record_id": _text(_record_id(result) if isinstance(result, Mapping) else identifier),
-            "deleted": operation_kind == "delete",
-            "generation": execution["generation"],
-            "prototype": {
-                "project_ref": state["project_ref"],
-                "change_id": state["change_id"],
-                "revision": state["revision"],
-                "webui_digest": state["webui_digest"],
-            },
-        }
+            return outcome
+
+    def observe_operation(self, resource_type: str, intent: OperationIntent) -> dict[str, Any] | None:
+        from .prototype_publication_guard import assert_current_mutation
+
+        state = self._require_state(resource_type)
+        assert_current_mutation(state, self.state_dir or current_state_dir())
+        return operation_receipt(state, intent)
+
+    def recover_operation(self, resource_type: str, recovery_key: str, operation_id: str) -> dict[str, Any] | None:
+        state = self._state(resource_type)
+        return recover_operation_authority(state, recovery_key, operation_id) if state else None
 
     @staticmethod
     def _validate_relationships(registry: Mapping[str, Any], changed: Mapping[str, Any]) -> None:

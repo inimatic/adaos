@@ -85,7 +85,7 @@ def decision_copy(ticket: Mapping[str, Any], request: Mapping[str, Any], *, loca
         question = "Builder has validated the build and needs permission to run its Trial before Beta."
         effect = "Permission applies to this build. Builder will continue the Trial. Refusing stops the transition to Beta."
         labels = {"approve": "Allow for this Trial", "refuse": "Refuse", "postpone": "Decide later"}
-    return {"title": heading, "request_text": "\n".join([question, *bullets, "", effect]), "labels": labels}
+    return {"title": heading, "subject": subject, "request_text": "\n".join([question, *bullets, "", effect]), "labels": labels}
 
 
 def _application_title(object_id: str) -> str:
@@ -106,7 +106,19 @@ def present(action: Mapping[str, Any], ticket: Mapping[str, Any], request: Mappi
          "label": copy["labels"].get(choice["id"], choice.get("label"))}
         for choice in action.get("allowed_actions") or []
     ]
-    return {**action, "title": copy["title"], "summary": "", "request_text": copy["request_text"], "allowed_actions": choices}
+    return {
+        **action,
+        "title": copy["title"],
+        "summary": "",
+        "request_text": copy["request_text"],
+        "allowed_actions": choices,
+        "process": {
+            "id": request["task_id"],
+            "title": copy["subject"],
+            "stage": "Разрешение на Trial" if str(locale).lower().startswith("ru") else "Trial permission",
+            "owner": "Builder",
+        },
+    }
 
 
 async def list_personal_actions(ctx: Any, *, principal: Mapping[str, Any], locale: str = "en") -> list[dict[str, Any]]:

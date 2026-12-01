@@ -4833,6 +4833,23 @@ class RouterService:
                 )
                 return
             interaction_meta = interaction.get("metadata") if isinstance(interaction.get("metadata"), Mapping) else {}
+            if interaction_meta.get("pending_action_kind") == "builder_semantic_option_set":
+                from adaos.services.builder.semantic_admission import SemanticAdmissionService
+                from adaos.services.builder.semantic_options import execute_response
+
+                try:
+                    await asyncio.to_thread(
+                        execute_response,
+                        SemanticAdmissionService.from_context(),
+                        str(interaction["interaction_id"]),
+                        str(response["response_id"]),
+                    )
+                except Exception:
+                    logging.getLogger("adaos.router").warning(
+                        "semantic option decision dispatch failed interaction_id=%s response_id=%s",
+                        interaction.get("interaction_id"), response.get("response_id"), exc_info=True,
+                    )
+                return
             if not _is_builder_interaction_response(interaction):
                 return
             response_meta = response.get("metadata") if isinstance(response.get("metadata"), Mapping) else {}

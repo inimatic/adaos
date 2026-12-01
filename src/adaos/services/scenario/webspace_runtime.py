@@ -8877,8 +8877,8 @@ def _scenario_switch_operations(
         write_meta=_webspace_runtime_async_write_meta,
         async_get_ydoc=async_get_ydoc,
         mutate_live_room=mutate_live_room,
-        prepare_scenario_runtime=lambda target, scenario: attach_scenario_runtime(
-            get_ctx(), target, scenario, home_navigation=home_navigation,
+        prepare_scenario_runtime=lambda target, scenario, *, workspace: attach_scenario_runtime(
+            get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
         ),
     )
 
@@ -8906,10 +8906,23 @@ async def switch_webspace_scenario(
     )
 
 
-async def go_home_webspace(webspace_id: str, *, wait_for_rebuild: bool = False) -> dict[str, Any]:
+async def go_home_webspace(
+    webspace_id: str,
+    *,
+    wait_for_rebuild: bool = False,
+    request_id: str | None = None,
+    request_source: str | None = None,
+) -> dict[str, Any]:
+    from uuid import uuid4
+
+    from adaos.services.yjs.projection_convergence import claim_navigation, navigation_is_current
+
     webspace_id = str(webspace_id or "").strip()
     if not webspace_id:
         raise ValueError("webspace_id is required")
+    request_id = str(request_id or "").strip() or f"nav:core:{uuid4().hex}"
+    if not claim_navigation(webspace_id, request_id):
+        raise RuntimeError("navigation_superseded")
     state = await describe_webspace_operational_state(webspace_id)
     scenario_id, scenario_resolution, preflight = await asyncio.to_thread(
         _preflight_validated_scenario,
@@ -8917,6 +8930,8 @@ async def go_home_webspace(webspace_id: str, *, wait_for_rebuild: bool = False) 
         source_mode=state.source_mode,
         resolution="manifest_home",
     )
+    if not navigation_is_current(webspace_id, request_id):
+        raise RuntimeError("navigation_superseded")
     if not scenario_id:
         return {
             "ok": False,
@@ -8934,9 +8949,11 @@ async def go_home_webspace(webspace_id: str, *, wait_for_rebuild: bool = False) 
         scenario_id,
         set_home=False,
         wait_for_rebuild=wait_for_rebuild,
+        request_id=request_id,
+        request_source=request_source,
         home_navigation=True,
     )
-    if bool(result.get("accepted")):
+    if bool(result.get("accepted")) and navigation_is_current(webspace_id, request_id):
         try:
             workspace_index.set_workspace_current_scenario_overlay(webspace_id, None)
             result["current_scenario_overlay_cleared"] = True
@@ -9157,7 +9174,12 @@ async def _on_webspace_go_home(evt: Dict[str, Any]) -> None:
     if not webspace_id:
         return
     wait_for_rebuild = bool(payload.get("wait_for_rebuild")) if "wait_for_rebuild" in payload else False
-    await go_home_webspace(webspace_id, wait_for_rebuild=wait_for_rebuild)
+    await go_home_webspace(
+        webspace_id,
+        wait_for_rebuild=wait_for_rebuild,
+        request_id=str(payload.get("navigation_id") or payload.get("request_id") or "").strip() or None,
+        request_source="events.desktop.webspace.go_home",
+    )
 
 
 async def prewarm_webspace_materialization_sources() -> dict[str, Any]:

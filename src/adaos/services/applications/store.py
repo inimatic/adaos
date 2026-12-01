@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import copy
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -73,6 +74,22 @@ def _read(path: Path) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise ApplicationStoreError(f"Application record {path.name} is not an object")
     return dict(payload)
+
+
+@lru_cache(maxsize=16)
+def _application_entrypoint_index(
+    definitions: tuple[tuple[Path, int, int, int], ...],
+) -> dict[str, tuple[str, ...]]:
+    entries: dict[str, set[str]] = {}
+    for path, _, _, _ in definitions:
+        application = Application.from_mapping(_read(path))
+        if path.parent.name != _key(application.application_id):
+            raise ApplicationStoreError("Application path identity mismatch")
+        for entrypoint in application.entrypoints:
+            ref = str(entrypoint.get("presentation_ref") or "")
+            if ref:
+                entries.setdefault(ref, set()).add(application.application_id)
+    return {ref: tuple(sorted(application_ids)) for ref, application_ids in entries.items()}
 
 
 def _write_derived_sequence_cache(path: Path, sequence: int) -> None:
@@ -196,6 +213,17 @@ class ApplicationStore:
 
     def list_applications(self) -> tuple[Application, ...]:
         return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
+
+    def application_ids_for_entrypoint(self, presentation_ref: str) -> tuple[str, ...]:
+        """Find candidate Applications from definitions, independently of live channels."""
+        definitions = []
+        for path in sorted((self.root / "definitions").glob("*/current.json")):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            definitions.append((path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+        return _application_entrypoint_index(tuple(definitions)).get(presentation_ref, ())
 
     def list_managed_applications(
         self, owner_application_id: str
@@ -1202,6 +1230,44 @@ class ApplicationStore:
         ):
             raise ApplicationStoreError("Trial access redemption path identity mismatch")
         return payload
+
+    def put_release_link_redemption(self, redemption_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        path = self.root / "trial_access_redemptions" / f"{_key(redemption_id)}.json"
+        record = {
+            **dict(payload),
+            "schema": "adaos.application.trial_access_redemption.v1",
+            "redemption_id": redemption_id,
+        }
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            if path.is_file():
+                existing = self.get_trial_redemption(redemption_id)
+                if existing != record:
+                    raise ApplicationStoreError("release-link redemption identity is already bound")
+                return existing
+            atomic_write_json(path, record)
+        return record
+
+    def get_release_link_stage(self, application_id: str, release_digest: str) -> str | None:
+        path = self.root / "release_link_stages" / _key(application_id) / f"{_key(release_digest)}.json"
+        if not path.is_file():
+            return None
+        record = _read(path)
+        if record.get("application_id") != application_id or record.get("release_digest") != release_digest:
+            raise ApplicationStoreError("release-link stage identity mismatch")
+        stage = record.get("stage")
+        return stage if stage in ("beta", "stable") else None
+
+    def record_release_link_stage(self, application_id: str, release_digest: str, stage: str) -> None:
+        if stage not in {"beta", "stable"}:
+            raise ApplicationStoreError("release-link stage is invalid")
+        path = self.root / "release_link_stages" / _key(application_id) / f"{_key(release_digest)}.json"
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            previous = self.get_release_link_stage(application_id, release_digest)
+            # An older invitation for identical bytes cannot undo Stable acceptance.
+            if previous != "stable" and stage != previous:
+                atomic_write_json(path, {
+                    "application_id": application_id, "release_digest": release_digest, "stage": stage,
+                })
 
     def put_snapshot_receipt(self, snapshot_ref: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         path = self.root / "snapshots" / f"{_key(snapshot_ref)}.json"

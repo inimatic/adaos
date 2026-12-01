@@ -145,6 +145,7 @@ def compile_presentations(document: Mapping, webui: dict, source_map: dict) -> N
                 "params": {
                     "operation_id": "update",
                     "record_id": "$event.id",
+                    "expected_revision": "$event.revision",
                     "payload": "$event.patch",
                 },
             })
@@ -183,7 +184,7 @@ def compile_presentations(document: Mapping, webui: dict, source_map: dict) -> N
                     widget["actions"].append({"on": "move", "type": "resourceOperation",
                         "target": widget["dataSource"]["resourceType"], "params": {
                         "operation_id": "update",
-                        "record_id": "$event.id", "payload": "$event.patch",
+                        "record_id": "$event.id", "expected_revision": "$event.revision", "payload": "$event.patch",
                     }})
             elif presentation == "chart":
                 widget.update(type="visual.metricChart", inputs={"pointsKey": "items", "xKey": group, "yKey": value,

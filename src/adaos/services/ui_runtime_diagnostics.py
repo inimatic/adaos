@@ -11,6 +11,7 @@ from typing import Any, Mapping
 import anyio
 
 from adaos.services.agent_context import get_ctx
+from adaos.services.skill.log_paths import active_skill_ui_log_path
 from adaos.services.yjs.doc import async_read_ydoc
 from adaos.services.yjs.scenario_projection import effective_branch
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id
@@ -361,12 +362,7 @@ def _append_records(records: list[tuple[str, dict[str, Any]]]) -> None:
 
 
 def _log_path_for_skill(skill_id: str) -> Path:
-    ctx = get_ctx()
-    paths = ctx.paths
-    fn = getattr(paths, "skill_ui_diagnostics_log_path", None)
-    if callable(fn):
-        return Path(fn(skill_id))
-    return Path(paths.logs_dir()) / f"service.{_safe_log_token(skill_id)}.ui_runtime.log"
+    return active_skill_ui_log_path(get_ctx(), skill_id)
 
 
 def _sanitize_details(value: Any) -> dict[str, Any]:

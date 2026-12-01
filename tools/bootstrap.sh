@@ -799,7 +799,7 @@ if [[ "${DEV_MODE:-0}" == "1" ]]; then
 fi
 if [[ "$BUILD_VENDORED_Y_PY" == "1" ]]; then
   command -v cargo >/dev/null 2>&1 || fail "Rust/Cargo >=1.72 is required with --build-vendored-y-py. Install Rust with rustup."
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.adaos/build/y-py-target}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/vendor/y-py/target}"
   python -m pip install -e .[dev] || fail "pip install -e .[dev] failed"
   python -m pip install --force-reinstall --no-deps ./vendor/y-py || fail "vendored y-py install failed"
 else

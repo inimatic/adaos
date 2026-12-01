@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import logging
+from collections import OrderedDict
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ _DIRECT_HANDLER_REDIRECT_TOTAL = 0
 _RECENT_DIRECT_HANDLER_REDIRECTS: list[dict[str, object]] = []
 _JSON_APPEND_LOCKS_GUARD = threading.RLock()
 _JSON_APPEND_LOCKS: dict[str, threading.RLock] = {}
+_MAX_OPEN_SKILL_LOG_HANDLERS = 128
 
 _DEFAULT_TRANSPORT_HIDE_LEVELS: dict[str, int] = {
     "aiortc": logging.WARNING,
@@ -574,7 +576,7 @@ class SkillContextLogRouter(logging.Handler):
         self._paths = paths
         self._max_bytes = max_bytes
         self._backup_count = backup_count
-        self._handlers: dict[Path, RotatingFileHandler] = {}
+        self._handlers: OrderedDict[Path, RotatingFileHandler] = OrderedDict()
         self.setFormatter(JsonFormatter())
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -615,6 +617,7 @@ class SkillContextLogRouter(logging.Handler):
         resolved = path.resolve()
         handler = self._handlers.get(resolved)
         if handler is not None:
+            self._handlers.move_to_end(resolved)
             return handler
         resolved.parent.mkdir(parents=True, exist_ok=True)
         handler = TolerantRotatingFileHandler(
@@ -626,6 +629,8 @@ class SkillContextLogRouter(logging.Handler):
         handler.setLevel(self.level)
         handler.setFormatter(self.formatter or JsonFormatter())
         self._handlers[resolved] = handler
+        if len(self._handlers) > _MAX_OPEN_SKILL_LOG_HANDLERS:
+            self._handlers.popitem(last=False)[1].close()
         return handler
 
 
@@ -894,7 +899,7 @@ def setup_logging(paths: PathProvider, level: str = "INFO") -> logging.Logger:
       - файл {logs_dir}/adaos.log (ротация)
     JSON формат, чтобы легко парсить.
     """
-    logs_dir = Path(paths.logs_dir())
+    logs_dir = Path(paths.logs_dir()) / "core"
     logs_dir.mkdir(parents=True, exist_ok=True)
     logfile = logs_dir / "adaos.log"
 

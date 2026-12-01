@@ -127,6 +127,27 @@ def prepare_proposal(*, project_ref: str, admission_id: str, proposal: Mapping[s
     return SemanticAdmissionService.from_context().prepare(project_ref=project_ref, admission_id=admission_id, proposal=proposal)
 
 
+def present_options(*, project_ref: str, admission_id: str, proposals, conversation_id: str,
+                    principal_scope, webspace_id: str, locale: str = "en", channel_id: str = "builder",
+                    route_id: str = "dialog", channel_metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Freeze admitted alternatives and present the exact decision to the bound authors."""
+    from adaos.sdk import chat
+    from adaos.services.builder.semantic_admission import SemanticAdmissionService
+    from adaos.services.builder.semantic_options import OWNER, present_options as bind
+
+    result = bind(
+        SemanticAdmissionService.from_context(), project_ref=project_ref, admission_id=admission_id,
+        proposals=proposals, conversation_id=conversation_id, principal_scope=principal_scope, locale=locale,
+        webspace_id=webspace_id,
+    )
+    presentation = chat.present(
+        result["interaction"], conversation_id=conversation_id, owner=OWNER, webspace_id=webspace_id,
+        channel_id=channel_id, route_id=route_id, meta=channel_metadata,
+        request_id=result["option_set"]["option_set_id"],
+    )
+    return {**result, "delivery": presentation}
+
+
 def propose(*, project_ref: str, admission_id: str, model: str, reasoning_effort='high',
             max_tokens=32768, timeout_s=300, output_mode='bounded_ops',
             ai_resource_ref: str | None = None, subscription_output_policy: str | None = None,
@@ -173,5 +194,6 @@ def proposal_observation(*, project_ref: str, admission_id: str) -> dict[str, An
 
 __all__ = ["apply", "replay", "project_graph", "validate_graph", "graph_dependencies", "graph_diff",
            "verify_source", "recognizes_label_request", "prepare_label_request",
-           "recognizes_request", "prepare_request", "inspect", "record_turn_timing", "admit", "prepare_proposal", "propose", "proposal_observation",
+           "recognizes_request", "prepare_request", "inspect", "record_turn_timing", "admit", "prepare_proposal",
+           "present_options", "propose", "proposal_observation",
            "patch_contract", "describe_patch_target", "validate_patch", "validate_tool_arguments"]

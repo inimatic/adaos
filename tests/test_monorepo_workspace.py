@@ -385,6 +385,22 @@ def test_sparse_set_preserves_dirty_files_inside_requested_scope(monkeypatch, mo
     assert not _git_status_clean(paths.workspace_dir())
 
 
+def test_install_preserves_sparse_workspace_ignore_rules(monkeypatch, monorepo, paths):
+    monkeypatch.setenv("ADAOS_TESTING", "0")
+    (monorepo / ".gitignore").write_text("/skills/.runtime/\n/.adaos/\n", encoding="utf-8")
+    (monorepo / "skills" / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _run_git(["add", ".gitignore", "skills/.gitignore"], cwd=monorepo)
+    _run_git(["commit", "-m", "Add workspace ignore rules"], cwd=monorepo)
+
+    _make_skill_repo(paths, monorepo).install("weather_skill")
+
+    workspace = paths.workspace_dir()
+    assert (workspace / ".gitignore").is_file()
+    assert (workspace / "skills" / ".gitignore").is_file()
+    assert _run_git(["check-ignore", "skills/.runtime/weather_skill/active"], cwd=workspace)
+    assert _run_git(["check-ignore", ".adaos/workspace.lock.json"], cwd=workspace)
+
+
 def test_sparse_set_restores_staged_deletion_only_workspace_in_prod(monkeypatch, tmp_path):
     monkeypatch.setenv("ENV_TYPE", "prod")
     root = tmp_path / ".adaos" / "workspace"

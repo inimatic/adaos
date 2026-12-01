@@ -15,6 +15,7 @@
     "subject": { "type": "object", "additionalProperties": true },
     "delegation": { "type": "object", "additionalProperties": true },
     "idempotency_key": { "type": "string" },
+    "resume_ref": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
     "expected_revision": {
       "oneOf": [
         { "type": "integer" },

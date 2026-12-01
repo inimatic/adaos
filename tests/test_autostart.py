@@ -10,6 +10,13 @@ from adaos.apps.autostart_runner import _slot_launch_spec
 from adaos.services.autostart import default_spec, disable, enable, status
 
 
+@pytest.fixture(autouse=True)
+def _local_cli_shim(monkeypatch, tmp_path: Path) -> None:
+    from adaos.services import autostart
+
+    monkeypatch.setattr(autostart, "_linux_cli_shim_path", lambda: tmp_path / "bin" / "adaos")
+
+
 @pytest.mark.parametrize(
     "argv,managed,child,same_base,expected",
     [
@@ -154,6 +161,29 @@ def test_windows_wrapper_keeps_managed_supervisor_restartable(tmp_path: Path) ->
     assert "$env:ADAOS_AUTOSTART_SELF_RESTART = '1'" in text
     assert "while ($true)" in text
     assert "Start-Sleep -Seconds 2" in text
+
+
+def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -> None:
+    from adaos.services import autostart
+
+    calls = []
+    monkeypatch.setattr(autostart, "_is_windows", lambda: True)
+    monkeypatch.setattr(autostart, "_is_linux", lambda: False)
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autostart, "_configure_windows_task_reliability", lambda name: {})
+    monkeypatch.setattr(autostart, "_run", lambda cmd: calls.append(cmd) or SimpleNamespace(returncode=0))
+    ctx = _FakeCtx(tmp_path)
+
+    result = enable(ctx, default_spec(ctx, host="127.0.0.1", port=8779, token="test-token"))
+
+    wrapper = tmp_path / "runtime" / "autostart" / "adaos-autostart.ps1"
+    assert wrapper.is_file()
+    assert result["wrapper"] == str(wrapper)
+    assert f'-File "{wrapper}"' in calls[0][calls[0].index("/TR") + 1]
+    assert not (tmp_path / "bin").exists()
+    process = _FakeProc(100, cmdline=["powershell.exe", "-File", str(wrapper)])
+    legacy_wrapper = tmp_path / "bin" / "adaos-autostart.ps1"
+    assert autostart._autostart_process_match_reason(process, base_dir=tmp_path, wrapper=legacy_wrapper) == "wrapper"
 
 
 def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeypatch) -> None:
@@ -580,6 +610,7 @@ def test_linux_status_without_user_bus_uses_service_file(monkeypatch, tmp_path: 
     monkeypatch.setattr(autostart, "_is_windows", lambda: False)
     monkeypatch.setattr(autostart, "_is_macos", lambda: False)
     monkeypatch.setattr(autostart, "_is_linux", lambda: True)
+    monkeypatch.setattr(autostart, "_linux_is_root", lambda: False)
     monkeypatch.setattr(autostart, "_home", lambda: tmp_path)
     monkeypatch.setattr(autostart, "shutil_which", lambda cmd: "/bin/systemctl" if cmd == "systemctl" else None)
     monkeypatch.setattr(autostart, "_linux_user_bus_path", lambda: None)
@@ -988,6 +1019,7 @@ def test_linux_enable_system_can_create_user(monkeypatch, tmp_path: Path) -> Non
     monkeypatch.setattr(autostart, "_linux_has_systemd_pid1", lambda: True)
     monkeypatch.setattr(autostart, "_linux_is_root", lambda: True)
     monkeypatch.setattr(autostart, "_linux_service_path_system", lambda: (tmp_path / "etc" / "systemd" / "system" / "adaos.service").resolve())
+    monkeypatch.setattr(autostart, "_linux_paths_safe_for_run_as", lambda *args, **kwargs: (True, ""))
 
     created: list[str] = []
     monkeypatch.setattr(autostart, "_linux_user_exists", lambda u: False)

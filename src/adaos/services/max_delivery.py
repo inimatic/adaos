@@ -88,6 +88,9 @@ def complete(receipt: Mapping[str, Any]) -> None:
         if receipt['delivered'] and (len(receipt['external_message_ids']) != len(request['messages'])
                                      or not all(receipt['external_message_ids'])):
             raise ValueError('MAX delivery needs exact message proof')
+        edit = (request.get('options') or {}).get('edit_message_id')
+        if edit and request.get('notification_guard') and receipt['delivered'] and receipt['external_message_ids'] != [edit]:
+            raise ValueError('MAX edit receipt does not match the delivered copy')
         if row['status'] == 'delivered':
             receipt = json.loads(row['receipt_json'])  # late failure cannot undo positive proof
         status = 'delivered' if receipt['delivered'] else ('needs_review' if receipt['error'] == 'max_outcome_unknown' else 'failed')
@@ -135,8 +138,8 @@ def dispatch_once(client: Any) -> bool:
         if time.time() - row['claimed_at'] > 86400:
             _local_failure(row, 'max_outcome_unknown')
             return True
+        request = json.loads(row['request_json'])
         if row['status'] == 'pending':
-            request = json.loads(row['request_json'])
             if request.get('notification_guard'):
                 from adaos.services.notifications.relay import authorize_attempt, require_root_guard
                 proof = authorize_attempt(row['durable_attempt_id'])
@@ -174,13 +177,21 @@ def dispatch_once(client: Any) -> bool:
                 raise ValueError('MAX invalid receipt query response')
             if response.get('found') is True:
                 complete(response['receipt'])
+            elif (response.get('found') is False and response.get('receipt') is None
+                  and request.get('notification_guard') and (request.get('options') or {}).get('edit_message_id')):
+                # The exact edit can be admitted again if Root lost its queue.
+                # Dispatch rechecks the original binding and reuses the operation key.
+                with get_ctx().sql.connect() as con:
+                    con.execute("UPDATE max_outbound_attempts SET status='pending' WHERE attempt_id=? AND status='accepted'",
+                                (row['attempt_id'],))
+                    con.commit()
     except RootHttpError as exc:
         if row['status'] == 'pending' and exc.status_code in {400, 401, 403, 410, 422}:
             _local_failure(row, 'max_rejected_' + str(exc.status_code))
     except Exception:
         # Only the same Root operation may be resubmitted. Root retains both its
         # request digest and provider reservation; a network timeout cannot turn
-        # into another provider send. Accepted requests are queried, never resent.
+        # into another provider send.
         LOG.debug('MAX delivery awaiting exact Root proof', exc_info=True)
     return True
 
@@ -236,12 +247,19 @@ class MaxAdapter:
         from adaos.services import conversation_store
         from adaos.services.trial_permission_notifications import messenger_buttons
         ctx = get_ctx()
-        source = conversation_store.get_message(envelope['payload'].get('data', {}).get('message_id', '')) or {}
+        data = envelope['payload']['data']
+        source_id = data.get('message_id')
+        source = conversation_store.get_message(source_id or '') or {}
+        update = data.get('message_update')
+        options = {'edit_message_id': update['external_message_id']} if update else None
+        messages = messages_for({'text': envelope['payload']['text'],
+                                 'actions': messenger_buttons(envelope) or source.get('actions', [])})
+        if update and (not data.get('relay_guard') or len(messages) != 1 or 'keyboard' in messages[0]):
+            raise ValueError('interactive message update needs one guarded edit')
         item = queue(operation_key='max-envelope:' + attempt['idempotency_key'], target=route['destination_ref'],
-                     messages=messages_for({'text': envelope['payload']['text'],
-                                            'actions': messenger_buttons(envelope) or source.get('actions', [])}),
-                     durable_attempt_id=attempt['attempt_id'], source_message_id=envelope['payload'].get('data', {}).get('message_id'),
-                     notification_guard=envelope['payload'].get('data', {}).get('relay_guard'))
+                     messages=messages,
+                     options=options, durable_attempt_id=attempt['attempt_id'], source_message_id=source_id,
+                     notification_guard=data.get('relay_guard'))
         with ctx.sql.connect() as con:
             changed = con.execute("UPDATE conversation_output_intents SET transport_attempt_id=? WHERE attempt_id=? AND status='leased' AND lease_token=? AND lease_until>?",
                                   (item['attempt_id'], attempt['attempt_id'], attempt['_output_lease_token'], time.time()))

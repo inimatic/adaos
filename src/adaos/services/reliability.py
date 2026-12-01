@@ -5239,11 +5239,7 @@ def sidecar_runtime_snapshot(
             diag_cache = dict(raw_diag_cache) if isinstance(raw_diag_cache, dict) else {}
         cached_record = diag_cache.get("record")
         record = dict(cached_record) if isinstance(cached_record, dict) else None
-        diag_path_text = str(
-            diag_cache.get("path")
-            or os.getenv("ADAOS_REALTIME_DIAG_FILE", ".adaos/diagnostics/realtime_sidecar.jsonl")
-            or ".adaos/diagnostics/realtime_sidecar.jsonl"
-        )
+        diag_path_text = str(diag_cache.get("path") or realtime_sidecar_diag_path())
     else:
         diag_path = realtime_sidecar_diag_path()
         record = _read_last_jsonl_record(diag_path)

@@ -400,6 +400,7 @@
         "input_schema": "webui.v1.schema.json#/$defs/taskProgressInputs",
         "data_schema": "ui.task_progress.v1.schema.json",
         "data": "Bind a read-only datasource returning a TaskProgress record; inputs.taskKey optionally selects its path. Status, stages and progress come from the provider. Progress is optional; do not fabricate a timed percentage.",
+        "collection": "Set inputs.collection=true for a subscribed feed returning {items:[{task,next_action}]}. Each task keeps its own id, stage and revision. Present recovery from the exact entry's authorized action.",
         "cancel": "Declare on=cancel; event carries run_id and revision. The button appears only when provider can_cancel=true and the task is active. A successful command requests cancellation; only an authoritative terminal state confirms completion. The renderer never continues jobs, approves permissions or starts paid calls.",
         "ownership": "Server owns durable execution. Reload and remount only read. Keep selected historical artifact separate from active task."
       },

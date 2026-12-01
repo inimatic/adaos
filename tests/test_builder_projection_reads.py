@@ -66,8 +66,8 @@ def test_addressed_projection_uses_compact_snapshot_without_hydrating_task_artif
     assert BuilderAutomationService.projection(service, object_type='scenario', object_id='example') == cached
 
 
-@pytest.mark.parametrize("legacy_cache", [False, True])
-def test_trial_permission_wait_is_actionable_in_the_authoring_workbench(tmp_path, monkeypatch, legacy_cache):
+@pytest.mark.parametrize("cache_kind", ["current", "legacy", "interrupted_gate"])
+def test_trial_permission_wait_is_actionable_in_the_authoring_workbench(tmp_path, monkeypatch, cache_kind):
     service = BuilderAutomationService(tmp_path, tmp_path, tmp_path / "skills", tmp_path / "scenarios")
     tickets = DevelopmentTicketService(state_dir=tmp_path)
     digest = "sha256:" + "a" * 64
@@ -88,9 +88,12 @@ def test_trial_permission_wait_is_actionable_in_the_authoring_workbench(tmp_path
             "ticket_id": ticket_id, "requires_user_decision": True,
         }},
     }
+    if cache_kind == "interrupted_gate":
+        session["last_failure"]["stage"] = "trial_projection"
+        session.pop("completion_readiness")
     service._save_session(session, emit_projection=False)
     cache_path = service._compact_status_path("scenario", "example")
-    if legacy_cache:
+    if cache_kind == "legacy":
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
         cached["session"].pop("publication_permission_ticket_id")
         cache_path.write_text(json.dumps(cached), encoding="utf-8")

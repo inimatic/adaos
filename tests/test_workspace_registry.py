@@ -1142,6 +1142,8 @@ def test_archive_registry_metadata_refreshes_root_indexes(
     monkeypatch.setenv(
         "ADAOS_WORKSPACE_REGISTRY_REPO", "https://github.com/example/registry.git"
     )
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    monkeypatch.delenv("SRC_BRANCH", raising=False)
     monkeypatch.setenv("ADAOS_WORKSPACE_REGISTRY_BRANCH", "stable")
     monkeypatch.setattr(
         "adaos.services.git.archive.extract_github_zip_subpaths", _extract
@@ -1263,6 +1265,9 @@ def test_sparse_sync_keeps_runtime_scenarios_and_materializes_required_skills(tm
     assert result["patterns"] == [
         "registry.json",
         "semantic",
+        "/.gitignore",
+        "/skills/.gitignore",
+        "/scenarios/.gitignore",
         "skills/media_center_skill",
         "skills/mediaserver",
         "skills/voice_chat_skill",
@@ -1301,7 +1306,7 @@ def test_production_workspace_sync_aligns_configured_registry_branch_before_read
             return {
                 "remote": remote,
                 "branch": branch,
-                "local_branch": "adaos/runtime-origin-stable",
+                "local_branch": "adaos/runtime-origin-dev2027",
                 "revision": "release-revision",
             }
 
@@ -1334,6 +1339,10 @@ def test_production_workspace_sync_aligns_configured_registry_branch_before_read
     )
     monkeypatch.setenv("ENV_TYPE", "prod")
     monkeypatch.delenv("ADAOS_WORKSPACE_REGISTRY_BRANCH", raising=False)
+    monkeypatch.setattr(
+        "adaos.services.source_policy.source_policy",
+        lambda _config: {"confirmed": True, "branch": "dev2027"},
+    )
     monkeypatch.setattr(workspace_sync_module, "SparseWorkspace", _Sparse)
     monkeypatch.setattr(workspace_sync_module, "runtime_required_scenario_refs", lambda: [])
     monkeypatch.setattr(workspace_sync_module, "selected_runtime_skill_names", lambda _ctx: [])
@@ -1356,7 +1365,7 @@ def test_production_workspace_sync_aligns_configured_registry_branch_before_read
 
     assert result["ok"] is True
     assert result["source_alignment"]["revision"] == "release-revision"
-    assert git.alignments == [(str(workspace), "origin", "stable", None)]
+    assert git.alignments == [(str(workspace), "origin", "dev2027", None)]
 
 
 def test_workspace_sync_releases_materialization_lock_before_auto_update(

@@ -9,6 +9,8 @@ import copy
 import json
 
 from adaos.services.builder_context import canonical, digest
+from adaos.services.ui_component_contracts import semantic_realization_choices
+from adaos.services.webui_interaction import webui_interaction_policy
 
 PROFILE = 'semantic-input-v1'
 CAPABILITY_SCOPE = {
@@ -89,6 +91,14 @@ def authoring_contract():
             'them open. Prefer the simplest design satisfying the requested workflow; multiple designs can be valid. '
             'Do not replace explicit source facts with a plausible alternative. A missing external integration '
             'is not a locally implemented effect: preserve its requirement and disclose the supported deferred behavior.',
+        'interaction': {
+            'platform_policy': webui_interaction_policy()['source_digest'],
+            'realization_choices': semantic_realization_choices(),
+            'instruction': 'Preserve the accepted workflow and effects. Delegate equivalent defaults to the compiler. '
+                'When an open choice changes observable obligations, explain the difference and ask for acceptance. '
+                'Describe unsupported obligations as capability gaps. The runtime owns loading, request identity, '
+                'reconnection and outcome observation.',
+        },
         'references': owner_reference_contract(),
         'display_assertions': display_assertion_contract(),
         'representative_state_evaluation': STATE_EVALUATION_POLICY,

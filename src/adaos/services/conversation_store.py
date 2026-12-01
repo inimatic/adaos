@@ -2758,6 +2758,31 @@ def get_interaction(interaction_id: str) -> dict[str, Any] | None:
     return _json_load(row["payload_json"], {}) if row else None
 
 
+def is_conversation_action_menu(interaction: Mapping[str, Any]) -> bool:
+    """Recognize the explicit role and still-readable menus from older producers."""
+    if not isinstance(interaction, Mapping):
+        return False
+    metadata = interaction.get("metadata") or {}
+    if not isinstance(metadata, Mapping):
+        return False
+    role = metadata.get("interaction_role")
+    if role is not None:
+        return role == "action_menu"
+    owner = interaction.get("owner")
+    spec = interaction.get("input_spec")
+    no_required_input = isinstance(spec, Mapping) and spec.get("required_fields") == []
+    if not no_required_input or metadata.get("continuation") is not None:
+        return False
+    kind = metadata.get("pending_action_kind")
+    if owner == "skill:conversational_workflow_lab_skill":
+        return (metadata.get("workflow_type") == "conversational_lab.request"
+                and not kind and not interaction.get("expires_at") and not interaction.get("task_ref"))
+    return (owner == "skill:builder_skill" and metadata.get("domain") == "builder"
+            and kind in (None, "", "builder.change")
+            and (isinstance(metadata.get("surface_commands"), Mapping)
+                 or metadata.get("interaction_kind") in ("project_selection", "builder_context_selection")))
+
+
 def list_interactions(
     *,
     conversation_id: str | None = None,
@@ -2801,20 +2826,9 @@ def list_interactions(
     if projection_view is not None:
         if projection_view not in {"all", "active", "history"}:
             raise ValueError("unsupported interaction projection view")
-        # Optional action menus remain available in their conversation. They
-        # are not obligations waiting for a human decision. Older Builder menus
-        # have a precise surface_commands contract instead of the new role tag.
-        action_menu = """(json_extract(payload_json,'$.metadata.interaction_role')='action_menu'
-            OR (json_type(payload_json,'$.metadata.interaction_role') IS NULL
-                AND owner='skill:builder_skill'
-                AND json_extract(payload_json,'$.metadata.domain')='builder'
-                AND (json_type(payload_json,'$.metadata.surface_commands')='object'
-                    OR json_extract(payload_json,'$.metadata.interaction_kind')
-                        IN ('project_selection','builder_context_selection'))
-                AND json_array_length(payload_json,'$.input_spec.required_fields')=0
-                AND json_type(payload_json,'$.metadata.continuation') IS NULL
-                AND COALESCE(json_extract(payload_json,'$.metadata.pending_action_kind'),'') IN ('','builder.change')))"""
-        clauses.append(f"NOT COALESCE({action_menu},0)")
+        # Filter menus with the same predicate as the exact PA lookup, before
+        # applying the bounded page limit.
+        clauses.append("NOT adaos_conversation_action_menu(payload_json)")
         # Partition before the bounded query: a large historical archive must
         # not overflow the active-obligation snapshot or trigger hydration.
         # Decision status alone is insufficient: accepted interactions can
@@ -2834,6 +2848,10 @@ def list_interactions(
     params.append(max(1, min(int(limit), 1000)))
     with _sql().connect() as con:  # type: ignore[union-attr]
         con.row_factory = sqlite3.Row
+        if projection_view is not None:
+            con.create_function("adaos_conversation_action_menu", 1,
+                                lambda payload: is_conversation_action_menu(_json_load(payload, {})),
+                                deterministic=True)
         order = "expires_at ASC, updated_at ASC" if due_before else "updated_at DESC"
         rows = con.execute(
             f"SELECT payload_json FROM conversation_interactions {where} ORDER BY {order} LIMIT ?",
@@ -3310,6 +3328,7 @@ def latest_interaction_presentation(
     interaction_id: str,
     *,
     profile_id: str | None = None,
+    transport: str | None = None,
 ) -> dict[str, Any] | None:
     if not ensure_schema():
         return None
@@ -3318,6 +3337,9 @@ def latest_interaction_presentation(
     if str(profile_id or "").strip():
         clause += " AND profile_id=?"
         params.append(str(profile_id).strip())
+    if transport:
+        clause += " AND json_extract(payload_json, '$.metadata.transport')=?"
+        params.append(str(transport).strip().lower())
     with _sql().connect() as con:  # type: ignore[union-attr]
         con.row_factory = sqlite3.Row
         row = con.execute(
@@ -3673,6 +3695,7 @@ def get_interaction_dispatch(
 def list_interaction_dispatches(
     *,
     statuses: Sequence[str] = (),
+    executor: str | None = None,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
     """Return a bounded dispatch work set for deterministic reconciliation."""
@@ -3685,12 +3708,16 @@ def list_interaction_dispatches(
     if len(selected_statuses) > 16:
         raise ValueError("interaction dispatch status filter is too broad")
     safe_limit = max(1, min(int(limit or 200), 1000))
-    where = ""
+    clauses: list[str] = []
     params: list[Any] = []
     if selected_statuses:
         placeholders = ",".join("?" for _ in selected_statuses)
-        where = f"WHERE status IN ({placeholders})"
+        clauses.append(f"status IN ({placeholders})")
         params.extend(selected_statuses)
+    if executor:
+        clauses.append("json_extract(payload_json, '$.command.semantics.executor')=?")
+        params.append(executor)
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(safe_limit)
     with _sql().connect() as con:  # type: ignore[union-attr]
         con.row_factory = sqlite3.Row
@@ -3761,7 +3788,16 @@ def claim_interaction_dispatch(
                     "sha256:"
                 )
             )
-            if not governed_workflow_replay and not artifact_update_replay:
+            semantic_option_replay = (
+                contract == "adaos.builder.semantic_option_set.replay.v1"
+                and semantics.get("executor") == "builder.semantic_options"
+                and (
+                    (command.get("command") == "builder.semantic.option.accept"
+                     and str((semantics.get("effect_ref") or {}).get("digest") or "").startswith("sha256:"))
+                    or (command.get("command") == "builder.semantic.option.refine" and command.get("value") == "refine")
+                )
+            )
+            if not (governed_workflow_replay or artifact_update_replay or semantic_option_replay):
                 con.rollback()
                 raise ValueError(
                     "expired interaction dispatch lease requires an admitted reconciliation contract"

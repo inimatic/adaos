@@ -354,7 +354,7 @@ if ($BuildVendoredYPy) {
         exit 1
     }
     if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-        $env:CARGO_TARGET_DIR = Join-Path $PWD ".adaos\build\y-py-target"
+        $env:CARGO_TARGET_DIR = Join-Path $PWD "vendor\y-py\target"
     }
     .\.venv\Scripts\python.exe -m pip install -e .[dev]
     if ($LASTEXITCODE -ne 0) { Write-Host "pip install -e . failed." -ForegroundColor Red; exit 1 }

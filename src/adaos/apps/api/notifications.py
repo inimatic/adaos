@@ -121,6 +121,24 @@ class EndpointBody(StrictBody):
     status: Literal["active", "paused", "revoked"]
     expected_revision: int = Field(ge=1)
 
+class PendingActionChoice(StrictBody):
+    mode: Literal["off", "center_only", "digest", "immediate"]
+    endpoint_ids: list[str] = Field(max_length=20)
+
+
+class PendingActionChannelsBody(StrictBody):
+    application_id: str | None = Field(default=None, min_length=1, max_length=240)
+    expected_revision: int = Field(ge=0)
+    choice: PendingActionChoice | None
+
+
+class PendingActionDeliveryBody(StrictBody):
+    action_id: str = Field(min_length=1, max_length=240)
+    canonical: bool
+    endpoint_id: str = Field(min_length=1, max_length=240)
+    expected_revision: int = Field(ge=1)
+    locale: str | None = Field(default=None, pattern=r"^[a-z]{2}(-[A-Za-z]{2})?$")
+
 
 class DeviceBody(StrictBody):
     kind: Literal["browser", "native"] = "browser"
@@ -191,6 +209,50 @@ def endpoints(request: Request, response: Response, discover: bool = False):
     _private(response)
     service = EndpointService()
     return {"items": service.discover_messengers(user, subnet) if discover else service.list(user, subnet)}
+
+
+def _pending_action_channels(request, response, *, write=False):
+    from adaos.services.notifications.pending_actions import PendingActionChannels
+
+    user, subnet = _scope(request, write=write)
+    _private(response)
+    return PendingActionChannels(user, subnet)
+
+
+@router.get("/pending-action-channels")
+@_errors
+def read_pending_action_channels(
+    request: Request, response: Response,
+    application_id: str | None = Query(None, min_length=1, max_length=240), discover: bool = False,
+):
+    return _pending_action_channels(request, response).settings(application_id, discover=discover)
+
+
+@router.patch("/pending-action-channels")
+@_errors
+def write_pending_action_channels(body: PendingActionChannelsBody, request: Request, response: Response):
+    return _pending_action_channels(request, response, write=True).write(
+        body.application_id, body.choice.model_dump() if body.choice else None,
+        expected_revision=body.expected_revision,
+    )
+
+
+@router.get("/pending-action-channels/delivery")
+@_errors
+def read_pending_action_delivery(
+    request: Request, response: Response, action_id: str = Query(min_length=1, max_length=240),
+    canonical: bool = False, discover: bool = False,
+):
+    return _pending_action_channels(request, response).delivery(action_id, canonical=canonical, discover=discover)
+
+
+@router.post("/pending-action-channels/delivery")
+@_errors
+def send_pending_action_delivery(body: PendingActionDeliveryBody, request: Request, response: Response):
+    return _pending_action_channels(request, response, write=True).send(
+        body.action_id, canonical=body.canonical, endpoint_id=body.endpoint_id, expected_revision=body.expected_revision,
+        locale=body.locale,
+    )
 
 
 @router.get("/export")

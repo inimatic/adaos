@@ -1351,6 +1351,39 @@ class RootHttpClient:
             )
         return response
 
+    def issue_application_release_link(
+        self, link_id: str, *, recipient_ref: str, expires_at: str,
+        archive: bytes, archive_digest: str, token_hash: str, verify=None, cert=None,
+    ) -> dict[str, Any]:
+        return dict(self._request(
+            "PUT", f"/v1/artifacts/private-release-links/{quote(link_id, safe='')}",
+            data=archive, headers={
+                "Content-Type": "application/zip",
+                "X-AdaOS-Release-Link-Recipient": recipient_ref,
+                "X-AdaOS-Release-Link-Expires": expires_at,
+                "X-AdaOS-Release-Link-Archive": archive_digest,
+                "X-AdaOS-Release-Link-Token-Hash": token_hash,
+            }, verify=verify, cert=self.cert if cert is None else cert, timeout=120.0,
+        ))
+
+    def redeem_application_release_link(
+        self, link_id: str, *, publisher_ref: str, token: str, redemption_id: str, verify=None, cert=None,
+    ) -> bytes:
+        result = self._request(
+            "POST", f"/v1/artifacts/private-release-links/{quote(link_id, safe='')}/redeem",
+            json={"publisher_ref": publisher_ref, "token": token, "redemption_id": redemption_id},
+            verify=verify, cert=self.cert if cert is None else cert, timeout=120.0, response_bytes=True,
+        )
+        if not isinstance(result, bytes):
+            raise RootHttpError("private release link returned no archive", status_code=502)
+        return result
+
+    def revoke_application_release_link(self, link_id: str, *, verify=None, cert=None) -> dict[str, Any]:
+        return dict(self._request(
+            "POST", f"/v1/artifacts/private-release-links/{quote(link_id, safe='')}/revoke",
+            json={}, verify=verify, cert=self.cert if cert is None else cert,
+        ))
+
     def put_artifact_attestation(
         self,
         *,
