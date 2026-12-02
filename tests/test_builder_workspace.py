@@ -1263,7 +1263,16 @@ def test_builder_api_preflights_and_validates_preserved_candidate() -> None:
         "object_id": "demo_metrics_skill",
         "source_task_id": "task.iteration-12",
     }
-    assert calls == [("preflight", expected), ("validate", expected)]
+    assert calls == [("preflight", expected), ("validate", {**expected, "validation_timeout_seconds": None})]
+
+    url = "/api/builder/automation/preserved-candidate/validate"
+    response = client.post(url, json={**payload, "validation_timeout_seconds": 240})
+    assert response.status_code == 200
+    assert calls[-1] == ("validate", {**expected, "validation_timeout_seconds": 240})
+    for invalid_timeout in (0, 901, 1.5, True):
+        response = client.post(url, json={**payload, "validation_timeout_seconds": invalid_timeout})
+        assert response.status_code == 422
+    assert len(calls) == 3
 
 
 def test_builder_api_forwards_automation_budget_and_mcp_profile() -> None:

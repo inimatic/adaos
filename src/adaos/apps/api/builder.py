@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import ClientDisconnect
 
 from adaos.apps.api.auth import require_token
+from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
 from adaos.sdk.developer import artifact_context
 from adaos.sdk.developer.projects import DeveloperProjectError
 from adaos.services.builder import (
@@ -227,6 +228,12 @@ class BuilderAutomationRecoveryRequest(BaseModel):
 
 class BuilderAutomationPreservedCandidateRequest(BuilderAutomationRecoveryRequest):
     source_task_id: str | None = Field(default=None, min_length=1)
+
+
+class BuilderAutomationPreservedValidationRequest(BuilderAutomationPreservedCandidateRequest):
+    validation_timeout_seconds: int | None = Field(
+        default=None, strict=True, ge=1, le=MAX_PRESERVED_PYTEST_WALL_SECONDS
+    )
 
 
 class BuilderAutomationRepackageRequest(BuilderAutomationRecoveryRequest):
@@ -629,7 +636,7 @@ def preflight_preserved_automation_candidate(
 
 @router.post("/automation/preserved-candidate/validate")
 def validate_preserved_automation_candidate(
-    body: BuilderAutomationPreservedCandidateRequest,
+    body: BuilderAutomationPreservedValidationRequest,
     service: BuilderAutomationService = Depends(_get_automation_service),
 ) -> dict[str, Any]:
     """Create a successor validation task whose model policy is fail-closed."""
@@ -639,6 +646,7 @@ def validate_preserved_automation_candidate(
             object_type=body.object_type,
             object_id=body.object_id,
             source_task_id=body.source_task_id,
+            validation_timeout_seconds=body.validation_timeout_seconds,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
