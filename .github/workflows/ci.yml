@@ -483,39 +483,6 @@ jobs:
           '
         retention-days: 7
     needs: changes
-  deliver-nodes:
-    name: Queue qualified Core publication for node rollout
-    needs:
-    - quick_tests
-    - skills_tests
-    - builder_contracts
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev2027')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: read
-    steps:
-    - name: Admit only the current source head
-      id: head
-      uses: actions/github-script@v7
-      with:
-        script: 'const {data}=await github.rest.git.getRef({...context.repo,ref:''heads/''+context.ref.replace(''refs/heads/'','''')});
-
-          core.setOutput(''current'',String(data.object.sha===context.sha));
-
-          if(data.object.sha!==context.sha)core.info(''A newer source release superseded this qualification.'');'
-    - name: Publish exact qualified Core through restricted Root admission
-      uses: inimatic/.github/.github/actions/root-delivery@4f3c32c67fae5621c5dd1b83241e09c163c31bc9
-      with:
-        kind: core
-        source-branch: ${{ github.ref_name }}
-        revision: ${{ github.sha }}
-        run-id: ${{ github.run_id }}
-        run-attempt: ${{ github.run_attempt }}
-        targets: ${{ secrets.ROOT_CI_DELIVERY_TARGETS_JSON }}
-        token: ${{ github.token }}
-      if: steps.head.outputs.current == 'true'
   record-qualification:
     name: Retain full source and environment qualification
     needs: [changes, quick_tests, skills_tests, builder_contracts]

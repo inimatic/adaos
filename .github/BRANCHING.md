@@ -43,8 +43,10 @@ to ordinary development pushes.
 
 Delivery depends on the component:
 
-- Core: qualify the complete selected source revision, then publish that exact revision to
-  Global/RU Root. Their managed node updater prepares slots, checks readiness and
+- Core: after a source push completes AdaOS qualification, Deliver qualified Core
+  verifies the current branch head and the successful jobs, then presents the producer
+  run ID, attempt and revision to Global/RU Root. Failed delivery can be retried
+  from the delivery run. The managed node updater prepares slots, checks readiness and
   coordinates hub/member rollout.
 - Backend: qualify main contracts, request one immutable image build in the
   infrastructure repository, and deliver it to RU then Global Root through the
