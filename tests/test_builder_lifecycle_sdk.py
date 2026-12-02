@@ -176,7 +176,7 @@ def test_prepare_trial_uses_one_waiting_then_result_transition(monkeypatch) -> N
             "candidate_id": "candidate-1",
             "release_digest": "sha256:" + "c" * 64,
             "task_id": "task-1",
-            "source_acceptance_digest": "sha256:" + "9" * 64,
+            "workflow_basis": _checkpoint_state(),
         }
     ]
     assert verification_calls == [
