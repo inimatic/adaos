@@ -525,6 +525,13 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.access.invocation",
     "adaos.sdk.access.require",
     "adaos.sdk.continuations.defer_current",
+    "adaos.sdk.continuations.is_replay",
+    "adaos.sdk.applications.operation_activity_contract",
+    "adaos.sdk.workflow.ensure_instance",
+    "adaos.sdk.workflow.invoke",
+    "adaos.sdk.execution.spec",
+    "adaos.sdk.execution.submit",
+    "adaos.sdk.execution.reconcile",
     "adaos.sdk.continuations.complete",
     "adaos.sdk.continuations.get",
     "adaos.sdk.applications.get_current_builder_application",
@@ -623,6 +630,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
     import inspect
 
     from adaos.sdk.core.exporter import export as sdk_export
+    from adaos.sdk.applications import operation_activity_contract
     from adaos.services.applications.data_lifecycle import automation_data_contract
     from adaos.services.skill.data_route_contract import automation_stream_contract
     from adaos.services.conversational_communication_contract import automation_contract
@@ -682,6 +690,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
         },
         "contracts": contracts,
         "manifest_contracts": {
+            "application_operation_activity": operation_activity_contract(),
             "owned_skill_data_lifecycle": automation_data_contract(),
             "skill_stream_data_routes": automation_stream_contract(),
         },

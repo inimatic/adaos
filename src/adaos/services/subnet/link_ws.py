@@ -205,6 +205,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 "t": "hello.ack",
                 "ok": True,
                 "hub_node_id": conf.node_id,
+                **({"operation_exchange_version": 1} if raw.get("operation_exchange_version") == 1 else {}),
                 "subnet_id": conf.subnet_id,
                 "server_time": time.time(),
                 "source_policy": selected_source_policy,
@@ -272,6 +273,16 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 await mgr.note_member_activity(node_id, message_type=str(t or ""))
             except Exception:
                 pass
+            if t == "operations.exchange" and raw.get("operation_exchange_version") == 1:
+                from adaos.services.operation_registry import OperationRegistry
+                try:
+                    registry = OperationRegistry.from_context(get_ctx())
+                    response = await asyncio.to_thread(registry.respond, node_id, msg)
+                except (ValueError, TypeError):
+                    await websocket.close(code=1008, reason="invalid_operation_metadata")
+                    return
+                await link.send_json(response)
+                continue
             if t == "ping":
                 try:
                     selected_source_policy = await asyncio.to_thread(source_policy, conf)

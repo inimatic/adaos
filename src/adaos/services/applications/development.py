@@ -19,6 +19,8 @@ RECOVERABLE_PUBLICATION_ACTIONS = frozenset({
     "promote_stable", "publish_trial", "publish_prerelease", "publish_stable_source", "publish_to_registry",
 })
 
+QUEUED_PUBLICATION_TARGETS = {"publish_prerelease": "candidate_id", "publish_to_registry": "release_digest"}
+
 
 class ApplicationDevelopmentError(RuntimeError):
     pass
@@ -40,11 +42,15 @@ def publication_stage(stage: str) -> None:
 
 
 def _publication_preflight_rejection(error):
+    from adaos.services.artifact_pipeline.source_validation import SourceValidationEnvironmentChanged, SourceValidationTimeout, SourceValidationUnavailable
     from adaos.services.capability_binding_state.default_distribution import DefaultDistributionPreflightError
     from adaos.services.artifact_pipeline.publication import TrialPermissionReviewRequired
     from .publication_readiness import PublicationPreconditionFailed
     cause = error
     for _ in range(8):
+        if isinstance(cause, (SourceValidationUnavailable, SourceValidationTimeout)):
+            cause = PublicationPreconditionFailed("CandidateTestEnvironmentChanged" if isinstance(cause, SourceValidationEnvironmentChanged)
+                                                 else "CandidateTestExecutionUnavailable")
         if isinstance(cause, PublicationPreconditionFailed):
             result = {"ok": False, "status": "blocked", "error": {"code": cause.code, "message": str(cause)}}
             if ticket_id := cause.evidence.get("development_ticket_id"):
@@ -212,8 +218,8 @@ class ApplicationDevelopmentCoordinator:
         required = self._CAPABILITIES.get(action_id)
         if required is None:
             raise ApplicationDevelopmentError("unsupported Application development action")
-        if queue and action_id != "publish_prerelease":
-            raise ApplicationDevelopmentError("Only confirmed Public Beta publication can be queued here.")
+        if queue and (action_id not in QUEUED_PUBLICATION_TARGETS or not intent.get(QUEUED_PUBLICATION_TARGETS[action_id])):
+            raise ApplicationDevelopmentError("A confirmed publication with an exact release target is required.")
         actor = self._identity(actor_ref, "actor_ref")
         subnet = self._identity(subnet_ref, "subnet_ref").lower()
         application = self._identity(application_id, "application_id")
@@ -243,10 +249,9 @@ class ApplicationDevelopmentCoordinator:
                     "subnet_ref": subnet,
                     "capability": capability,
                     "expected_revision": int(expected_revision),
-                    "idempotency_key": key,
                     "intent_digest": intent_digest,
                 }
-                if any(existing.get(field) != value for field, value in expected_identity.items()):
+                if index.get("idempotency_key") != key or any(existing.get(field) != value for field, value in expected_identity.items()):
                     raise ApplicationDevelopmentError(
                         "idempotency key names another development authority or intent"
                     )
@@ -279,13 +284,16 @@ class ApplicationDevelopmentCoordinator:
                 operation["recovered_adoption_digest"] = observed_recovered_adoption(
                     self.state_dir, application, str(bounded_intent["candidate_id"]))
             if queue:
+                target_key = QUEUED_PUBLICATION_TARGETS[action_id]
                 for prior in self.list(application):
-                    if (prior.get("queued_for_core") and prior.get("status") in {"planned", "applying"}
-                            and prior.get("intent", {}).get("candidate_id") == bounded_intent.get("candidate_id")):
+                    if (prior["action"] == action_id and prior.get("status") in {"planned", "applying"}
+                            and prior["intent"].get(target_key) == bounded_intent[target_key]):
                         if all(prior.get(field) == operation.get(field) for field in (
                                 "actor_ref", "subnet_ref", "capability", "intent_digest", "expected_revision")):
+                            atomic_write_json(index_path, {"schema": "adaos.application.development_idempotency.v1",
+                                "idempotency_key": key, "operation_id": prior["operation_id"], "intent_digest": intent_digest})
                             return prior
-                        raise ApplicationDevelopmentError("A publication of this Candidate is already in progress.")
+                        raise ApplicationDevelopmentError("A publication of this release is already in progress.")
                 operation.update(queued_for_core=True, stage="queued", effects_started=False)
             self._persist(path, operation)
             atomic_write_json(
@@ -379,23 +387,28 @@ class ApplicationDevelopmentCoordinator:
             raise ApplicationDevelopmentError("applications.recover capability is required")
         with mutation_lock(self.lock_path, timeout_s=30.0):
             operation = self.get(operation_id)
-            if (operation["action"] != "publish_prerelease" or operation["actor_ref"] != actor_ref
+            if (operation["action"] not in QUEUED_PUBLICATION_TARGETS or operation["actor_ref"] != actor_ref
                     or operation["subnet_ref"] != subnet_ref):
-                raise ApplicationDevelopmentError("The original Public Beta confirmation is required.")
-            if operation["status"] in {"planned", "applying", "succeeded"}:
+                raise ApplicationDevelopmentError("The original publication confirmation is required.")
+            if operation["status"] == "succeeded" or (operation.get("queued_for_core")
+                    and operation["status"] in {"planned", "applying"}):
+                return operation
+            legacy = not operation.get("queued_for_core") and operation["status"] in {"planned", "applying"}
+            if legacy and (datetime.now(timezone.utc) - datetime.fromisoformat(operation["updated_at"])).total_seconds() < 300:
                 return operation
             result = operation.get("result") or {}
-            if operation["status"] != "unknown" and not (
+            if not legacy and operation["status"] != "unknown" and not (
                     operation["status"] == "failed" and result.get("status") == "blocked"):
                 return operation
             latest = next((record for record in self.list(operation["application_id"])
-                           if record["action"] == "publish_prerelease"), None)
+                           if record["action"] == operation["action"]), None)
             if not latest or latest["operation_id"] != operation_id:
-                raise ApplicationDevelopmentError("A newer Public Beta request exists. Open that operation.")
+                raise ApplicationDevelopmentError("A newer publication request exists. Open that operation.")
             before_effects = str(operation.get("recovery_reason") or "")
             effects_started = operation.get("effects_started", not (
                 "SourceValidationUnavailable:" in before_effects
                 or "passed Application Final Verification for publication is required" in before_effects))
+            operation.pop("test_suite", None)
             operation.update(queued_for_core=True, status="planned", stage="queued", result={},
                 effects_started=effects_started,
                 recovery_reason=None, revision=operation["revision"] + 1, updated_at=utc_now())
@@ -417,7 +430,9 @@ class ApplicationDevelopmentCoordinator:
             if operation["status"] not in {"applying", "unknown"} and not (
                     operation.get("queued_for_core") and operation["status"] == "planned"):
                 return operation
-            if operation["status"] == "applying":
+            # Queued adapters hold the cross-process execution lock throughout
+            # replay. Acquiring it after a restart proves the worker released it.
+            if operation["status"] == "applying" and not operation.get("queued_for_core"):
                 try:
                     updated_at = datetime.fromisoformat(
                         str(operation["updated_at"]).replace("Z", "+00:00")
@@ -439,25 +454,36 @@ class ApplicationDevelopmentCoordinator:
                 updated_at=utc_now(),
             )
             self._persist(self._path(operation_id), operation)
-        def report(stage: str) -> None:
-            if operation.get("stage") == stage:
+        def report(stage: str, suite: dict | None = None) -> None:
+            if operation.get("stage") == stage and operation.get("test_suite") == suite:
                 return
             with mutation_lock(self.lock_path, timeout_s=30.0):
                 current = self.get(operation_id)
                 current.update(stage=stage, revision=current["revision"] + 1, updated_at=utc_now())
+                if suite:
+                    current["test_suite"] = suite
+                else:
+                    current.pop("test_suite", None)
                 if stage == "publishing":
                     current["effects_started"] = True
                 self._persist(self._path(operation_id), current)
+                operation.clear()
                 operation.update(current)
 
+        def report_suite(ref: str, index: int, total: int) -> None:
+            if operation.get("stage") == "testing":
+                report("testing", {"ref": ref, "index": index, "total": total})
+
+        from adaos.services.artifact_pipeline.source_validation import observe_source_test_suites
         progress = _PUBLICATION_PROGRESS.set(report if operation.get("queued_for_core") else None)
         try:
-            with reviewed_publication(operation):
+            with reviewed_publication(operation), observe_source_test_suites(report_suite if operation.get("queued_for_core") else None):
                 result = dict(callback(operation))
         except PublicationReviewRequired as exc:
             result = exc.result()
         except Exception as exc:
-            rejection = _publication_preflight_rejection(exc) if not operation.get("effects_started") else None
+            rejection = _publication_preflight_rejection(exc) if (not operation.get("effects_started")
+                or operation["action"] == "publish_to_registry" and operation.get("stage") == "testing") else None
             with mutation_lock(self.lock_path, timeout_s=30.0):
                 current = self.get(operation_id)
                 current.update(

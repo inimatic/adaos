@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -118,6 +119,10 @@ def ensure_schema() -> None:
             pass
         for statement in _SCHEMA:
             con.execute(statement)
+        if "lease_until" not in {row[1] for row in con.execute("PRAGMA table_info(governed_workflow_outbox)")}:
+            con.execute("BEGIN IMMEDIATE")
+            if "lease_until" not in {row[1] for row in con.execute("PRAGMA table_info(governed_workflow_outbox)")}:
+                con.execute("ALTER TABLE governed_workflow_outbox ADD COLUMN lease_until REAL")
         con.commit()
 
 
@@ -517,22 +522,25 @@ def cancel_activity(
     )
 
 
-def claim_outbox(limit: int = 100) -> list[dict[str, Any]]:
+def claim_outbox(limit: int = 100, *, lease_seconds: int = 60) -> list[dict[str, Any]]:
     ensure_schema()
+    now = time.time()
+    lease_until = now + min(3600, max(1, lease_seconds))
     with _sql().connect() as con:
         con.row_factory = sqlite3.Row
         con.execute("BEGIN IMMEDIATE")
         rows = con.execute(
             """
             SELECT * FROM governed_workflow_outbox
-            WHERE status='pending' ORDER BY created_at LIMIT ?
+            WHERE status='pending' OR (status='claimed' AND COALESCE(lease_until,0)<=?)
+            ORDER BY created_at, outbox_id LIMIT ?
             """,
-            (max(1, min(1000, int(limit))),),
+            (now, max(1, min(1000, int(limit)))),
         ).fetchall()
         for row in rows:
             con.execute(
-                "UPDATE governed_workflow_outbox SET status='claimed', attempt_count=attempt_count+1 WHERE outbox_id=? AND status='pending'",
-                (row["outbox_id"],),
+                "UPDATE governed_workflow_outbox SET status='claimed', attempt_count=attempt_count+1, lease_until=? WHERE outbox_id=?",
+                (lease_until, row["outbox_id"]),
             )
         con.commit()
     return [
@@ -548,19 +556,22 @@ def claim_outbox(limit: int = 100) -> list[dict[str, Any]]:
     ]
 
 
-def complete_outbox(outbox_id: str, *, delivered: bool, now: str | None = None) -> None:
+def complete_outbox(outbox_id: str, *, attempt_count: int, delivered: bool, now: str | None = None) -> None:
     ensure_schema()
     with _sql().connect() as con:
+        con.execute("BEGIN IMMEDIATE")
         row = con.execute(
-            "SELECT status FROM governed_workflow_outbox WHERE outbox_id=?",
+            "SELECT status,attempt_count FROM governed_workflow_outbox WHERE outbox_id=?",
             (str(outbox_id or "").strip(),),
         ).fetchone()
         if not row:
             raise WorkflowPersistenceError(f"workflow outbox item not found: {outbox_id}")
+        if row[1] != attempt_count or row[0] == "pending":
+            raise WorkflowPersistenceError("workflow outbox claim is no longer current")
         if str(row[0]) == "delivered":
             return
         con.execute(
-            "UPDATE governed_workflow_outbox SET status=?, delivered_at=? WHERE outbox_id=?",
+            "UPDATE governed_workflow_outbox SET status=?, delivered_at=?, lease_until=NULL WHERE outbox_id=?",
             ("delivered" if delivered else "pending", (now or _now()) if delivered else None, outbox_id),
         )
         con.commit()

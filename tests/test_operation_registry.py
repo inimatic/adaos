@@ -1,0 +1,121 @@
+import copy
+import json
+
+import pytest
+
+from adaos.services.operation_registry import OperationRegistry, PAGE_SIZE
+
+
+def event(revision, status, *, node="member-a", op="update.1", kind="automatic_update"):
+    return {"node_id": node, "operation_id": op, "application_id": "applications", "kind": kind,
+            "status": status, "revision": revision, "webspace_id": "desktop",
+            "release_digest": "sha256:" + "a"*64, "started_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:01:00Z"}
+
+
+def put(registry, row):
+    with registry.connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        registry.store(db, row)
+
+
+def exchange(member, hub):
+    request = member.request(hub.node_id)
+    reply = hub.respond(member.node_id, request)
+    member.acknowledge(hub.node_id, reply)
+
+
+def test_reconnect_catches_up_both_directions_including_finished_stages(tmp_path):
+    a, b, hub = [OperationRegistry(tmp_path/n, "subnet", n) for n in ("member-a","member-b","hub")]
+    put(hub, event(1,"completed",node="hub",op="publish.1",kind="publish_stable"))
+    put(a, event(1,"running"))
+    request = a.request("hub")
+    hub.respond("member-a", request)  # lost acknowledgement
+    put(a, event(2,"completed"))
+    a = OperationRegistry(tmp_path/"member-a","subnet","member-a")
+    exchange(a,hub)
+    exchange(a,hub)
+    exchange(b,hub)
+    assert [r["status"] for r in b.history("member-a","update.1")] == ["running", "completed"]
+    assert {r["kind"] for r in b.snapshot(webspace_id="desktop")["items"]} == {"automatic_update","publish_stable"}
+    assert not b.snapshot(webspace_id="different")["items"]
+    assert len(a.history("hub","publish.1")) == 1
+    assert a.request("hub")["page"]["rows"] == []
+
+
+def test_exchange_pages_survive_hub_database_rebuild(tmp_path):
+    a, hub = [OperationRegistry(tmp_path/n, "subnet", n) for n in ("member-a","hub")]
+    with a.connect() as db, db:
+        for i in range(PAGE_SIZE + 3):
+            a.store(db, event(i,"running"))
+    exchange(a,hub)
+    exchange(a,hub)
+    assert len(hub.history("member-a","update.1",limit=100)) == PAGE_SIZE + 3
+    rebuilt = OperationRegistry(tmp_path/"rebuilt","subnet","hub")
+    for _ in range(3):
+        exchange(a,rebuilt)
+    assert rebuilt.history("member-a","update.1",limit=100) == hub.history("member-a","update.1",limit=100)
+
+
+def test_exchange_accepts_only_admitted_origin_and_bounded_metadata(tmp_path):
+    a, hub = [OperationRegistry(tmp_path/n, "subnet", n) for n in ("member-a","hub")]
+    put(a,event(1,"running"))
+    request = a.request("hub")
+    for replace in ({"node_id":"member-b"},{"arguments":{"private":"must never leave the owner"}},{"revision":-3}):
+        forged = copy.deepcopy(request)
+        forged["page"]["rows"][0].update(replace)
+        with pytest.raises(ValueError):
+            hub.respond("member-a", forged)
+    assert hub.snapshot()["items"] == []
+    exchange(a,hub)
+    assert hub.snapshot()["items"][0]["node_id"] == "member-a"
+
+
+def test_historical_and_new_application_events_replay_without_viewers(tmp_path):
+    registry = OperationRegistry(tmp_path,"sn_local","hub")
+    journal = tmp_path/"applications"/"operation_events"
+    journal.mkdir(parents=True)
+    for seq, status in enumerate(("applying","succeeded"),1):
+        op = {"schema":"adaos.application.development_operation.v1", "operation_id":"publish.1",
+              "application_id":"applications", "action":"publish_to_registry", "subnet_ref":"subnet:sn_local",
+              "revision":seq, "status":status, "intent":{"release_digest":"sha256:"+"a"*64},
+              "stage":"publishing", "created_at":"2026-12-01T10:00:00Z", "updated_at":"2026-12-01T11:00:00Z"}
+        (journal/f"{seq:020}.json").write_text(json.dumps({"sequence":seq,"operation":op}))
+    assert registry.project_application_events(limit=1) == 1
+    assert registry.snapshot()["items"][0]["status"] == "running"
+    assert registry.project_application_events() == 1
+    assert registry.project_application_events() == 0
+    observed = registry.history("hub","publish.1")
+    assert [(r["kind"],r["status"]) for r in observed] == [("publish_stable","running"),("publish_stable","completed")]
+
+
+def test_authoring_contract_describes_actual_publication_rows():
+    from jsonschema import validate
+    from adaos.sdk.applications import operation_activity_contract
+    from adaos.services.applications.operation_activity import RECEIVER, _publication_task
+    contract = operation_activity_contract()
+    assert contract["receiver"] == RECEIVER
+    for example in contract["examples"]:
+        validate(example, contract["payload_schema"])
+    row = _publication_task({"operation_id":"appdev.real", "revision":2,
+        "action":"publish_to_registry","stage":"verification","status":"applying",
+        "created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:05:05Z"}, "1.0")
+    validate({"items":[{"task":row}]}, contract["payload_schema"])
+
+
+def test_existing_revision_replays_when_the_release_projection_gains_fields(tmp_path):
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.applications.development_journal import development_progress
+    from adaos.services.applications.operation_metadata import application_metadata
+    owner = {"schema": "adaos.application.development_operation.v1", "operation_id": "pub.1",
+             "revision": 1, "application_id": "applications", "subnet_ref": "subnet:tenant",
+             "action": "publish_prerelease", "status": "succeeded", "updated_at": "2026-01-02T03:04:05Z",
+             "created_at": "2026-01-02T03:04:04Z", "result": {"release": {"version": "1.2",
+             "release_digest": "sha256:" + "1" * 64}}}
+    old = development_progress(owner)
+    del old["result"]["release"]["version"]
+    store = ApplicationStore(tmp_path)
+    first = store._append_operation_payload_event_unlocked(old)
+    assert store.record_development_progress(owner) == first
+    row = application_metadata(development_progress(owner), "node", "tenant")
+    assert (row["version"], row["release_digest"]) == ("1.2", "sha256:" + "1" * 64)

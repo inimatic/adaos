@@ -58,12 +58,12 @@ class _FakeManager:
         self._websocket = websocket
         self._events = events
 
-    async def register(self, node_id: str, *args, **kwargs) -> _FakeLink:  # noqa: ANN002, ANN003, ARG002
+    async def register(self, node_id: str, *args, **kwargs) -> _FakeWebSocket:  # noqa: ANN002, ANN003, ARG002
         assert self._websocket.sent
         assert self._websocket.sent[0]["t"] == "hello.ack"
         assert self._websocket.sent[0]["ok"] is True
         self._events.append(f"register:{node_id}")
-        return _FakeLink()
+        return self._websocket
 
     async def refresh_member_after_connect(self, node_id: str, *, reason: str) -> dict[str, object]:
         self._events.append(f"refresh:{node_id}:{reason}")
@@ -76,8 +76,18 @@ class _FakeManager:
 
 
 @pytest.mark.asyncio
-async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch) -> None:
+@pytest.mark.parametrize("observe_operations", [False, True])
+async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch, tmp_path, observe_operations) -> None:
     websocket = _FakeWebSocket()
+    if observe_operations:
+        from adaos.services.operation_registry import OperationRegistry
+        member = OperationRegistry(tmp_path / "member", "subnet-1", "member-1")
+        with member.connect() as db, db:
+            member.store(db, {"node_id": "member-1", "operation_id": "update.1", "revision": 1,
+                              "kind": "automatic_update", "status": "running",
+                              "started_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"})
+        websocket._messages[0]["operation_exchange_version"] = 1
+        websocket._messages.append(member.request("hub-1"))
     events: list[str] = []
     manager = _FakeManager(websocket, events)
     owner_thread = threading.get_ident()
@@ -87,6 +97,7 @@ async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch)
         link_ws,
         "get_ctx",
         lambda: SimpleNamespace(
+            paths=SimpleNamespace(state_dir=lambda: tmp_path / "hub"),
             config=SimpleNamespace(
                 role="hub",
                 token="dev-local-token",
@@ -114,8 +125,7 @@ async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch)
     await link_ws.subnet_ws(websocket)  # type: ignore[arg-type]
 
     assert websocket.accepted is True
-    assert websocket.sent == [
-        {
+    hello = {
             "t": "hello.ack",
             "ok": True,
             "hub_node_id": "hub-1",
@@ -123,7 +133,15 @@ async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch)
             "server_time": websocket.sent[0]["server_time"],
             "source_policy": websocket.sent[0]["source_policy"],
         }
-    ]
+    if observe_operations:
+        hello["operation_exchange_version"] = 1
+        assert len(websocket.sent) == 2
+        member.acknowledge("hub-1", websocket.sent[1])
+        hub = OperationRegistry(tmp_path / "hub", "subnet-1", "hub-1")
+        assert hub.history("member-1","update.1")[0]["status"] == "running"
+    else:
+        assert len(websocket.sent) == 1
+    assert websocket.sent[0] == hello
     assert websocket.sent[0]["source_policy"]["branch"] == "main"
     assert events == [
         "register:member-1",

@@ -47,6 +47,7 @@ _ALL_SECTIONS = frozenset(
         "skills",
         "development",
         "activity",
+        "operations",
         "technical",
     }
 )
@@ -1167,6 +1168,11 @@ def get_operational_snapshot(
             "summary": reliability.get("summary"),
             "context": _mapping(reliability.get("context")),
         }
+    if "operations" in selected:
+        from adaos.services.operation_registry import OperationRegistry
+
+        registry = OperationRegistry.from_context(active_ctx)
+        result["operations"] = registry.snapshot(webspace_id=webspace_id, limit=bounded_limit)
     if "update" in selected:
         result["update"] = _bounded_update_status(current_update_status())
         try:

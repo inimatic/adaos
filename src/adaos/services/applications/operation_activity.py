@@ -35,7 +35,10 @@ def _publication_task(operation, candidate_version):
     failure = (operation.get("result") or {}).get("error") or {}
     reason = str(operation.get("recovery_reason") or "")
     code = failure.get("code") if isinstance(failure, Mapping) else None
-    if "SourceValidationUnavailable:" in reason:
+    if "SourceValidationEnvironmentChanged:" in reason:
+        code = "CandidateTestEnvironmentChanged"
+        stage = stage or "testing"
+    elif "SourceValidationUnavailable:" in reason:
         code = ("CandidateTestEnvironmentChanged" if "Core or test environment changed during validation" in reason
                 else "CandidateTestExecutionUnavailable")
         stage = stage or "testing"
@@ -45,13 +48,16 @@ def _publication_task(operation, candidate_version):
     if code in {"CandidateTestEnvironmentChanged", "CandidateTestExecutionUnavailable", "PublicationVerificationRequired", "TrialRuntimeNotSelected",
                 "CandidateTestsFailed", "CandidateTestPlanMissing", "CandidateTestSourceUnavailable"}:
         task.update(status="failed", error_key=code)
-    if stage in _STAGES:
-        index = _STAGES.index(stage)
-        task["stage_id"] = stage
+    if stage in _STAGES or stage == "queued":
+        index = _STAGES.index(stage) if stage in _STAGES else 0
+        if stage in _STAGES:
+            task["stage_id"] = stage
         task["progress"] = {"completed": len(_STAGES) if status == "succeeded" else index, "total": len(_STAGES)}
         task["stages"] = [{"id": name, "label": name, "status": "completed" if i < index or status == "succeeded"
-            else "running" if i == index and task["status"] == "running"
+            else "running" if name == stage and task["status"] == "running"
             else "failed" if i == index and task["status"] == "failed" else "pending"} for i, name in enumerate(_STAGES)]
+    if stage == "testing" and operation.get("test_suite"):
+        task["test_suite"] = operation["test_suite"]
     return task
 
 
@@ -127,7 +133,7 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dic
         ticket = str(result.get("development_ticket_id") or "")
         if re.fullmatch(r"dticket\.[A-Za-z0-9_-]{1,100}", ticket):
             row["next_action"] = {"type": "open_dev_ticket", "ticket_id": ticket}
-        elif (latest and action == "publish_prerelease" and (operation["status"] == "unknown"
+        elif (latest and (operation["status"] == "unknown"
                 or operation["status"] == "failed" and (operation.get("result") or {}).get("status") == "blocked")):
             row["next_action"] = {"type": "continue_publication", "operation_id": operation["operation_id"]}
         rows.append(row)
@@ -194,10 +200,20 @@ def _read_subscriptions(owner, state: Path):
 
 
 async def _observe(owner, state: Path):
+    from adaos.services.operation_registry import OperationRegistry, PAGE_SIZE
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    registry = OperationRegistry.from_context(owner)
     try:
         while True:
+            indexed = 0
+            if runtime_shared_state_write_authorized():
+                try:
+                    indexed = await asyncio.to_thread(registry.project_application_events)
+                except Exception:
+                    _LOG.exception("Unable to index the retained Application operation journal")
             await asyncio.to_thread(_read_subscriptions, owner, state)
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.1 if indexed == PAGE_SIZE else 2)
     finally:
         _TASKS.pop(state, None)
 
