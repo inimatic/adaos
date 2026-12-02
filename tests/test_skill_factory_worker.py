@@ -10096,6 +10096,10 @@ def test_worker_records_budgeted_package_test_timeout_for_autonomous_repair(
     assert errors == [
         "skills/demo/tests: packaged pytest timed out after 180 seconds: partial output"
     ]
+    report = {"ok": False, "checks": checks, "errors": errors}
+    assert worker_module.packaged_validation_timed_out(report)
+    mixed = {**report, "errors": [*errors, "invalid manifest"]}
+    assert not worker_module.packaged_validation_timed_out(mixed)
     assert (
         worker_module._generated_test_budget({})["packaged_pytest_wall_seconds"] == 60
     )
@@ -10390,9 +10394,11 @@ def test_worker_skips_candidate_already_absorbed_by_refreshed_snapshot(
     assert json.loads(current_file.read_text(encoding="utf-8"))["value"] == "candidate"
 
 
-def test_worker_restores_explicit_cancelled_candidate_for_full_validation(
+@pytest.mark.parametrize("stop", ["cancelled", "expired"])
+def test_worker_restores_explicit_stopped_candidate_for_full_validation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stop: str,
 ) -> None:
     worker = LocalSkillFactoryWorker(
         state_dir=tmp_path / "state",
@@ -10433,9 +10439,9 @@ def test_worker_restores_explicit_cancelled_candidate_for_full_validation(
         "read_task",
         lambda _self, _task_id: {
             "task_id": source_task_id,
-            "status": "cancelled",
+            "status": stop,
             "attempts": 1,
-            "cancelled_at": cancelled_at,
+            stop + "_at": cancelled_at,
             "failure_history": [],
         },
     )
@@ -10470,6 +10476,19 @@ def test_worker_restores_explicit_cancelled_candidate_for_full_validation(
         },
     }
 
+    if stop == "expired":
+        (source_run / "runtime").mkdir()
+        (source_run / "runtime" / "state.json").write_text(json.dumps({"status": "cancelled"}))
+        (source_run / "output").mkdir()
+        (source_run / "output" / "test_report.json").write_text(json.dumps({
+            "ok": False, "checks": [{"kind": "pytest.packaged", "status": "timeout", "ok": False,
+                                      "path": "skills/demo/tests", "timeout_seconds": 60}],
+            "errors": ["skills/demo/tests: packaged pytest timed out after 60 seconds: ..."]}))
+        checkpoint = assignment["realize_request"]["artifacts"]["continuation_checkpoint"]
+        checkpoint.update(reason="expired_validation_timeout", source_expired_at="different-attempt")
+        with pytest.raises(ValueError, match="not replayable"):
+            worker._restore_continuation_candidate(assignment, workspace)
+        checkpoint["source_expired_at"] = cancelled_at
     restored = worker._restore_continuation_candidate(assignment, workspace)
 
     assert restored is not None
