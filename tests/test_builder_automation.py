@@ -6011,9 +6011,11 @@ def test_failed_dev_ticket_resume_updates_brief_before_submitting_continuation(
     assert result["resumed_failed_dev_ticket"] is True
 
 
+@pytest.mark.parametrize("failed_task", [None, "task.current", "task.other"])
 def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failed_task: str | None,
 ) -> None:
     service = _service(tmp_path)
     service._save_session(
@@ -6024,6 +6026,7 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
             "object_id": "demo",
             "status": "waiting_for_core",
             "implementation_brief": "blocked brief",
+            "current_task_id": "task.current",
             "links": {"development_ticket_id": "dticket.demo"},
             "created_at": "2026-09-01T00:00:00+00:00",
             "updated_at": "2026-09-01T00:00:00+00:00",
@@ -6040,6 +6043,9 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
         BuilderAutomationService,
         "_workflow",
         lambda _service: SimpleNamespace(
+            lifecycle_state=lambda *_: {"active_phase": "automation", "automation": {
+                "status": "failed" if failed_task else "in_progress", "head_task_id": failed_task,
+            }},
             transition=lambda *args, **kwargs: transitions.append((args, kwargs))
         ),
     )
@@ -6072,7 +6078,7 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
     assert updated is not None
     assert updated["implementation_brief"] == "unblocked brief"
     assert updated["links"]["builder_repair_id"] == "repair.demo"
-    assert transitions == [
+    expected_transition = [
         (
             ("skill", "demo", "automation_failed"),
             {
@@ -6082,15 +6088,16 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
                     "blocked attempt"
                 ),
                 "metadata": {
-                    "task_id": None,
+                    "task_id": "task.current",
                     "change_id": None,
                     "error": "waiting_for_core_resolved",
                 },
             },
         )
     ]
+    assert transitions == ([] if failed_task == "task.current" else expected_transition)
     assert submitted[0]["text"] == "unblocked brief"
-    assert submitted[0]["workflow_transition_count"] == 1
+    assert submitted[0]["workflow_transition_count"] == int(failed_task != "task.current")
     assert submitted[0]["execution_budget"]["max_tokens"] == 24000
     assert result["resumed_core_unblocked_dev_ticket"] is True
 
