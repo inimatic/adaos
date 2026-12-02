@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+import pytest
 
 from adaos.services.applications import operation_activity
 from adaos.services.applications.development import ApplicationDevelopmentCoordinator, publication_stage
@@ -71,3 +72,78 @@ def test_subscription_recovers_snapshot_and_only_pushes_changed_facts(tmp_path, 
     finally:
         event.payload["action"] = "unsubscribed"
         subscription(event)
+
+
+def test_stable_publication_reuses_exact_request_and_streams_each_checkpoint(tmp_path, monkeypatch):
+    from adaos.sdk.builder import applications
+    from adaos.services.artifact_pipeline.source_validation import _SUITE_OBSERVER
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    coordinator = ApplicationDevelopmentCoordinator(tmp_path)
+    args = dict(actor_ref="user:owner", subnet_ref="subnet:owner", capability="applications.publish",
+                expected_revision=1, intent={"release_digest": "sha256:" + "a" * 64}, queue=True,
+                callback=lambda: pytest.fail("the request dispatched publication"))
+    operation = coordinator.execute("publish_to_registry", "example", idempotency_key="first", **args)
+    second = coordinator.execute("publish_to_registry", "example", idempotency_key="second", **args)
+    assert second == operation == coordinator.find_idempotency("second")
+    assert coordinator.execute("publish_to_registry", "example", idempotency_key="second", **args) == operation
+    seen = []
+    def replay(current):
+        assert current["operation_id"] == operation["operation_id"]
+        for stage in ("testing", "verification", "publishing", "confirming"):
+            publication_stage(stage)
+            if stage == "testing":
+                _SUITE_OBSERVER.get()("skill:example", 2, 3)
+            row = operation_activity.activity_snapshot(tmp_path, "example", "desktop")["items"][0]["task"]
+            seen.append((row["stage_id"], row["progress"]["completed"], row.get("test_suite")))
+        return {"ok": True}
+    monkeypatch.setattr(applications, "_replay_development_operation", replay)
+    reconcile_queued_publication(owner)
+    assert seen == [("testing", 0, {"ref": "skill:example", "index": 2, "total": 3}),
+                    ("verification", 1, None), ("publishing", 2, None), ("confirming", 3, None)]
+    row = operation_activity.activity_snapshot(tmp_path, "example", "desktop")["items"][0]["task"]
+    assert (row["status"], row["progress"]["completed"]) == ("completed", 4)
+
+
+def test_stable_recovery_adopts_interrupted_legacy_request_from_original_actor(tmp_path, monkeypatch):
+    from adaos.services.applications import development
+    c = ApplicationDevelopmentCoordinator(tmp_path)
+    class ProcessStopped(BaseException):
+        pass
+    def stop():
+        raise ProcessStopped()
+    auth = dict(actor_ref="user:owner", subnet_ref="subnet:owner")
+    args = dict(capability="applications.publish", expected_revision=1, intent={"release_digest": "release"})
+    with monkeypatch.context() as mp:
+        mp.setattr(development, "utc_now", lambda: "2020-01-01T00:00:00+00:00")
+        with pytest.raises(ProcessStopped):
+            c.execute("publish_to_registry", "example", **auth, **args, callback=stop, idempotency_key="interrupted")
+    interrupted = c.find_idempotency("interrupted")
+    assert interrupted["status"] == "applying"
+    with pytest.raises(development.ApplicationDevelopmentError):
+        c.queue_publication_recovery(interrupted["operation_id"], actor_ref="user:other",
+                                     subnet_ref="subnet:owner", capability="applications.recover")
+    adopted = c.queue_publication_recovery(interrupted["operation_id"], **auth, capability="applications.recover")
+    assert adopted["status"] == "planned" and adopted["queued_for_core"] and adopted["effects_started"]
+    assert adopted["operation_id"] == interrupted["operation_id"]
+
+
+def test_worker_resumes_after_process_exit_without_waiting_for_the_last_stage_to_expire(tmp_path, monkeypatch):
+    from adaos.sdk.builder import applications
+    c = ApplicationDevelopmentCoordinator(tmp_path)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    operation = c.execute("publish_to_registry", "example", actor_ref="user:owner", subnet_ref="subnet:owner",
+        capability="applications.publish", expected_revision=1, idempotency_key="stable",
+        intent={"release_digest": "release"}, queue=True, callback=lambda: pytest.fail("unexpected invocation"))
+    class ProcessStopped(BaseException):
+        pass
+    def interrupted(record):
+        publication_stage("publishing")
+        raise ProcessStopped()
+    monkeypatch.setattr(applications, "_replay_development_operation", interrupted)
+    with pytest.raises(ProcessStopped):
+        reconcile_queued_publication(owner)
+    assert c.get(operation["operation_id"])["status"] == "applying"
+    monkeypatch.setattr(applications, "_replay_development_operation", lambda record: {"ok": True})
+    reconcile_queued_publication(owner)
+    resumed = c.get(operation["operation_id"])
+    assert resumed["status"] == "succeeded" and resumed["recovery_attempt"] == 2

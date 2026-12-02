@@ -1,7 +1,6 @@
-"""Execute confirmed Public Beta intents from the durable Core journal."""
+"""Execute confirmed public release intents from the durable Core journal."""
 
 import asyncio
-from datetime import datetime, timezone
 import logging
 from pathlib import Path
 
@@ -23,12 +22,9 @@ def reconcile_queued_publication(owner) -> None:
     from adaos.sdk.builder.applications import _replay_development_operation
 
     coordinator = ApplicationDevelopmentCoordinator(Path(owner.paths.state_dir()))
-    now = datetime.now(timezone.utc)
     queued = sorted((item for item in coordinator.summaries() if item.get("queued_for_core")
                      and item["status"] in {"planned", "applying"}), key=lambda item: item["created_at"])
     for item in queued:
-        if item["status"] == "applying" and (now - datetime.fromisoformat(item["updated_at"])).total_seconds() < 300:
-            continue
         try:
             with use_ctx(owner):
                 operation = coordinator.get(item["operation_id"])
@@ -39,7 +35,7 @@ def reconcile_queued_publication(owner) -> None:
         except (MutationLockTimeout, ApplicationDevelopmentOutcomeUnknown):
             continue
         except Exception:
-            _LOG.exception("Public Beta operation stopped operation=%s", item["operation_id"])
+            _LOG.exception("Application publication stopped operation=%s", item["operation_id"])
             return
 
 
@@ -49,7 +45,7 @@ async def _run(owner, key: Path) -> None:
             try:
                 await asyncio.to_thread(reconcile_queued_publication, owner)
             except Exception:
-                _LOG.exception("Unable to observe the Public Beta queue")
+                _LOG.exception("Unable to observe the Application publication queue")
             await asyncio.sleep(2)
     finally:
         _TASKS.pop(key, None)
@@ -61,4 +57,4 @@ async def on_publication_runtime_ready(_event) -> None:
     owner = getattr(owner, "authority_context", None) or owner
     key = Path(owner.paths.state_dir())
     if key not in _TASKS or _TASKS[key].done():
-        _TASKS[key] = asyncio.create_task(_run(owner, key), name="application-public-beta")
+        _TASKS[key] = asyncio.create_task(_run(owner, key), name="application-publication")
