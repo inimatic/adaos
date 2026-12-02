@@ -320,6 +320,8 @@ class ApplicationRegistryProjection:
                 ON application_index(source_kind, installed, application_id);
             CREATE INDEX IF NOT EXISTS application_index_release
                 ON application_index(source_kind, release_digest);
+            CREATE INDEX IF NOT EXISTS application_index_source
+                ON application_index(source_kind, source_id);
 
             CREATE TABLE IF NOT EXISTS application_component_index(
                 source_kind TEXT NOT NULL,

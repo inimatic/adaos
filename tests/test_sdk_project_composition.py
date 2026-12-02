@@ -621,8 +621,12 @@ def test_project_rejects_invalid_development_origin(project_space) -> None:
 
 
 def test_project_adoption_rejects_a_component_owned_by_another_project(
-    project_space,
+    project_space, monkeypatch,
 ) -> None:
+    def unexpected_rebuild(*args, **kwargs):
+        pytest.fail("Project creation must not rebuild the registry to check ownership")
+
+    monkeypatch.setattr(compositions, "rebuild_registry_projection", unexpected_rebuild)
     _scenario(project_space["scenarios"], "kanban_demo")
     compositions.create_for_existing_component(
         "kanban_one",

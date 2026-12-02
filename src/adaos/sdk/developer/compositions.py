@@ -1078,11 +1078,7 @@ def create_for_existing_component(
         raise ProjectCompositionError(
             f"{component_ref} was not found in DEV space"
         ) from exc
-    owner = project_for_component(component_ref, refresh=True)
-    if owner is not None:
-        raise ProjectCompositionError(
-            f"{component_ref} is already owned by {owner['ref']}"
-        )
+    # create() checks ownership from the manifests under the source write lock.
     resolved_title = str(
         title or described.get("title") or described.get("name") or token
     ).strip()
