@@ -14,6 +14,7 @@ from adaos.services.drive_public_links import (
     list_hub_public_download_events,
     list_hub_public_links,
     public_file_response_metadata,
+    record_hub_public_download_event,
     register_hub_public_link,
 )
 from adaos.services.public_grants import normalize_public_capabilities
@@ -39,6 +40,36 @@ def test_public_capabilities_are_readonly() -> None:
         "read",
         "list",
     )
+
+
+def test_download_journal_uses_node_drive_when_another_skill_calls_it(monkeypatch, tmp_path: Path) -> None:
+    node_base = tmp_path / "node"
+    skills = node_base / "workspace" / "skills"
+    drive_runtime = skills / ".runtime" / "adaos_drive"
+    drive_runtime.mkdir(parents=True)
+    (drive_runtime / "current_version").write_text("0.1.19", encoding="utf-8")
+    owner = SimpleNamespace(paths=SimpleNamespace(base_dir=lambda: node_base, skills_dir=lambda: skills))
+    caller_base = tmp_path / "trial"
+    caller = SimpleNamespace(
+        paths=SimpleNamespace(base_dir=lambda: caller_base, skills_dir=lambda: caller_base / "skills"),
+        authority_context=owner,
+    )
+    caller_data = caller_base / "skill" / "data"
+    monkeypatch.setenv("ADAOS_SKILL_MEMORY_PATH", str(caller_data / "db" / "skill_env.json"))
+
+    event = record_hub_public_download_event(
+        {"public_token": issue_public_token(), "filename": "sample.txt"},
+        status="completed",
+        bytes_sent=12,
+        ctx=caller,
+    )
+
+    journal = list_hub_public_download_events(ctx=owner)
+    assert journal["events"] == [event]
+    assert journal["summary"]["completed_total"] == 1
+    assert journal["summary"]["bytes_completed"] == 12
+    assert (drive_runtime / "v0.1" / "data" / "files" / "public_downloads" / "events.jsonl").is_file()
+    assert not (caller_data / "files" / "public_downloads").exists()
 
 
 def test_root_drive_public_link_registers_and_streams_without_auth(monkeypatch, tmp_path: Path) -> None:
