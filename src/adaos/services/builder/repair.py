@@ -96,7 +96,7 @@ def _automation_work_status(automation: Mapping[str, Any]) -> str | None:
         return "in_progress"
     if status == "waiting_for_core":
         return "blocked"
-    if status in {"failed", "errored", "cancelled"}:
+    if status in {"failed", "errored", "cancelled", "expired"}:
         return "failed"
     if status in {"completed", "succeeded", "success"}:
         return "validating"

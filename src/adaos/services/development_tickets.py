@@ -9930,11 +9930,11 @@ class DevelopmentTicketService:
         if receipt.get("root_event_id"):
             token_usage["root_event_id"] = receipt.get("root_event_id")
         work_status = "in_progress"
-        failed_automation = automation_status in {"failed", "cancelled", "errored", "error"}
+        failed_automation = automation_status in {"failed", "cancelled", "errored", "error", "expired"}
         if automation_status in {"completed"}:
             work_status = "resolved" if _automation_has_validation_evidence(automation) else "in_progress"
         elif failed_automation:
-            work_status = automation_status
+            work_status = "failed" if automation_status == "expired" else automation_status
         automation_ref = {
             "type": "builder_repair_task",
             "repair_id": _text(repair_id),
