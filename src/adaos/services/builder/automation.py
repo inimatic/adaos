@@ -4025,18 +4025,29 @@ class BuilderAutomationService:
             session["updated_at"] = _now_iso()
             self._save_session(session)
 
-        self._workflow().transition(
-            kind,
-            project_id,
-            "automation_failed",
-            actor="builder.automation",
-            reason="the governed Core capability is available; supersede the blocked attempt",
-            metadata={
-                "task_id": session.get("current_task_id"),
-                "change_id": session.get("change_id"),
-                "error": "waiting_for_core_resolved",
-            },
+        workflow = self._workflow()
+        state = workflow.lifecycle_state(kind, project_id)
+        prior = state.get("automation") or {}
+        task_id = session.get("current_task_id")
+        # A recovered escalation can replace a failure that the workflow
+        # already recorded. Advance that exact failed task only once.
+        already_failed = bool(
+            task_id and state.get("active_phase") == "automation"
+            and prior.get("status") == "failed" and prior.get("head_task_id") == task_id
         )
+        if not already_failed:
+            workflow.transition(
+                kind,
+                project_id,
+                "automation_failed",
+                actor="builder.automation",
+                reason="the governed Core capability is available; supersede the blocked attempt",
+                metadata={
+                    "task_id": task_id,
+                    "change_id": session.get("change_id"),
+                    "error": "waiting_for_core_resolved",
+                },
+            )
         result = self.submit_turn(
             text=brief,
             object_type=kind,
