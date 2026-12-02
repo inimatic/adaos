@@ -28,6 +28,24 @@ identity. A tool that must resume in its admitted context can use
 Keep the original reply route with the saved result. Check the effect receipt
 before repeating an external request after a crash.
 
+When a skill starts a background job from an owned conversation, resolve
+`adaos.sdk.conversation.communication_context` in the admitted start tool.
+If the context is ready, save its conversation ID and thread ID with the job
+under its original request identity. Declare `durable_replay: true` on
+each mutating entry point that arms the job, including a wrapper such as
+an import tool. Register `defer_current` before starting the background work.
+Choose a replay lifetime that covers the job and fits the tool's declared
+limit. Expose a missing conversation or expired continuation in job status.
+
+The service can then checkpoint and commit its terminal result after a
+restart. Core re-enters the original tool with the admitted caller. On replay,
+read the same job. While it is still running, return and let Core schedule
+the next check. Once it finishes, call `adaos.sdk.conversation.publish` with
+the captured conversation and thread, the saved result and a stable
+`publication_key`. Complete the continuation after receiving the committed
+receipt. A replay after publication can retrieve that receipt with the same
+key and content. Core owns the external delivery retries.
+
 Core exposes the subnet's operation metadata through
 `adaos.sdk.system.get_operational_snapshot(sections=["operations"])`.
 Each entry identifies its node, operation, status, revision and last update.

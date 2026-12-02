@@ -419,6 +419,71 @@ def test_replay_registration_keeps_frozen_binding_after_identical_slot_copy(fixt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lose_ownership", [False, True])
+async def test_replay_commits_headless_result_to_captured_conversation(fixture, monkeypatch, tmp_path, lose_ownership):
+    from starlette.responses import Response
+    from adaos.apps.api import tool_bridge
+    from adaos.sdk import access, continuations, conversation
+    from adaos.sdk.io.context import io_meta
+    from adaos.services import conversation_store
+    from adaos.services.agent_context import get_ctx
+
+    f = fixture
+    f.body.dev = False
+    f.request.state.adaos_verified_caller = f.actor
+    get_ctx().skill_ctx.set_loaded("sample", tmp_path)
+    for chat in ("original", "later"):
+        conversation.open(conversation_id=chat, owner="skill:sample", webspace_id="desktop-dev")
+    channel = dict(webspace_id="desktop-dev", channel_id="general", owner="skill:sample")
+    conversation_store.upsert_dialog_channel(**channel, conversation_id="original")
+    journal = tmp_path / "job.json"
+    receipts = []
+
+    async def skill_handler(body, request, response, ctx):
+        assert access.current_user() == {"kind": "user", "id": "owner"}
+        with queue.admitted_tool(ctx, f.manager, body, request, mutating=True):
+            if not continuations.is_replay():
+                origin = conversation.communication_context(webspace_id="desktop-dev")
+                assert origin["status"] == "ready"
+                journal.write_text(json.dumps({key: origin[key] for key in ("conversation_id", "thread_id")}))
+                return continuations.defer_current(key="scan", retry_after_s=1, ttl_s=3600)
+            job = json.loads(journal.read_text())
+            if "result" in job:
+                receipt = conversation.publish(conversation_id=job["conversation_id"], thread_id=job["thread_id"],
+                                               publication_key="scan/terminal", text=job["result"])
+                receipts.append(receipt)
+                if len(receipts) == 1:
+                    raise asyncio.CancelledError  # Worker lost after the durable publication commit.
+                continuations.complete("scan")
+
+    monkeypatch.setattr(tool_bridge, "_call_tool_with_identity", skill_handler)
+    with io_meta({"conversation_id": "original", "thread_id": "chosen-thread"}):
+        await tool_bridge.call_tool(f.body, f.request, Response(), f.ctx)
+    conversation_store.upsert_dialog_channel(**channel, conversation_id="later")
+    due(f)
+    assert await queue.run_once(f.ctx)
+    assert record(f)["status"] == "waiting" and not receipts
+    saved = json.loads(journal.read_text())
+    journal.write_text(json.dumps({**saved, "result": "Scan finished"}))
+    due(f)
+    if lose_ownership:
+        conversation_store.upsert_conversation(conversation_id="original", webspace_id="desktop-dev", owner="skill:other")
+        assert await queue.run_once(f.ctx)
+        assert record(f)["status"] == "blocked" and not receipts
+        assert conversation_store.list_messages("original") == []
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await queue.run_once(f.ctx)
+        with queue._connect(queue._database(f.ctx)) as db:
+            db.execute("UPDATE continuations SET lease_until=0 WHERE status='running'")
+        assert await queue.run_once(f.ctx)
+        assert record(f)["status"] == "completed" and receipts[0] == receipts[1]
+        messages = conversation_store.list_messages("original")
+        assert [(m["thread_id"], m["text"]) for m in messages] == [("chosen-thread", "Scan finished")]
+    assert conversation_store.list_messages("later") == []
+
+
+@pytest.mark.asyncio
 async def test_background_reenters_real_ingress_with_caller_and_no_auth_secret(fixture, monkeypatch):
     from adaos.apps.api import tool_bridge
     f = fixture
