@@ -232,6 +232,15 @@ jobs:
         tests/test_site_studio_workbench.py
         --basetemp=.tmp/ci-recovered-branches
         --junitxml=reports/recovered-branches.xml
+    - name: Verify operation replay, continuation delivery and application auto-updates
+      run: >-
+        uv run python -m pytest -q
+        tests/test_operation_registry.py
+        tests/test_tool_continuations.py
+        tests/test_application_auto_update.py
+        tests/test_application_auto_update_runtime.py
+        --basetemp=.tmp/ci-durable-operations
+        --junitxml=reports/durable-operations.xml
     - name: Verify source lists, exact Application acceptance and external scratch accounting
       run: >-
         uv run python -m pytest -q
