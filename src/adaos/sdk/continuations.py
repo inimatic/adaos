@@ -51,6 +51,9 @@ def complete(key: str, *, outcome: str = "completed") -> dict[str, Any] | None:
 
 
 def get(key: str) -> dict[str, Any] | None:
-    """Read current caller/skill's durable continuation receipt without advancing it."""
+    """Read the caller's receipt. Ordinary expiry supplies next_action.kind
+    review_deadline_renewal with the original runtime digest and exact expiry
+    for local operator review. Showing the action grants no new authority.
+    """
     from adaos.services.tool_continuations import current_record
     return current_record(key)

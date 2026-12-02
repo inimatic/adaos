@@ -219,8 +219,19 @@ def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
 
 
 def _receipt(row: Any) -> dict:
-    return {"id": row["id"], "key": row["key"], "status": row["status"],
-            "attempts": row["attempts"], "expires_at": row["expires"], "error": row["error"]}
+    receipt = {"id": row["id"], "key": row["key"], "status": row["status"],
+               "attempts": row["attempts"], "expires_at": row["expires"], "error": row["error"]}
+    if _deadline_expired(row):
+        receipt["next_action"] = {
+            "kind": "review_deadline_renewal", "continuation_id": row["id"],
+            "expected_digest": json.loads(row["binding"])["pin"]["digest"],
+            "expected_expiry": row["expires"],
+        }
+    return receipt
+
+
+def _deadline_expired(row: Any) -> bool:
+    return row["status"] == "expired" and row["error"] == "authorization_window_expired"
 
 
 def current_record(key: str, *, outcome: str | None = None) -> dict | None:
@@ -437,7 +448,7 @@ def operator_readmit_runtime(
     target_digest: str, operator: str, approval_ref: str, reason: str, apply: bool = False,
     renew_ttl_s: int = 0, expected_expiry: float | None = None,
 ) -> dict:
-    """Local administrator recovery of one frozen intent after a code update.
+    """Local administrator recovery of one frozen intent after a code update or expiry.
 
     This is deliberately absent from the application SDK and HTTP ingress.
     The local CLI operator must explicitly authorize the reviewed target hash.
@@ -480,20 +491,27 @@ def operator_readmit_runtime(
         has_audit = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuation_readmissions'").fetchone()
         previous = (db.execute('SELECT * FROM continuation_readmissions WHERE continuation_id=? AND new_digest=? AND approval_ref=?',
                               (continuation_id, target_digest, approval_ref)).fetchone() if has_audit else None)
-        if previous is not None and previous['old_digest'] == expected_digest and binding['pin'] == pin:
+        if (previous is not None and previous['old_digest'] == expected_digest
+                and binding['pin']['digest'] == target_digest and _same_runtime(binding['pin'], pin)):
             if renew_ttl_s and (dict(previous).get('expires_before') != expected_expiry or dict(previous).get('renew_ttl_s') != renew_ttl_s):
                 raise ValueError('continuation_readmission_renewal_conflict')
             return {'ok': True, 'applied': True, 'idempotent': True, 'receipt': dict(previous)}
         if binding['pin']['digest'] != expected_digest:
             raise ValueError('continuation_expected_runtime_changed')
-        if (row['status'] not in ({'blocked','expired'} if renew_ttl_s else {'blocked'})
+        deadline_only = _deadline_expired(row)
+        if deadline_only:
+            if not renew_ttl_s or row['expires'] > time.time():
+                raise ValueError('continuation_explicit_deadline_renewal_required')
+            if expected_digest != target_digest or not _same_runtime(binding['pin'], pin):
+                raise ValueError('continuation_deadline_renewal_requires_original_runtime')
+        elif (row['status'] not in ({'blocked','expired'} if renew_ttl_s else {'blocked'})
                 or (row['expires'] <= time.time() and not renew_ttl_s)
                 or not any(s in (row['error'] or '') for s in ('continuation_runtime_changed', 'continuation_binding_conflict'))):
             raise ValueError('continuation_not_runtime_blocked')
         if renew_ttl_s and row['expires'] != expected_expiry:
             raise ValueError('continuation_readmission_expiry_changed')
         amended = {**binding, 'pin': pin}
-        encoded = json.dumps(amended, sort_keys=True, separators=(',', ':'))
+        encoded = row['binding'] if deadline_only else json.dumps(amended, sort_keys=True, separators=(',', ':'))
         receipt = {'id': 'readmission.' + uuid.uuid4().hex, 'continuation_id': continuation_id,
                    'old_digest': expected_digest, 'new_digest': target_digest,
                    'operator': operator, 'approval_ref': approval_ref, 'reason': reason,

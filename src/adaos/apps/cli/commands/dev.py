@@ -89,7 +89,7 @@ def readmit_continuation(
     expected_expiry: Optional[float] = typer.Option(None, '--expected-expiry', help='Exact previously reviewed expiry, required for renewal.'),
     apply: bool = typer.Option(False, '--apply', help='Apply this exact reviewed runtime transition; otherwise inspect only.'),
 ):
-    """Recover one runtime-blocked operation; deadline renewal requires separate authority."""
+    """Review one runtime transition or renew an expired operation on its original runtime."""
     from adaos.services.tool_continuations import operator_readmit_runtime
     result = operator_readmit_runtime(get_ctx(), _mgr(), continuation_id,
         expected_digest=expected_digest, target_digest=target_digest, operator=operator,

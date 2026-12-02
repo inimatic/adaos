@@ -37,6 +37,15 @@ an import tool. Register `defer_current` before starting the background work.
 Choose a replay lifetime that covers the job and fits the tool's declared
 limit. Expose a missing conversation or expired continuation in job status.
 
+On ordinary expiry, `continuations.get(key)` supplies a `next_action` with
+kind `review_deadline_renewal`, the continuation ID, the original runtime
+digest and the reviewed expiry. Show this action alongside the saved result.
+A local operator can inspect `adaos dev readmit-continuation` with that ID,
+the original digest for both digest arguments, the exact expiry and a bounded
+`--renew-ttl-seconds`. Applying the review requires an operator, approval
+reference, reason and `--apply`. Core rechecks the original caller's access
+on replay and keeps the existing job identity and reply destination.
+
 The service can then checkpoint and commit its terminal result after a
 restart. Core re-enters the original tool with the admitted caller. On replay,
 read the same job. While it is still running, return and let Core schedule
