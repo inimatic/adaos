@@ -248,6 +248,14 @@ class UpdateAttemptStore:
             return None
         source = dict(payload)
         epoch = self.epoch
+        last_status = source.get("last_status")
+        policy = source.get("source_policy")
+        if policy is None and isinstance(last_status, dict) and all(
+            source.get(key) and source[key] == last_status.get(key)
+            for key in ("action", "target_rev", "target_version")
+        ):
+            # Earlier attempts kept the admitted policy only inside their saved status.
+            policy = last_status.get("source_policy")
         normalized = {
             "contract_version": str(
                 source.get("contract_version") or self.CONTRACT_VERSION
@@ -265,6 +273,7 @@ class UpdateAttemptStore:
             "signal_delay_sec": epoch(source.get("signal_delay_sec")) or None,
             "target_rev": str(source.get("target_rev") or "").strip() or None,
             "target_version": str(source.get("target_version") or "").strip() or None,
+            "source_policy": dict(policy) if isinstance(policy, dict) else None,
             "reason": str(source.get("reason") or "").strip() or None,
             "planned_reason": str(source.get("planned_reason") or "").strip() or None,
             "completion_reason": str(source.get("completion_reason") or "").strip()

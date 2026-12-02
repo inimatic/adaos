@@ -1383,6 +1383,7 @@ def _build_attempt_payload(*, action: str, request: dict[str, Any], status: dict
         "signal_delay_sec": float(request.get("signal_delay_sec") or current_status.get("signal_delay_sec") or 0.0),
         "target_rev": str(request.get("target_rev") or current_status.get("target_rev") or ""),
         "target_version": str(request.get("target_version") or current_status.get("target_version") or ""),
+        "source_policy": request.get("source_policy"),
         "reason": str(request.get("reason") or current_status.get("reason") or ""),
         "accepted": bool(accepted),
         "scheduled_for": scheduled_for if accepted else None,
