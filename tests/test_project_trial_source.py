@@ -32,6 +32,35 @@ def _retain_accepted(publication, snapshot, *, kind='skill', name='worker', chan
     return journal
 
 
+@pytest.mark.parametrize("dirty_primary", [False, True])
+def test_owned_companion_trial_checks_primary_source_before_capture(trial, monkeypatch, dirty_primary):
+    owner, args, remote, live, _, publication = trial
+    workspace = live.parents[3]
+    project = workspace / "projects/demo/project.yaml"
+    definition = yaml.safe_load(project.read_bytes())
+    definition["components"]["owned"].append({"ref": "skill:provider", "role": "implementation"})
+    project.write_text(yaml.safe_dump(definition), encoding="utf-8")
+    provider = workspace / "skills/provider"
+    provider.mkdir()
+    (provider / "skill.yaml").write_text("name: provider\nversion: 1.0.0\n", encoding="utf-8")
+    primary = publication.load_pushed_source("skill", "worker")
+    provider_source = SourceSnapshot((("skill.yaml", (provider / "skill.yaml").read_bytes()),))
+    checkpoints = {"worker": primary, "provider": SimpleNamespace(source_ref=SimpleNamespace(revision="b"*40),
+        source_tree=provider_source.tree(), change_ids=("provider-change",))}
+    monkeypatch.setattr(publication, "load_pushed_source", lambda kind, name: checkpoints[name])
+    monkeypatch.setattr(owner, "prepare_project_candidate_from_source_checkpoint", lambda *a, **k: {"evidence": k["validation_evidence"]})
+    args.update(source_name="provider", source_revision="b"*40, change_ids=("provider-change",))
+    if dirty_primary:
+        live.write_text("changed after primary checkpoint", encoding="utf-8")
+        with pytest.raises(SourceSyncError, match="changed after Automation"):
+            owner.prepare_project_candidate("demo", **args)
+        assert remote.writes == 0
+    else:
+        candidate = owner.prepare_project_candidate("demo", **args)
+        assert candidate["evidence"]["source_snapshot_digest"] == capture_project(workspace, "demo").digest
+        assert remote.writes == 1
+
+
 def test_real_environment_identity_survives_persistence_for_restart_reuse():
     identity = source_validation.validation_environment()
     assert json.loads(json.dumps(identity)) == identity
