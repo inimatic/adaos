@@ -48,6 +48,14 @@ Builder work is organized around:
 - validation, evidence, and source checkpoints;
 - human acceptance before release or activation.
 
+When a packaged test suite runs out of time, Builder keeps the candidate and
+its test report. Retrying validation runs the tests again on the same source.
+For a report containing only timeouts, the retry doubles the previous test
+allowance up to the task's authorized wall time and the platform limit. This
+path also works after the executor deadline if the stopped worker retained the
+timeout report and the source and SDK contract still match. The retry starts
+no model turn.
+
 During Automation, prefix an informational chat message with `/note`, followed
 by the note text. Builder keeps it in the discussion and acknowledges it without
 starting another implementation iteration or changing the current candidate.

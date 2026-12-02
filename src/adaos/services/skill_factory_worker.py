@@ -5463,6 +5463,53 @@ def _materialize_commit_paths(
     }
 
 
+def packaged_validation_timed_out(report: Mapping[str, Any]) -> bool:
+    """Distinguish an exhausted test allowance from a finding about the code."""
+    failed = [
+        check for check in report.get("checks") or []
+        if isinstance(check, Mapping) and (check.get("ok") is False or check.get("status") == "failed")
+    ]
+    errors = report.get("errors") or []
+    if report.get("ok") is not False or not failed or len(errors) != len(failed):
+        return False
+    paths = {
+        check["path"]
+        for check in failed if check.get("kind") == "pytest.packaged" and check.get("status") == "timeout"
+        and isinstance(check.get("path"), str) and check["path"]
+        and type(check.get("timeout_seconds")) is int and check["timeout_seconds"] > 0
+    }
+    marker = ": packaged pytest timed out after "
+    error_paths = {error.partition(marker)[0] for error in errors if isinstance(error, str) and marker in error}
+    return len(paths) == len(failed) and error_paths == paths
+
+
+def retained_test_timeout_seconds(run_root: Path) -> int | None:
+    try:
+        report = json.loads((run_root / "output" / "test_report.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, Mapping) or not packaged_validation_timed_out(report):
+        return None
+    return max(check["timeout_seconds"] for check in report["checks"]
+               if isinstance(check, Mapping) and check.get("ok") is False
+               and check.get("kind") == "pytest.packaged" and check.get("status") == "timeout")
+
+
+def retained_validation_expiry(run_root: Path, task: Mapping[str, Any]) -> str | None:
+    """Identify a stopped executor that kept a complete test-timeout report."""
+    timestamp = str(task.get("expired_at") or "").strip()
+    if task.get("status") != "expired" or not timestamp or int(task.get("attempts") or 0) <= 0:
+        return None
+    try:
+        runtime = json.loads((run_root / "runtime" / "state.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if (isinstance(runtime, Mapping) and runtime.get("status") in {"expired", "cancelled", "failed"}
+            and retained_test_timeout_seconds(run_root)):
+        return timestamp
+    return None
+
+
 def _generated_test_budget(assignment: Mapping[str, Any] | None) -> dict[str, Any]:
     """Derive one prompt/validator test allowance from admitted task authority."""
 
@@ -8554,7 +8601,9 @@ class LocalSkillFactoryWorker:
                 _write_json(output_dir / "test_report.json", test_report)
                 if test_report["ok"]:
                     break
-                if structured_edit_receipt is not None:
+                # The validator exhausted its allowance. Preserve the candidate for
+                # full validation with a new test budget before spending on edits.
+                if structured_edit_receipt is not None or packaged_validation_timed_out(test_report):
                     break
                 if repair_attempt >= validation_repair_limit:
                     break
@@ -10171,7 +10220,14 @@ class LocalSkillFactoryWorker:
             and str(source_task.get("cancelled_at") or "").strip()
             == str(checkpoint.get("source_cancelled_at") or "").strip()
         )
-        if source_status != "failed" and not cancelled_revalidation:
+        source_run = (self.runs_root / _safe_token(source_task_id)).resolve()
+        expired_revalidation = bool(
+            continuation_reason == "expired_validation_timeout"
+            and mode == "validate_preserved_candidate" and checkpoint.get("model_policy") == "forbid"
+            and checkpoint.get("source_expired_at")
+            and retained_validation_expiry(source_run, source_task) == checkpoint["source_expired_at"]
+        )
+        if source_status != "failed" and not (cancelled_revalidation or expired_revalidation):
             raise ValueError("continuation source task is not replayable")
         failures = [
             dict(item)
@@ -10255,6 +10311,7 @@ class LocalSkillFactoryWorker:
             and not blocking_feedback_message
             and not interrupted_model_execution
             and not cancelled_revalidation
+            and not expired_revalidation
         ):
             raise ValueError(
                 "continuation source task did not stop at an eligible preservation boundary"
@@ -10277,7 +10334,6 @@ class LocalSkillFactoryWorker:
                     "continuation checkpoint cancellation identity does not match"
                 )
 
-        source_run = (self.runs_root / _safe_token(source_task_id)).resolve()
         previous_workspace = (source_run / "workspace").resolve()
         previous_assignment_path = source_run / "input" / "assignment.json"
         if (

@@ -56,6 +56,8 @@ from adaos.services.skill_factory_worker import (
     preservable_blocking_feedback_message,
     recovered_terminal_outcome_message,
     requalified_feedback_message,
+    retained_test_timeout_seconds,
+    retained_validation_expiry,
 )
 
 
@@ -5281,15 +5283,19 @@ class BuilderAutomationService:
             and int(source_task.get("attempts") or 0) > 0
             and source_cancelled_at
         )
+        run_root = Path(self.runs_root) / _safe_token(selected_task_id)
+        expired_at = retained_validation_expiry(run_root, source_task) if explicitly_selected else None
         record(
             "source_task_replayable",
-            source_failed or explicitly_cancelled,
+            bool(source_failed or explicitly_cancelled or expired_at),
             (
                 "source task is a failed immutable candidate"
                 if source_failed
                 else "explicitly selected cancelled task has a retained candidate"
                 if explicitly_cancelled
-                else "source task is neither failed nor an explicitly selected retained cancellation"
+                else "expired executor retained a candidate at a test timeout"
+                if expired_at
+                else "source task has no replayable terminal outcome"
             ),
         )
         failures = [
@@ -5309,17 +5315,18 @@ class BuilderAutomationService:
         )
         record(
             "source_stop_identity",
-            bool(failure_id or cancellation_identity),
+            bool(failure_id or cancellation_identity or expired_at),
             (
                 "source failure identity is present"
                 if failure_id
                 else "source cancellation identity is present"
                 if cancellation_identity
+                else "source expiration time is present"
+                if expired_at
                 else "source task has no durable stop identity"
             ),
         )
 
-        run_root = Path(self.runs_root) / _safe_token(selected_task_id)
         manifest_scope_feedback = manifest_scope_blocking_feedback_message(
             run_root, source_failure
         )
@@ -5329,12 +5336,14 @@ class BuilderAutomationService:
         validation_stopped = source_failed and _retained_validation_boundary(run_root, source_failure)
         record(
             "blocking_feedback",
-            bool(blocking_feedback) or explicitly_cancelled or validation_stopped,
+            bool(blocking_feedback or explicitly_cancelled or validation_stopped or expired_at),
             (
                 "structured blocking development feedback is preserved"
                 if blocking_feedback
                 else "explicit cancellation will be replayed only through full no-model validation"
                 if explicitly_cancelled
+                else "the expired candidate requires full no-model validation"
+                if expired_at
                 else "executor retained the candidate at deterministic validation; all checks must run again"
                 if validation_stopped
                 else "source task has no preserved structured blocking development feedback"
@@ -5641,6 +5650,8 @@ class BuilderAutomationService:
                 "source_snapshot_digest": source_snapshot.get("digest"),
                 "continuation_contract": current_contract,
             }
+            if expired_at:
+                checkpoint_seed["source_expired_at"] = expired_at
             preflight_digest = "sha256:" + hashlib.sha256(
                 json.dumps(
                     checkpoint_seed,
@@ -5661,6 +5672,8 @@ class BuilderAutomationService:
                 "reason": (
                     "operator_cancelled_revalidation"
                     if explicitly_cancelled
+                    else "expired_validation_timeout"
+                    if expired_at
                     else "deterministic_validation_failure"
                     if validation_stopped
                     else "manifest_scope_requalified_after_guard"
@@ -5675,6 +5688,8 @@ class BuilderAutomationService:
                 "continuation_contract": current_contract,
                 "created_at": _now_iso(),
             }
+            if expired_at:
+                checkpoint["source_expired_at"] = expired_at
             if manifest_scope_feedback:
                 checkpoint["allow_large_manifest_rewrite"] = True
         from adaos.services.builder.retained_work import plan_increment
@@ -5822,8 +5837,8 @@ class BuilderAutomationService:
     ) -> dict[str, Any]:
         """Validate retained source, optionally applying exact guarded edits."""
 
+        from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
         if validation_timeout_seconds is not None:
-            from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
             if (type(validation_timeout_seconds) is not int
                     or not 1 <= validation_timeout_seconds <= MAX_PRESERVED_PYTEST_WALL_SECONDS):
                 raise ValueError("validation timeout is outside platform bounds")
@@ -5849,8 +5864,12 @@ class BuilderAutomationService:
             # gates; a no-model successor must not silently lose UI authority.
             session = self.get_session(object_type, object_id) or {}
             checkpoint = dict(admission.get("checkpoint") or {})
+            wall = int((session.get("execution_budget") or {}).get("max_wall_seconds") or 0)
+            if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
+                prior = retained_test_timeout_seconds(Path(self.runs_root) / _safe_token(checkpoint["source_task_id"]))
+                if prior:
+                    validation_timeout_seconds = min(prior * 2, wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
             if validation_timeout_seconds is not None:
-                wall = int((session.get("execution_budget") or {}).get("max_wall_seconds") or 0)
                 if not wall or validation_timeout_seconds > wall:
                     raise ValueError("validation timeout exceeds execution authority")
                 checkpoint["validation_budget"] = {
@@ -6982,15 +7001,24 @@ class BuilderAutomationService:
                     }
                 )
                 return recovered
-            if (observed.get("status") == "failed" and execution_budget is None and agent_profile is None
-                    and _retained_validation_boundary(
-                        Path(self.runs_root) / _safe_token(str(observed.get("current_task_id") or "")),
-                        observed_failure)):
+            task_id = str(observed.get("current_task_id") or "").strip()
+            validate_retained = False
+            if task_id and observed.get("status") in {"failed", "expired"} and execution_budget is None and agent_profile is None:
+                run_root = Path(self.runs_root) / _safe_token(task_id)
+                if observed["status"] == "expired":
+                    try:
+                        source_task = self.factory.read_task(task_id)
+                    except KeyError:
+                        source_task = {}
+                    validate_retained = bool(retained_validation_expiry(run_root, source_task))
+                else:
+                    validate_retained = _retained_validation_boundary(run_root, observed_failure)
+            if validate_retained:
                 # The mutation already ran. An ordinary retry must validate its
                 # exact retained result, rather than apply the old patch twice.
                 recovered = self.validate_preserved_candidate(
                     object_type=kind, object_id=project_id,
-                    source_task_id=str(observed["current_task_id"]))
+                    source_task_id=task_id)
                 recovered.update(retried_unchanged_request=True, model_started=False)
                 return recovered
         with _LOCK:

@@ -5024,7 +5024,8 @@ def test_preserved_candidate_preflight_keeps_durable_lineage_after_package_repla
     assert admission["checkpoint"]["model_policy"] == "forbid"
 
 
-@pytest.mark.parametrize("boundary", ["cancelled", "validation_timeout", "authoring_failure", "incomplete_candidate"])
+@pytest.mark.parametrize("boundary", ["cancelled", "validation_timeout", "authoring_failure", "incomplete_candidate",
+                                      "expired_validation", "expired_before_validation"])
 def test_preserved_candidate_preflight_admits_only_retained_validation_boundaries(
     tmp_path: Path,
     boundary: str,
@@ -5085,13 +5086,23 @@ def test_preserved_candidate_preflight_admits_only_retained_validation_boundarie
             "error": failure["message"], "classification": {
                 "schema": "adaos.builder.failure_classification.v1",
                 "candidate_checkpoint_ready": boundary != "incomplete_candidate"}}), encoding="utf-8")
+    expired = boundary.startswith("expired_")
+    if expired:
+        (run_root / "runtime" / "state.json").write_text(json.dumps({"status": "cancelled"}))
+        if boundary == "expired_validation":
+            (run_root / "output").mkdir()
+            (run_root / "output" / "test_report.json").write_text(json.dumps({
+                "ok": False, "checks": [{"kind": "pytest.packaged", "status": "timeout", "ok": False,
+                                          "path": "skills/demo/tests", "timeout_seconds": 60}],
+                "errors": ["skills/demo/tests: packaged pytest timed out after 60 seconds: ..."]}))
     service.factory = SimpleNamespace(
         read_task=lambda _task_id: {
             "task_id": task_id,
-            "status": "cancelled" if boundary == "cancelled" else "failed",
+            "status": "expired" if expired else "cancelled" if boundary == "cancelled" else "failed",
+            "expired_at": "2026-10-16T00:02:00+00:00" if expired else None,
             "attempts": 1,
             "cancelled_at": "2026-10-16T00:01:00+00:00",
-            "failure_history": [] if boundary == "cancelled" else [failure],
+            "failure_history": [] if expired or boundary == "cancelled" else [failure],
         }
     )
     session = {
@@ -5105,14 +5116,17 @@ def test_preserved_candidate_preflight_admits_only_retained_validation_boundarie
         source_task_id=task_id,
     )
 
-    if boundary in {"authoring_failure", "incomplete_candidate"}:
+    if boundary in {"authoring_failure", "incomplete_candidate", "expired_before_validation"}:
         assert admission["eligible"] is False
         assert any(item["code"] == "blocking_feedback" for item in admission["blockers"])
         return
     assert admission["eligible"] is True, admission
     checkpoint = admission["checkpoint"]
     assert checkpoint["model_policy"] == "forbid"
-    assert checkpoint["reason"] == ("operator_cancelled_revalidation" if boundary == "cancelled" else "deterministic_validation_failure")
+    assert checkpoint["reason"] == {"cancelled": "operator_cancelled_revalidation",
+                                     "expired_validation": "expired_validation_timeout"}.get(boundary, "deterministic_validation_failure")
+    if expired:
+        assert checkpoint["source_expired_at"] == "2026-10-16T00:02:00+00:00"
     if boundary == "cancelled":
         assert checkpoint["source_cancelled_at"] == "2026-10-16T00:01:00+00:00"
         assert checkpoint["cancellation_identity"].startswith("cancelled:")
@@ -5205,6 +5219,21 @@ def test_preserved_candidate_validation_submits_successor_with_no_model_policy(
                 "source_message_ids": companions["source_message_ids"]}} if retained_scope else {}),
         }
     ]
+
+
+def test_preserved_timeout_retry_grows_only_within_the_original_execution_budget(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    checkpoint = {"mode": "validate_preserved_candidate", "model_policy": "forbid", "source_task_id": "task.tests"}
+    monkeypatch.setattr(type(service), "preflight_preserved_candidate", lambda *_args, **_kwargs: {
+        "session_id": "automation.scenario.recipes", "preflight": {"eligible": True, "checkpoint": checkpoint}})
+    monkeypatch.setattr(type(service), "get_session", lambda *_args: {"execution_budget": {"max_wall_seconds": 100}})
+    monkeypatch.setattr(automation_module, "retained_test_timeout_seconds", lambda _path: 60)
+    calls = []
+    monkeypatch.setattr(type(service), "submit_turn", lambda _self, **kwargs: calls.append(kwargs) or {})
+    response = service.validate_preserved_candidate(object_type="scenario", object_id="recipes")
+    budget = calls[0]["_continuation_checkpoint_override"]["validation_budget"]
+    assert response["model_policy"] == "forbid"
+    assert budget["packaged_pytest_wall_seconds"] == budget["execution_max_wall_seconds"] == 100
 
 
 def test_preserved_candidate_repair_refuses_model_brief(tmp_path: Path) -> None:
