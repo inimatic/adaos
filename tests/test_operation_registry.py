@@ -87,3 +87,17 @@ def test_historical_and_new_application_events_replay_without_viewers(tmp_path):
     assert registry.project_application_events() == 0
     observed = registry.history("hub","publish.1")
     assert [(r["kind"],r["status"]) for r in observed] == [("publish_stable","running"),("publish_stable","completed")]
+
+
+def test_authoring_contract_describes_actual_publication_rows():
+    from jsonschema import validate
+    from adaos.sdk.applications import operation_activity_contract
+    from adaos.services.applications.operation_activity import RECEIVER, _publication_task
+    contract = operation_activity_contract()
+    assert contract["receiver"] == RECEIVER
+    for example in contract["examples"]:
+        validate(example, contract["payload_schema"])
+    row = _publication_task({"operation_id":"appdev.real", "revision":2,
+        "action":"publish_to_registry","stage":"verification","status":"applying",
+        "created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:05:05Z"}, "1.0")
+    validate({"items":[{"task":row}]}, contract["payload_schema"])
