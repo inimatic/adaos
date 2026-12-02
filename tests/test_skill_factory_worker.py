@@ -3222,6 +3222,7 @@ def test_incomplete_orphan_is_failed_with_resumable_partial_candidate(
         "owner": "platform",
         "stage": "model_execution",
         "candidate_checkpoint_ready": True,
+        "model_outcome": "unconfirmed",
         "model_rerun_required": True,
         "recovery_mode": "resume_preserved_candidate",
     }

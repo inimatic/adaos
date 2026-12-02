@@ -9859,7 +9859,8 @@ class BuilderAutomationService:
             identity = (cached or {}).get('session') or {}
             if (identity.get('object_type') == str(object_type)
                     and identity.get('object_id') == str(object_id)
-                    and isinstance((cached or {}).get('automation'), Mapping)):
+                    and isinstance((cached or {}).get('automation'), Mapping)
+                    and 'model_activity' in cached['automation']):
                 return dict(cached)
         session = (
             self.get_session(str(object_type), str(object_id))
@@ -10030,6 +10031,7 @@ class BuilderAutomationService:
             "stage": "automation",
             "status": "idle",
             "phase": "idle",
+            "model_activity": None,
             "busy": False,
             "terminal": False,
             "can_submit": False,
@@ -10040,6 +10042,51 @@ class BuilderAutomationService:
             "steps": BuilderAutomationService._step_projection("idle"),
             "created_at": None,
             "updated_at": None,
+        }
+
+    @staticmethod
+    def _model_activity(
+        session_id: str | None,
+        task_id: str,
+        task: Mapping[str, Any],
+        result: Mapping[str, Any],
+        result_task_id: str,
+    ) -> dict[str, Any]:
+        """Only evidence owned by this invocation can settle a model activity."""
+        state = "unobserved"
+        origin = {}
+        evidence = None
+        if task_id and task.get("task_id") == task_id:
+            request = task.get("realize_request") or {}
+            links = request.get("links") or {}
+            if links.get("automation_session_id") == session_id:
+                scope = links.get("reply_scope") or links
+                origin = {key: scope[key] for key in ("webspace_id", "conversation_id", "topic_id")
+                          if isinstance(scope.get(key), str) and scope[key]}
+            if task.get("status") == "queued":
+                state = "queued"
+            elif task.get("status") == "assigned":
+                state = "awaiting_result"
+            history = task.get("failure_history") or []
+            failure = history[-1] if history and isinstance(history[-1], Mapping) else {}
+            classification = (failure.get("details") or {}).get("classification") or {}
+            if (classification.get("model_outcome") == "unconfirmed" or (
+                    failure.get("stage") == "model_execution"
+                    and failure.get("message") == "Worker supervisor stopped before Codex turn completed")):
+                state, evidence = "reconciliation_required", "worker_interruption"
+        if task_id and result_task_id == task_id and result.get("status") == "completed":
+            provenance = result.get("provenance") or {}
+            if provenance.get("model_outcome") == "completed" or provenance.get("execution_strategy") in {
+                "codex", "codex_continuation"
+            }:
+                state, evidence = "result_recorded", "task_result"
+        return {
+            "session_id": session_id,
+            "task_id": task_id or None,
+            "status": state,
+            "evidence": evidence,
+            "reply_scope": origin,
+            "next_action": "get_diagnostics" if state == "reconciliation_required" else None,
         }
 
     @staticmethod
@@ -10143,6 +10190,9 @@ class BuilderAutomationService:
             "session_id": str(session.get("session_id") or "") or None,
             "status": "awaiting_input" if awaiting_input else status,
             "run_status": status,
+            "model_activity": BuilderAutomationService._model_activity(
+                session.get("session_id"), current_task_id, task, result, result_task_id
+            ),
             "run_terminal": status in _TERMINAL_STATUSES,
             "waiting_for_input": awaiting_input,
             "clarification": copy.deepcopy(clarification),
@@ -11718,6 +11768,9 @@ class BuilderAutomationService:
         ):
             return None
         run_dir = Path(self.runs_root) / _safe_token(task_id)
+        if not (run_dir / "input" / "assignment.json").is_file():
+            # A queued or recently claimed task can legitimately have no local run yet.
+            return None
         journal_completed = LocalSkillFactoryWorker._codex_journal_completed(
             run_dir / "output" / "codex-live.jsonl"
         )
@@ -12616,6 +12669,8 @@ class BuilderAutomationService:
                     if isinstance(session.get("links"), Mapping)
                     else {}
                 ),
+                "reply_scope": {key: session[key] for key in ("webspace_id", "conversation_id", "topic_id")
+                                if isinstance(session.get(key), str) and session[key]},
             },
             "snapshot_context": {
                 "schema": "adaos.skill_factory.task_context.v1",

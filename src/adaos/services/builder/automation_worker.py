@@ -17,7 +17,7 @@ from adaos.services.settings import Settings
 
 
 _QUEUE_STATUSES = {"starting", "queued"}
-_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "expired"}
+_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "expired", "waiting_for_core"}
 
 
 def _settled_result(service: BuilderAutomationService, session: dict) -> dict:
@@ -145,7 +145,7 @@ def run(session_id: str, *, recovery_only: bool = False) -> int:
         }
         result_path.parent.mkdir(parents=True, exist_ok=True)
         result_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return 0 if payload["status"] == "completed" else 1
+        return 0 if payload["status"] in {"completed", "waiting_for_core"} else 1
     except Exception as exc:
         worker_root = worker_root or _worker_root_from_environment(session_id)
         if worker_root is None:

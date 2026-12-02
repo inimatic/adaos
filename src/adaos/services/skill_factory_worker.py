@@ -508,6 +508,8 @@ def _write_compact_json(path: Path, payload: Any) -> None:
 
 
 _IMPLEMENTATION_SDK_SYMBOLS = {
+    "adaos.sdk.builder.automation.get_state",
+    "adaos.sdk.builder.automation.get_diagnostics",
     "adaos.sdk.builder.prototype.history",
     "adaos.sdk.builder.prototype.read_revision",
     "adaos.sdk.builder.prototype.retain_revision",
@@ -1290,6 +1292,13 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                     "with itemsPath=items and click:dynamic, and refresh on mount, "
                     "reconnect, explicit refresh and conversation.agents invalidation."
                 ),
+            },
+            "builder_model_activity": {
+                "methods": ["adaos.sdk.builder.automation.get_state", "adaos.sdk.builder.automation.get_diagnostics"],
+                "result_path": "automation.model_activity",
+                "fields": ["session_id", "task_id", "status", "evidence", "reply_scope", "next_action"],
+                "statuses": ["unobserved", "queued", "awaiting_result", "reconciliation_required", "result_recorded"],
+                "observation": "Reopen with get_state. Use get_diagnostics for reconciliation_required. Preserve the submitted reply_scope and the same task_id. Reading state or diagnostics does not submit another model turn.",
             },
             "system_operational_snapshot": {
                 "methods": ["adaos.sdk.system.get_operational_snapshot"],
@@ -7937,6 +7946,7 @@ class LocalSkillFactoryWorker:
             "owner": "platform",
             "stage": stage,
             "candidate_checkpoint_ready": bool(changed_paths),
+            **({"model_outcome": "unconfirmed"} if model_started else {}),
             "model_rerun_required": True,
             "recovery_mode": (
                 "resume_preserved_candidate"
@@ -8730,6 +8740,8 @@ class LocalSkillFactoryWorker:
                 "validation_only": validation_only or None,
                 "created_at": _now_iso(),
             }
+            if self._codex_journal_completed(output_dir / "codex-live.jsonl"):
+                provenance["model_outcome"] = "completed"
             provenance.update(self._context_run_evidence(
                 runtime_dir, {"task_status": "completed", "independent_validation": "passed"}
             ))
