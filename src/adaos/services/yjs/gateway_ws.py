@@ -10839,6 +10839,7 @@ async def _process_events_command_impl(
             request_id=identity,
             idempotency_key=identity,
             webspace_id=webspace_id,
+            conversation_actor_id=_events_command_principal(device_id, verified_owner)["actor_id"],
         ):
             _publish_bus(topic, event_payload)
 

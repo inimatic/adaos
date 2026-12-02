@@ -17,6 +17,7 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.eventbus import LocalEventBus
 from adaos.services import conversation_store
 from adaos.services import conversation_interactions
+from adaos.services.policy.invocation import verified_invocation
 from adaos.domain import Event
 
 _log = logging.getLogger("adaos.chat_io.nlu_bridge")
@@ -292,6 +293,7 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                         actor_id=f"transport:{_text(action_meta.get('io_type')) or 'chat'}:{_text(action_meta.get('user_id')) or 'unknown'}",
                         idempotency_key=idempotency_key,
                         metadata=action_meta,
+                        transport_verified=trusted_callback(_text(action_meta.get("io_type")), evt.source),
                     )
                 except conversation_interactions.ConversationInteractionError:
                     _publish_rejected_action(
@@ -314,6 +316,10 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
             text, webspace_id, meta = _extract_text_io_input(env)
             if not text:
                 return
+            transport = _text(meta.get("io_type"))
+            user_id = _text(meta.get("user_id"))
+            transport_verified = bool(user_id and trusted_callback(transport, evt.source))
+            actor_id = f"transport:{transport or 'chat'}:{user_id or 'unknown'}"
             idempotency_key = _text(meta.get("idempotency_key"))
             if idempotency_key:
                 receipt = conversation_store.claim_transport_ingress(
@@ -340,12 +346,10 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 try:
                     action_result = conversation_interactions.submit_action_token(
                         text,
-                        actor_id=(
-                            f"transport:{_text(meta.get('io_type')) or 'chat'}:"
-                            f"{_text(meta.get('user_id')) or 'unknown'}"
-                        ),
+                        actor_id=actor_id,
                         idempotency_key=idempotency_key or f"transport-raw-action:{text}",
                         metadata={**dict(meta), "legacy_text_action": True},
+                        transport_verified=transport_verified,
                     )
                 except conversation_interactions.ConversationInteractionError:
                     _publish_rejected_action(
@@ -374,12 +378,10 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 action_result = conversation_interactions.submit_exact_action_label(
                     conversation_id,
                     text,
-                    actor_id=(
-                        f"transport:{_text(meta.get('io_type')) or 'chat'}:"
-                        f"{_text(meta.get('user_id')) or 'unknown'}"
-                    ),
+                    actor_id=actor_id,
                     idempotency_key=idempotency_key or f"transport-text-action:{conversation_id}:{text}",
                     metadata=meta,
+                    transport_verified=transport_verified,
                 )
                 if action_result.get("status") == "resolved":
                     bus.publish(
@@ -412,14 +414,20 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 payload["webspace_id"] = webspace_id
             if meta:
                 payload["_meta"] = meta
-            bus.publish(
-                Event(
-                    type="dialog.user_message",
-                    source="chat_io." + _text(meta.get("io_type") or "telegram"),
-                    ts=evt.ts,
-                    payload=payload,
+            with verified_invocation(
+                request_id=idempotency_key if transport_verified else None,
+                idempotency_key=idempotency_key if transport_verified else None,
+                webspace_id=webspace_id if transport_verified else None,
+                conversation_actor_id=actor_id if transport_verified else None,
+            ):
+                bus.publish(
+                    Event(
+                        type="dialog.user_message",
+                        source="chat_io." + (transport or "telegram"),
+                        ts=evt.ts,
+                        payload=payload,
+                    )
                 )
-            )
             if idempotency_key:
                 conversation_store.mark_transport_ingress_dispatched(idempotency_key)
         except Exception:

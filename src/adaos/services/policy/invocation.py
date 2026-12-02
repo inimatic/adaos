@@ -31,6 +31,7 @@ def verified_invocation(
     request_id: str | None,
     idempotency_key: str | None,
     webspace_id: str | None = None,
+    conversation_actor_id: str | None = None,
 ) -> Iterator[None]:
     """Bind request identity and addressed webspace at trusted ingress."""
 
@@ -41,6 +42,8 @@ def verified_invocation(
     bound_webspace = str(webspace_id or "").strip()
     if bound_webspace:
         value["webspace_id"] = bound_webspace
+    if conversation_actor_id:
+        value["conversation_actor_id"] = conversation_actor_id
     marker = _INVOCATION.set(value)
     try:
         yield

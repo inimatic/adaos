@@ -366,13 +366,13 @@ class BuilderProjectCatalogService:
         )
         from .workflow_authority import WorkflowAuthority
 
-        authority = WorkflowAuthority(self.state_dir)
+        read_authority = WorkflowAuthority(self.state_dir).catalog_reader()
 
         def summary(root: Path, object_type: str, object_id: str) -> dict:
             # DEV-file metadata/cache is a projection of the old location, not
             # authority for adopted projects or their owned components. Do not
             # hydrate the full workflow/portfolio just to read these fields.
-            selected = authority.read(f"{object_type}:{object_id}")
+            selected = read_authority(f"{object_type}:{object_id}")
             if selected is not None:
                 return {
                     "archived": bool(selected.get("archived")),

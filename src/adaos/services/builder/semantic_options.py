@@ -30,6 +30,7 @@ def present_options(
     principal_scope: Sequence[str],
     locale: str = "en",
     webspace_id: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     scopes = list(dict.fromkeys(str(scope).strip() for scope in principal_scope))
     if not conversation_id.strip() or not scopes or any(
@@ -49,6 +50,8 @@ def present_options(
     }
     if webspace_id:
         metadata["reply_webspace_id"] = webspace_id
+    if thread_id:
+        metadata["thread_id"] = thread_id
     existing = conversation_store.get_interaction(identifier)
     if existing is not None:
         retained = existing.get("metadata") or {}
