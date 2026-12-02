@@ -180,8 +180,12 @@ async function switchTo(scenario,index){
   assert.equal(query.has('builder_object_id')||query.has('builder_object_type'),false,'another application retained Builder entity parameters')
  }
  await page.evaluate(()=>{window.__expectedProjectionTransition=null})
- assert.ok((await read()).widgetCount>0,'applied application has no page widgets')
- report.transitions.push({index,scenario,durationMs:Date.now()-started,generation:(await read()).materialization.projectionGeneration,phases})
+ const applied=await read()
+ assert.ok(applied.widgetCount>0,'applied application has no page widgets')
+ const releaseDigest=applied.materialization.applicationReleaseDigest
+ assert.equal(releaseDigest,cases.find(entry=>entry.scenario_id===scenario)?.release_digest,
+  'applied projection did not use the exact installed Application selection')
+ report.transitions.push({index,scenario,durationMs:Date.now()-started,generation:applied.materialization.projectionGeneration,releaseDigest,phases})
  console.log(JSON.stringify({transition:index,scenario,durationMs:report.transitions.at(-1).durationMs}))
  if(typeof index==='number')assert.ok(report.transitions.at(-1).durationMs<30000,
   'a normal projection exceeded the interactive convergence budget')
@@ -322,18 +326,36 @@ try{
  const rapid=await page.evaluate(async webspace=>{
   const app=window.ng.getComponent(document.querySelector('app-root'))
   const actions=window.ng.getComponent(document.querySelector('ada-desktop')).pageActions
+  const client=actions.adaos, send=client.sendEventsCommand
   const navigate=scenario=>actions.handle({type:'callHost',target:'desktop.scenario.set',
     params:{webspace_id:webspace,scenario_id:scenario,wait_for_rebuild:false}})
-  const previous=navigate('applications')
-  await new Promise(resolve=>setTimeout(resolve,20))
-  window.__expectedProjectionTransition={from:app.ydoc.getMaterializationSnapshot().currentScenario,to:'web_desktop'}
-  const latest=navigate('web_desktop')
-  return {oldResult:await previous,latestResult:await latest,target:'web_desktop'}
+  let markHeld, releasePrevious
+  const previousHeld=new Promise(resolve=>{markHeld=resolve})
+  const dispatchPrevious=new Promise(resolve=>{releasePrevious=resolve})
+  client.sendEventsCommand=async function(target,body,...args){
+   if(target==='desktop.scenario.set'&&body.scenario_id==='applications'){
+    markHeld(true)
+    await dispatchPrevious
+   }
+   return send.call(this,target,body,...args)
+  }
+  try{
+   const previous=navigate('applications')
+   if(!await Promise.race([previousHeld,previous.then(()=>false)]))throw new Error('older navigation did not reach transport')
+   window.__expectedProjectionTransition={from:app.ydoc.getMaterializationSnapshot().currentScenario,to:'web_desktop'}
+   const latestResult=await navigate('web_desktop')
+   releasePrevious()
+   return {oldResult:await previous,latestResult,target:'web_desktop',delayedPrevious:true}
+  }finally{
+   releasePrevious()
+   client.sendEventsCommand=send
+  }
  },webspace)
+ report.rapidNavigation=rapid
  assert.equal(rapid.latestResult,true,'latest rapid navigation was rejected')
+ assert.equal(rapid.oldResult,false,'late earlier navigation was accepted')
  await waitFor(rapid.target)
  await page.evaluate(()=>{window.__expectedProjectionTransition=null})
- report.rapidNavigation=rapid
  await checkPendingStateUrl()
  // Explicit provider disconnect/reconnect exercises production recovery without
  // restarting Core, touching another tab, or replaying a business operation.
