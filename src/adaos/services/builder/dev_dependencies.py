@@ -497,6 +497,26 @@ def _reload_dev_skill_handler(
         return executor.submit(copied.run, lambda: asyncio.run(reload())).result()
 
 
+def _fixture_service_declaration(
+    binding: Mapping[str, Any], receipt: Mapping[str, Any], version: Any, slot: str,
+) -> bool:
+    """A fixture consumes declarations from the exact DEV slot without opening a service."""
+    selection = receipt.get("selection") or {}
+    return (
+        binding.get("mode") in {"fixture", "mock"}
+        and binding.get("adapter") == "prototype_data"
+        and binding.get("external_provider_selected") is False
+        and binding.get("provider_opened") is False
+        and receipt.get("service_process_only") is True
+        and receipt.get("reason") == "service_process_owns_handlers"
+        and (receipt.get("postcheck") or {}).get("ok") is True
+        and bool(receipt.get("source_manifest_digest"))
+        and bool(version and slot)
+        and selection.get("version") == str(version)
+        and selection.get("slot") == slot
+    )
+
+
 def prepare_dev_prototype_dependencies(
     scenario_id: str,
     *,
@@ -544,11 +564,17 @@ def prepare_dev_prototype_dependencies(
                 mounted_root = str(declaration_after.get("artifact_root") or "").strip()
                 previous_root = str(declaration_before.get("artifact_root") or "").strip()
                 reactivation: dict[str, Any] | None = None
+                runtime = manifest.get("runtime") or {}
+                service_owned = (
+                    isinstance(runtime, Mapping) and runtime.get("kind") == "service"
+                    and runtime.get("in_process_events") is not True
+                )
+                admission = "process_handler_current"
                 if not mounted_root:
                     raise RuntimeError(
                         f"DEV skill {name!r} did not publish its mounted declaration"
                     )
-                if previous_root != mounted_root:
+                if previous_root != mounted_root or service_owned:
                     reactivation = _reload_dev_skill_handler(
                         dev_skills,
                         name,
@@ -572,7 +598,18 @@ def prepare_dev_prototype_dependencies(
                         and str(reactivation.get("reason") or "")
                         == "reactivation_preflight_no_in_process_handlers"
                     )
-                    if not bool(reactivation.get("ok")) and not allowed_declaration_only:
+                    admission = "process_handler_reactivated"
+                    if service_owned:
+                        if not _fixture_service_declaration(binding, reactivation, manifest.get("version"), slot):
+                            if binding.get("mode") in {"fixture", "mock"}:
+                                remedy = "Verify the mounted DEV version and slot, then retry Preview."
+                            else:
+                                remedy = "Select a fixture profile for Preview or verify the live service in its runtime."
+                            item["remediation"] = f"DEV service {name} ({manifest.get('version')}, slot {slot}). {remedy}"
+                            raise RuntimeError(item["remediation"])
+                        admission = "fixture_service_declaration"
+                        item["service_readiness_verified"] = False
+                    elif not bool(reactivation.get("ok")) and not allowed_declaration_only:
                         raise RuntimeError(
                             str(
                                 reactivation.get("reason")
@@ -585,9 +622,7 @@ def prepare_dev_prototype_dependencies(
                         "ready": True,
                         "version": str(manifest.get("version") or "").strip() or None,
                         "slot": slot,
-                        "admission": "process_handler_reactivated"
-                        if reactivation is not None
-                        else "process_handler_current",
+                        "admission": admission,
                         "artifact_root": mounted_root,
                         **(
                             {"reactivation": reactivation}
@@ -625,6 +660,9 @@ def prepare_dev_prototype_dependencies(
     }
     if not ok:
         result["error"] = "builder_dev_dependency_preflight_failed"
+        remedies = [item["remediation"] for item in skills if item.get("remediation")]
+        if remedies:
+            result["remediation"] = " ".join(remedies[:3])
     result["fingerprint"] = _fingerprint(
         {
             "skills": [
