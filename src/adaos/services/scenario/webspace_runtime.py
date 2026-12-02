@@ -6265,12 +6265,9 @@ class WebspaceScenarioRuntime:
             )
             dependency_preflight_ms = _elapsed_ms(dependency_preflight_started)
             if not bool(dependency_preflight.get("ok")):
-                raise RuntimeError(
-                    str(
-                        dependency_preflight.get("error")
-                        or "builder_dev_dependency_preflight_failed"
-                    )
-                )
+                code = dependency_preflight.get("error") or "builder_dev_dependency_preflight_failed"
+                remedy = dependency_preflight.get("remediation")
+                raise RuntimeError(f"{code}. {remedy}" if remedy else str(code))
         stage_started = time.perf_counter()
         declarations = self._collect_skill_decls(source_mode)
         declaration_ms = _elapsed_ms(stage_started)
