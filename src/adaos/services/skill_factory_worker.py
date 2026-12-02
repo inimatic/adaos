@@ -715,7 +715,10 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "Rights, grants, webspace and exact source are checked on every step. "
                 "No daemon threads, browser timer executing paid work, invented "
                 "caller/approval, or application-owned Core credentials. A separate "
-                "read-only pageSchema.autoActions state probe can observe progress."
+                "read-only pageSchema.autoActions state probe can observe progress. "
+                "Core mirrors scoped continuation stages in the operations section of "
+                "adaos.sdk.system.get_operational_snapshot. Correlate receipt.id with "
+                "operation_id on the originating node, including after reconnect."
             ),
             "authorization": (
                 "Use the caller permissions specified by each domain response contract. "

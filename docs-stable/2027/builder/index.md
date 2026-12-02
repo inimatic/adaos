@@ -35,6 +35,14 @@ Connected members exchange retained revisions with their hub. An offline node
 can show an older observation until it reconnects. A public release can be
 correlated with an installation on another subnet using the release digest.
 
+Core records the lifecycle of a new SDK continuation when its admitted
+invocation has a desktop. The operation ID is the ID in the continuation
+receipt. The node records scheduling, waiting, each execution attempt and the
+outcome in the same transaction as the queue change. The subnet snapshot
+exposes these stages and their timestamps. The invocation arguments and
+reply route stay in the local queue. Continuations created before this
+observation support remain available through their original SDK receipts.
+
 Qualify long-running changes by stopping a worker after its effect commits
 and before it sends its result. Restart it and verify the same operation ID,
 one external effect and delivery to the original recipient. Also exercise a
