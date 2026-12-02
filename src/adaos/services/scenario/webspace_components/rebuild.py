@@ -142,6 +142,9 @@ class WebspaceRebuildService:
         if (
             effective_materialization_identity is None
             and requested_action in {
+                "create",
+                "reload",
+                "reset",
                 "runtime_selection_refresh",
                 "scenario_switch_rebuild",
                 "startup_materialization_hydration",

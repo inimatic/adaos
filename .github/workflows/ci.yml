@@ -208,6 +208,7 @@ jobs:
         tests/test_application_runtime_placement.py
         tests/test_application_runtime_channel.py
         tests/test_webspace_scenario_switching_service.py
+        tests/test_webspace_phase2.py::test_scenario_rebuild_carries_selected_application_identity
         tests/test_webspace_phase2.py::test_switch_webspace_scenario_defers_locked_secondary_overlay
         --junitxml=reports/application-admission-junit.xml
     - name: Verify recovered storage and deployment branch contracts
