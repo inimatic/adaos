@@ -344,6 +344,11 @@ def test_implementation_sdk_contract_includes_automation_inventory_closure() -> 
     assert "resources" in system_contract["sections"]
     assert "members" in system_contract["sections"]
     assert "applications" in system_contract["sections"]
+    from adaos.sdk import system
+
+    assert set(system_contract["sections"]) == system._ALL_SECTIONS
+    assert system_contract["result"]["section_fields"]["operations"] == ["operations"]
+    assert system_contract["result"]["operation_snapshot"]["identity"] == ["node_id", "operation_id"]
     assert {"skills", "development", "activity", "technical"}.issubset(
         system_contract["sections"]
     )
@@ -6683,8 +6688,11 @@ def test_codex_executor_materializes_filtered_commit_bound_sdk(
     (client_root / "src/app/renderer/widgets/list.widget.component.ts").write_text(
         "export const dirtyWorktreeValue = true\n", encoding="utf-8"
     )
-    executor = SubprocessCodexExecutor(repo_root=repo_root)
-
+    linked_root = tmp_path / "worker-checkout"
+    subprocess.run(["git", "worktree", "add", "--detach", str(linked_root), "HEAD"],
+                   cwd=repo_root, check=True, capture_output=True)
+    assert not (linked_root / client_root.relative_to(repo_root) / ".git").exists()
+    executor = SubprocessCodexExecutor(repo_root=linked_root)
     snapshot = executor._materialize_sdk_snapshot(tmp_path / "task-runtime")
 
     assert snapshot is not None

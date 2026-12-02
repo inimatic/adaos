@@ -1308,6 +1308,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                     "skills",
                     "development",
                     "activity",
+                    "operations",
                     "technical",
                 ],
                 "bounds": {"limit": {"minimum": 1, "maximum": 500}},
@@ -1359,12 +1360,21 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                         "incidents": ["incidents", "reliability"],
                         "update": ["update", "update_controls"],
                         "applications": ["applications", "application_updates"],
+                        "operations": ["operations"],
                         "resources": ["resources"],
                         "members": ["members", "member_summary"],
                         "skills": ["skills", "skill_summary"],
                         "development": ["development_delivery"],
                         "activity": ["activity"],
                         "technical": ["technical"],
+                    },
+                    "operation_snapshot": {
+                        "schema": "adaos.operations.snapshot.v1",
+                        "fields": ["subnet_id", "revision", "items"],
+                        "identity": ["node_id", "operation_id"],
+                        "required_row_fields": ["node_id", "operation_id", "kind", "status", "revision", "started_at", "updated_at"],
+                        "optional_row_fields": ["application_id", "webspace_id", "version", "release_digest", "stage"],
+                        "usage": "Request sections=['operations'] for the current desktop. Replace the visible items on each snapshot and on reconnect. A remote node may report later. Observation has no execution side effects.",
                     },
                     "progressive_system_fields": {
                         "skill_summary": [
@@ -5312,6 +5322,21 @@ def _run(
     )
 
 
+def _client_repository_for_commit(core_root: Path, relative: Path, commit: str) -> Path:
+    """Find the pinned client in this worktree or its primary checkout."""
+    common_dir = Path(_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=core_root))
+    for checkout in dict.fromkeys((core_root / relative, common_dir.parent / relative)):
+        if not (checkout / ".git").exists():
+            continue
+        probe = _run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=checkout, timeout=30)
+        if probe.returncode == 0:
+            return checkout
+    raise RuntimeError(
+        f"Builder SDK snapshot requires Client commit {commit}. "
+        f"Initialize the pinned dependency with git submodule update --init -- {relative.as_posix()}."
+    )
+
+
 def _materialize_commit_paths(
     *,
     repository: Path,
@@ -6325,7 +6350,6 @@ class SubprocessCodexExecutor:
         root.mkdir(parents=True, exist_ok=True)
         commit = _git(["rev-parse", "HEAD"], cwd=self.repo_root)
         client_relative = Path("src/adaos/integrations/adaos-client")
-        client_root = self.repo_root / client_relative
         client_commit = ""
         client_tree = _run(
             ["git", "ls-tree", commit, "--", client_relative.as_posix()],
@@ -6366,11 +6390,7 @@ class SubprocessCodexExecutor:
             )
             client_materialization: dict[str, Any] | None = None
             if client_commit:
-                if not client_root.is_dir():
-                    raise RuntimeError(
-                        "cannot materialize commit-bound Client reference: "
-                        f"submodule worktree is missing at {client_root}"
-                    )
+                client_root = _client_repository_for_commit(self.repo_root, client_relative, client_commit)
                 client_destination = (sdk_root / client_relative).resolve()
                 client_destination.mkdir(parents=True, exist_ok=True)
                 client_materialization = _materialize_commit_paths(
