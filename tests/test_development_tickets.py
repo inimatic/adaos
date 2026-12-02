@@ -756,6 +756,8 @@ def test_validation_only_qualification_requires_exact_source_preconditions(tmp_p
 
 
 class _FakeFailingBuilderAutomation(_FakeBuilderAutomation):
+    failure_status = "failed"
+
     def status(self, *, object_type: str, object_id: str):
         suffix = str(self.counter or 1)
         return self._failed_payload(
@@ -772,8 +774,8 @@ class _FakeFailingBuilderAutomation(_FakeBuilderAutomation):
                 "schema": "adaos.builder.automation_session_projection.v1",
                 "session_id": session_id,
                 "task_id": task_id,
-                "status": "failed",
-                "phase": "failed",
+                "status": self.failure_status,
+                "phase": self.failure_status,
                 "terminal": True,
                 "busy": False,
                 "change_id": f"change.{suffix}",
@@ -785,11 +787,11 @@ class _FakeFailingBuilderAutomation(_FakeBuilderAutomation):
             },
             "session": {
                 "session_id": session_id,
-                "status": "failed",
+                "status": self.failure_status,
                 "current_task_id": task_id,
                 "task": {
                     "task_id": task_id,
-                    "status": "failed",
+                    "status": self.failure_status,
                     "failure": {"message": "codex timeout"},
                     "realize_request": {"links": dict(links)},
                 },
@@ -3691,10 +3693,12 @@ def test_autonomous_repair_starts_successor_after_published_workflow(tmp_path: P
     assert automation.calls[0]["links"]["development_ticket_id"] == ticket["ticket_id"]
 
 
-def test_failed_autonomous_repair_returns_ticket_to_builder_queue_with_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure_status", ["failed", "expired"])
+def test_failed_autonomous_repair_returns_ticket_to_builder_queue_with_evidence(tmp_path: Path, failure_status: str) -> None:
     service = DevelopmentTicketService(state_dir=tmp_path)
     repair_service = BuilderRepairService(state_dir=tmp_path)
     automation = _FakeFailingBuilderAutomation()
+    automation.failure_status = failure_status
     signal = service.capture_signal(
         kind="development_request",
         summary="Tune Demo Metrics Resource Workbench marker",
@@ -3737,13 +3741,14 @@ def test_failed_autonomous_repair_returns_ticket_to_builder_queue_with_evidence(
     assert result["ticket"]["status"] == "ready_for_builder"
     builder_ref = result["ticket"]["builder_refs"][0]
     assert builder_ref["status"] == "failed"
-    assert builder_ref["automation_status"] == "failed"
+    assert builder_ref["automation_status"] == failure_status
     evidence_types = {ref["type"] for ref in result["ticket"]["evidence_refs"]}
     assert {"builder_automation", "skill_factory_task", "builder_change", "validation"} <= evidence_types
     assert any(item["kind"] == "builder_automation_failed" for item in result["ticket"]["history"])
     repair = repair_service.list(project_id="demo_metrics_skill")[0]
     assert repair["status"] == "in_progress"
-    assert repair["context"]["automation"]["status"] == "failed"
+    assert repair["work_status"] == "failed"
+    assert repair["context"]["automation"]["status"] == failure_status
     assert repair["context"]["usage"]["receipt_status"] == "unavailable"
 
 
