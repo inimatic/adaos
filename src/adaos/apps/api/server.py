@@ -1807,23 +1807,6 @@ async def _core_update_countdown_worker(
     source_policy_snapshot: dict[str, Any] | None = None,
 ) -> None:
     from adaos.services.source_policy import SourcePolicyError
-    started_at = time.time()
-    await write_core_update_status_async(
-        {
-            "state": "countdown",
-            "phase": "countdown",
-            "action": action,
-            "target_rev": target_rev,
-            "target_version": target_version,
-            "source_policy": source_policy_snapshot,
-            "reason": reason,
-            "countdown_sec": countdown_sec,
-            "drain_timeout_sec": drain_timeout_sec,
-            "signal_delay_sec": signal_delay_sec,
-            "started_at": started_at,
-            "scheduled_for": started_at + countdown_sec,
-        }
-    )
     try:
         await asyncio.sleep(max(0.0, float(countdown_sec)))
         plan = {
@@ -2178,7 +2161,11 @@ async def _runtime_context(app: FastAPI):
     # 3.6) стартуем RouterService с локальной шиной
     _mount_browser_assets_static(app)
 
-    router_service = RouterService(eventbus=app.state.bus, base_dir=app.state.ctx.paths.base_dir())
+    router_service = RouterService(
+        eventbus=app.state.bus,
+        base_dir=app.state.ctx.paths.base_dir(),
+        hub_restarted=bool(app.state.restart_marker),
+    )
     app.state.router_service = router_service
     from adaos.services.conversation_delivery import DeliveryWorker
 

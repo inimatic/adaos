@@ -68,6 +68,69 @@ async def _drain_voice_chat_persist(router: RouterService) -> None:
             return
 
 
+async def test_hub_lifecycle_notices_survive_restart_and_refresh_general_chat(monkeypatch) -> None:
+    from adaos.services import conversation_store
+    from adaos.services.agent_context import get_ctx
+
+    ctx = get_ctx()
+    config = SimpleNamespace(role="hub", subnet_id="lifecycle-test", node_id="hub-node")
+    monkeypatch.setattr(router_service_module, "get_ctx", lambda: SimpleNamespace(config=config, paths=ctx.paths, sql=ctx.sql))
+    monkeypatch.setattr(router_service_module, "load_rules", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(router_service_module, "watch_rules", lambda *_args, **_kwargs: lambda: None)
+    monkeypatch.setattr(router_service_module, "_voice_snapshot_yroom_ready", lambda _ws: True)
+    monkeypatch.setattr(router_service_module, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(router_service_module, "runtime_instance_id", lambda: "hub-before-restart")
+
+    bus = LocalEventBus()
+    router = RouterService(eventbus=bus, base_dir=Path("."))
+    await router.start()
+    bus.publish(Event(type="sys.ready", source="lifecycle", ts=1, payload={}))
+    for now in (2, 3):
+        bus.publish(Event(type="core.update.status", source="core.update", ts=now, payload={
+            "state": "countdown", "started_at": 2, "updated_at": now,
+        }))
+    for topic, now in (("subnet.stopping", 4), ("subnet.stopped", 5)):
+        bus.publish(Event(type=topic, source="api", ts=now, payload={"reason": "cli.restart"}))
+    assert await bus.wait_for_idle(timeout=5)
+    await router.stop()
+
+    monkeypatch.setattr(router_service_module, "runtime_instance_id", lambda: "hub-after-restart")
+    bus = LocalEventBus()
+    router = RouterService(eventbus=bus, base_dir=Path("."), hub_restarted=True)
+    snapshots = []
+
+    def observe_stream(ev: Event):
+        if (ev.payload.get("params") or {}).get("feed_scope") == "all":
+            snapshots.append(ev.payload["data"]["messages"])
+
+    await router.start()
+    bus.subscribe("io.out.stream.publish", observe_stream)
+    bus.publish(Event(type="sys.ready", source="lifecycle", ts=6, payload={}))
+    assert await bus.wait_for_idle(timeout=5)
+    bus.publish(Event(type="webio.stream.subscription.changed", source="test", ts=7, payload={
+        "receiver": "voice_chat.messages", "webspace_id": "dev1", "action": "subscribed",
+        "params": {"feed_scope": "all"},
+    }))
+    assert await bus.wait_for_idle(timeout=5)
+    before_update = [
+        "Hub запущен.", "Обновление Hub запланировано.", "Hub перезапускается.",
+        "Hub остановлен.", "Hub перезапущен.",
+    ]
+    assert [message["text"] for message in snapshots[-1]] == before_update
+
+    bus.publish(Event(type="node.status", source="lifecycle", ts=8, payload={
+        "node_id": "hub-node", "subnet_id": "lifecycle-test", "runtime": {"supervisor_runtime": {
+            "available": True, "status": {"state": "succeeded", "phase": "validate", "updated_at": 8},
+            "attempt": {"requested_at": 2},
+        }},
+    }))
+    assert await bus.wait_for_idle(timeout=5)
+    assert [message["text"] for message in snapshots[-1]] == [*before_update, "Обновление Hub завершено."]
+    assert all(message["from"] == "system" for message in snapshots[-1])
+    assert not conversation_store.list_webspace_projection("dev1")["messages"]
+    await router.stop()
+
+
 async def test_committed_shared_publication_reaches_origin_without_rematerializing_history(monkeypatch):
     from adaos.services import conversation_store, conversation_publication, dialog_runtime
     from adaos.services.agent_context import get_ctx as actual_ctx
@@ -1229,9 +1292,9 @@ async def test_dialog_channel_select_supports_builder_and_persisted_skill_channe
     dialog_runtime.reset_all()
 
 
-@pytest.mark.parametrize('verified_user', [True, False])
-async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch, verified_user) -> None:
-    from adaos.services import dialog_runtime
+@pytest.mark.parametrize(('verified_user', 'slow_builder'), [(True, False), (False, False), (True, True)])
+async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch, verified_user, slow_builder) -> None:
+    from adaos.services import conversation_store, dialog_runtime
     from adaos.domain.personalization_access import SubjectRef
     from adaos.services.policy.caller import current_caller, verified_caller
 
@@ -1253,6 +1316,10 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     seen_nlu: list[Event] = []
     seen_stream: list[Event] = []
     webspace_id = "builder-addressed-ws"
+    allow_builder_result = threading.Event()
+    acknowledgement_visible = asyncio.Event()
+    if slow_builder:
+        monkeypatch.setattr(router_service_module, "_BUILDER_CHAT_ACK_DELAY_S", 0.01)
 
     monkeypatch.setattr(
         router_service_module,
@@ -1279,6 +1346,8 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
 
     def _run_tool(skill, tool, payload, **opts):
         calls.append((skill, tool, dict(payload), dict(opts)))
+        if slow_builder:
+            assert allow_builder_result.wait(timeout=10)
         return {
             "ok": True,
                 "message": "builder draft created",
@@ -1322,7 +1391,16 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     router = RouterService(eventbus=bus, base_dir=Path("."))
     await router.start()
     bus.subscribe("nlp.intent.detect.request", lambda ev: seen_nlu.append(ev))
-    bus.subscribe("io.out.stream.publish", lambda ev: seen_stream.append(ev))
+
+    def observe_stream(ev: Event):
+        seen_stream.append(ev)
+        data = ev.payload.get("data") or {}
+        if (ev.payload.get("params") or {}).get("feed_scope") == "agent" and any(
+            str(message.get("id") or "").startswith("m.builder.accepted.") for message in data.get("messages", [])
+        ):
+            acknowledgement_visible.set()
+
+    bus.subscribe("io.out.stream.publish", observe_stream)
 
     bus.publish(
         Event(
@@ -1384,6 +1462,14 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
             },
         )
     )
+    if slow_builder:
+        try:
+            await asyncio.wait_for(acknowledgement_visible.wait(), timeout=6)
+            await _drain_voice_chat_persist(router)
+            trace = conversation_store.get_turn_trace(calls[0][2]["_meta"]["turn_trace_id"])
+            assert trace["status"] == "started"
+        finally:
+            allow_builder_result.set()
     await bus.wait_for_idle(timeout=5.0)
     await _drain_voice_chat_persist(router)
 
@@ -1396,7 +1482,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     assert calls[0][2]["_meta"]["dialog_channel_id"] == "builder"
     source_message_id = calls[0][2]["_meta"]["source_message_id"]
     messages = doc.get_map("data")["voice_chat"]["messages"]
-    assert any(row["id"] == source_message_id and row["from"] == "user" for row in messages)
+    assert any(row["id"] == source_message_id and row["from"] == "user" for row in messages), messages
     state = dialog_runtime.get_active_channel(webspace_id)
     assert state is not None
     assert state.channel_id == "builder"
@@ -1405,6 +1491,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     assert doc.get_map("data")["dialog"]["active_channel_id"] == "builder"
     builder_messages = doc.get_map("data")["voice_chat"]["messages"]
     assert builder_messages[0]["active_agent_id"] == "agent:builder_skill:builder"
+    assert acknowledgement_visible.is_set() == slow_builder
     assert any(
         item.get("from") == "hub" and item.get("text") == "builder draft created"
         for item in builder_messages

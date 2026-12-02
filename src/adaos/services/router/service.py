@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from typing import Any, Callable, Mapping
 from pathlib import Path
 import asyncio
@@ -22,7 +23,11 @@ from adaos.domain import Event
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx
 from adaos.services.node_config import load_config
-from adaos.services.runtime_identity import runtime_transition_role
+from adaos.services.runtime_identity import (
+    runtime_instance_id,
+    runtime_shared_state_write_authorized,
+    runtime_transition_role,
+)
 from .rules_loader import load_rules, watch_rules
 from .media_routes import build_media_route_refresh_payload, resolve_media_route_state
 from adaos.services.registry.subnet_directory import get_directory
@@ -58,8 +63,10 @@ _log = logging.getLogger("adaos.router.service")
 
 
 _WEBIO_RECEIVER_METADATA_CACHE_TTL_S = 2.0
+_BUILDER_CHAT_ACK_DELAY_S = 0.75
 
 from . import dialog_registry as _dialog_registry
+from . import hub_lifecycle_chat
 from . import telegram_projection as _telegram_projection
 from . import max_projection
 from . import voice_chat_stream as _voice_chat_stream
@@ -518,9 +525,10 @@ def _webio_stream_admit(*args: Any, **kwargs: Any) -> Any:
 
 
 class RouterService:
-    def __init__(self, eventbus: LocalEventBus, base_dir: Path) -> None:
+    def __init__(self, eventbus: LocalEventBus, base_dir: Path, *, hub_restarted: bool = False) -> None:
         self.bus = eventbus
         self.base_dir = base_dir
+        self._hub_restarted = hub_restarted
         self._started = False
         self._conversation_store_active = False
         self._stop_watch: Callable[[], None] | None = None
@@ -2757,6 +2765,18 @@ class RouterService:
 
             _start_persist_worker()
 
+        def _local_hub_lifecycle_conversation(target_node_id: str | None = None) -> str | None:
+            try:
+                config = get_ctx().config
+            except Exception:
+                return None
+            subnet_id = str(getattr(config, "subnet_id", "") or "")
+            if getattr(config, "role", None) != "hub" or not subnet_id:
+                return None
+            if target_node_id and not node_identities_match(target_node_id, config.node_id):
+                return None
+            return hub_lifecycle_chat.hub_lifecycle_conversation_id(subnet_id)
+
         async def _publish_voice_chat_snapshot(
             webspace_id: str,
             target_node_id: str | None,
@@ -2789,6 +2809,7 @@ class RouterService:
                     webspace_id,
                     limit=VOICE_CHAT_VISIBLE_TAIL,
                     max_items=VOICE_CHAT_HISTORY_LIMIT,
+                    hub_lifecycle_conversation=_local_hub_lifecycle_conversation(target_node_id),
                 )
                 aggregate_messages = [
                     dict(item)
@@ -3057,6 +3078,7 @@ class RouterService:
                     before_cursor=before_cursor,
                     limit=VOICE_CHAT_VISIBLE_TAIL,
                     max_items=VOICE_CHAT_HISTORY_LIMIT,
+                    hub_lifecycle_conversation=_local_hub_lifecycle_conversation(target_node_id),
                 )
                 window = [
                     dict(item)
@@ -3141,6 +3163,44 @@ class RouterService:
                 active_agent_id=active_agent_id,
             )
 
+        async def _refresh_general_chat_subscriptions(webspace_id: str | None = None) -> None:
+            for ws, node, channel, agent, feed_scope in tuple(self._voice_chat_general_subscriptions):
+                if webspace_id is None:
+                    if not _local_hub_lifecycle_conversation(node):
+                        continue
+                elif ws != webspace_id:
+                    continue
+                await _publish_voice_chat_snapshot(
+                    ws,
+                    node or None,
+                    dialog_channel_id=channel,
+                    active_agent_id=agent,
+                    feed_scope=feed_scope,
+                    suppress_unchanged=True,
+                )
+
+        recent_hub_notices: deque[str] = deque(maxlen=32)
+
+        async def _on_hub_lifecycle(ev: Event) -> None:
+            if not runtime_shared_state_write_authorized():
+                return
+            conversation_id = _local_hub_lifecycle_conversation()
+            if not conversation_id or not isinstance(ev.payload, dict):
+                return
+            if self._event_originates_from_remote_member(ev.payload) or not self._event_targets_local_node(ev.payload):
+                return
+            subnet_id = ev.payload.get("subnet_id")
+            if subnet_id and str(subnet_id) != str(get_ctx().config.subnet_id):
+                return
+            notice = hub_lifecycle_chat.hub_lifecycle_notice(
+                ev, runtime_id=runtime_instance_id(), restarted=self._hub_restarted
+            )
+            if not notice or notice[0] in recent_hub_notices:
+                return
+            if await asyncio.to_thread(hub_lifecycle_chat.append_hub_lifecycle_notice, conversation_id, *notice):
+                recent_hub_notices.append(notice[0])
+                await _refresh_general_chat_subscriptions()
+
         async def _append_voice_chat_message(
             webspace_id: str,
             msg: dict,
@@ -3148,6 +3208,7 @@ class RouterService:
             *,
             ledger_materialized: bool = False,
             wait_for_projection: bool = False,
+            stored_thread_id: str | None = None,
         ) -> None:
             clean_msg = dict(msg)
             context = _voice_message_dialog_context(webspace_id, clean_msg)
@@ -3160,7 +3221,7 @@ class RouterService:
             channel_id = str(context.get("channel_id") or GENERAL_DIALOG_CHANNEL_ID)
             conversation_id = str(context.get("conversation_id") or "")
             worker_webspace_id = str(webspace_id or "default").strip() or "default"
-            topic_id = _normalize_builder_topic_id(
+            topic_id = stored_thread_id if stored_thread_id is not None else _normalize_builder_topic_id(
                 worker_webspace_id,
                 _voice_chat_topic_id_from_sources(clean_msg, meta),
                 clean_msg,
@@ -3410,29 +3471,7 @@ class RouterService:
                     if not optimistic_published and visible_in_active_stream:
                         _fallback_publish_voice_chat_message(webspace_id, target_node_id, clean_msg)
                     return
-                aggregate_subscriptions = [
-                    item
-                    for item in self._voice_chat_general_subscriptions
-                    if item[0] == worker_webspace_id
-                ]
-                for (
-                    _subscription_webspace_id,
-                    subscription_target_node_id,
-                    subscription_channel_id,
-                    subscription_agent_id,
-                    subscription_feed_scope,
-                ) in aggregate_subscriptions:
-                    await _publish_voice_chat_snapshot(
-                        worker_webspace_id,
-                        subscription_target_node_id or None,
-                        dialog_channel_id=subscription_channel_id,
-                        active_agent_id=subscription_agent_id,
-                        # Echo the exact aggregate projection address. Strict
-                        # parameterized clients reject `all` for a `general`
-                        # subscription and vice versa.
-                        feed_scope=subscription_feed_scope,
-                        suppress_unchanged=True,
-                    )
+                await _refresh_general_chat_subscriptions(worker_webspace_id)
                 if not bool(materialized.get("visible_in_active_stream")):
                     if bool(materialized.get("finished_turn_trace")):
                         _schedule_dialog_state_write(
@@ -5184,6 +5223,41 @@ class RouterService:
             tool_started = time.perf_counter()
             tool_meta = dict(action_meta)
             tool_meta["_router_tool_scheduled_at"] = tool_started
+
+            async def _acknowledge_builder_turn() -> None:
+                await asyncio.sleep(_BUILDER_CHAT_ACK_DELAY_S)
+                trace_id = str(action_meta.get("turn_trace_id") or "")
+                source_id = str(action_meta.get("source_message_id") or "")
+                source = await asyncio.to_thread(conversation_store.get_message, source_id)
+                if not source or source.get("from") != "user" or source.get("webspace_id") != webspace_id:
+                    return
+                message_id = f"m.builder.accepted.{hashlib.sha256(source_id.encode()).hexdigest()}"
+                await _append_voice_chat_message(
+                    webspace_id,
+                    {
+                        "id": message_id,
+                        "from": "system",
+                        "text": "Builder принял запрос и обрабатывает его.",
+                        "ts": time.time(),
+                        "_meta": {
+                            "route_id": route_id,
+                            "dialog_channel_id": source["dialog_channel_id"],
+                            "conversation_id": source["conversation_id"],
+                            "conversation_owner": owner,
+                            "active_agent_id": agent_id,
+                            "active_agent_label": action_meta.get("active_agent_label"),
+                            "turn_trace_id": trace_id,
+                            "source_message_id": source_id,
+                            "idempotency_key": message_id,
+                        },
+                    },
+                    target_node_id,
+                    stored_thread_id=str(source.get("thread_id") or ""),
+                )
+
+            acknowledgement = None
+            if skill == BUILDER_SKILL_ID and tool == "chat" and route_id == "voice_chat":
+                acknowledgement = asyncio.create_task(_acknowledge_builder_turn(), name="builder-chat-acknowledgement")
             try:
                 result = await asyncio.to_thread(
                     _call_runtime_skill_tool,
@@ -5249,6 +5323,9 @@ class RouterService:
                 return True
             finally:
                 _unsubscribe_dialog_materialization_probe(materialization_probe)
+                if acknowledgement is not None:
+                    acknowledgement.cancel()
+                    await asyncio.gather(acknowledgement, return_exceptions=True)
             tool_ms = (time.perf_counter() - tool_started) * 1000.0
             logging.getLogger("adaos.router.voice_chat").log(
                 _dialog_timing_level(tool_ms),
@@ -7161,6 +7238,7 @@ class RouterService:
                 pass
 
         return [
+            *((topic, _on_hub_lifecycle) for topic in hub_lifecycle_chat.HUB_LIFECYCLE_TOPICS),
             ("ui.notify", self._on_event),
             ("ui.say", _on_say),
             ("voice.chat.open", _on_voice_open),
