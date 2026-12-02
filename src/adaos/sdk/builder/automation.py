@@ -11,6 +11,10 @@ import subprocess
 from typing import Any
 
 
+# The worker-facing discovery contract is limited to observation of the exact task.
+__sdk_exports__ = ("get_state", "get_diagnostics")
+
+
 def _service():
     from adaos.services.builder.automation import BuilderAutomationService
 

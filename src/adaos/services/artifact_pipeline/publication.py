@@ -431,6 +431,7 @@ class ArtifactPublicationService:
         source_checkpoint_publisher: Callable[..., Mapping[str, Any]] | None = None,
         source_checkpoint_reader: Callable[[CandidateRecord], Mapping[str, bytes] | None] | None = None,
         reviewed_base_admission: Callable[[CandidateRecord, ProjectRelease | None], Mapping[str, Any] | None] | None = None,
+        preflight_portable_contracts: Callable[[ReleasePlan, ContentAddressedPackageStore], None] | None = None,
         migrate_legacy_layouts: bool = True,
         source_branch: str = "main",
     ) -> None:
@@ -440,6 +441,7 @@ class ArtifactPublicationService:
         self.attestation_publisher = attestation_publisher
         self.attestation_admission = attestation_admission
         self.reviewed_base_admission = reviewed_base_admission
+        self.preflight_portable_contracts = preflight_portable_contracts
         self.package_store = ContentAddressedPackageStore(self.state_root / "packages")
         self.source_checkpoints = CandidateSourceCheckpoints(self.state_root, self.package_store,
             source_checkpoint_publisher, source_checkpoint_reader)
@@ -2587,6 +2589,8 @@ class ArtifactPublicationService:
         plan = built.plan
         if plan.release.project_id != str(project_id or "").strip():
             raise PublicationError("Project release identity differs from requested Project")
+        if self.preflight_portable_contracts is not None:
+            self.preflight_portable_contracts(plan, self.package_store)
         verified_source_tree = _source_tree(source_tree)
         if not verified_source_tree:
             verified_source_tree = _source_tree(

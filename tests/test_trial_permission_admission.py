@@ -33,6 +33,17 @@ def test_denied_trial_permissions_cannot_publish_and_approved_retry_reuses_versi
     arguments = dict(project_id='demo', project_dir=project, source_workspace_root=workspace,
         source_ref=_source(), source_tree='f' * 40, change_ids=('permission-trial',),
         validation_evidence={'status': 'passed'})
+    if decision is None:
+        from adaos.services.capability_binding_state.catalog import PortableContractConflict
+        def conflict(plan, packages):
+            assert plan.packages and all(packages.read(ref.digest) for ref in plan.packages)
+            raise PortableContractConflict("immutable provider conflict")
+        service.preflight_portable_contracts = conflict
+        with pytest.raises(PortableContractConflict):
+            service.prepare_project_candidate(**arguments, permission_decision=lambda plan: pytest.fail("unexpected consent request"))
+        assert remote.archives == {}
+        assert not list(service.candidate_store.root.glob("*.json"))
+        service.preflight_portable_contracts = None
     with pytest.raises(TrialPermissionReviewRequired) as rejected:
         service.prepare_project_candidate(**arguments, permission_decision=decision)
     assert 'workspace.read' in rejected.value.requirements

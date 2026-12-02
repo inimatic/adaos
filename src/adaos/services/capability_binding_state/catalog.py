@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, TypeVar
@@ -98,6 +99,10 @@ class PortableContractCatalog:
     def put(self, record: CanonicalRecord) -> Path:
         return self.put_many((record,))[record.digest]
 
+    def validate_many(self, records: Iterable[CanonicalRecord]) -> None:
+        """Check a proposed batch against the last committed index without importing it."""
+        self._index_batch(records, commit=False)
+
     def put_many(
         self, records: Iterable[CanonicalRecord]
     ) -> dict[str, Path]:
@@ -111,11 +116,18 @@ class PortableContractCatalog:
         if the final atomic index replacement itself fails.
         """
 
+        return self._index_batch(records, commit=True)
+
+    def _index_batch(
+        self, records: Iterable[CanonicalRecord], *, commit: bool
+    ) -> dict[str, Path]:
         batch = tuple(records)
         if not batch:
             return {}
         paths: dict[str, Path] = {}
-        with mutation_lock(self.writer_lock_path):
+        # Index replacement is atomic and record files are immutable. Writers
+        # always recheck under the lock even after a successful read-only check.
+        with mutation_lock(self.writer_lock_path) if commit else nullcontext():
             index = self._read_index()
             pending: dict[Path, dict[str, Any]] = {}
             for record in batch:
@@ -169,9 +181,10 @@ class PortableContractCatalog:
                     "path": path.relative_to(Path(self.root)).as_posix(),
                 }
                 paths[digest] = path
-            for path, payload in pending.items():
-                atomic_write_json(path, payload)
-            atomic_write_json(self.index_path, index)
+            if commit:
+                for path, payload in pending.items():
+                    atomic_write_json(path, payload)
+                atomic_write_json(self.index_path, index)
         return paths
 
     def load(self, digest: str, model: type[RecordT]) -> RecordT:

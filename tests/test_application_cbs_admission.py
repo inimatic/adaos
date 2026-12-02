@@ -251,6 +251,27 @@ def _release(
     return plan, store
 
 
+def test_trial_preflight_checks_immutable_provider_without_importing_it(tmp_path):
+    from adaos.services.capability_binding_state.catalog import PortableContractConflict
+
+    plan, store = _release(tmp_path)
+    owner = NativeApplicationCBSAdmissionService(tmp_path / "state")
+    owner.preflight_portable_contracts(plan, store)
+    assert not owner.portable_catalog.root.exists()
+
+    installed = CapabilityContract.create(
+        capability_ref="capability:mail.messages.manage", version="1.0.0", title="Other implementation",
+        operations=[{"operation_id": "read_headers", "input_schema": {"type": "object"},
+                     "output_schema": {"type": "object"}, "errors": []}],
+    )
+    owner.portable_catalog.put(installed)
+    index = owner.portable_catalog.index_path.read_bytes()
+    with pytest.raises(PortableContractConflict) as error:
+        owner.preflight_portable_contracts(plan, store)
+    assert error.value.details["existing_digest"] == installed.digest
+    assert owner.portable_catalog.index_path.read_bytes() == index
+
+
 @pytest.mark.parametrize("changed_source", [False, True])
 def test_registry_backfills_legacy_cbs_from_exact_published_project(tmp_path, changed_source):
     import hashlib

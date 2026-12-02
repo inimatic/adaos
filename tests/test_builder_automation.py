@@ -6230,6 +6230,26 @@ def test_development_feedback_retry_preserves_failed_brief_and_acceptance(
     ]["checks"]
 
 
+def test_requalified_ticket_replaces_failed_source_scope(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    old = "Repair the scan worker"
+    service.start_from_execute(object_type="scenario", object_id="recipes", implementation_brief=old)
+    session = service.get_session("scenario", "recipes")
+    ticket = "dticket.scan"
+    session.update(status="failed", last_execution_brief=old,
+                   last_failure={"stage": "development_feedback"}, links={"development_ticket_id": ticket})
+    service._save_session(session)
+    monkeypatch.setattr(BuilderAutomationService, "refresh_session", lambda _self, value: dict(value))
+    revised = json.dumps({"schema":"adaos.dev_ticket.autonomous_repair_brief.v1", "ticket_id":ticket,
+                          "summary":old, "repair_hints":{"profile":"project_batch",
+                          "target_files":["scenarios/recipes/worker.py", "scenarios/recipes/repository.py"],
+                          "acceptance_checks":["Reclaim the existing journal entry on restart."]}})
+    reply = service.resume_failed_dev_ticket_repair(object_type="scenario", object_id="recipes",
+            implementation_brief=revised, links={"development_ticket_id":ticket})
+    task = service.factory.read_task(reply["session"]["current_task_id"])
+    assert task["realize_request"]["artifacts"]["implementation_brief"] == revised
+
+
 def test_deterministic_repair_supersedes_feedback_brief_and_continuation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
