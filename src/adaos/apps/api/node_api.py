@@ -84,6 +84,7 @@ from adaos.services.reliability import (
 from adaos.services.reliability_runtime_beacon import run_reliability_runtime_beacon
 from adaos.services.operations import submit_marketplace_install_action
 from adaos.services.runtime_topology import supervisor_base_from_env
+from adaos.services.yjs.projection_convergence import NavigationSuperseded
 from adaos.services.scenario.webspace_runtime import (
     WebspaceService,
     apply_builder_revision_materialization,
@@ -7512,15 +7513,19 @@ async def node_yjs_switch_scenario(
         or None
     )
     request_client = _request_client_label(request, endpoint="node_yjs_switch_scenario")
-    result = await switch_webspace_scenario(
-        target_webspace_id,
-        scenario_id,
-        set_home=payload.set_home,
-        wait_for_rebuild=effective_wait_for_rebuild,
-        request_id=request_id,
-        request_source=request_source,
-        request_client=request_client,
-    )
+    try:
+        result = await switch_webspace_scenario(
+            target_webspace_id,
+            scenario_id,
+            set_home=payload.set_home,
+            wait_for_rebuild=effective_wait_for_rebuild,
+            request_id=request_id,
+            request_source=request_source,
+            request_client=request_client,
+        )
+    except NavigationSuperseded as exc:
+        return {"ok": False, "accepted": False, "webspace_id": target_webspace_id,
+                "request_id": request_id, "error": exc.code}
     result = _attach_wait_for_rebuild_guard(
         result,
         requested=requested_wait_for_rebuild,
@@ -7559,12 +7564,17 @@ async def node_yjs_go_home(
         }
     requested_wait_for_rebuild = bool(payload.wait_for_rebuild) if payload and payload.wait_for_rebuild is not None else False
     effective_wait_for_rebuild = False
-    result = await go_home_webspace(
-        target_webspace_id,
-        wait_for_rebuild=effective_wait_for_rebuild,
-        request_id=str((payload.navigation_id or payload.request_id or "") if payload else "").strip() or None,
-        request_source="api.node.yjs.go_home",
-    )
+    request_id = str((payload.navigation_id or payload.request_id or "") if payload else "").strip() or None
+    try:
+        result = await go_home_webspace(
+            target_webspace_id,
+            wait_for_rebuild=effective_wait_for_rebuild,
+            request_id=request_id,
+            request_source="api.node.yjs.go_home",
+        )
+    except NavigationSuperseded as exc:
+        return {"ok": False, "accepted": False, "webspace_id": target_webspace_id,
+                "request_id": request_id, "error": exc.code}
     result = _attach_wait_for_rebuild_guard(
         result,
         requested=requested_wait_for_rebuild,

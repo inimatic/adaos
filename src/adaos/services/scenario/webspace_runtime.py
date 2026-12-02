@@ -8915,14 +8915,14 @@ async def go_home_webspace(
 ) -> dict[str, Any]:
     from uuid import uuid4
 
-    from adaos.services.yjs.projection_convergence import claim_navigation, navigation_is_current
+    from adaos.services.yjs.projection_convergence import NavigationSuperseded, claim_navigation, navigation_is_current
 
     webspace_id = str(webspace_id or "").strip()
     if not webspace_id:
         raise ValueError("webspace_id is required")
     request_id = str(request_id or "").strip() or f"nav:core:{uuid4().hex}"
     if not claim_navigation(webspace_id, request_id):
-        raise RuntimeError("navigation_superseded")
+        raise NavigationSuperseded()
     state = await describe_webspace_operational_state(webspace_id)
     scenario_id, scenario_resolution, preflight = await asyncio.to_thread(
         _preflight_validated_scenario,
@@ -8931,7 +8931,7 @@ async def go_home_webspace(
         resolution="manifest_home",
     )
     if not navigation_is_current(webspace_id, request_id):
-        raise RuntimeError("navigation_superseded")
+        raise NavigationSuperseded()
     if not scenario_id:
         return {
             "ok": False,
