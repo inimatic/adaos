@@ -6153,6 +6153,8 @@ class BuilderAutomationService:
                 and str(previous_failure.get("stage") or "").strip()
                 == "development_feedback"
                 and not _brief_deterministic_strategy(instruction)
+                and not (instruction == session.get("implementation_brief")
+                         and _brief_is_bounded_dev_ticket_repair(instruction))
                 and self._task_matches_current_prototype_acceptance(
                     session,
                     str(session.get("current_task_id") or ""),
