@@ -330,12 +330,16 @@ try{
   const navigate=scenario=>actions.handle({type:'callHost',target:'desktop.scenario.set',
     params:{webspace_id:webspace,scenario_id:scenario,wait_for_rebuild:false}})
   let markHeld, releasePrevious
+  let previousRejection = null
   const previousHeld=new Promise(resolve=>{markHeld=resolve})
   const dispatchPrevious=new Promise(resolve=>{releasePrevious=resolve})
   client.sendEventsCommand=async function(target,body,...args){
    if(target==='desktop.scenario.set'&&body.scenario_id==='applications'){
     markHeld(true)
     await dispatchPrevious
+    const receipt=await send.call(this,target,body,...args)
+    previousRejection=receipt?.error || receipt?.data?.error || null
+    return receipt
    }
    return send.call(this,target,body,...args)
   }
@@ -345,7 +349,7 @@ try{
    window.__expectedProjectionTransition={from:app.ydoc.getMaterializationSnapshot().currentScenario,to:'web_desktop'}
    const latestResult=await navigate('web_desktop')
    releasePrevious()
-   return {oldResult:await previous,latestResult,target:'web_desktop',delayedPrevious:true}
+   return {oldResult:await previous,latestResult,target:'web_desktop',delayedPrevious:true,previousRejection}
   }finally{
    releasePrevious()
    client.sendEventsCommand=send
@@ -353,7 +357,8 @@ try{
  },webspace)
  report.rapidNavigation=rapid
  assert.equal(rapid.latestResult,true,'latest rapid navigation was rejected')
- assert.equal(rapid.oldResult,false,'late earlier navigation was accepted')
+ assert.equal(rapid.oldResult,false,'the browser accepted an obsolete navigation')
+ assert.match(String(rapid.previousRejection),/navigation_superseded/,'Core did not fence the earlier navigation at admission')
  await waitFor(rapid.target)
  await page.evaluate(()=>{window.__expectedProjectionTransition=null})
  await checkPendingStateUrl()

@@ -730,11 +730,12 @@ def test_builder_materialization_unavailable_revision_is_conflict_not_server_err
 
 
 def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
-    captured: list[str] = []
+    captured: list[tuple[str, bool, str | None, str | None]] = []
     published: list[tuple[str, str, str | None]] = []
 
-    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool = True) -> dict[str, object]:
-        captured.append((webspace_id, wait_for_rebuild))
+    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool,
+                            request_id: str | None, request_source: str | None) -> dict[str, object]:
+        captured.append((webspace_id, wait_for_rebuild, request_id, request_source))
         return {"ok": True, "accepted": True, "webspace_id": webspace_id, "scenario_id": "prompt_engineer_scenario"}
 
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
@@ -760,7 +761,7 @@ def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
 
     result = asyncio.run(node_api_module.node_yjs_go_home("phase2-home"))
 
-    assert captured == [("phase2-home", False)]
+    assert captured == [("phase2-home", False, None, "api.node.yjs.go_home")]
     assert result["scenario_id"] == "prompt_engineer_scenario"
     assert "runtime" not in result
     assert "rebuild" not in result
@@ -768,10 +769,12 @@ def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
 
 
 def test_node_yjs_go_home_endpoint_can_wait_for_rebuild(monkeypatch) -> None:
-    captured: list[tuple[str, bool]] = []
+    captured: list[tuple[str, bool, str | None, str | None]] = []
+    navigation_id = f"nav:browser:{'a' * 32}:3"
 
-    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool = True) -> dict[str, object]:
-        captured.append((webspace_id, wait_for_rebuild))
+    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool,
+                            request_id: str | None, request_source: str | None) -> dict[str, object]:
+        captured.append((webspace_id, wait_for_rebuild, request_id, request_source))
         return {"ok": True, "accepted": True, "webspace_id": webspace_id, "scenario_id": "web_desktop"}
 
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
@@ -793,11 +796,11 @@ def test_node_yjs_go_home_endpoint_can_wait_for_rebuild(monkeypatch) -> None:
     result = asyncio.run(
         node_api_module.node_yjs_go_home(
             "phase2-home",
-            node_api_module.WebspaceYjsActionRequest(wait_for_rebuild=True),
+            node_api_module.WebspaceYjsActionRequest(wait_for_rebuild=True, navigation_id=navigation_id),
         )
     )
 
-    assert captured == [("phase2-home", False)]
+    assert captured == [("phase2-home", False, navigation_id, "api.node.yjs.go_home")]
     assert result["scenario_id"] == "web_desktop"
     assert result["guards"]["wait_for_rebuild"] == {
         "requested": True,
