@@ -76,6 +76,13 @@ def _read_json_member(archive_bytes: bytes, name: str) -> Mapping[str, Any]:
     return value
 
 
+def _packaged_contracts(archive_bytes: bytes) -> tuple[CapabilityContract, BindingDefinition]:
+    return (
+        CapabilityContract.from_mapping(_read_json_member(archive_bytes, CAPABILITY_OUTPUT_PATH)),
+        BindingDefinition.from_mapping(_read_json_member(archive_bytes, BINDING_OUTPUT_PATH)),
+    )
+
+
 def _ui_provider(package: Any) -> tuple[CapabilityContract, BindingDefinition, BindingDelivery]:
     capability = CapabilityContract.create(
         capability_ref="capability:application.ui.render",
@@ -253,6 +260,20 @@ class NativeApplicationCBSAdmissionService:
             )
         return matches[0] if matches else None
 
+    def preflight_portable_contracts(
+        self, release_plan: ReleasePlan, package_store: ContentAddressedPackageStore
+    ) -> None:
+        """Check every authored provider before Trial consent or a remote write."""
+        records = []
+        for package in release_plan.packages:
+            archive, verified = package_store.read_verified(package.digest)
+            if verified.ref != package:
+                raise NativeApplicationCBSAdmissionError(f"verified package identity changed: {package.key}")
+            if verified.binding_deliveries:
+                records.extend(_packaged_contracts(archive))
+                records.extend(verified.binding_deliveries)
+        self.portable_catalog.validate_many(records)
+
     def admit(
         self,
         *,
@@ -303,12 +324,7 @@ class NativeApplicationCBSAdmissionService:
                     logical_ui_packages.append(package)
             if not verified.binding_deliveries:
                 continue
-            capability = CapabilityContract.from_mapping(
-                _read_json_member(archive_bytes, CAPABILITY_OUTPUT_PATH)
-            )
-            binding = BindingDefinition.from_mapping(
-                _read_json_member(archive_bytes, BINDING_OUTPUT_PATH)
-            )
+            capability, binding = _packaged_contracts(archive_bytes)
             contracts.append(capability)
             bindings.append(binding)
             deliveries.extend(verified.binding_deliveries)
