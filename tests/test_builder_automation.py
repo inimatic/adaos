@@ -5744,6 +5744,32 @@ def test_budget_continuation_recovers_candidate_across_clean_platform_descendant
     restored_descendants.clear()
     assert service._budget_continuation_checkpoint(session) is None
 
+    restored_descendants.add(failed_resume_id)
+    tasks[cancelled_resume_id] = {
+        "status": "completed",
+        "result": {
+            "provenance": {"execution_strategy": "core_capability_escalation"},
+            "no_source_change": True, "changed_paths": [],
+            "development_escalations": [{"kind": "core_capability_request"}],
+        },
+    }
+    assert service._budget_continuation_checkpoint(session) is None
+    restored_descendants.add(cancelled_resume_id)
+    recovered = service._budget_continuation_checkpoint(session)
+    assert recovered and recovered["source_task_id"] == source_task_id
+    old_contract = {**continuation_contract, "sdk_contract_digest": "sha256:previous"}
+    checkpoint_receipt["continuation_contract"] = old_contract
+    assert service._budget_continuation_checkpoint(session) is None
+    checkpoint_receipt["resumed_by_task_id"] = cancelled_resume_id
+    upgraded = service._budget_continuation_checkpoint(session)
+    assert upgraded and upgraded["source_task_id"] == source_task_id
+    assert upgraded["continuation_contract"] == continuation_contract
+    checkpoint_receipt["continuation_contract"] = {**old_contract, "standard_prompt_version": "other"}
+    assert service._budget_continuation_checkpoint(session) is None
+    checkpoint_receipt["continuation_contract"] = continuation_contract
+    tasks[cancelled_resume_id]["result"]["changed_paths"] = ["other.py"]
+    assert service._budget_continuation_checkpoint(session) is None
+
 
 def test_platform_retry_does_not_regress_past_later_completed_model_candidate(
     tmp_path: Path,
@@ -9497,6 +9523,9 @@ def test_refresh_recovers_terminal_orphan_once_and_finalizes_without_rerunning_c
     }
     service._save_session(session)
     output_dir = Path(service.runs_root) / task_id / "output"
+    assignment = output_dir.parent / "input" / "assignment.json"
+    assignment.parent.mkdir(parents=True)
+    assignment.write_text(json.dumps({"task_id": task_id}), encoding="utf-8")
     output_dir.mkdir(parents=True)
     (output_dir / "codex-live.jsonl").write_text(
         '{"type":"turn.completed"}\n',
@@ -12594,6 +12623,35 @@ def test_completed_automation_synchronizes_every_ticket_in_package(
         "dticket.2:task.2",
     ]
     assert saved[-1]["development_ticket_sync_revision"] == 3
+
+
+def test_recovered_core_escalation_resyncs_previously_failed_task_once(tmp_path, monkeypatch):
+    from adaos.services.development_tickets import DevelopmentTicketService
+
+    service = _service(tmp_path)
+    task = {"task_id": "task.recovered", "status": "completed", "result": {
+        "development_escalations": [{"kind": "core_capability_request"}],
+    }}
+    session = {
+        "object_type": "skill", "object_id": "demo", "status": "waiting_for_core",
+        "current_task_id": task["task_id"], "task": task,
+        "links": {"development_ticket_id": "dticket.owner", "builder_repair_id": "repair.1"},
+        "development_ticket_synced_refs": ["dticket.owner:task.recovered"],
+        "development_ticket_sync": {"tickets": [{"ticket_id": "dticket.owner", "core_ticket_ids": []}]},
+    }
+    calls = []
+
+    def sync(_service, ticket_id, **kwargs):
+        calls.append((ticket_id, kwargs["automation_result"]["session"]["task"]["status"]))
+        return {"synchronized": True, "escalated": True, "ticket": {"status": "waiting_for_core"},
+                "core_requests": [{"ticket": {"ticket_id": "dticket.core"}}]}
+
+    monkeypatch.setattr(DevelopmentTicketService, "sync_builder_repair", sync)
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda self, value: dict(value))
+    for _ in range(2):
+        session = service._sync_linked_development_ticket_tasks(session)
+    assert calls == [("dticket.owner", "completed")]
+    assert session["development_ticket_sync"]["tickets"][0]["core_ticket_ids"] == ["dticket.core"]
 
 
 def test_core_escalation_stops_before_trial_and_waits_for_core(

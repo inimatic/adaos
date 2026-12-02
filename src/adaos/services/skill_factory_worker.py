@@ -7558,10 +7558,11 @@ class LocalSkillFactoryWorker:
             # uncommitted task changes receive the same bounded validation.
             changed_paths = self._changed_from_baseline(workspace)
             if development_escalations:
-                if changed_paths:
+                if not self._escalation_source_unchanged(assignment, workspace, changed_paths):
                     raise ValueError(
                         "a recovered core capability escalation cannot include project source changes"
                     )
+                changed_paths = []
                 test_report = {
                     "schema": "adaos.skill_factory.test_report.v1",
                     "status": "passed",
@@ -7706,13 +7707,14 @@ class LocalSkillFactoryWorker:
                 "packet": recovery_packet,
             }
             _write_json(evidence_root / "result.json", result_manifest)
-            all_changed_paths = self._changed_from_baseline(workspace)
+            all_changed_paths = [] if development_escalations else self._changed_from_baseline(workspace)
             (evidence_root / "changed_files.txt").write_text(
                 "\n".join(all_changed_paths) + "\n", encoding="utf-8"
             )
-            self._stage_scoped_changes(workspace, assignment)
-            if _git(["diff", "--cached", "--name-only"], cwd=workspace):
-                _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
+            if not development_escalations:
+                self._stage_scoped_changes(workspace, assignment)
+                if _git(["diff", "--cached", "--name-only"], cwd=workspace):
+                    _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
             dirty = False
             report_passed = True
 
@@ -7720,11 +7722,6 @@ class LocalSkillFactoryWorker:
             raise ValueError(
                 "result recovery requires a passed deterministic test report"
             )
-        if dirty:
-            raise ValueError(
-                "result recovery refuses a modified validated task workspace"
-            )
-
         evidence_paths = dict(
             (assignment.get("evidence") or {}).get("expected_paths") or {}
         )
@@ -7736,13 +7733,21 @@ class LocalSkillFactoryWorker:
         if str(result_manifest.get("status") or "") != "completed" or not provenance:
             raise ValueError("validated result evidence is incomplete")
 
-        self._sync_artifacts(assignment, workspace)
         recovered_changed_paths = self._changed_from_baseline(workspace)
+        escalation_only = bool(result_manifest.get("development_escalations"))
+        if escalation_only:
+            if not self._escalation_source_unchanged(assignment, workspace, recovered_changed_paths):
+                raise ValueError("a recovered core capability escalation cannot include project source changes")
+            recovered_changed_paths = []
+        else:
+            if dirty:
+                raise ValueError("result recovery refuses a modified validated task workspace")
+            self._sync_artifacts(assignment, workspace)
         result = {
             "task_id": str(task_id),
             "node_id": self.node_id,
             "status": "completed",
-            "commit_hash": _git(["rev-parse", "HEAD"], cwd=workspace),
+            "commit_hash": self._baseline_commit(workspace) if escalation_only else _git(["rev-parse", "HEAD"], cwd=workspace),
             "branch": str((assignment.get("forge") or {}).get("branch") or ""),
             "changed_paths": recovered_changed_paths,
             "no_source_change": not bool(recovered_changed_paths),
@@ -8508,8 +8513,8 @@ class LocalSkillFactoryWorker:
                     "Validating generated manifests, Python and Web UI",
                 )
                 self._cleanup_generated_files(workspace)
-                changed_paths = self._changed_paths(workspace)
-                if development_escalations and changed_paths:
+                changed_paths = self._changed_from_baseline(workspace) if development_escalations else self._changed_paths(workspace)
+                if development_escalations and not self._escalation_source_unchanged(assignment, workspace, changed_paths):
                     test_report = {
                         "schema": "adaos.skill_factory.test_report.v1",
                         "status": "failed",
@@ -8815,22 +8820,26 @@ class LocalSkillFactoryWorker:
                 "packet": packet,
             }
             _write_json(evidence_root / "result.json", result_manifest)
-            all_changed_paths = self._changed_paths(workspace)
+            all_changed_paths = [] if development_escalations else self._changed_paths(workspace)
             (evidence_root / "changed_files.txt").write_text(
                 "\n".join(all_changed_paths) + "\n", encoding="utf-8"
             )
 
-            self._progress(task_id, "commit_ready", "Committing validated local result")
+            self._progress(task_id, "commit_ready", "Recording the Core request" if development_escalations else "Committing validated local result")
             failure_stage = "commit"
             self._ensure_task_active(task_id)
-            self._stage_scoped_changes(workspace, assignment)
-            if _git(["diff", "--cached", "--name-only"], cwd=workspace):
-                _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
-            commit_hash = _git(["rev-parse", "HEAD"], cwd=workspace)
-            final_changed_paths = self._changed_from_baseline(workspace)
-            self._ensure_task_active(task_id)
-            failure_stage = "artifact_activation"
-            self._sync_artifacts(assignment, workspace)
+            if development_escalations:
+                commit_hash = self._baseline_commit(workspace)
+                final_changed_paths = []
+            else:
+                self._stage_scoped_changes(workspace, assignment)
+                if _git(["diff", "--cached", "--name-only"], cwd=workspace):
+                    _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
+                commit_hash = _git(["rev-parse", "HEAD"], cwd=workspace)
+                final_changed_paths = self._changed_from_baseline(workspace)
+                self._ensure_task_active(task_id)
+                failure_stage = "artifact_activation"
+                self._sync_artifacts(assignment, workspace)
             self._ensure_task_active(task_id)
             result = {
                 "task_id": task_id,
@@ -10704,11 +10713,32 @@ class LocalSkillFactoryWorker:
                 return False
         return True
 
+    def _escalation_source_unchanged(
+        self, assignment: Mapping[str, Any], workspace: Path, changed_paths: Sequence[str],
+    ) -> bool:
+        """A Core request may carry a retained candidate forward without publishing it."""
+        artifacts = (assignment.get("realize_request") or {}).get("artifacts") or {}
+        checkpoint = artifacts.get("continuation_checkpoint") or {}
+        if checkpoint.get("mode") != "resume_preserved_candidate":
+            return not changed_paths
+        receipt_path = workspace.parent / "runtime" / "continuation.json"
+        if not receipt_path.is_file():
+            return not changed_paths
+        restored = _read_json(receipt_path)
+        source_id = str(checkpoint.get("source_task_id") or "")
+        if (not source_id or _safe_token(source_id) != source_id or source_id == assignment.get("task_id")
+                or restored.get("source_task_id") != source_id or restored.get("mode") != checkpoint.get("mode")
+                or set(restored.get("changed_paths") or ()) != set(changed_paths)):
+            return False
+        source = Path(self.runs_root) / source_id / "workspace"
+        return source.is_dir() and self._candidate_paths_match_workspace(source, workspace, changed_paths, exact=True)
+
     @staticmethod
     def _candidate_paths_match_workspace(
         candidate_workspace: Path,
         current_workspace: Path,
         changed_paths: Sequence[str],
+        *, exact: bool = False,
     ) -> bool:
         """Return true only when a preserved candidate is already materialized."""
 
@@ -10742,8 +10772,10 @@ class LocalSkillFactoryWorker:
                 continue
             if not candidate.is_file() or not current.is_file():
                 return False
+            if exact and candidate.stat().st_mode != current.stat().st_mode:
+                return False
             if candidate.read_bytes() != current.read_bytes() and not (
-                LocalSkillFactoryWorker._compiled_skill_manifest_matches(
+                not exact and LocalSkillFactoryWorker._compiled_skill_manifest_matches(
                     candidate,
                     current,
                 )

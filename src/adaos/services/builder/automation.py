@@ -7663,17 +7663,29 @@ class BuilderAutomationService:
         ]
         for receipt in reversed(receipts):
             receipt_mode = str(receipt.get("mode") or "").strip()
+            admitted_contract = receipt.get("continuation_contract")
+            sdk_changed = admitted_contract != continuation_contract
             if (
                 receipt_mode
                 not in {
                     "resume_preserved_candidate",
                     "validate_preserved_candidate",
                 }
-                or receipt.get("continuation_contract") != continuation_contract
+                or not isinstance(admitted_contract, Mapping)
+                or (
+                    sdk_changed and (
+                        receipt_mode != "resume_preserved_candidate"
+                        or not admitted_contract.get("sdk_contract_digest")
+                        or {**admitted_contract, "sdk_contract_digest": continuation_contract["sdk_contract_digest"]}
+                        != continuation_contract
+                    )
+                )
             ):
                 continue
             resumed_task_id = str(receipt.get("resumed_by_task_id") or "").strip()
             if resumed_task_id not in history:
+                continue
+            if sdk_changed and resumed_task_id != current_task_id:
                 continue
             resumed_index = history.index(resumed_task_id)
             if resumed_index > current_index:
@@ -7694,6 +7706,31 @@ class BuilderAutomationService:
                     descendants_admitted = False
                     break
                 run_root = Path(self.runs_root) / _safe_token(descendant_id)
+                status = str(descendant.get("status") or "").strip()
+                # Only a completed, unchanged capability request can resume
+                # against the new SDK that supplies that capability.
+                if sdk_changed and status != "completed":
+                    descendants_admitted = False
+                    break
+                if status == "completed":
+                    result = descendant.get("result") or {}
+                    if not (
+                        isinstance(result, Mapping)
+                        and result.get("no_source_change") is True
+                        and result.get("changed_paths") == []
+                        and isinstance(result.get("provenance"), Mapping)
+                        and result["provenance"].get("execution_strategy") == "core_capability_escalation"
+                        and result.get("development_escalations")
+                        and receipt_mode == "resume_preserved_candidate"
+                        and _restored_candidate_matches_checkpoint(
+                            source_run_root=source_run_root,
+                            materialized_run_root=run_root,
+                            checkpoint=receipt,
+                        )
+                    ):
+                        descendants_admitted = False
+                        break
+                    continue
                 if not _preserved_candidate_is_clean(run_root) and not (
                     receipt_mode == "resume_preserved_candidate"
                     and _restored_candidate_matches_checkpoint(
@@ -7704,7 +7741,6 @@ class BuilderAutomationService:
                 ):
                     descendants_admitted = False
                     break
-                status = str(descendant.get("status") or "").strip()
                 if status == "cancelled":
                     if not (
                         descendant.get("cancellation_requested") is True
@@ -7855,6 +7891,7 @@ class BuilderAutomationService:
                     or reason == "manifest_scope_requalified_after_guard"
                 ),
                 "recovered_through_task_ids": descendant_ids,
+                "continuation_contract": continuation_contract,
                 "created_at": _now_iso(),
             }
         return None
@@ -8579,6 +8616,12 @@ class BuilderAutomationService:
             current_status = str(current.get("status") or "")
             task_id = str(current.get("current_task_id") or "").strip()
             task_status = str(task.get("status") or "")
+            if current_status == "waiting_for_core" and task_status == "completed":
+                current = self.refresh_session(current)
+                return {
+                    "ok": True, "status": current["status"], "recovered": False,
+                    "model_started": False, "session": current,
+                }
             pending_transition = str(
                 current.get("pending_workflow_transition") or ""
             ).strip()
@@ -8779,6 +8822,9 @@ class BuilderAutomationService:
                 )
                 recovered_result = worker.recover_validated_run(task_id)
                 current = self.refresh_session(current)
+                if current.get("status") == "waiting_for_core":
+                    return {"ok": True, "status": "waiting_for_core", "recovered": True,
+                            "model_started": False, "worker": recovered_result, "session": current}
                 if str(current.get("status") or "") != "completed" or not isinstance(
                     current.get("last_result"), Mapping
                 ):
@@ -17278,6 +17324,22 @@ class BuilderAutomationService:
             for ticket_id in ticket_ids
             for linked_task_id in expected_task_ids
         }
+        # Recovery can replace a task's original failure with a completed Core
+        # escalation under the same ID. The old sync receipt covers the failure.
+        task = current.get("task") or {}
+        result = task.get("result") if isinstance(task, Mapping) else None
+        previous_sync = current.get("development_ticket_sync") or {}
+        previous_results = {
+            item.get("ticket_id"): item for item in previous_sync.get("tickets") or []
+            if isinstance(item, Mapping) and previous_sync.get("task_id") == task_id
+        }
+        if (
+            isinstance(result, Mapping) and task.get("status") == "completed"
+            and result.get("development_escalations")
+        ):
+            for ticket_id in ticket_ids:
+                if not previous_results.get(ticket_id, {}).get("core_ticket_ids"):
+                    synced_refs.discard(f"{ticket_id}:{task_id}")
         if expected_refs and expected_refs.issubset(synced_refs):
             return current
         try:
@@ -17341,6 +17403,9 @@ class BuilderAutomationService:
                 current["development_ticket_synced_at"] = now
                 ticket_results: list[dict[str, Any]] = []
                 for ticket_id in ticket_ids:
+                    if ticket_id not in latest_by_ticket and ticket_id in previous_results:
+                        ticket_results.append(dict(previous_results[ticket_id]))
+                        continue
                     latest_sync = latest_by_ticket.get(ticket_id) or {}
                     synced_ticket = (
                         latest_sync.get("ticket")
@@ -17370,6 +17435,7 @@ class BuilderAutomationService:
                     )
                 current["development_ticket_sync"] = {
                     "ticket_id": ticket_ids[0],
+                    "task_id": task_id,
                     "ticket_ids": ticket_ids,
                     "repair_id": repair_id,
                     "resolved": bool(ticket_results)

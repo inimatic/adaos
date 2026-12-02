@@ -11634,8 +11634,9 @@ def test_worker_respects_model_attempt_budget_during_validation_repair(
         assert "required file missing" in calls[1]
 
 
+@pytest.mark.parametrize("retained", [False, True])
 def test_worker_returns_core_escalation_without_validating_unchanged_project(
-    tmp_path: Path,
+    tmp_path: Path, retained: bool,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     state_dir = tmp_path / "state"
@@ -11644,10 +11645,12 @@ def test_worker_returns_core_escalation_without_validating_unchanged_project(
     dev_skills.mkdir(parents=True)
     _core_created_skill_fixture(repo_root, dev_skills, "boundary_skill")
     factory = SkillFactoryService(state_dir=state_dir)
+    checkpoint = {"mode": "resume_preserved_candidate", "source_task_id": "task.saved"}
     factory.submit_realize_request(
         {
             "target": {"type": "skill", "id": "boundary_skill"},
             "constraints": {"mode": "dev_ticket_repair", "minimal_diff": True},
+            "artifacts": {"continuation_checkpoint": checkpoint} if retained else {},
             "repo": {"sparse_paths": ["skills/boundary_skill/"]},
         }
     )
@@ -11678,15 +11681,54 @@ def test_worker_returns_core_escalation_without_validating_unchanged_project(
         raise AssertionError("unchanged project validation must be skipped")
 
     worker._validate_workspace = fail_validation  # type: ignore[method-assign]
+    worker._sync_artifacts = fail_validation  # type: ignore[method-assign]
+    if retained:
+        def restore(assignment, workspace):
+            path = "skills/boundary_skill/handlers/main.py"
+            previous = tmp_path / "runs" / "task.saved" / "workspace" / path
+            previous.parent.mkdir(parents=True)
+            previous.write_text((workspace / path).read_text(encoding="utf-8") + "\n# retained candidate\n", encoding="utf-8")
+            shutil.copy2(previous, workspace / path)
+            return {**checkpoint, "changed_paths": [path]}
+        worker._restore_continuation_candidate = restore
 
     result = worker.run_once()
 
     assert result["ok"] is True, result
     assert result["result"]["no_source_change"] is True
+    assert result["result"]["changed_paths"] == []
     assert result["result"]["execution_strategy"] == "core_capability_escalation"
     assert result["result"]["development_escalations"][0]["component_ref"] == (
         "core:sdk.subscription"
     )
+
+
+@pytest.mark.parametrize("change", ["unchanged", "edited", "reverted", "added", "deleted", "different_source"])
+def test_escalation_compares_retained_source_with_its_admitted_checkpoint(tmp_path, change):
+    worker = object.__new__(LocalSkillFactoryWorker)
+    worker.runs_root = tmp_path
+    workspace = tmp_path / "task.new" / "workspace"
+    predecessor = tmp_path / "task.old" / "workspace"
+    workspace.mkdir(parents=True)
+    predecessor.mkdir(parents=True)
+    (workspace.parent / "runtime").mkdir()
+    checkout = {"mode":"resume_preserved_candidate", "source_task_id":"task.old"}
+    request = {"task_id":"task.new","realize_request":{"artifacts":{"continuation_checkpoint":checkout}}}
+    (workspace.parent / "runtime" / "continuation.json").write_text(json.dumps({**checkout,"changed_paths":["app.py"]}))
+    (predecessor / "app.py").write_text("print('retained')")
+    shutil.copy2(predecessor / "app.py", workspace / "app.py")
+    changed = ["app.py"]
+    if change == "edited":
+        (workspace / "app.py").write_text("print('other')")
+    elif change == "reverted":
+        changed = []
+    elif change == "added":
+        changed.append("other.py")
+    elif change == "deleted":
+        (workspace / "app.py").unlink()
+    elif change == "different_source":
+        checkout["source_task_id"] = "task.foreign"
+    assert worker._escalation_source_unchanged(request, workspace, changed) == (change == "unchanged")
 
 
 def test_worker_reasks_codex_to_repair_source_boundary_violation(
