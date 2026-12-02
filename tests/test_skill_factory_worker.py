@@ -437,6 +437,10 @@ def test_implementation_sdk_contract_explains_existing_communication_ports():
     assert "Core alone" in full["runtime"]["receipt_lookup"]
     assert "not_found" in full["runtime"]["receipt_lookup"]
     assert contract["publish"]["status"] == "committed"
+    delivery = contract["publish"]["continuation_delivery"]
+    assert "communication_context" in delivery["ingress"] and "defer_current" in delivery["arm"]
+    assert "publication_key" in delivery["replay"] and "continuations.complete" in delivery["replay"]
+    assert "publish.continuation_delivery" in bundle["runtime_rules"]["durable_continuation"]
     assert "output_policy_revision" in contract["select_output_routes"]["confirmation"]
 
 

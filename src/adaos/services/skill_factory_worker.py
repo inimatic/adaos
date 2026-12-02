@@ -718,7 +718,9 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "read-only pageSchema.autoActions state probe can observe progress. "
                 "Core mirrors scoped continuation stages in the operations section of "
                 "adaos.sdk.system.get_operational_snapshot. Correlate receipt.id with "
-                "operation_id on the originating node, including after reconnect."
+                "operation_id on the originating node, including after reconnect. "
+                "For a headless job returning a result to its original conversation, "
+                "follow response_contracts.conversational_communication.publish.continuation_delivery."
             ),
             "authorization": (
                 "Use the caller permissions specified by each domain response contract. "

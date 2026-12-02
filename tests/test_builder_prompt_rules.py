@@ -29,7 +29,7 @@ def test_prompt_rule_registry_is_versioned_and_selects_by_facets() -> None:
         {key: value for key, value in registry.items() if key != "digest"}
     )
     assert registry["schema"] == "adaos.builder.prompt_rule_registry.v1"
-    assert registry["version"] == "0.7.1"
+    assert registry["version"] == "0.7.2"
     assert registry["digest"].startswith("sha256:")
     assert len({item["id"] for item in registry["items"]}) == len(registry["items"])
     assert [
@@ -108,6 +108,7 @@ def test_structured_facts_select_rules_without_english_text_markers() -> None:
 
     assert "adaos.skill.runtime_lifecycle.v1" in ids
     assert "adaos.skill.python_lifecycle.v1" in ids
+    assert "adaos.builder.durable_work.v1" in ids
     assert "adaos.ui.declarative_state.v1" not in ids
 
 
