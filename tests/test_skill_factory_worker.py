@@ -7219,6 +7219,30 @@ def test_codex_hard_safety_cap_is_distinct_from_budget_target() -> None:
     assert billable == 3_456_000
 
 
+def test_explicit_ticket_budget_bounds_the_worker_and_its_repair_attempts(tmp_path):
+    from adaos.services.development_tickets import _autonomous_repair_budget
+
+    requested = {"max_tokens": 230000, "max_billable_tokens": 544502}
+    admitted = _autonomous_repair_budget({}, requested)
+    assignment = {"realize_request": {"artifacts": {"execution_budget": admitted}}}
+    budget = worker_module._codex_execution_token_budget(assignment)
+    remaining = worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    assert remaining == 544502
+    assert _codex_hard_safety_limits(max_tokens=230000, max_billable_tokens=544502,
+                                     authorized_billable_tokens=remaining)[1] == remaining
+    journal = tmp_path / "codex-events.jsonl"
+    journal.write_text(json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": 200000, "cached_input_tokens": 190000, "output_tokens": 1000}}), encoding="utf-8")
+    assert worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair") == 343502
+    journal.write_text('{"type":"item.completed"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="reconciled"):
+        worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    (tmp_path / "codex-token-budget.json").write_text('{"observed_billable_tokens":544490}', encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot admit"):
+        worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    assert "authorized_billable_tokens" not in _autonomous_repair_budget({"profile": "surgical_ui"}, None)
+
+
 def test_full_automation_prompt_compacts_ticket_package_duplicates() -> None:
     issue = {
         "ticket_id": "dticket.demo",

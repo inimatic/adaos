@@ -167,6 +167,12 @@ external users:
 - Runtime activation is separate from drafting.
 - Validation evidence matters more than model confidence.
 
+## Token limits for autonomous repairs
+
+Passing an explicit positive `execution_budget.max_billable_tokens` when starting an autonomous Dev Ticket repair sets its authorization limit. Builder counts input, including cached input, and output across the task's model attempts. A validation-only continuation skips model execution. An automatically selected work profile still has an advisory target and a separate safety threshold.
+
+Builder checks the remaining allowance before starting a model attempt and monitors the local CLI journal while it runs. The provider can report an in-flight turn after a local stop threshold has been reached. The operation receipt records the observed usage. That figure can exceed the threshold.
+
 ## Current Limits
 
 For beta layout and editor capabilities, see [Declarative workspaces and image layers](workspaces.md).

@@ -1890,6 +1890,14 @@ def _autonomous_repair_budget(
 ) -> dict[str, Any]:
     if isinstance(requested, Mapping):
         budget = dict(requested)
+        if "max_billable_tokens" in budget or "max_total_tokens" in budget:
+            explicit = budget.get("max_billable_tokens", budget.get("max_total_tokens"))
+            if type(explicit) is not int or explicit <= 0:
+                raise ValueError("An explicit billable token limit must be a positive integer")
+            authorized = budget.get("authorized_billable_tokens", explicit)
+            if type(authorized) is not int or authorized <= 0:
+                raise ValueError("The authorized billable token limit must be a positive integer")
+            budget["authorized_billable_tokens"] = min(authorized, explicit)
         budget.setdefault("token_budget_metric", "fresh_plus_output")
         budget.setdefault("source", "development_ticket.requested")
         return budget
