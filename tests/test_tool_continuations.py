@@ -21,7 +21,7 @@ def fixture(tmp_path, monkeypatch):
     source.mkdir()
     (source / "handler.py").write_text("version = 1\n")
     manifest = tmp_path / "resolved.json"
-    manifest.write_text(json.dumps({"source": str(source), "tools": {"run": {"durable_replay": True}}}))
+    manifest.write_text(json.dumps({"name": "sample", "source": str(source), "tools": {"run": {"durable_replay": True}}}))
     manager = SimpleNamespace(runtime_status=lambda skill: {"resolved_manifest": str(manifest)},
                               dev_runtime_status=lambda skill: {"resolved_manifest": str(manifest)})
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path / "state"))

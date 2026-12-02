@@ -3189,6 +3189,41 @@ def test_prepare_worker_uses_cold_transition_when_warm_switch_is_disabled(monkey
     assert supervisor.read_core_update_plan()["source_policy"] == policy
     assert status["source_policy"] == policy
 
+def test_scheduled_core_update_retains_its_admitted_source_on_disk(monkeypatch, tmp_path) -> None:
+    from adaos.services import core_update_admission as admission
+
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    selected = {"branch": "main", "revision": 5, "confirmed": True}
+    monkeypatch.setattr(admission, "governed", lambda _: True)
+    monkeypatch.setattr(admission.source_policy, "source_policy", lambda: dict(selected))
+    monkeypatch.setattr(admission, "load_node_runtime_state", lambda: {})
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    request = {"action": "update", "target_rev": "main", "target_version": "a" * 40}
+    admission.bind_transition_source(request)
+    manager._schedule_planned_transition(
+        request, scheduled_for=supervisor.time.time() + 300,
+        planned_reason="minimum_update_period", message="Waiting for the update interval",
+    )
+    saved = supervisor._read_update_attempt()
+    resumed = supervisor._request_from_attempt(saved)
+    admission.bind_transition_source(resumed, resumed=True)
+    assert resumed["source_policy"] == selected
+
+    selected["revision"] += 1
+    with pytest.raises(admission.source_policy.SourcePolicyError, match="source_policy_changed"):
+        admission.bind_transition_source(resumed, resumed=True)
+
+
+def test_legacy_core_attempt_only_uses_its_own_saved_policy():
+    store = supervisor.UpdateAttemptStore()
+    target = {"action": "update", "target_rev": "main", "target_version": "a" * 40}
+    policy = {"branch": "main", "revision": 5}
+    source = {**target, "last_status": {**target, "source_policy": policy}}
+    assert store.normalize(source)["source_policy"] == policy
+    assert store.normalize({**source, "target_version": "b" * 40})["source_policy"] is None
+    assert store.normalize(target)["source_policy"] is None
+
+
 def test_prepare_worker_uses_cold_fallback_when_candidate_is_not_ready_if_explicitly_enabled(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("ADAOS_SUPERVISOR_COLD_CUTOVER_FALLBACK", "1")

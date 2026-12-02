@@ -5672,6 +5672,7 @@ def test_validation_only_worker_never_calls_codex_or_changes_source(
     assert result["result"]["execution_strategy"] == "validation_only"
     assert result["result"]["no_source_change"] is True
     assert manifest.read_bytes() == before
+
     preflight = json.loads(
         (
             tmp_path
@@ -7218,6 +7219,30 @@ def test_codex_hard_safety_cap_is_distinct_from_budget_target() -> None:
     assert billable == 3_456_000
 
 
+def test_explicit_ticket_budget_bounds_the_worker_and_its_repair_attempts(tmp_path):
+    from adaos.services.development_tickets import _autonomous_repair_budget
+
+    requested = {"max_tokens": 230000, "max_billable_tokens": 544502}
+    admitted = _autonomous_repair_budget({}, requested)
+    assignment = {"realize_request": {"artifacts": {"execution_budget": admitted}}}
+    budget = worker_module._codex_execution_token_budget(assignment)
+    remaining = worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    assert remaining == 544502
+    assert _codex_hard_safety_limits(max_tokens=230000, max_billable_tokens=544502,
+                                     authorized_billable_tokens=remaining)[1] == remaining
+    journal = tmp_path / "codex-events.jsonl"
+    journal.write_text(json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": 200000, "cached_input_tokens": 190000, "output_tokens": 1000}}), encoding="utf-8")
+    assert worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair") == 343502
+    journal.write_text('{"type":"item.completed"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="reconciled"):
+        worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    (tmp_path / "codex-token-budget.json").write_text('{"observed_billable_tokens":544490}', encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot admit"):
+        worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    assert "authorized_billable_tokens" not in _autonomous_repair_budget({"profile": "surgical_ui"}, None)
+
+
 def test_full_automation_prompt_compacts_ticket_package_duplicates() -> None:
     issue = {
         "ticket_id": "dticket.demo",
@@ -8640,6 +8665,21 @@ def test_bounded_repair_validates_declared_activation_without_rewriting_manifest
     if assessment == "stale":
         assert "runtime.activation must match" in result["errors"][0]
     assert manifest.read_bytes() == before
+
+    if assessment == "stale":
+        owned_manifest = "skills/demo/skill.yaml"
+        changed.add(owned_manifest)
+        manifest.write_bytes(b"# retained formatting\n" + before)
+        result = worker._validate_builder_workspace(
+            {"constraints": {"mode": "dev_ticket_repair", "exact_changed_paths": [owned_manifest]}}, workspace,
+        )
+        assert result["ok"]
+        updated = manifest.read_bytes()
+        assert updated != b"# retained formatting\n" + before
+        import re
+        assert re.sub(rb"sha256:[0-9a-f]{64}", b"digest", updated) == re.sub(
+            rb"sha256:[0-9a-f]{64}", b"digest", b"# retained formatting\n" + before,
+        )
 
 
 def test_builder_records_subscriber_activation_and_rejects_stale_assessment(

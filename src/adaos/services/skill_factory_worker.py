@@ -3043,6 +3043,7 @@ def _codex_hard_safety_limits(
     *,
     max_tokens: int,
     max_billable_tokens: int | None,
+    authorized_billable_tokens: int | None = None,
 ) -> tuple[int, int | None]:
     """Derive a circuit breaker without turning work targets into stop rules."""
 
@@ -3055,6 +3056,8 @@ def _codex_hard_safety_limits(
         CODEX_HARD_SAFETY_BILLABLE_FLOOR,
         billable_target * CODEX_HARD_SAFETY_BILLABLE_MULTIPLIER,
     )
+    if authorized_billable_tokens is not None:
+        billable = min(billable, authorized_billable_tokens)
     return primary, billable
 
 
@@ -5707,7 +5710,11 @@ def _codex_execution_token_budget(
     ):
         if not isinstance(raw_budget, Mapping):
             continue
-        for key in ("max_model_tokens", "max_tokens"):
+        if "authorized_billable_tokens" in raw_budget:
+            limit = raw_budget["authorized_billable_tokens"]
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("The authorized billable token limit must be a positive integer")
+        for key in ("max_model_tokens", "max_tokens", "authorized_billable_tokens"):
             try:
                 value = int(raw_budget.get(key) or 0)
             except (TypeError, ValueError):
@@ -5724,6 +5731,31 @@ def _codex_execution_token_budget(
                     "raw": dict(raw_budget),
                 }
     return {}
+
+
+def _remaining_authorized_billable_tokens(budget: Mapping[str, Any], runtime_dir: Path, prompt: str) -> int | None:
+    limit = (budget.get("raw") or {}).get("authorized_billable_tokens")
+    if limit is None:
+        return None
+    spent = 0
+    for journal in runtime_dir.glob("codex-events*.jsonl"):
+        if not journal.stat().st_size:
+            continue
+        usage = _codex_jsonl_usage(journal)
+        if usage:
+            spent += int(usage["model_tokens"])
+        else:
+            receipt = journal.with_name(journal.name.replace("codex-events", "codex-token-budget")).with_suffix(".json")
+            if not receipt.is_file():
+                raise ValueError("Previous model usage must be reconciled before another authorized attempt")
+            spent += int(json.loads(receipt.read_bytes())["observed_billable_tokens"])
+    remaining = limit - spent
+    first_input = CODEX_LIVE_PROVIDER_BASELINE_TOKENS + int(
+        _estimate_codex_tokens_from_text(prompt) * CODEX_LIVE_BUDGET_SAFETY_FACTOR
+    )
+    if remaining <= first_input:
+        raise ValueError(f"Authorized billable token limit cannot admit another model call ({spent} of {limit} used)")
+    return remaining
 
 
 def _codex_prompt_budget_check(
@@ -6000,6 +6032,7 @@ class SubprocessCodexExecutor:
         root_mcp: Mapping[str, Any] | None = None,
         max_model_tokens: int | None = None,
         max_billable_tokens: int | None = None,
+        authorized_billable_tokens: int | None = None,
         token_budget_metric: str = "model_tokens",
         cancel_check: Callable[[], bool] | None = None,
         developer_instructions: str | None = None,
@@ -6090,6 +6123,7 @@ class SubprocessCodexExecutor:
                 hard_primary_limit, hard_billable_limit = _codex_hard_safety_limits(
                     max_tokens=int(max_model_tokens or 0),
                     max_billable_tokens=max_billable_tokens,
+                    authorized_billable_tokens=authorized_billable_tokens,
                 )
                 while process.poll() is None:
                     if cancel_check is not None and cancel_check():
@@ -9451,6 +9485,10 @@ class LocalSkillFactoryWorker:
             },
         )
         _write_json(output_dir.parent / "runtime" / "final-input-budget.json", final_budget)
+        token_budget = _codex_execution_token_budget(assignment)
+        authorized_billable_tokens = _remaining_authorized_billable_tokens(
+            token_budget, output_dir.parent / "runtime", prompt,
+        )
         if isinstance(self.executor, SubprocessCodexExecutor):
             profile = dict(agent_profile or {})
             provider = str(profile.get("provider") or "openai-codex-cli").strip()
@@ -9461,7 +9499,6 @@ class LocalSkillFactoryWorker:
                 assignment,
                 fallback=self.executor.timeout_seconds,
             )
-            token_budget = _codex_execution_token_budget(assignment)
             max_model_tokens = int(token_budget.get("max_model_tokens") or 0) or None
             max_billable_tokens = (
                 int(token_budget.get("max_billable_tokens") or 0) or None
@@ -9487,10 +9524,11 @@ class LocalSkillFactoryWorker:
                 max_model_tokens=max_model_tokens,
                 max_billable_tokens=max_billable_tokens,
                 token_budget_metric=token_budget_metric,
+                **({"authorized_billable_tokens": authorized_billable_tokens}
+                   if authorized_billable_tokens is not None else {}),
                 cancel_check=lambda: self._task_status(task_id)
                 in {"cancelled", "expired"},
             )
-        token_budget = _codex_execution_token_budget(assignment)
         executor_kwargs: dict[str, Any] = {
             "workspace": workspace,
             "prompt": prompt,
@@ -9520,6 +9558,8 @@ class LocalSkillFactoryWorker:
             for parameter in signature.parameters.values()
         )
         if not accepts_kwargs:
+            if authorized_billable_tokens is not None and "authorized_billable_tokens" not in signature.parameters:
+                raise ValueError("The executor cannot enforce the authorized billable token limit")
             if developer_instructions and 'developer_instructions' not in signature.parameters:
                 raise ValueError('contract.worker_executor_does_not_deliver_admitted_instructions')
             executor_kwargs = {
@@ -9527,6 +9567,8 @@ class LocalSkillFactoryWorker:
                 for key, value in executor_kwargs.items()
                 if key in signature.parameters
             }
+        if authorized_billable_tokens is not None:
+            executor_kwargs["authorized_billable_tokens"] = authorized_billable_tokens
         result = self.executor(**executor_kwargs)
         if (getattr(self.executor, "returns_structured_outcome", False)
                 and (result.returncode == 0 or str(result.final_message or '').strip())):
@@ -14568,11 +14610,11 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
             isinstance(constraints, Mapping)
             and str(constraints.get("mode") or "").strip() == "dev_ticket_repair"
         )
-        if not bounded_dev_repair:
-            self._record_changed_skill_activation(
-                workspace,
-                changed_paths=set(self._changed_from_baseline(workspace)),
-            )
+        changed_paths = set(self._changed_from_baseline(workspace))
+        admitted = set(constraints.get("exact_changed_paths") or ()) if bounded_dev_repair else None
+        self._record_changed_skill_activation(
+            workspace, changed_paths=changed_paths, admitted_repair_paths=admitted,
+        )
         report = self._validate_workspace(assignment, workspace)
         checks = report.setdefault("checks", [])
         errors = report.setdefault("errors", [])
@@ -15680,6 +15722,7 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
         workspace: Path,
         *,
         changed_paths: set[str],
+        admitted_repair_paths: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Compile activation metadata for changed handlers or owned manifests."""
 
@@ -15701,6 +15744,10 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
             skill_root = workspace / "skills" / skill_id
             manifest_path = skill_root / "skill.yaml"
             handler_path = skill_root / "handlers" / "main.py"
+            if admitted_repair_paths is not None:
+                relative = f"skills/{skill_id}/skill.yaml"
+                if relative not in changed_paths or relative not in admitted_repair_paths:
+                    continue
             if not manifest_path.is_file() or not handler_path.is_file():
                 continue
             try:
@@ -15711,6 +15758,40 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
                     continue
                 profile = inspect_handler_activation(handler_path)
             except (OSError, UnicodeError, SyntaxError, ValueError):
+                continue
+            if admitted_repair_paths is not None:
+                # This exact repair owns the manifest. Refresh only the compiler
+                # digest when all independently computed activation facts agree.
+                runtime = manifest.get("runtime")
+                prior = runtime.get("activation") if isinstance(runtime, Mapping) else None
+                assessment = prior.get("assessment") if isinstance(prior, Mapping) else None
+                if not isinstance(assessment, dict):
+                    continue
+                expected = recommended_activation(manifest, profile)
+                old_digest = assessment.get("handler_digest")
+                digest = expected["assessment"]["handler_digest"]
+                if (
+                    not isinstance(old_digest, str) or not old_digest or old_digest == digest
+                    or {**assessment, "handler_digest": digest} != expected["assessment"]
+                    or any(prior.get(k) != v for k, v in expected.items() if k != "assessment")
+                ):
+                    continue
+                # Use the YAML scalar's exact span to retain comments, anchors
+                # and formatting in the qualified file.
+                with manifest_path.open(encoding="utf-8", newline="") as stream:
+                    raw = stream.read()
+                node = yaml.compose(raw, Loader=yaml.SafeLoader)
+                for field in ("runtime", "activation", "assessment", "handler_digest"):
+                    if not isinstance(node, yaml.MappingNode):
+                        break
+                    node = next((v for k, v in node.value if k.value == field), None)
+                if isinstance(node, yaml.ScalarNode) and node.value == old_digest:
+                    start, end = node.start_mark.index, node.end_mark.index
+                    candidate = raw[:start] + raw[start:end].replace(old_digest, digest) + raw[end:]
+                    assessment["handler_digest"] = digest
+                    if yaml.safe_load(candidate) == manifest:
+                        with manifest_path.open("w", encoding="utf-8", newline="") as stream:
+                            stream.write(candidate)
                 continue
 
             events = manifest.get("events")
