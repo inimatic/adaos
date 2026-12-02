@@ -164,6 +164,59 @@ def test_read_tool_can_observe_but_cannot_complete_even_for_owner(fixture):
                 queue.current_record("run-1", outcome="completed")
 
 
+def test_scoped_continuation_observation_replays_committed_states_across_nodes(fixture, tmp_path):
+    from adaos.services.continuation_observation import project_events
+    from adaos.services.operation_registry import OperationRegistry
+
+    f = fixture
+    f.ctx.config = SimpleNamespace(node_id="member", subnet_id="tenant")
+    path = queue._database(f.ctx)
+    with verified_caller(f.actor), verified_invocation(request_id="r", idempotency_key="k", webspace_id="desktop"):
+        with queue.admitted_tool(f.ctx, f.manager, f.body, f.request, mutating=True):
+            receipt = queue.defer_current(key="private-operation-key", retry_after_s=1, ttl_s=120)
+    operation = receipt["id"]
+    registry = OperationRegistry(tmp_path / "registry", "tenant", "member")
+    assert project_events(registry, path, 1) == 1
+    with queue._connect(path) as db:
+        db.execute("UPDATE continuations SET status='cancelled' WHERE id=?", (operation,))
+        db.rollback()
+    due(f)
+    claim = queue._claim(path, time.time())
+    assert claim["id"] == operation
+    with verified_caller(f.actor), verified_invocation(request_id="finish", idempotency_key="k"):
+        with queue.admitted_tool(f.ctx, f.manager, f.body, f.request, mutating=True):
+            queue.current_record("private-operation-key", outcome="completed")
+
+    registry = OperationRegistry(tmp_path / "registry", "tenant", "member")
+    assert project_events(registry, path, 10) == 3
+    assert project_events(registry, path, 10) == 0
+    foreign = OperationRegistry(tmp_path / "registry", "other-tenant", "member")
+    assert project_events(foreign, path, 10) == 4
+    assert not foreign.snapshot()["items"]
+    hub = OperationRegistry(tmp_path / "hub", "tenant", "hub")
+    request = registry.request("hub")
+    hub.respond("member", request)  # interruption before acknowledgement
+    registry.acknowledge("hub", hub.respond("member", request))
+    history = hub.history("member", operation)
+    assert [row["stage"] for row in history] == ["planned", "waiting", "applying", "completed"]
+    assert len({row["started_at"] for row in history}) == 1
+    assert not hub.snapshot(webspace_id="another")["items"]
+    assert all(row["kind"] == "continuation" and row["webspace_id"] == "desktop" for row in history)
+    assert all(secret not in json.dumps(history) for secret in ("private-operation-key", "photo-1", "intent-1", "owner"))
+
+
+def test_continuation_without_verified_desktop_stays_with_its_owner(fixture, tmp_path):
+    from adaos.services.continuation_observation import project_events
+    from adaos.services.operation_registry import OperationRegistry
+
+    f = fixture
+    f.ctx.config = SimpleNamespace(node_id="member", subnet_id="tenant")
+    assert register(f)["status"] == "armed"  # the body does contain a desktop
+    registry = OperationRegistry(tmp_path / "registry", "tenant", "member")
+    assert project_events(registry, queue._database(f.ctx), 10) == 0
+    assert record(f)["status"] == "waiting"
+
+
 def test_runtime_compilation_preserves_and_revokes_replay_opt_in(tmp_path):
     from adaos.services.skill.manager import SkillManager
     manager = object.__new__(SkillManager)

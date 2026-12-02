@@ -20,6 +20,8 @@ import time
 from typing import Any, Iterator
 import uuid
 
+from .continuation_observation import bind_observation, install_journal
+
 _log = logging.getLogger(__name__)
 _ADMITTED: ContextVar[dict | None] = ContextVar("admitted_continuation_call", default=None)
 _REPLAY: ContextVar[dict | None] = ContextVar("core_continuation_replay", default=None)
@@ -44,6 +46,7 @@ def _connect(path: Path) -> sqlite3.Connection:
         expires REAL NOT NULL, lease TEXT, lease_until REAL,
         attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
         UNIQUE(owner,key))""")
+    install_journal(db)
     return db
 
 
@@ -209,6 +212,7 @@ def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
             return _receipt(row)
         db.execute("INSERT INTO continuations(id,owner,key,binding,status,due,expires,lease_until) VALUES(?,?,?,?,?,?,?,?)",
                    (job_id, owner, key, encoded, "armed", now + interval, now + ttl, now + 600))
+        bind_observation(db, job_id, admission["ctx"], identity)
         row = db.execute("SELECT * FROM continuations WHERE id=?", (job_id,)).fetchone()
     admission["armed"].append(job_id)
     return _receipt(row)
