@@ -3516,6 +3516,8 @@ class RootDeveloperService:
         if channel != "stable":
             raise RootServiceError("unsupported public Application channel")
 
+        from adaos.services.applications.development import publication_stage
+
         token = str(candidate_id or "").strip()
         if not token:
             raise RootServiceError("candidate_id is required")
@@ -3532,6 +3534,7 @@ class RootDeveloperService:
             raise RootServiceError("Candidate belongs to another source release list")
         from adaos.services.applications.test_acceptance import export_candidate_test_proof
         test_proof = export_candidate_test_proof(self.ctx, publication.candidate_store.load(token), plan.release)
+        publication_stage("verification")
         affected = publication.candidate_runtime_component_keys(token)
         if affected:
             # Publish may resume an older completed Stable whose slot metadata
@@ -3701,8 +3704,10 @@ class RootDeveloperService:
                 continue
             self.ctx.git.sparse_add(str(workspace), path)
         commit = self.ctx.git.current_commit(str(workspace))
+        publication_stage("publishing")
         self.ctx.git.publish_commit(str(workspace), remote="origin", commit=commit,
             ref=f"refs/heads/{branch_name}")
+        publication_stage("confirming")
         post_push_verification = publication.verify_promoted_workspace_source(token, workspace_root=workspace)
         publication.verify_promoted_workspace_source(token)
         if commit == "nothing-to-commit":

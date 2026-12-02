@@ -6,6 +6,9 @@ remain fresh checks of their effect owners; this receipt cannot replace them.
 from __future__ import annotations
 
 from dataclasses import asdict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Callable
 import hashlib
 from importlib import metadata
 import json
@@ -60,6 +63,16 @@ class SourceValidationEnvironmentChanged(SourceValidationUnavailable):
 _LOG = logging.getLogger(__name__)
 _TEST_PROCESS_ENV: dict[str, str] | None = None
 _TEST_DEPENDENCY_PATHS: tuple[str, ...] | None = None
+_SUITE_OBSERVER: ContextVar[Callable[[str, int, int], None] | None] = ContextVar("source_test_suite_observer", default=None)
+
+
+@contextmanager
+def observe_source_test_suites(observer):
+    token = _SUITE_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _SUITE_OBSERVER.reset(token)
 
 
 def configure_source_validation_process() -> None:
@@ -189,11 +202,13 @@ def validate_restored_project(*, workspace: Path, project_id: str,
                 return {**receipt, "reused": True}
         rows = []
         deadline = time.monotonic() + max_wall_seconds
-        for member in suites:
+        for index, member in enumerate(suites, start=1):
             kind, name = member["ref"].split(":")
             component = workspace / (kind + "s") / name
             if not (component / "tests").is_dir():
                 continue
+            if observer := _SUITE_OBSERVER.get():
+                observer(member["ref"], index, len(suites))
             log_name = f"{kind}-{name}.log"
             row_path = root / f"{kind}-{name}.json"
             if row_path.is_file():

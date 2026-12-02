@@ -2311,6 +2311,9 @@ def _publish_to_registry_effect(
     exact next revision and retries only the idempotent registry projection.
     """
 
+    from adaos.services.applications.development import publication_stage
+
+    publication_stage("testing")
     service = _application_service()
     application = service.store.get_application(application_id)
     if application.publisher_ref != subnet_ref:
@@ -2368,6 +2371,7 @@ def _publish_to_registry_effect(
         release_notes=release_notes,
         require_application_catalog=True,
     )
+    publication_stage("confirming")
     return {
         "ok": True,
         "application": application.to_dict(),
@@ -2385,6 +2389,7 @@ def publish_to_registry(
     capability: str,
     expected_revision: int,
     idempotency_key: str,
+    queue: bool = False,
 ) -> dict[str, Any]:
     """Publish one exact stable Application and its portable CBS projection."""
 
@@ -2405,7 +2410,7 @@ def publish_to_registry(
         "publish_to_registry", application_id, actor_ref=actor_ref,
         subnet_ref=subnet_ref, capability=capability,
         expected_revision=expected_revision, idempotency_key=idempotency_key,
-        intent=intent, callback=execute,
+        intent=intent, callback=execute, queue=queue,
     )
 
 

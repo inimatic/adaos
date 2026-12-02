@@ -4274,6 +4274,7 @@ def _handle_development_publish_to_registry(
     return _builder_sdk().publish_to_registry(
         _application_id(arguments),
         str(arguments.get("release_digest") or ""),
+        queue=True,
         release_notes=str(arguments.get("release_notes") or ""),
         expected_revision=int(arguments.get("expected_revision") or 0),
         **_mcp_mutation_context(arguments, "applications.publish"),
