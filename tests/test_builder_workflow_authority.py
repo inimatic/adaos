@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -73,8 +74,44 @@ def test_missing_core_head_with_receipt_never_falls_back_to_dev(tmp_path, source
     with pytest.raises(WorkflowAuthorityRejected, match="explicit recovery required"):
         authority.resolve(PROJECT)
     with pytest.raises(WorkflowAuthorityRejected, match="explicit recovery required"):
+        authority.read(PROJECT)
+    with pytest.raises(WorkflowAuthorityRejected, match="explicit recovery required"):
         authority.adopt(PROJECT, source)
     assert source.exists()
+
+
+def test_authority_read_checks_common_ancestors_once(tmp_path, source, monkeypatch):
+    authority = WorkflowAuthority(tmp_path / "state")
+    authority.adopt(PROJECT, source)
+    directory = authority.directory(PROJECT)
+    checked = []
+    lstat = Path.lstat
+
+    def observe(path):
+        checked.append(path)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", observe)
+    state = authority.read(PROJECT)
+
+    assert state["workflow"]["generation"] == 3
+    assert checked == [
+        *reversed(directory.parents), directory,
+        directory / "adoption.json", directory / "current.json",
+    ]
+
+
+def test_catalog_discovery_rechecks_receipts_and_observes_new_heads_on_next_read(tmp_path, source):
+    authority = WorkflowAuthority(tmp_path / "state")
+    read = authority.catalog_reader()
+    assert read(PROJECT) is None
+    authority.adopt(PROJECT, source)
+    read = authority.catalog_reader()
+    assert read(PROJECT)["workflow"]["generation"] == 3
+
+    authority.head_path(PROJECT).unlink()
+    with pytest.raises(WorkflowAuthorityRejected, match="explicit recovery required"):
+        read(PROJECT)
 
 
 def test_corrupt_core_head_never_reboots_authority_from_dev(tmp_path, source):

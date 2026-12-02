@@ -167,10 +167,15 @@ def test_frozen_options_apply_the_same_candidate_through_canonical_channel_actio
     action = next(row for row in presentation['actions'] if row['action_id'] == chosen['option_id'])
     with pytest.raises(conversation_interactions.ConversationInteractionError, match='not authorized'):
         conversation_interactions.submit_action_token(action['token'], actor_id='user:other', idempotency_key='denied')
+    if telegram:
+        with pytest.raises(conversation_interactions.ConversationInteractionError, match='verified conversation transport'):
+            conversation_interactions.submit_action_token(
+                action['token'], actor_id=actor, idempotency_key='unverified', transport_verified=False,
+            )
     if route in {'telegram_label', 'telegram_ordinal'}:
         answered = conversation_interactions.submit_exact_action_label(
             interaction['conversation_id'], action['label'] if route == 'telegram_label' else '2',
-            actor_id=actor, idempotency_key='accept-option',
+            actor_id=actor, idempotency_key='accept-option', transport_verified=True,
         )
         assert answered['status'] == 'resolved'
     else:

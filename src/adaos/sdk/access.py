@@ -46,6 +46,8 @@ def invocation() -> dict[str, Any] | None:
     Neither identity nor ``webspace_id`` is accepted from a skill tool
     argument. Application code must read this accessor instead of generating
     an identifier for a retry or guessing the addressed webspace.
+    ``conversation_actor_id`` identifies the author on a verified dialog
+    transport when Core can bind the original turn to that author.
     Outside trusted HTTP, dialog-transport or subnet-RPC ingress this returns None.
     """
 

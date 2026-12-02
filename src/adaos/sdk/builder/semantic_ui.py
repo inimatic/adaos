@@ -129,7 +129,8 @@ def prepare_proposal(*, project_ref: str, admission_id: str, proposal: Mapping[s
 
 def present_options(*, project_ref: str, admission_id: str, proposals, conversation_id: str,
                     principal_scope, webspace_id: str, locale: str = "en", channel_id: str = "builder",
-                    route_id: str = "dialog", channel_metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                    route_id: str = "dialog", thread_id: str | None = None,
+                    channel_metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Freeze admitted alternatives and present the exact decision to the bound authors."""
     from adaos.sdk import chat
     from adaos.services.builder.semantic_admission import SemanticAdmissionService
@@ -138,11 +139,11 @@ def present_options(*, project_ref: str, admission_id: str, proposals, conversat
     result = bind(
         SemanticAdmissionService.from_context(), project_ref=project_ref, admission_id=admission_id,
         proposals=proposals, conversation_id=conversation_id, principal_scope=principal_scope, locale=locale,
-        webspace_id=webspace_id,
+        webspace_id=webspace_id, thread_id=thread_id,
     )
     presentation = chat.present(
         result["interaction"], conversation_id=conversation_id, owner=OWNER, webspace_id=webspace_id,
-        channel_id=channel_id, route_id=route_id, meta=channel_metadata,
+        channel_id=channel_id, route_id=route_id, thread_id=thread_id, meta=channel_metadata,
         request_id=result["option_set"]["option_set_id"],
     )
     return {**result, "delivery": presentation}

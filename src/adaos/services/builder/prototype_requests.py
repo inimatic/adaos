@@ -92,7 +92,7 @@ def submit_request(
     selected = meta.get('builder_selected_target') or {}
     from .semantic_edit_requests import parse_request
     semantic_request = (selected.get('object_type') == 'scenario' and parse_request(text) is not None)
-    if meta.get('builder_semantic_edit_mode') in {'bounded_ops', 'full_document'} or semantic_request:
+    if meta.get('builder_semantic_edit_mode') in {'bounded_ops', 'full_document', 'option_set'} or semantic_request:
         if selected.get('object_type') != 'scenario' or not selected.get('object_id'):
             raise ValueError('A bounded SDK edit requires an explicit scenario target')
         target_ref = 'scenario:' + str(selected['object_id'])

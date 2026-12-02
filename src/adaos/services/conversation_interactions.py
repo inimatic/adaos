@@ -1672,12 +1672,15 @@ def submit_response(
     supersedes_response_id: str | None = None,
     response_id: str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    transport_verified: bool | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
     interaction = conversation_store.get_interaction(interaction_id)
     if interaction is None:
         raise ConversationInteractionError(f"interaction not found: {interaction_id}")
     semantic = _validate(INTERACTION_SCHEMA, interaction)
+    if transport_verified is False and _is_frozen_semantic_options(semantic):
+        raise ConversationInteractionError("semantic options require a verified conversation transport")
     timestamp = now or _now()
     request_digest = "sha256:" + hashlib.sha256(
         json.dumps(
@@ -1982,6 +1985,7 @@ def submit_action_token(
     idempotency_key: str,
     values: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
+    transport_verified: bool | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
     presentation = conversation_store.find_interaction_presentation_by_action_token(action_token)
@@ -1996,6 +2000,7 @@ def submit_action_token(
         action_token=action_token,
         presentation_id=str(presentation["presentation_id"]),
         metadata=metadata,
+        transport_verified=transport_verified,
         now=now,
     )
 
@@ -2022,6 +2027,13 @@ def _normalized_action_label(value: Any) -> str:
     return text.strip(" \t\r\n:;,.!?()[]{}\"'«»")
 
 
+def _is_frozen_semantic_options(interaction: Mapping[str, Any]) -> bool:
+    return (
+        interaction.get("owner") == "builder.semantic_options"
+        and (interaction.get("metadata") or {}).get("pending_action_kind") == "builder_semantic_option_set"
+    )
+
+
 def submit_exact_action_label(
     conversation_id: str,
     text: str,
@@ -2029,6 +2041,7 @@ def submit_exact_action_label(
     actor_id: str,
     idempotency_key: str,
     metadata: Mapping[str, Any] | None = None,
+    transport_verified: bool | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
     """Resolve an exact visible action label against the latest live interaction.
@@ -2051,10 +2064,7 @@ def submit_exact_action_label(
     if not live:
         return {"status": "unbound", "reason_code": "no_pending_interaction", "candidates": []}
     interaction = live[0]
-    frozen_options = (
-        interaction.get("owner") == "builder.semantic_options"
-        and (interaction.get("metadata") or {}).get("pending_action_kind") == "builder_semantic_option_set"
-    )
+    frozen_options = _is_frozen_semantic_options(interaction)
     principal_kind, _, principal = actor_id.partition(":")
     channel = principal.partition(":")[0] if frozen_options and principal_kind == "transport" else None
     presentation = conversation_store.latest_interaction_presentation(
@@ -2099,6 +2109,7 @@ def submit_exact_action_label(
             "text_fallback": True,
             "matched_action_label": str(matches[0].get("label") or ""),
         },
+        transport_verified=transport_verified,
         now=now,
     )
     return {"status": "resolved", **result}

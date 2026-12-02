@@ -30,22 +30,31 @@ class WorkflowAuthority:
         self.state_dir = Path(os.path.abspath(state_dir))
 
     @staticmethod
-    def _safe(path):
-        for part in (path, *path.parents):
-            try:
-                metadata = part.lstat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(metadata.st_mode) or (
-                getattr(metadata, "st_file_attributes", 0)
-                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-            ):
-                raise WorkflowAuthorityRejected(
-                    "Workflow authority must not traverse links"
-                )
+    def _lstat(path):
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        ):
+            raise WorkflowAuthorityRejected("Workflow authority must not traverse links")
+        return metadata
+
+    @classmethod
+    def _safe_stat(cls, path):
+        for parent in reversed(path.parents):
+            if cls._lstat(parent) is None:
+                return None
+        return cls._lstat(path)
+
+    @classmethod
+    def _safe(cls, path):
+        cls._safe_stat(path)
         return path
 
-    def directory(self, project_ref):
+    def _directory_path(self, project_ref):
         if not isinstance(project_ref, str):
             raise WorkflowAuthorityRejected("Invalid workflow authority target")
         kind, separator, identity = project_ref.partition(":")
@@ -58,28 +67,39 @@ class WorkflowAuthority:
         ):
             raise WorkflowAuthorityRejected("Invalid workflow authority target")
         key = hashlib.sha256(project_ref.encode("utf-8")).hexdigest()
-        return self._safe(
-            self.state_dir / "builder" / "workflow_authority" / kind / key
-        )
+        return self.state_dir / "builder" / "workflow_authority" / kind / key
+
+    def directory(self, project_ref):
+        return self._safe(self._directory_path(project_ref))
 
     def head_path(self, project_ref):
-        return self._safe(self.directory(project_ref) / "current.json")
+        return self._safe(self._directory_path(project_ref) / "current.json")
 
     def receipt_path(self, project_ref):
-        return self._safe(self.directory(project_ref) / "adoption.json")
+        return self._safe(self._directory_path(project_ref) / "adoption.json")
 
     def resolve(self, project_ref):
         """Return Core authority or None for a genuinely unadopted workflow."""
-        head, receipt = self.head_path(project_ref), self.receipt_path(project_ref)
-        if receipt.exists() and not head.is_file():
+        head, _ = self._resolve_paths(project_ref)
+        return head
+
+    def _resolve_paths(self, project_ref):
+        directory = self._directory_path(project_ref)
+        if self._safe_stat(directory) is None:
+            return None, None
+        receipt = directory / "adoption.json"
+        head = directory / "current.json"
+        receipt_exists = self._lstat(receipt) is not None
+        head_metadata = self._lstat(head)
+        if head_metadata is not None and stat.S_ISREG(head_metadata.st_mode):
+            return head, receipt
+        if receipt_exists:
             raise WorkflowAuthorityRejected(
                 "Adopted workflow authority is missing; explicit recovery required"
             )
-        if head.exists():
-            if not head.is_file():
-                raise WorkflowAuthorityRejected("Invalid workflow authority file")
-            return head
-        return None
+        if head_metadata is not None:
+            raise WorkflowAuthorityRejected("Invalid workflow authority file")
+        return None, None
 
     @staticmethod
     def _read(path):
@@ -87,12 +107,31 @@ class WorkflowAuthority:
 
     def read(self, project_ref):
         """Read validated selected authority; None means genuinely unadopted."""
-        path = self.resolve(project_ref)
-        if path is None:
+        head, receipt = self._resolve_paths(project_ref)
+        if head is None:
             return None
-        value = self._read(path)
-        self.validate(project_ref, value)
+        value = self._read(head)
+        self._validate(project_ref, value, receipt)
         return value
+
+    def catalog_reader(self):
+        """Use a directory snapshot for discovery during one catalog observation."""
+        directories: dict[Path, set[str]] = {}
+
+        def read(project_ref):
+            path = self._directory_path(project_ref)
+            parent = path.parent
+            if parent not in directories:
+                names: set[str] = set()
+                if self._safe_stat(parent) is not None:
+                    with os.scandir(parent) as entries:
+                        names = {os.path.normcase(entry.name) for entry in entries}
+                directories[parent] = names
+            # Validate each discovered head with the normal link, identity and
+            # receipt checks. The snapshot is local to this read-only listing.
+            return self.read(project_ref) if os.path.normcase(path.name) in directories[parent] else None
+
+        return read
 
     @staticmethod
     def _read_bytes(path):
@@ -126,6 +165,9 @@ class WorkflowAuthority:
             )
 
     def validate(self, project_ref, value):
+        return self._validate(project_ref, value, self.receipt_path(project_ref))
+
+    def _validate(self, project_ref, value, path):
         try:
             receipt = value["workflow_authority"]
             verify_identity(receipt, id_key="adoption_id", prefix="workflow-adoption:")
@@ -134,8 +176,13 @@ class WorkflowAuthority:
                 or receipt["project_ref"] != project_ref
             ):
                 raise WorkflowAuthorityRejected("Workflow authority identity mismatch")
-            path = self.receipt_path(project_ref)
-            if path.exists() and self._read(path) != receipt:
+            try:
+                observed = self._read(path)
+            except FileNotFoundError:
+                # The head is committed first so an interrupted adoption can
+                # finish writing its receipt from the original Core state.
+                return receipt
+            if observed != receipt:
                 raise WorkflowAuthorityRejected(
                     "Workflow adoption receipt conflicts with its head"
                 )

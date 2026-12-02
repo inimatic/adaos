@@ -223,7 +223,7 @@ def submit_request(
     # Scope this cutover to the admitted semantic proposer. General generation
     # retains its explicitly named compatibility backend until separately qualified.
     mode = (metadata or {}).get("builder_semantic_edit_mode")
-    if (metadata or {}).get('builder_ai_resource_ref') and mode not in {None, 'full_candidate', 'bounded_ops', 'full_document'}:
+    if (metadata or {}).get('builder_ai_resource_ref') and mode not in {None, 'full_candidate', 'bounded_ops', 'full_document', 'option_set'}:
         raise ValueError('Personal ChatGPT supports foreground Prototype only; no Root or Automation fallback')
     selected = (metadata or {}).get('builder_selected_target') or {}
     from adaos.sdk.builder.semantic_ui import recognizes_request
@@ -234,7 +234,7 @@ def submit_request(
         if _PERSONAL_PORT is None:
             _PERSONAL_PORT = PersonalChatGPTPrototypeExecution()
         port = _PERSONAL_PORT
-    elif mode in {"bounded_ops", "full_document"} or managed_edit:
+    elif mode in {"bounded_ops", "full_document", "option_set"} or managed_edit:
         from adaos.adapters.builder.legacy_dev_skill import WorkspaceSkillPrototypeExecution
         if _WORKSPACE_PORT is None:
             _WORKSPACE_PORT = WorkspaceSkillPrototypeExecution()
