@@ -5672,6 +5672,7 @@ def test_validation_only_worker_never_calls_codex_or_changes_source(
     assert result["result"]["execution_strategy"] == "validation_only"
     assert result["result"]["no_source_change"] is True
     assert manifest.read_bytes() == before
+
     preflight = json.loads(
         (
             tmp_path
@@ -8640,6 +8641,21 @@ def test_bounded_repair_validates_declared_activation_without_rewriting_manifest
     if assessment == "stale":
         assert "runtime.activation must match" in result["errors"][0]
     assert manifest.read_bytes() == before
+
+    if assessment == "stale":
+        owned_manifest = "skills/demo/skill.yaml"
+        changed.add(owned_manifest)
+        manifest.write_bytes(b"# retained formatting\n" + before)
+        result = worker._validate_builder_workspace(
+            {"constraints": {"mode": "dev_ticket_repair", "exact_changed_paths": [owned_manifest]}}, workspace,
+        )
+        assert result["ok"]
+        updated = manifest.read_bytes()
+        assert updated != b"# retained formatting\n" + before
+        import re
+        assert re.sub(rb"sha256:[0-9a-f]{64}", b"digest", updated) == re.sub(
+            rb"sha256:[0-9a-f]{64}", b"digest", b"# retained formatting\n" + before,
+        )
 
 
 def test_builder_records_subscriber_activation_and_rejects_stale_assessment(
