@@ -532,7 +532,8 @@ def test_prepare_trial_composes_fresh_project_candidate_when_checkpoint_replaces
 
 
 @pytest.mark.parametrize("changed", [None, "status", "candidate_id", "package_digest", "release_digest"])
-def test_prepare_trial_refreshes_generation_only_for_same_admitted_candidate(monkeypatch, changed):
+@pytest.mark.parametrize("project_skill", [False, True])
+def test_prepare_trial_refreshes_generation_only_for_same_admitted_candidate(monkeypatch, changed, project_skill):
     from copy import deepcopy
     from adaos.sdk.builder import applications
 
@@ -545,7 +546,7 @@ def test_prepare_trial_refreshes_generation_only_for_same_admitted_candidate(mon
     }
     activation = {
         "activation_id": "activation-1", "data_mode": "snapshot",
-        "target": {"webspace_id": "desktop", "space_kind": "workspace"},
+        "target": {"webspace_id": "desktop", "space_kind": "workspace", "scenario_id": "example"},
     }
     monkeypatch.setattr(lifecycle.workflow, "get_state", lambda *args: deepcopy(state))
 
@@ -580,22 +581,27 @@ def test_prepare_trial_refreshes_generation_only_for_same_admitted_candidate(mon
     def record(*args, **kwargs):
         assert kwargs["expected_generation"] == state["generation"] == 4
         assert args[2]["data_mode"] == "snapshot"
+        assert args[2]["scenario_id"] == "example"
         placements.append(args[2])
         return {"workflow": deepcopy(state)}
 
     monkeypatch.setattr(lifecycle.workflow, "transition", transition)
-    monkeypatch.setattr(lifecycle.projects, "prepare_candidate", lambda *args, **kwargs: {
-        "ok": True, "candidate": candidate, "release": {"version": "0.2.0"},
+    preparer = lifecycle.compositions if project_skill else lifecycle.projects
+    monkeypatch.setattr(preparer, "prepare_candidate", lambda *args, **kwargs: {
+        "ok": True, "candidate": candidate, "release": {"version": "0.2.0", "project_id": "example"},
         "trial_activation": activation,
     })
     monkeypatch.setattr(applications, "place_local_trial", place)
     monkeypatch.setattr(lifecycle.workflow, "record_project_placement", record)
+    target = ("skill", "example_skill") if project_skill else ("scenario", "example")
+    arguments = {"actor": "user:test", "idempotency_key": "trial",
+                 "publication_project_ref": "project:example" if project_skill else None}
     if changed:
         with pytest.raises(ValueError, match="immutable identity changed"):
-            lifecycle.prepare_trial("scenario", "example", actor="user:test", idempotency_key="trial")
+            lifecycle.prepare_trial(*target, **arguments)
         assert not placements
     else:
-        result = lifecycle.prepare_trial("scenario", "example", actor="user:test", idempotency_key="trial")
+        result = lifecycle.prepare_trial(*target, **arguments)
         assert result["workflow"]["generation"] == 4
         assert len(placements) == 1
 

@@ -471,7 +471,11 @@ def prepare_trial(
         if cbs_admission is not None:
             result["cbs_admission"] = cbs_admission
     activation = _mapping(result.get("trial_activation"))
-    if object_type == "scenario" and activation:
+    target_scenario = str(_mapping(activation.get("target")).get("scenario_id") or "").strip()
+    # A change in an owned skill is delivered as the complete Application.
+    # Its immutable activation identifies the entry Scenario to admit on the desktop.
+    places_application = object_type == "scenario" or bool(project_ref and target_scenario)
+    if places_application and activation:
         from adaos.sdk.builder.applications import place_local_trial
 
         try:
@@ -542,7 +546,7 @@ def prepare_trial(
         },
     )
     completed_workflow = _mapping(completed.get("workflow"))
-    if object_type == "scenario" and activation:
+    if places_application and activation:
         # Runtime refresh may record a Preview selection while placement is awaited.
         current = workflow.get_state(object_type, object_id)
         current_change = _mapping(current.get('change') or current.get('change_set'))
@@ -560,7 +564,7 @@ def prepare_trial(
             raise ValueError("Trial decision or immutable identity changed during placement; reload Builder")
         completed_workflow = current
     activation_target = _mapping(activation.get("target"))
-    if object_type == "scenario" and activation:
+    if places_application and activation:
         placed = workflow.record_project_placement(
             object_type,
             object_id,
@@ -578,7 +582,7 @@ def prepare_trial(
                     "webspace_id": activation_target.get("webspace_id") or trial_webspace,
                     "space_kind": activation_target.get("space_kind") or "workspace",
                 },
-                "scenario_id": activation_target.get("scenario_id") or object_id,
+                "scenario_id": target_scenario or object_id,
                 "data_mode": activation.get("data_mode") or "empty",
                 "runtime_binding": activation.get("runtime_binding") or {},
                 "trial_activation_ref": activation.get("activation_id"),
