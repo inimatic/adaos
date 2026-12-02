@@ -101,3 +101,21 @@ def test_authoring_contract_describes_actual_publication_rows():
         "action":"publish_to_registry","stage":"verification","status":"applying",
         "created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:05:05Z"}, "1.0")
     validate({"items":[{"task":row}]}, contract["payload_schema"])
+
+
+def test_existing_revision_replays_when_the_release_projection_gains_fields(tmp_path):
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.applications.development_journal import development_progress
+    from adaos.services.applications.operation_metadata import application_metadata
+    owner = {"schema": "adaos.application.development_operation.v1", "operation_id": "pub.1",
+             "revision": 1, "application_id": "applications", "subnet_ref": "subnet:tenant",
+             "action": "publish_prerelease", "status": "succeeded", "updated_at": "2026-01-02T03:04:05Z",
+             "created_at": "2026-01-02T03:04:04Z", "result": {"release": {"version": "1.2",
+             "release_digest": "sha256:" + "1" * 64}}}
+    old = development_progress(owner)
+    del old["result"]["release"]["version"]
+    store = ApplicationStore(tmp_path)
+    first = store._append_operation_payload_event_unlocked(old)
+    assert store.record_development_progress(owner) == first
+    row = application_metadata(development_progress(owner), "node", "tenant")
+    assert (row["version"], row["release_digest"]) == ("1.2", "sha256:" + "1" * 64)

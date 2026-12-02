@@ -27,6 +27,8 @@ def development_progress(operation: Mapping) -> dict:
     result = operation.get('result') or {}
     facts['result_digest'] = canonical_payload_digest(result)
     facts['result'] = _references(result)
+    if result.get("status") in {"blocked", "qualification_required", "input_required"}:
+        facts["result"]["status"] = result["status"]
     for key in ('candidate', 'release', 'source_checkpoint'):
         reference = _references(result.get(key))
         if reference:
@@ -51,5 +53,5 @@ def _references(value) -> dict:
         return {}
     return {key: value[key] for key in (
         'project_id', 'change_id', 'candidate_id', 'candidate_digest', 'release_digest',
-        'source_webspace_id', 'source_snapshot_digest', 'source_commit', 'operation_id')
+        'source_webspace_id', 'source_snapshot_digest', 'source_commit', 'operation_id', 'version')
         if isinstance(value.get(key), str) and len(value[key]) <= 256}

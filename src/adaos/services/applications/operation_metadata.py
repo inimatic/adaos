@@ -24,6 +24,8 @@ def application_metadata(operation, node_id, subnet_id):
         status = {"planned": "queued", "applying": "running", "succeeded": "completed",
                   "failed": "failed", "cancelled": "cancelled"}.get(operation.get("status"), "unknown")
         stage = operation.get("stage")
+        if result.get("status") in {"qualification_required", "input_required"}:
+            status = "input_required"
     else:
         kind = operation.get("kind")
         if plan.get("action") == "promote_stable":
@@ -47,10 +49,12 @@ def application_metadata(operation, node_id, subnet_id):
     if stage in _STAGES:
         row["stage"] = stage
     for key, value in (("webspace_id", plan.get("webspace_id") or intent.get("source_webspace_id")),
-                       ("version", plan.get("target_version") or intent.get("version"))):
+                       ("version", plan.get("target_version") or intent.get("version") or result.get("version")
+                        or (result.get("release") or {}).get("version") or (result.get("candidate") or {}).get("version"))):
         if _identifier(value):
             row[key] = value
-    digest = plan.get("release_digest") or intent.get("release_digest") or result.get("release_digest") or (result.get("release") or {}).get("release_digest")
+    digest = (plan.get("release_digest") or intent.get("release_digest") or result.get("release_digest")
+              or (result.get("release") or {}).get("release_digest") or (result.get("candidate") or {}).get("release_digest"))
     if isinstance(digest, str) and _DIGEST.fullmatch(digest):
         row["release_digest"] = digest
     return row

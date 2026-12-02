@@ -1026,6 +1026,12 @@ class ApplicationStore:
         if index_path.is_file():
             sequence = int(_read(index_path)["sequence"])
             existing = _read(self.root / "operation_events" / f"{sequence:020d}.json")
+            retained = existing.get("operation") or {}
+            if (value.get("schema") == "adaos.application.development_operation.v1"
+                    and retained.get("schema") == value["schema"] and value.get("operation_digest")
+                    and retained.get("operation_digest") == value["operation_digest"]):
+                # The exact owner record may acquire new optional projection fields after an upgrade.
+                return existing
             if existing.get('operation') != dict(value):
                 raise ApplicationStoreError('Application journal revision names different progress')
             return existing
