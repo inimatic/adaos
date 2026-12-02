@@ -8,7 +8,6 @@ import mimetypes
 import os
 import re
 import secrets
-import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -26,6 +25,7 @@ from adaos.services.media_core import (
     media_content_response_parts,
     parse_media_range,
 )
+from adaos.services.mutation_lock import mutation_lock
 from adaos.services.public_grants import (
     FOLDER_READ_ONLY_CAPABILITIES,
     PUBLIC_GRANT_SCHEMA,
@@ -53,7 +53,6 @@ _DOWNLOAD_STORE_SCHEMA = "adaos.drive.public_downloads.v1"
 _DOWNLOAD_LEGACY_FILENAME = "hub_downloads.json"
 _DOWNLOAD_EVENTS_FILENAME = "events.jsonl"
 _DOWNLOAD_SUMMARIES_FILENAME = "summaries.json"
-_DOWNLOAD_LOCK = threading.Lock()
 
 
 class DrivePublicLinkError(RuntimeError):
@@ -229,9 +228,21 @@ def _ctx_path_value(ctx: AgentContext | None, name: str) -> Path | None:
     return None
 
 
+def _download_owner(ctx: AgentContext | None) -> AgentContext | None:
+    if ctx is None:
+        try:
+            ctx = get_ctx()
+        except RuntimeError:
+            return None
+    return getattr(ctx, "authority_context", None) or ctx
+
+
+def _download_state_dir(ctx: AgentContext | None) -> Path:
+    return _base_dir(_download_owner(ctx)) / "state" / "drive_public_links"
+
+
 def _download_legacy_store_path(ctx: AgentContext | None = None) -> Path:
-    root = _base_dir(ctx) / "state" / "drive_public_links"
-    return root / _DOWNLOAD_LEGACY_FILENAME
+    return _download_state_dir(ctx) / _DOWNLOAD_LEGACY_FILENAME
 
 
 def _download_skill_root(ctx: AgentContext | None = None) -> Path:
@@ -240,15 +251,9 @@ def _download_skill_root(ctx: AgentContext | None = None) -> Path:
         root = Path(override).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         return root
-    memory_path = str(os.getenv("ADAOS_SKILL_MEMORY_PATH") or "").strip()
-    if memory_path:
-        base = Path(memory_path).expanduser().resolve()
-        data_root = base.parent.parent if base.name == "skill_env.json" and base.parent.name == "db" else (base if base.is_dir() else base.parent)
-        root = data_root / "files" / "public_downloads"
-        root.mkdir(parents=True, exist_ok=True)
-        return root
+    owner = _download_owner(ctx)
     for path_name in ("skills_dir", "dev_skills_dir", "skills_workspace_dir"):
-        skills_root = _ctx_path_value(ctx, path_name)
+        skills_root = _ctx_path_value(owner, path_name)
         if not skills_root:
             continue
         try:
@@ -259,7 +264,7 @@ def _download_skill_root(ctx: AgentContext | None = None) -> Path:
             return root
         except Exception:
             continue
-    root = _base_dir(ctx) / "workspace" / "skills" / ".runtime" / DRIVE_PUBLIC_LINK_SKILL / "v0.0" / "data" / "files" / "public_downloads"
+    root = _base_dir(owner) / "workspace" / "skills" / ".runtime" / DRIVE_PUBLIC_LINK_SKILL / "v0.0" / "data" / "files" / "public_downloads"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -929,7 +934,7 @@ def record_hub_public_download_event(
         "referer": ctx0.get("referer") or "",
         "range": ctx0.get("range") or "",
     }
-    with _DOWNLOAD_LOCK:
+    with mutation_lock(_download_state_dir(ctx) / ".downloads.lock"):
         data = _load_download_summary_store(ctx)
         summaries = data.get("summaries") if isinstance(data.get("summaries"), dict) else {}
         summary = summaries.get(token_hash) if isinstance(summaries.get(token_hash), dict) else _download_summary_from_record(record)
@@ -1042,7 +1047,7 @@ def list_hub_public_download_events(
     if str(public_token or "").strip():
         record = _lookup_record("hub", public_token, ctx=ctx)
         token_hash = _download_public_token_hash(record)
-    with _DOWNLOAD_LOCK:
+    with mutation_lock(_download_state_dir(ctx) / ".downloads.lock"):
         data = _load_download_summary_store(ctx)
         events0 = _read_recent_download_events(ctx, limit=_DOWNLOAD_RECENT_MAX)
         summaries = data.get("summaries") if isinstance(data.get("summaries"), dict) else {}
