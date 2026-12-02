@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import threading
 import time
 import weakref
@@ -16,6 +17,9 @@ _projections: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _repairs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _navigations: OrderedDict[str, str] = OrderedDict()
 _navigation_requests: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+_browser_navigation_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
+_BROWSER_NAVIGATION_ID = re.compile(r"nav:browser:([0-9a-f]{32}):([1-9][0-9]{0,15})")
+_MAX_NAVIGATION_REQUESTS = 1024
 _MAX_WEBSPACES = 256
 _MAX_CLIENTS = 32
 _navigation_gates: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
@@ -65,9 +69,22 @@ def claim_navigation(webspace: str, request_id: str) -> bool:
         key = (webspace, request_id)
         if key in _navigation_requests and _navigations.get(webspace) != request_id:
             return False
+        browser_intent = _BROWSER_NAVIGATION_ID.fullmatch(request_id)
+        if browser_intent:
+            stream, sequence_text = browser_intent.groups()
+            stream_key = (webspace, stream)
+            sequence = int(sequence_text)
+            # WS and HTTP can reverse two intents from the same browser document.
+            # Older clients and independent documents retain arrival ordering.
+            if sequence < _browser_navigation_sequences.get(stream_key, 0):
+                return False
+            _browser_navigation_sequences[stream_key] = sequence
+            _browser_navigation_sequences.move_to_end(stream_key)
+            while len(_browser_navigation_sequences) > _MAX_NAVIGATION_REQUESTS:
+                _browser_navigation_sequences.popitem(last=False)
         _navigation_requests[key] = None
         _navigation_requests.move_to_end(key)
-        while len(_navigation_requests) > 1024:
+        while len(_navigation_requests) > _MAX_NAVIGATION_REQUESTS:
             _navigation_requests.popitem(last=False)
         _navigations[webspace] = request_id
         _navigations.move_to_end(webspace)
