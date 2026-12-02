@@ -25,6 +25,13 @@ _MAX_CLIENTS = 32
 _navigation_gates: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
+class NavigationSuperseded(RuntimeError):
+    code = "navigation_superseded"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
 def _navigation_gate(webspace: str):
     with _lock:
         gate = _navigation_gates.get(webspace)
@@ -42,7 +49,7 @@ def navigation_commit(webspace: str, request_id: str | None):
         return
     with _navigation_gate(webspace):
         if not navigation_is_current(webspace, request_id):
-            raise RuntimeError("navigation_superseded")
+            raise NavigationSuperseded()
         yield
 
 

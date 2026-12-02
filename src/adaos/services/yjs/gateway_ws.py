@@ -59,6 +59,7 @@ from adaos.services.workspaces import ensure_workspace, get_workspace, workspace
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
+from adaos.services.yjs.projection_convergence import NavigationSuperseded
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
     current_ystore_write_metadata,
@@ -11194,6 +11195,8 @@ async def _process_events_command_impl(
                 request_source="ws.desktop.webspace.go_home",
             )
             await _ack(bool(result.get("accepted", result.get("ok", True))), data=result)
+        except NavigationSuperseded as exc:
+            await _ack(False, error=exc.code)
         except Exception as exc:
             _log.warning("desktop.webspace.go_home direct switch failed webspace=%s", target_webspace, exc_info=True)
             await _ack(False, error=f"{type(exc).__name__}: {exc}")
@@ -11750,6 +11753,8 @@ async def _process_events_command_impl(
                     **({"request_id": str(payload["navigation_id"])[:256]} if payload.get("navigation_id") else {}),
                 )
                 await _ack(bool(result.get("accepted", result.get("ok", True))), data=result)
+            except NavigationSuperseded as exc:
+                await _ack(False, error=exc.code)
             except Exception as exc:
                 _log.warning(
                     "desktop.scenario.set direct switch failed webspace=%s scenario=%s",
