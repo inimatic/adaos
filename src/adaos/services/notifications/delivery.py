@@ -40,6 +40,13 @@ def _enqueue(service, con, record, endpoint, *, text=None, window_id=None, membe
     data = {"notification_ref": record["notification_id"], "endpoint_id": endpoint["endpoint_id"],
             "notification_revision": record["content_revision"], "expires_at": record["expires_at"],
             "route_digest": endpoint["binding_digest"], "window_id": window_id, "members": members}
+    decision = record["decision"]
+    if message_update is None and not window_id:
+        data["policy_snapshot"] = {key: decision[key] for key in (
+            "mode", "reason", "matched_scopes", "hard_mutes", "profile_expires_at",
+        ) if key in decision}
+        if one_shot is not None:
+            data["policy_snapshot"] = {"mode": "immediate", "reason": "explicit_delivery"}
     if one_shot is not None:
         data["one_shot"] = one_shot
     if message_update is not None:
@@ -242,7 +249,7 @@ def gate(item, envelope, route, *, now=None) -> bool:
         if not decision["alert"] or endpoint_id not in decision["endpoint_ids"]:
             due = decision["next_eligible_at"]
             _set_intent(con, item, "retry_wait" if due else "suppressed", decision["reason"], due=due)
-            if due is None and not data.get("one_shot"):
+            if due is None and not data.get("one_shot") and decision["reason"] != "delivery_mode_changed":
                 record["cancelled_endpoint_ids"] = sorted(set(record.get("cancelled_endpoint_ids", [])) | {endpoint_id})
                 service._save(con, record)
             con.commit()
@@ -261,23 +268,28 @@ def gate(item, envelope, route, *, now=None) -> bool:
             _set_intent(con, item, "suppressed", "endpoint_sensitivity_denied")
             con.commit()
             return False
-        existing = con.execute("SELECT 1 FROM notification_dispatch_reservations WHERE intent_id=?", (item["intent_id"],)).fetchone()
-        if not existing:
-            used = con.execute("""SELECT COUNT(*),MIN(reserved_at) FROM notification_dispatch_reservations
-                WHERE principal_ref=? AND reserved_at>?""", (record["principal_ref"], current - 3600)).fetchone()
-            producer = con.execute("""SELECT COUNT(*),MIN(reserved_at) FROM notification_dispatch_reservations
-                WHERE principal_ref=? AND application_id=? AND reserved_at>?""",
-                (record["principal_ref"], record["application_id"], current - 60)).fetchone()
-            if used[0] >= prefs["budgets"]["per_hour"] or producer[0] >= prefs["budgets"]["producer_per_minute"]:
-                due = max((used[1] or current) + 3600 if used[0] >= prefs["budgets"]["per_hour"] else current,
-                          (producer[1] or current) + 60 if producer[0] >= prefs["budgets"]["producer_per_minute"] else current)
-                _set_intent(con, item, "retry_wait", "budget", due=due)
-                con.commit()
-                return False
-            con.execute("INSERT INTO notification_dispatch_reservations VALUES(?,?,?,?,?)",
-                (item["intent_id"], record["principal_ref"], record["application_id"], endpoint_id, current))
+        due = reserve_interruption(con, item["intent_id"], record["principal_ref"], record["application_id"],
+                                   endpoint_id, prefs["budgets"], now=current)
+        if due is not None:
+            _set_intent(con, item, "retry_wait", "budget", due=due)
         con.commit()
-        return True
+        return due is None
+
+
+def reserve_interruption(con, intent_id, principal, application, endpoint_id, budgets, *, now):
+    """Reserve capacity once under the output transaction, returning a due time on deferral."""
+    if con.execute("SELECT 1 FROM notification_dispatch_reservations WHERE intent_id=?", (intent_id,)).fetchone():
+        return None
+    used = con.execute("""SELECT COUNT(*),MIN(reserved_at) FROM notification_dispatch_reservations
+        WHERE principal_ref=? AND reserved_at>?""", (principal, now - 3600)).fetchone()
+    producer = con.execute("""SELECT COUNT(*),MIN(reserved_at) FROM notification_dispatch_reservations
+        WHERE principal_ref=? AND application_id=? AND reserved_at>?""", (principal, application, now - 60)).fetchone()
+    if used[0] >= budgets["per_hour"] or producer[0] >= budgets["producer_per_minute"]:
+        return max((used[1] or now) + 3600 if used[0] >= budgets["per_hour"] else now,
+                   (producer[1] or now) + 60 if producer[0] >= budgets["producer_per_minute"] else now)
+    con.execute("INSERT INTO notification_dispatch_reservations VALUES(?,?,?,?,?)",
+                (intent_id, principal, application, endpoint_id, now))
+    return None
 
 
 def gate_conversation_attention(item, envelope, conversation_policy, *, now=None) -> bool:
@@ -319,6 +331,8 @@ def tick(*, now: float | None = None) -> bool:
     work += flush_digests(service)
     from adaos.services.notifications.message_updates import reconcile_message_updates
     work += reconcile_message_updates(service)
+    from adaos.services.notifications.device_delivery import retire_expired_speech
+    work += retire_expired_speech(service)
     from adaos.services.notifications.admission import retire
     retire(service)
     return bool(work)

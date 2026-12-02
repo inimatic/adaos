@@ -252,8 +252,10 @@ class MaxAdapter:
         source = conversation_store.get_message(source_id or '') or {}
         update = data.get('message_update')
         options = {'edit_message_id': update['external_message_id']} if update else None
-        messages = messages_for({'text': envelope['payload']['text'],
-                                 'actions': messenger_buttons(envelope) or source.get('actions', [])})
+        actions = messenger_buttons(envelope)
+        if not actions and not data.get('shared_route'):
+            actions = source.get('actions', [])
+        messages = messages_for({'text': envelope['payload']['text'], 'actions': actions})
         if update and (not data.get('relay_guard') or len(messages) != 1 or 'keyboard' in messages[0]):
             raise ValueError('interactive message update needs one guarded edit')
         item = queue(operation_key='max-envelope:' + attempt['idempotency_key'], target=route['destination_ref'],

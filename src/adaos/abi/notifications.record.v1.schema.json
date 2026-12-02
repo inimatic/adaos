@@ -37,6 +37,10 @@
     "decision"
   ],
   "properties": {
+    "kind": {
+      "enum": ["notification", "pending_action"],
+      "description": "Presentation type exposed by the private notification feed."
+    },
     "schema": {
       "const": "adaos.notifications.record.v1"
     },

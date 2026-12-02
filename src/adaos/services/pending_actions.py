@@ -535,17 +535,18 @@ def _event_sequence_for_response(
     action: dict[str, Any],
     snapshot: dict[str, Any],
     *,
-    response: dict[str, Any],
+    response: dict[str, Any] | None,
     duplicate: bool,
 ) -> list[tuple[str, dict[str, Any]]]:
     if duplicate:
         return []
+    topic = "pending_actions.responded" if response is not None else "pending_actions.cancelled"
     return [
         (
-            "pending_actions.responded",
+            topic,
             {
                 "action": action,
-                "response": response,
+                **({"response": response} if response is not None else {}),
                 "webspace_id": action.get("webspace_id"),
             },
         ),
@@ -872,17 +873,18 @@ def _respond_in_doc(
     response_payload: Mapping[str, Any] | None,
     idempotency_key: str,
     ctx: AgentContext | None,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, bool]:
     data_map, projection = _read_projection(ydoc)
     by_id: dict[str, dict[str, Any]] = projection["by_id"]
     action = _mapping(by_id.get(action_id))
     if not action:
         raise ValueError("pending action not found")
     status = _text(action.get("status")) or "pending"
-    if action.get("kind") == "development_ticket.publication_permission.review":
-        from adaos.services.trial_permission_actions import require_response_authority
+    trial = action.get("kind") == "development_ticket.publication_permission.review"
+    if trial:
+        from adaos.services.trial_permission_actions import is_current, require_response_authority
 
-        require_response_authority(ctx, action, responder, require_current=status not in _TERMINAL_STATUSES)
+        require_response_authority(ctx, responder)
     if status == "responded" and _same_terminal_response(
         action,
         response_action_id=response_action_id,
@@ -891,8 +893,16 @@ def _respond_in_doc(
         snapshot = _build_projection(projection, updated_at=_now_ts())
         return action, snapshot, _mapping(action.get("response")), True
     if status in _TERMINAL_STATUSES:
+        if trial:
+            return action, _build_projection(projection, updated_at=_now_ts()), None, True
         raise ValueError(f"pending action is already terminal: {status}")
     now = _now_ts()
+    if trial and not is_current(action):
+        action, snapshot, duplicate = _cancel_in_doc(
+            ydoc, action_id=action_id, reason="superseded", ctx=ctx, now=now,
+            actor={"type": "system", "system_id": "development_tickets"},
+        )
+        return action, snapshot, None, duplicate
     expires_at = action.get("expires_at")
     if expires_at is not None:
         try:
@@ -944,6 +954,25 @@ def _respond_in_doc(
     return _json_clone(action), snapshot, response, False
 
 
+def _finish_response(ctx, action, snapshot, response, duplicate):
+    for topic, payload in _event_sequence_for_response(action, snapshot, response=response, duplicate=duplicate):
+        _emit(ctx, topic, payload)
+    if not duplicate:
+        if response is None:
+            from adaos.services.trial_permission_actions import invalidate_personal_actions
+
+            invalidate_personal_actions()
+        else:
+            _publish_route_response(ctx, action, response)
+    return {
+        "action": action,
+        "response": response,
+        "duplicate": duplicate,
+        "terminal": _text(action.get("status")) in _TERMINAL_STATUSES,
+        **({"outcome": "already_processed"} if response is None else {}),
+    }
+
+
 def respond_pending_action(
     action_id: str,
     response_action_id: str,
@@ -974,16 +1003,7 @@ def respond_pending_action(
                     idempotency_key=_text(idempotency_key),
                     ctx=ctx,
                 )
-    for topic, payload in _event_sequence_for_response(action, snapshot, response=response, duplicate=duplicate):
-        _emit(ctx, topic, payload)
-    if not duplicate:
-        _publish_route_response(ctx, action, response)
-    return {
-        "action": action,
-        "response": response,
-        "duplicate": duplicate,
-        "terminal": _text(action.get("status")) in _TERMINAL_STATUSES,
-    }
+    return _finish_response(ctx, action, snapshot, response, duplicate)
 
 
 async def respond_pending_action_async(
@@ -1025,16 +1045,7 @@ async def respond_pending_action_async(
                     idempotency_key=_text(idempotency_key),
                     ctx=ctx,
                 )
-    for topic, payload in _event_sequence_for_response(action, snapshot, response=response, duplicate=duplicate):
-        _emit(ctx, topic, payload)
-    if not duplicate:
-        _publish_route_response(ctx, action, response)
-    return {
-        "action": action,
-        "response": response,
-        "duplicate": duplicate,
-        "terminal": _text(action.get("status")) in _TERMINAL_STATUSES,
-    }
+    return _finish_response(ctx, action, snapshot, response, duplicate)
 
 
 def list_pending_actions(
@@ -1204,6 +1215,7 @@ def _cancel_in_doc(
     ctx: AgentContext | None,
     now: float,
     evidence: Mapping[str, Any] | None = None,
+    txn: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
     data_map, projection = _read_projection(ydoc)
     by_id: dict[str, dict[str, Any]] = projection["by_id"]
@@ -1232,7 +1244,7 @@ def _cancel_in_doc(
     )
     by_id[action_id] = action
     snapshot = _build_projection(projection, updated_at=now)
-    _write_projection(data_map, ydoc, snapshot)
+    _write_projection(data_map, ydoc, snapshot, txn)
     return _json_clone(action), snapshot, False
 
 
@@ -1251,17 +1263,27 @@ def cancel_pending_action(
     token = _text(action_id)
     if not token:
         raise ValueError("action_id is required")
-    with _LOCK:
-        with _pending_actions_sync_write_meta():
-            with get_ydoc(ws, load_mark_roots=["data"], governed=True) as ydoc:
-                action, snapshot, duplicate = _cancel_in_doc(
-                    ydoc,
-                    action_id=token,
-                    reason=reason,
-                    actor=actor,
-                    ctx=ctx,
-                    now=_now_ts(),
-                )
+    def cancel(ydoc, txn=None):
+        return _cancel_in_doc(ydoc, action_id=token, reason=reason, actor=actor, ctx=ctx, now=_now_ts(), txn=txn)
+
+    try:
+        with _LOCK:
+            with _pending_actions_sync_write_meta():
+                with get_ydoc(ws, load_mark_roots=["data"], governed=True) as ydoc:
+                    action, snapshot, duplicate = cancel(ydoc)
+    except RuntimeError as exc:
+        if str(exc) != "sync_get_ydoc_live_room_requires_owner_handoff":
+            raise
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            result = asyncio.run(submit_live_room_mutation(ws, cancel, root_names=["data"],
+                source="pending_actions.core", owner="core:pending_actions", channel="core.pending_actions.async", governed=True))
+            if not result.get("applied"):
+                raise RuntimeError(result.get("error") or result.get("reason") or "pending_action_cancel_failed") from exc
+            action, snapshot, duplicate = result["mutator_result"]
+        else:
+            raise RuntimeError("pending_action_cancel_requires_async_api") from exc
     if not duplicate:
         _emit(ctx, "pending_actions.cancelled", {"action": action, "webspace_id": ws})
         _emit(ctx, "pending_actions.changed", {"webspace_id": ws, "pending_actions": snapshot})

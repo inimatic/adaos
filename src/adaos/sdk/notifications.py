@@ -225,6 +225,48 @@ def set_preferences(settings: Mapping[str, Any], *, expected_revision: int) -> d
     return runtime.service.write_preferences(user, subnet, settings, expected_revision=expected_revision)
 
 
+@_contract(capability="notifications.manage", effect="read", bound=500)
+def source_activity() -> dict[str, Any]:
+    """List the verified user's bounded recent sources and delivery outcomes."""
+    from adaos.services.notifications.source_controls import recent_sources
+
+    runtime = _runtime()
+    user, subnet = runtime.management()
+    return recent_sources(runtime.service, user, subnet)
+
+
+@_contract(capability="notifications.manage", effect="read")
+def explain_delivery(notification_id: str) -> dict[str, Any] | None:
+    """Explain recipient eligibility and delivery for one owned notification."""
+    from adaos.services.notifications.source_controls import explain_record
+
+    runtime = _runtime()
+    user, subnet = runtime.management()
+    return explain_record(runtime.service, user, subnet, notification_id)
+
+
+@_contract(capability="notifications.manage", effect="read")
+def delivery_rule(scope: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the effective and inherited choices at the current authorized scope."""
+    from adaos.services.notifications.source_controls import rule_view
+
+    runtime = _runtime()
+    user, subnet = runtime.management()
+    return rule_view(runtime.service, user, subnet, {**scope, "subnet_ref": subnet})
+
+
+@_contract(capability="notifications.manage", effect="attention_preferences")
+def set_delivery_rule(scope: Mapping[str, Any], choice: Mapping[str, Any] | None, *,
+                      expected_revision: int, preview: bool = False) -> dict[str, Any]:
+    """Set, preview or reset the same scoped rule exposed in Settings."""
+    from adaos.services.notifications.source_controls import set_rule
+
+    runtime = _runtime()
+    user, subnet = runtime.management(write=not preview)
+    return set_rule(runtime.service, user, subnet, {**scope, "subnet_ref": subnet}, choice,
+                    expected_revision=expected_revision, preview=preview)
+
+
 @_contract(capability="notifications.manage", effect="read", bound=100)
 def endpoints(*, discover: bool = False) -> list[dict[str, Any]]:
     """List owned opaque delivery destinations; discovery never selects or sends."""
@@ -326,6 +368,22 @@ async def a_get_preferences() -> dict[str, Any]:
 async def a_set_preferences(settings: Mapping[str, Any], *, expected_revision: int) -> dict[str, Any]:
     return await asyncio.to_thread(set_preferences, settings, expected_revision=expected_revision)
 
+
+async def a_source_activity():
+    return await asyncio.to_thread(source_activity)
+
+
+async def a_explain_delivery(*args, **kwargs):
+    return await asyncio.to_thread(partial(explain_delivery, *args, **kwargs))
+
+
+async def a_delivery_rule(*args, **kwargs):
+    return await asyncio.to_thread(partial(delivery_rule, *args, **kwargs))
+
+
+async def a_set_delivery_rule(*args, **kwargs):
+    return await asyncio.to_thread(partial(set_delivery_rule, *args, **kwargs))
+
 async def a_get(*args, **kwargs):
     return await asyncio.to_thread(partial(get, *args, **kwargs))
 
@@ -397,6 +455,8 @@ for _sync, _async in ((emit, a_emit), (emit_captured, a_emit_captured),
                      (emit_to_source, a_emit_to_source), (emit_captured_to_source, a_emit_captured_to_source),
                      (capture_publisher, a_capture_publisher), (list_notifications, a_list_notifications),
                      (get_preferences, a_get_preferences), (set_preferences, a_set_preferences),
+                     (source_activity, a_source_activity), (explain_delivery, a_explain_delivery),
+                     (delivery_rule, a_delivery_rule), (set_delivery_rule, a_set_delivery_rule),
                      (get, a_get), (mark_read, a_mark_read), (archive, a_archive), (snooze, a_snooze),
                      (endpoints, a_endpoints), (set_endpoint_status, a_set_endpoint_status),
                      (test_endpoint, a_test_endpoint), (inspect_endpoint, a_inspect_endpoint),
@@ -415,4 +475,6 @@ __all__ += ["a_get", "a_mark_read", "a_archive", "a_snooze", "a_endpoints", "a_s
 __all__ += ["test_endpoint", "a_test_endpoint", "inspect_endpoint", "a_inspect_endpoint"]
 __all__ += ["reconnect_endpoint", "a_reconnect_endpoint"]
 __all__ += ["emit_to_source", "a_emit_to_source", "emit_captured_to_source", "a_emit_captured_to_source"]
+__all__ += ["source_activity", "a_source_activity", "explain_delivery", "a_explain_delivery",
+            "delivery_rule", "a_delivery_rule", "set_delivery_rule", "a_set_delivery_rule"]
 __all__ += ["NotificationError", "NotificationConflict", "NotificationUnavailable", "NotificationBackpressure"]

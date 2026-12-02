@@ -1,0 +1,9 @@
+schema: adaos.conversational.matchers.v1
+package_id: notification_manager_example
+matchers:
+  - {id: explain.en, kind: exact, intent_id: explain_delivery, locale: en, pattern: 'Why did I receive this notification?', flags: [ignore_case], slots: {}, source: authored, provenance: {source: reference_package}}
+  - {id: explain.ru, kind: exact, intent_id: explain_delivery, locale: ru, pattern: 'Почему я получил это уведомление?', flags: [ignore_case], slots: {}, source: authored, provenance: {source: reference_package}}
+  - {id: change.en, kind: exact, intent_id: change_delivery, locale: en, pattern: Keep these notifications in the Center, flags: [ignore_case], slots: {mode: center_only}, source: authored, provenance: {source: reference_package}}
+  - {id: change.ru, kind: exact, intent_id: change_delivery, locale: ru, pattern: Оставь эти уведомления в центре, flags: [ignore_case], slots: {mode: center_only}, source: authored, provenance: {source: reference_package}}
+  - {id: reset.en, kind: exact, intent_id: change_delivery, locale: en, pattern: Restore inherited settings for these notifications, flags: [ignore_case], slots: {mode: inherit}, source: authored, provenance: {source: reference_package}}
+  - {id: reset.ru, kind: exact, intent_id: change_delivery, locale: ru, pattern: Верни наследование для этих уведомлений, flags: [ignore_case], slots: {mode: inherit}, source: authored, provenance: {source: reference_package}}

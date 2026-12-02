@@ -57,6 +57,40 @@ def test_sdk_chat_cannot_send_another_principal_selected_route(monkeypatch):
     assert result['publication_receipt']['intent_ids']==[]
 
 
+def test_share_uses_the_frozen_message_choice_and_replays_its_receipt(monkeypatch):
+    from adaos.services.notifications.endpoints import EndpointService
+
+    setup_owned(monkeypatch)
+    ctx = get_ctx()
+    hub = "owned-hub"
+    monkeypatch.setattr(ctx, "config", SimpleNamespace(subnet_id=hub))
+    route = durable_delivery.create_reply_route("endpoint-scope", transport="telegram", route_id="share:telegram",
+        principal_scope=["user:tester"], destination_ref={"hub_id": hub, "bot_id": "test", "chat_id": "42"})
+    endpoints = EndpointService()
+    endpoint = endpoints.admit_route("user:tester", "subnet:" + hub, route["route_id"], label="Telegram")
+    base = conversation.publish(conversation_id="owned", publication_key="before-sharing", text="Exact turn")
+    message_id = base["message_id"]
+    choice = {"message_id": message_id, "endpoint_id": endpoint["endpoint_id"], "endpoint_revision": endpoint["revision"]}
+    interaction = conversation_interactions.create_interaction(conversation_id="owned", owner="skill:test",
+        prompt="Send this message to Telegram?", input_spec={"kind": "choice", "required_fields": ["choice"],
+            "choices": [{"value": "share", "label": "Send"}], "sensitive": False},
+        actions=[{"action_id": "share", "label": "Send", "command": "conversation.share_message", "value": "share",
+                  "principal_scope": ["user:tester"]}],
+        metadata={"purpose": "conversation.share_message", "share_choices": {"share": choice}})
+    presentation = conversation_interactions.negotiate_presentation(interaction,
+        conversation_interactions.standard_capability_profile("web"))
+    response = conversation_interactions.submit_action_token(presentation["actions"][0]["token"], actor_id="user:tester",
+        idempotency_key="share-answer")["response"]
+    with pytest.raises(PermissionError):
+        conversation.share_message("owned", "another-message", endpoint["endpoint_id"], response_id=response["response_id"])
+    receipt = conversation.share_message("owned", message_id, endpoint["endpoint_id"], response_id=response["response_id"])
+    assert receipt["message_id"] == message_id and len(receipt["intent_ids"]) == 1
+    assert conversation_store.get_interaction(interaction["interaction_id"])["status"] == "completed"
+    endpoints.set_status("user:tester", endpoint["endpoint_id"], expected_revision=endpoint["revision"], status="paused")
+    assert conversation.share_message("owned", message_id, endpoint["endpoint_id"], response_id=response["response_id"]) == receipt
+    assert [item["id"] for item in conversation_store.list_messages("owned")] == [message_id]
+
+
 def test_sdk_chat_publication_failure_never_falls_back_to_second_append(monkeypatch):
     from adaos.sdk import chat
     setup_owned(monkeypatch)

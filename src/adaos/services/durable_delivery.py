@@ -671,12 +671,15 @@ def complete_delivery(
     receipt: Mapping[str, Any] | None = None,
     error: str | None = None,
     now: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
-    ensure_schema()
+    if connection is None:
+        ensure_schema()
     timestamp = now or _now()
-    with _sql().connect() as con:
+    with (nullcontext(connection) if connection is not None else _sql().connect()) as con:
         con.row_factory = sqlite3.Row
-        con.execute("BEGIN IMMEDIATE")
+        if connection is None:
+            con.execute("BEGIN IMMEDIATE")
         row = con.execute(
             "SELECT payload_json FROM conversation_delivery_attempts WHERE attempt_id=?",
             (str(attempt_id or "").strip(),),
@@ -706,7 +709,8 @@ def complete_delivery(
         envelope["delivered_at"] = timestamp if delivered else None
         envelope["updated_at"] = timestamp
         _save_envelope(con, envelope)
-        con.commit()
+        if connection is None:
+            con.commit()
     return attempt
 
 

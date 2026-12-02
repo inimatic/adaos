@@ -30,7 +30,9 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
     service = NotificationService()
     with (nullcontext(connection) if connection is not None else service.store.connect()) as con:
         link = con.execute("SELECT * FROM notification_outputs WHERE intent_id=?", (intent_id,)).fetchone()
-        if (not link or not isinstance(token, str) or len(token) != 48
+        if link is None:
+            return _authorize_conversation(con, service.ctx, intent_id, token, current)
+        if (not isinstance(token, str) or len(token) != 48
             or not hmac.compare_digest(link["relay_grant_digest"] or "", digest(token))):
             raise PermissionError("invalid notification relay check")
         item = con.execute("SELECT * FROM conversation_output_intents WHERE intent_id=?", (intent_id,)).fetchone()
@@ -95,18 +97,36 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
     return _proof(intent_id, record, current, reason, due)
 
 
+def _authorize_conversation(con, ctx, intent_id, token, current):
+    from adaos.services.conversation_routing import disclosure_permission
+
+    row = con.execute("""SELECT i.status, e.payload_json AS envelope, r.payload_json AS route
+        FROM conversation_output_intents i
+        JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
+        JOIN conversation_reply_routes r ON r.route_id=i.route_id WHERE i.intent_id=?""", (intent_id,)).fetchone()
+    envelope = json.loads(row["envelope"]) if row else None
+    data = envelope["payload"]["data"] if envelope else {}
+    guard = data.get("relay_guard")
+    if (not data.get("shared_route") or not guard or not isinstance(token, str) or len(token) != 48
+            or not hmac.compare_digest(guard["token"], token)):
+        raise PermissionError("invalid conversation relay check")
+    if row["status"] not in {"leased", "queued_for_relay", "accepted_by_root", "reconciling"}:
+        return _proof(intent_id, data, current, "output_no_longer_dispatchable")
+    reason, due = disclosure_permission(ctx, con, envelope, json.loads(row["route"]), now=current)
+    return _proof(intent_id, data, current, reason, due)
+
+
 def authorize_attempt(durable_attempt_id: str) -> dict | None:
     """Local MAX secondary queue uses the exact same final disclosure check."""
     service = NotificationService()
     with service.store.connect() as con:
         row = con.execute("""SELECT e.payload_json FROM conversation_output_intents i
-            JOIN notification_outputs o ON o.intent_id=i.intent_id
             JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id WHERE i.attempt_id=?""",
             (durable_attempt_id,)).fetchone()
     if not row:
         return None
-    guard = json.loads(row[0])["payload"]["data"]["relay_guard"]
-    return authorize(guard["intent_id"], guard["token"])
+    guard = json.loads(row[0])["payload"]["data"].get("relay_guard")
+    return authorize(guard["intent_id"], guard["token"]) if guard else None
 
 
 def require_root_guard(client, *, trial_permission_buttons: bool = False):

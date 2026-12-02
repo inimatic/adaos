@@ -47,7 +47,8 @@ def notification_capability_pack() -> dict[str, Any]:
         "summary": "Notifications, scheduled reminders, background completion updates, digest, quiet hours and mute. "
                    "Напоминания, дай знать когда готово, сводка, тихие часы, слишком много сообщений, доставка в MAX и Telegram.",
         "description": "Declare release-owned categories, emit an owned committed source fact, capture background publisher, "
-                       "inspect private attention/delivery state and manage the verified user's rules. "
+                       "inspect recent private sources, explain recipient eligibility and delivery, "
+                       "preview or change a scoped rule, and reset it to inheritance. "
                        "Read/archive/snooze do not approve or execute a linked Interaction.",
         "contract": contract, "members": members, "meta": {"stability": "beta", "pack_version": 1},
         "examples": [
@@ -71,7 +72,7 @@ def notification_capability_pack() -> dict[str, Any]:
             {"id": "notifications.recipient_management.v1",
              "source": "examples/notification-manager/controls.py",
              "stages": ["verified_management_grant", "read_owned_state", "cas_read_snooze_or_category_mute",
-                        "inspect_endpoint", "explicit_one_shot_test"],
+                        "resolve_exact_scope", "explain_delivery", "preview_or_reset_with_revision", "inspect_endpoint", "explicit_one_shot_test"],
              "expected": {"producer_can_manage_preferences": False, "failed_test_enables_fallback": False}},
         ],
         "must_keep": ["source/recipient authority", "current mute/quiet/expiry", "preview isolation",

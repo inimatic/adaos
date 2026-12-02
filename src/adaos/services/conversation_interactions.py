@@ -875,7 +875,7 @@ def create_interaction(
     interaction_metadata = copy.deepcopy(dict(metadata or {}))
     if "interaction_role" not in interaction_metadata and conversation_store.is_conversation_action_menu({
         "owner": owner, "metadata": interaction_metadata, "input_spec": spec, "task_ref": task_ref,
-        "expires_at": expires_at,
+        "expires_at": expires_at, "workflow_ref": workflow_ref, "actions": actions,
     }):
         interaction_metadata["interaction_role"] = "action_menu"
     role = interaction_metadata.get("interaction_role")

@@ -1,0 +1,36 @@
+schema: adaos.conversational.story.v1
+id: notifications.exact_reference.ru
+title: Clarify an unspecified notification
+story_kind: skill
+workflow_type: null
+locale: ru
+channel: text
+actor: {id: 'user:local', permissions: [notifications.manage], roles: []}
+start: null
+steps:
+  - user: Почему я получил это уведомление?
+    given:
+      proposal:
+        kind: skill_invocation
+        intent_id: explain_delivery
+        command: null
+        skill_id: notification_manager_example
+        operation_id: review_notification
+        arguments: {}
+        confidence: 0.95
+        action_policy: {schema: adaos.conversation.action_policy.v1, risk_class: read, side_effect: none, confirmation: none}
+      event: null
+      skill_result: {status: input_required, data: null, reason_code: notification_reference_required}
+      output_ref: notification_reference_required
+    expect:
+      proposal: {kind: skill_invocation, command: null, confidence_at_least: 0.9}
+      command: null
+      transition_id: null
+      state: null
+      reason_code: null
+      output:
+        kind: clarification
+        output_ref: notification_reference_required
+        summary: Which notification should I use?
+        actions: []
+        next_expected_input: text

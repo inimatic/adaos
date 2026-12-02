@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS notification_records(
  updated_at REAL NOT NULL, record_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_notification_private_page
  ON notification_records(principal_ref,updated_at DESC,notification_id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_source_page
+ ON notification_records(principal_ref,subnet_ref,application_id,category_id,updated_at DESC,notification_id DESC);
 CREATE INDEX IF NOT EXISTS idx_notification_visible_page
  ON notification_records(principal_ref,updated_at DESC,notification_id DESC)
  WHERE json_extract(record_json,'$.decision.visible')=1;
@@ -38,6 +40,8 @@ CREATE TABLE IF NOT EXISTS notification_intents(
  intent_id TEXT PRIMARY KEY, notification_id TEXT, principal_ref TEXT NOT NULL,
  request_digest TEXT NOT NULL, receipt_json TEXT NOT NULL, created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_notification_intent_retention ON notification_intents(created_at);
+CREATE INDEX IF NOT EXISTS idx_notification_intent_recipient
+ ON notification_intents(principal_ref,created_at DESC,intent_id DESC);
 CREATE TABLE IF NOT EXISTS notification_schedule(
  notification_id TEXT PRIMARY KEY, principal_ref TEXT NOT NULL,
  status TEXT NOT NULL, due_at REAL);
@@ -72,6 +76,9 @@ CREATE INDEX IF NOT EXISTS idx_notification_output_record ON notification_output
 CREATE INDEX IF NOT EXISTS idx_notification_output_endpoint ON notification_outputs(endpoint_id,intent_id);
 CREATE TABLE IF NOT EXISTS notification_message_updates(
  original_intent_id TEXT PRIMARY KEY, check_after REAL NOT NULL, update_intent_id TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS conversation_speech_outputs(
+ intent_id TEXT PRIMARY KEY, endpoint_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_conversation_speech_endpoint ON conversation_speech_outputs(endpoint_id,intent_id);
 CREATE TABLE IF NOT EXISTS notification_user_operations(
  operation_key TEXT PRIMARY KEY, principal_ref TEXT NOT NULL, request_digest TEXT NOT NULL,
  receipt_json TEXT NOT NULL, created_at REAL NOT NULL);
@@ -140,7 +147,7 @@ class NotificationStore:
             self.ctx = self.ctx.authority_context
         with self.ctx.sql.connect(read_only=True) as con:
             exists = con.execute("SELECT 1 FROM sqlite_master WHERE name='notification_schema_version'").fetchone()
-            if exists and con.execute("SELECT MAX(version) FROM notification_schema_version").fetchone()[0] >= 10:
+            if exists and con.execute("SELECT MAX(version) FROM notification_schema_version").fetchone()[0] >= 12:
                 return
         # Existing delivery tables are shared; no second provider queue is created.
         from adaos.services import conversation_publication
@@ -150,7 +157,7 @@ class NotificationStore:
             con.executescript("BEGIN IMMEDIATE;\n" + _DDL)
             if "relay_grant_digest" not in {row[1] for row in con.execute("PRAGMA table_info(notification_outputs)")}:
                 con.execute("ALTER TABLE notification_outputs ADD COLUMN relay_grant_digest TEXT")
-            con.execute("INSERT OR IGNORE INTO notification_schema_version VALUES(10)")
+            con.execute("INSERT OR IGNORE INTO notification_schema_version VALUES(12)")
             con.commit()
 
     def connect(self, *, read_only=False):
