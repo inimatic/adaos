@@ -995,6 +995,31 @@ class ApplicationStore:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             return self._append_operation_payload_event_unlocked(value)
 
+    def record_auto_update_progress(self, run_id, *, subnet_ref, webspace_id, status):
+        """Record Core's batch independently of any child Application plan."""
+        cursor = self.root / "auto_update_runs" / _key(run_id) / "observation.json"
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            previous = _read(cursor) if cursor.is_file() else {}
+            revision = previous.get("revision", 0)
+            # Repair a journal append whose cursor write was interrupted.
+            while True:
+                index = self.root / "operation_event_index" / (_key(f"{run_id}:{revision + 1}") + ".json")
+                if not index.is_file():
+                    break
+                seq = int(_read(index)["sequence"])
+                previous = _read(self.root / "operation_events" / f"{seq:020d}.json")["operation"]
+                revision = previous["revision"]
+            if previous.get("status") == status:
+                return
+            from adaos.domain.application import utc_now
+            now = utc_now()
+            value = {"schema": "adaos.core.operation_progress.v1", "operation_id": run_id, "application_id": None,
+                     "kind": "automatic_update_run", "status": status, "revision": revision + 1,
+                     "subnet_ref": subnet_ref, "webspace_id": webspace_id,
+                     "created_at": previous.get("created_at", now), "updated_at": now}
+            self._append_operation_payload_event_unlocked(value)
+            atomic_write_json(cursor, value)
+
     def _append_operation_payload_event_unlocked(self, value: Mapping[str, Any]) -> dict[str, Any]:
         identity = _key(f"{value['operation_id']}:{value['revision']}")
         index_path = self.root / "operation_event_index" / f"{identity}.json"

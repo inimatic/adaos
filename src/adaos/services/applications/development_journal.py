@@ -19,6 +19,8 @@ def development_progress(operation: Mapping) -> dict:
         'created_at', 'updated_at', 'recovery_attempt') if key in operation}
     facts['operation_digest'] = canonical_payload_digest(dict(operation))
     facts['intent'] = _references(operation.get('intent'))
+    if operation.get('stage') in {'queued', 'testing', 'verification', 'publishing', 'confirming'}:
+        facts['stage'] = operation['stage']
     checkpoint = (operation.get('intent') or {}).get('source_checkpoint')
     if isinstance(checkpoint, Mapping):
         facts['source_checkpoint'] = _references(checkpoint)

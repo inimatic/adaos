@@ -194,10 +194,20 @@ def _read_subscriptions(owner, state: Path):
 
 
 async def _observe(owner, state: Path):
+    from adaos.services.operation_registry import OperationRegistry, PAGE_SIZE
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    registry = OperationRegistry.from_context(owner)
     try:
         while True:
+            indexed = 0
+            if runtime_shared_state_write_authorized():
+                try:
+                    indexed = await asyncio.to_thread(registry.project_application_events)
+                except Exception:
+                    _LOG.exception("Unable to index the retained Application operation journal")
             await asyncio.to_thread(_read_subscriptions, owner, state)
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.1 if indexed == PAGE_SIZE else 2)
     finally:
         _TASKS.pop(state, None)
 

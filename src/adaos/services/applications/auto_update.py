@@ -504,6 +504,10 @@ class ApplicationAutoUpdateService:
             }
         )
         run_id = f"appautorun.{identity.split(':', 1)[1][:32]}"
+        from .store import ApplicationStore
+        journal = ApplicationStore(self.state_dir)
+        if candidates:
+            journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id, status="running")
         actor_ref = "service:application-auto-update"
         registry_snapshot = _text(registry_index_digest) or "registry-index:unavailable"
         outcomes: list[dict[str, Any]] = []
@@ -704,7 +708,11 @@ class ApplicationAutoUpdateService:
             "skipped": skipped,
             "updated_at": utc_now(),
         }
-        return self._persist(payload)
+        saved = self._persist(payload)
+        if candidates:
+            status = "failed" if failed else "reconciling" if uncertain else "input_required" if review_required else "completed"
+            journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id, status=status)
+        return saved
 
 
 __all__ = [
