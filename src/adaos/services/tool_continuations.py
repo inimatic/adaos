@@ -255,10 +255,24 @@ def _claim(path: Path, now: float) -> dict | None:
 
 async def run_once(ctx: Any) -> bool:
     """Claim one durable intent, re-admit it and reconcile the same operation."""
+    from adaos.services.runtime_lifecycle import admit_runtime_work, is_draining
+
+    if is_draining():
+        return False
     path = _database(ctx)
     row = await asyncio.to_thread(_claim, path, time.time())
     if row is None:
         return False
+    with admit_runtime_work("tool.continuations", row["id"]) as admitted:
+        if not admitted:
+            with _connect(path) as db:
+                db.execute("UPDATE continuations SET status='waiting',lease=NULL,lease_until=NULL "
+                           "WHERE id=? AND lease=? AND status='running'", (row["id"], row["lease"]))
+            return False
+        return await _reconcile_claim(ctx, path, row)
+
+
+async def _reconcile_claim(ctx: Any, path: Path, row: dict) -> bool:
     binding = json.loads(row["binding"])
     marker = _REPLAY.set(binding)
     failure = None

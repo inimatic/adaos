@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+import pytest
 
 from adaos.services.applications.auto_update import (
     ApplicationAutoUpdateService,
@@ -88,6 +89,37 @@ def test_automatic_update_applies_safe_exact_plan_and_persists_receipt(tmp_path)
         )
     )
     assert persisted == result
+
+
+def test_restart_observes_committed_install_without_repeating_the_effect(tmp_path):
+    class PowerLoss(BaseException):
+        pass
+
+    class InterruptedService(_ApplicationService):
+        installed = None
+
+        def list_models(self, **kwargs):
+            model = _model()
+            model["installation"]["installed_release_digest"] = self.installed
+            model["update_available"] = self.installed is None
+            return [model]
+
+        def apply_operation(self, operation_id, **kwargs):
+            super().apply_operation(operation_id, **kwargs)
+            self.installed = _model()["effective_release"]["release_digest"]
+            raise PowerLoss()
+
+    service = InterruptedService(_plan())
+    with pytest.raises(PowerLoss):
+        ApplicationAutoUpdateService(tmp_path, service).run(subnet_ref="subnet:test", trigger="notice")
+    pending, = (tmp_path / "applications" / "auto_update_runs" / "pending").glob("*.json")
+    original_id = json.loads(pending.read_bytes())["run_id"]
+    recovered = ApplicationAutoUpdateService(tmp_path, service).run(subnet_ref="subnet:test", trigger="sys.ready")
+    assert recovered["run_id"] == original_id
+    assert recovered["applied_count"] == 1
+    assert recovered["outcomes"][0]["target_release_digest"] == service.installed
+    assert len(service.applied) == 1
+    assert not pending.exists()
 
 
 def test_automatic_update_continues_after_shared_dependency_rebinding(tmp_path) -> None:

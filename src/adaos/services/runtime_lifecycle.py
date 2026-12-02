@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 
@@ -14,6 +15,30 @@ class RuntimeLifecycleState:
 
 _LOCK = threading.RLock()
 _STATE = RuntimeLifecycleState(changed_at=time.time())
+_IDLE = threading.Condition(_LOCK)
+_ACTIVE: dict[tuple[str, str], float] = {}
+
+
+@contextmanager
+def admit_runtime_work(owner: str, operation_id: str):
+    """Reserve one in-process worker while its durable owner advances the journal."""
+    key = (owner, operation_id)
+    with _IDLE:
+        admitted = _STATE.node_state == "ready" and key not in _ACTIVE
+        if admitted:
+            _ACTIVE[key] = time.time()
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _IDLE:
+                _ACTIVE.pop(key)
+                _IDLE.notify_all()
+
+
+def wait_for_runtime_work(timeout: float) -> bool:
+    with _IDLE:
+        return _IDLE.wait_for(lambda: not _ACTIVE, timeout=max(0.0, timeout))
 
 
 def reset_runtime_lifecycle() -> None:
@@ -44,6 +69,8 @@ def runtime_lifecycle_snapshot() -> dict[str, object]:
             "changed_at": _STATE.changed_at,
             "draining": _STATE.node_state == "draining",
             "accepting_new_work": _STATE.node_state == "ready",
+            "active_work": [{"owner": owner, "operation_id": operation_id, "started_at": started_at}
+                            for (owner, operation_id), started_at in sorted(_ACTIVE.items())],
         }
 
 

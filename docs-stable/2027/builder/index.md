@@ -11,6 +11,35 @@ observed, and rolled back.
 
 ## Current Shape
 
+### Long-running work
+
+Use the existing Core operation for publication, Beta acceptance and automatic
+updates. Opening or closing a view only changes the subscription. Applications
+can render the retained rows from `applications.operation_activity` with
+`feedback.taskProgress`. The binding, payload and sample rows are available
+from `adaos.sdk.applications.operation_activity_contract()`. Apply an entire
+snapshot on reconnect and key each row by its operation ID and revision.
+
+For application-owned work, persist the next step before returning control.
+`adaos.sdk.workflow` provides durable governed decisions and activity identities.
+`adaos.sdk.execution` submits and reconciles an execution under its original
+identity. A tool that must resume in its admitted context can use
+`adaos.sdk.continuations.defer_current`, `is_replay`, `get` and `complete`.
+Keep the original reply route with the saved result. Check the effect receipt
+before repeating an external request after a crash.
+
+Core exposes the subnet's operation metadata through
+`adaos.sdk.system.get_operational_snapshot(sections=["operations"])`.
+Each entry identifies its node, operation, status, revision and last update.
+Connected members exchange retained revisions with their hub. An offline node
+can show an older observation until it reconnects. A public release can be
+correlated with an installation on another subnet using the release digest.
+
+Qualify long-running changes by stopping a worker after its effect commits
+and before it sends its result. Restart it and verify the same operation ID,
+one external effect and delivery to the original recipient. Also exercise a
+normal drain, reconnecting an observer and a decision that needs user input.
+
 Builder work is organized around:
 
 - intent capture and clarification;

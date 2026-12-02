@@ -10,6 +10,7 @@ applied.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from adaos.services.applications.service import (
     ApplicationService,
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.runtime_lifecycle import admit_runtime_work, is_draining
 
 
 AUTO_UPDATE_RUN_SCHEMA = "adaos.application.auto_update_run.v1"
@@ -400,6 +402,15 @@ class ApplicationAutoUpdateService:
             raise ValueError("subnet_ref must be a canonical subnet reference")
         trigger_token = _text(trigger) or "registry_sync"
         requested = {_text(item) for item in (application_ids or ()) if _text(item)}
+        scope = canonical_payload_digest([subnet, webspace_id, sorted(requested)]).split(":")[1]
+        checkpoint = self.root / "pending" / (scope + ".json")
+        with admit_runtime_work("applications.auto_update", "sync." + scope) as admitted:
+            if not admitted:
+                return {"schema": AUTO_UPDATE_RUN_SCHEMA, "status": "deferred", "reason": "runtime_unavailable"}
+            with mutation_lock(checkpoint.with_suffix(".lock"), timeout_s=30.0):
+                return self._run_admitted(subnet, webspace_id, trigger_token, requested, registry_index_digest, checkpoint)
+
+    def _run_admitted(self, subnet, webspace_id, trigger_token, requested, registry_index_digest, checkpoint):
         models = self.application_service.list_models(
             installed_only=True,
             subscriber_subnet_ref=subnet,
@@ -495,6 +506,14 @@ class ApplicationAutoUpdateService:
                 }
             )
 
+        eligible = {c["application_id"]: c for c in candidates}
+        installed = {(m.get("application") or {}).get("application_id"):
+                     (m.get("installation") or {}).get("installed_release_digest") for m in models}
+        pending = json.loads(checkpoint.read_bytes()) if checkpoint.is_file() else None
+        if pending:
+            candidates = pending["candidates"]
+            registry_index_digest = pending["registry_index_digest"]
+            trigger_token = pending["trigger"]
         identity = canonical_payload_digest(
             {
                 "subnet_ref": subnet,
@@ -506,12 +525,33 @@ class ApplicationAutoUpdateService:
         run_id = f"appautorun.{identity.split(':', 1)[1][:32]}"
         from .store import ApplicationStore
         journal = ApplicationStore(self.state_dir)
+        if candidates and not pending:
+            pending = {"run_id": run_id, "candidates": candidates, "outcomes": [],
+                       "registry_index_digest": registry_index_digest, "trigger": trigger_token}
+            atomic_write_json(checkpoint, pending)
         if candidates:
             journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id, status="running")
         actor_ref = "service:application-auto-update"
         registry_snapshot = _text(registry_index_digest) or "registry-index:unavailable"
-        outcomes: list[dict[str, Any]] = []
-        for candidate in candidates:
+        outcomes = list(pending["outcomes"]) if pending else []
+        for candidate in candidates[len(outcomes):]:
+            # Acknowledged children already have durable receipts. Checkpoint before advancing.
+            if outcomes:
+                pending["outcomes"] = outcomes
+                atomic_write_json(checkpoint, pending)
+            if is_draining():
+                journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id, status="reconciling")
+                return {"schema": AUTO_UPDATE_RUN_SCHEMA, "run_id": run_id, "status": "deferred",
+                        "reason": "draining", "outcomes": outcomes}
+            app_id = candidate["application_id"]
+            current = eligible.get(app_id)
+            if not current or current["target_release_digest"] != candidate["target_release_digest"]:
+                # The child may have committed just before the worker lost power.
+                satisfied = installed.get(app_id) == candidate["target_release_digest"]
+                outcomes.append({**candidate, "status": "succeeded" if satisfied else "superseded"})
+                continue
+            if current.get("reconcile_only"):
+                candidate = {**candidate, "reconcile_only": True}
             rebound_source = next(
                 (
                     (previous, value)
@@ -591,6 +631,12 @@ class ApplicationAutoUpdateService:
                         idempotency_key=idempotency_key,
                     )
                     operation_status = _text(getattr(operation, "status", "planned"))
+                    if operation_status == "succeeded":
+                        item.update(status="succeeded", operation_id=operation.operation_id, result=dict(operation.result))
+                        item["runtime_selection"] = self._reconcile_stable_runtime(
+                            application_id=app_id, project_id=str(candidate.get("project_id") or app_id),
+                            release_digest=target_digest, webspace_id=webspace_id, actor_ref=actor_ref, subnet_ref=subnet)
+                        break
                     if operation_status != "planned":
                         if not _retryable_terminal_operation(operation):
                             raise RuntimeError(
@@ -712,6 +758,7 @@ class ApplicationAutoUpdateService:
         if candidates:
             status = "failed" if failed else "reconciling" if uncertain else "input_required" if review_required else "completed"
             journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id, status=status)
+            checkpoint.unlink(missing_ok=True)
         return saved
 
 

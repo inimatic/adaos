@@ -16,7 +16,7 @@ def development_progress(operation: Mapping) -> dict:
     facts = {key: operation[key] for key in (
         'schema', 'operation_id', 'application_id', 'action', 'status', 'actor_ref',
         'subnet_ref', 'capability', 'expected_revision', 'intent_digest', 'revision',
-        'created_at', 'updated_at', 'recovery_attempt', 'stage') if key in operation}
+        'created_at', 'updated_at', 'recovery_attempt') if key in operation}
     facts['operation_digest'] = canonical_payload_digest(dict(operation))
     facts['intent'] = _references(operation.get('intent'))
     if operation.get('stage') in {'queued', 'testing', 'verification', 'publishing', 'confirming'}:
