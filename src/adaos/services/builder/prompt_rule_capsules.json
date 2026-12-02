@@ -93,6 +93,21 @@
       ]
     },
     {
+      "id": "adaos.builder.durable_work.v1",
+      "title": "Recovery and observation of staged work",
+      "source": "adaos.sdk.continuations.defer_current",
+      "applicability": {
+        "target_types": ["skill","scenario"],
+        "facet_keys": ["durable_work","workflow_definition"],
+        "match_any": ["background job","long-running","long running","resumable","checkpoint","drain","resume indexing","indexing","automatic update","publication","operation_activity","длительн","фонов","индексац","автообновлен","стабилизац","публикац"]
+      },
+      "rules": [
+        "For an exact admitted tool use adaos.sdk.continuations.defer_current, is_replay, get and complete. Persist the input snapshot and deduplicate each effect before submission. For governed transitions use adaos.sdk.workflow. For an admitted executable use adaos.sdk.execution.spec, submit and reconcile.",
+        "Read public-sdk-contracts.json manifest_contracts.application_operation_activity for the actual Versions receiver, collection schema, emitted identities, examples and supported next actions. System operations are read through adaos.sdk.system.get_operational_snapshot(sections=['operations']).",
+        "Acceptance for durable work must interrupt the normal entry point at a checkpoint and after an external effect, restart it, and verify the same operation and exactly one business effect. Exercise reconnect and redelivery after saving the result. Document the checkpoint, deadline, observer and operator's next action."
+      ]
+    },
+    {
       "id": "adaos.builder.workflow_definition.v1",
       "title": "Declarative workflow authority",
       "source": "docs/guides/llm-skill-development.md#workflow-engine-authoring",

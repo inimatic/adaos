@@ -1,0 +1,34 @@
+{
+  "schema": "adaos.applications.operation_activity_contract.v1",
+  "receiver": "applications.operation_activity",
+  "scope": ["webspace_id", "application_id", "node_id"],
+  "delivery": {"mode": "replace", "on_subscribe": "snapshot", "reconnect": "snapshot", "executes_work": false},
+  "binding": {"type": "feedback.taskProgress", "inputs": {"collection": true}, "dataSource": {"kind": "stream", "receiver": "applications.operation_activity", "params": {"application_id": "$state.selectedApplicationId"}}},
+  "payload_schema": {
+    "type": "object", "required": ["items"], "properties": {"items": {"type": "array", "items": {
+      "type": "object", "required": ["task"], "properties": {
+        "task": {"type": "object", "required": ["id", "status", "label_key", "revision"], "properties": {
+          "id": {"type": "string"}, "revision": {"type": "integer"},
+          "label_key": {"enum": ["publication_beta","publication_stable","accept_stable","automatic_update","install","update"]},
+          "status": {"enum": ["queued","running","input_required","completed","cancelled","failed","unknown","cancelling"]},
+          "version": {"type": ["string","null"]}, "started_at": {"type": "string"}, "updated_at": {"type": "string"},
+          "stage_id": {"type": "string"}, "message": {"type": "string"}, "error_key": {"type": "string"},
+          "progress": {"type": "object", "required": ["completed","total"]}, "stages": {"type": "array"}
+        }},
+        "next_action": {"oneOf": [
+          {"type": "null"},
+          {"type": "object", "required": ["type","ticket_id"], "properties": {"type": {"const": "open_dev_ticket"}, "ticket_id": {"type": "string"}}},
+          {"type": "object", "required": ["type","operation_id"], "properties": {"type": {"const": "continue_publication"}, "operation_id": {"type":"string"}}}
+        ]}
+      }
+    }}}
+  },
+  "examples": [{"items": [
+    {"task":{"id":"appdev.beta-example","revision":4,"label_key":"publication_beta","status":"running","stage_id":"verification","progress":{"completed":1,"total":4},"updated_at":"2026-01-02T03:04:05Z"}},
+    {"task":{"id":"appdev.stable-example","revision":8,"label_key":"publication_stable","status":"completed","progress":{"completed":4,"total":4},"updated_at":"2026-01-02T03:05:05Z"}},
+    {"task":{"id":"applifecycle.finalize-example","revision":5,"label_key":"accept_stable","status":"failed","error_key":"CandidateTestsFailed"},"next_action":{"type":"open_dev_ticket","ticket_id":"dticket.example"}},
+    {"task":{"id":"applifecycle.update-example","revision":1,"label_key":"automatic_update","status":"queued"}}
+  ]}],
+  "identity": "Each task.id identifies one journal operation across remounts. Multiple operations can coexist. Only updates from the owner establish progress and completion.",
+  "system_projection": {"api": "adaos.sdk.system.get_operational_snapshot", "sections": ["operations"], "items": "operations.items", "identity": ["node_id","operation_id"], "fields":["node_id","operation_id","kind","application_id","webspace_id","status","stage","revision","started_at","updated_at","release_digest","version"]}
+}

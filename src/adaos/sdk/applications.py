@@ -1177,6 +1177,13 @@ def _workspace_project_read_models(
     return models
 
 
+def operation_activity_contract() -> dict[str, Any]:
+    """Return the public Versions stream schema, collection binding and publication/recovery fixtures."""
+    import json
+    from importlib.resources import files
+    return json.loads(files("adaos.abi").joinpath("applications.operation_activity.v1.json").read_text(encoding="utf-8"))
+
+
 def list_development_projects(
     *,
     profile: str | None = None,
@@ -5648,6 +5655,7 @@ __all__ = [
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",
+    "operation_activity_contract",
     "list_development_report_appeals",
     "list_development_report_intakes",
     "list_development_reports",
