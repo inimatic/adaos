@@ -142,7 +142,7 @@ def test_publish_pending_action_rejects_zero_ttl(pending_action_docs) -> None:
     assert pending_action_docs == {}
 
 
-def test_worker_publication_hands_off_live_doc_without_detached_replay(monkeypatch):
+def test_worker_publication_and_cancellation_use_the_live_room_owner(monkeypatch):
     doc = _FakeYDoc()
     calls = []
 
@@ -171,6 +171,11 @@ def test_worker_publication_hands_off_live_doc_without_detached_replay(monkeypat
     assert len(ctx.bus.events) == 2
     with pytest.raises(ValueError, match="pending action already exists"):
         _publish(ctx, action_id=action["id"], retain_existing=True, domain_ref={"candidate_id": "other"})
+
+    closed = pending_actions.cancel_pending_action(action["id"], webspace_id="default", ctx=ctx, reason="ticket_closed")
+    assert closed["action"]["status"] == "cancelled"
+    assert doc.get_map("data")["pending_actions"]["active"] == []
+    assert [event.type for event in ctx.bus.events][-2:] == ["pending_actions.cancelled", "pending_actions.changed"]
 
 
 def test_async_publication_prefers_live_owner_and_does_not_emit_on_failed_mutation(monkeypatch):

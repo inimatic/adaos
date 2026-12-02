@@ -214,7 +214,7 @@ def _publish_owned_sdk_response(payload: Mapping[str, Any], *, webspace_id: str,
     # authenticated SDK invocation. That grants no selected external outputs.
     if current_caller() is None and access.current_user() is None: return None
     from adaos.services import conversation_publication
-    record, routes = conversation._publication_scope(conversation_id)
+    record, routes, shared_routes = conversation._publication_scope(conversation_id, thread_id=thread_id)
     if record['meta'].get('channel_id') and record['meta']['channel_id'] != channel_id:
         raise PermissionError('SDK chat publication scope mismatch')
     if record['webspace_id'] != webspace_id:
@@ -233,7 +233,7 @@ def _publish_owned_sdk_response(payload: Mapping[str, Any], *, webspace_id: str,
     receipt = conversation_publication.publish(publication_key='sdk-chat:'+identity,
         conversation_id=conversation_id, owner=owner, webspace_id=record['webspace_id'],
         channel_id=channel_id, thread_id=thread_id, text=str(payload['text']),
-        route_ids=routes, meta=meta, message_payload=presentation)
+        route_ids=routes, shared_routes=shared_routes, meta=meta, message_payload=presentation)
     # A post-commit failure must never fall back to a second append/sender.
     stored = conversation_store.get_message(receipt['message_id'])
     if stored is None: raise RuntimeError('committed SDK chat message unavailable')

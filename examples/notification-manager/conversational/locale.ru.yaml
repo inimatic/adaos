@@ -1,0 +1,5 @@
+schema: adaos.conversational.locale.v1
+package_id: notification_manager_example
+locale: ru
+messages:
+  notification_reference_required: Какое уведомление нужно выбрать?

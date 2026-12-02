@@ -1,0 +1,5 @@
+schema: adaos.conversational.locale.v1
+package_id: notification_manager_example
+locale: en
+messages:
+  notification_reference_required: Which notification should I use?

@@ -1,0 +1,14 @@
+schema: adaos.conversational.examples.v1
+package_id: notification_manager_example
+examples:
+  - {id: explain.en, intent_id: explain_delivery, text: 'Why did I receive this notification?', locale: en, source: authored, entities: []}
+  - {id: explain.ru, intent_id: explain_delivery, text: 'Почему я получил это уведомление?', locale: ru, source: authored, entities: []}
+  - {id: change.en, intent_id: change_delivery, text: Keep these notifications in the Center, locale: en, source: authored, entities: []}
+  - {id: change.ru, intent_id: change_delivery, text: Оставь эти уведомления в центре, locale: ru, source: authored, entities: []}
+  - {id: reset.en, intent_id: change_delivery, text: Restore inherited settings for these notifications, locale: en, source: authored, entities: []}
+  - {id: reset.ru, intent_id: change_delivery, text: Верни наследование для этих уведомлений, locale: ru, source: authored, entities: []}
+hard_negatives:
+  - id: chose_action
+    text: Approve this request
+    locale: en
+    reason: A linked decision is outside the notification manager's authority.

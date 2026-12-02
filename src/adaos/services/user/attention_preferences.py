@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from typing import Any, Mapping
 
@@ -38,9 +39,24 @@ class AttentionPreferences:
     def write(self, principal: str, subnet_ref: str, value: Mapping[str, Any], *, expected_revision: int) -> dict[str, Any]:
         result = validate("preferences", value)
         validate_schedule(result["quiet_hours"])
-        scopes = [digest(item["scope"]) for item in result["rules"]]
-        if len(scopes) != len(set(scopes)):
-            raise ValueError("duplicate notification preference scope")
+        profile = result.get("temporary_profile")
+        if profile and not math.isfinite(profile["expires_at"]):
+            raise ValueError("temporary profile requires a finite expiry")
+        for rules in (result["rules"], (profile or {}).get("rules", [])):
+            scopes = [digest(item["scope"]) for item in rules]
+            if len(scopes) != len(set(scopes)):
+                raise ValueError("duplicate notification preference scope")
+            for rule in rules:
+                scope = rule["scope"]
+                if scope.get("subnet_ref", subnet_ref) != subnet_ref:
+                    raise ValueError("notification preference scope belongs to another subnet")
+                if ("conversation_id" in scope and scope.get("purpose") != "conversation"
+                        or "thread_id" in scope and "conversation_id" not in scope):
+                    raise ValueError("chat exceptions need an exact conversation scope")
+        choices = [result["defaults"], *(rule["choice"] for rule in result["rules"]),
+                   *(rule["choice"] for rule in (profile or {}).get("rules", []))]
+        if any(choice.get("playback_endpoint_id") and len(choice["endpoint_ids"]) >= 20 for choice in choices):
+            raise ValueError("one playback and at most nineteen other targets are supported")
         with self.ctx.sql.connect() as con:
             con.execute("BEGIN IMMEDIATE")
             current = self.read(principal, subnet_ref, connection=con)

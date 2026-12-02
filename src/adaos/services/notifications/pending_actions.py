@@ -12,6 +12,7 @@ from adaos.services.notifications.delivery import _enqueue, live_application_aut
 from adaos.services.notifications.endpoints import EndpointService
 from adaos.services.notifications.policy import effective_choice
 from adaos.services.notifications.runtime import NotificationService
+from adaos.services.notifications.source_controls import rule_view, set_rule
 from adaos.services.trial_permission_notifications import APPLICATION, CATEGORY, notice_authority, notice_content
 
 
@@ -86,11 +87,6 @@ class PendingActionChannels:
             scope["application_id"] = application_id
         return scope
 
-    def _choice(self, prefs, application_id):
-        return effective_choice({
-            "subnet_ref": self.subnet, "pending_actions": True, "application_id": application_id,
-        }, prefs)
-
     def _discover_failed(self, discover):
         if not discover:
             return False
@@ -123,17 +119,15 @@ class PendingActionChannels:
                        if decision_refs(record) and (not application_id or decision_application(record) == application_id)]
             outputs = self._outputs(con, matched)
 
-        choice = self._choice(prefs, application_id)
-        rule = next((item["choice"] for item in prefs["rules"] if item["scope"] == scope), None)
-        inherited = self._choice({**prefs, "rules": [item for item in prefs["rules"] if item["scope"] != scope]}, application_id)
+        routing = rule_view(self.service, self.principal, self.subnet, scope, preferences=prefs)
         now = self.service.clock()
         return {
             "subnet_ref": self.subnet,
             "application_id": application_id,
             "revision": prefs["revision"],
-            "rule": rule,
-            "inherited": {key: inherited[key] for key in ("mode", "endpoint_ids")},
-            "effective": {key: choice[key] for key in ("mode", "endpoint_ids", "hard_mutes")},
+            "rule": routing["rule"],
+            "inherited": routing["inherited"],
+            "effective": routing["effective"],
             "has_application_rules": any(
                 item["scope"].get("pending_actions") and item["scope"].get("application_id")
                 for item in prefs["rules"]
@@ -159,19 +153,15 @@ class PendingActionChannels:
                      if json.loads(row["capabilities_json"]).get("source_audience") == "personal"}
         if prefs["revision"] != expected_revision:
             raise NotificationConflict("pending action routing settings changed")
-        previous = next((item["choice"] for item in prefs["rules"] if item["scope"] == scope), {})
+        previous = rule_view(self.service, self.principal, self.subnet, scope, preferences=prefs)["rule"] or {}
         if choice and choice["mode"] in {"off", "center_only"}:
             choice = {**choice, "endpoint_ids": []}
         elif choice and not choice["endpoint_ids"]:
             choice = {**choice, "mode": "center_only"}
         if choice and set(choice["endpoint_ids"]) - set(previous.get("endpoint_ids", [])) - owned:
             raise PermissionError("pending action routing needs a personal messenger destination")
-        prefs["rules"] = [item for item in prefs["rules"] if item["scope"] != scope]
-        if choice is not None:
-            prefs["rules"].append({
-                "scope": scope, "choice": {**previous, **choice},
-            })
-        self.service.write_preferences(self.principal, self.subnet, prefs, expected_revision=expected_revision)
+        set_rule(self.service, self.principal, self.subnet, scope,
+                 {**previous, **choice} if choice is not None else None, expected_revision=expected_revision)
         return self.settings(application_id)
 
     def _available(self, con, record, action_id):
@@ -210,7 +200,8 @@ class PendingActionChannels:
             source = next((record for record in records if self._available(con, record, action_id)), None)
         now = self.service.clock()
         trial = bool(source and notice_authority(source))
-        automatic = effective_choice(source, prefs) if trial else None
+        automatic = effective_choice(source, prefs, now=now) if trial else None
+        automatic_targets = automatic["endpoint_ids"] + automatic.get("fallback_endpoint_ids", []) if automatic else []
         items = []
         for endpoint in endpoints:
             matching = [row for row in outputs if row["endpoint_id"] == endpoint["endpoint_id"]]
@@ -223,7 +214,7 @@ class PendingActionChannels:
                              and not latest["digest_window_id"]
                              and (latest["one_shot_revision"] == prefs["revision"] or
                                   (latest["one_shot_revision"] is None and automatic["mode"] == "immediate"
-                                   and endpoint["endpoint_id"] in automatic["endpoint_ids"])))
+                                   and endpoint["endpoint_id"] in automatic_targets)))
             ))
             items.append({
                 **self._public_endpoint(endpoint, now=now),
@@ -233,7 +224,12 @@ class PendingActionChannels:
                 "can_send": can_send,
                 "response_surface": "button" if can_answer else "desktop",
             })
-        return {"items": items, "source_available": source is not None, "discovery_failed": discovery_failed}
+        routing_scope = self._scope(decision_application(source)) if source else None
+        result = {"items": items, "source_available": source is not None, "discovery_failed": discovery_failed}
+        if routing_scope:
+            result.update(routing_scope=routing_scope,
+                          routing=rule_view(self.service, self.principal, self.subnet, routing_scope, preferences=prefs))
+        return result
 
     @staticmethod
     def _already_sent(outputs, record, endpoint, policy_revision):

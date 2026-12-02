@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import secrets
 import sqlite3
 import time
 from typing import Any, Mapping, Sequence
@@ -51,6 +52,8 @@ def ensure_schema() -> None:
                 ON conversation_output_intents(status, lease_until);
             CREATE INDEX IF NOT EXISTS idx_conversation_output_route_due
                 ON conversation_output_intents(route_id,status,next_attempt_at);
+            CREATE INDEX IF NOT EXISTS idx_conversation_output_attempt
+                ON conversation_output_intents(attempt_id) WHERE attempt_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_conversation_route_transport
                 ON conversation_reply_routes(transport,route_id);
         """)
@@ -69,6 +72,7 @@ def publish(
     existing_message_id: str | None = None,
     message_payload: Mapping[str, Any] | None = None,
     projection_webspace_id: str | None = None,
+    shared_routes: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Commit a message and one existing durable envelope per authorized target.
 
@@ -156,6 +160,9 @@ def publish(
                     raise ValueError("existing message ownership, content or redaction mismatch")
                 payload = conversation_store._row_to_message(message)
             else:
+                speech_owner = next((plan["endpoint_id"] for plan in (shared_routes or {}).values() if plan.get("speech")), None)
+                if shared_routes is not None and not metadata.get("voice_output_owner"):
+                    metadata["voice_output_owner"] = {"kind": "delivery", **({"endpoint_id": speech_owner} if speech_owner else {})}
                 payload = conversation_store.append_message(conversation_id=conversation_id,
                     owner=owner, webspace_id=webspace_id, channel_id=channel_id,
                     thread_id=thread_id, text=text, role=role, meta=metadata,
@@ -174,10 +181,20 @@ def publish(
                         connection=con, operation_key='max-publication:' + publication_id, source_message_id=payload['id'])
             for route in admitted:
                 intent_id = "output:" + _digest([publication_id, route["route_id"]])
+                shared = (shared_routes or {}).get(route["route_id"])
+                relay = {}
+                if shared and not shared.get("speech"):
+                    relay = {"expires_at": now + 86400, "relay_guard": {
+                        "schema": "adaos.notifications.relay_guard.v1", "intent_id": intent_id,
+                        "token": secrets.token_hex(24), "expires_at": now + 86400,
+                        "hub_id": shared["subnet_ref"].removeprefix("subnet:"),
+                    }}
                 envelope = durable_delivery.enqueue_response(conversation_id, category,
                     text=text, data={"message_id": payload["id"], "publication_id": publication_id,
                         "route_digest": _digest({key: route.get(key) for key in
-                            ("route_id", "conversation_id", "transport", "destination_ref", "principal_scope")})},
+                            ("route_id", "conversation_id", "transport", "destination_ref", "principal_scope")}),
+                        **({"shared_route": shared} if shared else {}),
+                        **({"expires_at": now + 300} if shared and shared.get("speech") else {}), **relay},
                     reply_route_ids=[route["route_id"]], task_ref=task_ref,
                     coalesce_key=("progress:" + _digest([task_ref, route["route_id"]])) if category == "progress" else None,
                     envelope_id=intent_id, terminal_key=intent_id if category == "terminal" else None,
@@ -188,6 +205,8 @@ def publish(
                     (intent_id,publication_id,envelope_id,route_id,status,next_attempt_at,updated_at)
                     VALUES(?,?,?,?,'pending',?,?)""",
                     (intent_id, publication_id, envelope["envelope_id"], route["route_id"], now, now))
+                if shared and shared.get("speech"):
+                    con.execute("INSERT INTO conversation_speech_outputs VALUES (?,?)", (intent_id, shared["endpoint_id"]))
                 intents.append(intent_id)
             receipt = {"schema": "adaos.conversation.publication_receipt.v1",
                 "publication_id": publication_id, "message_id": payload["id"],
@@ -228,6 +247,14 @@ def output_status(publication_id: str) -> list[dict[str, Any]]:
         con.row_factory = sqlite3.Row
         return [dict(row) for row in con.execute("""SELECT intent_id,status,attempt_count,last_error
             FROM conversation_output_intents WHERE publication_id=? ORDER BY intent_id""", (publication_id,))]
+
+
+def get_receipt(owner: str, conversation_id: str, publication_key: str) -> dict[str, Any] | None:
+    ensure_schema()
+    publication_id = "publication:" + _digest([owner, conversation_id, publication_key])
+    with get_ctx().sql.connect() as con:
+        row = con.execute("SELECT receipt_json FROM conversation_publications WHERE publication_id=?", (publication_id,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def is_committed_projection_event(event: Any) -> bool:

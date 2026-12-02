@@ -18,7 +18,7 @@ from adaos.domain.personalization_access import SubjectRef
 from adaos.services.agent_context import get_ctx
 from adaos.services.notifications.runtime import NotificationService
 from adaos.services.notifications.endpoints import EndpointService
-from adaos.services.personalization_runtime import current_subnet_id, personalization_access_service
+from adaos.services.personalization_runtime import current_subnet_id, current_user_id, personalization_access_service
 
 
 async def notification_user(request: Request):
@@ -140,9 +140,37 @@ class PendingActionDeliveryBody(StrictBody):
     locale: str | None = Field(default=None, pattern=r"^[a-z]{2}(-[A-Za-z]{2})?$")
 
 
+class InteractionScope(StrictBody):
+    purpose: Literal["notification", "conversation", "pending_action"] | None = None
+    pending_actions: Literal[True] | None = None
+    application_id: str | None = Field(default=None, min_length=1, max_length=240)
+    category_id: str | None = Field(default=None, min_length=1, max_length=128)
+    source_id: str | None = Field(default=None, min_length=1, max_length=240)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=240)
+    thread_id: str | None = Field(default=None, min_length=1, max_length=240)
+
+    def bind(self, subnet: str) -> dict:
+        return {"subnet_ref": subnet, **self.model_dump(exclude_none=True)}
+
+
+class InteractionChoice(PendingActionChoice):
+    fallback_endpoint_ids: list[str] | None = Field(default=None, max_length=20)
+    playback_endpoint_id: str | None = Field(default=None, min_length=1, max_length=240)
+    quiet_exception: bool | None = None
+    escalate_after_seconds: int | None = Field(default=None, ge=1, le=86400)
+
+
+class InteractionRuleBody(StrictBody):
+    scope: InteractionScope
+    expected_revision: int = Field(ge=0)
+    choice: InteractionChoice | None
+
+
 class DeviceBody(StrictBody):
     kind: Literal["browser", "native"] = "browser"
     permission: Literal["default", "granted", "denied"] = "default"
+    speech_playback: bool = False
+    browser_device_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class EndpointTestBody(StrictBody):
@@ -157,10 +185,13 @@ class EndpointReconnectBody(StrictBody):
     permission: Literal["default", "granted", "denied"] | None = None
 
 
-class DeviceAck(StrictBody):
+class DevicePresentation(StrictBody):
     intent_id: str = Field(min_length=1, max_length=240)
     presentation_token: str = Field(min_length=1, max_length=100)
-    evidence: Literal["presented", "system_accepted", "permission_denied", "failed"]
+
+
+class DeviceAck(DevicePresentation):
+    evidence: Literal["presented", "system_accepted", "played", "permission_denied", "failed", "cancelled"]
 
 
 class RelayCheck(StrictBody):
@@ -180,10 +211,20 @@ def authorize_relay(body: RelayCheck, response: Response):
 @_errors
 def list_notifications(request: Request, response: Response,
                        limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None, max_length=1024),
-                       view: Literal["all", "unread", "archived", "snoozed", "needs_action"] = "all"):
-    user, _ = _scope(request)
+                       view: Literal["all", "inbox", "unread", "archived", "snoozed", "needs_action"] = "all",
+                       kind: Literal["notification", "pending_action"] | None = None,
+                       application_id: str | None = Query(None, max_length=240),
+                       category_id: str | None = Query(None, max_length=128),
+                       source_id: str | None = Query(None, max_length=240),
+                       current_subnet: bool = False):
+    user, subnet = _scope(request)
     _private(response)
-    return NotificationService().list(user, limit=limit, cursor=cursor, view=view)
+    result = NotificationService().list(user, limit=limit, cursor=cursor, view=view,
+        subnet_ref=subnet if current_subnet or application_id or category_id or source_id else None,
+        application_id=application_id, category_id=category_id, source_id=source_id, kind=kind)
+    if current_subnet:
+        result["scope"] = {"subnet_ref": subnet, "owner": user == "user:" + current_user_id(get_ctx())}
+    return result
 
 
 @router.get("/preferences")
@@ -195,6 +236,7 @@ def read_preferences(request: Request, response: Response):
 
 
 @router.put("/preferences")
+@router.patch("/preferences")
 @_errors
 def write_preferences(body: PreferencesBody, request: Request, response: Response):
     user, subnet = _scope(request, write=True)
@@ -209,6 +251,49 @@ def endpoints(request: Request, response: Response, discover: bool = False):
     _private(response)
     service = EndpointService()
     return {"items": service.discover_messengers(user, subnet) if discover else service.list(user, subnet)}
+
+
+@router.get("/channels")
+@_errors
+def channels(request: Request, response: Response, discover: bool = False, include_inactive: bool = False):
+    user, subnet = _scope(request)
+    _private(response)
+    service = EndpointService()
+    owner = user == "user:" + current_user_id(get_ctx())
+    if discover and owner:
+        service.discover_messengers(user, subnet)
+    return {**service.directory(user, subnet, include_inactive=include_inactive), "can_discover": owner}
+
+
+@router.get("/sources")
+@_errors
+def list_sources(request: Request, response: Response):
+    from adaos.services.notifications.source_controls import recent_sources
+    user, subnet = _scope(request)
+    _private(response)
+    return recent_sources(NotificationService(), user, subnet)
+
+
+@router.post("/rules/inspect")
+@_errors
+def inspect_rule(body: InteractionScope, request: Request, response: Response):
+    from adaos.services.notifications.source_controls import rule_view
+    user, subnet = _scope(request)
+    _private(response)
+    return rule_view(NotificationService(), user, subnet, body.bind(subnet))
+
+
+@router.post("/rules/preview")
+@router.patch("/rules")
+@_errors
+def update_rule(body: InteractionRuleBody, request: Request, response: Response):
+    from adaos.services.notifications.source_controls import set_rule
+    preview = request.method == "POST"
+    user, subnet = _scope(request, write=not preview)
+    _private(response)
+    choice = body.choice.model_dump(exclude_none=True) if body.choice else None
+    return set_rule(NotificationService(), user, subnet, body.scope.bind(subnet), choice,
+                    expected_revision=body.expected_revision, preview=preview)
 
 
 def _pending_action_channels(request, response, *, write=False):
@@ -288,7 +373,8 @@ def register_device(body: DeviceBody, request: Request, response: Response):
     _private(response)
     session_ref = _session(request, response, create=True)
     endpoint = EndpointService().admit_device(
-        user, subnet, session_ref, kind=body.kind, permission=body.permission
+        user, subnet, session_ref, kind=body.kind, permission=body.permission, speech_playback=body.speech_playback,
+        label=_named_browser(request, user, body.browser_device_id) if body.kind == "browser" else None,
     )
     # The browser keeps this opaque capability in memory.  It avoids a
     # credentialed-CORS dependency while remaining bound to the admitted user,
@@ -297,6 +383,25 @@ def register_device(body: DeviceBody, request: Request, response: Response):
         **endpoint,
         "device_session_token": session_ref.removeprefix("notification-session:"),
     }
+
+
+def _named_browser(request: Request, user: str, device_id: str | None) -> str | None:
+    if not device_id:
+        return None
+    actor = request.state.notification_actor
+    ctx = get_ctx()
+    if user != "user:" + current_user_id(ctx):
+        if actor.kind != "session":
+            return None
+        session = personalization_access_service(ctx).store.get_session(actor.id) or {}
+        if session.get("device_id") != device_id:
+            return None
+    from adaos.services.access_links import get_link
+    entry = get_link("browser", device_id)
+    if not entry or entry.get("access_class") == "guest":
+        return None
+    label = str(entry.get("display_name") or entry.get("device_display_name") or "").strip()
+    return label[:120] or None
 
 
 @router.patch("/endpoints/{endpoint_id}")
@@ -348,6 +453,15 @@ def inspect_endpoint(endpoint_id: str, request: Request, response: Response,
     return inspect(get_ctx(), user, subnet, endpoint_id, limit=limit, cursor=cursor)
 
 
+@router.post("/endpoints/{endpoint_id}/playback")
+@_errors
+def device_playback(endpoint_id: str, body: DevicePresentation, request: Request, response: Response):
+    from adaos.services.notifications.device_delivery import speech_playback_allowed
+    user, _ = _scope(request)
+    _private(response)
+    return {"allowed": speech_playback_allowed(user, endpoint_id, _session(request, response), **body.model_dump())}
+
+
 @router.post("/endpoints/{endpoint_id}/ack")
 @_errors
 def device_ack(endpoint_id: str, body: DeviceAck, request: Request, response: Response):
@@ -367,6 +481,18 @@ def get_notification(notification_id: str, request: Request, response: Response)
     if record is None:
         raise HTTPException(404, "notification_not_found")
     return service.public_record(record)
+
+
+@router.get("/records/{notification_id}/explanation")
+@_errors
+def explain_notification(notification_id: str, request: Request, response: Response):
+    from adaos.services.notifications.source_controls import explain_record
+    user, subnet = _scope(request)
+    _private(response)
+    explanation = explain_record(NotificationService(), user, subnet, notification_id)
+    if explanation is None:
+        raise HTTPException(404, "notification_not_found")
+    return explanation
 
 
 @router.post("/records/{notification_id}/state")

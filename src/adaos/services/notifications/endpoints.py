@@ -10,6 +10,10 @@ from adaos.services import durable_delivery
 from adaos.services.agent_context import get_ctx
 from adaos.services.notifications.store import NotificationStore
 
+DEVICE_PRESENCE_SECONDS = 60
+SPEECH_PRESENCE_SECONDS = 30
+_DIRECTORY_LIMIT = 25
+
 
 class EndpointService:
     def __init__(self, ctx=None, *, clock=time.time):
@@ -26,7 +30,8 @@ class EndpointService:
                 "expires_at": row["expires_at"], "health": {"state": "unknown", "reason": "inspect_delivery_evidence"}}
 
     def admit_route(self, principal_ref: str, subnet_ref: str, route_id: str, *, label: str,
-                    capabilities: dict[str, Any] | None = None, expires_at: float | None = None) -> dict:
+                    capabilities: dict[str, Any] | None = None, expires_at: float | None = None,
+                    refresh_label: bool = False) -> dict:
         """Core-only after binding admission. This neither selects nor sends."""
         token(label, "endpoint label")
         route = durable_delivery.get_reply_route(route_id)
@@ -53,7 +58,7 @@ class EndpointService:
             caps["source_audience"] = "personal" if personal else "unverified"
             if not personal:
                 caps["maximum_sensitivity"] = "public"
-        if set(caps) - {"presentation", "read_receipt", "source_audience", "maximum_sensitivity", "permission"}:
+        if set(caps) - {"presentation", "read_receipt", "source_audience", "maximum_sensitivity", "permission", "speech_playback"}:
             raise NotificationError("unknown endpoint capability")
         if caps["maximum_sensitivity"] not in {"public", "private", "sensitive"}:
             raise NotificationError("invalid endpoint sensitivity")
@@ -67,6 +72,8 @@ class EndpointService:
                 revision=revision+CASE WHEN capabilities_json!=? THEN 1 ELSE 0 END,
                 capabilities_json=? WHERE endpoint_id=?""",
                 (self.clock(), dump(caps), dump(caps), endpoint_id))
+            if refresh_label:
+                con.execute("UPDATE notification_endpoints SET label=? WHERE endpoint_id=?", (label, endpoint_id))
             row = con.execute("SELECT * FROM notification_endpoints WHERE endpoint_id=?", (endpoint_id,)).fetchone()
             con.commit()
         return self.public(row)
@@ -76,6 +83,39 @@ class EndpointService:
             rows = con.execute("""SELECT * FROM notification_endpoints WHERE principal_ref=? AND subnet_ref=?
                 ORDER BY endpoint_id LIMIT 100""", (principal_ref, subnet_ref)).fetchall()
         return [self.public(row) for row in rows]
+
+    def directory(self, principal_ref: str, subnet_ref: str, *, include_inactive: bool = False) -> dict:
+        """Bound personal delivery targets independently for each transport."""
+        now = self.clock()
+        active = """e.status='active' AND r.status='active'
+            AND (e.expires_at IS NULL OR e.expires_at>?)
+            AND (r.expires_at IS NULL OR julianday(r.expires_at)>julianday(?,'unixepoch'))
+            AND (e.transport!='web' OR (e.observed_at>? AND
+                 json_extract(e.capabilities_json,'$.permission')='granted'))"""
+        query = f"""WITH scoped AS (
+            SELECT e.*, CASE WHEN {active} THEN 1 ELSE 0 END AS available
+            FROM notification_endpoints e LEFT JOIN conversation_reply_routes r ON r.route_id=e.route_id
+            WHERE e.principal_ref=? AND e.subnet_ref=? AND e.transport=?
+              AND json_extract(e.capabilities_json,'$.source_audience')='personal'
+            ) SELECT * FROM scoped WHERE available=? ORDER BY observed_at DESC,endpoint_id LIMIT ?"""
+        items = []
+        has_inactive = False
+        limited = False
+        with self.store.connect(read_only=True) as con:
+            for transport in ("telegram", "max", "web"):
+                scope = (now, now, now - DEVICE_PRESENCE_SECONDS, principal_ref, subnet_ref, transport)
+                available = con.execute(query, (*scope, 1, _DIRECTORY_LIMIT + 1)).fetchall()
+                inactive = con.execute(query, (*scope, 0, _DIRECTORY_LIMIT + 1 if include_inactive else 1)).fetchall()
+                has_inactive = has_inactive or bool(inactive)
+                limited = limited or len(available) > _DIRECTORY_LIMIT or (include_inactive and len(inactive) > _DIRECTORY_LIMIT)
+                for row in available[:_DIRECTORY_LIMIT] + (inactive[:_DIRECTORY_LIMIT] if include_inactive else []):
+                    endpoint = self.public(row)
+                    endpoint["available"] = bool(row["available"])
+                    endpoint["speech_ready"] = bool(row["available"] and transport == "web"
+                        and endpoint["capabilities"].get("speech_playback")
+                        and row["observed_at"] > now - SPEECH_PRESENCE_SECONDS)
+                    items.append(endpoint)
+        return {"items": items, "has_inactive": has_inactive, "limited": limited}
 
     def set_status(self, principal_ref: str, endpoint_id: str, *, status: str, expected_revision: int) -> dict:
         if status not in {"active", "paused", "revoked"}:
@@ -135,7 +175,8 @@ class EndpointService:
                 raise PermissionError("device reconnect requires its original verified session")
             caps = json.loads(row["capabilities_json"])
             renewed = self.admit_device(principal_ref, subnet_ref, session_ref, kind=caps["presentation"],
-                                        permission=permission or caps.get("permission", "default"))
+                                        permission=permission or caps.get("permission", "default"),
+                                        speech_playback=bool(caps.get("speech_playback")))
             fresh = renewed["endpoint_id"] == endpoint_id
         else:
             from adaos.services.conversation_routes import refresh_max_routes, refresh_paired_route
@@ -162,7 +203,8 @@ class EndpointService:
         return self.public(result)
 
     def admit_device(self, principal_ref: str, subnet_ref: str, session_ref: str, *,
-                     kind: str = "browser", permission: str = "default") -> dict:
+                     kind: str = "browser", permission: str = "default", speech_playback: bool = False,
+                     label: str | None = None) -> dict:
         """Core-only verified session binding; registering permission never prompts an OS."""
         if kind not in {"browser", "native"} or permission not in {"default", "granted", "denied"}:
             raise NotificationError("invalid device notification capability")
@@ -180,6 +222,8 @@ class EndpointService:
             durable_delivery.create_reply_route(conversation_id, route_id=route_id, transport="web",
                 principal_scope=[principal_ref], destination_ref={"session_ref": session_ref},
                 channel_context={"notification_device": kind})
-        return self.admit_route(principal_ref, subnet_ref, route_id, label="Browser" if kind == "browser" else "Device",
+        return self.admit_route(principal_ref, subnet_ref, route_id,
+            label=label or ("Browser" if kind == "browser" else "Device"), refresh_label=bool(label),
             capabilities={"presentation": kind, "permission": permission, "read_receipt": False,
-                          "maximum_sensitivity": "public" if kind == "native" else "private"})
+                          "maximum_sensitivity": "public" if kind == "native" else "private",
+                          **({"speech_playback": True} if speech_playback and kind == "browser" else {})})

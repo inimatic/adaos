@@ -1,5 +1,6 @@
 from copy import deepcopy
 import json
+import time
 
 import pytest
 
@@ -99,6 +100,7 @@ def test_unmute_only_applies_to_future_events(notification_runtime, monkeypatch)
 
 def test_device_presented_receipt_is_not_read_and_cannot_cross_session(notification_runtime, monkeypatch):
     service, binding, _, clock = notification_runtime
+    clock[0] = time.time()
     binding, _, _ = configure(service, binding, transports=())
     # configure() with no provider route leaves its original subnet; use the actual test Hub.
     from dataclasses import replace
@@ -137,6 +139,7 @@ def test_forget_scrubs_private_snapshot_and_keeps_replay_tombstone(notification_
 
 def test_system_acceptance_is_not_proven_presentation_or_read(notification_runtime, monkeypatch):
     service, binding, manifest, clock = notification_runtime
+    clock[0] = time.time()
     binding, _, _ = configure(service, binding, transports=())
     manifest["categories"][0]["sensitivity"] = "public"
     from dataclasses import replace

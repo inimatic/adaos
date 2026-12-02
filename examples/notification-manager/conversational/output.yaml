@@ -1,0 +1,16 @@
+schema: adaos.conversational.output.v1
+package_id: notification_manager_example
+outputs:
+  - id: notification_reference_required
+    kind: clarification
+    audience: user
+    risk_level: none
+    reason_code: notification_reference_required
+    explanation: The request needs an exact authorized notification.
+    summary: Which notification should I use?
+    summary_ref: notification_reference_required
+    content_parts: []
+    details: []
+    actions: []
+    next_expected_input: text
+    handoff_target: null

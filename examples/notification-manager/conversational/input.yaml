@@ -1,0 +1,24 @@
+schema: adaos.conversational.input.v1
+package_id: notification_manager_example
+intents:
+  - id: explain_delivery
+    description: Explain an owned notification and its routing rule.
+    kind: query
+    affordance_id: explain_delivery
+    workflow: null
+    skill_invocation: {skill_id: notification_manager_example, operation_id: review_notification}
+    example_ids: [explain.en, explain.ru]
+    slots:
+      - {id: notification_id, required: true, schema: {type: string, minLength: 1, maxLength: 240}}
+  - id: change_delivery
+    description: Change or reset the rule for an owned notification category.
+    kind: skill_invocation
+    affordance_id: change_delivery
+    workflow: null
+    skill_invocation: {skill_id: notification_manager_example, operation_id: change_notification_routing}
+    example_ids: [change.en, change.ru, reset.en, reset.ru]
+    slots:
+      - {id: notification_id, required: true, schema: {type: string, minLength: 1, maxLength: 240}}
+      - {id: expected_revision, required: true, schema: {type: integer, minimum: 0}}
+      - {id: mode, required: true, schema: {type: string, enum: ['off', center_only, inherit]}}
+policy: {default_confidence: 0.9, abstain_below: 0.65, protected_action_confirmation: true}

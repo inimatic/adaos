@@ -443,6 +443,39 @@ def _retained_pinned_dependencies(
     return None
 
 
+def _checkpoint_usage_evidence(*, project_id: str, version: str, source_ref: ArtifactSourceRef,
+                               evidence: tuple[Mapping[str, Any], ...], packages: tuple[BuiltArtifactPackage, ...],
+                               repository: ReleaseRepository) -> tuple[Mapping[str, Any], ...]:
+    """Keep the original build's contract usage when replaying its confirmed source.
+
+    The producer contract catalog belongs to the build environment. Current
+    source tests and Trial admission still run against the current Core.
+    """
+    from adaos.services.contract_evolution.records import validate
+    from adaos.services.contract_evolution.service import USAGE
+    from adaos.services.contract_evolution.usage import package_usage_evidence
+
+    for item in evidence:
+        custody = item.get("source_custody")
+        if (not isinstance(custody, Mapping) or item.get("status") != "passed"
+                or not custody.get("operation_id") or not custody.get("snapshot_digest")
+                or custody["snapshot_digest"] != item.get("source_snapshot_digest")
+                or custody.get("commit") != source_ref.revision or custody.get("repository") != source_ref.repository):
+            continue
+        previous = repository.release_digests_by_version(project_id).get(version)
+        if previous:
+            release = repository.get_release(project_id, previous).release
+            qualification = tuple(row for row in release.validation_evidence if row.get("schema") != USAGE)
+            historical = tuple(row for row in release.validation_evidence if row.get("schema") == USAGE)
+            subjects = {(row.get("consumer_ref"), row.get("consumer_digest")) for row in historical}
+            if (release.source_ref == source_ref and qualification == evidence and len(historical) == len(packages)
+                    and subjects == {(package.ref.key, package.ref.digest) for package in packages}
+                    and all(row.get("application_ref") == "project:" + project_id for row in historical)):
+                return tuple(validate(row) for row in historical)
+        break
+    return package_usage_evidence(packages, project_id=project_id)
+
+
 @_source_admission
 def build_workspace_project_release(
     *,
@@ -622,17 +655,17 @@ def build_workspace_project_release(
         ]
     )
     owned = tuple(built_by_ref[ref].ref for ref in owned_refs)
-    project_scope = project_root.relative_to(workspace).as_posix() + "/"
-    from adaos.services.contract_evolution.usage import package_usage_evidence
-
-    contract_usage = package_usage_evidence(
-        (built_by_ref[ref] for ref in owned_refs), project_id=project_id
+    project_source = _source_ref(source_ref, project_root.relative_to(workspace).as_posix() + "/")
+    contract_usage = _checkpoint_usage_evidence(
+        project_id=project_id, version=str(definition["version"]), source_ref=project_source,
+        evidence=validation_evidence, packages=tuple(built_by_ref[ref] for ref in owned_refs),
+        repository=release_repository,
     )
     plan = build_project_release(
         project_id=project_id,
         source_branch=release_repository.source_branch,
         version=str(definition["version"]),
-        source_ref=_source_ref(source_ref, project_scope),
+        source_ref=project_source,
         components=owned,
         catalog=catalog,
         requirements_by_package=requirements_by_digest,

@@ -15,7 +15,7 @@ from adaos.domain.notifications import (
     compile_manifest, digest, dump, render, token,
 )
 from adaos.services.agent_context import get_ctx
-from adaos.services.notifications.policy import evaluate
+from adaos.services.notifications.policy import effective_choice, evaluate
 from adaos.services.notifications.store import NotificationStore
 from adaos.services.user.attention_preferences import AttentionPreferences
 
@@ -63,11 +63,19 @@ class NotificationService:
             raise NotificationError("notification category is not declared")
         return key, catalog, category
 
-    @staticmethod
-    def _endpoints(con, principal, subnet):
-        return [dict(row) for row in con.execute(
-            "SELECT * FROM notification_endpoints WHERE principal_ref=? AND subnet_ref=? ORDER BY endpoint_id LIMIT 100",
-            (principal, subnet))]
+    def evaluate_delivery(self, con, record, prefs, *, admission=False, now=None):
+        now = self.clock() if now is None else now
+        choice = effective_choice(record, prefs, now=now)
+        endpoint_ids = list(dict.fromkeys([*choice["endpoint_ids"], *choice.get("fallback_endpoint_ids", [])]))
+        endpoints = []
+        if endpoint_ids:
+            marks = ",".join("?" for _ in endpoint_ids)
+            endpoints = [dict(row) for row in con.execute(
+                f"""SELECT * FROM notification_endpoints WHERE principal_ref=? AND subnet_ref=?
+                    AND endpoint_id IN ({marks})""",
+                (record["principal_ref"], record["subnet_ref"], *endpoint_ids),
+            )]
+        return evaluate(record, prefs, endpoints, now=now, admission=admission, choice=choice), endpoints
 
     def _save(self, con, record):
         con.execute("""UPDATE notification_records SET source_revision=?,content_revision=?,
@@ -79,8 +87,7 @@ class NotificationService:
 
     def _plan(self, con, record, *, admission=False):
         prefs = self.preferences.read(record["principal_ref"], record["subnet_ref"], connection=con)
-        endpoints = self._endpoints(con, record["principal_ref"], record["subnet_ref"])
-        decision = evaluate(record, prefs, endpoints, now=self.clock(), admission=admission)
+        decision, endpoints = self.evaluate_delivery(con, record, prefs, admission=admission)
         old = record.get("decision") or {}
         revision = int(old.get("decision_revision", 0))
         if digest({k: v for k, v in old.items() if k != "decision_revision"}) != digest(decision):
@@ -264,6 +271,10 @@ class NotificationService:
         return record
 
     def write_preferences(self, principal_ref, subnet_ref, settings, *, expected_revision):
+        value = self.validate_preferences(principal_ref, subnet_ref, settings)
+        return self.preferences.write(principal_ref, subnet_ref, value, expected_revision=expected_revision)
+
+    def validate_preferences(self, principal_ref, subnet_ref, settings):
         """Management ingress cannot subscribe to another person's opaque ID.
 
         Preserve previously stored missing destinations so an unrelated edit does
@@ -273,15 +284,27 @@ class NotificationService:
         from adaos.domain.notifications import validate
         value = validate("preferences", settings)
         def selected(preferences):
-            return {endpoint for choice in [preferences["defaults"], *(rule["choice"] for rule in preferences["rules"])]
-                    for endpoint in choice["endpoint_ids"]}
+            profile = preferences.get("temporary_profile") or {}
+            choices = [preferences["defaults"], *(rule["choice"] for rule in preferences["rules"]),
+                       *(rule["choice"] for rule in profile.get("rules", []))]
+            endpoints = {endpoint for choice in choices for kind in ("endpoint_ids", "fallback_endpoint_ids")
+                         for endpoint in choice.get(kind, [])}
+            playback = {choice["playback_endpoint_id"] for choice in choices if choice.get("playback_endpoint_id")}
+            return endpoints | playback, playback
         with self.store.connect(read_only=True) as con:
             previous = self.preferences.read(principal_ref, subnet_ref, connection=con)
-            owned = {row[0] for row in con.execute(
-                "SELECT endpoint_id FROM notification_endpoints WHERE principal_ref=? AND subnet_ref=?", (principal_ref, subnet_ref))}
-        if selected(value) - selected(previous) - owned:
+            owned = {row["endpoint_id"]: (row["transport"], json.loads(row["capabilities_json"])) for row in con.execute(
+                "SELECT endpoint_id,transport,capabilities_json FROM notification_endpoints WHERE principal_ref=? AND subnet_ref=?",
+                (principal_ref, subnet_ref))}
+        new, playback = selected(value)
+        old, old_playback = selected(previous)
+        if new - old - owned.keys():
             raise PermissionError("new notification destinations must belong to this user and subnet")
-        return self.preferences.write(principal_ref, subnet_ref, value, expected_revision=expected_revision)
+        for endpoint_id in playback - old_playback:
+            transport, capabilities = owned.get(endpoint_id, (None, {}))
+            if transport != "web" or not capabilities.get("speech_playback"):
+                raise NotificationError("automatic speech requires a browser endpoint with playback enabled")
+        return value
 
     @staticmethod
     def public_record(record: dict) -> dict:
@@ -292,26 +315,52 @@ class NotificationService:
         return result
 
     def list(self, principal_ref: str, *, limit: int = 50, cursor: str | None = None, view: str = "all",
-             _export: bool = False) -> dict:
+             _export: bool = False, subnet_ref=None, application_id=None, category_id=None,
+             source_id=None, kind: str | None = None) -> dict:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise NotificationError("notification page limit must be 1..100")
-        filters = {"all": "", "unread": " AND read_revision<content_revision AND archived=0",
+        from adaos.services.notifications.actions import decision_generation, decision_refs
+        from adaos.services.trial_permission_notifications import APPLICATION, CATEGORY, ORIGIN, notice_authority, notice_is_current
+
+        trial = """COALESCE((application_id=? AND category_id=?
+            AND json_extract(record_json,'$.author_ref')='core:pending-actions'
+            AND json_extract(record_json,'$.producer_binding.principal_ref')=principal_ref
+            AND json_extract(record_json,'$.producer_binding.authority.origin')=?),0)"""
+        trial_args = (APPLICATION, CATEGORY, ORIGIN)
+        references = """SELECT value FROM json_each(notification_records.record_json,'$.decision_refs')
+            UNION SELECT json_extract(value,'$.target')
+            FROM json_each(notification_records.record_json,'$.actions')
+            WHERE json_extract(value,'$.kind')='interaction'"""
+        filters = {"all": "", "inbox": " AND archived=0 AND (snoozed_until IS NULL OR snoozed_until<=?)",
+                   "unread": " AND read_revision<content_revision AND archived=0",
                    "archived": " AND archived=1", "snoozed": " AND snoozed_until>?",
-                   "needs_action": """ AND source_state='active' AND expires_at>? AND EXISTS
-                       (SELECT 1 FROM json_each(json_extract(record_json,'$.actions')) a
-                        JOIN conversation_interactions i ON i.interaction_id=json_extract(a.value,'$.target')
-                        WHERE json_extract(a.value,'$.kind')='interaction'
+                   "needs_action": f""" AND archived=0 AND source_state='active' AND expires_at>? AND (
+                       {trial} OR EXISTS (SELECT 1 FROM conversation_interactions i
+                        WHERE i.interaction_id IN ({references})
                         AND i.status IN ('created','projected','awaiting_input','partially_answered','validation_failed')
-                        AND (i.expires_at IS NULL OR julianday(i.expires_at)>julianday(?,'unixepoch')))"""}
+                        AND (i.expires_at IS NULL OR julianday(i.expires_at)>julianday(?,'unixepoch'))))"""}
         if view not in filters:
             raise NotificationError("unknown notification view")
+        if kind not in {None, "notification", "pending_action"}:
+            raise NotificationError("unknown notification kind")
         from adaos.services.notifications.retention import CONTENT_RETENTION_SECONDS
+        now = self.clock()
         clauses = "principal_ref=? AND expires_at>?" + ("" if _export else " AND json_extract(record_json,'$.decision.visible')=1") + filters[view]
-        args = [principal_ref, self.clock() - CONTENT_RETENTION_SECONDS]
-        if view in {"snoozed", "needs_action"}:
-            args.append(self.clock())
+        args = [principal_ref, now - CONTENT_RETENTION_SECONDS]
+        if view in {"inbox", "snoozed", "needs_action"}:
+            args.append(now)
         if view == "needs_action":
-            args.append(self.clock())
+            args.extend((*trial_args, now))
+        if kind is not None:
+            clauses += " AND " + ("NOT " if kind == "notification" else "")
+            clauses += f"({trial} OR EXISTS ({references}))"
+            args.extend(trial_args)
+        for field, value in (("subnet_ref", subnet_ref), ("application_id", application_id),
+                             ("category_id", category_id), ("source_id", source_id)):
+            if value is not None:
+                token(value, field)
+                clauses += f" AND {field}=?"
+                args.append(value)
         if cursor:
             try:
                 if len(cursor) > 1024:
@@ -327,8 +376,18 @@ class NotificationService:
             rows = con.execute(f"SELECT * FROM notification_records WHERE {clauses} ORDER BY updated_at DESC,notification_id DESC LIMIT ?",
                                (*args, limit + 1)).fetchall()
             from adaos.services.notifications.audiences import source_access
-            items = [self.public_record(record) for row in rows[:limit]
-                     if source_access(con, record := self.store.record(row))]
+            items = []
+            for row in rows[:limit]:
+                record = self.store.record(row)
+                if not source_access(con, record):
+                    continue
+                refs = decision_refs(record)
+                if view == "needs_action":
+                    current = (notice_is_current(record, self.ctx) if notice_authority(record)
+                               else any(decision_generation(con, record, ref, now=now) is not None for ref in refs))
+                    if not current:
+                        continue
+                items.append({**self.public_record(record), "kind": "pending_action" if refs else "notification"})
         next_cursor = None
         if len(rows) > limit:
             last = rows[limit - 1]

@@ -57,6 +57,44 @@ async def test_trial_decision_is_one_personal_card_without_writing_other_desktop
     assert set(pending_action_docs) == {"release-desk"}
 
 
+def test_closing_trial_ticket_cancels_the_card_in_its_original_webspace(trial_request, pending_action_docs):
+    from adaos.services.pending_actions import list_pending_actions
+
+    _, ticket, action = trial_request
+    result = DevelopmentTicketService().close_ticket(ticket["ticket_id"], reason="obsolete", actor="user:owner")
+    snapshot = list_pending_actions(webspace_id="release-desk")
+    assert result["status"] == "closed"
+    assert snapshot["active"] == []
+    assert snapshot["by_id"][action["id"]]["cancellation"]["reason"] == "ticket_closed"
+    assert set(pending_action_docs) == {"release-desk"}
+
+
+@pytest.mark.asyncio
+async def test_response_to_stale_trial_retires_it_without_a_decision(trial_request, monkeypatch):
+    from adaos.services import pending_actions
+
+    ctx, ticket, action = trial_request
+    # Model a historical card whose ticket was closed without updating its room.
+    with monkeypatch.context() as old_runtime:
+        old_runtime.setattr(pending_actions, "cancel_pending_action", lambda *a, **k: None)
+        DevelopmentTicketService().close_ticket(ticket["ticket_id"], reason="obsolete", actor="user:owner")
+    routed = []
+    monkeypatch.setattr(pending_actions, "_publish_route_response", lambda *args: routed.append(args))
+    args = {"ctx": ctx, "webspace_id": action["webspace_id"]}
+    with pytest.raises(PermissionError, match="verified owner"):
+        await pending_actions.respond_pending_action_async(action["id"], "postpone", **args,
+            responder={"verified": True, "actor": "user:other"})
+    assert (await pending_actions.list_pending_actions_async(webspace_id=action["webspace_id"]))["active"] == [action["id"]]
+    args["responder"] = {"verified": True, "actor": owner_ref(ctx)}
+    result = await pending_actions.respond_pending_action_async(action["id"], "postpone", **args)
+    assert result["outcome"] == "already_processed" and result["terminal"] is True
+    assert result["action"]["status"] == "cancelled" and result["response"] is None
+    assert (await pending_actions.respond_pending_action_async(action["id"], "approve", **args))["duplicate"]
+    assert (await pending_actions.list_pending_actions_async(webspace_id=action["webspace_id"]))["active"] == []
+    assert routed == []
+    assert DevelopmentTicketService().get_ticket(ticket["ticket_id"])["status"] == "closed"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_transport", ["telegram", "max"])
 async def test_selected_telegram_and_max_buttons_share_the_exact_decision(
@@ -66,6 +104,17 @@ async def test_selected_telegram_and_max_buttons_share_the_exact_decision(
     service, binding, _, clock = notification_runtime
     clock[0] = time.time()
     binding, _, _ = configure(service, replace(binding, principal_ref=owner_ref(ctx)))
+    # Delivery preferences must resolve their exact destinations even when
+    # more than a page of historical browser registrations sorts before them.
+    with service.store.connect() as con:
+        con.executemany("""INSERT INTO notification_endpoints(
+            endpoint_id,principal_ref,subnet_ref,transport,route_id,revision,status,label,
+            capabilities_json,observed_at,expires_at,binding_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", [
+            (f"endpoint:{index:064x}", binding.principal_ref, binding.subnet_ref, "web",
+             f"historical-browser:{index}", 1, "active", "Browser", "{}", clock[0] - 86400, None, "historical")
+            for index in range(120)
+        ])
+        con.commit()
     sent = []
 
     class Root:
@@ -83,6 +132,9 @@ async def test_selected_telegram_and_max_buttons_share_the_exact_decision(
                         lambda _ctx: SimpleNamespace(get_profile=lambda: profile))
     first = publish_notice(ctx, ticket, action)
     assert publish_notice(ctx, ticket, action, locale="ru") == first
+    active = service.list(binding.principal_ref, view="needs_action", kind="pending_action")["items"]
+    assert [item["kind"] for item in active] == ["pending_action"]
+    assert service.list(binding.principal_ref, view="needs_action", kind="notification")["items"] == []
     assert conversation_delivery.dispatch_once(transport="telegram")
     assert conversation_delivery.dispatch_once(transport="max")
     assert not conversation_delivery.dispatch_once(transport="max")
@@ -120,8 +172,9 @@ async def test_selected_telegram_and_max_buttons_share_the_exact_decision(
     assert result["response"]["responder"]["actor"] == owner_ref(ctx)
     assert result["response"]["response_action_id"] == decision
     second_token, second_meta, second_source, _ = attempts[1]
-    with pytest.raises(ValueError, match="already terminal"):
-        await respond_from_messenger(ctx, second_token, second_meta, source=second_source)
+    processed = await respond_from_messenger(ctx, second_token, second_meta, source=second_source)
+    assert processed["outcome"] == "already_processed" and processed["response"] is None
+    assert processed["action"]["response"]["response_action_id"] == decision
 
 
 @pytest.mark.parametrize("send_to_max", [False, True])
