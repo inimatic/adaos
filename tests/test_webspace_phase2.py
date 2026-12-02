@@ -4477,14 +4477,22 @@ def test_go_home_webspace_uses_manifest_home_scenario(monkeypatch) -> None:
         set_home: bool = False,
         wait_for_rebuild: bool = True,
         home_navigation: bool = False,
+        request_id: str | None = None,
+        request_source: str | None = None,
     ) -> dict[str, object]:
+        assert request_id == "home-manifest"
+        assert request_source == "test.manifest"
         captured.append((webspace_id, scenario_id, set_home, home_navigation))
         return {"ok": True, "webspace_id": webspace_id, "scenario_id": scenario_id, "set_home": set_home}
 
     monkeypatch.setattr(webspace_runtime_module, "switch_webspace_scenario", _fake_switch)
     monkeypatch.setattr(webspace_runtime_module, "_scenario_exists_for_switch", lambda scenario_id, *, space: True)
 
-    result = asyncio.run(webspace_runtime_module.go_home_webspace(webspace_id))
+    result = asyncio.run(
+        webspace_runtime_module.go_home_webspace(
+            webspace_id, request_id="home-manifest", request_source="test.manifest"
+        )
+    )
 
     assert captured == [(webspace_id, "prompt_engineer_scenario", False, True)]
     assert result["scenario_id"] == "prompt_engineer_scenario"
@@ -4513,7 +4521,10 @@ def test_go_home_webspace_preflight_falls_back_to_web_desktop_when_home_missing(
         set_home: bool = False,
         wait_for_rebuild: bool = True,
         home_navigation: bool = False,
+        request_id: str | None = None,
+        request_source: str | None = None,
     ) -> dict[str, object]:
+        assert request_id and request_id.startswith("nav:core:")
         captured.append((webspace_id, scenario_id, set_home))
         return {"ok": True, "webspace_id": webspace_id, "scenario_id": scenario_id, "set_home": set_home}
 
@@ -4856,14 +4867,16 @@ def test_desktop_scenario_set_forwards_explicit_wait_for_rebuild(monkeypatch) ->
 
 
 def test_webspace_go_home_event_forwards_explicit_wait_for_rebuild(monkeypatch) -> None:
-    captured: list[tuple[str, bool]] = []
+    captured: list[tuple[str, bool, str | None, str | None]] = []
 
     async def _fake_go_home(
         webspace_id: str,
         *,
         wait_for_rebuild: bool = True,
+        request_id: str | None = None,
+        request_source: str | None = None,
     ) -> dict[str, object]:
-        captured.append((webspace_id, wait_for_rebuild))
+        captured.append((webspace_id, wait_for_rebuild, request_id, request_source))
         return {"ok": True}
 
     monkeypatch.setattr(webspace_runtime_module, "go_home_webspace", _fake_go_home)
@@ -4873,11 +4886,12 @@ def test_webspace_go_home_event_forwards_explicit_wait_for_rebuild(monkeypatch) 
             {
                 "webspace_id": "phase2-home",
                 "wait_for_rebuild": True,
+                "navigation_id": "home-event",
             }
         )
     )
 
-    assert captured == [("phase2-home", True)]
+    assert captured == [("phase2-home", True, "home-event", "events.desktop.webspace.go_home")]
 
 
 def test_webspace_go_home_event_defaults_to_background_rebuild(monkeypatch) -> None:
@@ -4887,7 +4901,10 @@ def test_webspace_go_home_event_defaults_to_background_rebuild(monkeypatch) -> N
         webspace_id: str,
         *,
         wait_for_rebuild: bool = True,
+        request_id: str | None = None,
+        request_source: str | None = None,
     ) -> dict[str, object]:
+        assert request_id is None
         captured.append((webspace_id, wait_for_rebuild))
         return {"ok": True}
 
@@ -7199,7 +7216,8 @@ def test_selection_refresh_updates_live_room_without_reseed_policy():
     assert webspace_runtime_module._publish_live_room_for_rebuild("runtime_selection_refresh")
 
 
-def test_selection_refresh_carries_selected_application_identity(monkeypatch) -> None:
+@pytest.mark.parametrize("action", ["create", "reload", "reset", "runtime_selection_refresh"])
+def test_scenario_rebuild_carries_selected_application_identity(monkeypatch, action: str) -> None:
     rebuild_kwargs: dict[str, object] = {}
     expected_identity = {
         "application_id": "web_desktop",
@@ -7237,7 +7255,7 @@ def test_selection_refresh_carries_selected_application_identity(monkeypatch) ->
     result = asyncio.run(
         webspace_runtime_module.rebuild_webspace_from_sources(
             "selection-refresh-identity",
-            action="runtime_selection_refresh",
+            action=action,
             scenario_id="web_desktop",
             scenario_resolution="current_scenario",
             source_of_truth="runtime_selection",
