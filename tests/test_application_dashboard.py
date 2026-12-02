@@ -56,6 +56,24 @@ def dashboard_model():
                                                       "application_catalog_publication": {"release_digest": "stable"}}}}
 
 
+@pytest.mark.parametrize("published_version,behind", [
+    ("0.3.51", True), ("0.3.49", False), ("0.3.9", False), ("unknown", False),
+])
+def test_alpha_working_version_is_compared_to_the_confirmed_public_stable(published_version, behind):
+    model = dashboard_model()
+    model["runtime_revisions"]["alpha"]["version"] = "0.3.49"
+    published = release(published_version, "published-digest")
+    positions = project_application_dashboard(model, local_subnet_ref="subnet:owner", public_stable=published)["positions"]
+    alpha = next(row for row in positions if row["id"] == "private_alpha")
+    assert alpha["version"] == "0.3.49"
+    if behind:
+        assert alpha["development_notice"] == {"code": "DevelopmentVersionBehindPublicStable",
+            "public_stable_version": published_version, "public_stable_digest": "published-digest", "action": "builder"}
+    else:
+        assert "development_notice" not in alpha
+    assert all("development_notice" not in row for row in positions if row["id"] != "private_alpha")
+
+
 def test_dashboard_publication_takes_precedence_without_using_builder_history():
     value = project_application_dashboard(dashboard_model(), local_subnet_ref="subnet:owner")
     assert [p["id"] for p in value["positions"]] == ["private_alpha", "private_beta", "public_beta", "public_stable"]

@@ -70,6 +70,12 @@ def dashboard_schema():
         "updated_at": nullable_text, "expires_at": nullable_text, "admission_kind": nullable_text,
         "update_version": nullable_text, "update_available_at": nullable_text,
         "finalization_blocker": nullable_text,
+        "development_notice": {"type": "object", "description": "Compare the mutable Alpha declaration with the confirmed Public Stable. Open the existing Builder project to review the working source before the next Trial.",
+            "properties": {"code": {"const": "DevelopmentVersionBehindPublicStable"},
+                "public_stable_version": {"type": "string"}, "public_stable_digest": {"type": "string"},
+                "action": {"const": "builder"}},
+            "required": ["code", "public_stable_version", "public_stable_digest", "action"],
+            "additionalProperties": False},
         "actions": {"type": "object", "properties": actions, "additionalProperties": False}},
         "required": ["id", "scope", "stage", "version", "active", "availability", "hidden_on_desktop", "actions"],
         "additionalProperties": True}
