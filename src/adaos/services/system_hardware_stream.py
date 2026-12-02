@@ -22,10 +22,12 @@ from adaos.domain.node_identity import node_identities_match
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import AgentContext, get_ctx, use_ctx
 from adaos.services.eventbus import emit
+from adaos.services.operation_registry import OperationRegistry
 
 
 RECEIVER = "web_desktop.system.hardware"
 _INTERVAL_S = 5.0
+_OPERATION_LIMIT = 16
 _LOG = logging.getLogger("adaos.system.hardware_stream")
 _LOCK = threading.RLock()
 _SUBSCRIPTIONS: dict[tuple[str, str], set[str]] = {}
@@ -179,6 +181,23 @@ def _publish(ctx: AgentContext, *, webspace_id: str, node_id: str) -> None:
             "node_id": node_id,
             "reason": type(exc).__name__,
         }
+    # A Trial's scenario tool can render this receiver, while its global
+    # event handlers are deliberately inactive. Serve the same scoped rows
+    # from Core on both the initial snapshot and subsequent updates.
+    try:
+        operations = OperationRegistry.from_context(ctx).snapshot(webspace_id=webspace_id, limit=_OPERATION_LIMIT)
+        data["items"] = [
+            {
+                **{key: row[key] for key in ("node_id", "operation_id", "application_id", "kind", "status",
+                                             "stage", "revision", "updated_at", "release_digest") if key in row},
+                "id": f"{len(row['node_id'])}:{row['node_id']}{row['operation_id']}",
+            }
+            for row in operations["items"]
+        ]
+        data["operations_revision"] = operations["revision"]
+    except Exception:
+        _LOG.debug("operation registry snapshot unavailable", exc_info=True)
+        data["operations_status"] = "unavailable"
     event_meta: dict[str, Any] = {"webspace_id": webspace_id}
     if node_id:
         event_meta.update(
