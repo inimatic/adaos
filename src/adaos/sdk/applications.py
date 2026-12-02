@@ -4887,6 +4887,7 @@ def plan_install(
     idempotency_key: str,
     data_policy: str = "retain",
     access_redemption_id: str | None = None,
+    webspace_id: str = "desktop",
 ) -> dict[str, Any]:
     actor, subnet, granted, key = _mutation_identity(
         actor_ref,
@@ -4908,6 +4909,7 @@ def plan_install(
             idempotency_key=key,
             data_policy=data_policy,
             access_redemption_id=access_redemption_id,
+            webspace_id=webspace_id,
         )
         .to_dict()
     )
@@ -4923,6 +4925,7 @@ def plan_update(
     capability: str,
     idempotency_key: str,
     access_redemption_id: str | None = None,
+    webspace_id: str = "desktop",
 ) -> dict[str, Any]:
     actor, subnet, granted, key = _mutation_identity(
         actor_ref,
@@ -4943,6 +4946,7 @@ def plan_update(
             capability=granted,
             idempotency_key=key,
             access_redemption_id=access_redemption_id,
+            webspace_id=webspace_id,
         )
         .to_dict()
     )

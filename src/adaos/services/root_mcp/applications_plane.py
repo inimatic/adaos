@@ -4299,6 +4299,7 @@ def _handle_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     if kind == "install":
         operation = sdk.plan_install(
             application_id,
+            webspace_id=_webspace_id(arguments),
             release_digest=str(arguments.get("release_digest") or "").strip() or None,
             data_policy=str(arguments.get("data_policy") or "retain"),
             access_redemption_id=str(
@@ -4310,6 +4311,7 @@ def _handle_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     elif kind == "update":
         operation = sdk.plan_update(
             application_id,
+            webspace_id=_webspace_id(arguments),
             release_digest=str(arguments.get("release_digest") or "").strip() or None,
             access_redemption_id=str(
                 arguments.get("access_redemption_id") or ""
