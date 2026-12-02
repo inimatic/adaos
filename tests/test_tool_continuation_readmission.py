@@ -126,6 +126,44 @@ def test_narrower_target_cannot_retain_an_excessive_old_deadline(recovery):
     assert result['receipt']['expires_after']<before['expires']
 
 
+def test_ordinary_expiry_offers_review_and_keeps_frozen_binding(recovery):
+    f = recovery
+    with queue._connect(queue._database(f.ctx)) as db:
+        binding = dict(f.binding, pin=queue._runtime_pin(f.manager, 'sample', True))
+        db.execute("UPDATE continuations SET binding=?,status='waiting',expires=100,error=NULL", (json.dumps(binding),))
+    assert queue._claim(queue._database(f.ctx), time.time()) is None
+    before = row(f)
+    review = queue._receipt(before)['next_action']
+    assert review == {'kind':'review_deadline_renewal', 'continuation_id':'one',
+                      'expected_digest':binding['pin']['digest'], 'expected_expiry':100}
+    kwargs = {**f.kwargs, 'expected_digest':review['expected_digest']}
+    with pytest.raises(ValueError, match='explicit_deadline_renewal_required'):
+        queue.operator_readmit_runtime(f.ctx, f.manager, 'one', apply=True, **kwargs)
+    with pytest.raises(ValueError, match='expiry_changed'):
+        queue.operator_readmit_runtime(f.ctx, f.manager, 'one', apply=True, renew_ttl_s=300, expected_expiry=101, **kwargs)
+    kwargs.update(renew_ttl_s=300, expected_expiry=review['expected_expiry'])
+    assert not queue.operator_readmit_runtime(f.ctx, f.manager, 'one', **kwargs)['applied']
+    assert row(f) == before
+    receipt = queue.operator_readmit_runtime(f.ctx, f.manager, 'one', apply=True, **kwargs)['receipt']
+    after = row(f)
+    assert after['status'] == 'waiting' and after['binding'] == before['binding']
+    assert 'next_action' not in queue._receipt(after)
+    assert receipt['before_sha256'] == receipt['after_sha256']
+    assert queue.operator_readmit_runtime(f.ctx, f.manager, 'one', apply=True, **kwargs)['idempotent']
+    assert row(f) == after
+
+
+@pytest.mark.parametrize('error',['authorization_window_expired','action_approval_required'])
+def test_deadline_review_cannot_admit_new_code_or_other_blocks(recovery, error):
+    f = recovery
+    with queue._connect(queue._database(f.ctx)) as db:
+        db.execute("UPDATE continuations SET status='expired',expires=100,error=?", (error,))
+    before = row(f)
+    with pytest.raises(ValueError, match='original_runtime|not_runtime_blocked'):
+        queue.operator_readmit_runtime(f.ctx, f.manager, 'one', apply=True, renew_ttl_s=300, expected_expiry=100, **f.kwargs)
+    assert row(f) == before
+
+
 @pytest.mark.parametrize('ttl,expiry',[(7201,100),(-1,100),(True,100),(60,None),(60,float('nan')),(60,99)])
 def test_renewal_requires_bounded_new_authority_and_exact_old_expiry(recovery,ttl,expiry):
     f=recovery

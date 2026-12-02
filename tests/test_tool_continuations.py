@@ -420,7 +420,8 @@ def test_replay_registration_keeps_frozen_binding_after_identical_slot_copy(fixt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lose_ownership", [False, True])
-async def test_replay_commits_headless_result_to_captured_conversation(fixture, monkeypatch, tmp_path, lose_ownership):
+@pytest.mark.parametrize("expired_before_delivery", [False, True])
+async def test_replay_commits_headless_result_to_captured_conversation(fixture, monkeypatch, tmp_path, lose_ownership, expired_before_delivery):
     from starlette.responses import Response
     from adaos.apps.api import tool_bridge
     from adaos.sdk import access, continuations, conversation
@@ -465,6 +466,17 @@ async def test_replay_commits_headless_result_to_captured_conversation(fixture, 
     assert record(f)["status"] == "waiting" and not receipts
     saved = json.loads(journal.read_text())
     journal.write_text(json.dumps({**saved, "result": "Scan finished"}))
+    if expired_before_delivery:
+        with queue._connect(queue._database(f.ctx)) as db:
+            db.execute("UPDATE continuations SET expires=100")
+        assert not await queue.run_once(f.ctx)
+        review = queue._receipt(record(f))["next_action"]
+        queue.operator_readmit_runtime(
+            f.ctx, f.manager, review["continuation_id"], expected_digest=review["expected_digest"],
+            target_digest=review["expected_digest"], expected_expiry=review["expected_expiry"],
+            operator="local-owner", approval_ref="decision:scan-renewal", reason="Deliver saved result",
+            apply=True, renew_ttl_s=300,
+        )
     due(f)
     if lose_ownership:
         conversation_store.upsert_conversation(conversation_id="original", webspace_id="desktop-dev", owner="skill:other")
