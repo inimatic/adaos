@@ -80,65 +80,18 @@ def _published_candidate_matches(
 
 
 def _admit_native_cbs_trial(
-    *,
-    object_id: str,
-    project_id: str,
-    candidate_id: str,
-    release_digest: str,
-    task_id: str,
-    source_acceptance_digest: str,
+    *, object_id: str, project_id: str, candidate_id: str, release_digest: str,
+    task_id: str, workflow_basis: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Admit an exact CBS release before it receives Trial runtime authority."""
-
     from adaos.sdk.core._ctx import require_ctx
-    from adaos.services.applications.cbs import ApplicationCBSService
-    from adaos.services.applications.cbs_admission import (
-        NativeApplicationCBSAdmissionService,
-    )
-    from adaos.services.artifact_pipeline.channels import ReleaseRepository
-    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
 
     state_dir = Path(require_ctx("sdk.builder.lifecycle").paths.state_dir()).resolve()
-    application_ref = f"scenario:{object_id}"
-    compilation = ApplicationCBSService(state_dir).inspect(application_ref)
-    if compilation is None:
-        return None
-    expected_acceptance = str(source_acceptance_digest or "").strip()
-    compiled_acceptance = str(
-        compilation.get("source_acceptance_digest") or ""
-    ).strip()
-    if expected_acceptance and compiled_acceptance != expected_acceptance:
-        raise ValueError(
-            "Builder Trial CBS compilation does not match the accepted Prototype; "
-            "recompile the exact accepted revision before Trial"
-        )
-    artifact_root = state_dir / "artifact_pipeline"
-    release_plan = ReleaseRepository(
-        artifact_root / "release-cache"
-    ).get_release(project_id, release_digest)
-    admission = NativeApplicationCBSAdmissionService(state_dir).admit(
-        application_ref=application_ref,
-        compilation=compilation,
-        release_plan=release_plan,
-        package_store=ContentAddressedPackageStore(artifact_root / "packages"),
-        workspace_ref=f"trial:{candidate_id}",
-        evidence_context={
-            "candidate_id": candidate_id,
-            "task_id": task_id,
-            "source": "sdk.builder.lifecycle.prepare_trial",
-        },
+    return NativeApplicationCBSAdmissionService(state_dir).admit_builder_trial(
+        workflow=workflow_basis, object_id=object_id, project_id=project_id,
+        candidate_id=candidate_id, release_digest=release_digest, task_id=task_id,
+        source="sdk.builder.lifecycle.prepare_trial",
     )
-    if admission.get("status") != "admitted":
-        unresolved = ", ".join(
-            str(item.get("requirement_ref") or "unknown")
-            for item in admission.get("unresolved") or []
-            if isinstance(item, Mapping)
-        )
-        raise ValueError(
-            "Builder Trial CBS production admission is unresolved: "
-            + (unresolved or "unknown requirement")
-        )
-    return dict(admission)
 
 
 def _candidate_preparation_failure_is_known(exc: Exception) -> bool:
@@ -217,8 +170,6 @@ def prepare_trial(
     delivery = _mapping(state.get("delivery"))
     automation_state = _mapping(state.get("automation"))
     change = _mapping(state.get("change") or state.get("change_set"))
-    prototype = _mapping(state.get("prototype"))
-    prototype_acceptance = _mapping(prototype.get("acceptance"))
     originating_change_id = str(change.get("change_id") or change.get("change_set_id") or "").strip()
 
     def _transition(*args, metadata=None, **kwargs):
@@ -450,9 +401,7 @@ def prepare_trial(
                 candidate_id=candidate_id,
                 release_digest=release_digest,
                 task_id=str(automation_state.get("head_task_id") or "").strip(),
-                source_acceptance_digest=str(
-                    prototype_acceptance.get("digest") or ""
-                ).strip(),
+                workflow_basis=state,
             )
         except Exception as exc:
             _transition(

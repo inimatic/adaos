@@ -20,6 +20,7 @@ from adaos.domain.capability_binding_state import (
 )
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.cbs import ApplicationCBSConflict, ApplicationCBSService
+from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
 from adaos.services.builder.cbs import (
     cbs_compiler_view,
     compile_project_cbs,
@@ -32,6 +33,41 @@ from adaos.services.capability_binding_state import LocalIdentityStore
 DIGEST_A = "sha256:" + "a" * 64
 DIGEST_B = "sha256:" + "b" * 64
 DIGEST_C = "sha256:" + "c" * 64
+
+
+@pytest.mark.parametrize("project_status", ["admitted", "unresolved", None])
+def test_direct_trial_uses_only_its_exact_project_receipt(tmp_path, monkeypatch, project_status):
+    digest = "sha256:" + "a" * 64
+    reads = []
+    def lookup(self, release, *, application_ref):
+        assert (release, application_ref) == (digest, "application:example")
+        return {"status": project_status, "unresolved": [{"requirement_ref": "current"}]} if project_status else None
+    def scenario(self, application_ref):
+        reads.append(application_ref)
+        return None
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release", lookup)
+    monkeypatch.setattr(ApplicationCBSService, "inspect", scenario)
+    admission = NativeApplicationCBSAdmissionService(tmp_path)
+    args = dict(workflow={"change_set": {"route": "automation_direct"}, "prototype": {"head_revision": "old"}},
+                object_id="ui", project_id="example", release_digest=digest, candidate_id="trial", task_id="task", source="test")
+    if project_status == "unresolved":
+        with pytest.raises(ValueError, match="unresolved: current"):
+            admission.admit_builder_trial(**args)
+    else:
+        result = admission.admit_builder_trial(**args)
+        assert (result["status"] if result else None) == project_status
+    assert reads == ([] if project_status else ["scenario:ui"])
+
+
+@pytest.mark.parametrize("prototype", [{"acceptance": {"digest": "accepted"}}, {"acceptance_required": True}])
+def test_direct_trial_with_prototype_obligation_keeps_its_own_gate(tmp_path, monkeypatch, prototype):
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release",
+                        lambda *a, **k: pytest.fail("A Project receipt cannot satisfy accepted Prototype requirements"))
+    monkeypatch.setattr(ApplicationCBSService, "inspect", lambda *a: {"source_acceptance_digest": "stale"})
+    with pytest.raises(ValueError, match="does not match the accepted Prototype"):
+        NativeApplicationCBSAdmissionService(tmp_path).admit_builder_trial(
+            workflow={"change": {"route": "automation_direct"}, "prototype": prototype}, object_id="ui", project_id="example",
+            candidate_id="trial", release_digest="sha256:" + "b" * 64, task_id="task", source="test")
 
 
 def _acceptance(*, application_ref: str = "scenario:applications", revision: str = "17") -> dict:
