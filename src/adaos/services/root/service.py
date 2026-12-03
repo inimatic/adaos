@@ -2365,6 +2365,7 @@ class RootDeveloperService:
     ) -> ArtifactPublicationService:
         remote = self.artifact_release_repository(role="hub", config=cfg)
         from adaos.services.applications.publication_attempts import reviewed_genesis_base_admission
+        from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
         from adaos.services.artifact_pipeline.source_checkpoints import RemoteProjectSourceReader
         state_root = Path(self.ctx.paths.state_dir()) / "artifact_pipeline"
         trust = compose_artifact_trust_runtime(
@@ -2382,6 +2383,9 @@ class RootDeveloperService:
             remote=remote,
             attestation_publisher=trust.publisher,
             attestation_admission=trust.admission,
+            preflight_portable_contracts=NativeApplicationCBSAdmissionService(
+                Path(self.ctx.paths.state_dir())
+            ).preflight_portable_contracts,
             reviewed_base_admission=lambda candidate, stable: reviewed_genesis_base_admission(
                 Path(self.ctx.paths.state_dir()), candidate, stable),
             source_checkpoint_reader=lambda candidate: RemoteProjectSourceReader(remote)(candidate)

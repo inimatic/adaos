@@ -5,6 +5,9 @@ import { chromium } from './node_modules/playwright/index.mjs'
 
 const api=process.env.ADAOS_E2E_API || 'http://127.0.0.1:8777'
 const client=process.env.ADAOS_E2E_CLIENT || 'http://127.0.0.1:8100'
+const browserApi=process.env.ADAOS_E2E_BROWSER_API || api
+const browserProxy=process.env.ADAOS_E2E_BROWSER_PROXY
+const expectedCore=process.env.ADAOS_E2E_CORE_SHA
 const token=process.env.ADAOS_E2E_HUB_TOKEN, webspace=process.env.ADAOS_E2E_WEBSPACE
 const subnet=process.env.ADAOS_E2E_SUBNET_ID
 assert.ok(token && webspace?.startsWith('desktop-codex-'), 'isolated Webspace and explicit token required')
@@ -21,10 +24,13 @@ async function progress(phase,extra={}){
   transitionsCompleted:report.transitions.filter(item=>typeof item.index==='number').length,
   transitionsRequested:transitions,...extra},null,2))
 }
-const browser=await chromium.launch({headless:true})
+const browser=await chromium.launch({headless:true,args:browserProxy ? [
+ `--proxy-server=${browserProxy}`,`--proxy-bypass-list=<-loopback>;${new URL(client).host}`,
+] : []})
 const context=await browser.newContext({viewport:{width:1440,height:960},serviceWorkers:'block'})
-await context.addInitScript(({api,token,webspace,subnet})=>{
+await context.addInitScript(({api,token,webspace,subnet,fixed})=>{
  window.__ADAOS_BASE__=api;window.__ADAOS_TOKEN__=token
+ if(fixed)window.__ADAOS_FIXED_RUNTIME_BASE__=api
  for(const [key,value] of Object.entries({adaos_device_id:'e2e-projection-'+webspace,adaos_webspace_id:webspace,
   adaos_hub_base:api,adaos_local_hub_base:api,adaos_try_local_hub:'1',adaos_hub_token:token,
   adaos_local_subnet_id:subnet,adaos_selected_zone:'lo',adaos_last_used_zone:'lo',adaos_lang:'en'}))localStorage.setItem(key,value)
@@ -59,8 +65,16 @@ await context.addInitScript(({api,token,webspace,subnet})=>{
   requestAnimationFrame(sample)
  }
  requestAnimationFrame(sample)
-},{api,token,webspace,subnet})
+},{api:browserApi,token,webspace,subnet,fixed:Boolean(browserProxy)})
 const page=await context.newPage()
+if(expectedCore){
+ const allowedHub=new URL(browserApi).host
+ const clientOrigin=new URL(client).origin
+ const otherLocalHub=url=>['127.0.0.1','localhost','[::1]'].includes(url.hostname)
+  && url.host!==allowedHub && url.origin!==clientOrigin
+ await page.route(otherLocalHub,route=>route.abort('connectionrefused'))
+ await page.routeWebSocket(otherLocalHub,route=>route.close({code:1008,reason:'outside isolated stand'}))
+}
 page.on('pageerror',error=>report.errors.push(String(error.message).slice(0,500)))
 page.on('request',request=>{
  const url=new URL(request.url())
@@ -180,8 +194,12 @@ async function switchTo(scenario,index){
   assert.equal(query.has('builder_object_id')||query.has('builder_object_type'),false,'another application retained Builder entity parameters')
  }
  await page.evaluate(()=>{window.__expectedProjectionTransition=null})
- assert.ok((await read()).widgetCount>0,'applied application has no page widgets')
- report.transitions.push({index,scenario,durationMs:Date.now()-started,generation:(await read()).materialization.projectionGeneration,phases})
+ const applied=await read()
+ assert.ok(applied.widgetCount>0,'applied application has no page widgets')
+ const releaseDigest=applied.materialization.applicationReleaseDigest
+ assert.equal(releaseDigest,cases.find(entry=>entry.scenario_id===scenario)?.release_digest,
+  'applied projection did not use the exact installed Application selection')
+ report.transitions.push({index,scenario,durationMs:Date.now()-started,generation:applied.materialization.projectionGeneration,releaseDigest,phases})
  console.log(JSON.stringify({transition:index,scenario,durationMs:report.transitions.at(-1).durationMs}))
  if(typeof index==='number')assert.ok(report.transitions.at(-1).durationMs<30000,
   'a normal projection exceeded the interactive convergence budget')
@@ -285,6 +303,15 @@ try{
  const start=Date.now()
  await page.goto(`${client}/?zone=lo&webspace_id=${webspace}&scenario_id=web_desktop&view=home`,{waitUntil:'domcontentloaded',timeout:90000})
  await waitFor('web_desktop')
+ if(expectedCore){
+  report.core=await page.evaluate(async()=>{
+   const base=window.ng.getComponent(document.querySelector('ada-desktop')).pageActions.adaos.getBaseUrl()
+   const response=await fetch(base+'/api/ping')
+   const ping=await response.json()
+   return {base,commit:ping.runtime?.source?.commit,subnet:ping.subnet_id}
+  })
+  assert.deepEqual(report.core,{base:browserApi,commit:expectedCore,subnet},'Browser used a different Core')
+ }
  report.coldStartMs=Date.now()-start
  await checkFailedNavigationRestoresContent()
  for(let i=0;i<transitions;i++){
@@ -322,18 +349,41 @@ try{
  const rapid=await page.evaluate(async webspace=>{
   const app=window.ng.getComponent(document.querySelector('app-root'))
   const actions=window.ng.getComponent(document.querySelector('ada-desktop')).pageActions
+  const client=actions.adaos, send=client.sendEventsCommand
   const navigate=scenario=>actions.handle({type:'callHost',target:'desktop.scenario.set',
     params:{webspace_id:webspace,scenario_id:scenario,wait_for_rebuild:false}})
-  const previous=navigate('applications')
-  await new Promise(resolve=>setTimeout(resolve,20))
-  window.__expectedProjectionTransition={from:app.ydoc.getMaterializationSnapshot().currentScenario,to:'web_desktop'}
-  const latest=navigate('web_desktop')
-  return {oldResult:await previous,latestResult:await latest,target:'web_desktop'}
+  let markHeld, releasePrevious
+  let previousRejection = null
+  const previousHeld=new Promise(resolve=>{markHeld=resolve})
+  const dispatchPrevious=new Promise(resolve=>{releasePrevious=resolve})
+  client.sendEventsCommand=async function(target,body,...args){
+   if(target==='desktop.scenario.set'&&body.scenario_id==='applications'){
+    markHeld(true)
+    await dispatchPrevious
+    const receipt=await send.call(this,target,body,...args)
+    previousRejection=receipt?.error || receipt?.data?.error || null
+    return receipt
+   }
+   return send.call(this,target,body,...args)
+  }
+  try{
+   const previous=navigate('applications')
+   if(!await Promise.race([previousHeld,previous.then(()=>false)]))throw new Error('older navigation did not reach transport')
+   window.__expectedProjectionTransition={from:app.ydoc.getMaterializationSnapshot().currentScenario,to:'web_desktop'}
+   const latestResult=await navigate('web_desktop')
+   releasePrevious()
+   return {oldResult:await previous,latestResult,target:'web_desktop',delayedPrevious:true,previousRejection}
+  }finally{
+   releasePrevious()
+   client.sendEventsCommand=send
+  }
  },webspace)
+ report.rapidNavigation=rapid
  assert.equal(rapid.latestResult,true,'latest rapid navigation was rejected')
+ assert.equal(rapid.oldResult,false,'the browser accepted an obsolete navigation')
+ assert.match(String(rapid.previousRejection),/navigation_superseded/,'Core did not fence the earlier navigation at admission')
  await waitFor(rapid.target)
  await page.evaluate(()=>{window.__expectedProjectionTransition=null})
- report.rapidNavigation=rapid
  await checkPendingStateUrl()
  // Explicit provider disconnect/reconnect exercises production recovery without
  // restarting Core, touching another tab, or replaying a business operation.

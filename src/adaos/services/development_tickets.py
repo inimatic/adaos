@@ -1890,6 +1890,14 @@ def _autonomous_repair_budget(
 ) -> dict[str, Any]:
     if isinstance(requested, Mapping):
         budget = dict(requested)
+        if "max_billable_tokens" in budget or "max_total_tokens" in budget:
+            explicit = budget.get("max_billable_tokens", budget.get("max_total_tokens"))
+            if type(explicit) is not int or explicit <= 0:
+                raise ValueError("An explicit billable token limit must be a positive integer")
+            authorized = budget.get("authorized_billable_tokens", explicit)
+            if type(authorized) is not int or authorized <= 0:
+                raise ValueError("The authorized billable token limit must be a positive integer")
+            budget["authorized_billable_tokens"] = min(authorized, explicit)
         budget.setdefault("token_budget_metric", "fresh_plus_output")
         budget.setdefault("source", "development_ticket.requested")
         return budget
@@ -9930,11 +9938,11 @@ class DevelopmentTicketService:
         if receipt.get("root_event_id"):
             token_usage["root_event_id"] = receipt.get("root_event_id")
         work_status = "in_progress"
-        failed_automation = automation_status in {"failed", "cancelled", "errored", "error"}
+        failed_automation = automation_status in {"failed", "cancelled", "errored", "error", "expired"}
         if automation_status in {"completed"}:
             work_status = "resolved" if _automation_has_validation_evidence(automation) else "in_progress"
         elif failed_automation:
-            work_status = automation_status
+            work_status = "failed" if automation_status == "expired" else automation_status
         automation_ref = {
             "type": "builder_repair_task",
             "repair_id": _text(repair_id),

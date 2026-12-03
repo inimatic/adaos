@@ -1669,6 +1669,7 @@ class MemberLinkClient:
                 ) as ws:
                     hello = {
                         "t": "hello",
+                        "operation_exchange_version": 1,
                         "node_id": conf.node_id,
                         "subnet_id": conf.subnet_id,
                         "hostname": None,
@@ -1713,6 +1714,10 @@ class MemberLinkClient:
                             await ws.close(code=1011, reason=error[:120])
                         raise RuntimeError(error)
                     self._hub_node_id = str(ack.get("hub_node_id") or "").strip()
+                    operation_registry = None
+                    if self._hub_node_id and ack.get("operation_exchange_version") == 1:
+                        from adaos.services.operation_registry import OperationRegistry
+                        operation_registry = OperationRegistry.from_context(get_ctx())
                     if isinstance(ack.get("source_policy"), dict):
                         from adaos.services.source_policy import inherit_source_policy, SourcePolicyError
                         try:
@@ -1809,6 +1814,9 @@ class MemberLinkClient:
                                 continue
                             self._last_message_at = time.time()
                             t = msg.get("t")
+                            if t == "operations.exchange.ack" and operation_registry is not None:
+                                await asyncio.to_thread(operation_registry.acknowledge, self._hub_node_id, msg)
+                                continue
                             if t == "node.departure.ack":
                                 waiter = self._departure_waiter
                                 if msg.get("ok") and isinstance(msg.get("receipt"), dict):
@@ -1873,6 +1881,14 @@ class MemberLinkClient:
                     ping_t = asyncio.create_task(self._ping_loop(ws), name="subnet-link-ping")
                     status_t = asyncio.create_task(_status_loop(), name="subnet-link-status")
                     tasks = [sender_t, receiver_t, ping_t, status_t]
+                    if operation_registry is not None:
+                        async def exchange_operations():
+                            while True:
+                                payload = await asyncio.to_thread(operation_registry.request, self._hub_node_id)
+                                await self._send_ws_message(ws, payload, lane="operation_metadata")
+                                await asyncio.sleep(1 if payload["page"]["rows"] else 5)
+
+                        tasks.append(asyncio.create_task(exchange_operations(), name="subnet-operation-metadata"))
                     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for p in pending:
                         p.cancel()

@@ -117,12 +117,31 @@ def test_atomic_commit_checks_and_idempotent_journal() -> None:
     assert len(workflow_persistence.list_events("change:persistence:checks")) == 1
     outbox = workflow_persistence.claim_outbox()
     assert len(outbox) == 1
-    workflow_persistence.complete_outbox(outbox[0]["outbox_id"], delivered=False)
+    workflow_persistence.complete_outbox(outbox[0]["outbox_id"], attempt_count=outbox[0]["attempt_count"], delivered=False)
     retried = workflow_persistence.claim_outbox()
     assert retried[0]["attempt_count"] == 2
-    workflow_persistence.complete_outbox(retried[0]["outbox_id"], delivered=True)
+    workflow_persistence.complete_outbox(retried[0]["outbox_id"], attempt_count=retried[0]["attempt_count"], delivered=True)
     description = workflow_persistence.operator_describe("change:persistence:checks")
     assert description["outbox"] == {"delivered": 1}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_outbox_recovers_expired_claim_and_fences_old_ack(legacy):
+    decision = _decision("change:delivery", state="ready", command="plan_prototype_change")
+    workflow_persistence.commit_decision(decision, idempotency_key="delivery", permission_granted=True)
+    original, = workflow_persistence.claim_outbox()
+    assert workflow_persistence.claim_outbox() == []
+    with get_ctx().sql.connect() as con:
+        con.execute("UPDATE governed_workflow_outbox SET lease_until=? WHERE outbox_id=?",
+                    (None if legacy else 0, original["outbox_id"]))
+        con.commit()
+    recovered, = workflow_persistence.claim_outbox()
+    assert recovered == {**original, "attempt_count": original["attempt_count"] + 1}
+    with pytest.raises(workflow_persistence.WorkflowPersistenceError, match="claim"):
+        workflow_persistence.complete_outbox(original["outbox_id"], attempt_count=original["attempt_count"], delivered=True)
+    workflow_persistence.complete_outbox(recovered["outbox_id"], attempt_count=recovered["attempt_count"], delivered=True)
+    assert workflow_persistence.claim_outbox() == []
+    assert workflow_persistence.operator_describe("change:delivery")["outbox"] == {"delivered": 1}
 
 
 _ACTIVITY_CASES = [

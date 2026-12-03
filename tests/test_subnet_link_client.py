@@ -772,13 +772,22 @@ def test_member_link_client_skips_hub_follow_in_dev_environment(monkeypatch) -> 
     assert client._last_follow_result == {}
 
 
+def _admitted_member_for_update(monkeypatch):
+    from adaos.services import source_policy
+    conf = SimpleNamespace(core_update_enabled=True, role="member", subnet_id="subnet-1")
+    policy = {"schema": source_policy.SCHEMA, "authority": "hub", "hub_id": "subnet-1",
+              "confirmed": True, "branch": "rev2026", "revision": 1}
+    monkeypatch.setattr(mod, "get_ctx", lambda: SimpleNamespace(config=conf))
+    monkeypatch.setattr(source_policy, "load_node_runtime_state", lambda: {"source_policy": policy})
+
+
 def test_member_link_client_catches_up_after_hub_succeeded_status(monkeypatch) -> None:
     monkeypatch.setenv("SRC_BRANCH", "rev2026")
     client = mod.MemberLinkClient()
     calls: list[tuple[str, dict]] = []
     monkeypatch.delenv("ADAOS_MEMBER_FOLLOW_HUB_UPDATE", raising=False)
     monkeypatch.delenv("ENV_TYPE", raising=False)
-    monkeypatch.setattr(mod, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(core_update_enabled=True)))
+    _admitted_member_for_update(monkeypatch)
     monkeypatch.setattr(mod, "core_update_reactions_disabled_reason", lambda: None)
     monkeypatch.setattr(mod, "read_core_update_status", lambda: {"state": "succeeded", "target_version": "old1234"})
     monkeypatch.setattr(mod, "active_slot_manifest", lambda: {"target_version": "old1234", "git_short_commit": "old1234"})
@@ -846,7 +855,7 @@ def test_member_link_client_skips_hub_succeeded_status_when_already_current(monk
 
 def test_member_control_keeps_supervisor_read_timeout_pending(monkeypatch) -> None:
     monkeypatch.setenv("SRC_BRANCH", "rev2026")
-    monkeypatch.setattr(mod, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(core_update_enabled=True)))
+    _admitted_member_for_update(monkeypatch)
     from adaos.services import operator_controls
     monkeypatch.setattr(operator_controls, "read_controls", lambda: {"core_auto_update": True})
     class _FakeWebSocket:
@@ -895,7 +904,7 @@ def test_member_link_client_catchup_reads_target_from_hub_manifest(monkeypatch) 
     calls: list[tuple[str, dict]] = []
     monkeypatch.delenv("ADAOS_MEMBER_FOLLOW_HUB_UPDATE", raising=False)
     monkeypatch.delenv("ENV_TYPE", raising=False)
-    monkeypatch.setattr(mod, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(core_update_enabled=True)))
+    _admitted_member_for_update(monkeypatch)
     monkeypatch.setattr(mod, "core_update_reactions_disabled_reason", lambda: None)
     monkeypatch.setattr(mod, "read_core_update_status", lambda: {"state": "succeeded", "target_version": "old1234"})
     monkeypatch.setattr(mod, "active_slot_manifest", lambda: {"target_version": "old1234"})

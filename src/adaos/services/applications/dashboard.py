@@ -183,9 +183,10 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             row = append("public_beta", "public", "beta", installed_beta,
                          available_at=installed_beta.get("published_at"), source="installed_prerelease")
             row["distribution_status"] = "installed_only"
+    public_stable_position = None
     if public_stable:
-        append("public_stable", "public", "stable", public_stable,
-               available_at=public_stable.get("published_at") or receipt.get("published_at"), source="marketplace")
+        public_stable_position = append("public_stable", "public", "stable", public_stable,
+            available_at=public_stable.get("published_at") or receipt.get("published_at"), source="marketplace")
 
     if not publisher and application.get("visibility") == "link" and runtime.get("source") == "stable_installation":
         installed_stage = "beta" if selected_beta else "stable"
@@ -197,6 +198,15 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     publishable = bool(exact_stable.get("release_digest") == stable_digest and not exact_stable.get("publication_blocker"))
     for row in positions:
         digest = row.get("release_digest")
+        if (row["id"] == "private_alpha" and row["availability"] == "development"
+                and public_stable_position and public_stable_position["release_digest"]
+                and _newer_version(public_stable_position["version"], row["version"])):
+            row["development_notice"] = {
+                "code": "DevelopmentVersionBehindPublicStable",
+                "public_stable_version": public_stable_position["version"],
+                "public_stable_digest": public_stable_position["release_digest"],
+                "action": "builder",
+            }
         if (publisher and application.get("kind", "application") == "application" and application.get("revision")
                 and not (application.get("protection") or {}).get("system_application")
                 and row["id"] in {"private_beta", "private_stable"}):

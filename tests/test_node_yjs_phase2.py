@@ -448,6 +448,26 @@ def test_node_yjs_switch_scenario_endpoint_preserves_implicit_set_home(monkeypat
     assert result["set_home"] is None
 
 
+@pytest.mark.parametrize("go_home", [False, True])
+def test_http_navigation_reports_an_earlier_intent_as_superseded(monkeypatch, go_home) -> None:
+    from uuid import uuid4
+
+    from adaos.services.yjs.projection_convergence import claim_navigation
+
+    webspace = "phase2-ordered-navigation"
+    stream = f"nav:browser:{uuid4().hex}"
+    assert claim_navigation(webspace, f"{stream}:2")
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    request_id = f"{stream}:1"
+    payload = node_api_module.WebspaceYjsActionRequest(scenario_id="applications", navigation_id=request_id)
+    if go_home:
+        result = asyncio.run(node_api_module.node_yjs_go_home(webspace, payload))
+    else:
+        result = asyncio.run(node_api_module.node_yjs_switch_scenario(webspace, payload, _fake_request()))
+    assert result == {"ok": False, "accepted": False, "webspace_id": webspace,
+                      "request_id": request_id, "error": "navigation_superseded"}
+
+
 def test_node_yjs_switch_scenario_endpoint_can_wait_for_rebuild(monkeypatch) -> None:
     captured: list[tuple[str, str, bool | None, bool, str | None]] = []
 
@@ -730,11 +750,12 @@ def test_builder_materialization_unavailable_revision_is_conflict_not_server_err
 
 
 def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
-    captured: list[str] = []
+    captured: list[tuple[str, bool, str | None, str | None]] = []
     published: list[tuple[str, str, str | None]] = []
 
-    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool = True) -> dict[str, object]:
-        captured.append((webspace_id, wait_for_rebuild))
+    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool,
+                            request_id: str | None, request_source: str | None) -> dict[str, object]:
+        captured.append((webspace_id, wait_for_rebuild, request_id, request_source))
         return {"ok": True, "accepted": True, "webspace_id": webspace_id, "scenario_id": "prompt_engineer_scenario"}
 
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
@@ -760,7 +781,7 @@ def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
 
     result = asyncio.run(node_api_module.node_yjs_go_home("phase2-home"))
 
-    assert captured == [("phase2-home", False)]
+    assert captured == [("phase2-home", False, None, "api.node.yjs.go_home")]
     assert result["scenario_id"] == "prompt_engineer_scenario"
     assert "runtime" not in result
     assert "rebuild" not in result
@@ -768,10 +789,12 @@ def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
 
 
 def test_node_yjs_go_home_endpoint_can_wait_for_rebuild(monkeypatch) -> None:
-    captured: list[tuple[str, bool]] = []
+    captured: list[tuple[str, bool, str | None, str | None]] = []
+    navigation_id = f"nav:browser:{'a' * 32}:3"
 
-    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool = True) -> dict[str, object]:
-        captured.append((webspace_id, wait_for_rebuild))
+    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool,
+                            request_id: str | None, request_source: str | None) -> dict[str, object]:
+        captured.append((webspace_id, wait_for_rebuild, request_id, request_source))
         return {"ok": True, "accepted": True, "webspace_id": webspace_id, "scenario_id": "web_desktop"}
 
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
@@ -793,11 +816,11 @@ def test_node_yjs_go_home_endpoint_can_wait_for_rebuild(monkeypatch) -> None:
     result = asyncio.run(
         node_api_module.node_yjs_go_home(
             "phase2-home",
-            node_api_module.WebspaceYjsActionRequest(wait_for_rebuild=True),
+            node_api_module.WebspaceYjsActionRequest(wait_for_rebuild=True, navigation_id=navigation_id),
         )
     )
 
-    assert captured == [("phase2-home", False)]
+    assert captured == [("phase2-home", False, navigation_id, "api.node.yjs.go_home")]
     assert result["scenario_id"] == "web_desktop"
     assert result["guards"]["wait_for_rebuild"] == {
         "requested": True,

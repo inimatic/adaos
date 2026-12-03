@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import logging
 
 from adaos.services.mutation_lock import MutationLockTimeout
+from adaos.services.runtime_lifecycle import admit_runtime_work, is_draining
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.root.client import RootHttpError
 from .lifecycle_operations import ApplicationLifecycleOperations, PLAN_SCHEMA
@@ -73,6 +74,8 @@ def finalization_failure(error: Exception) -> dict:
 
 
 def reconcile_finalizations(owner, *, limit: int = 2, now: datetime | None = None) -> list[dict]:
+    if is_draining():
+        return []
     operations = ApplicationLifecycleOperations(owner)
     from .publication_followup import reconcile_test_followups
 
@@ -107,9 +110,12 @@ def reconcile_finalizations(owner, *, limit: int = 2, now: datetime | None = Non
                 if len(results) >= budget:
                     break
                 continue
-            result = operations.apply(op.operation_id, plan_digest=op.plan_digest,
-                actor_ref=op.actor_ref, subnet_ref=op.subnet_ref,
-                capability='applications.publish', recover=True)
+            with admit_runtime_work("applications.finalization", op.operation_id) as admitted:
+                if not admitted:
+                    continue
+                result = operations.apply(op.operation_id, plan_digest=op.plan_digest,
+                    actor_ref=op.actor_ref, subnet_ref=op.subnet_ref,
+                    capability='applications.publish', recover=True)
             results.append({'operation_id': op.operation_id, 'status': result['status']})
         except MutationLockTimeout:
             continue  # The foreground or another Core slot still owns this intent.

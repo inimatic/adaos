@@ -20,13 +20,20 @@ def registry_metadata_checkout(owner, publication, candidate_id: str, *, remote:
     Canonical Workspace sources belong to Stable. Only semantic registry paths
     may be committed; component, project and runtime registry files stay unchanged.
     """
-    from adaos.services.artifact_pipeline.candidates import assert_promotable
+    from adaos.services.artifact_pipeline.candidates import GENESIS_RELEASE_DIGEST, assert_promotable
     from adaos.services.storage_hygiene import managed_storage_run
 
     candidate = publication.candidate_store.load(candidate_id)
     plan = publication.get_candidate_release(candidate_id)
     stable = publication.current_stable(plan.release.project_id)
-    assert_promotable(candidate, plan.release, stable.release if stable else None)
+    baseline = stable.release if stable else None
+    if baseline and baseline.release_digest == candidate.release_digest:
+        # Builder may already have published this exact Project release. Validate
+        # its original ancestry while preparing the separate Application catalog.
+        baseline = None
+        if candidate.base_release_digest != GENESIS_RELEASE_DIGEST:
+            baseline = publication.remote.get_release(candidate.project_id, candidate.base_release_digest).release
+    assert_promotable(candidate, plan.release, baseline)
     # Core-owned source admission follows an exact healthy Candidate, retains
     # failure evidence, and reserves bounded clone space above the 8 GiB floor.
     if shutil.disk_usage(publication.state_root).free < 9 * 1024 ** 3:

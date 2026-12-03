@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,42 @@ from test_application_service import _application, _release
 from adaos.services.root.service import RootDeveloperService, RootServiceError
 from test_application_lifecycle_operations import operations
 from test_native_trial_runtime import activation_record, native_paths
+
+
+@pytest.mark.parametrize("shared_stable", ["base", "candidate", "genesis_candidate", "unrelated"])
+def test_catalog_checkout_checks_original_base_when_candidate_is_already_project_stable(tmp_path, monkeypatch, shared_stable):
+    from test_application_distribution import _accepted_candidate, _service
+    from adaos.services.artifact_pipeline.candidates import CandidateError
+    from adaos.services.artifact_pipeline import registry_checkout
+
+    _, candidates, releases, packages, remote, admission = _service(tmp_path)
+
+    def make(version, base=None):
+        return _accepted_candidate(tmp_path, version=version, base=base, candidates=candidates,
+                                   releases=releases, packages=packages, admission=admission)
+
+    original, base = make("1.0.0")
+    candidate, plan = (original, base) if shared_stable == "genesis_candidate" else make("1.1.0", base)
+    _, unrelated = make("1.2.0", base)
+    remote.repository.put_release(base)
+    current = {"base": base, "candidate": plan, "genesis_candidate": plan, "unrelated": unrelated}[shared_stable]
+    publication = SimpleNamespace(candidate_store=candidates, state_root=tmp_path, workspace_root=tmp_path,
+                                  get_candidate_release=lambda _: plan, current_stable=lambda _: current, remote=remote)
+    git = SimpleNamespace(
+        remote_url=lambda *_: "test-registry",
+        ensure_repo=lambda target, *_args, **_kwargs: Path(target).mkdir(parents=True),
+        sparse_add=lambda *_: None,
+    )
+    monkeypatch.setattr(registry_checkout.shutil, "disk_usage", lambda _: SimpleNamespace(free=12 * 1024**3))
+    checkout = registry_checkout.registry_metadata_checkout(
+        SimpleNamespace(git=git), publication, candidate.candidate_id, remote="origin", branch="main"
+    )
+    if shared_stable == "unrelated":
+        with pytest.raises(CandidateError, match="base_release_moved"), checkout:
+            pytest.fail("A different Stable release cannot be used as the Candidate base")
+    else:
+        with checkout as target:
+            assert target.is_dir()
 
 
 @pytest.mark.parametrize('admitted', [True, False])

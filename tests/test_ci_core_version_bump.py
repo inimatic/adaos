@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
@@ -49,19 +50,65 @@ def test_static_qualification_preserves_required_pr_status_without_push_duplicat
 
 
 def test_node_delivery_waits_for_all_main_qualification_jobs() -> None:
-    data = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    job = data["jobs"]["deliver-nodes"]
-    assert set(job["needs"]) == {"quick_tests", "skills_tests", "builder_contracts"}
-    assert "github.event_name == 'push'" in job["if"]
-    assert "github.ref == 'refs/heads/main'" in job["if"]
+    producer = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    delivery = yaml.safe_load((ROOT / ".github/workflows/core-delivery.yml").read_text(encoding="utf-8"))
+    assert "deliver-nodes" not in producer["jobs"]
+    assert delivery["on"] == {"workflow_run": {
+        "workflows": [producer["name"]], "branches": ["main", "dev2027"], "types": ["completed"],
+    }}
+    job = delivery["jobs"]["deliver-nodes"]
+    assert "workflow_run.event == 'push'" in job["if"]
+    assert "workflow_run.conclusion == 'success'" in job["if"]
+    assert "workflow_run.head_repository.full_name == github.repository" in job["if"]
+    assert "workflow_run.path == '.github/workflows/ci.yml'" in job["if"]
+    assert delivery["permissions"] == {"contents": "read", "actions": "read"}
     transport = next(step for step in job["steps"] if "root-delivery@" in step.get("uses", ""))
-    assert transport["with"]["revision"] == "${{ github.sha }}"
+    assert transport["if"] == "steps.admission.outputs.qualified == 'true'"
+    for key, field in {"revision": "head_sha", "source-branch": "head_branch", "run-id": "id", "run-attempt": "run_attempt"}.items():
+        assert transport["with"][key] == "${{ github.event.workflow_run." + field + " }}"
     assert transport["with"]["kind"] == "core"
-    assert transport["with"]["source-branch"] == "${{ github.ref_name }}"
-    assert "github.event_name != 'pull_request'" not in data["jobs"]["builder_contracts"]["if"]
+    assert "github.event_name != 'pull_request'" not in producer["jobs"]["builder_contracts"]["if"]
     assert "ROOT_CI_DELIVERY_TARGETS_JSON" in transport["with"]["targets"]
-    assert "root-delivery@" in transport["uses"]
-    assert data["concurrency"]["cancel-in-progress"] == "${{ github.ref != 'refs/heads/main' }}"
+    assert producer["concurrency"]["cancel-in-progress"] == "${{ github.ref != 'refs/heads/main' }}"
+
+
+@pytest.mark.parametrize(("observations", "current", "expected"), [
+    (["success"], True, "qualified"),
+    ([None, "success"], True, "qualified"),
+    (["skipped"], True, "failed"),
+    ([None], True, "failed"),
+    (["success"], False, "superseded"),
+])
+def test_core_delivery_requires_visible_job_receipts(observations, current, expected) -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for the GitHub Actions script")
+    workflows = ROOT / ".github/workflows"
+    producer = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))
+    delivery = yaml.safe_load((workflows / "core-delivery.yml").read_text(encoding="utf-8"))
+    script = next(step["with"]["script"] for step in delivery["jobs"]["deliver-nodes"]["steps"] if step.get("id") == "admission")
+    names = [producer["jobs"][key]["name"] for key in ("quick_tests", "skills_tests", "builder_contracts", "record-qualification")]
+    harness = """
+        const [script, observations, head, names] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+        const run = {id: 42, head_branch: 'dev2027', head_sha: 'tested'};
+        const github = {rest: {actions: {listJobsForWorkflowRun() {}}, git: {getRef: async ({ref}) => {
+          if (ref !== 'heads/dev2027') throw Error('wrong branch');
+          return {data: {object: {sha: head}}};
+        }}}, paginate: async (_, {run_id}) => {
+          if (run_id !== 42) throw Error('wrong qualification');
+          const observed = observations.length > 1 ? observations.shift() : observations[0];
+          return names.map((name, i) => ({name, conclusion: i === 0 ? observed : 'success'}));
+        }};
+        const core = {setOutput: (key, value) => console.log(value === 'true' ? key : 'denied'),
+                      setFailed: () => console.log('failed'), info: () => console.log('superseded')};
+        const AsyncFunction = (async function(){}).constructor;
+        new AsyncFunction('github','context','core','setTimeout', script)(
+          github, {payload: {workflow_run: run}, repo: {}}, core, callback => callback()
+        ).catch(error => {console.error(error); process.exitCode = 1;});
+    """
+    result = subprocess.run([node, "-e", harness], check=True, capture_output=True, text=True,
+                            input=json.dumps([script, observations, "tested" if current else "newer", names]))
+    assert result.stdout.strip() == expected
 
 
 def test_standalone_version_bump_workflow_is_not_registered_separately() -> None:

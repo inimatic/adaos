@@ -56,6 +56,8 @@ from adaos.services.skill_factory_worker import (
     preservable_blocking_feedback_message,
     recovered_terminal_outcome_message,
     requalified_feedback_message,
+    retained_test_timeout_seconds,
+    retained_validation_expiry,
 )
 
 
@@ -4023,18 +4025,29 @@ class BuilderAutomationService:
             session["updated_at"] = _now_iso()
             self._save_session(session)
 
-        self._workflow().transition(
-            kind,
-            project_id,
-            "automation_failed",
-            actor="builder.automation",
-            reason="the governed Core capability is available; supersede the blocked attempt",
-            metadata={
-                "task_id": session.get("current_task_id"),
-                "change_id": session.get("change_id"),
-                "error": "waiting_for_core_resolved",
-            },
+        workflow = self._workflow()
+        state = workflow.lifecycle_state(kind, project_id)
+        prior = state.get("automation") or {}
+        task_id = session.get("current_task_id")
+        # A recovered escalation can replace a failure that the workflow
+        # already recorded. Advance that exact failed task only once.
+        already_failed = bool(
+            task_id and state.get("active_phase") == "automation"
+            and prior.get("status") == "failed" and prior.get("head_task_id") == task_id
         )
+        if not already_failed:
+            workflow.transition(
+                kind,
+                project_id,
+                "automation_failed",
+                actor="builder.automation",
+                reason="the governed Core capability is available; supersede the blocked attempt",
+                metadata={
+                    "task_id": task_id,
+                    "change_id": session.get("change_id"),
+                    "error": "waiting_for_core_resolved",
+                },
+            )
         result = self.submit_turn(
             text=brief,
             object_type=kind,
@@ -5281,15 +5294,19 @@ class BuilderAutomationService:
             and int(source_task.get("attempts") or 0) > 0
             and source_cancelled_at
         )
+        run_root = Path(self.runs_root) / _safe_token(selected_task_id)
+        expired_at = retained_validation_expiry(run_root, source_task) if explicitly_selected else None
         record(
             "source_task_replayable",
-            source_failed or explicitly_cancelled,
+            bool(source_failed or explicitly_cancelled or expired_at),
             (
                 "source task is a failed immutable candidate"
                 if source_failed
                 else "explicitly selected cancelled task has a retained candidate"
                 if explicitly_cancelled
-                else "source task is neither failed nor an explicitly selected retained cancellation"
+                else "expired executor retained a candidate at a test timeout"
+                if expired_at
+                else "source task has no replayable terminal outcome"
             ),
         )
         failures = [
@@ -5309,17 +5326,18 @@ class BuilderAutomationService:
         )
         record(
             "source_stop_identity",
-            bool(failure_id or cancellation_identity),
+            bool(failure_id or cancellation_identity or expired_at),
             (
                 "source failure identity is present"
                 if failure_id
                 else "source cancellation identity is present"
                 if cancellation_identity
+                else "source expiration time is present"
+                if expired_at
                 else "source task has no durable stop identity"
             ),
         )
 
-        run_root = Path(self.runs_root) / _safe_token(selected_task_id)
         manifest_scope_feedback = manifest_scope_blocking_feedback_message(
             run_root, source_failure
         )
@@ -5329,12 +5347,14 @@ class BuilderAutomationService:
         validation_stopped = source_failed and _retained_validation_boundary(run_root, source_failure)
         record(
             "blocking_feedback",
-            bool(blocking_feedback) or explicitly_cancelled or validation_stopped,
+            bool(blocking_feedback or explicitly_cancelled or validation_stopped or expired_at),
             (
                 "structured blocking development feedback is preserved"
                 if blocking_feedback
                 else "explicit cancellation will be replayed only through full no-model validation"
                 if explicitly_cancelled
+                else "the expired candidate requires full no-model validation"
+                if expired_at
                 else "executor retained the candidate at deterministic validation; all checks must run again"
                 if validation_stopped
                 else "source task has no preserved structured blocking development feedback"
@@ -5641,6 +5661,8 @@ class BuilderAutomationService:
                 "source_snapshot_digest": source_snapshot.get("digest"),
                 "continuation_contract": current_contract,
             }
+            if expired_at:
+                checkpoint_seed["source_expired_at"] = expired_at
             preflight_digest = "sha256:" + hashlib.sha256(
                 json.dumps(
                     checkpoint_seed,
@@ -5661,6 +5683,8 @@ class BuilderAutomationService:
                 "reason": (
                     "operator_cancelled_revalidation"
                     if explicitly_cancelled
+                    else "expired_validation_timeout"
+                    if expired_at
                     else "deterministic_validation_failure"
                     if validation_stopped
                     else "manifest_scope_requalified_after_guard"
@@ -5675,6 +5699,8 @@ class BuilderAutomationService:
                 "continuation_contract": current_contract,
                 "created_at": _now_iso(),
             }
+            if expired_at:
+                checkpoint["source_expired_at"] = expired_at
             if manifest_scope_feedback:
                 checkpoint["allow_large_manifest_rewrite"] = True
         from adaos.services.builder.retained_work import plan_increment
@@ -5822,8 +5848,8 @@ class BuilderAutomationService:
     ) -> dict[str, Any]:
         """Validate retained source, optionally applying exact guarded edits."""
 
+        from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
         if validation_timeout_seconds is not None:
-            from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
             if (type(validation_timeout_seconds) is not int
                     or not 1 <= validation_timeout_seconds <= MAX_PRESERVED_PYTEST_WALL_SECONDS):
                 raise ValueError("validation timeout is outside platform bounds")
@@ -5849,8 +5875,12 @@ class BuilderAutomationService:
             # gates; a no-model successor must not silently lose UI authority.
             session = self.get_session(object_type, object_id) or {}
             checkpoint = dict(admission.get("checkpoint") or {})
+            wall = int((session.get("execution_budget") or {}).get("max_wall_seconds") or 0)
+            if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
+                prior = retained_test_timeout_seconds(Path(self.runs_root) / _safe_token(checkpoint["source_task_id"]))
+                if prior:
+                    validation_timeout_seconds = min(prior * 2, wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
             if validation_timeout_seconds is not None:
-                wall = int((session.get("execution_budget") or {}).get("max_wall_seconds") or 0)
                 if not wall or validation_timeout_seconds > wall:
                     raise ValueError("validation timeout exceeds execution authority")
                 checkpoint["validation_budget"] = {
@@ -6153,6 +6183,8 @@ class BuilderAutomationService:
                 and str(previous_failure.get("stage") or "").strip()
                 == "development_feedback"
                 and not _brief_deterministic_strategy(instruction)
+                and not (instruction == session.get("implementation_brief")
+                         and _brief_is_bounded_dev_ticket_repair(instruction))
                 and self._task_matches_current_prototype_acceptance(
                     session,
                     str(session.get("current_task_id") or ""),
@@ -6980,15 +7012,24 @@ class BuilderAutomationService:
                     }
                 )
                 return recovered
-            if (observed.get("status") == "failed" and execution_budget is None and agent_profile is None
-                    and _retained_validation_boundary(
-                        Path(self.runs_root) / _safe_token(str(observed.get("current_task_id") or "")),
-                        observed_failure)):
+            task_id = str(observed.get("current_task_id") or "").strip()
+            validate_retained = False
+            if task_id and observed.get("status") in {"failed", "expired"} and execution_budget is None and agent_profile is None:
+                run_root = Path(self.runs_root) / _safe_token(task_id)
+                if observed["status"] == "expired":
+                    try:
+                        source_task = self.factory.read_task(task_id)
+                    except KeyError:
+                        source_task = {}
+                    validate_retained = bool(retained_validation_expiry(run_root, source_task))
+                else:
+                    validate_retained = _retained_validation_boundary(run_root, observed_failure)
+            if validate_retained:
                 # The mutation already ran. An ordinary retry must validate its
                 # exact retained result, rather than apply the old patch twice.
                 recovered = self.validate_preserved_candidate(
                     object_type=kind, object_id=project_id,
-                    source_task_id=str(observed["current_task_id"]))
+                    source_task_id=task_id)
                 recovered.update(retried_unchanged_request=True, model_started=False)
                 return recovered
         with _LOCK:
@@ -7633,17 +7674,29 @@ class BuilderAutomationService:
         ]
         for receipt in reversed(receipts):
             receipt_mode = str(receipt.get("mode") or "").strip()
+            admitted_contract = receipt.get("continuation_contract")
+            sdk_changed = admitted_contract != continuation_contract
             if (
                 receipt_mode
                 not in {
                     "resume_preserved_candidate",
                     "validate_preserved_candidate",
                 }
-                or receipt.get("continuation_contract") != continuation_contract
+                or not isinstance(admitted_contract, Mapping)
+                or (
+                    sdk_changed and (
+                        receipt_mode != "resume_preserved_candidate"
+                        or not admitted_contract.get("sdk_contract_digest")
+                        or {**admitted_contract, "sdk_contract_digest": continuation_contract["sdk_contract_digest"]}
+                        != continuation_contract
+                    )
+                )
             ):
                 continue
             resumed_task_id = str(receipt.get("resumed_by_task_id") or "").strip()
             if resumed_task_id not in history:
+                continue
+            if sdk_changed and resumed_task_id != current_task_id:
                 continue
             resumed_index = history.index(resumed_task_id)
             if resumed_index > current_index:
@@ -7664,6 +7717,31 @@ class BuilderAutomationService:
                     descendants_admitted = False
                     break
                 run_root = Path(self.runs_root) / _safe_token(descendant_id)
+                status = str(descendant.get("status") or "").strip()
+                # Only a completed, unchanged capability request can resume
+                # against the new SDK that supplies that capability.
+                if sdk_changed and status != "completed":
+                    descendants_admitted = False
+                    break
+                if status == "completed":
+                    result = descendant.get("result") or {}
+                    if not (
+                        isinstance(result, Mapping)
+                        and result.get("no_source_change") is True
+                        and result.get("changed_paths") == []
+                        and isinstance(result.get("provenance"), Mapping)
+                        and result["provenance"].get("execution_strategy") == "core_capability_escalation"
+                        and result.get("development_escalations")
+                        and receipt_mode == "resume_preserved_candidate"
+                        and _restored_candidate_matches_checkpoint(
+                            source_run_root=source_run_root,
+                            materialized_run_root=run_root,
+                            checkpoint=receipt,
+                        )
+                    ):
+                        descendants_admitted = False
+                        break
+                    continue
                 if not _preserved_candidate_is_clean(run_root) and not (
                     receipt_mode == "resume_preserved_candidate"
                     and _restored_candidate_matches_checkpoint(
@@ -7674,7 +7752,6 @@ class BuilderAutomationService:
                 ):
                     descendants_admitted = False
                     break
-                status = str(descendant.get("status") or "").strip()
                 if status == "cancelled":
                     if not (
                         descendant.get("cancellation_requested") is True
@@ -7825,6 +7902,7 @@ class BuilderAutomationService:
                     or reason == "manifest_scope_requalified_after_guard"
                 ),
                 "recovered_through_task_ids": descendant_ids,
+                "continuation_contract": continuation_contract,
                 "created_at": _now_iso(),
             }
         return None
@@ -8549,6 +8627,12 @@ class BuilderAutomationService:
             current_status = str(current.get("status") or "")
             task_id = str(current.get("current_task_id") or "").strip()
             task_status = str(task.get("status") or "")
+            if current_status == "waiting_for_core" and task_status == "completed":
+                current = self.refresh_session(current)
+                return {
+                    "ok": True, "status": current["status"], "recovered": False,
+                    "model_started": False, "session": current,
+                }
             pending_transition = str(
                 current.get("pending_workflow_transition") or ""
             ).strip()
@@ -8749,6 +8833,9 @@ class BuilderAutomationService:
                 )
                 recovered_result = worker.recover_validated_run(task_id)
                 current = self.refresh_session(current)
+                if current.get("status") == "waiting_for_core":
+                    return {"ok": True, "status": "waiting_for_core", "recovered": True,
+                            "model_started": False, "worker": recovered_result, "session": current}
                 if str(current.get("status") or "") != "completed" or not isinstance(
                     current.get("last_result"), Mapping
                 ):
@@ -9857,7 +9944,8 @@ class BuilderAutomationService:
             identity = (cached or {}).get('session') or {}
             if (identity.get('object_type') == str(object_type)
                     and identity.get('object_id') == str(object_id)
-                    and isinstance((cached or {}).get('automation'), Mapping)):
+                    and isinstance((cached or {}).get('automation'), Mapping)
+                    and 'model_activity' in cached['automation']):
                 return dict(cached)
         session = (
             self.get_session(str(object_type), str(object_id))
@@ -10028,6 +10116,7 @@ class BuilderAutomationService:
             "stage": "automation",
             "status": "idle",
             "phase": "idle",
+            "model_activity": None,
             "busy": False,
             "terminal": False,
             "can_submit": False,
@@ -10038,6 +10127,51 @@ class BuilderAutomationService:
             "steps": BuilderAutomationService._step_projection("idle"),
             "created_at": None,
             "updated_at": None,
+        }
+
+    @staticmethod
+    def _model_activity(
+        session_id: str | None,
+        task_id: str,
+        task: Mapping[str, Any],
+        result: Mapping[str, Any],
+        result_task_id: str,
+    ) -> dict[str, Any]:
+        """Only evidence owned by this invocation can settle a model activity."""
+        state = "unobserved"
+        origin = {}
+        evidence = None
+        if task_id and task.get("task_id") == task_id:
+            request = task.get("realize_request") or {}
+            links = request.get("links") or {}
+            if links.get("automation_session_id") == session_id:
+                scope = links.get("reply_scope") or links
+                origin = {key: scope[key] for key in ("webspace_id", "conversation_id", "topic_id")
+                          if isinstance(scope.get(key), str) and scope[key]}
+            if task.get("status") == "queued":
+                state = "queued"
+            elif task.get("status") == "assigned":
+                state = "awaiting_result"
+            history = task.get("failure_history") or []
+            failure = history[-1] if history and isinstance(history[-1], Mapping) else {}
+            classification = (failure.get("details") or {}).get("classification") or {}
+            if (classification.get("model_outcome") == "unconfirmed" or (
+                    failure.get("stage") == "model_execution"
+                    and failure.get("message") == "Worker supervisor stopped before Codex turn completed")):
+                state, evidence = "reconciliation_required", "worker_interruption"
+        if task_id and result_task_id == task_id and result.get("status") == "completed":
+            provenance = result.get("provenance") or {}
+            if provenance.get("model_outcome") == "completed" or provenance.get("execution_strategy") in {
+                "codex", "codex_continuation"
+            }:
+                state, evidence = "result_recorded", "task_result"
+        return {
+            "session_id": session_id,
+            "task_id": task_id or None,
+            "status": state,
+            "evidence": evidence,
+            "reply_scope": origin,
+            "next_action": "get_diagnostics" if state == "reconciliation_required" else None,
         }
 
     @staticmethod
@@ -10141,6 +10275,9 @@ class BuilderAutomationService:
             "session_id": str(session.get("session_id") or "") or None,
             "status": "awaiting_input" if awaiting_input else status,
             "run_status": status,
+            "model_activity": BuilderAutomationService._model_activity(
+                session.get("session_id"), current_task_id, task, result, result_task_id
+            ),
             "run_terminal": status in _TERMINAL_STATUSES,
             "waiting_for_input": awaiting_input,
             "clarification": copy.deepcopy(clarification),
@@ -11716,6 +11853,9 @@ class BuilderAutomationService:
         ):
             return None
         run_dir = Path(self.runs_root) / _safe_token(task_id)
+        if not (run_dir / "input" / "assignment.json").is_file():
+            # A queued or recently claimed task can legitimately have no local run yet.
+            return None
         journal_completed = LocalSkillFactoryWorker._codex_journal_completed(
             run_dir / "output" / "codex-live.jsonl"
         )
@@ -12614,6 +12754,8 @@ class BuilderAutomationService:
                     if isinstance(session.get("links"), Mapping)
                     else {}
                 ),
+                "reply_scope": {key: session[key] for key in ("webspace_id", "conversation_id", "topic_id")
+                                if isinstance(session.get(key), str) and session[key]},
             },
             "snapshot_context": {
                 "schema": "adaos.skill_factory.task_context.v1",
@@ -16126,66 +16268,23 @@ class BuilderAutomationService:
             },
         }
         if object_type == "scenario":
-            from adaos.services.applications.cbs import ApplicationCBSService
-            from adaos.services.applications.cbs_admission import (
-                NativeApplicationCBSAdmissionService,
-            )
-            from adaos.services.artifact_pipeline.channels import ReleaseRepository
-            from adaos.services.artifact_pipeline.packages import (
-                ContentAddressedPackageStore,
-            )
+            from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
 
-            application_ref = f"scenario:{object_id}"
-            cbs_service = ApplicationCBSService(self.state_dir)
-            compilation = cbs_service.inspect(application_ref)
-            if compilation is not None:
-                release_digest = str(
-                    receipt["trial"].get("release_digest") or ""
-                ).strip()
-                if not release_digest:
-                    raise RuntimeError(
-                        "Builder Trial has no exact release digest for CBS admission"
-                    )
-                artifact_root = self.state_dir / "artifact_pipeline"
-                release_plan = ReleaseRepository(
-                    artifact_root / "release-cache"
-                ).get_release(object_id, release_digest)
-                admission = NativeApplicationCBSAdmissionService(
-                    self.state_dir
-                ).admit(
-                    application_ref=application_ref,
-                    compilation=compilation,
-                    release_plan=release_plan,
-                    package_store=ContentAddressedPackageStore(
-                        artifact_root / "packages"
-                    ),
-                    workspace_ref=f"trial:{candidate_id}",
-                    evidence_context={
-                        "candidate_id": candidate_id,
-                        "task_id": str(session.get("current_task_id") or "").strip(),
-                        "source": "builder.aprobation_trial",
-                    },
-                )
+            admission = NativeApplicationCBSAdmissionService(self.state_dir).admit_builder_trial(
+                workflow=workflow, object_id=object_id,
+                project_id=str(release.get("project_id") or candidate.get("project_id") or object_id),
+                candidate_id=candidate_id, release_digest=str(receipt["trial"].get("release_digest") or ""),
+                task_id=str(session.get("current_task_id") or ""), source="builder.aprobation_trial",
+            )
+            if admission is not None:
                 receipt["cbs_admission"] = {
-                    "status": admission["status"],
-                    "admission_digest": admission["admission_digest"],
+                    "status": admission["status"], "admission_digest": admission["admission_digest"],
                     "compilation_digest": admission["compilation_digest"],
                     "project_release_digest": admission["project_release_digest"],
                     "requirements_total": admission["requirements_total"],
                     "requirements_resolved": admission["requirements_resolved"],
-                    "plan_digests": [
-                        item["plan_digest"] for item in admission["plans"]
-                    ],
+                    "plan_digests": [item["plan_digest"] for item in admission["plans"]],
                 }
-                if admission["status"] != "admitted":
-                    unresolved = ", ".join(
-                        str(item.get("requirement_ref") or "unknown")
-                        for item in admission.get("unresolved") or []
-                    )
-                    raise RuntimeError(
-                        "Builder Trial CBS production admission is unresolved: "
-                        + (unresolved or "unknown requirement")
-                    )
         if not record_update:
             return receipt
         component_update = self._record_component_update(session, receipt)
@@ -17236,6 +17335,22 @@ class BuilderAutomationService:
             for ticket_id in ticket_ids
             for linked_task_id in expected_task_ids
         }
+        # Recovery can replace a task's original failure with a completed Core
+        # escalation under the same ID. The old sync receipt covers the failure.
+        task = current.get("task") or {}
+        result = task.get("result") if isinstance(task, Mapping) else None
+        previous_sync = current.get("development_ticket_sync") or {}
+        previous_results = {
+            item.get("ticket_id"): item for item in previous_sync.get("tickets") or []
+            if isinstance(item, Mapping) and previous_sync.get("task_id") == task_id
+        }
+        if (
+            isinstance(result, Mapping) and task.get("status") == "completed"
+            and result.get("development_escalations")
+        ):
+            for ticket_id in ticket_ids:
+                if not previous_results.get(ticket_id, {}).get("core_ticket_ids"):
+                    synced_refs.discard(f"{ticket_id}:{task_id}")
         if expected_refs and expected_refs.issubset(synced_refs):
             return current
         try:
@@ -17299,6 +17414,9 @@ class BuilderAutomationService:
                 current["development_ticket_synced_at"] = now
                 ticket_results: list[dict[str, Any]] = []
                 for ticket_id in ticket_ids:
+                    if ticket_id not in latest_by_ticket and ticket_id in previous_results:
+                        ticket_results.append(dict(previous_results[ticket_id]))
+                        continue
                     latest_sync = latest_by_ticket.get(ticket_id) or {}
                     synced_ticket = (
                         latest_sync.get("ticket")
@@ -17328,6 +17446,7 @@ class BuilderAutomationService:
                     )
                 current["development_ticket_sync"] = {
                     "ticket_id": ticket_ids[0],
+                    "task_id": task_id,
                     "ticket_ids": ticket_ids,
                     "repair_id": repair_id,
                     "resolved": bool(ticket_results)

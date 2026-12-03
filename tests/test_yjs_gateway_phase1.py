@@ -4183,12 +4183,14 @@ def test_process_events_command_runs_go_home_before_ack(monkeypatch) -> None:
 
     published: list[tuple[str, dict[str, object] | None]] = []
     responses: list[dict[str, object]] = []
-    captured: list[tuple[str, bool]] = []
+    captured: list[tuple[str, bool, str | None, str | None]] = []
+    navigation_id = f"nav:browser:{'a' * 32}:3"
 
     monkeypatch.setattr(gateway_module, "_make_publish_bus", lambda *args, **kwargs: (lambda topic, extra=None: published.append((topic, extra))))
 
-    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool = True) -> dict[str, object]:
-        captured.append((webspace_id, wait_for_rebuild))
+    async def _fake_go_home(webspace_id: str, *, wait_for_rebuild: bool,
+                            request_id: str | None, request_source: str | None) -> dict[str, object]:
+        captured.append((webspace_id, wait_for_rebuild, request_id, request_source))
         return {
             "ok": True,
             "accepted": True,
@@ -4206,14 +4208,14 @@ def test_process_events_command_runs_go_home_before_ack(monkeypatch) -> None:
         gateway_module.process_events_command(
             kind="desktop.webspace.go_home",
             cmd_id="cmd-1",
-            payload={"webspace_id": "default", "wait_for_rebuild": True},
+            payload={"webspace_id": "default", "wait_for_rebuild": True, "navigation_id": navigation_id},
             device_id="dev-1",
             webspace_id="default",
             send_response=_send_response,
         )
     )
 
-    assert captured == [("desktop", True)]
+    assert captured == [("desktop", True, navigation_id, "ws.desktop.webspace.go_home")]
     assert published == []
     assert responses[-1]["ok"] is True
     assert responses[-1]["data"]["scenario_id"] == "web_desktop"

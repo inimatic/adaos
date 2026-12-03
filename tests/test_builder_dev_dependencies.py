@@ -120,6 +120,45 @@ def test_dev_preflight_mounts_declared_skills_without_opening_mock_provider(
     assert result["data_binding"]["mode"] == "mock"
 
 
+@pytest.mark.parametrize(
+    "mode,observed_slot,checked,ready",
+    [("fixture", "B", True, True), ("mock", "B", True, True),
+     ("live_readonly", "B", True, False), ("fixture", "A", True, False),
+     ("fixture", "B", False, False)],
+)
+def test_preview_service_declarations_need_an_exact_fixture_receipt(
+    monkeypatch, tmp_path, mode, observed_slot, checked, ready,
+):
+    ctx = _context(tmp_path)
+    _skill(ctx.paths.dev_skills_dir(), "photo_skill")
+    manifest = ctx.paths.dev_skills_dir() / "photo_skill" / "skill.yaml"
+    manifest.write_text("name: photo_skill\nversion: 1.2.3\nruntime: {kind: service}\n")
+    manager = _Manager(artifact_root="previously-mounted")
+    monkeypatch.setattr(dev_dependencies, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(dev_dependencies, "_skill_manager", lambda: manager)
+    monkeypatch.setattr(dev_dependencies, "runtime_skill_declarations_snapshot", manager.declarations.get)
+    monkeypatch.setattr(dev_dependencies, "_scenario_manifest", lambda _: {"depends": ["photo_skill"]})
+    monkeypatch.setattr(dev_dependencies, "selected_data_binding", lambda *args, **kwargs: {
+        "mode": mode, "adapter": "prototype_data" if mode != "live_readonly" else "exact_cbs_mapping",
+        "ready": True, "provider_opened": False, "external_provider_selected": mode == "live_readonly",
+    })
+    monkeypatch.setattr(dev_dependencies, "_reload_dev_skill_handler", lambda *args, **kwargs: {
+        "ok": False, "reason": "service_process_owns_handlers", "service_process_only": True,
+        "selection": {"version": "1.2.3", "slot": observed_slot},
+        "postcheck": {"ok": checked}, "source_manifest_digest": "sha256:" + "a" * 64,
+    })
+    result = dev_dependencies.prepare_dev_prototype_dependencies("photo", webspace_id="desktop-dev")
+    skill = result["skills"][0]
+    assert result["ok"] is ready
+    assert result["provider_opened"] is False
+    if ready:
+        assert skill["admission"] == "fixture_service_declaration"
+        assert skill["service_readiness_verified"] is False
+    else:
+        assert "DEV service photo_skill" in skill["error"]
+        assert result["remediation"] == skill["remediation"]
+
+
 def test_dev_preflight_reuses_exact_mounted_process_handler(
     monkeypatch, tmp_path: Path
 ) -> None:

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
 
+import pytest
+
+from adaos.sdk import applications
 from adaos.services.root_mcp import applications_plane
 from adaos.services.root_mcp.model import RootMcpResponseEnvelope, RootMcpSurface
 from adaos.services.root_mcp.policy import list_capability_classes
@@ -565,6 +569,42 @@ def test_applications_plane_forwards_mcp_actor_and_subnet_to_sdk(monkeypatch) ->
     assert applied["operation"]["status"] == "succeeded"
     assert stub.calls[0][2]["actor_ref"] == "user:owner"
     assert stub.calls[0][2]["subnet_ref"] == "subnet:sn_home"
+
+
+@pytest.mark.parametrize("kind", ["install", "update"])
+def test_application_plan_binds_runtime_target_to_the_mcp_webspace(
+    monkeypatch, kind: str
+) -> None:
+    def plan_operation(application_id, operation_kind, *, webspace_id, **_):
+        operation = {
+            "application_id": application_id,
+            "kind": operation_kind,
+            "plan": {"runtime_target": {"webspace_id": webspace_id}},
+        }
+        return SimpleNamespace(to_dict=lambda: operation)
+
+    monkeypatch.setattr(
+        applications, "_service", lambda: SimpleNamespace(plan_operation=plan_operation)
+    )
+    context_owner = SimpleNamespace(
+        config=SimpleNamespace(subnet_id="sn_home"),
+        skill_ctx=SimpleNamespace(get=lambda: None),
+    )
+    monkeypatch.setattr(applications, "require_ctx", lambda _name: context_owner)
+    context = _context()
+    context["scope"]["webspace_id"] = "desktop-review"
+    result = applications_plane.handlers()["applications.plan"](
+        {
+            "application_id": "app_recipes",
+            "kind": kind,
+            "expected_revision": 0,
+            "idempotency_key": f"{kind}-in-review",
+            "_mcp_context": context,
+        },
+        dry_run=False,
+    )
+
+    assert result["operation"]["plan"]["runtime_target"]["webspace_id"] == "desktop-review"
 
 
 def test_applications_plane_forwards_catalog_and_development_filters(

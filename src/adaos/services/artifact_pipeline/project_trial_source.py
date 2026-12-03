@@ -49,6 +49,17 @@ def _accepted_component_source(publication, pushed, *, source_kind, source_name,
     raise SourceSyncError('Accepted component checkpoint archive is unavailable')
 
 
+def _check_component(publication, frozen, kind, name, pushed, change_ids):
+    prefix = f"{kind}s/{name}/"
+    component = SourceSnapshot(tuple((path[len(prefix):], data) for path, data in frozen.entries if path.startswith(prefix)))
+    if not component.entries:
+        raise SourceSyncError("Project Trial checkpoint component is absent from the owned source")
+    if component.tree(pushed.source_tree) != pushed.source_tree:
+        accepted = _accepted_component_source(publication, pushed, source_kind=kind, source_name=name, change_ids=change_ids)
+        if component.digest != accepted.digest:
+            raise SourceSyncError("Project Trial component source changed after Automation acceptance")
+
+
 def _retained_trial_operation(owner, sync, scope, basis):
     operations = sync.root / scope["project_id"] / "operations"
     matching = {}
@@ -90,8 +101,8 @@ def prepare_checkpointed_trial(owner, project_id, *, source_kind, source_name,
     """Pin once, reconcile the same operation and never recapture later DEV.
 
     The component checkpoint remains the Automation acceptance basis. The
-    complete Project is captured once and its primary source must match that
-    basis before any remote write. All packages are built from that snapshot.
+    complete Project is captured once. An owned companion change also verifies
+    the primary component against its own pushed checkpoint before the write.
     """
     basis = {"project_id": project_id, "source_kind": source_kind, "source_name": source_name,
              "source_revision": source_revision, "change_ids": list(change_ids)}
@@ -134,17 +145,17 @@ def prepare_checkpointed_trial(owner, project_id, *, source_kind, source_name,
                 raise SourceSyncError("Project Trial differs from its accepted component checkpoint")
             with source_write_admission(sync.workspace / "projects"):
                 frozen = capture_project(sync.workspace, project_id)
-                prefix = f"{source_kind}s/{source_name}/"
-                component = SourceSnapshot(tuple((n[len(prefix):], raw) for n, raw in frozen.entries if n.startswith(prefix)))
-                if component.tree(pushed.source_tree) != pushed.source_tree:
-                    accepted = _accepted_component_source(publication, pushed,
-                        source_kind=source_kind, source_name=source_name, change_ids=change_ids)
-                    if component.digest != accepted.digest:
-                        raise SourceSyncError("Project Trial primary source changed after Automation acceptance")
                 definition = yaml.safe_load(dict(frozen.entries)[f"projects/{project_id}/project.yaml"])
-                primary = [m["ref"] for m in definition["components"]["owned"] if m.get("role") == "primary"]
-                if primary != [f"{source_kind}:{source_name}"]:
-                    raise SourceSyncError("Project Trial primary component differs from its accepted basis")
+                owned = definition["components"]["owned"]
+                component_ref = f"{source_kind}:{source_name}"
+                primary = [m["ref"] for m in owned if m.get("role") == "primary"]
+                if len(primary) != 1 or component_ref not in {m["ref"] for m in owned}:
+                    raise SourceSyncError("Project Trial requires an owned checkpoint and one primary component")
+                _check_component(publication, frozen, source_kind, source_name, pushed, change_ids)
+                if primary[0] != component_ref:
+                    kind, name = primary[0].split(":", 1)
+                    primary_checkpoint = publication.load_pushed_source(kind, name)
+                    _check_component(publication, frozen, kind, name, primary_checkpoint, primary_checkpoint.change_ids)
                 atomic_write_json(basis_path, basis)
         if not requested_basis and request_path != basis_path:
             atomic_write_json(request_path, basis)

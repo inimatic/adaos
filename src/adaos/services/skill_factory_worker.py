@@ -508,6 +508,8 @@ def _write_compact_json(path: Path, payload: Any) -> None:
 
 
 _IMPLEMENTATION_SDK_SYMBOLS = {
+    "adaos.sdk.builder.automation.get_state",
+    "adaos.sdk.builder.automation.get_diagnostics",
     "adaos.sdk.builder.prototype.history",
     "adaos.sdk.builder.prototype.read_revision",
     "adaos.sdk.builder.prototype.retain_revision",
@@ -713,7 +715,12 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "Rights, grants, webspace and exact source are checked on every step. "
                 "No daemon threads, browser timer executing paid work, invented "
                 "caller/approval, or application-owned Core credentials. A separate "
-                "read-only pageSchema.autoActions state probe can observe progress."
+                "read-only pageSchema.autoActions state probe can observe progress. "
+                "Core mirrors scoped continuation stages in the operations section of "
+                "adaos.sdk.system.get_operational_snapshot. Correlate receipt.id with "
+                "operation_id on the originating node, including after reconnect. "
+                "For a headless job returning a result to its original conversation, "
+                "follow response_contracts.conversational_communication.publish.continuation_delivery."
             ),
             "authorization": (
                 "Use the caller permissions specified by each domain response contract. "
@@ -1291,6 +1298,13 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                     "reconnect, explicit refresh and conversation.agents invalidation."
                 ),
             },
+            "builder_model_activity": {
+                "methods": ["adaos.sdk.builder.automation.get_state", "adaos.sdk.builder.automation.get_diagnostics"],
+                "result_path": "automation.model_activity",
+                "fields": ["session_id", "task_id", "status", "evidence", "reply_scope", "next_action"],
+                "statuses": ["unobserved", "queued", "awaiting_result", "reconciliation_required", "result_recorded"],
+                "observation": "Reopen with get_state. Use get_diagnostics for reconciliation_required. Preserve the submitted reply_scope and the same task_id. Reading state or diagnostics does not submit another model turn.",
+            },
             "system_operational_snapshot": {
                 "methods": ["adaos.sdk.system.get_operational_snapshot"],
                 "authorization": "workspace.read",
@@ -1308,6 +1322,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                     "skills",
                     "development",
                     "activity",
+                    "operations",
                     "technical",
                 ],
                 "bounds": {"limit": {"minimum": 1, "maximum": 500}},
@@ -1359,12 +1374,21 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                         "incidents": ["incidents", "reliability"],
                         "update": ["update", "update_controls"],
                         "applications": ["applications", "application_updates"],
+                        "operations": ["operations"],
                         "resources": ["resources"],
                         "members": ["members", "member_summary"],
                         "skills": ["skills", "skill_summary"],
                         "development": ["development_delivery"],
                         "activity": ["activity"],
                         "technical": ["technical"],
+                    },
+                    "operation_snapshot": {
+                        "schema": "adaos.operations.snapshot.v1",
+                        "fields": ["subnet_id", "revision", "items"],
+                        "identity": ["node_id", "operation_id"],
+                        "required_row_fields": ["node_id", "operation_id", "kind", "status", "revision", "started_at", "updated_at"],
+                        "optional_row_fields": ["application_id", "webspace_id", "version", "release_digest", "stage"],
+                        "usage": "Request sections=['operations'] for the current desktop. Replace the visible items on each snapshot and on reconnect. A remote node may report later. Observation has no execution side effects.",
                     },
                     "progressive_system_fields": {
                         "skill_summary": [
@@ -3019,6 +3043,7 @@ def _codex_hard_safety_limits(
     *,
     max_tokens: int,
     max_billable_tokens: int | None,
+    authorized_billable_tokens: int | None = None,
 ) -> tuple[int, int | None]:
     """Derive a circuit breaker without turning work targets into stop rules."""
 
@@ -3031,6 +3056,8 @@ def _codex_hard_safety_limits(
         CODEX_HARD_SAFETY_BILLABLE_FLOOR,
         billable_target * CODEX_HARD_SAFETY_BILLABLE_MULTIPLIER,
     )
+    if authorized_billable_tokens is not None:
+        billable = min(billable, authorized_billable_tokens)
     return primary, billable
 
 
@@ -5312,6 +5339,21 @@ def _run(
     )
 
 
+def _client_repository_for_commit(core_root: Path, relative: Path, commit: str) -> Path:
+    """Find the pinned client in this worktree or its primary checkout."""
+    common_dir = Path(_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=core_root))
+    for checkout in dict.fromkeys((core_root / relative, common_dir.parent / relative)):
+        if not (checkout / ".git").exists():
+            continue
+        probe = _run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=checkout, timeout=30)
+        if probe.returncode == 0:
+            return checkout
+    raise RuntimeError(
+        f"Builder SDK snapshot requires Client commit {commit}. "
+        f"Initialize the pinned dependency with git submodule update --init -- {relative.as_posix()}."
+    )
+
+
 def _materialize_commit_paths(
     *,
     repository: Path,
@@ -5427,6 +5469,53 @@ def _materialize_commit_paths(
         "byte_count": total,
         "paths": list(paths),
     }
+
+
+def packaged_validation_timed_out(report: Mapping[str, Any]) -> bool:
+    """Distinguish an exhausted test allowance from a finding about the code."""
+    failed = [
+        check for check in report.get("checks") or []
+        if isinstance(check, Mapping) and (check.get("ok") is False or check.get("status") == "failed")
+    ]
+    errors = report.get("errors") or []
+    if report.get("ok") is not False or not failed or len(errors) != len(failed):
+        return False
+    paths = {
+        check["path"]
+        for check in failed if check.get("kind") == "pytest.packaged" and check.get("status") == "timeout"
+        and isinstance(check.get("path"), str) and check["path"]
+        and type(check.get("timeout_seconds")) is int and check["timeout_seconds"] > 0
+    }
+    marker = ": packaged pytest timed out after "
+    error_paths = {error.partition(marker)[0] for error in errors if isinstance(error, str) and marker in error}
+    return len(paths) == len(failed) and error_paths == paths
+
+
+def retained_test_timeout_seconds(run_root: Path) -> int | None:
+    try:
+        report = json.loads((run_root / "output" / "test_report.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, Mapping) or not packaged_validation_timed_out(report):
+        return None
+    return max(check["timeout_seconds"] for check in report["checks"]
+               if isinstance(check, Mapping) and check.get("ok") is False
+               and check.get("kind") == "pytest.packaged" and check.get("status") == "timeout")
+
+
+def retained_validation_expiry(run_root: Path, task: Mapping[str, Any]) -> str | None:
+    """Identify a stopped executor that kept a complete test-timeout report."""
+    timestamp = str(task.get("expired_at") or "").strip()
+    if task.get("status") != "expired" or not timestamp or int(task.get("attempts") or 0) <= 0:
+        return None
+    try:
+        runtime = json.loads((run_root / "runtime" / "state.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if (isinstance(runtime, Mapping) and runtime.get("status") in {"expired", "cancelled", "failed"}
+            and retained_test_timeout_seconds(run_root)):
+        return timestamp
+    return None
 
 
 def _generated_test_budget(assignment: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -5621,7 +5710,11 @@ def _codex_execution_token_budget(
     ):
         if not isinstance(raw_budget, Mapping):
             continue
-        for key in ("max_model_tokens", "max_tokens"):
+        if "authorized_billable_tokens" in raw_budget:
+            limit = raw_budget["authorized_billable_tokens"]
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("The authorized billable token limit must be a positive integer")
+        for key in ("max_model_tokens", "max_tokens", "authorized_billable_tokens"):
             try:
                 value = int(raw_budget.get(key) or 0)
             except (TypeError, ValueError):
@@ -5638,6 +5731,31 @@ def _codex_execution_token_budget(
                     "raw": dict(raw_budget),
                 }
     return {}
+
+
+def _remaining_authorized_billable_tokens(budget: Mapping[str, Any], runtime_dir: Path, prompt: str) -> int | None:
+    limit = (budget.get("raw") or {}).get("authorized_billable_tokens")
+    if limit is None:
+        return None
+    spent = 0
+    for journal in runtime_dir.glob("codex-events*.jsonl"):
+        if not journal.stat().st_size:
+            continue
+        usage = _codex_jsonl_usage(journal)
+        if usage:
+            spent += int(usage["model_tokens"])
+        else:
+            receipt = journal.with_name(journal.name.replace("codex-events", "codex-token-budget")).with_suffix(".json")
+            if not receipt.is_file():
+                raise ValueError("Previous model usage must be reconciled before another authorized attempt")
+            spent += int(json.loads(receipt.read_bytes())["observed_billable_tokens"])
+    remaining = limit - spent
+    first_input = CODEX_LIVE_PROVIDER_BASELINE_TOKENS + int(
+        _estimate_codex_tokens_from_text(prompt) * CODEX_LIVE_BUDGET_SAFETY_FACTOR
+    )
+    if remaining <= first_input:
+        raise ValueError(f"Authorized billable token limit cannot admit another model call ({spent} of {limit} used)")
+    return remaining
 
 
 def _codex_prompt_budget_check(
@@ -5914,6 +6032,7 @@ class SubprocessCodexExecutor:
         root_mcp: Mapping[str, Any] | None = None,
         max_model_tokens: int | None = None,
         max_billable_tokens: int | None = None,
+        authorized_billable_tokens: int | None = None,
         token_budget_metric: str = "model_tokens",
         cancel_check: Callable[[], bool] | None = None,
         developer_instructions: str | None = None,
@@ -6004,6 +6123,7 @@ class SubprocessCodexExecutor:
                 hard_primary_limit, hard_billable_limit = _codex_hard_safety_limits(
                     max_tokens=int(max_model_tokens or 0),
                     max_billable_tokens=max_billable_tokens,
+                    authorized_billable_tokens=authorized_billable_tokens,
                 )
                 while process.poll() is None:
                     if cancel_check is not None and cancel_check():
@@ -6325,7 +6445,6 @@ class SubprocessCodexExecutor:
         root.mkdir(parents=True, exist_ok=True)
         commit = _git(["rev-parse", "HEAD"], cwd=self.repo_root)
         client_relative = Path("src/adaos/integrations/adaos-client")
-        client_root = self.repo_root / client_relative
         client_commit = ""
         client_tree = _run(
             ["git", "ls-tree", commit, "--", client_relative.as_posix()],
@@ -6366,11 +6485,7 @@ class SubprocessCodexExecutor:
             )
             client_materialization: dict[str, Any] | None = None
             if client_commit:
-                if not client_root.is_dir():
-                    raise RuntimeError(
-                        "cannot materialize commit-bound Client reference: "
-                        f"submodule worktree is missing at {client_root}"
-                    )
+                client_root = _client_repository_for_commit(self.repo_root, client_relative, client_commit)
                 client_destination = (sdk_root / client_relative).resolve()
                 client_destination.mkdir(parents=True, exist_ok=True)
                 client_materialization = _materialize_commit_paths(
@@ -7477,10 +7592,11 @@ class LocalSkillFactoryWorker:
             # uncommitted task changes receive the same bounded validation.
             changed_paths = self._changed_from_baseline(workspace)
             if development_escalations:
-                if changed_paths:
+                if not self._escalation_source_unchanged(assignment, workspace, changed_paths):
                     raise ValueError(
                         "a recovered core capability escalation cannot include project source changes"
                     )
+                changed_paths = []
                 test_report = {
                     "schema": "adaos.skill_factory.test_report.v1",
                     "status": "passed",
@@ -7625,13 +7741,14 @@ class LocalSkillFactoryWorker:
                 "packet": recovery_packet,
             }
             _write_json(evidence_root / "result.json", result_manifest)
-            all_changed_paths = self._changed_from_baseline(workspace)
+            all_changed_paths = [] if development_escalations else self._changed_from_baseline(workspace)
             (evidence_root / "changed_files.txt").write_text(
                 "\n".join(all_changed_paths) + "\n", encoding="utf-8"
             )
-            self._stage_scoped_changes(workspace, assignment)
-            if _git(["diff", "--cached", "--name-only"], cwd=workspace):
-                _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
+            if not development_escalations:
+                self._stage_scoped_changes(workspace, assignment)
+                if _git(["diff", "--cached", "--name-only"], cwd=workspace):
+                    _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
             dirty = False
             report_passed = True
 
@@ -7639,11 +7756,6 @@ class LocalSkillFactoryWorker:
             raise ValueError(
                 "result recovery requires a passed deterministic test report"
             )
-        if dirty:
-            raise ValueError(
-                "result recovery refuses a modified validated task workspace"
-            )
-
         evidence_paths = dict(
             (assignment.get("evidence") or {}).get("expected_paths") or {}
         )
@@ -7655,13 +7767,21 @@ class LocalSkillFactoryWorker:
         if str(result_manifest.get("status") or "") != "completed" or not provenance:
             raise ValueError("validated result evidence is incomplete")
 
-        self._sync_artifacts(assignment, workspace)
         recovered_changed_paths = self._changed_from_baseline(workspace)
+        escalation_only = bool(result_manifest.get("development_escalations"))
+        if escalation_only:
+            if not self._escalation_source_unchanged(assignment, workspace, recovered_changed_paths):
+                raise ValueError("a recovered core capability escalation cannot include project source changes")
+            recovered_changed_paths = []
+        else:
+            if dirty:
+                raise ValueError("result recovery refuses a modified validated task workspace")
+            self._sync_artifacts(assignment, workspace)
         result = {
             "task_id": str(task_id),
             "node_id": self.node_id,
             "status": "completed",
-            "commit_hash": _git(["rev-parse", "HEAD"], cwd=workspace),
+            "commit_hash": self._baseline_commit(workspace) if escalation_only else _git(["rev-parse", "HEAD"], cwd=workspace),
             "branch": str((assignment.get("forge") or {}).get("branch") or ""),
             "changed_paths": recovered_changed_paths,
             "no_source_change": not bool(recovered_changed_paths),
@@ -7917,6 +8037,7 @@ class LocalSkillFactoryWorker:
             "owner": "platform",
             "stage": stage,
             "candidate_checkpoint_ready": bool(changed_paths),
+            **({"model_outcome": "unconfirmed"} if model_started else {}),
             "model_rerun_required": True,
             "recovery_mode": (
                 "resume_preserved_candidate"
@@ -8426,8 +8547,8 @@ class LocalSkillFactoryWorker:
                     "Validating generated manifests, Python and Web UI",
                 )
                 self._cleanup_generated_files(workspace)
-                changed_paths = self._changed_paths(workspace)
-                if development_escalations and changed_paths:
+                changed_paths = self._changed_from_baseline(workspace) if development_escalations else self._changed_paths(workspace)
+                if development_escalations and not self._escalation_source_unchanged(assignment, workspace, changed_paths):
                     test_report = {
                         "schema": "adaos.skill_factory.test_report.v1",
                         "status": "failed",
@@ -8524,7 +8645,9 @@ class LocalSkillFactoryWorker:
                 _write_json(output_dir / "test_report.json", test_report)
                 if test_report["ok"]:
                     break
-                if structured_edit_receipt is not None:
+                # The validator exhausted its allowance. Preserve the candidate for
+                # full validation with a new test budget before spending on edits.
+                if structured_edit_receipt is not None or packaged_validation_timed_out(test_report):
                     break
                 if repair_attempt >= validation_repair_limit:
                     break
@@ -8710,6 +8833,8 @@ class LocalSkillFactoryWorker:
                 "validation_only": validation_only or None,
                 "created_at": _now_iso(),
             }
+            if self._codex_journal_completed(output_dir / "codex-live.jsonl"):
+                provenance["model_outcome"] = "completed"
             provenance.update(self._context_run_evidence(
                 runtime_dir, {"task_status": "completed", "independent_validation": "passed"}
             ))
@@ -8729,22 +8854,26 @@ class LocalSkillFactoryWorker:
                 "packet": packet,
             }
             _write_json(evidence_root / "result.json", result_manifest)
-            all_changed_paths = self._changed_paths(workspace)
+            all_changed_paths = [] if development_escalations else self._changed_paths(workspace)
             (evidence_root / "changed_files.txt").write_text(
                 "\n".join(all_changed_paths) + "\n", encoding="utf-8"
             )
 
-            self._progress(task_id, "commit_ready", "Committing validated local result")
+            self._progress(task_id, "commit_ready", "Recording the Core request" if development_escalations else "Committing validated local result")
             failure_stage = "commit"
             self._ensure_task_active(task_id)
-            self._stage_scoped_changes(workspace, assignment)
-            if _git(["diff", "--cached", "--name-only"], cwd=workspace):
-                _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
-            commit_hash = _git(["rev-parse", "HEAD"], cwd=workspace)
-            final_changed_paths = self._changed_from_baseline(workspace)
-            self._ensure_task_active(task_id)
-            failure_stage = "artifact_activation"
-            self._sync_artifacts(assignment, workspace)
+            if development_escalations:
+                commit_hash = self._baseline_commit(workspace)
+                final_changed_paths = []
+            else:
+                self._stage_scoped_changes(workspace, assignment)
+                if _git(["diff", "--cached", "--name-only"], cwd=workspace):
+                    _git(["commit", "-m", f"realize: {task_id}"], cwd=workspace)
+                commit_hash = _git(["rev-parse", "HEAD"], cwd=workspace)
+                final_changed_paths = self._changed_from_baseline(workspace)
+                self._ensure_task_active(task_id)
+                failure_stage = "artifact_activation"
+                self._sync_artifacts(assignment, workspace)
             self._ensure_task_active(task_id)
             result = {
                 "task_id": task_id,
@@ -9356,6 +9485,10 @@ class LocalSkillFactoryWorker:
             },
         )
         _write_json(output_dir.parent / "runtime" / "final-input-budget.json", final_budget)
+        token_budget = _codex_execution_token_budget(assignment)
+        authorized_billable_tokens = _remaining_authorized_billable_tokens(
+            token_budget, output_dir.parent / "runtime", prompt,
+        )
         if isinstance(self.executor, SubprocessCodexExecutor):
             profile = dict(agent_profile or {})
             provider = str(profile.get("provider") or "openai-codex-cli").strip()
@@ -9366,7 +9499,6 @@ class LocalSkillFactoryWorker:
                 assignment,
                 fallback=self.executor.timeout_seconds,
             )
-            token_budget = _codex_execution_token_budget(assignment)
             max_model_tokens = int(token_budget.get("max_model_tokens") or 0) or None
             max_billable_tokens = (
                 int(token_budget.get("max_billable_tokens") or 0) or None
@@ -9392,10 +9524,11 @@ class LocalSkillFactoryWorker:
                 max_model_tokens=max_model_tokens,
                 max_billable_tokens=max_billable_tokens,
                 token_budget_metric=token_budget_metric,
+                **({"authorized_billable_tokens": authorized_billable_tokens}
+                   if authorized_billable_tokens is not None else {}),
                 cancel_check=lambda: self._task_status(task_id)
                 in {"cancelled", "expired"},
             )
-        token_budget = _codex_execution_token_budget(assignment)
         executor_kwargs: dict[str, Any] = {
             "workspace": workspace,
             "prompt": prompt,
@@ -9425,6 +9558,8 @@ class LocalSkillFactoryWorker:
             for parameter in signature.parameters.values()
         )
         if not accepts_kwargs:
+            if authorized_billable_tokens is not None and "authorized_billable_tokens" not in signature.parameters:
+                raise ValueError("The executor cannot enforce the authorized billable token limit")
             if developer_instructions and 'developer_instructions' not in signature.parameters:
                 raise ValueError('contract.worker_executor_does_not_deliver_admitted_instructions')
             executor_kwargs = {
@@ -9432,6 +9567,8 @@ class LocalSkillFactoryWorker:
                 for key, value in executor_kwargs.items()
                 if key in signature.parameters
             }
+        if authorized_billable_tokens is not None:
+            executor_kwargs["authorized_billable_tokens"] = authorized_billable_tokens
         result = self.executor(**executor_kwargs)
         if (getattr(self.executor, "returns_structured_outcome", False)
                 and (result.returncode == 0 or str(result.final_message or '').strip())):
@@ -10139,7 +10276,14 @@ class LocalSkillFactoryWorker:
             and str(source_task.get("cancelled_at") or "").strip()
             == str(checkpoint.get("source_cancelled_at") or "").strip()
         )
-        if source_status != "failed" and not cancelled_revalidation:
+        source_run = (self.runs_root / _safe_token(source_task_id)).resolve()
+        expired_revalidation = bool(
+            continuation_reason == "expired_validation_timeout"
+            and mode == "validate_preserved_candidate" and checkpoint.get("model_policy") == "forbid"
+            and checkpoint.get("source_expired_at")
+            and retained_validation_expiry(source_run, source_task) == checkpoint["source_expired_at"]
+        )
+        if source_status != "failed" and not (cancelled_revalidation or expired_revalidation):
             raise ValueError("continuation source task is not replayable")
         failures = [
             dict(item)
@@ -10223,6 +10367,7 @@ class LocalSkillFactoryWorker:
             and not blocking_feedback_message
             and not interrupted_model_execution
             and not cancelled_revalidation
+            and not expired_revalidation
         ):
             raise ValueError(
                 "continuation source task did not stop at an eligible preservation boundary"
@@ -10245,7 +10390,6 @@ class LocalSkillFactoryWorker:
                     "continuation checkpoint cancellation identity does not match"
                 )
 
-        source_run = (self.runs_root / _safe_token(source_task_id)).resolve()
         previous_workspace = (source_run / "workspace").resolve()
         previous_assignment_path = source_run / "input" / "assignment.json"
         if (
@@ -10611,11 +10755,32 @@ class LocalSkillFactoryWorker:
                 return False
         return True
 
+    def _escalation_source_unchanged(
+        self, assignment: Mapping[str, Any], workspace: Path, changed_paths: Sequence[str],
+    ) -> bool:
+        """A Core request may carry a retained candidate forward without publishing it."""
+        artifacts = (assignment.get("realize_request") or {}).get("artifacts") or {}
+        checkpoint = artifacts.get("continuation_checkpoint") or {}
+        if checkpoint.get("mode") != "resume_preserved_candidate":
+            return not changed_paths
+        receipt_path = workspace.parent / "runtime" / "continuation.json"
+        if not receipt_path.is_file():
+            return not changed_paths
+        restored = _read_json(receipt_path)
+        source_id = str(checkpoint.get("source_task_id") or "")
+        if (not source_id or _safe_token(source_id) != source_id or source_id == assignment.get("task_id")
+                or restored.get("source_task_id") != source_id or restored.get("mode") != checkpoint.get("mode")
+                or set(restored.get("changed_paths") or ()) != set(changed_paths)):
+            return False
+        source = Path(self.runs_root) / source_id / "workspace"
+        return source.is_dir() and self._candidate_paths_match_workspace(source, workspace, changed_paths, exact=True)
+
     @staticmethod
     def _candidate_paths_match_workspace(
         candidate_workspace: Path,
         current_workspace: Path,
         changed_paths: Sequence[str],
+        *, exact: bool = False,
     ) -> bool:
         """Return true only when a preserved candidate is already materialized."""
 
@@ -10649,8 +10814,10 @@ class LocalSkillFactoryWorker:
                 continue
             if not candidate.is_file() or not current.is_file():
                 return False
+            if exact and candidate.stat().st_mode != current.stat().st_mode:
+                return False
             if candidate.read_bytes() != current.read_bytes() and not (
-                LocalSkillFactoryWorker._compiled_skill_manifest_matches(
+                not exact and LocalSkillFactoryWorker._compiled_skill_manifest_matches(
                     candidate,
                     current,
                 )
@@ -14443,11 +14610,11 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
             isinstance(constraints, Mapping)
             and str(constraints.get("mode") or "").strip() == "dev_ticket_repair"
         )
-        if not bounded_dev_repair:
-            self._record_changed_skill_activation(
-                workspace,
-                changed_paths=set(self._changed_from_baseline(workspace)),
-            )
+        changed_paths = set(self._changed_from_baseline(workspace))
+        admitted = set(constraints.get("exact_changed_paths") or ()) if bounded_dev_repair else None
+        self._record_changed_skill_activation(
+            workspace, changed_paths=changed_paths, admitted_repair_paths=admitted,
+        )
         report = self._validate_workspace(assignment, workspace)
         checks = report.setdefault("checks", [])
         errors = report.setdefault("errors", [])
@@ -15555,6 +15722,7 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
         workspace: Path,
         *,
         changed_paths: set[str],
+        admitted_repair_paths: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Compile activation metadata for changed handlers or owned manifests."""
 
@@ -15576,6 +15744,10 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
             skill_root = workspace / "skills" / skill_id
             manifest_path = skill_root / "skill.yaml"
             handler_path = skill_root / "handlers" / "main.py"
+            if admitted_repair_paths is not None:
+                relative = f"skills/{skill_id}/skill.yaml"
+                if relative not in changed_paths or relative not in admitted_repair_paths:
+                    continue
             if not manifest_path.is_file() or not handler_path.is_file():
                 continue
             try:
@@ -15586,6 +15758,40 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
                     continue
                 profile = inspect_handler_activation(handler_path)
             except (OSError, UnicodeError, SyntaxError, ValueError):
+                continue
+            if admitted_repair_paths is not None:
+                # This exact repair owns the manifest. Refresh only the compiler
+                # digest when all independently computed activation facts agree.
+                runtime = manifest.get("runtime")
+                prior = runtime.get("activation") if isinstance(runtime, Mapping) else None
+                assessment = prior.get("assessment") if isinstance(prior, Mapping) else None
+                if not isinstance(assessment, dict):
+                    continue
+                expected = recommended_activation(manifest, profile)
+                old_digest = assessment.get("handler_digest")
+                digest = expected["assessment"]["handler_digest"]
+                if (
+                    not isinstance(old_digest, str) or not old_digest or old_digest == digest
+                    or {**assessment, "handler_digest": digest} != expected["assessment"]
+                    or any(prior.get(k) != v for k, v in expected.items() if k != "assessment")
+                ):
+                    continue
+                # Use the YAML scalar's exact span to retain comments, anchors
+                # and formatting in the qualified file.
+                with manifest_path.open(encoding="utf-8", newline="") as stream:
+                    raw = stream.read()
+                node = yaml.compose(raw, Loader=yaml.SafeLoader)
+                for field in ("runtime", "activation", "assessment", "handler_digest"):
+                    if not isinstance(node, yaml.MappingNode):
+                        break
+                    node = next((v for k, v in node.value if k.value == field), None)
+                if isinstance(node, yaml.ScalarNode) and node.value == old_digest:
+                    start, end = node.start_mark.index, node.end_mark.index
+                    candidate = raw[:start] + raw[start:end].replace(old_digest, digest) + raw[end:]
+                    assessment["handler_digest"] = digest
+                    if yaml.safe_load(candidate) == manifest:
+                        with manifest_path.open("w", encoding="utf-8", newline="") as stream:
+                            stream.write(candidate)
                 continue
 
             events = manifest.get("events")

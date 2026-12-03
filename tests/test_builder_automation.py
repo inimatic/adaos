@@ -5024,7 +5024,8 @@ def test_preserved_candidate_preflight_keeps_durable_lineage_after_package_repla
     assert admission["checkpoint"]["model_policy"] == "forbid"
 
 
-@pytest.mark.parametrize("boundary", ["cancelled", "validation_timeout", "authoring_failure", "incomplete_candidate"])
+@pytest.mark.parametrize("boundary", ["cancelled", "validation_timeout", "authoring_failure", "incomplete_candidate",
+                                      "expired_validation", "expired_before_validation"])
 def test_preserved_candidate_preflight_admits_only_retained_validation_boundaries(
     tmp_path: Path,
     boundary: str,
@@ -5085,13 +5086,23 @@ def test_preserved_candidate_preflight_admits_only_retained_validation_boundarie
             "error": failure["message"], "classification": {
                 "schema": "adaos.builder.failure_classification.v1",
                 "candidate_checkpoint_ready": boundary != "incomplete_candidate"}}), encoding="utf-8")
+    expired = boundary.startswith("expired_")
+    if expired:
+        (run_root / "runtime" / "state.json").write_text(json.dumps({"status": "cancelled"}))
+        if boundary == "expired_validation":
+            (run_root / "output").mkdir()
+            (run_root / "output" / "test_report.json").write_text(json.dumps({
+                "ok": False, "checks": [{"kind": "pytest.packaged", "status": "timeout", "ok": False,
+                                          "path": "skills/demo/tests", "timeout_seconds": 60}],
+                "errors": ["skills/demo/tests: packaged pytest timed out after 60 seconds: ..."]}))
     service.factory = SimpleNamespace(
         read_task=lambda _task_id: {
             "task_id": task_id,
-            "status": "cancelled" if boundary == "cancelled" else "failed",
+            "status": "expired" if expired else "cancelled" if boundary == "cancelled" else "failed",
+            "expired_at": "2026-10-16T00:02:00+00:00" if expired else None,
             "attempts": 1,
             "cancelled_at": "2026-10-16T00:01:00+00:00",
-            "failure_history": [] if boundary == "cancelled" else [failure],
+            "failure_history": [] if expired or boundary == "cancelled" else [failure],
         }
     )
     session = {
@@ -5105,14 +5116,17 @@ def test_preserved_candidate_preflight_admits_only_retained_validation_boundarie
         source_task_id=task_id,
     )
 
-    if boundary in {"authoring_failure", "incomplete_candidate"}:
+    if boundary in {"authoring_failure", "incomplete_candidate", "expired_before_validation"}:
         assert admission["eligible"] is False
         assert any(item["code"] == "blocking_feedback" for item in admission["blockers"])
         return
     assert admission["eligible"] is True, admission
     checkpoint = admission["checkpoint"]
     assert checkpoint["model_policy"] == "forbid"
-    assert checkpoint["reason"] == ("operator_cancelled_revalidation" if boundary == "cancelled" else "deterministic_validation_failure")
+    assert checkpoint["reason"] == {"cancelled": "operator_cancelled_revalidation",
+                                     "expired_validation": "expired_validation_timeout"}.get(boundary, "deterministic_validation_failure")
+    if expired:
+        assert checkpoint["source_expired_at"] == "2026-10-16T00:02:00+00:00"
     if boundary == "cancelled":
         assert checkpoint["source_cancelled_at"] == "2026-10-16T00:01:00+00:00"
         assert checkpoint["cancellation_identity"].startswith("cancelled:")
@@ -5205,6 +5219,21 @@ def test_preserved_candidate_validation_submits_successor_with_no_model_policy(
                 "source_message_ids": companions["source_message_ids"]}} if retained_scope else {}),
         }
     ]
+
+
+def test_preserved_timeout_retry_grows_only_within_the_original_execution_budget(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    checkpoint = {"mode": "validate_preserved_candidate", "model_policy": "forbid", "source_task_id": "task.tests"}
+    monkeypatch.setattr(type(service), "preflight_preserved_candidate", lambda *_args, **_kwargs: {
+        "session_id": "automation.scenario.recipes", "preflight": {"eligible": True, "checkpoint": checkpoint}})
+    monkeypatch.setattr(type(service), "get_session", lambda *_args: {"execution_budget": {"max_wall_seconds": 100}})
+    monkeypatch.setattr(automation_module, "retained_test_timeout_seconds", lambda _path: 60)
+    calls = []
+    monkeypatch.setattr(type(service), "submit_turn", lambda _self, **kwargs: calls.append(kwargs) or {})
+    response = service.validate_preserved_candidate(object_type="scenario", object_id="recipes")
+    budget = calls[0]["_continuation_checkpoint_override"]["validation_budget"]
+    assert response["model_policy"] == "forbid"
+    assert budget["packaged_pytest_wall_seconds"] == budget["execution_max_wall_seconds"] == 100
 
 
 def test_preserved_candidate_repair_refuses_model_brief(tmp_path: Path) -> None:
@@ -5715,6 +5744,32 @@ def test_budget_continuation_recovers_candidate_across_clean_platform_descendant
     restored_descendants.clear()
     assert service._budget_continuation_checkpoint(session) is None
 
+    restored_descendants.add(failed_resume_id)
+    tasks[cancelled_resume_id] = {
+        "status": "completed",
+        "result": {
+            "provenance": {"execution_strategy": "core_capability_escalation"},
+            "no_source_change": True, "changed_paths": [],
+            "development_escalations": [{"kind": "core_capability_request"}],
+        },
+    }
+    assert service._budget_continuation_checkpoint(session) is None
+    restored_descendants.add(cancelled_resume_id)
+    recovered = service._budget_continuation_checkpoint(session)
+    assert recovered and recovered["source_task_id"] == source_task_id
+    old_contract = {**continuation_contract, "sdk_contract_digest": "sha256:previous"}
+    checkpoint_receipt["continuation_contract"] = old_contract
+    assert service._budget_continuation_checkpoint(session) is None
+    checkpoint_receipt["resumed_by_task_id"] = cancelled_resume_id
+    upgraded = service._budget_continuation_checkpoint(session)
+    assert upgraded and upgraded["source_task_id"] == source_task_id
+    assert upgraded["continuation_contract"] == continuation_contract
+    checkpoint_receipt["continuation_contract"] = {**old_contract, "standard_prompt_version": "other"}
+    assert service._budget_continuation_checkpoint(session) is None
+    checkpoint_receipt["continuation_contract"] = continuation_contract
+    tasks[cancelled_resume_id]["result"]["changed_paths"] = ["other.py"]
+    assert service._budget_continuation_checkpoint(session) is None
+
 
 def test_platform_retry_does_not_regress_past_later_completed_model_candidate(
     tmp_path: Path,
@@ -5956,9 +6011,11 @@ def test_failed_dev_ticket_resume_updates_brief_before_submitting_continuation(
     assert result["resumed_failed_dev_ticket"] is True
 
 
+@pytest.mark.parametrize("failed_task", [None, "task.current", "task.other"])
 def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failed_task: str | None,
 ) -> None:
     service = _service(tmp_path)
     service._save_session(
@@ -5969,6 +6026,7 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
             "object_id": "demo",
             "status": "waiting_for_core",
             "implementation_brief": "blocked brief",
+            "current_task_id": "task.current",
             "links": {"development_ticket_id": "dticket.demo"},
             "created_at": "2026-09-01T00:00:00+00:00",
             "updated_at": "2026-09-01T00:00:00+00:00",
@@ -5985,6 +6043,9 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
         BuilderAutomationService,
         "_workflow",
         lambda _service: SimpleNamespace(
+            lifecycle_state=lambda *_: {"active_phase": "automation", "automation": {
+                "status": "failed" if failed_task else "in_progress", "head_task_id": failed_task,
+            }},
             transition=lambda *args, **kwargs: transitions.append((args, kwargs))
         ),
     )
@@ -6017,7 +6078,7 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
     assert updated is not None
     assert updated["implementation_brief"] == "unblocked brief"
     assert updated["links"]["builder_repair_id"] == "repair.demo"
-    assert transitions == [
+    expected_transition = [
         (
             ("skill", "demo", "automation_failed"),
             {
@@ -6027,15 +6088,16 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
                     "blocked attempt"
                 ),
                 "metadata": {
-                    "task_id": None,
+                    "task_id": "task.current",
                     "change_id": None,
                     "error": "waiting_for_core_resolved",
                 },
             },
         )
     ]
+    assert transitions == ([] if failed_task == "task.current" else expected_transition)
     assert submitted[0]["text"] == "unblocked brief"
-    assert submitted[0]["workflow_transition_count"] == 1
+    assert submitted[0]["workflow_transition_count"] == int(failed_task != "task.current")
     assert submitted[0]["execution_budget"]["max_tokens"] == 24000
     assert result["resumed_core_unblocked_dev_ticket"] is True
 
@@ -6228,6 +6290,26 @@ def test_development_feedback_retry_preserves_failed_brief_and_acceptance(
     assert "The Project declares external_provider.use." in request[
         "acceptance"
     ]["checks"]
+
+
+def test_requalified_ticket_replaces_failed_source_scope(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    old = "Repair the scan worker"
+    service.start_from_execute(object_type="scenario", object_id="recipes", implementation_brief=old)
+    session = service.get_session("scenario", "recipes")
+    ticket = "dticket.scan"
+    session.update(status="failed", last_execution_brief=old,
+                   last_failure={"stage": "development_feedback"}, links={"development_ticket_id": ticket})
+    service._save_session(session)
+    monkeypatch.setattr(BuilderAutomationService, "refresh_session", lambda _self, value: dict(value))
+    revised = json.dumps({"schema":"adaos.dev_ticket.autonomous_repair_brief.v1", "ticket_id":ticket,
+                          "summary":old, "repair_hints":{"profile":"project_batch",
+                          "target_files":["scenarios/recipes/worker.py", "scenarios/recipes/repository.py"],
+                          "acceptance_checks":["Reclaim the existing journal entry on restart."]}})
+    reply = service.resume_failed_dev_ticket_repair(object_type="scenario", object_id="recipes",
+            implementation_brief=revised, links={"development_ticket_id":ticket})
+    task = service.factory.read_task(reply["session"]["current_task_id"])
+    assert task["realize_request"]["artifacts"]["implementation_brief"] == revised
 
 
 def test_deterministic_repair_supersedes_feedback_brief_and_continuation(
@@ -9448,6 +9530,9 @@ def test_refresh_recovers_terminal_orphan_once_and_finalizes_without_rerunning_c
     }
     service._save_session(session)
     output_dir = Path(service.runs_root) / task_id / "output"
+    assignment = output_dir.parent / "input" / "assignment.json"
+    assignment.parent.mkdir(parents=True)
+    assignment.write_text(json.dumps({"task_id": task_id}), encoding="utf-8")
     output_dir.mkdir(parents=True)
     (output_dir / "codex-live.jsonl").write_text(
         '{"type":"turn.completed"}\n',
@@ -12545,6 +12630,35 @@ def test_completed_automation_synchronizes_every_ticket_in_package(
         "dticket.2:task.2",
     ]
     assert saved[-1]["development_ticket_sync_revision"] == 3
+
+
+def test_recovered_core_escalation_resyncs_previously_failed_task_once(tmp_path, monkeypatch):
+    from adaos.services.development_tickets import DevelopmentTicketService
+
+    service = _service(tmp_path)
+    task = {"task_id": "task.recovered", "status": "completed", "result": {
+        "development_escalations": [{"kind": "core_capability_request"}],
+    }}
+    session = {
+        "object_type": "skill", "object_id": "demo", "status": "waiting_for_core",
+        "current_task_id": task["task_id"], "task": task,
+        "links": {"development_ticket_id": "dticket.owner", "builder_repair_id": "repair.1"},
+        "development_ticket_synced_refs": ["dticket.owner:task.recovered"],
+        "development_ticket_sync": {"tickets": [{"ticket_id": "dticket.owner", "core_ticket_ids": []}]},
+    }
+    calls = []
+
+    def sync(_service, ticket_id, **kwargs):
+        calls.append((ticket_id, kwargs["automation_result"]["session"]["task"]["status"]))
+        return {"synchronized": True, "escalated": True, "ticket": {"status": "waiting_for_core"},
+                "core_requests": [{"ticket": {"ticket_id": "dticket.core"}}]}
+
+    monkeypatch.setattr(DevelopmentTicketService, "sync_builder_repair", sync)
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda self, value: dict(value))
+    for _ in range(2):
+        session = service._sync_linked_development_ticket_tasks(session)
+    assert calls == [("dticket.owner", "completed")]
+    assert session["development_ticket_sync"]["tickets"][0]["core_ticket_ids"] == ["dticket.core"]
 
 
 def test_core_escalation_stops_before_trial_and_waits_for_core(

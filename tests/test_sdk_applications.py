@@ -640,6 +640,7 @@ def test_sdk_application_mutations_forward_complete_review_context(monkeypatch) 
             "idempotency_key": "install-4",
             "data_policy": "retain",
             "access_redemption_id": None,
+            "webspace_id": "desktop",
         },
     )
     assert stub.calls[1] == (

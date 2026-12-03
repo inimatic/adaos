@@ -20,6 +20,8 @@ import time
 from typing import Any, Iterator
 import uuid
 
+from .continuation_observation import bind_observation, install_journal
+
 _log = logging.getLogger(__name__)
 _ADMITTED: ContextVar[dict | None] = ContextVar("admitted_continuation_call", default=None)
 _REPLAY: ContextVar[dict | None] = ContextVar("core_continuation_replay", default=None)
@@ -44,6 +46,7 @@ def _connect(path: Path) -> sqlite3.Connection:
         expires REAL NOT NULL, lease TEXT, lease_until REAL,
         attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
         UNIQUE(owner,key))""")
+    install_journal(db)
     return db
 
 
@@ -209,14 +212,26 @@ def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
             return _receipt(row)
         db.execute("INSERT INTO continuations(id,owner,key,binding,status,due,expires,lease_until) VALUES(?,?,?,?,?,?,?,?)",
                    (job_id, owner, key, encoded, "armed", now + interval, now + ttl, now + 600))
+        bind_observation(db, job_id, admission["ctx"], identity)
         row = db.execute("SELECT * FROM continuations WHERE id=?", (job_id,)).fetchone()
     admission["armed"].append(job_id)
     return _receipt(row)
 
 
 def _receipt(row: Any) -> dict:
-    return {"id": row["id"], "key": row["key"], "status": row["status"],
-            "attempts": row["attempts"], "expires_at": row["expires"], "error": row["error"]}
+    receipt = {"id": row["id"], "key": row["key"], "status": row["status"],
+               "attempts": row["attempts"], "expires_at": row["expires"], "error": row["error"]}
+    if _deadline_expired(row):
+        receipt["next_action"] = {
+            "kind": "review_deadline_renewal", "continuation_id": row["id"],
+            "expected_digest": json.loads(row["binding"])["pin"]["digest"],
+            "expected_expiry": row["expires"],
+        }
+    return receipt
+
+
+def _deadline_expired(row: Any) -> bool:
+    return row["status"] == "expired" and row["error"] == "authorization_window_expired"
 
 
 def current_record(key: str, *, outcome: str | None = None) -> dict | None:
@@ -255,10 +270,24 @@ def _claim(path: Path, now: float) -> dict | None:
 
 async def run_once(ctx: Any) -> bool:
     """Claim one durable intent, re-admit it and reconcile the same operation."""
+    from adaos.services.runtime_lifecycle import admit_runtime_work, is_draining
+
+    if is_draining():
+        return False
     path = _database(ctx)
     row = await asyncio.to_thread(_claim, path, time.time())
     if row is None:
         return False
+    with admit_runtime_work("tool.continuations", row["id"]) as admitted:
+        if not admitted:
+            with _connect(path) as db:
+                db.execute("UPDATE continuations SET status='waiting',lease=NULL,lease_until=NULL "
+                           "WHERE id=? AND lease=? AND status='running'", (row["id"], row["lease"]))
+            return False
+        return await _reconcile_claim(ctx, path, row)
+
+
+async def _reconcile_claim(ctx: Any, path: Path, row: dict) -> bool:
     binding = json.loads(row["binding"])
     marker = _REPLAY.set(binding)
     failure = None
@@ -419,7 +448,7 @@ def operator_readmit_runtime(
     target_digest: str, operator: str, approval_ref: str, reason: str, apply: bool = False,
     renew_ttl_s: int = 0, expected_expiry: float | None = None,
 ) -> dict:
-    """Local administrator recovery of one frozen intent after a code update.
+    """Local administrator recovery of one frozen intent after a code update or expiry.
 
     This is deliberately absent from the application SDK and HTTP ingress.
     The local CLI operator must explicitly authorize the reviewed target hash.
@@ -462,20 +491,27 @@ def operator_readmit_runtime(
         has_audit = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuation_readmissions'").fetchone()
         previous = (db.execute('SELECT * FROM continuation_readmissions WHERE continuation_id=? AND new_digest=? AND approval_ref=?',
                               (continuation_id, target_digest, approval_ref)).fetchone() if has_audit else None)
-        if previous is not None and previous['old_digest'] == expected_digest and binding['pin'] == pin:
+        if (previous is not None and previous['old_digest'] == expected_digest
+                and binding['pin']['digest'] == target_digest and _same_runtime(binding['pin'], pin)):
             if renew_ttl_s and (dict(previous).get('expires_before') != expected_expiry or dict(previous).get('renew_ttl_s') != renew_ttl_s):
                 raise ValueError('continuation_readmission_renewal_conflict')
             return {'ok': True, 'applied': True, 'idempotent': True, 'receipt': dict(previous)}
         if binding['pin']['digest'] != expected_digest:
             raise ValueError('continuation_expected_runtime_changed')
-        if (row['status'] not in ({'blocked','expired'} if renew_ttl_s else {'blocked'})
+        deadline_only = _deadline_expired(row)
+        if deadline_only:
+            if not renew_ttl_s or row['expires'] > time.time():
+                raise ValueError('continuation_explicit_deadline_renewal_required')
+            if expected_digest != target_digest or not _same_runtime(binding['pin'], pin):
+                raise ValueError('continuation_deadline_renewal_requires_original_runtime')
+        elif (row['status'] not in ({'blocked','expired'} if renew_ttl_s else {'blocked'})
                 or (row['expires'] <= time.time() and not renew_ttl_s)
                 or not any(s in (row['error'] or '') for s in ('continuation_runtime_changed', 'continuation_binding_conflict'))):
             raise ValueError('continuation_not_runtime_blocked')
         if renew_ttl_s and row['expires'] != expected_expiry:
             raise ValueError('continuation_readmission_expiry_changed')
         amended = {**binding, 'pin': pin}
-        encoded = json.dumps(amended, sort_keys=True, separators=(',', ':'))
+        encoded = row['binding'] if deadline_only else json.dumps(amended, sort_keys=True, separators=(',', ':'))
         receipt = {'id': 'readmission.' + uuid.uuid4().hex, 'continuation_id': continuation_id,
                    'old_digest': expected_digest, 'new_digest': target_digest,
                    'operator': operator, 'approval_ref': approval_ref, 'reason': reason,

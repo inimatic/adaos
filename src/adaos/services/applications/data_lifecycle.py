@@ -1124,8 +1124,11 @@ class LocalApplicationDataLifecycle:
 
     @recovery_access
     def prepare_beta(self, *, webspace_id: str, activate: Callable[[str], Mapping[str, Any]], allow_beta_data_reset=False,
-                     prepare_runtime_state: Callable[[str], Mapping[str, Any]] | None = None):
+                     prepare_runtime_state: Callable[[str], Mapping[str, Any]] | None = None,
+                     prepare_core_state: Callable[[str], Mapping[str, Any]] | None = None):
         def transfer(key):
+            if prepare_core_state is not None and prepare_core_state(key).get("ok") is not True:
+                raise RuntimeChannelConflict("Core-owned state adoption is not verified")
             for component in self.components:
                 databases = self._databases(component)
                 state_files = self.state_file_contracts[component.component_ref]

@@ -242,6 +242,7 @@ from adaos.services.runtime_lifecycle import (
     request_drain,
     reset_runtime_lifecycle,
     runtime_lifecycle_snapshot,
+    wait_for_runtime_work,
 )
 
 
@@ -1755,7 +1756,11 @@ async def _emit_shutdown_event(event_type: str, payload: dict[str, Any], *, drai
     except Exception:
         logging.getLogger("adaos.router").warning("failed to publish shutdown event %s", event_type, exc_info=True)
         return False
-    return await _wait_bus_idle(drain_timeout)
+    deadline = time.monotonic() + drain_timeout
+    idle = await asyncio.to_thread(wait_for_runtime_work, drain_timeout)
+    # A worker may publish its final result before releasing its reservation.
+    bus_idle = await _wait_bus_idle(max(0.0, deadline - time.monotonic()))
+    return idle and bus_idle
 
 
 async def _request_process_shutdown(delay_sec: float = _DEFAULT_SHUTDOWN_SIGNAL_DELAY_SEC) -> None:
@@ -3216,6 +3221,8 @@ class DrainResponse(BaseModel):
     node_state: str
     reason: str
     drain_timeout_sec: float
+    quiescent: bool
+    active_work: list[dict[str, Any]]
 
 
 class AdminRootMcpCallRequest(BaseModel):
@@ -3690,6 +3697,7 @@ async def admin_shutdown(body: ShutdownRequest, background: BackgroundTasks):
             "runtime-scoped shutdown skips subnet lifecycle events reason=%s",
             body.reason,
         )
+        await asyncio.to_thread(wait_for_runtime_work, body.drain_timeout_sec)
     app.state.shutdown_stopping_emitted = True
     background.add_task(_request_process_shutdown, body.signal_delay_sec)
     return ShutdownResponse(
@@ -3706,7 +3714,7 @@ async def admin_drain(body: DrainRequest):
     conf = get_ctx().config
     was_draining = is_draining()
     lifecycle = request_drain(reason=body.reason)
-    await _emit_shutdown_event(
+    quiescent = await _emit_shutdown_event(
         "subnet.draining",
         {
             "subnet_id": conf.subnet_id,
@@ -3720,6 +3728,8 @@ async def admin_drain(body: DrainRequest):
         node_state=lifecycle.node_state,
         reason=lifecycle.reason,
         drain_timeout_sec=body.drain_timeout_sec,
+        quiescent=quiescent,
+        active_work=runtime_lifecycle_snapshot()["active_work"],
     )
 
 

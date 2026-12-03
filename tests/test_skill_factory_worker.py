@@ -344,6 +344,11 @@ def test_implementation_sdk_contract_includes_automation_inventory_closure() -> 
     assert "resources" in system_contract["sections"]
     assert "members" in system_contract["sections"]
     assert "applications" in system_contract["sections"]
+    from adaos.sdk import system
+
+    assert set(system_contract["sections"]) == system._ALL_SECTIONS
+    assert system_contract["result"]["section_fields"]["operations"] == ["operations"]
+    assert system_contract["result"]["operation_snapshot"]["identity"] == ["node_id", "operation_id"]
     assert {"skills", "development", "activity", "technical"}.issubset(
         system_contract["sections"]
     )
@@ -432,6 +437,10 @@ def test_implementation_sdk_contract_explains_existing_communication_ports():
     assert "Core alone" in full["runtime"]["receipt_lookup"]
     assert "not_found" in full["runtime"]["receipt_lookup"]
     assert contract["publish"]["status"] == "committed"
+    delivery = contract["publish"]["continuation_delivery"]
+    assert "communication_context" in delivery["ingress"] and "defer_current" in delivery["arm"]
+    assert "publication_key" in delivery["replay"] and "continuations.complete" in delivery["replay"]
+    assert "publish.continuation_delivery" in bundle["runtime_rules"]["durable_continuation"]
     assert "output_policy_revision" in contract["select_output_routes"]["confirmation"]
 
 
@@ -3217,6 +3226,7 @@ def test_incomplete_orphan_is_failed_with_resumable_partial_candidate(
         "owner": "platform",
         "stage": "model_execution",
         "candidate_checkpoint_ready": True,
+        "model_outcome": "unconfirmed",
         "model_rerun_required": True,
         "recovery_mode": "resume_preserved_candidate",
     }
@@ -5662,6 +5672,7 @@ def test_validation_only_worker_never_calls_codex_or_changes_source(
     assert result["result"]["execution_strategy"] == "validation_only"
     assert result["result"]["no_source_change"] is True
     assert manifest.read_bytes() == before
+
     preflight = json.loads(
         (
             tmp_path
@@ -6683,8 +6694,11 @@ def test_codex_executor_materializes_filtered_commit_bound_sdk(
     (client_root / "src/app/renderer/widgets/list.widget.component.ts").write_text(
         "export const dirtyWorktreeValue = true\n", encoding="utf-8"
     )
-    executor = SubprocessCodexExecutor(repo_root=repo_root)
-
+    linked_root = tmp_path / "worker-checkout"
+    subprocess.run(["git", "worktree", "add", "--detach", str(linked_root), "HEAD"],
+                   cwd=repo_root, check=True, capture_output=True)
+    assert not (linked_root / client_root.relative_to(repo_root) / ".git").exists()
+    executor = SubprocessCodexExecutor(repo_root=linked_root)
     snapshot = executor._materialize_sdk_snapshot(tmp_path / "task-runtime")
 
     assert snapshot is not None
@@ -7203,6 +7217,30 @@ def test_codex_hard_safety_cap_is_distinct_from_budget_target() -> None:
 
     assert primary == 500_000
     assert billable == 3_456_000
+
+
+def test_explicit_ticket_budget_bounds_the_worker_and_its_repair_attempts(tmp_path):
+    from adaos.services.development_tickets import _autonomous_repair_budget
+
+    requested = {"max_tokens": 230000, "max_billable_tokens": 544502}
+    admitted = _autonomous_repair_budget({}, requested)
+    assignment = {"realize_request": {"artifacts": {"execution_budget": admitted}}}
+    budget = worker_module._codex_execution_token_budget(assignment)
+    remaining = worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    assert remaining == 544502
+    assert _codex_hard_safety_limits(max_tokens=230000, max_billable_tokens=544502,
+                                     authorized_billable_tokens=remaining)[1] == remaining
+    journal = tmp_path / "codex-events.jsonl"
+    journal.write_text(json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": 200000, "cached_input_tokens": 190000, "output_tokens": 1000}}), encoding="utf-8")
+    assert worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair") == 343502
+    journal.write_text('{"type":"item.completed"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="reconciled"):
+        worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    (tmp_path / "codex-token-budget.json").write_text('{"observed_billable_tokens":544490}', encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot admit"):
+        worker_module._remaining_authorized_billable_tokens(budget, tmp_path, "Repair")
+    assert "authorized_billable_tokens" not in _autonomous_repair_budget({"profile": "surgical_ui"}, None)
 
 
 def test_full_automation_prompt_compacts_ticket_package_duplicates() -> None:
@@ -8627,6 +8665,21 @@ def test_bounded_repair_validates_declared_activation_without_rewriting_manifest
     if assessment == "stale":
         assert "runtime.activation must match" in result["errors"][0]
     assert manifest.read_bytes() == before
+
+    if assessment == "stale":
+        owned_manifest = "skills/demo/skill.yaml"
+        changed.add(owned_manifest)
+        manifest.write_bytes(b"# retained formatting\n" + before)
+        result = worker._validate_builder_workspace(
+            {"constraints": {"mode": "dev_ticket_repair", "exact_changed_paths": [owned_manifest]}}, workspace,
+        )
+        assert result["ok"]
+        updated = manifest.read_bytes()
+        assert updated != b"# retained formatting\n" + before
+        import re
+        assert re.sub(rb"sha256:[0-9a-f]{64}", b"digest", updated) == re.sub(
+            rb"sha256:[0-9a-f]{64}", b"digest", b"# retained formatting\n" + before,
+        )
 
 
 def test_builder_records_subscriber_activation_and_rejects_stale_assessment(
@@ -10087,6 +10140,10 @@ def test_worker_records_budgeted_package_test_timeout_for_autonomous_repair(
     assert errors == [
         "skills/demo/tests: packaged pytest timed out after 180 seconds: partial output"
     ]
+    report = {"ok": False, "checks": checks, "errors": errors}
+    assert worker_module.packaged_validation_timed_out(report)
+    mixed = {**report, "errors": [*errors, "invalid manifest"]}
+    assert not worker_module.packaged_validation_timed_out(mixed)
     assert (
         worker_module._generated_test_budget({})["packaged_pytest_wall_seconds"] == 60
     )
@@ -10381,9 +10438,11 @@ def test_worker_skips_candidate_already_absorbed_by_refreshed_snapshot(
     assert json.loads(current_file.read_text(encoding="utf-8"))["value"] == "candidate"
 
 
-def test_worker_restores_explicit_cancelled_candidate_for_full_validation(
+@pytest.mark.parametrize("stop", ["cancelled", "expired"])
+def test_worker_restores_explicit_stopped_candidate_for_full_validation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stop: str,
 ) -> None:
     worker = LocalSkillFactoryWorker(
         state_dir=tmp_path / "state",
@@ -10424,9 +10483,9 @@ def test_worker_restores_explicit_cancelled_candidate_for_full_validation(
         "read_task",
         lambda _self, _task_id: {
             "task_id": source_task_id,
-            "status": "cancelled",
+            "status": stop,
             "attempts": 1,
-            "cancelled_at": cancelled_at,
+            stop + "_at": cancelled_at,
             "failure_history": [],
         },
     )
@@ -10461,6 +10520,19 @@ def test_worker_restores_explicit_cancelled_candidate_for_full_validation(
         },
     }
 
+    if stop == "expired":
+        (source_run / "runtime").mkdir()
+        (source_run / "runtime" / "state.json").write_text(json.dumps({"status": "cancelled"}))
+        (source_run / "output").mkdir()
+        (source_run / "output" / "test_report.json").write_text(json.dumps({
+            "ok": False, "checks": [{"kind": "pytest.packaged", "status": "timeout", "ok": False,
+                                      "path": "skills/demo/tests", "timeout_seconds": 60}],
+            "errors": ["skills/demo/tests: packaged pytest timed out after 60 seconds: ..."]}))
+        checkpoint = assignment["realize_request"]["artifacts"]["continuation_checkpoint"]
+        checkpoint.update(reason="expired_validation_timeout", source_expired_at="different-attempt")
+        with pytest.raises(ValueError, match="not replayable"):
+            worker._restore_continuation_candidate(assignment, workspace)
+        checkpoint["source_expired_at"] = cancelled_at
     restored = worker._restore_continuation_candidate(assignment, workspace)
 
     assert restored is not None
@@ -11602,8 +11674,9 @@ def test_worker_respects_model_attempt_budget_during_validation_repair(
         assert "required file missing" in calls[1]
 
 
+@pytest.mark.parametrize("retained", [False, True])
 def test_worker_returns_core_escalation_without_validating_unchanged_project(
-    tmp_path: Path,
+    tmp_path: Path, retained: bool,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     state_dir = tmp_path / "state"
@@ -11612,10 +11685,12 @@ def test_worker_returns_core_escalation_without_validating_unchanged_project(
     dev_skills.mkdir(parents=True)
     _core_created_skill_fixture(repo_root, dev_skills, "boundary_skill")
     factory = SkillFactoryService(state_dir=state_dir)
+    checkpoint = {"mode": "resume_preserved_candidate", "source_task_id": "task.saved"}
     factory.submit_realize_request(
         {
             "target": {"type": "skill", "id": "boundary_skill"},
             "constraints": {"mode": "dev_ticket_repair", "minimal_diff": True},
+            "artifacts": {"continuation_checkpoint": checkpoint} if retained else {},
             "repo": {"sparse_paths": ["skills/boundary_skill/"]},
         }
     )
@@ -11646,15 +11721,54 @@ def test_worker_returns_core_escalation_without_validating_unchanged_project(
         raise AssertionError("unchanged project validation must be skipped")
 
     worker._validate_workspace = fail_validation  # type: ignore[method-assign]
+    worker._sync_artifacts = fail_validation  # type: ignore[method-assign]
+    if retained:
+        def restore(assignment, workspace):
+            path = "skills/boundary_skill/handlers/main.py"
+            previous = tmp_path / "runs" / "task.saved" / "workspace" / path
+            previous.parent.mkdir(parents=True)
+            previous.write_text((workspace / path).read_text(encoding="utf-8") + "\n# retained candidate\n", encoding="utf-8")
+            shutil.copy2(previous, workspace / path)
+            return {**checkpoint, "changed_paths": [path]}
+        worker._restore_continuation_candidate = restore
 
     result = worker.run_once()
 
     assert result["ok"] is True, result
     assert result["result"]["no_source_change"] is True
+    assert result["result"]["changed_paths"] == []
     assert result["result"]["execution_strategy"] == "core_capability_escalation"
     assert result["result"]["development_escalations"][0]["component_ref"] == (
         "core:sdk.subscription"
     )
+
+
+@pytest.mark.parametrize("change", ["unchanged", "edited", "reverted", "added", "deleted", "different_source"])
+def test_escalation_compares_retained_source_with_its_admitted_checkpoint(tmp_path, change):
+    worker = object.__new__(LocalSkillFactoryWorker)
+    worker.runs_root = tmp_path
+    workspace = tmp_path / "task.new" / "workspace"
+    predecessor = tmp_path / "task.old" / "workspace"
+    workspace.mkdir(parents=True)
+    predecessor.mkdir(parents=True)
+    (workspace.parent / "runtime").mkdir()
+    checkout = {"mode":"resume_preserved_candidate", "source_task_id":"task.old"}
+    request = {"task_id":"task.new","realize_request":{"artifacts":{"continuation_checkpoint":checkout}}}
+    (workspace.parent / "runtime" / "continuation.json").write_text(json.dumps({**checkout,"changed_paths":["app.py"]}))
+    (predecessor / "app.py").write_text("print('retained')")
+    shutil.copy2(predecessor / "app.py", workspace / "app.py")
+    changed = ["app.py"]
+    if change == "edited":
+        (workspace / "app.py").write_text("print('other')")
+    elif change == "reverted":
+        changed = []
+    elif change == "added":
+        changed.append("other.py")
+    elif change == "deleted":
+        (workspace / "app.py").unlink()
+    elif change == "different_source":
+        checkout["source_task_id"] = "task.foreign"
+    assert worker._escalation_source_unchanged(request, workspace, changed) == (change == "unchanged")
 
 
 def test_worker_reasks_codex_to_repair_source_boundary_violation(

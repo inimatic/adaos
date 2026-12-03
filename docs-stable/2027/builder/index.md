@@ -11,6 +11,70 @@ observed, and rolled back.
 
 ## Current Shape
 
+### Long-running work
+
+Use the existing Core operation for publication, Beta acceptance and automatic
+updates. Opening or closing a view only changes the subscription. Applications
+can render the retained rows from `applications.operation_activity` with
+`feedback.taskProgress`. The binding, payload and sample rows are available
+from `adaos.sdk.applications.operation_activity_contract()`. Apply an entire
+snapshot on reconnect and key each row by its operation ID and revision.
+
+For application-owned work, persist the next step before returning control.
+`adaos.sdk.workflow` provides durable governed decisions and activity identities.
+`adaos.sdk.execution` submits and reconciles an execution under its original
+identity. A tool that must resume in its admitted context can use
+`adaos.sdk.continuations.defer_current`, `is_replay`, `get` and `complete`.
+Keep the original reply route with the saved result. Check the effect receipt
+before repeating an external request after a crash.
+
+When a skill starts a background job from an owned conversation, resolve
+`adaos.sdk.conversation.communication_context` in the admitted start tool.
+If the context is ready, save its conversation ID and thread ID with the job
+under its original request identity. Declare `durable_replay: true` on
+each mutating entry point that arms the job, including a wrapper such as
+an import tool. Register `defer_current` before starting the background work.
+Choose a replay lifetime that covers the job and fits the tool's declared
+limit. Expose a missing conversation or expired continuation in job status.
+
+On ordinary expiry, `continuations.get(key)` supplies a `next_action` with
+kind `review_deadline_renewal`, the continuation ID, the original runtime
+digest and the reviewed expiry. Show this action alongside the saved result.
+A local operator can inspect `adaos dev readmit-continuation` with that ID,
+the original digest for both digest arguments, the exact expiry and a bounded
+`--renew-ttl-seconds`. Applying the review requires an operator, approval
+reference, reason and `--apply`. Core rechecks the original caller's access
+on replay and keeps the existing job identity and reply destination.
+
+The service can then checkpoint and commit its terminal result after a
+restart. Core re-enters the original tool with the admitted caller. On replay,
+read the same job. While it is still running, return and let Core schedule
+the next check. Once it finishes, call `adaos.sdk.conversation.publish` with
+the captured conversation and thread, the saved result and a stable
+`publication_key`. Complete the continuation after receiving the committed
+receipt. A replay after publication can retrieve that receipt with the same
+key and content. Core owns the external delivery retries.
+
+Core exposes the subnet's operation metadata through
+`adaos.sdk.system.get_operational_snapshot(sections=["operations"])`.
+Each entry identifies its node, operation, status, revision and last update.
+Connected members exchange retained revisions with their hub. An offline node
+can show an older observation until it reconnects. A public release can be
+correlated with an installation on another subnet using the release digest.
+
+Core records the lifecycle of a new SDK continuation when its admitted
+invocation has a desktop. The operation ID is the ID in the continuation
+receipt. The node records scheduling, waiting, each execution attempt and the
+outcome in the same transaction as the queue change. The subnet snapshot
+exposes these stages and their timestamps. The invocation arguments and
+reply route stay in the local queue. Continuations created before this
+observation support remain available through their original SDK receipts.
+
+Qualify long-running changes by stopping a worker after its effect commits
+and before it sends its result. Restart it and verify the same operation ID,
+one external effect and delivery to the original recipient. Also exercise a
+normal drain, reconnecting an observer and a decision that needs user input.
+
 Builder work is organized around:
 
 - intent capture and clarification;
@@ -18,6 +82,14 @@ Builder work is organized around:
 - automation implementation in an isolated development flow;
 - validation, evidence, and source checkpoints;
 - human acceptance before release or activation.
+
+When a packaged test suite runs out of time, Builder keeps the candidate and
+its test report. Retrying validation runs the tests again on the same source.
+For a report containing only timeouts, the retry doubles the previous test
+allowance up to the task's authorized wall time and the platform limit. This
+path also works after the executor deadline if the stopped worker retained the
+timeout report and the source and SDK contract still match. The retry starts
+no model turn.
 
 During Automation, prefix an informational chat message with `/note`, followed
 by the note text. Builder keeps it in the discussion and acknowledges it without
@@ -94,6 +166,12 @@ external users:
 - Generated changes remain reviewable.
 - Runtime activation is separate from drafting.
 - Validation evidence matters more than model confidence.
+
+## Token limits for autonomous repairs
+
+Passing an explicit positive `execution_budget.max_billable_tokens` when starting an autonomous Dev Ticket repair sets its authorization limit. Builder counts input, including cached input, and output across the task's model attempts. A validation-only continuation skips model execution. An automatically selected work profile still has an advisory target and a separate safety threshold.
+
+Builder checks the remaining allowance before starting a model attempt and monitors the local CLI journal while it runs. The provider can report an in-flight turn after a local stop threshold has been reached. The operation receipt records the observed usage. That figure can exceed the threshold.
 
 ## Current Limits
 

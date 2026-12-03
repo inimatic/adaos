@@ -21,7 +21,7 @@ def fixture(tmp_path, monkeypatch):
     source.mkdir()
     (source / "handler.py").write_text("version = 1\n")
     manifest = tmp_path / "resolved.json"
-    manifest.write_text(json.dumps({"source": str(source), "tools": {"run": {"durable_replay": True}}}))
+    manifest.write_text(json.dumps({"name": "sample", "source": str(source), "tools": {"run": {"durable_replay": True}}}))
     manager = SimpleNamespace(runtime_status=lambda skill: {"resolved_manifest": str(manifest)},
                               dev_runtime_status=lambda skill: {"resolved_manifest": str(manifest)})
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path / "state"))
@@ -162,6 +162,59 @@ def test_read_tool_can_observe_but_cannot_complete_even_for_owner(fixture):
             assert queue.current_record("run-1")["status"] == "waiting"
             with pytest.raises(PermissionError, match="admitted_mutation"):
                 queue.current_record("run-1", outcome="completed")
+
+
+def test_scoped_continuation_observation_replays_committed_states_across_nodes(fixture, tmp_path):
+    from adaos.services.continuation_observation import project_events
+    from adaos.services.operation_registry import OperationRegistry
+
+    f = fixture
+    f.ctx.config = SimpleNamespace(node_id="member", subnet_id="tenant")
+    path = queue._database(f.ctx)
+    with verified_caller(f.actor), verified_invocation(request_id="r", idempotency_key="k", webspace_id="desktop"):
+        with queue.admitted_tool(f.ctx, f.manager, f.body, f.request, mutating=True):
+            receipt = queue.defer_current(key="private-operation-key", retry_after_s=1, ttl_s=120)
+    operation = receipt["id"]
+    registry = OperationRegistry(tmp_path / "registry", "tenant", "member")
+    assert project_events(registry, path, 1) == 1
+    with queue._connect(path) as db:
+        db.execute("UPDATE continuations SET status='cancelled' WHERE id=?", (operation,))
+        db.rollback()
+    due(f)
+    claim = queue._claim(path, time.time())
+    assert claim["id"] == operation
+    with verified_caller(f.actor), verified_invocation(request_id="finish", idempotency_key="k"):
+        with queue.admitted_tool(f.ctx, f.manager, f.body, f.request, mutating=True):
+            queue.current_record("private-operation-key", outcome="completed")
+
+    registry = OperationRegistry(tmp_path / "registry", "tenant", "member")
+    assert project_events(registry, path, 10) == 3
+    assert project_events(registry, path, 10) == 0
+    foreign = OperationRegistry(tmp_path / "registry", "other-tenant", "member")
+    assert project_events(foreign, path, 10) == 4
+    assert not foreign.snapshot()["items"]
+    hub = OperationRegistry(tmp_path / "hub", "tenant", "hub")
+    request = registry.request("hub")
+    hub.respond("member", request)  # interruption before acknowledgement
+    registry.acknowledge("hub", hub.respond("member", request))
+    history = hub.history("member", operation)
+    assert [row["stage"] for row in history] == ["planned", "waiting", "applying", "completed"]
+    assert len({row["started_at"] for row in history}) == 1
+    assert not hub.snapshot(webspace_id="another")["items"]
+    assert all(row["kind"] == "continuation" and row["webspace_id"] == "desktop" for row in history)
+    assert all(secret not in json.dumps(history) for secret in ("private-operation-key", "photo-1", "intent-1", "owner"))
+
+
+def test_continuation_without_verified_desktop_stays_with_its_owner(fixture, tmp_path):
+    from adaos.services.continuation_observation import project_events
+    from adaos.services.operation_registry import OperationRegistry
+
+    f = fixture
+    f.ctx.config = SimpleNamespace(node_id="member", subnet_id="tenant")
+    assert register(f)["status"] == "armed"  # the body does contain a desktop
+    registry = OperationRegistry(tmp_path / "registry", "tenant", "member")
+    assert project_events(registry, queue._database(f.ctx), 10) == 0
+    assert record(f)["status"] == "waiting"
 
 
 def test_runtime_compilation_preserves_and_revokes_replay_opt_in(tmp_path):
@@ -363,6 +416,83 @@ def test_replay_registration_keeps_frozen_binding_after_identical_slot_copy(fixt
     finally:queue._REPLAY.reset(marker)
     assert second['id']==first['id']
     assert json.loads(record(f)['binding'])==binding
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_ownership", [False, True])
+@pytest.mark.parametrize("expired_before_delivery", [False, True])
+async def test_replay_commits_headless_result_to_captured_conversation(fixture, monkeypatch, tmp_path, lose_ownership, expired_before_delivery):
+    from starlette.responses import Response
+    from adaos.apps.api import tool_bridge
+    from adaos.sdk import access, continuations, conversation
+    from adaos.sdk.io.context import io_meta
+    from adaos.services import conversation_store
+    from adaos.services.agent_context import get_ctx
+
+    f = fixture
+    f.body.dev = False
+    f.request.state.adaos_verified_caller = f.actor
+    get_ctx().skill_ctx.set_loaded("sample", tmp_path)
+    for chat in ("original", "later"):
+        conversation.open(conversation_id=chat, owner="skill:sample", webspace_id="desktop-dev")
+    channel = dict(webspace_id="desktop-dev", channel_id="general", owner="skill:sample")
+    conversation_store.upsert_dialog_channel(**channel, conversation_id="original")
+    journal = tmp_path / "job.json"
+    receipts = []
+
+    async def skill_handler(body, request, response, ctx):
+        assert access.current_user() == {"kind": "user", "id": "owner"}
+        with queue.admitted_tool(ctx, f.manager, body, request, mutating=True):
+            if not continuations.is_replay():
+                origin = conversation.communication_context(webspace_id="desktop-dev")
+                assert origin["status"] == "ready"
+                journal.write_text(json.dumps({key: origin[key] for key in ("conversation_id", "thread_id")}))
+                return continuations.defer_current(key="scan", retry_after_s=1, ttl_s=3600)
+            job = json.loads(journal.read_text())
+            if "result" in job:
+                receipt = conversation.publish(conversation_id=job["conversation_id"], thread_id=job["thread_id"],
+                                               publication_key="scan/terminal", text=job["result"])
+                receipts.append(receipt)
+                if len(receipts) == 1:
+                    raise asyncio.CancelledError  # Worker lost after the durable publication commit.
+                continuations.complete("scan")
+
+    monkeypatch.setattr(tool_bridge, "_call_tool_with_identity", skill_handler)
+    with io_meta({"conversation_id": "original", "thread_id": "chosen-thread"}):
+        await tool_bridge.call_tool(f.body, f.request, Response(), f.ctx)
+    conversation_store.upsert_dialog_channel(**channel, conversation_id="later")
+    due(f)
+    assert await queue.run_once(f.ctx)
+    assert record(f)["status"] == "waiting" and not receipts
+    saved = json.loads(journal.read_text())
+    journal.write_text(json.dumps({**saved, "result": "Scan finished"}))
+    if expired_before_delivery:
+        with queue._connect(queue._database(f.ctx)) as db:
+            db.execute("UPDATE continuations SET expires=100")
+        assert not await queue.run_once(f.ctx)
+        review = queue._receipt(record(f))["next_action"]
+        queue.operator_readmit_runtime(
+            f.ctx, f.manager, review["continuation_id"], expected_digest=review["expected_digest"],
+            target_digest=review["expected_digest"], expected_expiry=review["expected_expiry"],
+            operator="local-owner", approval_ref="decision:scan-renewal", reason="Deliver saved result",
+            apply=True, renew_ttl_s=300,
+        )
+    due(f)
+    if lose_ownership:
+        conversation_store.upsert_conversation(conversation_id="original", webspace_id="desktop-dev", owner="skill:other")
+        assert await queue.run_once(f.ctx)
+        assert record(f)["status"] == "blocked" and not receipts
+        assert conversation_store.list_messages("original") == []
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await queue.run_once(f.ctx)
+        with queue._connect(queue._database(f.ctx)) as db:
+            db.execute("UPDATE continuations SET lease_until=0 WHERE status='running'")
+        assert await queue.run_once(f.ctx)
+        assert record(f)["status"] == "completed" and receipts[0] == receipts[1]
+        messages = conversation_store.list_messages("original")
+        assert [(m["thread_id"], m["text"]) for m in messages] == [("chosen-thread", "Scan finished")]
+    assert conversation_store.list_messages("later") == []
 
 
 @pytest.mark.asyncio

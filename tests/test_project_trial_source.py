@@ -32,6 +32,35 @@ def _retain_accepted(publication, snapshot, *, kind='skill', name='worker', chan
     return journal
 
 
+@pytest.mark.parametrize("dirty_primary", [False, True])
+def test_owned_companion_trial_checks_primary_source_before_capture(trial, monkeypatch, dirty_primary):
+    owner, args, remote, live, _, publication = trial
+    workspace = live.parents[3]
+    project = workspace / "projects/demo/project.yaml"
+    definition = yaml.safe_load(project.read_bytes())
+    definition["components"]["owned"].append({"ref": "skill:provider", "role": "implementation"})
+    project.write_text(yaml.safe_dump(definition), encoding="utf-8")
+    provider = workspace / "skills/provider"
+    provider.mkdir()
+    (provider / "skill.yaml").write_text("name: provider\nversion: 1.0.0\n", encoding="utf-8")
+    primary = publication.load_pushed_source("skill", "worker")
+    provider_source = SourceSnapshot((("skill.yaml", (provider / "skill.yaml").read_bytes()),))
+    checkpoints = {"worker": primary, "provider": SimpleNamespace(source_ref=SimpleNamespace(revision="b"*40),
+        source_tree=provider_source.tree(), change_ids=("provider-change",))}
+    monkeypatch.setattr(publication, "load_pushed_source", lambda kind, name: checkpoints[name])
+    monkeypatch.setattr(owner, "prepare_project_candidate_from_source_checkpoint", lambda *a, **k: {"evidence": k["validation_evidence"]})
+    args.update(source_name="provider", source_revision="b"*40, change_ids=("provider-change",))
+    if dirty_primary:
+        live.write_text("changed after primary checkpoint", encoding="utf-8")
+        with pytest.raises(SourceSyncError, match="changed after Automation"):
+            owner.prepare_project_candidate("demo", **args)
+        assert remote.writes == 0
+    else:
+        candidate = owner.prepare_project_candidate("demo", **args)
+        assert candidate["evidence"]["source_snapshot_digest"] == capture_project(workspace, "demo").digest
+        assert remote.writes == 1
+
+
 def test_real_environment_identity_survives_persistence_for_restart_reuse():
     identity = source_validation.validation_environment()
     assert json.loads(json.dumps(identity)) == identity
@@ -298,13 +327,17 @@ def test_completed_packages_survive_later_timeout_with_sufficient_inherited_budg
     assert receipt['packages'][0]['reused'] is True
 
 
-def test_real_publication_replay_keeps_candidate_and_release_after_later_dev_edits(source, tmp_path, monkeypatch):
+@pytest.mark.parametrize("changed_core", [False, True])
+def test_real_publication_replay_keeps_candidate_and_release_after_later_dev_edits(source, tmp_path, monkeypatch, changed_core):
     from adaos.domain.artifact_release import ArtifactSourceRef
     from adaos.sdk.developer.compositions import _new_project_definition
     from adaos.services.artifact_pipeline import ArtifactPublicationService
+    from adaos.services.contract_evolution import usage
     from test_artifact_publication_service import _Remote, _scenario
     workspace, forge, sync = source
     scenario = _scenario(workspace / 'scenarios')
+    (scenario / 'dashboard-source.json').write_text('{"kind":"mcp","toolId":"applications.list"}', encoding='utf-8')
+    monkeypatch.setattr(usage, 'current_contracts', lambda: {'mcp:applications.list': {'version': 1}})
     (scenario / 'tests').mkdir()
     (scenario / 'tests/test_source.py').write_text('def test_source():\n    assert True\n', encoding='utf-8')
     manifest = workspace / 'projects/demo/project.yaml'
@@ -332,9 +365,19 @@ def test_real_publication_replay_keeps_candidate_and_release_after_later_dev_edi
                 change_ids=('accepted',), idempotency_key='real-trial')
     first = owner.prepare_project_candidate('demo', **args)
     (scenario / 'webui.json').write_text('{"newer_local_work": true}', encoding='utf-8')
+    if changed_core:
+        monkeypatch.setattr(source_validation, 'validation_environment', lambda: {'core': 'upgraded'})
+        monkeypatch.setattr(usage, 'current_contracts', lambda: {'mcp:applications.list': {'version': 2}})
     second = owner.prepare_project_candidate('demo', **args)
     assert second['candidate'] == first['candidate']
     assert second['release'] == first['release']
-    assert second['source_validation']['reused'] is True
+    assert second['source_validation']['reused'] is (not changed_core)
     assert forge.writes == 1
     assert (scenario / 'webui.json').read_text() == '{"newer_local_work": true}'
+    if changed_core:
+        def reject_current_contract(plan, store):
+            assert plan.release.release_digest == first['candidate']['release_digest']
+            raise RuntimeError('current contract admission rejected')
+        publication.preflight_portable_contracts = reject_current_contract
+        with pytest.raises(RuntimeError, match='current contract admission rejected'):
+            owner.prepare_project_candidate('demo', **args)

@@ -11,6 +11,7 @@ def isolated_receipts(monkeypatch):
     monkeypatch.setattr(convergence, "_repairs", OrderedDict())
     monkeypatch.setattr(convergence, "_navigations", OrderedDict())
     monkeypatch.setattr(convergence, "_navigation_requests", OrderedDict())
+    monkeypatch.setattr(convergence, "_browser_navigation_sequences", OrderedDict())
 
 
 def contract(generation="g1"):
@@ -28,6 +29,23 @@ def test_delayed_durable_navigation_cannot_restore_the_older_scenario(monkeypatc
         index.set_workspace_current_scenario_overlay('b', 'old-scenario', navigation_id='old')
     index.set_workspace_current_scenario_overlay('b', 'new-scenario', navigation_id='new')
     assert writes == [('b', 'new-scenario')]
+
+
+def test_browser_navigation_rejects_an_earlier_intent_that_first_arrives_late():
+    stream = f"nav:browser:{'a' * 32}"
+    latest = f"{stream}:3"
+    delayed = f"{stream}:2"
+    independent = f"nav:browser:{'b' * 32}:1"
+
+    assert convergence.claim_navigation('desktop', latest)
+    assert not convergence.claim_navigation('desktop', delayed)
+    assert convergence.claim_navigation('desktop', latest)  # same intent can use another transport
+    assert convergence.navigation_is_current('desktop', latest)
+
+    assert convergence.claim_navigation('other-desktop', delayed)
+    assert convergence.claim_navigation('desktop', independent)
+    assert not convergence.claim_navigation('desktop', delayed)
+    assert convergence.navigation_is_current('desktop', independent)
 
 
 def test_a_durable_commit_does_not_serialize_other_desktops():

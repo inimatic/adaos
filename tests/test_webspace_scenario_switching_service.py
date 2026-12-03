@@ -44,6 +44,25 @@ async def test_async_ws_http_retries_share_cold_admission_without_cancelling_it(
     assert service._admissions == {}
 
 
+@pytest.mark.asyncio
+async def test_late_browser_intent_never_preflights_an_older_destination():
+    from adaos.services.yjs.projection_convergence import claim_navigation, navigation_is_current
+
+    webspace = 'isolated-browser-order'
+    stream = f"nav:browser:{'c' * 32}"
+    latest = f'{stream}:2'
+    operations = Mock()
+    service = WebspaceScenarioSwitchingService()
+    assert claim_navigation(webspace, latest)
+
+    with pytest.raises(RuntimeError, match='navigation_superseded'):
+        await service.switch(operations, webspace, 'applications', wait_for_rebuild=False,
+                             request_id=f'{stream}:1')
+
+    operations.describe_operational_state.assert_not_called()
+    assert navigation_is_current(webspace, latest)
+
+
 def test_same_navigation_retry_joins_pending_atomic_projection_before_selector_changes():
     service = WebspaceScenarioSwitchingService()
     state = {"pending": True, "scenario_id": "chat", "request_id": "nav:one"}

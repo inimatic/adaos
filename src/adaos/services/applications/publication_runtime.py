@@ -7,6 +7,7 @@ from pathlib import Path
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx, use_ctx
 from adaos.services.mutation_lock import MutationLockTimeout
+from adaos.services.runtime_lifecycle import admit_runtime_work
 from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
 from .development import ApplicationDevelopmentCoordinator, ApplicationDevelopmentOutcomeUnknown
@@ -26,7 +27,9 @@ def reconcile_queued_publication(owner) -> None:
                      and item["status"] in {"planned", "applying"}), key=lambda item: item["created_at"])
     for item in queued:
         try:
-            with use_ctx(owner):
+            with admit_runtime_work("applications.publication", item["operation_id"]) as admitted, use_ctx(owner):
+                if not admitted:
+                    continue
                 operation = coordinator.get(item["operation_id"])
                 coordinator.recover(operation["operation_id"], actor_ref=operation["actor_ref"],
                     subnet_ref=operation["subnet_ref"], capability="applications.recover",

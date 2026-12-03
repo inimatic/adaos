@@ -33,6 +33,7 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
     "adaos.sdk.applications",
     "adaos.sdk.automation",
     "adaos.sdk.builder.applications",
+    "adaos.sdk.builder.automation",
     "adaos.sdk.builder.prototype",
     "adaos.sdk.builder.workflow",
     "adaos.sdk.builder.semantic_ui",
@@ -480,7 +481,8 @@ def _public_facade_symbols(level: str) -> list[dict[str, Any]]:
             module = importlib.import_module(module_name)
         except Exception:  # pragma: no cover - optional SDK modules may be unavailable
             continue
-        for name in list(getattr(module, "__all__", ()) or ()):
+        names = getattr(module, "__sdk_exports__", getattr(module, "__all__", ()))
+        for name in names or ():
             value = getattr(module, str(name), None)
             if not inspect.isfunction(value):
                 continue

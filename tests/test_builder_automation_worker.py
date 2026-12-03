@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from adaos.services.builder import automation as automation_module
 from adaos.services.builder.automation_worker import (
     _run_until_settled,
@@ -51,6 +53,36 @@ def test_durable_worker_retries_its_exact_session_while_node_is_busy() -> None:
     assert result["status"] == "completed"
     assert service.run_calls == 2
     assert sleeps == [0.25]
+
+
+def test_model_projection_reopens_the_original_scope_and_requires_exact_evidence():
+    project = automation_module.BuilderAutomationService.project_session
+    session = {"session_id": "automation.skill.a", "current_task_id": "task.2", "webspace_id": "observer",
+               "status": "failed", "task": {"task_id": "task.2", "status": "failed", "realize_request": {"links": {
+                   "automation_session_id": "automation.skill.a",
+                   "reply_scope": {"webspace_id": "desktop", "topic_id": "topic.1"}}},
+                   "failure_history": [{"stage": "model_execution", "details": {
+                       "classification": {"model_outcome": "unconfirmed"}}}]},
+               "last_result": {"task_id": "task.1", "status": "completed", "provenance": {"execution_strategy": "codex"}}}
+    activity = project(session)["model_activity"]
+    assert activity["status"] == "reconciliation_required"
+    assert activity["reply_scope"] == {"webspace_id": "desktop", "topic_id": "topic.1"}
+    assert activity["next_action"] == "get_diagnostics"
+    assert project(session)["model_activity"] == activity
+
+    session["last_result"]["task_id"] = "task.2"
+    assert project(session)["model_activity"]["status"] == "result_recorded"
+    session["current_task_id"] = "task.3"
+    assert project(session)["model_activity"]["status"] == "unobserved"
+    assert project(session)["model_activity"]["reply_scope"] == {}
+
+
+def test_worker_yields_a_core_blocked_task_to_the_next_qualified_executor() -> None:
+    service = _QueuedService()
+    service.status = "waiting_for_core"
+    result = _run_until_settled(service, "automation.skill.research", sleep=lambda _: pytest.fail("worker kept an idle lease"))
+    assert result["status"] == "waiting_for_core"
+    assert service.run_calls == 0
 
 
 def test_durable_worker_does_not_reexecute_an_assigned_session() -> None:
