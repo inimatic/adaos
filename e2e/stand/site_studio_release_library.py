@@ -11,7 +11,7 @@ def repair_release_library(page,app,query,command,update):
     visible="$state.authoring_tool === 'publication'"
     isolated="$state.release_library.available === true && $state.release_library.has_domains === true"
     initial_publication="$state.release_library.available === true && $state.release_library.has_domains === false"
-    refresh=lambda on:command(on,'query_prepared_releases',params={'offset':'$state.release_library_offset'},resultStateKey='release_library',errorStateKey='publication_error')
+    refresh=lambda on:command(on,'query_prepared_releases',params={'offset':'$state.release_library_offset'},resultStateKey='release_library',errorStateKey='publication_error',invalidates=['site-studio:release-library'])
     for action in widgets.get('authoring_tools',{}).get('actions',[]):
         if action.get('on')=='click:publication':action.setdefault('followups',[]).append(refresh('click:publication'))
     for identifier in ['publication_commands','publication_plan','component_upgrade_commands']:
@@ -40,19 +40,19 @@ def repair_release_library(page,app,query,command,update):
     retain=command('click:retain-release','prepare_site_release',params={
         'expected_revision_id':'$state.publication_context.item.active_revision_id',
         'expected_source_digest':'$state.publication_context.item.active_source_digest'},
-        resultStateKey='prepared_release_result',errorStateKey='publication_error',timeoutMs=600000,
+        resultStateKey='prepared_release_result',errorStateKey='publication_error',timeoutMs=600000,invalidates=['site-studio:release-library'],
         followups=[refresh('click:retain-release'),update('click:retain-release',publication_pending=False,
             selected_release_id='$state.prepared_release_result.release.release_id',
             selected_release_context='$state.prepared_release_result.release',
             publication_task={'id':'site-release','label':'Подготовка версии','status':'completed','message':'Версия сохранена. Действующие домены не изменены.'})])
-    observe=command('click:retain-release','query_publication',resultStateKey='publication_context',errorStateKey='publication_error',followups=[retain])
+    observe=command('click:retain-release','query_publication',resultStateKey='publication_context',errorStateKey='publication_error',invalidates=[],followups=[retain])
     prepare=update('click:retain-release',publication_pending=True,publication_feedback_visible=True,publication_error={},
         publication_task={'id':'site-release','label':'Подготовка версии','status':'running','message':'Сохраняем неизменяемый снимок черновика.'})
     prepare['followups']=[observe]
     publish=command('click:assign-release','publish_prepared_release',params={
         'release_id':'$state.release_publish_request.release_id','hostname':'$state.release_publish_request.hostname',
         'expected_assignment_digest':'$state.release_publish_request.assignment_digest','confirmed':True},
-        resultStateKey='release_publication_result',errorStateKey='publication_error',timeoutMs=600000,
+        resultStateKey='release_publication_result',errorStateKey='publication_error',timeoutMs=600000,invalidates=['site-studio:release-library'],
         followups=[refresh('click:assign-release'),update('click:assign-release',publication_pending=False,
             release_target_context={},release_target_hostname='',publication_task={'id':'site-release','label':'Публикация версии',
                 'status':'completed','message':'Выбранный домен обновлён. Другие домены сохранили свои версии.'})])
