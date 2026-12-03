@@ -145,6 +145,8 @@ def main():
         if release_permission:
             item['side_effects']='external_write' if write else 'read_only'
             item['application_access']={'permission':release_permission}
+            if write:
+                item['timeout_seconds']=600
         manifest["tools"].append(item)
         manifest["exports"]["tools"].append(name)
     main_functions = {node.name: node for node in ast.parse(text).body if isinstance(node, ast.FunctionDef)}
