@@ -63,12 +63,12 @@ def repair_release_library(page,app,query,command,update):
     assign.update(confirmation={'message':'Опубликовать $state.selected_release_context.title на $state.release_target_hostname? Остальные домены сохранят свои версии.',
                                 'confirmLabel':'Опубликовать на $state.release_target_hostname'},followups=[publish])
     controls={'id':'release_library_commands','type':'ui.actions','area':'authoring','visibleIf':visible,
-        'inputs':{'variant':'adaptiveToolbar','singleLine':False,'buttons':[
-            {'id':'refresh-releases','label':'Обновить версии'},
-            {'id':'retain-release','label':'Подготовить версию','enabledIf':'$state.release_library.available === true && $state.publication_pending !== true'},
-            {'id':'assign-release','label':'Опубликовать выбранную версию','enabledIf':"$state.release_library.can_publish === true && $state.selected_release_id !== '' && $state.release_target_hostname !== '' && $state.publication_pending !== true && $state.release_target_context.publication_pending !== true"},
-            {'id':'earlier-releases','label':'Ранее','enabledIf':'$state.release_library.has_next === true'},
-            {'id':'newer-releases','label':'Новее','enabledIf':'$state.release_library.has_previous === true'}]},
+        'inputs':{'variant':'autoOverflow','singleLine':True,'buttons':[
+            {'id':'refresh-releases','label':'Обновить','title':'Обновить список подготовленных версий'},
+            {'id':'retain-release','label':'Подготовить','title':'Сохранить текущий черновик как новую версию','enabledIf':'$state.release_library.available === true && $state.publication_pending !== true'},
+            {'id':'assign-release','label':'Опубликовать','title':'Опубликовать выбранную версию на выбранном домене','enabledIf':"$state.release_library.can_publish === true && $state.selected_release_id !== '' && $state.release_target_hostname !== '' && $state.publication_pending !== true && $state.release_target_context.publication_pending !== true"},
+            {'id':'earlier-releases','label':'Ранее','visibleIf':'$state.release_library.has_next === true'},
+            {'id':'newer-releases','label':'Новее','visibleIf':'$state.release_library.has_previous === true'}]},
         'actions':[refresh('click:refresh-releases'),prepare,assign]}
     at=page['widgets'].index(widgets['publication_commands'])
     for on,offset in [('click:earlier-releases','$state.release_library.next_offset'),('click:newer-releases','$state.release_library.previous_offset')]:
