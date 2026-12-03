@@ -62,7 +62,7 @@ def repair_release_library(page,app,query,command,update):
         publication_task={'id':'site-release','label':'Публикация версии','status':'running','message':'Переключаем только выбранный домен.'})
     assign.update(confirmation={'message':'Опубликовать $state.selected_release_context.title на $state.release_target_hostname? Остальные домены сохранят свои версии.',
                                 'confirmLabel':'Опубликовать на $state.release_target_hostname'},followups=[publish])
-    controls={'id':'release_library_commands','type':'ui.form','area':'authoring','visibleIf':visible,
+    controls={'id':'release_library_commands','type':'ui.actions','area':'authoring','visibleIf':visible,
         'inputs':{'variant':'adaptiveToolbar','singleLine':False,'buttons':[
             {'id':'refresh-releases','label':'Обновить версии'},
             {'id':'retain-release','label':'Подготовить версию','enabledIf':'$state.release_library.available === true && $state.publication_pending !== true'},
