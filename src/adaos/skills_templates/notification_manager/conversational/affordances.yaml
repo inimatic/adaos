@@ -1,0 +1,21 @@
+schema: adaos.conversational.affordances.v1
+package_id: notification_manager_example
+affordances:
+  - id: explain_delivery
+    kind: query
+    label: Explain delivery
+    description: Resolve eligibility, matched rule and dispatch outcomes for an exact private notification.
+    workflow: null
+    skill_invocation: {skill_id: notification_manager_example, operation_id: review_notification}
+    action_policy: {schema: adaos.conversation.action_policy.v1, risk_class: read, side_effect: none, confirmation: none}
+    required_capabilities: [notifications.manage]
+    output_refs: [notification_reference_required]
+  - id: change_delivery
+    kind: skill_invocation
+    label: Manage this notification category
+    description: Apply a revision-checked rule to the source of a selected notification.
+    workflow: null
+    skill_invocation: {skill_id: notification_manager_example, operation_id: change_notification_routing}
+    action_policy: {schema: adaos.conversation.action_policy.v1, risk_class: local_reversible, side_effect: reversible, confirmation: none}
+    required_capabilities: [notifications.manage]
+    output_refs: [notification_reference_required]

@@ -77,7 +77,9 @@ class NotificationSDKRuntime:
         require_skill_capability(self.ctx, "notifications.manage")
         user = principal(self.ctx, write=write)
         application = access.application()
-        if not application or application.get("subject_ref") != user:
+        skill = self.ctx.skill_ctx.get()
+        if (not application or application.get("subject_ref") != user or not skill
+                or application.get("component_ref") != f"skill:{skill.name}"):
             raise PermissionError("notification manager needs a verified Application context")
         if application.get("runtime_source") == "dev":
             permissions = application.get("permission_profile") or {}

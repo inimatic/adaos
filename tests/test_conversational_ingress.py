@@ -8,7 +8,7 @@ from adaos.services.conversational_compiler import resolve_message
 from adaos.services.governed_workflow import compile_definition, new_instance, workflow_ref
 
 
-EXAMPLE = Path(__file__).parents[1] / "examples" / "conversational-workflow-skill"
+EXAMPLE = Path(__file__).parents[1] / "src/adaos/skills_templates/conversational_workflow"
 
 
 def _instance_ref() -> dict:

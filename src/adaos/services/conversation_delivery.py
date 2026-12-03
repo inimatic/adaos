@@ -184,6 +184,7 @@ class TelegramAdapter:
 
 
 def dispatch_once(adapter: Any = None, *, now: float | None = None, transport: str | None = None) -> bool:
+    now = time.time() if now is None else now
     item = claim_next(now=now, transport=transport)
     if item is None:
         return False
@@ -209,27 +210,50 @@ def dispatch_once(adapter: Any = None, *, now: float | None = None, transport: s
         _finish(item, "suppressed", "route_binding_changed")
         return True
     notification = envelope["payload"]["data"].get("notification_ref")
+    speech = bool((envelope["payload"]["data"].get("shared_route") or {}).get("speech"))
     if notification:
         from adaos.services.notifications.delivery import gate
         if not gate(item, envelope, route, now=now):
             return True
     else:
-        source = envelope["payload"]["data"].get("message_id")
+        data = envelope["payload"]["data"]
+        source = data.get("message_id")
+        shared = data.get("shared_route")
+        from adaos.services.conversation_routing import disclosure_permission, legacy_selection_replaced
+        from adaos.services.notifications.delivery import _set_intent, gate_conversation_attention, reserve_interruption
         with get_ctx().sql.connect() as con:
-            row = con.execute("SELECT m.redaction_state,c.policy_json FROM conversation_messages m "
-                "JOIN conversation_conversations c ON c.conversation_id=m.conversation_id WHERE m.message_id=?", (source,)).fetchone()
-        if not row or row[0] != "active":
-            _finish(item, "suppressed", "source_removed_or_redacted")
-            return True
-        policy = json.loads(row[1])
-        if item["route_id"] not in (policy.get("output_route_ids") or []):
-            _finish(item, "suppressed", "route_deselected")
-            return True
-        from adaos.services.notifications.delivery import gate_conversation_attention
-        if not gate_conversation_attention(item, envelope, policy, now=now):
+            con.row_factory = sqlite3.Row
+            if shared:
+                from adaos.services.user.attention_preferences import AttentionPreferences
+                con.execute("BEGIN IMMEDIATE")
+                reason, due = disclosure_permission(get_ctx(), con, envelope, route, now=now)
+                if reason is None and not shared.get("explicit"):
+                    principal = shared["principal_ref"]
+                    prefs = AttentionPreferences(get_ctx()).read(principal, shared["subnet_ref"], connection=con)
+                    due = reserve_interruption(con, item["intent_id"], principal,
+                        shared["facts"].get("application_id") or "adaos.conversation", shared["endpoint_id"], prefs["budgets"], now=now)
+                    if due is not None:
+                        reason = "budget"
+                if not reason:
+                    con.commit()
+            else:
+                row = con.execute("SELECT m.redaction_state,c.policy_json,m.conversation_id,m.thread_id,c.meta_json FROM conversation_messages m "
+                    "JOIN conversation_conversations c ON c.conversation_id=m.conversation_id WHERE m.message_id=?", (source,)).fetchone()
+                reason, due = "source_removed_or_redacted", None
+                if row and row[0] == "active":
+                    policy = json.loads(row[1])
+                    facts = {"policy": policy, "conversation_id": row[2], "thread_id": row[3], "meta": json.loads(row[4])}
+                    allowed = (item["route_id"] in (policy.get("output_route_ids") or [])
+                               and not legacy_selection_replaced(get_ctx(), con, facts, route, now=now))
+                    reason = None if allowed else "route_deselected"
+            if reason:
+                _set_intent(con, item, "retry_wait" if due else "suppressed", reason, due=due)
+                con.commit()
+                return True
+        if not shared and not gate_conversation_attention(item, envelope, policy, now=now):
             return True
     if adapter is None and (route["transport"] not in {"telegram", "max", "web"}
-                            or (route["transport"] == "web" and not notification)):
+                            or (route["transport"] == "web" and not (notification or speech))):
         _finish(item, "dead_letter", "unsupported_output_transport")
         return True
     try:
@@ -240,7 +264,7 @@ def dispatch_once(adapter: Any = None, *, now: float | None = None, transport: s
             con.commit()
         from adaos.services.max_delivery import MaxAdapter
         from adaos.services.notifications.device_delivery import DeviceAdapter
-        default = DeviceAdapter() if route["transport"] == "web" and notification else (
+        default = DeviceAdapter() if route["transport"] == "web" and (notification or speech) else (
             MaxAdapter() if route["transport"] == "max" else TelegramAdapter())
         result = (adapter or default).send(envelope, route,
             {**attempt, "_output_lease_token": item["lease_token"]})

@@ -28,6 +28,24 @@ def _bind_current_skill(monkeypatch) -> None:
     )
 
 
+def test_retained_domain_release_sdk_preserves_target_and_does_not_require_current_draft(monkeypatch):
+    _bind_current_skill(monkeypatch);calls=[]
+    def call(tool_id,**kwargs):
+        calls.append((tool_id,kwargs))
+        return {'ok':True,'result':{'releases':{'status':'prepared'}}}
+    monkeypatch.setattr(public_sites,'call_local_root_mcp_tool',call)
+    identity={'scenario_id':'site_studio','skill_id':'site_studio_skill','project_id':'site'}
+    public_sites.prepare_domain_publication(**identity,release_id='retained-first',hostname='beta.example.org',
+        operation_id='domain-one',expected_assignment_digest='sha256:'+'1'*64)
+    public_sites.publish_domain_release(**identity,operation_id='domain-one',plan_digest='sha256:'+'2'*64,confirmed=True)
+    assert calls[0][0]=='public_sites.releases.domain.prepare'
+    assert calls[0][1]['arguments']['release_id']=='retained-first'
+    assert calls[0][1]['arguments']['hostname']=='beta.example.org'
+    assert 'expected_revision_id' not in calls[1][1]['arguments']
+    assert calls[1][1]['arguments']['confirmed'] is True
+    assert all(c[1]['capability_profile']=='PublicSitesOperator' for c in calls)
+
+
 def test_public_site_sdk_uses_owner_profile_and_exact_prepare_identity(monkeypatch) -> None:
     _bind_current_skill(monkeypatch)
     calls = []

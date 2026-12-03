@@ -13,7 +13,7 @@ from test_sdk_notifications import sdk_notification_scope
 
 def test_transactional_example_recovers_both_sides_of_admission_without_reexecuting_source(sdk_notification_scope, monkeypatch):
     ctx, package, _ = sdk_notification_scope
-    example = Path(__file__).resolve().parents[1] / "examples/notification-skill"
+    example = Path(__file__).resolve().parents[1] / "src/adaos/skills_templates/notification_skill"
     manifest = yaml.safe_load((package / "skill.yaml").read_text(encoding="utf8"))
     manifest["capabilities"].append("storage.relational")
     (package / "skill.yaml").write_text(yaml.safe_dump(manifest), encoding="utf8")

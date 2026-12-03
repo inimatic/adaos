@@ -1,5 +1,6 @@
 from copy import deepcopy
 import json
+import time
 
 import pytest
 
@@ -60,6 +61,135 @@ def test_shared_outbox_multicast_and_no_second_transcript(notification_runtime, 
         assert con.execute("SELECT COUNT(*) FROM conversation_output_intents WHERE status='delivered'").fetchone()[0] == 2
 
 
+def test_conversation_adopts_shared_defaults_and_rechecks_after_exact_override(notification_runtime):
+    from adaos.services import conversation_publication, conversation_routing, conversation_store
+    from adaos.services.notifications.source_controls import set_rule
+
+    service, binding, _, clock = notification_runtime
+    clock[0] = time.time()
+    binding, _, endpoints = configure(service, binding)
+    prefs = service.preferences.read(binding.principal_ref, binding.subnet_ref)
+    prefs["share_with_conversations"] = True
+    service.write_preferences(binding.principal_ref, binding.subnet_ref, prefs, expected_revision=prefs["revision"])
+    chat_id = "shared-routing-test"
+    conversation_store.upsert_conversation(conversation_id=chat_id, owner="skill:review", webspace_id="desk")
+    conversation = conversation_store.get_conversation(chat_id)
+    routes = conversation_routing.plan(conversation, binding.principal_ref, None, {})
+    assert {route["endpoint_id"] for route in routes.values()} == {endpoint["endpoint_id"] for endpoint in endpoints}
+    origin = conversation_routing.plan(conversation, binding.principal_ref, None, {"io_type": "max", "chat_id": "202"})
+    assert len(origin) == 1
+    conversation_publication.publish(publication_key="message", conversation_id=chat_id, owner="skill:review",
+        webspace_id="desk", text="Review ready", route_ids=list(routes), shared_routes=routes)
+    adapter = Adapter()
+    assert conversation_delivery.dispatch_once(adapter, now=time.time(), transport="telegram")
+    scope = {"subnet_ref": binding.subnet_ref, "purpose": "conversation", "conversation_id": chat_id}
+    set_rule(service, binding.principal_ref, binding.subnet_ref, scope,
+             {"mode": "center_only", "endpoint_ids": []}, expected_revision=prefs["revision"] + 1)
+    assert conversation_delivery.dispatch_once(adapter, now=time.time(), transport="max")
+    assert len(adapter.sent) == 1 and adapter.sent[0][1]["transport"] == "telegram"
+    assert conversation_routing.plan(conversation, binding.principal_ref, None, {}) == {}
+    with service.store.connect(read_only=True) as con:
+        assert con.execute("SELECT COUNT(*) FROM conversation_messages").fetchone()[0] == 1
+
+
+def test_shared_conversation_root_guard_rechecks_after_queue_admission(notification_runtime):
+    from adaos.services import conversation_publication, conversation_routing, conversation_store
+    from adaos.services.notifications.relay import authorize
+    from adaos.services.notifications.source_controls import set_rule
+
+    service, binding, _, clock = notification_runtime
+    clock[0] = time.time()
+    binding, _, (endpoint,) = configure(service, binding, transports=("max",))
+    chat_id = "shared-relay-test"
+    scope = {"subnet_ref": binding.subnet_ref, "purpose": "conversation", "conversation_id": chat_id}
+    conversation_store.upsert_conversation(conversation_id=chat_id, owner="skill:review", webspace_id="desk")
+    set_rule(service, binding.principal_ref, binding.subnet_ref, scope,
+             {"mode": "immediate", "endpoint_ids": [endpoint["endpoint_id"]]}, expected_revision=1)
+    routes = conversation_routing.plan(conversation_store.get_conversation(chat_id), binding.principal_ref, None, {})
+    receipt = conversation_publication.publish(publication_key="mirror", conversation_id=chat_id,
+        owner="skill:review", webspace_id="desk", text="Private transcript turn", route_ids=list(routes), shared_routes=routes)
+    intent, = receipt["intent_ids"]
+    guard = durable_delivery.get_envelope(intent)["payload"]["data"]["relay_guard"]
+    assert not authorize(intent, guard["token"])["allowed"]
+
+    class Queued:
+        def send(self, envelope, route, attempt):
+            return {"accepted": True, "accepted_state": "queued_for_relay"}
+
+    assert conversation_delivery.dispatch_once(Queued(), transport="max")
+    assert authorize(intent, guard["token"])["allowed"]
+    set_rule(service, binding.principal_ref, binding.subnet_ref, scope,
+             {"mode": "center_only", "endpoint_ids": []}, expected_revision=2)
+    proof = authorize(intent, guard["token"])
+    assert not proof["allowed"] and proof["reason"] == "route_deselected"
+
+
+def test_speech_delivery_requires_exact_browser_and_reports_playback(notification_runtime):
+    from adaos.services import conversation_publication, conversation_routing, conversation_store
+    from adaos.services.notifications import device_delivery
+    from adaos.services.notifications.source_controls import set_rule
+
+    service, binding, _, clock = notification_runtime
+    clock[0] = time.time()
+    binding, endpoint_service, _ = configure(service, binding)
+    device = endpoint_service.admit_device(binding.principal_ref, binding.subnet_ref, "session:voice", permission="granted", speech_playback=True)
+    chat_id = "speech-routing-test"
+    conversation_store.upsert_conversation(conversation_id=chat_id, owner="skill:review", webspace_id="desk")
+    scope = {"subnet_ref": binding.subnet_ref, "purpose": "conversation", "conversation_id": chat_id}
+    set_rule(service, binding.principal_ref, binding.subnet_ref, scope,
+             {"mode": "center_only", "endpoint_ids": [], "playback_endpoint_id": device["endpoint_id"]}, expected_revision=1)
+    conversation = conversation_store.get_conversation(chat_id)
+    assert not conversation_routing.plan(conversation, binding.principal_ref, None,
+        {"voice_output_owner": {"kind": "browser"}})
+    routes = conversation_routing.plan(conversation, binding.principal_ref, None, {})
+    publication = conversation_publication.publish(publication_key="speech", conversation_id=chat_id,
+        owner="skill:review", webspace_id="desk", text="Review ready", route_ids=list(routes), shared_routes=routes)
+    assert conversation_delivery.dispatch_once(now=time.time(), transport="web")
+    with pytest.raises(PermissionError):
+        device_delivery.pull(binding.principal_ref, device["endpoint_id"], "session:another")
+    item, = device_delivery.pull(binding.principal_ref, device["endpoint_id"], "session:voice")["items"]
+    assert item["kind"] == "speech" and item["text"] == "Review ready"
+    proof = {key: item[key] for key in ("intent_id", "presentation_token")}
+    assert device_delivery.speech_playback_allowed(binding.principal_ref, device["endpoint_id"], "session:voice", **proof)
+    assert not device_delivery.speech_playback_allowed(binding.principal_ref, device["endpoint_id"], "session:wrong", **proof)
+    result = device_delivery.acknowledge(binding.principal_ref, device["endpoint_id"], "session:voice",
+        intent_id=item["intent_id"], presentation_token=item["presentation_token"], evidence="played")
+    assert result == {"status": "played", "read": False}
+    assert conversation_publication.output_status(publication["publication_id"])[0]["status"] == "delivered"
+
+    next_publication = conversation_publication.publish(publication_key="speech:next", conversation_id=chat_id,
+        owner="skill:review", webspace_id="desk", text="A later reply", route_ids=list(routes), shared_routes=routes)
+    assert conversation_delivery.dispatch_once(transport="web")
+    item, = device_delivery.pull(binding.principal_ref, device["endpoint_id"], "session:voice")["items"]
+    proof = {key: item[key] for key in ("intent_id", "presentation_token")}
+    set_rule(service, binding.principal_ref, binding.subnet_ref, scope,
+             {"mode": "off", "endpoint_ids": []}, expected_revision=2)
+    assert not device_delivery.speech_playback_allowed(binding.principal_ref, device["endpoint_id"], "session:voice", **proof)
+    assert device_delivery.acknowledge(binding.principal_ref, device["endpoint_id"], "session:voice",
+        **proof, evidence="cancelled") == {"status": "cancelled", "read": False}
+    assert conversation_publication.output_status(next_publication["publication_id"])[0]["status"] == "suppressed"
+
+
+def test_temporary_policy_expires_over_latest_rules_and_keeps_distinct_pa_mode(notification_runtime):
+    from adaos.services.notifications.policy import effective_choice
+
+    service, binding, _, clock = notification_runtime
+    binding, _, endpoints = configure(service, binding)
+    prefs = service.preferences.read(binding.principal_ref, binding.subnet_ref)
+    prefs["temporary_profile"] = {"expires_at": clock[0] + 30, "rules": [
+        {"scope": {"purpose": "notification"}, "choice": {"mode": "off", "endpoint_ids": []}},
+        {"scope": {"pending_actions": True}, "choice": {"mode": "immediate", "endpoint_ids": [endpoints[1]["endpoint_id"]]}},
+    ]}
+    service.write_preferences(binding.principal_ref, binding.subnet_ref, prefs, expected_revision=1)
+    saved = service.preferences.read(binding.principal_ref, binding.subnet_ref)
+    assert effective_choice({}, saved, now=clock[0])["mode"] == "off"
+    assert effective_choice({"pending_actions": True}, saved, now=clock[0])["endpoint_ids"] == [endpoints[1]["endpoint_id"]]
+    saved["defaults"] = {"mode": "center_only", "endpoint_ids": []}
+    service.write_preferences(binding.principal_ref, binding.subnet_ref, saved, expected_revision=2)
+    restored = NotificationService().preferences.read(binding.principal_ref, binding.subnet_ref)
+    assert effective_choice({"pending_actions": True}, restored, now=clock[0] + 31)["mode"] == "center_only"
+
+
 def test_one_shot_canonical_decision_is_retired_when_interaction_changes(notification_runtime, monkeypatch):
     from dataclasses import replace
     from datetime import datetime, timedelta, timezone
@@ -73,7 +203,7 @@ def test_one_shot_canonical_decision_is_retired_when_interaction_changes(notific
     clock[0] = datetime.now(timezone.utc).timestamp()
     binding, _, (endpoint,) = configure(service, binding, transports=("max",))
     binding = replace(binding, instance_id="decision-example")
-    manifest_path = Path(__file__).resolve().parents[1] / "examples/notification-decision/notifications.json"
+    manifest_path = Path(__file__).resolve().parents[1] / "src/adaos/skills_templates/notification_decision/notifications.json"
     service.admit_catalog(binding, json.loads(manifest_path.read_text(encoding="utf-8")))
     interaction = conversation_interactions.create_interaction(
         conversation_id="decision-delivery", owner=binding.author_ref, prompt="Review tomorrow's plan",

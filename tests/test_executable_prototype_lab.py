@@ -15,7 +15,7 @@ from adaos.services.builder.workflow import BuilderWorkflowService
 from adaos.services.scenario.validation import validate_scenario_path
 
 
-ROOT = Path(__file__).resolve().parents[1] / "examples" / "executable_prototype_lab"
+ROOT = Path(__file__).resolve().parents[1] / "tests/fixtures/executable_prototype_lab"
 
 
 def _load(relative: str) -> dict:

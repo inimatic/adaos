@@ -40,6 +40,12 @@ PUBLICATION_PERMISSION_PENDING_ACTION_KIND = (
 PUBLICATION_PERMISSION_RESPONSE_TOPIC = (
     "development_tickets.publication_permission.response"
 )
+
+
+class TrialPermissionRequestNotCurrent(ValueError):
+    """The ticket no longer accepts a decision for this Trial request."""
+
+
 DEV_TICKET_LIFECYCLE_EVENT_SCHEMA = "adaos.dev_ticket.lifecycle_event.v1"
 ACTIVE_SIGNAL_STATES = {
     "captured",
@@ -8803,6 +8809,7 @@ class DevelopmentTicketService:
             "created_at": action.get("created_at"),
             "task_id": _text(task_id),
             "package_digest": _text(package_digest) or None,
+            "webspace_id": action.get("webspace_id") or webspace_id,
         }
         updated = self._update_ticket(
             ticket["ticket_id"],
@@ -8910,11 +8917,11 @@ class DevelopmentTicketService:
         metadata = _mapping(ticket.get("metadata"))
         scope = _mapping(ticket.get("target_scope"))
         if (
-            metadata.get("decision_kind") != "trial_permission"
+            self.publication_permission_request(ticket) is None
             or (metadata.get("task_id"), metadata.get("package_digest")) != (_text(task_id), _text(package_digest))
             or (scope.get("type"), scope.get("id")) != (_text(object_type), _text(object_id))
         ):
-            raise ValueError("Trial permission request is no longer current")
+            raise TrialPermissionRequestNotCurrent("Trial permission request is no longer current")
         action = _text(response_action_id)
         actor = (
             _text(_mapping(responder).get("actor") or _mapping(responder).get("id"))
@@ -9180,26 +9187,34 @@ class DevelopmentTicketService:
         if not active:
             return dict(ticket)
         from adaos.services import pending_actions
+        from adaos.services.trial_permission_actions import invalidate_personal_actions
 
         updated_refs = [dict(ref) for ref in refs]
         cancelled_ids: list[str] = []
         for ref in active:
             action_id = _text(ref.get("id"))
+            action_webspace = _text(ref.get("webspace_id") or _mapping(ticket.get("metadata")).get("webspace_id") or webspace_id)
             try:
                 pending_actions.cancel_pending_action(
                     action_id,
                     ctx=ctx,
-                    webspace_id=webspace_id,
+                    webspace_id=action_webspace or None,
                     reason=_text(reason) or "ticket_terminal",
                 )
             except (KeyError, ValueError):
                 pass
+            except RuntimeError:
+                _log.warning("Could not close the Trial projection %s in %s", action_id, action_webspace, exc_info=True)
+                continue
             updated_refs = _with_pending_action_ref_status(
                 updated_refs,
                 action_id=action_id,
                 status="cancelled",
             )
             cancelled_ids.append(action_id)
+        invalidate_personal_actions()
+        if not cancelled_ids:
+            return dict(ticket)
         return self._update_ticket(
             _text(ticket.get("ticket_id")),
             pending_action_refs=updated_refs,
@@ -10486,6 +10501,8 @@ async def _on_publication_permission_pending_action_response(evt: Any) -> None:
             responder=_mapping(response.get("responder")),
             response_payload=_mapping(response.get("payload")),
         )
+    except TrialPermissionRequestNotCurrent:
+        return
     except Exception:
         _log.warning(
             "failed to handle publication permission pending action response",

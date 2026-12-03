@@ -3,6 +3,26 @@ import importlib.util
 from pathlib import Path
 
 
+def test_release_library_freezes_version_and_host_before_confirmed_publication(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]/'e2e/stand'))
+    from site_studio_release_library import repair_release_library
+    from site_studio_beta import query,command,update
+    page={'initialState':{},'widgets':[{'id':'publication_commands','visibleIf':"$state.authoring_tool === 'publication'"},
+        {'id':'authoring_tools','actions':[update('click:publication',authoring_tool='publication')]}]}
+    repair_release_library(page,{},query,command,update)
+    controls=next(w for w in page['widgets'] if w['id']=='release_library_commands')
+    publish=next(a for a in controls['actions'] if a['on']=='click:assign-release')
+    assert publish['type']=='updateState'
+    assert publish['confirmation']['message'].count('$state')==2
+    frozen=publish['params']['release_publish_request']
+    assert frozen['release_id']=='$state.selected_release_id' and frozen['hostname']=='$state.release_target_hostname'
+    actual=publish['followups'][0]
+    assert actual['params']['release_id']=='$state.release_publish_request.release_id'
+    assert actual['params']['hostname']=='$state.release_publish_request.hostname'
+    assert actual['params']['confirmed'] is True
+    assert 'expected_source_digest' not in actual['params']
+
+
 spec = importlib.util.spec_from_file_location('studio_workbench', Path(__file__).parents[1] / 'e2e/stand/site_studio_workbench.py')
 studio = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(studio)

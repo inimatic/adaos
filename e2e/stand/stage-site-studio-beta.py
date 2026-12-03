@@ -106,7 +106,7 @@ def main():
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, output)
     templates = ROOT / "src/adaos/skills_templates/site_studio/handlers"
-    for name in ("authoring_chat.py", "source_files.py", "component_properties.py"):
+    for name in ("authoring_chat.py", "source_files.py", "component_properties.py", 'prepared_releases.py'):
         shutil.copy2(templates / name, target / "handlers" / name)
     for test in (templates.parent / "tests").glob("test_*.py"):
         shutil.copy2(test, target / "tests" / test.name)
@@ -132,6 +132,8 @@ def main():
             raise ValueError("Beta tool collides with the baseline: " + name)
         write = not (name.startswith("query_") or name.startswith("read_"))
         permissions = ["workspace.write" if write else "workspace.read"]
+        release_permission={'query_prepared_releases':'public_sites.read','prepare_site_release':'public_sites.prepare','publish_prepared_release':'public_sites.publish'}.get(name)
+        if release_permission:permissions=[release_permission]
         if name in {"continue_authoring"}:
             permissions.append("llm.generate")
         if name in {"upload_source_file", "read_source_attachment"}:
@@ -140,6 +142,9 @@ def main():
             "side_effects": "local_write" if write else "read_only", "input_schema": input_schema(function),
             "output_schema": {"type": "object"}, "permissions": permissions,
             "application_access": {"permission": "workspace.write" if write else "workspace.read"}}
+        if release_permission:
+            item['side_effects']='external_write' if write else 'read_only'
+            item['application_access']={'permission':release_permission}
         manifest["tools"].append(item)
         manifest["exports"]["tools"].append(name)
     main_functions = {node.name: node for node in ast.parse(text).body if isinstance(node, ast.FunctionDef)}

@@ -21,6 +21,7 @@ from adaos.services.release_secret_scan import (
     assert_release_tree_secret_free,
 )
 from adaos.services.public_site_components import PublicSiteComponentRegistry
+from adaos.services.public_site_release_publication import PreparedReleasePublication
 from adaos.services.public_site_delivery_telemetry import (
     PublicSiteDeliveryTelemetryService,
 )
@@ -144,7 +145,7 @@ class RootPublicationDeliveryUnavailable:
 from adaos.services.public_site_provider import CloudflarePublicationDelivery
 
 
-class PublicSitePublicationService:
+class PublicSitePublicationService(PreparedReleasePublication):
     def __init__(
         self,
         *,
@@ -1592,12 +1593,19 @@ class PublicSitePublicationService:
         current: Mapping[str, Any],
         publication: Mapping[str, Any],
     ) -> dict[str, Any]:
+        assigned = provider.get('assigned_release')
+        if isinstance(assigned,Mapping):
+            if assigned.get('site_id')!=site_id:
+                raise ValueError('domain publication belongs to another site')
+            publication={**publication,**assigned}
         platform_path = str(publication.get("platform_path") or "")
         environment = str(publication.get("environment") or _ENVIRONMENT)
         component_status = self.component_registry.site_status(
             site_id, environment=environment
         )
         rollback = dict(component_status.get("rollback_target") or {})
+        if isinstance(assigned,Mapping):
+            rollback=dict(assigned.get('rollback_target') or {})
         provider_status = str(provider.get("status") or "pending")
         ssl_status = str(provider.get("ssl_status") or "pending")
         health_status, reason, action = self._domain_health(

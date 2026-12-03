@@ -1,0 +1,4 @@
+schema: adaos.conversational.repair.v1
+package_id: notification_manager_example
+policies:
+  - {id: disambiguation, kind: disambiguation, max_attempts: 2, output_ref: notification_reference_required, terminal_outcome: clarification}

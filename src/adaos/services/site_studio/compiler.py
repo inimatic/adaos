@@ -21,7 +21,7 @@ from .analytics import derived_field_schema, derive_analytics_data
 RENDERER_ABI = "adaos.public-renderer.v1"
 THEME_CONTRACT = "adaos.site-theme.v1"
 PACKAGE_VERSION = "1.2.0"
-ANALYTICS_PACKAGE_VERSION = "1.3.0"
+ANALYTICS_PACKAGE_VERSION = "1.4.0"
 PACKAGE_QUALIFIED_AT = "2026-11-16T00:00:00+00:00"
 THEME_TOKENS = {
     "color.canvas": "--ada-site-canvas",
@@ -287,13 +287,21 @@ def _card_properties() -> dict[str, Any]:
 
 def _analytics_properties() -> dict[str, Any]:
     field = {"type": "string", "minLength": 1, "maxLength": 128}
+    indicator = {"type": "object", "required": ["symbol", "label"], "additionalProperties": False,
+        "properties": {"symbol": {"type": "string", "minLength": 1, "maxLength": 4},
+            "label": {"type": "string", "minLength": 1, "maxLength": 160},
+            "title": {"type": "string", "maxLength": 1200},
+            "tone": {"enum": ["positive", "warning", "attention", "negative", "muted"]}}}
     column = {
         "type": "object", "required": ["field", "label"],
         "properties": {"field": field, "label": field,
                        **{name: {"type": "string", "maxLength": 1200 if name in {"source", "coverage"} else 240}
                           for name in ["group", "unit", "period", "territory", "source", "coverage"]},
                        "scale": {"type": "number", "exclusiveMinimum": 0},
-                       "decimals": {"type": "integer", "minimum": 0, "maximum": 8}},
+                       "decimals": {"type": "integer", "minimum": 0, "maximum": 8},
+                       "sortField": field,
+                       "prefix": {"type": "object", "required": ["field", "mapping"], "additionalProperties": False,
+                           "properties": {"field": field, "mapping": {"type": "object", "maxProperties": 100, "additionalProperties": indicator}}}},
         "additionalProperties": False,
     }
     return {
@@ -308,6 +316,14 @@ def _analytics_properties() -> dict[str, Any]:
         "columns": {"type": "array", "minItems": 1, "maxItems": 50, "items": column},
         "detailColumns": {"type": "array", "maxItems": 100, "items": column},
         "exportColumns": {"type": "array", "maxItems": 100, "items": column},
+        "series": {"type": "array", "maxItems": 6, "items": {
+            "type": "object", "required": ["field", "label", "periods"], "additionalProperties": False,
+            "properties": {"field": field, "label": field, "unit": field, "breakIndicesField": field,
+                "note": {"type": "string", "maxLength": 1600},
+                "periods": {"type": "array", "minItems": 1, "maxItems": 40, "items": {
+                    "type": "object", "required": ["label"], "additionalProperties": False,
+                    "properties": {"label": field, "date": field, "kind": field,
+                        "source": {"type": "string", "maxLength": 1200}, "breakBefore": {"type": "boolean"}}}}}}},
         "colors": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^#[a-fA-F0-9]{3,8}$"}},
         "metrics": {"type": "array", "maxItems": 12, "items": {
             "type": "object", "required": ["label", "operation"],

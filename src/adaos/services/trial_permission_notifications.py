@@ -257,7 +257,8 @@ def _authorized_button(ctx: Any, token: str, metadata: Mapping[str, Any]) -> tup
             raise PermissionError("Trial decision delivery is no longer authorized")
     else:
         choice = effective_choice(record, preferences)
-        if choice["mode"] not in {"immediate", "digest"} or endpoint["endpoint_id"] not in choice["endpoint_ids"]:
+        targets = choice["endpoint_ids"] + choice.get("fallback_endpoint_ids", [])
+        if choice["mode"] not in {"immediate", "digest"} or endpoint["endpoint_id"] not in targets:
             raise PermissionError("Trial decision destination was deselected")
     if (
         route_digest != endpoint["binding_digest"] or data.get("route_digest") != route_digest

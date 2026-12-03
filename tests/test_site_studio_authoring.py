@@ -914,7 +914,7 @@ def test_analytics_derivations_preserve_source_and_reach_every_compiled_represen
     assert compiled['artifacts']['resources/cities.json']['data'] == projected
     assert projected['columns'] == data['columns']
     packages = {p['family']: p for p in compiled['component_packages']}
-    assert packages['site.analytics']['module_ref'] == 'builtin:site.analytics@1.3.0'
+    assert packages['site.analytics']['module_ref'] == 'builtin:site.analytics@1.4.0'
     assert packages['site.core']['version'] == '1.2.0'
     definition = next(c for c in default_component_catalog()['components'] if c['id'] == 'site.dashboard')
     assert definition['data_schema']['properties']['derivedFields']['x-site-editor'] == 'chat'

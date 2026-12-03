@@ -335,7 +335,8 @@ class RootRole:
             ready = self.delivery.secrets.is_file() and (self.zone == "ru" or self.delivery.client_release.is_file()) and self.ownership_admitted()
             if self.zone == "global" and ready:
                 ready = self.peer.call({"kind": "mirror", "action": "health", "arguments": {}}, timeout=10).get("ready") is True
-            return {"ready": ready, "zone": self.zone}
+            return {"ready": ready, "zone": self.zone,
+                    'features':{'domain_release_library':self.zone=='global'}}
         if action not in {"status", "site_status"} and not self.ownership_admitted():
             raise PublicationRootError("publication_bootstrap_pending", "Verified publication ownership migration is required before admission.", 503)
         if action == "usage":
@@ -353,6 +354,12 @@ class RootRole:
             return self.engine.status(subnet, arguments)
         if action == "site_status":
             return self.engine.site_status(subnet, arguments)
+        release_actions = {'release_seal':'seal', 'release_list':'list',
+            'release_publish_prepare':'prepare', 'release_publish_commit':'commit',
+            'release_publish_status':'status'}
+        if action in release_actions and self.zone == 'global':
+            method = getattr(self.engine.release_library(), release_actions[action])
+            return method(subnet, arguments) if action in {'release_list','release_publish_status'} else method(subnet, arguments, policy)
         if action == "domain" and self.zone == "global":
             return self.engine.domain(subnet, arguments, policy)
         raise PublicationRootError("invalid_action", "Unsupported publication operation.", 400)
@@ -373,7 +380,7 @@ class RootRole:
             raise PublicationRootError("hub_certificate_required", "Verified Hub certificate required.", 403)
         subnet = match[1]
         action = payload.get("action")
-        if action in {"health", "status", "site_status"} or (action == "domain" and (payload.get("arguments") or {}).get("command") == "status"):
+        if action in {"health", "status", "site_status", "release_list", "release_publish_status"} or (action == "domain" and (payload.get("arguments") or {}).get("command") == "status"):
             policy = {}
         elif action == "chunk" and self.policy_cache.get(subnet, (0, {}))[0] > time.monotonic():
             policy = self.policy_cache[subnet][1]

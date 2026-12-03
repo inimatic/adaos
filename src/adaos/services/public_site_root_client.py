@@ -17,7 +17,7 @@ from adaos.services.release_secret_scan import assert_release_tree_secret_free
 CHUNK_BYTES = 16 * 1024
 _AVAILABILITY: dict[str, tuple[float, dict[str, Any]]] = {}
 _LOG = logging.getLogger(__name__)
-_READ_ACTIONS = frozenset({"health", "status", "site_status"})
+_READ_ACTIONS = frozenset({"health", "status", "site_status", "release_list", "release_publish_status"})
 _TRANSIENT_STATUS = frozenset({0, 408, 500, 502, 503, 504})
 # One SDK status read has 30 seconds for local state and several Root
 # observations. A provider-sized RPC deadline would outlive that caller.
@@ -113,7 +113,7 @@ class RootPublicationDelivery:
         return self._prepare(site_dir=site_dir, workspace=workspace,
             platform_path=platform_path, environment=environment)
 
-    def _prepare(self, *, site_dir: Path, workspace: Path, platform_path: str, environment: str) -> dict[str, Any]:
+    def _prepare(self, *, site_dir: Path, workspace: Path, platform_path: str, environment: str, retain_only: bool = False) -> dict[str, Any]:
         assert_release_tree_secret_free(site_dir)
         bundle = build_delivery_bundle(site_dir)
         workspace.mkdir(parents=True, exist_ok=True)
@@ -127,13 +127,16 @@ class RootPublicationDelivery:
             atomic_write_json(binding, identity)
         operation_id = identity["operation_id"]
         begun = self._call("begin", {"operation_id": operation_id, "manifest": dict(bundle.manifest),
-            "platform_path": platform_path, "environment": environment, "authoring": self.authoring})
+            "platform_path": platform_path, "environment": environment, "authoring": self.authoring,
+            **({'purpose':'release'} if retain_only else {})})
         if begun["status"] == "uploading":
             for object_digest, content in bundle.payloads.items():
                 for index in range(max(1, (len(content)+CHUNK_BYTES-1)//CHUNK_BYTES)):
                     raw = content[index*CHUNK_BYTES:(index+1)*CHUNK_BYTES]
                     self._call("chunk", {"operation_id": operation_id, "digest": object_digest,
                         "index": index, "content": base64.b64encode(raw).decode("ascii")})
+        if retain_only:
+            return self._call('release_seal', {'operation_id':operation_id}, timeout=550)
         prepared = self._call("prepare", {"operation_id": operation_id}, timeout=550)
         atomic_write_json(workspace / "publication-plan.json", prepared["plan"])
         identity["plan_digest"] = prepared["plan_digest"]
@@ -141,6 +144,32 @@ class RootPublicationDelivery:
         return {"ok": True, "plan_sha256": prepared["plan_digest"],
                 "deployment_digest": prepared["plan"]["pointer"]["deployment_digest"],
                 "pointer_digest": prepared["plan"]["pointer"]["pointer_digest"]}
+
+    def retain_release(self, *, site_dir: Path, workspace: Path, platform_path: str) -> dict[str, Any]:
+        session = getattr(self.http, 'session', None)
+        if callable(session):
+            with session(timeout=550) as connection:
+                transport = RootPublicationDelivery(connection)
+                transport.authoring = dict(self.authoring)
+                return transport._prepare(site_dir=site_dir, workspace=workspace,
+                    platform_path=platform_path, environment='prod', retain_only=True)
+        return self._prepare(site_dir=site_dir, workspace=workspace, platform_path=platform_path,
+                             environment='prod', retain_only=True)
+
+    def list_releases(self, site_id: str, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        return self._call('release_list', {'site_id':site_id,'offset':offset,'limit':limit},timeout=15)
+
+    def supports_release_library(self) -> bool:
+        return self._call('health',{},timeout=_STATUS_OBSERVATION_TIMEOUT).get('features',{}).get('domain_release_library') is True
+
+    def prepare_domain_publication(self, **arguments) -> dict[str, Any]:
+        return self._call('release_publish_prepare', arguments, timeout=550)
+
+    def publish_domain_publication(self, **arguments) -> dict[str, Any]:
+        return self._call('release_publish_commit', arguments, timeout=550)
+
+    def domain_publication_status(self, operation_id: str) -> dict[str, Any]:
+        return self._call('release_publish_status', {'operation_id':operation_id}, timeout=15)
 
     def publish(self, *, site_dir: Path, workspace: Path, platform_path: str, plan_digest: str, environment: str = "prod") -> dict[str, Any]:
         identity = json.loads((workspace/"root-operation.json").read_text("utf-8"))

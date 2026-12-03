@@ -63,6 +63,7 @@
         "read_receipt": {
           "type": "boolean"
         },
+        "speech_playback": {"type": "boolean"},
         "source_audience": {
           "enum": ["personal", "unverified"]
         },

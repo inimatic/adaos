@@ -247,15 +247,76 @@ def publish(
     from adaos.services import conversation_publication
     from adaos.services.agent_context import get_ctx
 
-    record, selected_routes = _publication_scope(conversation_id)
+    record, selected_routes, shared_routes = _publication_scope(conversation_id, thread_id=thread_id)
     projection_webspace = _publication_projection_webspace(record, thread_id)
     return conversation_publication.publish(publication_key=publication_key,
         conversation_id=conversation_id, owner=record["owner"], webspace_id=record["webspace_id"],
         channel_id=str(record["meta"].get("channel_id") or "general"), text=text,
         category=category, thread_id=thread_id, task_ref=task_ref,
-        route_ids=selected_routes, bus=get_ctx().bus,
+        route_ids=selected_routes, shared_routes=shared_routes, bus=get_ctx().bus,
         existing_message_id=existing_message_id,
         projection_webspace_id=projection_webspace)
+
+
+@public_contract(capabilities=("conversation.publication",), permissions=("workspace.read", "workspace.write"),
+    effects=("durable_write", "conversation_delivery"), stability="beta",
+    errors=("conversation_owner_denied", "human_response_required", "route_scope_denied"),
+    boundedness={"kind": "single_result", "max_routes": 1},
+    action_closure={"requires": ["accepted_interaction_response", "verified_actor", "exact_choice"]})
+def share_message(conversation_id: str, message_id: str, endpoint_id: str, *, response_id: str) -> PublicationReceipt:
+    """Share one committed message after the user chose that message and destination."""
+    from adaos.sdk import access
+    from adaos.services import conversation_interactions, conversation_publication, conversation_routing
+
+    record = _output_owner(conversation_id)
+    access.require("workspace.write")
+    actor = access.current_user()
+    if not actor or actor["kind"] != "user":
+        raise PermissionError("sharing requires a verified user")
+    application = access.application()
+    if application and application.get("runtime_source") == "dev":
+        raise PermissionError("Preview conversations cannot share to real messengers")
+    subject = f"user:{actor['id']}"
+    response = conversation_store.get_interaction_response(response_id)
+    interaction = conversation_store.get_interaction(response["interaction_id"]) if response else None
+    metadata = (interaction or {}).get("metadata") or {}
+    choice = ((response or {}).get("values") or {}).get("choice")
+    confirmed = (metadata.get("share_choices") or {}).get(choice, {}) if isinstance(choice, str) else {}
+    if (not response or not interaction or response["status"] not in {"answered", "accepted"}
+            or not response["validation"].get("valid") or response["actor_id"] not in {subject, actor["id"]}
+            or interaction["conversation_id"] != conversation_id or interaction["owner"] != record["owner"]
+            or metadata.get("purpose") != "conversation.share_message"
+            or confirmed.get("message_id") != message_id or confirmed.get("endpoint_id") != endpoint_id
+            or type(confirmed.get("endpoint_revision")) is not int):
+        raise PermissionError("sharing requires an accepted response for the exact message and destination")
+    message = conversation_store.get_message(message_id)
+    if (not message or message["conversation_id"] != conversation_id or message.get("redaction_state") != "active"
+            or message.get("thread_id") != interaction.get("thread_id")):
+        raise PermissionError("share source message is unavailable")
+    thread_id = message.get("thread_id")
+    key = "share:" + response_id
+    receipt = conversation_publication.get_receipt(record["owner"], conversation_id, key)
+    if receipt is None:
+        targets = conversation_routing.explicit_copy(record, subject, thread_id, endpoint_id, confirmed["endpoint_revision"],
+                                                     application=application)
+        receipt = conversation_publication.publish(publication_key=key,
+            conversation_id=conversation_id, owner=record["owner"], webspace_id=record["webspace_id"],
+            channel_id=message["dialog_channel_id"], thread_id=thread_id, text=message["text"],
+            existing_message_id=message_id, route_ids=list(targets), shared_routes=targets)
+    dispatch = conversation_store.get_interaction_dispatch(response_id=response_id)
+    if dispatch and dispatch["status"] == "pending":
+        worker = "conversation.share_message:" + response_id
+        claimed = conversation_store.claim_interaction_dispatch(response_id, lease_owner=worker)
+        conversation_store.complete_interaction_dispatch(claimed["dispatch_id"], lease_owner=worker,
+            status="succeeded", outcome={"publication_receipt": receipt})
+    current = conversation_store.get_interaction(interaction["interaction_id"])
+    if current and current["status"] == "answered":
+        current = conversation_interactions.accept_response(current["interaction_id"], response_id,
+            expected_generation=current["generation"])
+    if current and current["status"] == "accepted":
+        conversation_interactions.transition_interaction(current["interaction_id"], "complete",
+            expected_generation=current["generation"], reason="share_publication_committed")
+    return receipt
 
 
 def _publication_projection_webspace(record: Mapping[str, Any], thread_id: str | None) -> str | None:
@@ -287,7 +348,7 @@ def _publication_projection_webspace(record: Mapping[str, Any], thread_id: str |
     return source
 
 
-def _publication_scope(conversation_id: str) -> tuple[dict[str, Any], list[str]]:
+def _publication_scope(conversation_id: str, *, thread_id: str | None = None):
     """Share the exact SDK principal/ingress admission with ordinary chat sends."""
     record = _output_owner(conversation_id)
     from adaos.sdk import access
@@ -297,6 +358,14 @@ def _publication_scope(conversation_id: str) -> tuple[dict[str, Any], list[str]]
     origin = get_current_meta()
     actor = access.current_user()
     subject = f"{actor['kind']}:{actor['id']}" if actor else None
+    application = access.application()
+    if application and application.get("runtime_source") == "dev":
+        return record, [], {}
+    if actor and actor["kind"] == "user":
+        from adaos.services.conversation_routing import plan
+        shared = plan(record, subject, thread_id, origin, application=application)
+        if shared is not None:
+            return record, list(shared), shared
     # A chat policy is not authority to publish another principal's output to
     # a private destination. Background service publications use Core's trusted
     # port; SDK calls keep the verified invocation principal boundary.
@@ -308,7 +377,7 @@ def _publication_scope(conversation_id: str) -> tuple[dict[str, Any], list[str]]
             if not ((durable_delivery.get_reply_route(route_id) or {}).get('transport') == transport
                 and str((durable_delivery.get_reply_route(route_id) or {}).get("destination_ref", {}).get("chat_id") or "")
                     == str(origin.get("chat_id") or ""))]
-    return record, selected_routes
+    return record, selected_routes, None
 
 
 def current(*, webspace_id: str | None = None, channel_id: str = "general") -> dict[str, Any] | None:

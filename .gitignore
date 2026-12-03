@@ -39,6 +39,7 @@ tmp/
 example
 example2
 example3
+# Local prototypes and datasets; reusable packages belong in skills_templates.
 /examples/
 .ssh
 .secrets/

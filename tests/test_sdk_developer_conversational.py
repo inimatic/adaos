@@ -41,7 +41,7 @@ def test_developer_sdk_scaffolds_non_destructive_valid_package(tmp_path: Path) -
 
 
 def test_developer_sdk_scaffold_binds_existing_workflow(tmp_path: Path) -> None:
-    package_root = Path(__file__).resolve().parents[1] / "examples" / "conversational-workflow-skill"
+    package_root = Path(__file__).resolve().parents[1] / "src/adaos/skills_templates/conversational_workflow"
     (tmp_path / "skill.yaml").write_bytes((package_root / "skill.yaml").read_bytes())
     (tmp_path / "workflow.json").write_bytes((package_root / "workflow.json").read_bytes())
     (tmp_path / "skill.yaml").write_text(
@@ -182,7 +182,7 @@ def test_developer_sdk_runs_canonical_conversational_pipeline(tmp_path: Path) ->
 def test_developer_sdk_exports_human_readable_static_evidence(tmp_path: Path) -> None:
     from adaos.sdk.developer.conversational import export_package
 
-    package_root = Path(__file__).resolve().parents[1] / "examples" / "conversational-workflow-skill"
+    package_root = Path(__file__).resolve().parents[1] / "src/adaos/skills_templates/conversational_workflow"
     output_dir = tmp_path / "evidence"
 
     result = export_package(package_root, kind="skill", output_dir=output_dir)
@@ -220,7 +220,7 @@ def test_developer_sdk_exports_human_readable_static_evidence(tmp_path: Path) ->
 
 
 def test_developer_sdk_exports_reviewed_learning_without_runtime_utterances(tmp_path: Path) -> None:
-    package_root = Path(__file__).resolve().parents[1] / "examples" / "conversational-workflow-skill"
+    package_root = Path(__file__).resolve().parents[1] / "src/adaos/skills_templates/conversational_workflow"
     output_dir = tmp_path / "learning"
 
     result = conversational.export_learning_stories(

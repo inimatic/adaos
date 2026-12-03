@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://inimatic.com/abi/public_site_prepared_release.v1.schema.json",
+  "title": "AdaOS immutable prepared Site release v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "release_id", "site_id", "version", "prepared_at", "status", "platform_path", "revision_id", "source_digest", "bundle_digest", "deployment_digest", "projection_digest", "component_set_digest", "renderer_abi", "artifact_count", "size_bytes"],
+  "properties": {
+    "schema": {"const": "adaos.public_site_prepared_release.v1"},
+    "release_id": {"$ref": "#/$defs/id"},
+    "site_id": {"$ref": "#/$defs/id"},
+    "version": {"type": "integer", "minimum": 1},
+    "prepared_at": {"type": "string", "format": "date-time"},
+    "status": {"const": "ready"},
+    "platform_path": {"type": "string", "pattern": "^st_[a-z0-9]{6,32}$"},
+    "revision_id": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "source_digest": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+    "bundle_digest": {"$ref": "#/$defs/digest"},
+    "deployment_digest": {"$ref": "#/$defs/digest"},
+    "projection_digest": {"$ref": "#/$defs/digest"},
+    "component_set_digest": {"$ref": "#/$defs/digest"},
+    "renderer_abi": {"type": "string", "pattern": "^adaos\\.public-renderer\\.v[1-9][0-9]*$"},
+    "artifact_count": {"type": "integer", "minimum": 1, "maximum": 4096},
+    "size_bytes": {"type": "integer", "minimum": 0, "maximum": 536870912}
+  },
+  "$defs": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 180, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+    "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
+  }
+}

@@ -11,7 +11,7 @@ from adaos.services.eventbus import LocalEventBus
 from test_sdk_notifications import sdk_notification_scope
 
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples/notification-decision"
+EXAMPLE = Path(__file__).resolve().parents[1] / "src/adaos/skills_templates/notification_decision"
 
 
 def test_linked_decision_example_read_is_not_approval_and_exact_response_executes(sdk_notification_scope):

@@ -118,6 +118,8 @@ def connected_beta(legacy):
         confirmation={"message": "Отменить эту правку черновика?", "confirmLabel": "Отменить правку"}))
     _publication_feedback(page)
     repair_domain_controls(page, app)
+    from site_studio_release_library import repair_release_library
+    repair_release_library(page, app, query, command, update)
     for widget in page["widgets"]:
         if widget["id"] not in {"site_identity", "authoring_tools"}:
             condition = widget.get("visibleIf")
@@ -129,6 +131,7 @@ def connected_beta(legacy):
         if node.get("type") == "callSkill" and str(node.get("target", "")).split(".")[-1] in {
             "prepare_publication", "publish_candidate", "prepare_component_upgrade", "publish_component_upgrade",
             "prepare_site_rollback", "publish_site_rollback",
+            'prepare_site_release','publish_prepared_release',
         }:
             node["timeoutMs"] = 600000
     doc["generated_by"] = "site_studio_beta_workbench"

@@ -1,0 +1,29 @@
+id: notification_manager_example
+name: notification_manager_example
+version: 1.0.0
+entry: controls.py
+capabilities:
+  - notifications.manage
+conversational:
+  manifest: conversational/manifest.yaml
+exports:
+  tools: [review_notification, change_notification_routing]
+tools:
+  - name: review_notification
+    entry: controls:review_notification
+    description: Explain an owned notification and read its effective routing rule.
+    input_schema:
+      type: object
+      properties:
+        notification_id: {type: string, minLength: 1, maxLength: 240}
+      additionalProperties: false
+  - name: change_notification_routing
+    entry: controls:change_notification_routing
+    description: Change or reset routing for the exact category of an owned notification.
+    input_schema:
+      type: object
+      properties:
+        notification_id: {type: string, minLength: 1, maxLength: 240}
+        mode: {type: string, enum: ['off', center_only, inherit]}
+        expected_revision: {type: integer, minimum: 0}
+      additionalProperties: false

@@ -379,6 +379,22 @@ def test_optional_builder_menu_is_not_a_pending_obligation_but_reviews_remain():
     assert conversation_store.get_interaction('interaction.pa.menu')['status']==base['status']
 
 
+def test_old_builder_context_shortcuts_do_not_enter_the_pending_action_projection():
+    base, _ = _projection_fixture()
+    optional = {**base, "interaction_id": "old-builder-menu", "owner": "skill:builder_skill",
+        "prompt": "Конструктор: сейчас выбран Builder — рабочее место разработки (builder).",
+        "task_ref": None, "workflow_ref": None, "expires_at": None, "metadata": {"domain": "builder"},
+        "actions": [{**base["actions"][0], "command": "builder.process.inspect"},
+                    {**base["actions"][0], "action_id": "extend", "command": "builder.change.extend"}]}
+    review = {**optional, "interaction_id": "unconfirmed-builder-decision",
+              "actions": [optional["actions"][0], {**optional["actions"][1], "confirmation_required": True}]}
+    for interaction in (optional, review):
+        conversation_store.save_interaction(interaction)
+    records = conversation_store.list_interactions(conversation_id=base["conversation_id"], projection_view="active")
+    assert [row["interaction_id"] for row in records] == [review["interaction_id"]]
+    assert conversation_store.get_interaction(optional["interaction_id"])["status"] == optional["status"]
+
+
 def test_app_authored_menu_stays_in_its_conversation() -> None:
     conversation_id = "conversation.pa.menu"
     result = chat.request(

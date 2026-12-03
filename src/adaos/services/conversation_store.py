@@ -2758,6 +2758,13 @@ def get_interaction(interaction_id: str) -> dict[str, Any] | None:
     return _json_load(row["payload_json"], {}) if row else None
 
 
+_LEGACY_BUILDER_MENU_COMMANDS = frozenset({
+    "builder.process.inspect", "builder.change.plan", "builder.change.extend", "builder.prototype.edit",
+    "builder.preview.prototype", "builder.preview.active", "builder.preview.publication", "builder.preview.link",
+    "builder.project.list", "builder.help",
+})
+
+
 def is_conversation_action_menu(interaction: Mapping[str, Any]) -> bool:
     """Recognize the explicit role and still-readable menus from older producers."""
     if not isinstance(interaction, Mapping):
@@ -2777,10 +2784,18 @@ def is_conversation_action_menu(interaction: Mapping[str, Any]) -> bool:
     if owner == "skill:conversational_workflow_lab_skill":
         return (metadata.get("workflow_type") == "conversational_lab.request"
                 and not kind and not interaction.get("expires_at") and not interaction.get("task_ref"))
-    return (owner == "skill:builder_skill" and metadata.get("domain") == "builder"
-            and kind in (None, "", "builder.change")
-            and (isinstance(metadata.get("surface_commands"), Mapping)
-                 or metadata.get("interaction_kind") in ("project_selection", "builder_context_selection")))
+    if owner != "skill:builder_skill" or metadata.get("domain") != "builder" or kind not in (None, "", "builder.change"):
+        return False
+    if (isinstance(metadata.get("surface_commands"), Mapping)
+            or metadata.get("interaction_kind") in ("project_selection", "builder_context_selection")):
+        return True
+    # Older Builder replies put optional shortcuts directly on the Interaction.
+    # Their semantic commands identify the menu independently of its language.
+    actions = interaction.get("actions") or ()
+    return (spec.get("kind") == "choice" and not interaction.get("task_ref") and not interaction.get("workflow_ref")
+            and not interaction.get("expires_at") and bool(actions)
+            and all(isinstance(action, Mapping) and str(action.get("command")) in _LEGACY_BUILDER_MENU_COMMANDS
+                    and not action.get("confirmation_required") for action in actions))
 
 
 def list_interactions(

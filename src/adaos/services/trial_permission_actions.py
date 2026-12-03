@@ -44,15 +44,15 @@ def matches_action(request: Mapping[str, Any], action: Mapping[str, Any]) -> boo
     )
 
 
-def require_response_authority(ctx: Any, action: Mapping[str, Any], responder: Mapping[str, Any] | None,
-                               *, require_current: bool) -> None:
+def require_response_authority(ctx: Any, responder: Mapping[str, Any] | None) -> None:
     if not responder or responder.get("verified") is not True or responder.get("actor") != owner_ref(ctx):
         raise PermissionError("Trial permission response requires the verified owner")
-    if require_current:
-        ticket = DevelopmentTicketService().get_ticket(str((action.get("domain_ref") or {}).get("ticket_id") or ""))
-        request = active_request(ticket) if ticket else None
-        if not request or not matches_action(request, action):
-            raise ValueError("Trial permission request is no longer current")
+
+
+def is_current(action: Mapping[str, Any]) -> bool:
+    ticket = DevelopmentTicketService().get_ticket(str((action.get("domain_ref") or {}).get("ticket_id") or ""))
+    request = active_request(ticket) if ticket else None
+    return bool(request and matches_action(request, action))
 
 
 _PERMISSIONS = {
@@ -130,7 +130,7 @@ async def list_personal_actions(ctx: Any, *, principal: Mapping[str, Any], local
 
     tickets = await run_runtime_interactive(
         DevelopmentTicketService().list_tickets,
-        status="waiting_for_user", source="builder_publication_gate", limit=50,
+        status="accepted,waiting_for_user", source="builder_publication_gate", limit=50,
     )
     projections: dict[str, dict[str, Any]] = {}
     result = []

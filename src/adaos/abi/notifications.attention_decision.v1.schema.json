@@ -67,14 +67,14 @@
     },
     "matched_scopes": {
       "type": "array",
-      "maxItems": 200,
+      "maxItems": 220,
       "items": {
         "type": "object"
       }
     },
     "hard_mutes": {
       "type": "array",
-      "maxItems": 200,
+      "maxItems": 220,
       "items": {
         "type": "object"
       }
@@ -82,6 +82,7 @@
     "quiet_exception": {
       "type": "boolean"
     },
+    "profile_expires_at": {"type": "number", "exclusiveMinimum": 0},
     "escalate_after_seconds": {
       "type": [
         "number",

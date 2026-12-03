@@ -76,6 +76,35 @@ def test_send_only_component_cannot_manage_user_rules(sdk_notification_scope):
         notifications.get_preferences()
 
 
+def test_notification_manager_package_runs_exact_scoped_commands(sdk_notification_scope):
+    import runpy
+    from adaos.domain.notifications import NotificationConflict
+    from adaos.services.conversational_ingress import mediate_package_intent, semantic_output_from_package
+
+    example = Path(__file__).parents[1] / "src/adaos/skills_templates/notification_manager"
+    tools = runpy.run_path(str(example / "controls.py"))
+    review, change = tools["review_notification"], tools["change_notification_routing"]
+    assert review()["reason"] == "notification_reference_required"
+    repair = semantic_output_from_package(example, manifest_name="skill.yaml", output_ref="notification_reference_required",
+        conversation_id="notification-control", locale="ru-RU")
+    assert repair["summary"] == "Какое уведомление нужно выбрать?"
+
+    notice = notifications.emit(**values())["notification_id"]
+    assert review("notification:foreign")["status"] == "unavailable"
+    explanation = review(notice)
+    revision = explanation["routing"]["policy_revision"]
+    proposal = mediate_package_intent(example, manifest_name="skill.yaml", intent_id="change_delivery",
+        source_text="Оставь эти уведомления в центре", source_message_id="command:one",
+        conversation_id="notification-control", locale="ru", channel="web",
+        slots={"notification_id": notice, "mode": "center_only", "expected_revision": revision})
+    assert proposal["semantic_acts"][0]["kind"] == "skill_invocation"
+    assert change(notice, "center_only", revision)["routing"]["rule"]["mode"] == "center_only"
+    with pytest.raises(NotificationConflict):
+        change(notice, "off", revision)
+    assert change(notice, "inherit", revision + 1)["routing"]["rule"] is None
+    assert notifications.delivery_rule(explanation["explanation"]["scope"])["policy_revision"] == revision + 2
+
+
 def test_captured_publisher_survives_focus_change_but_not_component_substitution(sdk_notification_scope, tmp_path):
     ctx, root, app = sdk_notification_scope
     captured = notifications.capture_publisher()
