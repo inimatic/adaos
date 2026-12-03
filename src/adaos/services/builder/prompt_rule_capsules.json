@@ -98,7 +98,7 @@
       "source": "adaos.sdk.continuations.defer_current",
       "applicability": {
         "target_types": ["skill","scenario"],
-        "facet_keys": ["durable_work"],
+        "facet_keys": ["durable_work","workflow_definition"],
         "surface_kinds": ["background"],
         "effects": ["publication"],
         "match_any": ["background job","long-running","long running","resumable","checkpoint","drain","resume indexing","indexing","automatic update","publication","operation_activity","длительн","фонов","индексац","автообновлен","стабилизац","публикац"]

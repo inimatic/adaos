@@ -1147,8 +1147,7 @@ def ping():
 def test_public_builder_generated_conversation_skill_is_release_quality() -> None:
     skill_dir = (
         Path(__file__).resolve().parents[1]
-        / "examples"
-        / "builder-generated-conversation-skill"
+        / "src/adaos/skills_templates/builder_generated_conversation"
     )
 
     report = SkillValidationService(get_ctx()).validate_path(skill_dir, install_mode=True)

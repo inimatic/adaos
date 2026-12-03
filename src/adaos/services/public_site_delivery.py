@@ -371,19 +371,11 @@ def build_routing_descriptor(
     return descriptor
 
 
-def publish_delivery(
+def stage_delivery(
     adapter: PublicSiteDeliveryAdapter,
     bundle: PublicSiteDeliveryBundle,
-    pointer: Mapping[str, Any],
-    *,
-    expected_pointer_digest: str | None = None,
 ) -> dict[str, Any]:
-    """Upload immutable content before the single mutable pointer transition."""
-
-    if pointer.get("bundle_digest") != bundle.manifest["bundle_digest"]:
-        raise PublicSiteDeliveryError("pointer does not address the admitted bundle")
-    if expected_pointer_digest and not _DIGEST.fullmatch(expected_pointer_digest):
-        raise PublicSiteDeliveryError("expected pointer digest is invalid")
+    """Retain an entire immutable release without changing any live address."""
     operations = []
     metrics = {
         "artifact_count": 0,
@@ -431,6 +423,22 @@ def publish_delivery(
                 "status": status,
             }
         )
+    return {"operations": operations, "metrics": metrics}
+
+
+def publish_delivery(
+    adapter: PublicSiteDeliveryAdapter,
+    bundle: PublicSiteDeliveryBundle,
+    pointer: Mapping[str, Any],
+    *,
+    expected_pointer_digest: str | None = None,
+) -> dict[str, Any]:
+    """Upload immutable content before the single mutable pointer transition."""
+    if pointer.get("bundle_digest") != bundle.manifest["bundle_digest"]:
+        raise PublicSiteDeliveryError("pointer does not address the admitted bundle")
+    if expected_pointer_digest and not _DIGEST.fullmatch(expected_pointer_digest):
+        raise PublicSiteDeliveryError("expected pointer digest is invalid")
+    staged = stage_delivery(adapter, bundle)
     pointer_receipt = dict(
         adapter.publish_deployment_pointer(
             pointer, expected_pointer_digest=expected_pointer_digest
@@ -444,10 +452,10 @@ def publish_delivery(
         "component_set_digest": bundle.manifest["component_set_digest"],
         "bundle_digest": bundle.manifest["bundle_digest"],
         "pointer_digest": pointer["pointer_digest"],
-        "operations": operations,
+        "operations": staged["operations"],
         "pointer_status": pointer_receipt.get("status", "confirmed"),
         "provider_receipt": pointer_receipt,
-        "metrics": metrics,
+        "metrics": staged["metrics"],
     }
 
 

@@ -66,6 +66,7 @@ class PublicSiteRootService:
                 CREATE TABLE IF NOT EXISTS operations (
                     operation_id TEXT PRIMARY KEY, subnet_id TEXT NOT NULL, site_id TEXT NOT NULL,
                     request_digest TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS publication_operation_status ON operations(status);
                 CREATE TABLE IF NOT EXISTS occupancy (
                     site_id TEXT NOT NULL, environment TEXT NOT NULL, subnet_id TEXT NOT NULL,
                     operation_id TEXT NOT NULL, status TEXT NOT NULL,
@@ -97,6 +98,18 @@ class PublicSiteRootService:
     def _policy(policy: Mapping[str, Any], feature: str = "publication") -> None:
         if policy.get(feature) is not True:
             raise PublicationRootError("site_studio_feature_not_entitled", "Publication feature is not included or is suspended.", 403)
+
+    @staticmethod
+    def hosting_write_pending(db, *, excluding_operation: str = '') -> bool:
+        # Firebase publishes one Hosting snapshot for every site. A previously
+        # uncertain activation must be resolved before another writer can base
+        # a whole snapshot on its local inventory.
+        if db.execute("SELECT 1 FROM operations WHERE json_extract(body,'$.environment')='prod' AND status IN ('publishing','reconciliation_required') AND operation_id!=? LIMIT 1",(excluding_operation,)).fetchone():
+            return True
+        if db.execute("SELECT 1 FROM domains WHERE status='activating' LIMIT 1").fetchone():return True
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_publication_operations'").fetchone():
+            return db.execute("SELECT 1 FROM domain_publication_operations WHERE json_extract(body,'$.status') IN ('publishing','reconciliation_required') AND operation_id!=? LIMIT 1",(excluding_operation,)).fetchone() is not None
+        return False
 
     def usage(self, subnet: str, policy: Mapping[str, Any]) -> dict[str, Any]:
         with self._db() as db:
@@ -166,6 +179,8 @@ class PublicSiteRootService:
             operation = {"operation_id": operation_id, "subnet_id": subnet, "site_id": site_id,
                          "environment": environment, "platform_path": platform,
                          "manifest": manifest, "authoring": request.get("authoring") or {}, "status": "uploading"}
+            if request.get('purpose') == 'release':
+                operation['purpose'] = 'release'
             db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?)", (operation_id, subnet, site_id, request_digest, "uploading", json.dumps(operation)))
         return self._view(operation)
 
@@ -284,6 +299,8 @@ class PublicSiteRootService:
                 limit = policy.get("published_sites_limit")
                 if limit is not None and operation["site_id"] not in occupied and len(occupied) >= int(limit):
                     raise PublicationRootError("site_studio_site_limit_exhausted", "The subnet's published-site allowance is full.")
+                if operation['environment']=='prod' and self.hosting_write_pending(db,excluding_operation=operation_id):
+                    raise PublicationRootError('publication_pending','Hosting publication needs reconciliation before another activation.')
                 # Keep the old published occupancy during an update and reserve a
                 # new environment/site atomically before any provider mutation.
                 db.execute("INSERT OR IGNORE INTO occupancy VALUES(?,?,?,?,?)", (operation["site_id"], operation["environment"], subnet, operation_id, "reserved"))
@@ -419,6 +436,8 @@ class PublicSiteRootService:
                     pending = {"status": "reconciliation_required", "hostname": hostname}
                     db.execute("INSERT INTO domains VALUES(?,?,?,?,?)", (hostname, subnet, site_id, "requesting", json.dumps(pending)))
                 if action == "activate":
+                    if self.hosting_write_pending(db):
+                        raise PublicationRootError('publication_pending','Hosting publication needs reconciliation before another activation.')
                     occupied = db.execute("SELECT operation_id FROM occupancy WHERE site_id=? AND environment='prod' AND status='published'", (site_id,)).fetchone()
                     if not occupied:
                         raise PublicationRootError("publication_required", "Domain activation requires a published production site.")
@@ -446,6 +465,9 @@ class PublicSiteRootService:
                 elif action != "activate" and retained_status == "active" and (not current or current["status"] != "active"):
                     retained_status = "ready"
                 db.execute("UPDATE domains SET status=?,body=? WHERE hostname=?", (retained_status, json.dumps(result), hostname))
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_publications'").fetchone():
+                    assigned=db.execute('SELECT body FROM domain_publications WHERE hostname=? AND subnet_id=? AND site_id=?',(hostname,subnet,site_id)).fetchone()
+                    if assigned:result['assigned_release']=json.loads(assigned[0])
             return result
 
     def reconcile_domain_preflight(self, *, subnet: str, site_id: str, hostname: str,
@@ -478,6 +500,10 @@ class PublicSiteRootService:
     @staticmethod
     def _view(operation: Mapping[str, Any]) -> dict[str, Any]:
         return {k: operation[k] for k in ("operation_id", "site_id", "platform_path", "environment", "status", "plan_digest", "plan", "receipt") if k in operation}
+
+    def release_library(self):
+        from adaos.services.public_site_releases import PublicSiteReleaseLibrary
+        return PublicSiteReleaseLibrary(self)
 
     def adopt(self, *, subnet: str, site_id: str, platform_path: str, environment: str,
               operation_id: str, expected_pointer_digest: str, verify: Callable[[], Mapping[str, Any]],

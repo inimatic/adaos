@@ -239,6 +239,27 @@ def _rebuild(service: ApplicationRegistryProjection, projects_root: Path) -> dic
     )
 
 
+def test_registry_startup_creates_source_index_on_new_and_existing_databases(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    _write_project(projects, _project("cached", "scenario:cached"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    service.start_epoch(runtime_instance_id="clean-install")
+    _rebuild(service, projects)
+
+    with closing(sqlite3.connect(service.db_path)) as con:
+        columns = con.execute("SELECT name FROM pragma_index_info('application_index_source')").fetchall()
+        existing = con.execute("SELECT rowid, source_id, payload_digest FROM application_index").fetchall()
+        assert columns == [("source_kind",), ("source_id",)]
+        assert len(existing) == 1
+        con.execute("DROP INDEX application_index_source")
+
+    service.start_epoch(runtime_instance_id="after-upgrade")
+
+    with closing(sqlite3.connect(service.db_path)) as con:
+        assert con.execute("SELECT name FROM pragma_index_info('application_index_source')").fetchall() == columns
+        assert con.execute("SELECT rowid, source_id, payload_digest FROM application_index").fetchall() == existing
+
+
 def test_registry_projection_rebuilds_dev_projects_and_queries_without_manifest_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

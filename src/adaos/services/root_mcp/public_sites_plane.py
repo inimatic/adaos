@@ -343,6 +343,24 @@ def contracts() -> list[RootMcpToolContract]:
             "write",
         ),
     )
+    release_identity = ["scenario_id", "skill_id", "webspace_id", "project_id"]
+    release_id = {"type":"string","minLength":1,"maxLength":180,"pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]*$"}
+    specs += (
+        ('public_sites.releases.list','List retained prepared Site versions',
+         {**identity,'offset':{'type':'integer','minimum':0},'limit':{'type':'integer','minimum':1,'maximum':100}},
+         release_identity,'public_sites.read','none'),
+        ('public_sites.releases.prepare','Retain an immutable prepared Site version',
+         {**identity,'expected_revision_id':release_id,'expected_source_digest':digest},
+         [*release_identity,'expected_revision_id','expected_source_digest'],'public_sites.prepare','write'),
+        ('public_sites.releases.domain.prepare','Prepare a retained version for one verified domain',
+         {**identity,'release_id':release_id,'operation_id':release_id,
+          'hostname':{'type':'string','minLength':4,'maxLength':253},
+          'expected_assignment_digest':{'anyOf':[digest,{'type':'null'}]}},
+         [*release_identity,'release_id','operation_id','hostname'],'public_sites.publish','write'),
+        ('public_sites.releases.domain.publish','Publish one retained version to its reviewed domain',
+         {**identity,'operation_id':release_id,'plan_digest':digest,'confirmed':{'const':True}},
+         [*release_identity,'operation_id','plan_digest','confirmed'],'public_sites.publish','write'),
+    )
     return [
         RootMcpToolContract(
             id=tool_id,
@@ -669,6 +687,32 @@ def _publish_rollback(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, 
     }
 
 
+def _release_list(arguments, *, dry_run):
+    del dry_run
+    _entitlement(arguments)
+    return {'releases':public_site_publication_service().prepared_releases(**_request(arguments))}
+
+
+def _release_prepare(arguments, *, dry_run):
+    request=_request(arguments)
+    _entitlement(arguments,feature='publication',operation='prepare',consume=not dry_run,resource_id=request.get('project_id'))
+    return {'would_prepare_release':True} if dry_run else {'releases':public_site_publication_service().prepare_release(**request)}
+
+
+def _release_domain_prepare(arguments, *, dry_run):
+    request=_request(arguments)
+    _entitlement(arguments,feature='custom_domains',operation='status')
+    _entitlement(arguments,feature='publication',operation='publish')
+    return {'would_prepare_domain_publication':True} if dry_run else {'releases':public_site_publication_service().prepare_domain_publication(**request)}
+
+
+def _release_domain_publish(arguments, *, dry_run):
+    request=_request(arguments)
+    _entitlement(arguments,feature='custom_domains',operation='status')
+    _entitlement(arguments,feature='publication',operation='publish',consume=not dry_run,resource_id=request.get('project_id'))
+    return {'would_publish_domain_release':True} if dry_run else {'releases':public_site_publication_service().publish_domain_release(**request)}
+
+
 def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
     return {
         "public_sites.entitlement.status": _entitlement_status,
@@ -688,6 +732,10 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "public_sites.components.upgrade.publish": _publish_component_upgrade,
         "public_sites.rollback.prepare": _prepare_rollback,
         "public_sites.rollback.publish": _publish_rollback,
+        'public_sites.releases.list': _release_list,
+        'public_sites.releases.prepare': _release_prepare,
+        'public_sites.releases.domain.prepare': _release_domain_prepare,
+        'public_sites.releases.domain.publish': _release_domain_publish,
     }
 
 

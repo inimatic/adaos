@@ -9,6 +9,7 @@ import subprocess
 import sys
 from typing import Any, Mapping
 from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.public_site_domain_provider import DomainReleaseDelivery
 
 _ENVIRONMENT = "prod"
 _DELIVERY_ORIGINS = {"dev": "https://dev.p.adaos.io", "prod": "https://p.adaos.io"}
@@ -35,7 +36,7 @@ def _public_url(platform_path,environment="prod"):
         raise ValueError("invalid publication address")
     return _DELIVERY_ORIGINS[environment]+"/"+platform_path+"/"
 
-class CloudflarePublicationDelivery:
+class CloudflarePublicationDelivery(DomainReleaseDelivery):
     """Coordinate reviewed Firebase activation and immutable delivery zones."""
 
     def __init__(
@@ -346,6 +347,7 @@ class CloudflarePublicationDelivery:
         provider_plan: Path,
         plan_digest: str | None = None,
         domain_bindings: tuple[str, ...] = (),
+        domain_only: bool = False,
     ) -> dict[str, Any]:
         for path, label in (
             (self.firebase_script, "Firebase bootstrap adapter"),
@@ -370,6 +372,8 @@ class CloudflarePublicationDelivery:
             arguments.extend(("--approve-plan-sha256", plan_digest))
         for binding in domain_bindings:
             arguments.extend(("--domain-binding", binding))
+        if domain_only:
+            arguments.append('--domain-only')
         arguments.append(command)
         return self._execute(arguments, "Firebase bootstrap adapter")
 

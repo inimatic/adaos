@@ -5250,6 +5250,7 @@ def list_webspace_projection(
     before_cursor: Any = None,
     limit: int = 8,
     max_items: int = 200,
+    hub_lifecycle_conversation: str | None = None,
 ) -> dict[str, Any]:
     """Return the canonical cross-agent dialog timeline for one webspace.
 
@@ -5274,8 +5275,13 @@ def list_webspace_projection(
         cursor = float(str(before_cursor or "").strip()) if str(before_cursor or "").strip() else None
     except Exception:
         cursor = None
-    where = "webspace_id=? AND COALESCE(channel_id, '') <> '' AND COALESCE(route_id, 'voice_chat')='voice_chat'"
-    params: list[Any] = [ws]
+    feed_where = "webspace_id=? AND COALESCE(channel_id, '') <> '' AND COALESCE(route_id, 'voice_chat')='voice_chat'"
+    feed_params: list[Any] = [ws]
+    if hub_lifecycle_conversation:
+        feed_where = f"(({feed_where}) OR (conversation_id=? AND role='system' AND route_id='hub.lifecycle'))"
+        feed_params.append(hub_lifecycle_conversation)
+    where = feed_where
+    params = list(feed_params)
     if cursor is not None:
         where += " AND ts < ?"
         params.append(cursor)
@@ -5283,12 +5289,11 @@ def list_webspace_projection(
         con.row_factory = sqlite3.Row
         total = int(
             con.execute(
-                """
+                f"""
                 SELECT COUNT(*) FROM conversation_messages
-                WHERE webspace_id=? AND COALESCE(channel_id, '') <> ''
-                  AND COALESCE(route_id, 'voice_chat')='voice_chat'
+                WHERE {feed_where}
                 """,
-                (ws,),
+                feed_params,
             ).fetchone()[0]
             or 0
         )
@@ -5309,12 +5314,11 @@ def list_webspace_projection(
         with _sql().connect() as con:  # type: ignore[union-attr]
             visible_before = int(
                 con.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) FROM conversation_messages
-                    WHERE webspace_id=? AND COALESCE(channel_id, '') <> ''
-                      AND COALESCE(route_id, 'voice_chat')='voice_chat' AND ts < ?
+                    WHERE {feed_where} AND ts < ?
                     """,
-                    (ws, oldest_ts),
+                    [*feed_params, oldest_ts],
                 ).fetchone()[0]
                 or 0
             )

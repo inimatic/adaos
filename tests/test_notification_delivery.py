@@ -203,7 +203,7 @@ def test_one_shot_canonical_decision_is_retired_when_interaction_changes(notific
     clock[0] = datetime.now(timezone.utc).timestamp()
     binding, _, (endpoint,) = configure(service, binding, transports=("max",))
     binding = replace(binding, instance_id="decision-example")
-    manifest_path = Path(__file__).resolve().parents[1] / "examples/notification-decision/notifications.json"
+    manifest_path = Path(__file__).resolve().parents[1] / "src/adaos/skills_templates/notification_decision/notifications.json"
     service.admit_catalog(binding, json.loads(manifest_path.read_text(encoding="utf-8")))
     interaction = conversation_interactions.create_interaction(
         conversation_id="decision-delivery", owner=binding.author_ref, prompt="Review tomorrow's plan",

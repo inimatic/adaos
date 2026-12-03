@@ -81,7 +81,7 @@ def test_notification_manager_package_runs_exact_scoped_commands(sdk_notificatio
     from adaos.domain.notifications import NotificationConflict
     from adaos.services.conversational_ingress import mediate_package_intent, semantic_output_from_package
 
-    example = Path(__file__).parents[1] / "examples" / "notification-manager"
+    example = Path(__file__).parents[1] / "src/adaos/skills_templates/notification_manager"
     tools = runpy.run_path(str(example / "controls.py"))
     review, change = tools["review_notification"], tools["change_notification_routing"]
     assert review()["reason"] == "notification_reference_required"

@@ -655,7 +655,51 @@ def publish_rollback(
     )
 
 
+@public_contract(capabilities=('public_sites.read',),effects=('root_control_plane_read',),
+    errors=('permission_denied','release_library_unavailable'),boundedness={'kind':'collection','max_items':100},
+    pagination={'supported':True,'arguments':['offset','limit']},stability='beta',since='1.5.0')
+def list_prepared_releases(*,scenario_id:str,skill_id:str,project_id:str,webspace_id:str|None=None,offset:int=0,limit:int=50)->dict[str,Any]:
+    """List immutable versions and independent current domain assignments."""
+    return _call('public_sites.releases.list',skill_id=skill_id,arguments={
+        'scenario_id':scenario_id,'skill_id':skill_id,'project_id':project_id,'webspace_id':_bound_webspace_id(webspace_id),
+        'offset':offset,'limit':limit},timeout_seconds=30,result_key='releases')
+
+
+@public_contract(capabilities=('public_sites.prepare',),effects=('durable_write','root_control_plane_write'),
+    errors=('permission_denied','revision_conflict','release_library_unavailable'),boundedness={'kind':'single_result'},
+    pagination={'supported':False,'arguments':[]},stability='beta',since='1.5.0')
+def prepare_release(*,scenario_id:str,skill_id:str,project_id:str,expected_revision_id:str,expected_source_digest:str,webspace_id:str|None=None)->dict[str,Any]:
+    """Retain the complete observed draft without changing a published domain."""
+    return _call('public_sites.releases.prepare',skill_id=skill_id,arguments={
+        'scenario_id':scenario_id,'skill_id':skill_id,'project_id':project_id,'webspace_id':_bound_webspace_id(webspace_id),
+        'expected_revision_id':expected_revision_id,'expected_source_digest':expected_source_digest},timeout_seconds=600,result_key='releases')
+
+
+@public_contract(capabilities=('public_sites.publish',),effects=('root_control_plane_write',),
+    errors=('permission_denied','release_not_found','domain_assignment_changed'),boundedness={'kind':'single_result'},
+    pagination={'supported':False,'arguments':[]},stability='beta',since='1.5.0')
+def prepare_domain_publication(*,scenario_id:str,skill_id:str,project_id:str,release_id:str,hostname:str,
+        operation_id:str,expected_assignment_digest:str|None=None,webspace_id:str|None=None)->dict[str,Any]:
+    """Prepare one retained version for one active site domain, independent of today's draft."""
+    return _call('public_sites.releases.domain.prepare',skill_id=skill_id,arguments={
+        'scenario_id':scenario_id,'skill_id':skill_id,'project_id':project_id,'webspace_id':_bound_webspace_id(webspace_id),
+        'release_id':release_id,'hostname':hostname,'operation_id':operation_id,'expected_assignment_digest':expected_assignment_digest},
+        timeout_seconds=600,result_key='releases')
+
+
+@public_contract(capabilities=('public_sites.publish',),effects=('durable_write','external_publish'),
+    errors=('permission_denied','domain_assignment_changed','publication_pending'),boundedness={'kind':'single_result'},
+    pagination={'supported':False,'arguments':[]},stability='beta',since='1.5.0')
+def publish_domain_release(*,scenario_id:str,skill_id:str,project_id:str,operation_id:str,plan_digest:str,confirmed:bool,
+        webspace_id:str|None=None)->dict[str,Any]:
+    """Commit the exact reviewed domain plan; no other domain is advanced."""
+    return _call('public_sites.releases.domain.publish',skill_id=skill_id,arguments={
+        'scenario_id':scenario_id,'skill_id':skill_id,'project_id':project_id,'webspace_id':_bound_webspace_id(webspace_id),
+        'operation_id':operation_id,'plan_digest':plan_digest,'confirmed':confirmed},timeout_seconds=600,result_key='releases')
+
+
 __all__ = [
+    'list_prepared_releases','prepare_release','prepare_domain_publication','publish_domain_release',
     "activate_domain",
     "authorize_authoring",
     "component_status",

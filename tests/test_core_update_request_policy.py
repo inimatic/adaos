@@ -69,8 +69,8 @@ def test_policy_change_during_unmanaged_countdown_cannot_stop_the_serving_core(u
     asyncio.run(server._core_update_countdown_worker(SimpleNamespace(state=SimpleNamespace()),
         action='update', target_rev='main', target_version='a' * 40, reason='test',
         countdown_sec=0, drain_timeout_sec=1, signal_delay_sec=0, source_policy_snapshot=policy))
-    assert statuses[-1]['state'] == 'cancelled'
-    assert statuses[-1]['error'] == 'source_policy_changed'
+    assert [status['state'] for status in statuses] == ['cancelled']
+    assert statuses[0]['error'] == 'source_policy_changed'
 
 
 @pytest.mark.parametrize('policy_location', ['event', 'manifest'])

@@ -8,6 +8,27 @@ from .authoring import _database
 from .discussion import authorize
 
 
+@tool(summary='List retained immutable Site versions and assigned domains.',side_effects='read_only')
+@project_bound
+def query_prepared_releases(offset:int=0,limit:int=50):
+    from .prepared_releases import query
+    return query(offset,limit)
+
+
+@tool(summary='Prepare a whole immutable Site version without publishing.',side_effects='external_write')
+@project_bound(write=True)
+def prepare_site_release(expected_revision_id:str,expected_source_digest:str):
+    from .prepared_releases import prepare
+    return prepare(expected_revision_id,expected_source_digest)
+
+
+@tool(summary='Publish a selected retained Site version to one explicit domain.',side_effects='external_write')
+@project_bound(write=True)
+def publish_prepared_release(release_id:str,hostname:str,expected_assignment_digest:str='',confirmed:bool=False):
+    from .prepared_releases import publish
+    return publish(release_id,hostname,expected_assignment_digest,confirmed)
+
+
 @tool(summary="List private source files belonging to the selected site.", side_effects="read_only")
 @project_bound
 def query_source_files(id: str = "", resource: str = "source_files"):
