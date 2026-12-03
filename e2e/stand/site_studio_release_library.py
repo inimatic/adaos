@@ -10,13 +10,14 @@ def repair_release_library(page,app,query,command,update):
     if 'publication_commands' not in widgets:return
     visible="$state.authoring_tool === 'publication'"
     isolated="$state.release_library.available === true && $state.release_library.has_domains === true"
+    initial_publication="$state.release_library.available === true && $state.release_library.has_domains === false"
     refresh=lambda on:command(on,'query_prepared_releases',params={'offset':'$state.release_library_offset'},resultStateKey='release_library',errorStateKey='publication_error')
     for action in widgets.get('authoring_tools',{}).get('actions',[]):
         if action.get('on')=='click:publication':action.setdefault('followups',[]).append(refresh('click:publication'))
     for identifier in ['publication_commands','publication_plan','component_upgrade_commands']:
         if identifier in widgets:
             old=widgets[identifier].get('visibleIf',visible)
-            widgets[identifier]['visibleIf']=f'({old}) && !({isolated})'
+            widgets[identifier]['visibleIf']=f'({old}) && ({initial_publication})'
     summary={'id':'release_library_summary','type':'item.details','area':'authoring','visibleIf':visible,
         'dataSource':{'kind':'static','value':{'title':'Версии и публикация','description':'$state.release_library.availability_text'}},
         'inputs':{'titleKey':'title','fields':[{'id':'description','label':'Порядок работы'}]}}
