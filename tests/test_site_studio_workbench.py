@@ -12,6 +12,7 @@ def test_release_library_freezes_version_and_host_before_confirmed_publication(m
     repair_release_library(page,{},query,command,update)
     controls=next(w for w in page['widgets'] if w['id']=='release_library_commands')
     assert controls['type']=='ui.actions'
+    assert controls['inputs']['variant']=='autoOverflow'
     publish=next(a for a in controls['actions'] if a['on']=='click:assign-release')
     assert publish['type']=='updateState'
     assert publish['confirmation']['message'].count('$state')==2
