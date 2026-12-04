@@ -2365,6 +2365,29 @@ async def _runtime_context(app: FastAPI):
 
     _schedule_startup_tail(_reconcile_semantic_options(), name="runtime-reconcile-semantic-options")
 
+    async def _dispatch_work_plans() -> None:
+        await _wait_for_runtime_boot_task()
+        ctx = get_ctx()
+        if ctx.config.role != "hub":
+            return
+        from adaos.services.builder.automation import BuilderAutomationService
+        from adaos.services.builder.work_plans import BuilderWorkPlans
+
+        subnet = str(ctx.config.subnet_id_value).removeprefix("subnet:")
+        plans = BuilderWorkPlans(ctx.paths.state_dir(), "subnet:" + subnet)
+        automation = None
+        while True:
+            if not is_draining() and runtime_shared_state_write_authorized() and (plans.state_dir / "builder" / "work_plans").is_dir():
+                try:
+                    if automation is None:
+                        automation = await asyncio.to_thread(BuilderAutomationService.from_context)
+                    await asyncio.to_thread(plans.dispatch_pending, automation)
+                except Exception:
+                    logging.getLogger("adaos.builder.work_plans").exception("work-plan dispatch reconciliation failed")
+            await asyncio.sleep(15)
+
+    _schedule_startup_tail(_dispatch_work_plans(), name="runtime-builder-work-plans")
+
     async def _restore_trial_permission_projections() -> None:
         await _wait_for_runtime_boot_task()
         try:

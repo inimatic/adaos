@@ -16,13 +16,13 @@ DEVELOPMENT_REPORT_APPEAL_SCHEMA = "adaos.application.development_report_appeal.
 
 ReportStatus = Literal[
     "draft", "queued", "delivered", "received", "triaged", "accepted",
-    "declined", "duplicate", "planned", "prerelease_available", "released",
+    "declined", "duplicate", "planned", "deferred", "prerelease_available", "released",
     "awaiting_local_verification", "verified", "still_reproduces",
 ]
 
 PUBLIC_REPORT_STATES = (
     "draft", "queued", "delivered", "received", "triaged", "accepted",
-    "declined", "duplicate", "planned", "prerelease_available", "released",
+    "declined", "duplicate", "planned", "deferred", "prerelease_available", "released",
     "awaiting_local_verification", "verified", "still_reproduces",
 )
 

@@ -13,7 +13,7 @@
     "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 180},
     "summary": {"type": "string", "minLength": 1, "maxLength": 500}, "details": {"type": "string", "minLength": 1, "maxLength": 16000},
     "evidence": {"type": "array", "maxItems": 8, "items": {"type": "object"}},
-    "status": {"enum": ["draft", "queued", "delivered", "received", "triaged", "accepted", "declined", "duplicate", "planned", "prerelease_available", "released", "awaiting_local_verification", "verified", "still_reproduces"]},
+    "status": {"enum": ["draft", "queued", "delivered", "received", "triaged", "accepted", "declined", "duplicate", "planned", "deferred", "prerelease_available", "released", "awaiting_local_verification", "verified", "still_reproduces"]},
     "revision": {"type": "integer", "minimum": 1}, "created_at": {"type": "string", "format": "date-time"}, "updated_at": {"type": "string", "format": "date-time"}
   },
   "$defs": {"id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}, "subnet": {"type": "string", "pattern": "^subnet:[a-z0-9][a-z0-9_.-]{0,127}$"}, "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}}

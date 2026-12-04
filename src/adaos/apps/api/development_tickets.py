@@ -484,12 +484,21 @@ class DevTicketAutonomousRepairRequest(BaseModel):
 
 class DevTicketPackagePlanRequest(BaseModel):
     ticket_ids: list[str] = Field(..., min_length=1, max_length=12)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
     actor: str = Field(default="builder", min_length=1)
     execution_budget: dict[str, Any] | None = None
     source_strategy: str | None = Field(
         default=None,
         pattern="^(materialize_dev_source|create_local_fork)$",
     )
+
+
+class WorkPlanCommand(BaseModel):
+    action: Literal["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "verify_obligation"]
+    expected_revision: int = Field(ge=0)
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    actor: str = Field(min_length=1, max_length=200)
+    data: dict[str, Any] = Field(default_factory=dict)
 
 
 class DevTicketPackageStartRequest(BaseModel):
@@ -1859,6 +1868,7 @@ def plan_builder_package(
         return service.plan_builder_package(
             body.ticket_ids,
             actor=body.actor,
+            idempotency_key=body.idempotency_key,
             repair_service=_repair_service_for(service),
             execution_budget=body.execution_budget,
             source_strategy=body.source_strategy,
@@ -1869,6 +1879,31 @@ def plan_builder_package(
         raise _not_found(str(exc).strip("'")) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/work-plans/{application_id}")
+def get_work_plan(application_id: str) -> dict[str, Any]:
+    from adaos.sdk.development_tickets import get_work_plan as read_plan
+    try:
+        return read_plan(application_id)
+    except FileNotFoundError as exc:
+        raise _not_found(application_id) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/work-plans/{application_id}/{track}")
+def change_work_plan(application_id: str, track: str, body: WorkPlanCommand) -> dict[str, Any]:
+    from adaos.sdk.development_tickets import change_work_plan as change_plan
+    from adaos.services.builder.work_plans import PlanRevisionConflict
+    try:
+        return change_plan(application_id, track, **body.model_dump())
+    except PlanRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (FileNotFoundError, KeyError) as exc:
+        raise _not_found(str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/builder-packages/{package_id}/start")

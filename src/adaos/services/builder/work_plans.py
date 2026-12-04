@@ -1,0 +1,475 @@
+"""Publisher-owned iteration drafts, immutable approvals and Builder queue receipts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from adaos.domain.artifact_release import canonical_json_bytes
+from adaos.services.applications.store import ApplicationStore
+from adaos.services.applications.access_management import ApplicationAccessManagementService
+from adaos.services.applications.service import ApplicationService
+from adaos.services.artifact_pipeline.candidates import CandidateStore
+from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.builder import release_basis
+from adaos.services.builder.repair import BuilderRepairService
+from adaos.services.development_tickets import MAX_BUILDER_PACKAGE_TARGET_FILES, DevelopmentTicketService
+from adaos.services.runtime_lifecycle import admit_runtime_work
+
+
+TRACKS = ("development", "maintenance")
+LANES = ("backlog", "planned", "queued", "in_progress", "in_verification", "verified")
+
+
+class PlanRevisionConflict(ValueError):
+    pass
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _draft() -> dict:
+    return {"goal": "", "max_tokens": 0, "cards": []}
+
+
+def _public_pointer(project_id: str, channel: str):
+    from adaos.apps.bootstrap import get_ctx
+    from adaos.services.root.service import RootDeveloperService
+    ctx = get_ctx()
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return RootDeveloperService(ctx=owner).artifact_release_repository(role="hub").get_channel(project_id, channel)
+
+
+class BuilderWorkPlans:
+    def __init__(self, state_dir: Path, publisher_ref: str, *, public_pointer=_public_pointer):
+        self.state_dir = Path(state_dir)
+        self.publisher_ref = publisher_ref
+        self.applications = ApplicationStore(self.state_dir)
+        self.tickets = DevelopmentTicketService(self.state_dir)
+        self.repairs = BuilderRepairService(self.state_dir)
+        self.public_pointer = public_pointer
+
+    def _scope(self, application_id: str, track: str):
+        if track not in TRACKS:
+            raise ValueError("choose development or maintenance")
+        app = self.applications.get_application(application_id)
+        if app.publisher_ref != self.publisher_ref:
+            raise ValueError("only the Application publisher can manage its work plan")
+        path = self.state_dir / "builder" / "work_plans" / _digest([app.publisher_ref, app.legacy_project_id]) / f"{track}.json"
+        return app, path
+
+    def _read(self, path: Path) -> dict:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+        return {"revision": 0, "draft": _draft(), "iterations": [], "receipts": {}}
+
+    def _ticket(self, app, ticket_id: str, *, resolve_target: bool = True) -> dict:
+        scope = self.tickets.planning_scope(ticket_id, resolve_target=resolve_target)
+        if scope["project_id"] not in {app.legacy_project_id, app.application_id} or scope["terminal"]:
+            raise ValueError("the plan requires an open Dev Ticket for this Application")
+        return scope
+
+    def _basis(self, app, track: str) -> dict:
+        if track == "development":
+            basis = release_basis.capture(self.state_dir, app.legacy_project_id)
+            return {"ref": basis["ref"], "digest": basis["digest"]}
+        stable = self.applications.get_channels(app.application_id)["channels"].get("stable")
+        if not stable or app.visibility != "public":
+            raise ValueError("maintenance requires a public supported Stable")
+        if self.public_pointer(app.legacy_project_id, "stable").release_digest != stable:
+            raise ValueError("Refresh the supported public Stable before qualifying a maintenance case")
+        release = self.applications.get_release(app.application_id, stable)
+        return {"release_digest": stable, "version": release.project_release.version, "source": release.project_release.source_ref.to_dict()}
+
+    def _approval(self, app, track, draft, revision, actor):
+        if not draft["cards"] or not draft["goal"] or not draft["max_tokens"]:
+            raise ValueError("review a goal, at least one ticket and a token budget before approval")
+        basis = self._basis(app, track)
+        groups = []
+        preconditions = {}
+        files, refs, checks = set(), set(), set()
+        for card in draft["cards"]:
+            scope = self._ticket(app, card["ticket_id"])
+            qualification = scope["qualification"]
+            if not qualification["ready"]:
+                missing = ", ".join(qualification["envelope_errors"] or qualification["missing_fields"])
+                raise ValueError(f"Qualify {card['ticket_id']} before approval: {missing}")
+            if track == "maintenance" and card["maintenance_decision"]["release_digest"] != basis["release_digest"]:
+                raise ValueError("supported Stable changed. Review reproduction on the new release")
+            for entry in qualification["source_preconditions"]:
+                if preconditions.setdefault(entry["path"], entry) != entry:
+                    raise ValueError(f"Tickets use different source revisions of {entry['path']}. Requalify them before approval")
+            target = [scope["target"]["object_type"], scope["target"]["object_id"]]
+            card_files = set(qualification["target_files"])
+            card_refs = set(qualification["target_refs"])
+            card_checks = {card["outcome"], *qualification["acceptance_checks"]}
+            if len(card_files) > MAX_BUILDER_PACKAGE_TARGET_FILES or len(card_refs) > 20 or len(card_checks) > 24:
+                raise ValueError(f"Split {card['ticket_id']} into independently verifiable tickets before approval")
+            if (not groups or groups[-1]["target"] != target or len(groups[-1]["cards"]) >= 12
+                    or len(files | card_files) > MAX_BUILDER_PACKAGE_TARGET_FILES
+                    or len(refs | card_refs) > 20 or len(checks | card_checks) > 24):
+                groups.append({"target": target, "cards": []})
+                files, refs, checks = set(), set(), set()
+            files.update(card_files)
+            refs.update(card_refs)
+            checks.update(card_checks)
+            groups[-1]["cards"].append({**card, "scope_digest": _digest(scope), "checks": qualification["acceptance_checks"]})
+        if draft["max_tokens"] < len(groups):
+            raise ValueError("budget must cover every planned package")
+        iteration_id = "iteration." + _digest([app.application_id, track, revision])[:32]
+        share, extra = divmod(draft["max_tokens"], len(groups))
+        packages = []
+        for index, group in enumerate(groups):
+            packages.append({"key": f"{iteration_id}.{index}", **group,
+                             "max_tokens": share + int(index < extra), "package_id": None})
+        return {"iteration_id": iteration_id, "approved_revision": revision, "goal": draft["goal"], "basis": basis,
+                "max_tokens": draft["max_tokens"], "approved_by": actor, "approved_at": _now(), "packages": packages, "state": "approved"}
+
+    def _admit_card(self, app, track, data, actor):
+        scope = self._ticket(app, data["ticket_id"], resolve_target=False)
+        outcome = str(data.get("outcome") or "").strip()
+        if not outcome or len(outcome) > 500:
+            raise ValueError("give this ticket a verifiable outcome of at most 500 characters")
+        card = {"ticket_id": scope["ticket_id"], "outcome": outcome}
+        if track == "maintenance":
+            ticket = self.tickets.get_ticket(scope["ticket_id"])
+            stable = self._basis(app, track)["release_digest"]
+            evidence = str(data.get("reproduction_ref") or "")
+            refs = [*ticket["evidence_refs"], *(ticket.get("artifact_refs") or [])]
+            repro = next((ref for ref in refs if ref.get("id") == evidence and ref.get("release_digest") == stable), {})
+            if ticket.get("severity") != "critical" or data.get("release_digest") != stable or not evidence or not repro:
+                raise ValueError("maintenance requires critical impact and ticket reproduction evidence on the current supported Stable")
+            card["maintenance_decision"] = {"release_digest": stable, "reproduction_ref": evidence, "qualified_by": actor,
+                                            "check_id": str(repro.get("check_id") or evidence)}
+        return card
+
+    def _edit(self, app, track, draft, action, data, actor):
+        if action == "configure":
+            goal = str(data.get("goal") or "").strip()
+            tokens = data.get("max_tokens")
+            if not 1 <= len(goal) <= 1000 or type(tokens) is not int or tokens < 1:
+                raise ValueError("set a goal and a positive integer token budget")
+            draft.update(goal=goal, max_tokens=tokens)
+            return
+        cards = draft["cards"]
+        ticket_id = str(data.get("ticket_id") or "")
+        current = next((card for card in cards if card["ticket_id"] == ticket_id), None)
+        if action == "add":
+            if current or len(cards) >= 50:
+                raise ValueError("the draft already contains this ticket or has reached 50 cards")
+            if not ticket_id:
+                raise ValueError("choose a Dev Ticket to add")
+            card = self._admit_card(app, track, data, actor)
+        else:
+            if current is None:
+                raise ValueError("ticket is outside this draft")
+            cards.remove(current)
+            if action == "remove":
+                return
+            card = current
+        before = data.get("before_ticket_id")
+        if before is None:
+            cards.append(card)
+            return
+        for index, target in enumerate(cards):
+            if target["ticket_id"] == before:
+                cards.insert(index, card)
+                return
+        raise ValueError("destination card changed. Refresh the draft and move again")
+
+    def _enqueue(self, app, track, path, state, iteration, actor):
+        if iteration["state"] == "queued":
+            return
+        if self._basis(app, track) != iteration["basis"]:
+            raise ValueError("source basis changed. Review a new iteration")
+        if track == "maintenance":
+            # The normal package writer targets DEV. Dispatch can only use the
+            # checkout of the exact supported source once that writer is bound.
+            raise ValueError("maintenance dispatch requires a writer bound to the approved Stable source receipt")
+        for package in iteration["packages"]:
+            if package["package_id"]:
+                continue
+            ticket_ids = [card["ticket_id"] for card in package["cards"]]
+            for card in package["cards"]:
+                if _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"]:
+                    raise ValueError(f"Qualification changed on {card['ticket_id']}. Review a new iteration")
+            prepared = self.tickets.plan_builder_package(
+                ticket_ids, actor=actor, repair_service=self.repairs, idempotency_key=package["key"],
+                execution_budget={"schema": "adaos.builder.execution_budget.v1", "source": "publisher_iteration",
+                                  "max_tokens": package["max_tokens"], "token_budget_metric": "fresh_plus_output"},
+                work_plan={"iteration_id": iteration["iteration_id"], "application_id": app.application_id,
+                           "track": track, "basis": iteration["basis"], "goal": iteration["goal"],
+                           "outcomes": {card["ticket_id"]: card["outcome"] for card in package["cards"]}},
+            )
+            if not prepared["ready"]:
+                raise ValueError(f"Builder package needs attention: {prepared['status']}")
+            package["package_id"] = prepared["package_id"]
+            # Persist every acknowledgement. The same package key recovers an
+            # interruption between Builder registration and this write.
+            atomic_write_json(path, state)
+        iteration["state"] = "queued"
+
+    def _active(self, iteration):
+        if iteration["state"] == "withdrawn":
+            return False
+        if iteration["state"] != "queued":
+            return True
+        for package in iteration["packages"]:
+            items = self.repairs.list(package_id=package["package_id"])
+            if not items or any(item["work_status"] not in {"completed", "superseded"} for item in items):
+                return True
+        return False
+
+    def _bind_support(self, app, path, state, iteration):
+        if iteration.get("ticket_binding") == "pending":
+            self.tickets.bind_support_iteration(app.legacy_project_id, iteration)
+            iteration["ticket_binding"] = "bound"
+            atomic_write_json(path, state)
+
+    def _verify_obligation(self, app, track, data, actor):
+        ticket = self.tickets.get_ticket(str(data.get("ticket_id") or ""))
+        obligation = (ticket or {}).get("release_obligations", {}).get(track)
+        if not obligation or self.tickets.planning_scope(ticket["ticket_id"], resolve_target=False)["project_id"] not in {app.application_id, app.legacy_project_id}:
+            raise ValueError("select a verification obligation on this Application and track")
+        digest, report_digest = data.get("release_digest"), data.get("report_digest")
+        revision = data.get("expected_ticket_revision")
+        if not isinstance(digest, str) or not isinstance(report_digest, str) or type(revision) is not int or revision < 1:
+            raise ValueError("review the ticket revision, exact release and its verification report")
+        recorded = obligation.get("evidence") or {}
+        if obligation["status"] == "verified" and recorded.get("release_digest") == digest and recorded.get("report_digest") == report_digest:
+            return
+        channel = "stable" if track == "maintenance" else "prerelease"
+        release = self.applications.get_release(app.application_id, digest)
+        if release.publisher_ref != self.publisher_ref or self.public_pointer(app.legacy_project_id, channel).release_digest != digest:
+            raise ValueError("select the current release on the reviewed public channel")
+        candidate = CandidateStore(self.state_dir / "artifact_pipeline" / "candidates").load(release.accepted_candidate_id)
+        if (candidate.project_id != app.legacy_project_id or candidate.release_digest != digest or candidate.status != "accepted"
+                or candidate.source_ref != release.project_release.source_ref):
+            raise ValueError("the release requires its exact accepted Candidate and source")
+        basis = obligation["basis"]
+        if track == "maintenance" and (digest == basis["base"]["release_digest"] or candidate.base_release_digest != basis["base"]["release_digest"]
+                                       or candidate.base_source_ref.to_dict() != basis["base"]["source"]):
+            raise ValueError("the maintenance fix must descend from the qualified Stable")
+        reports = ApplicationAccessManagementService(ApplicationService(self.applications))
+        report = reports.read_verification_report(app.application_id, digest, "publication", report_digest)
+        if (report.overall != "passed" or report.source_commit != candidate.source_ref.revision
+                or report.permission_profile_digest != release.permission_profile.digest
+                or not any(check.check_id == basis["check_id"] and check.result == "passed" and check.evidence for check in report.checks)):
+            raise ValueError("run the ticket's exact acceptance check on this release and attach its passed verification report")
+        evidence = {"release_digest": digest, "version": release.project_release.version, "candidate_id": candidate.candidate_id,
+                    "report_digest": report_digest, "check_id": basis["check_id"], "source_commit": report.source_commit}
+        self.tickets.record_track_verification(ticket["ticket_id"], track, evidence=evidence, actor=actor, expected_revision=revision)
+
+    def command(self, application_id: str, track: str, *, action: str, expected_revision: int,
+                idempotency_key: str, actor: str, data: Mapping[str, Any]) -> dict:
+        app, path = self._scope(application_id, track)
+        if not actor or not idempotency_key or len(idempotency_key) > 200 or type(expected_revision) is not int:
+            raise ValueError("plan command requires actor, bounded command key and reviewed revision")
+        request = _digest([action, expected_revision, dict(data)])
+        key = _digest([actor, idempotency_key])
+        with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+            state = self._read(path)
+            state["application_id"] = application_id
+            for existing in state["iterations"]:
+                self._bind_support(app, path, state, existing)
+            receipt = state["receipts"].get(key)
+            if receipt:
+                if receipt["request"] != request:
+                    raise ValueError("plan command key was reused for a different request")
+                return deepcopy(receipt)
+            if state["revision"] != expected_revision:
+                raise PlanRevisionConflict(f"Plan changed from revision {expected_revision} to {state['revision']}. Refresh the board")
+            iteration = None
+            if action in {"configure", "add", "remove", "move"}:
+                if action == "add" and any(self._active(item) and any(
+                    card["ticket_id"] == data.get("ticket_id") for package in item["packages"] for card in package["cards"]
+                ) for item in state["iterations"]):
+                    raise ValueError("this ticket already belongs to the active iteration on this track")
+                self._edit(app, track, state["draft"], action, data, actor)
+            elif action == "approve":
+                if any(self._active(item) for item in state["iterations"]):
+                    raise ValueError("this track already has an approved iteration. Edit the next draft or withdraw the unqueued approval")
+                draft = state["draft"]
+                selected = data.get("ticket_ids")
+                if selected is None:
+                    selected = [card["ticket_id"] for card in draft["cards"]]
+                if not isinstance(selected, list) or not all(isinstance(key, str) for key in selected):
+                    raise ValueError("approval requires a list of draft ticket IDs")
+                chosen = set(selected)
+                approved_cards = [card for card in draft["cards"] if card["ticket_id"] in chosen]
+                if not chosen or len(approved_cards) != len(selected):
+                    raise ValueError("select distinct tickets already in the reviewed draft")
+                iteration = self._approval(app, track, {**draft, "cards": approved_cards}, expected_revision, actor)
+                if track == "maintenance":
+                    iteration["ticket_binding"] = "pending"
+                state["iterations"].append(iteration)
+                state["draft"] = {**_draft(), "cards": [card for card in draft["cards"] if card["ticket_id"] not in chosen]}
+            elif action == "verify_obligation":
+                self._verify_obligation(app, track, data, actor)
+            elif action in {"enqueue", "withdraw"}:
+                iteration = next((row for row in state["iterations"] if row["iteration_id"] == data.get("iteration_id")), None)
+                if iteration is None:
+                    raise ValueError("select an approved iteration on this track")
+                if action == "withdraw":
+                    if iteration["state"] != "approved" or any(pkg["package_id"] or self.repairs.list(
+                        package_id="bpackage." + hashlib.sha256(pkg["key"].encode()).hexdigest()
+                    ) for pkg in iteration["packages"]):
+                        raise ValueError("withdrawal requires an approved iteration without dispatched packages")
+                    iteration["state"] = "withdrawn"
+                else:
+                    if iteration["state"] == "withdrawn":
+                        raise ValueError("iteration approval was withdrawn")
+                    if "autostart" in data and type(data["autostart"]) is not bool:
+                        raise ValueError("autostart must be an explicit boolean")
+                    self._enqueue(app, track, path, state, iteration, actor)
+                    if data.get("autostart"):
+                        iteration["autostart"] = True
+                        iteration["enqueued_by"] = actor
+            else:
+                raise ValueError("unknown plan command")
+            state["revision"] += 1
+            receipt = {"request": request, "action": action, "revision": state["revision"],
+                       "iteration_id": iteration["iteration_id"] if iteration else None, "recorded_at": _now()}
+            state["receipts"][key] = receipt
+            atomic_write_json(path, state)
+            if iteration:
+                self._bind_support(app, path, state, iteration)
+            return deepcopy(receipt)
+
+    def dispatch_next(self, application_id: str, track: str, automation) -> dict | None:
+        """Claim at most one source writer and reconcile its observable Builder acknowledgement."""
+        app, path = self._scope(application_id, track)
+        with mutation_lock(path.parent / "dispatch.lock", timeout_s=30):
+            with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+                state = self._read(path)
+                selections = [(iteration, package) for iteration in state["iterations"]
+                              if iteration.get("autostart") and iteration["state"] == "queued"
+                              for package in iteration["packages"]]
+            for iteration, package in selections:
+                pid = package["package_id"]
+                item = next(iter(self.repairs.list(package_id=pid)), None)
+                if item and item["work_status"] in {"completed", "superseded"}:
+                    continue
+                if item is None:
+                    return self._dispatch_status(path, pid, "input_required", reason="missing_builder_work_item")
+                with admit_runtime_work("builder.work_plan", pid) as admitted:
+                    if not admitted:
+                        return None
+                    return self._dispatch_package(app, track, path, iteration, package, item, automation)
+        return None
+
+    def _dispatch_status(self, path, pid, status, **details):
+        with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+            state = self._read(path)
+            package = next(pkg for row in state["iterations"] for pkg in row["packages"] if pkg["package_id"] == pid)
+            value = {"status": status, **details}
+            existing = package.get("dispatch") or {}
+            if {k: v for k, v in existing.items() if k != "updated_at"} != value:
+                package["dispatch"] = {**value, "updated_at": _now()}
+                atomic_write_json(path, state)
+            return package["dispatch"]
+
+    def _dispatch_package(self, app, track, path, iteration, package, item, automation):
+        pid = package["package_id"]
+        target = dict(zip(("object_type", "object_id"), package["target"], strict=True))
+        context = item["context"]
+        automation_link = context.get("automation") or {}
+        if automation_link.get("session_id") or automation_link.get("task_id"):
+            return self._dispatch_status(path, pid, "acknowledged", session_id=automation_link.get("session_id"),
+                                         task_id=automation_link.get("task_id"))
+        prototype = context.get("prototype") or {}
+        if prototype.get("revision") or prototype.get("llm_job_id"):
+            return self._dispatch_status(path, pid, "acknowledged", prototype_revision=prototype.get("revision"),
+                                         prototype_job_id=prototype.get("llm_job_id"))
+        observed = automation.status(**target)
+        session = observed.get("session") or {}
+        linked = (session.get("links") or {}).get("builder_package_id") == pid
+        if linked:
+            if not (item["context"].get("automation") or {}).get("task_id"):
+                self.repairs.link_automation(item["repair_id"], automation=observed, actor="builder.work_plan")
+            return self._dispatch_status(path, pid, "acknowledged", session_id=session.get("session_id"))
+        dispatch = package.get("dispatch") or {}
+        if dispatch.get("status") in {"starting", "reconciling"}:
+            return self._dispatch_status(path, pid, "reconciling", reason="check_original_builder_request")
+        if dispatch.get("status") in {"acknowledged", "input_required"}:
+            return dispatch
+        head = automation.current_workflow_head(**target)
+        if head.get("change_set_id") and head.get("change_set_status") not in {"published", "rejected", "superseded"}:
+            return self._dispatch_status(path, pid, "waiting", reason="current_builder_change", change_id=head["change_set_id"])
+        if (self._basis(app, track) != iteration["basis"] or any(
+            _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]
+        )):
+            return self._dispatch_status(path, pid, "input_required", reason="review_changed_iteration_inputs")
+        self._dispatch_status(path, pid, "starting")
+        try:
+            result = self.tickets.start_autonomous_package(pid, actor=iteration["enqueued_by"], repair_service=self.repairs,
+                                                           automation_service=automation, _queued_iteration=iteration["iteration_id"])
+        except Exception as exc:
+            # A timeout can follow worker admission. Preserve that boundary for
+            # reconciliation against the original package and session.
+            return self._dispatch_status(path, pid, "reconciling", reason="check_original_builder_request", error_type=type(exc).__name__)
+        status = "acknowledged" if result.get("started") else "input_required"
+        return self._dispatch_status(path, pid, status, reason=result.get("status") or result.get("stage") or "builder")
+
+    def dispatch_pending(self, automation) -> None:
+        root = self.state_dir / "builder" / "work_plans"
+        for path in root.glob("*/*.json"):
+            state = self._read(path)
+            if state.get("application_id") and any(row.get("autostart") for row in state["iterations"]):
+                self.dispatch_next(state["application_id"], path.stem, automation)
+
+    def board(self, application_id: str) -> dict:
+        tracks = {}
+        app, _ = self._scope(application_id, "development")
+        tickets = {item["ticket_id"]: item for item in self.tickets.list_tickets(project_ids=[app.application_id, app.legacy_project_id])}
+        items = {item["package_id"]: item for item in self.repairs.list(project_id=app.legacy_project_id) if item.get("package_id")}
+        for track in TRACKS:
+            _, path = self._scope(application_id, track)
+            state = self._read(path)
+            cards = {}
+            for ticket_id, ticket in tickets.items():
+                obligations = ticket.get("release_obligations") or {}
+                if track == "development" or track in obligations:
+                    if ticket["status"] not in {"closed", "stale", "superseded"} or track in obligations:
+                        cards[ticket_id] = {"lane": "backlog", "allowed_destinations": ["planned"]}
+            for iteration in state["iterations"]:
+                if iteration["state"] == "withdrawn":
+                    continue
+                for package in iteration["packages"]:
+                    item = items.get(package["package_id"])
+                    observation = {key: item[key] for key in ("work_item_id", "work_status", "updated_at", "acceptance")} if item else None
+                    package["work_items"] = [observation] if observation else []
+                    lane = "planned"
+                    if item:
+                        lane = {"planned": "queued", "claimed": "queued", "in_progress": "in_progress", "validating": "in_verification",
+                                "published": "in_verification", "completed": "in_verification"}.get(item["work_status"], "in_progress")
+                    for card in package["cards"]:
+                        cards[card["ticket_id"]] = {**card, "lane": lane, "iteration_id": iteration["iteration_id"],
+                                                     "work": observation, "dispatch": package.get("dispatch"), "allowed_destinations": []}
+            for card in state["draft"]["cards"]:
+                # Dict insertion order is the reviewed rank of draft cards.
+                cards.pop(card["ticket_id"], None)
+                cards[card["ticket_id"]] = {**card, "lane": "planned", "allowed_destinations": ["planned", "backlog"]}
+            rows = []
+            for ticket_id, card in cards.items():
+                ticket = tickets.get(ticket_id)
+                if not ticket:
+                    continue
+                obligation = (ticket.get("release_obligations") or {}).get(track) or {}
+                if obligation.get("status") == "verified" or (not ticket.get("release_obligations") and ticket["status"] == "verified"):
+                    card.update(lane="verified", allowed_destinations=[])
+                rows.append({**card, "id": ticket_id, "title": ticket["summary"], "track": track,
+                             "revision": state["revision"], "ticket_revision": ticket["revision"],
+                             "pending_action_refs": ticket.get("pending_action_refs", []), "obligation": obligation})
+            tracks[track] = {**{key: state[key] for key in ("revision", "draft", "iterations")}, "cards": rows}
+        return {"schema": "adaos.builder.work_plan_board.v1", "application_id": application_id,
+                "project_id": app.legacy_project_id, "lanes": list(LANES), "tracks": tracks}

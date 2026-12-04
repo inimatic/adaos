@@ -1,0 +1,190 @@
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.services.builder.work_plans import BuilderWorkPlans, PlanRevisionConflict
+from test_development_report_service import DIGEST_A, _application, _release
+from test_development_tickets import _FakeBuilderAutomation, _bounded_demo_ticket
+
+
+@pytest.fixture
+def planning(tmp_path):
+    plans = BuilderWorkPlans(tmp_path, "subnet:publisher")
+    plans.public_pointer = lambda project_id, channel: SimpleNamespace(
+        release_digest=plans.applications.get_channels("app_recipes")["channels"].get(channel))
+    app = _application()
+    plans.applications.save_application(app, expected_revision=0)
+    tickets = [
+        _bounded_demo_ticket(plans.tickets, project_id=app.legacy_project_id, summary=f"Measure {item}", target_files=["skills/demo_metrics_skill/webui.json"],
+                             acceptance=f"Measure {item} on the selected release.")
+        for item in ("one", "two")
+    ]
+    return plans, [row["ticket_id"] for row in tickets]
+
+
+def command(plans, action, revision, data, *, key=None, track="development"):
+    return plans.command("app_recipes", track, action=action, data=data, actor="publisher",
+                         expected_revision=revision, idempotency_key=key or f"{action}.{revision}")
+
+
+def test_draft_reorder_freeze_and_recover_package_without_duplicate_work(planning, tmp_path, monkeypatch):
+    plans, ids = planning
+    before = [plans.tickets.get_ticket(key) for key in ids]
+    command(plans, "configure", 0, {"goal": "Measure release", "max_tokens": 40000})
+    for i, key in enumerate(ids):
+        command(plans, "add", i + 1, {"ticket_id": key, "outcome": f"Verify scenario {i}"})
+    move = {"ticket_id": ids[1], "before_ticket_id": ids[0]}
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: command(plans, "move", 3, move), range(2)))
+    assert results[0] == results[1]
+    with pytest.raises(PlanRevisionConflict):
+        command(plans, "remove", 3, {"ticket_id": ids[0]})
+    board = plans.board("app_recipes")["tracks"]
+    assert [row["ticket_id"] for row in board["development"]["draft"]["cards"]] == ids[::-1]
+    assert board["maintenance"]["revision"] == 0
+    approved = command(plans, "approve", 4, {})
+    assert plans.repairs.list() == []
+    assert [plans.tickets.get_ticket(key) for key in ids] == before
+    data = {"iteration_id": approved["iteration_id"]}
+    original = type(plans.tickets).plan_builder_package
+    def interrupted(service, *args, **kwargs):
+        original(service, *args, **kwargs)
+        raise InterruptedError("lost Builder acknowledgement")
+    with monkeypatch.context() as patched:
+        patched.setattr(type(plans.tickets), "plan_builder_package", interrupted)
+        with pytest.raises(InterruptedError):
+            command(plans, "enqueue", 5, data)
+    restarted = BuilderWorkPlans(tmp_path, "subnet:publisher")
+    receipt = command(restarted, "enqueue", 5, data)
+    assert command(restarted, "enqueue", 5, data) == receipt
+    assert len(plans.repairs.list()) == 1
+    package = plans.repairs.list()[0]["context"]["package"]
+    assert package["ticket_ids"] == ids[::-1]
+    assert package["execution_budget"]["max_tokens"] == 40000
+    assert set(package["work_plan"]["outcomes"].values()) <= set(package["repair_hints"]["acceptance_checks"])
+    assert plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]["work_items"][0]["work_status"] == "planned"
+
+
+def test_publisher_and_supported_stable_admission(planning, tmp_path):
+    plans, ids = planning
+    with pytest.raises(ValueError, match="publisher"):
+        BuilderWorkPlans(tmp_path, "subnet:guest").board("app_recipes")
+    release = _release("1.4.2", DIGEST_A)
+    plans.applications.put_release(release)
+    plans.applications.set_channel("app_recipes", "stable", release.release_digest, expected_release_digest=None)
+    data = {"ticket_id": ids[0], "outcome": "Check the imported image", "release_digest": release.release_digest,
+            "reproduction_ref": "case.1"}
+    with pytest.raises(ValueError, match="critical impact"):
+        command(plans, "add", 0, data, track="maintenance")
+    assert plans.board("app_recipes")["tracks"]["maintenance"]["draft"]["cards"] == []
+
+
+def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement(planning, monkeypatch):
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Verify metrics"})
+    approval = command(plans, "approve", 2, {})
+    command(plans, "enqueue", 3, {"iteration_id": approval["iteration_id"], "autostart": True})
+    automation = _FakeBuilderAutomation()
+    head = {"change_set_id": "unrelated", "change_set_status": "changes_requested"}
+    automation.current_workflow_head = lambda **_: head
+    status = plans.dispatch_next("app_recipes", "development", automation)
+    assert status["reason"] == "current_builder_change"
+    assert automation.calls == []
+    head.clear()
+    start = type(plans.tickets).start_autonomous_package
+    def lose_ack(service, *args, **kwargs):
+        start(service, *args, **kwargs)
+        raise TimeoutError("lost launch response")
+    with monkeypatch.context() as patched:
+        patched.setattr(type(plans.tickets), "start_autonomous_package", lose_ack)
+        assert plans.dispatch_next("app_recipes", "development", automation)["status"] == "reconciling"
+    assert plans.dispatch_next("app_recipes", "development", automation)["status"] == "acknowledged"
+    assert len(automation.calls) == 1
+    row = next(item for item in plans.board("app_recipes")["tracks"]["development"]["cards"] if item["id"] == ids[0])
+    assert row["dispatch"]["status"] == "acknowledged"
+    assert row["allowed_destinations"] == []
+
+
+def test_queue_reviewed_subset_and_keep_other_cards_in_next_draft(planning):
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 45000, "goal": "Check editions"})
+    for index, key in enumerate(ids, 1):
+        command(plans, "add", index, {"ticket_id": key, "outcome": f"Verify case {index}"})
+    for selection in ([ids[0], ids[0]], ["missing"]):
+        with pytest.raises(ValueError, match="distinct tickets"):
+            command(plans, "approve", 3, {"ticket_ids": selection})
+    approval = command(plans, "approve", 3, {"ticket_ids": [ids[0]]})
+    command(plans, "enqueue", 4, {"iteration_id": approval["iteration_id"], "autostart": True})
+    track = plans.board("app_recipes")["tracks"]["development"]
+    assert [card["ticket_id"] for card in track["draft"]["cards"]] == [ids[1]]
+    package = track["iterations"][0]["packages"][0]
+    assert package["max_tokens"] == 45000
+    assert package["work_items"][0]["work_status"] == "planned"
+    with pytest.raises(ValueError, match="from the work plan"):
+        plans.tickets.start_autonomous_package(package["package_id"], actor="publisher", repair_service=plans.repairs)
+
+
+def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path):
+    from dataclasses import replace
+    from adaos.domain.application_access import ApplicationVerificationReport, VerificationCheck
+    from adaos.services.applications.access_management import ApplicationAccessManagementService
+    from adaos.services.artifact_pipeline.candidates import CandidateStore
+    from test_application_distribution import _accepted_candidate, _service
+
+    distribution, _, releases, packages, remote, admission = _service(tmp_path)
+    plans = BuilderWorkPlans(tmp_path / "state", "subnet:publisher", public_pointer=remote.get_channel)
+    candidates = CandidateStore(plans.state_dir / "artifact_pipeline" / "candidates")
+    distribution.candidates = candidates
+
+    def candidate(version, base=None):
+        return _accepted_candidate(tmp_path, version=version, base=base, candidates=candidates,
+                                   releases=releases, packages=packages, admission=admission)
+
+    stable, base = candidate("1.4.2")
+    distribution.publish_trial("app_recipes", stable.candidate_id, publisher_ref=plans.publisher_ref, mode="link_only")
+    distribution.promote_stable("app_recipes", stable.candidate_id, publisher_ref=plans.publisher_ref, expected_stable_digest=None)
+    development, beta = candidate("1.5.0", base)
+    distribution.publish_trial("app_recipes", development.candidate_id, publisher_ref=plans.publisher_ref, mode="prerelease")
+    proof = {"type": "reproduction", "id": "recipe.import", "release_digest": stable.release_digest, "check_id": "recipe.import.empty"}
+    example = _bounded_demo_ticket(plans.tickets, project_id="recipes", summary="Compare imports", target_files=["skills/demo_metrics_skill/webui.json"],
+                                   acceptance="Import an empty recipe on the exact candidate")
+    signal = plans.tickets.capture_signal(kind="runtime_failure", summary="Supported release fails to import", source="client_feedback",
+        target_scope=example["target_scope"], severity="critical", evidence_refs=[proof], metadata=example["metadata"])["signal"]
+    ticket = plans.tickets.ensure_ticket_for_signal(signal, kind="runtime_failure", status="ready_for_builder", metadata=example["metadata"])["ticket"]
+    tid = ticket["ticket_id"]
+    command(plans, "configure", 0, {"max_tokens": 45000, "goal": "Fix import on supported Stable"}, track="maintenance")
+    command(plans, "add", 1, {"ticket_id": tid, "outcome": "Import empty recipe", "release_digest": stable.release_digest,
+                               "reproduction_ref": proof["id"]}, track="maintenance")
+    command(plans, "approve", 2, {}, track="maintenance")
+    report_owner = ApplicationAccessManagementService(distribution.applications)
+    fix, plan = candidate("1.4.3", base)
+    remote.put_release(plan, {})
+    remote.set_channel(plan, "stable", expected_release_digest=stable.release_digest)
+    fixed_release = replace(plans.applications.get_release("app_recipes", stable.release_digest),
+                            project_release=plan.release, accepted_candidate_id=fix.candidate_id)
+    plans.applications.put_release(fixed_release)
+    plans.applications.set_channel("app_recipes", "stable", fix.release_digest, expected_release_digest=stable.release_digest)
+
+    def verify(track, version, revision, check_id):
+        release = plans.applications.get_release("app_recipes", version.release_digest)
+        report = ApplicationVerificationReport(application_id="app_recipes", release_digest=version.release_digest,
+            source_commit=version.source_ref.revision, permission_profile_digest=release.permission_profile.digest,
+            observed_capabilities_digest=DIGEST_A, release_scope="publication",
+            checks=(VerificationCheck(check_id, "hard_gate", "passed", evidence="test-receipt:recipe-suite"),)).seal()
+        report_owner.save_verification_report(report)
+        return command(plans, "verify_obligation", revision, {"ticket_id": tid, "release_digest": version.release_digest,
+            "expected_ticket_revision": plans.tickets.get_ticket(tid)["revision"], "report_digest": report.report_digest}, track=track)
+
+    with pytest.raises(ValueError, match="exact acceptance check"):
+        verify("maintenance", fix, 3, "some.other.case")
+    verify("maintenance", fix, 3, proof["check_id"])
+    updated = plans.tickets.get_ticket(tid)["release_obligations"]
+    assert updated["maintenance"]["evidence"]["version"] == "1.4.3"
+    assert updated["development"]["status"] == "verification_required"
+    with pytest.raises(ValueError, match="development"):
+        plans.tickets.record_resolution(tid, actor="publisher", evidence_refs=[proof])
+    assert remote.get_channel("recipes", "prerelease").release_digest == beta.release.release_digest
+    verify("development", development, 0, proof["check_id"])
+    assert plans.tickets.get_ticket(tid)["release_obligations"]["development"]["evidence"]["version"] == "1.5.0"

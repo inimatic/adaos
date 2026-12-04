@@ -44,7 +44,8 @@ _PUBLISHER_TRANSITIONS = {
     "received": {"triaged", "accepted", "declined", "duplicate"},
     "triaged": {"accepted", "declined", "duplicate"},
     "accepted": {"planned"},
-    "planned": {"prerelease_available", "released"},
+    "planned": {"deferred", "prerelease_available", "released"},
+    "deferred": {"planned"},
     "prerelease_available": {"prerelease_available", "released"},
     "released": {"released"},
     "declined": {"triaged"},
@@ -476,10 +477,13 @@ class DevelopmentReportService:
         status: str,
         reason_code: str | None = None,
         release_digest: str | None = None,
+        expected_previous_revision: int | None = None,
     ) -> DevelopmentReportStatusEvent:
         state = self.store.read()
         events = state["events"].get(report.report_id) or []
         revision = int(events[-1]["revision"]) + 1 if events else 1
+        if expected_previous_revision is not None and revision != expected_previous_revision + 1:
+            raise DevelopmentReportServiceError("public report advanced. Review its current status before retrying")
         return DevelopmentReportStatusEvent(
             event_id=_id("report_event", report.report_id, revision, status, release_digest or ""),
             report_id=report.report_id, application_id=report.application_id,
@@ -494,10 +498,17 @@ class DevelopmentReportService:
             event.to_dict(), message_kind="status", sender_subnet_ref=self.subnet_ref,
             recipient_subnet_ref=report.reporter_subnet_ref, message_id=message_id,
         )
-        def persist(state: dict[str, Any]) -> None:
+        def persist(state: dict[str, Any]) -> dict[str, Any] | None:
+            history = state["events"].get(report.report_id) or []
+            if event.status == "accepted" and history and history[-1]["status"] not in {"received", "triaged"}:
+                # Another command can advance the report while the envelope is being sealed.
+                return history[-1]
             self._append_event(state, event)
             state["outbox"].setdefault(message_id, {"kind": "status", "envelope": envelope.to_dict(), "status": "queued", "created_at": _iso(self.now())})
-        self.store.mutate(persist)
+            return None
+        existing = self.store.mutate(persist)
+        if existing is not None:
+            return {"event": existing, "message_id": _id("msg", report.report_id, "status", existing["revision"]), "duplicate": True}
         result = self._dispatch_outbox(message_id)
         return {"event": event.to_dict(), "message_id": message_id, "relay": result}
 
@@ -600,7 +611,14 @@ class DevelopmentReportService:
         self.store.mutate(persist)
         return {"ok": True, "report_id": event.report_id, "status": event.status, "revision": event.revision}
 
+    def _intake_lock(self, report_id: str):
+        return mutation_lock(self.store.root / (_id("decision", report_id) + ".lock"), timeout_s=30.0)
+
     def triage(self, report_id: str, *, outcome: str = "triaged", reason_code: str | None = None) -> dict[str, Any]:
+        with self._intake_lock(report_id):
+            return self._triage(report_id, outcome=outcome, reason_code=reason_code)
+
+    def _triage(self, report_id: str, *, outcome: str, reason_code: str | None, receipt: str | None = None) -> dict[str, Any]:
         if outcome not in {"triaged", "declined", "duplicate"}:
             raise DevelopmentReportServiceError("triage outcome is invalid")
         report, intake = self._publisher_records(report_id)
@@ -619,7 +637,7 @@ class DevelopmentReportService:
         if intake.status not in {"quarantined", "triaged"}:
             raise DevelopmentReportServiceError("publisher intake cannot be triaged from current state")
         updated = replace(intake, status=outcome, revision=intake.revision + 1, updated_at=_iso(self.now()))
-        self.store.mutate(lambda state: state["intakes"].__setitem__(report_id, updated.to_dict()))
+        self._commit_intake(updated, receipt)
         return self._send_status(report, self._next_event(report, status=outcome, reason_code=reason_code))
 
     def _publisher_records(self, report_id: str) -> tuple[DevelopmentReport, DevelopmentReportIntake]:
@@ -631,11 +649,15 @@ class DevelopmentReportService:
         return DevelopmentReport.from_mapping(report_raw), DevelopmentReportIntake.from_mapping(intake_raw)
 
     def accept(self, report_id: str, *, actor: str, policy_ref: str | None = None) -> dict[str, Any]:
+        with self._intake_lock(report_id):
+            return self._accept(report_id, actor=actor, policy_ref=policy_ref)
+
+    def _accept(self, report_id: str, *, actor: str, policy_ref: str | None = None, receipt: str | None = None) -> dict[str, Any]:
         report, intake = self._publisher_records(report_id)
         if intake.status == "accepted":
             result = {"accepted": True, "duplicate": True, "intake": intake.to_dict(), "ticket_refs": list(intake.internal_ticket_refs)}
             current = self.public_status(report_id)
-            if current is None or current.get("status") != "accepted":
+            if current is None or current.get("status") in {"received", "triaged"}:
                 result.update(self._best_effort_acceptance_status(report))
             return result
         if intake.status not in {"quarantined", "triaged"}:
@@ -668,9 +690,87 @@ class DevelopmentReportService:
         )
         refs = (str(ticket_result["ticket"]["ticket_id"]),)
         updated = replace(intake, status="accepted", revision=intake.revision + 1, internal_ticket_refs=refs, updated_at=_iso(self.now()))
-        self.store.mutate(lambda state: state["intakes"].__setitem__(report_id, updated.to_dict()))
+        self._commit_intake(updated, receipt)
         public = self._best_effort_acceptance_status(report)
         return {"accepted": True, "duplicate": False, "intake": updated.to_dict(), "ticket_refs": list(refs), **public}
+
+    def _commit_intake(self, intake: DevelopmentReportIntake, receipt: str | None) -> None:
+        def commit(state: dict[str, Any]) -> None:
+            previous = state["intakes"][intake.report_id]
+            if previous["revision"] != intake.revision - 1:
+                raise DevelopmentReportServiceError("publisher intake revision conflict")
+            state["intakes"][intake.report_id] = intake.to_dict()
+            if receipt:
+                state.setdefault("decision_receipts", {})[receipt] = {
+                    "report_id": intake.report_id, "status": intake.status, "revision": intake.revision,
+                    "ticket_refs": list(intake.internal_ticket_refs),
+                }
+        self.store.mutate(commit)
+
+    def review_batch(
+        self, application_id: str, decisions: Sequence[Mapping[str, Any]], *, actor: str, idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Review each publisher record independently and resume a partially delivered batch."""
+        if not application_id or not actor or not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200 or not 1 <= len(decisions) <= 50:
+            raise DevelopmentReportServiceError("application, actor, command key and 1 to 50 decisions are required")
+        if not all(isinstance(row, Mapping) and isinstance(row.get("report_id"), str)
+                   and 1 <= len(row["report_id"]) <= 200 for row in decisions):
+            raise DevelopmentReportServiceError("every decision needs a bounded report ID")
+        rows = [dict(row) for row in decisions]
+        if len({row.get("report_id") for row in rows}) != len(rows):
+            raise DevelopmentReportServiceError("a batch must contain distinct report IDs")
+        batch_id = _id("review", self.subnet_ref, actor, idempotency_key)
+        fingerprint = hashlib.sha256(canonical_json_bytes([application_id, rows])).hexdigest()
+
+        def reserve(state: dict[str, Any]) -> None:
+            batches = state.setdefault("review_batches", {})
+            if batches.setdefault(batch_id, fingerprint) != fingerprint:
+                raise DevelopmentReportServiceError("review command key was already used for different decisions")
+        self.store.mutate(reserve)
+        results = []
+        for row in rows:
+            report_id = str(row.get("report_id") or "")
+            receipt = _id("decision", batch_id, report_id)
+            try:
+                with self._intake_lock(report_id):
+                    report, intake = self._publisher_records(report_id)
+                    if report.application_id != application_id or report.publisher_ref != self.subnet_ref:
+                        raise DevelopmentReportServiceError("report is outside the publisher Application scope")
+                    committed = self.store.read().get("decision_receipts", {}).get(receipt)
+                    delivery = {}
+                    if committed is None:
+                        if type(row.get("expected_revision")) is not int or row["expected_revision"] != intake.revision:
+                            raise DevelopmentReportServiceError("publisher intake revision conflict")
+                        if intake.status not in {"quarantined", "triaged"}:
+                            raise DevelopmentReportServiceError("report has already been decided")
+                        decision, reason = row.get("decision"), row.get("reason_code")
+                        if decision == "accept":
+                            accepted = self._accept(report_id, actor=actor, receipt=receipt)
+                            if (accepted.get("status_delivery") or {}).get("retryable"):
+                                delivery["status_delivery"] = accepted["status_delivery"]
+                        elif decision in ("declined", "duplicate") and isinstance(reason, str) and reason:
+                            # Validate the public reason before committing the publisher disposition.
+                            self._next_event(report, status=decision, reason_code=reason)
+                            self._triage(report_id, outcome=decision, reason_code=reason, receipt=receipt)
+                        else:
+                            raise DevelopmentReportServiceError("choose accept, declined or duplicate and give a reason for an adverse decision")
+                        committed = self.store.read()["decision_receipts"][receipt]
+                    elif intake.revision == committed["revision"]:
+                        public = self.public_status(report_id)
+                        if public is None or public["status"] in {"received", "triaged"}:
+                            self._send_status(report, self._next_event(report, status=committed["status"], reason_code=row.get("reason_code") if committed["status"] != "accepted" else None))
+                    results.append({"ok": True, **committed, **delivery})
+            except ValueError as exc:
+                committed = self.store.read().get("decision_receipts", {}).get(receipt)
+                if committed:
+                    results.append({"ok": True, **committed, "status_delivery": {"status": "deferred", "retryable": True, "error_type": type(exc).__name__}})
+                else:
+                    results.append({"ok": False, "report_id": report_id, "reason": str(exc)})
+            except OSError as exc:
+                committed = self.store.read().get("decision_receipts", {}).get(receipt)
+                results.append({"ok": bool(committed), "report_id": report_id, **(committed or {}),
+                                "status_delivery": {"status": "deferred", "retryable": True, "error_type": type(exc).__name__}})
+        return {"batch_id": batch_id, "results": results, "complete": all(row["ok"] for row in results)}
 
     def _best_effort_acceptance_status(self, report: DevelopmentReport) -> dict[str, Any]:
         """Keep publisher acceptance authoritative when reverse delivery is unavailable.
@@ -725,6 +825,8 @@ class DevelopmentReportService:
             }
         if status not in _PUBLISHER_TRANSITIONS.get(current, set()):
             raise DevelopmentReportServiceError(f"invalid public report transition: {current} -> {status}")
+        if status == "deferred" and not reason_code:
+            raise DevelopmentReportServiceError("deferring a public plan requires a reporter-visible reason code")
         if release_digest is not None:
             release = self.application_store.get_release(report.application_id, release_digest)
             if report_id not in release.addresses_report_ids:
@@ -733,7 +835,8 @@ class DevelopmentReportService:
             expected_status = "released" if channels.get("stable") == release_digest or release.lifecycle == "stable" else "prerelease_available"
             if status != expected_status:
                 raise DevelopmentReportServiceError("release lifecycle does not match public status")
-        return self._send_status(report, self._next_event(report, status=status, reason_code=reason_code, release_digest=release_digest))
+        return self._send_status(report, self._next_event(report, status=status, reason_code=reason_code, release_digest=release_digest,
+                                 expected_previous_revision=int(current_raw["revision"]) if current_raw else 0))
 
     def validate_release_addresses(
         self,

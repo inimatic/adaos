@@ -824,6 +824,7 @@ def _bounded_demo_ticket(
     target_files: list[str],
     acceptance: str,
     project_id: str = "demo_metrics",
+    extra_hints: dict | None = None,
 ) -> dict:
     signal = service.capture_signal(
         kind="development_request",
@@ -848,6 +849,7 @@ def _bounded_demo_ticket(
                 "acceptance_checks": [acceptance],
                 "max_changed_files": len(target_files),
                 "requires_root_mcp": False,
+                **(extra_hints or {}),
             }
         },
     )["signal"]
@@ -2690,7 +2692,16 @@ def test_builder_package_uses_one_work_item_budget_and_automation(tmp_path: Path
         ticket_ids,
         actor="builder:qualifier",
         repair_service=repair_service,
+        idempotency_key="iteration-1",
     )
+    before = [service.get_ticket(key) for key in ticket_ids]
+    replay = service.plan_builder_package(ticket_ids, actor="builder:qualifier", repair_service=repair_service, idempotency_key="iteration-1")
+    assert replay["package_id"] == planned["package_id"]
+    assert replay["repair"] == planned["repair"]
+    assert before == [service.get_ticket(key) for key in ticket_ids]
+    assert all(ticket["status"] == "ready_for_builder" for ticket in before)
+    with pytest.raises(ValueError, match="different request"):
+        service.plan_builder_package(ticket_ids[::-1], actor="builder:qualifier", repair_service=repair_service, idempotency_key="iteration-1")
 
     assert planned["ready"] is True
     assert planned["project_ref"] == "project:demo_metrics"
@@ -2741,6 +2752,27 @@ def test_builder_package_uses_one_work_item_budget_and_automation(tmp_path: Path
         for ticket_id in ticket_ids
     )
     assert started["rollup"]["total_tokens"] == 150
+
+
+@pytest.mark.parametrize("overflow", ["refs", "checks", "source", "single"])
+def test_builder_package_rejects_lossy_envelopes(tmp_path, overflow):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    repairs = BuilderRepairService(state_dir=tmp_path)
+    ids = []
+    path = "skills/demo_metrics_skill/webui.json"
+    for index in range(3):
+        hints = {
+            "refs": {"target_refs": [f"widget:{index}-{j}" for j in range(8)]},
+            "checks": {"acceptance_checks": [f"Accept result {index}-{j}" for j in range(10)]},
+            "source": {"source_preconditions": [{"path": path, "size": 42, "sha256": "sha256:" + str(index) * 64}]},
+            "single": {"acceptance_checks": ["A" * 501]},
+        }[overflow]
+        ticket = _bounded_demo_ticket(service, summary=f"Qualified change {index}", target_files=[path], acceptance="Reviewed", extra_hints=hints)
+        ids.append(ticket["ticket_id"])
+    with pytest.raises(ValueError, match="Split|different source revisions"):
+        service.plan_builder_package(ids, actor="publisher", repair_service=repairs)
+    assert repairs.list() == []
+    assert all(not service.get_ticket(key)["builder_refs"] for key in ids)
 
 
 def test_builder_package_resumes_cancelled_clean_continuation_lineage(

@@ -1445,6 +1445,16 @@ def _autonomous_repair_qualification(ticket: Mapping[str, Any]) -> dict[str, Any
     validation_only = hints.get("validation_only") is True
     contract_closure = _mapping(hints.get("contract_closure"))
     missing: list[str] = []
+    supplied = _mapping(_mapping(ticket.get("metadata")).get("builder_repair"))
+    envelope_errors = []
+    for field, count, length in (("acceptance_checks", 12, 500), ("target_refs", 20, 300)):
+        values = [_text(value) for value in supplied.get(field) or [] if _text(value)]
+        if len(values) > count or any(len(value) > length for value in values):
+            envelope_errors.append(f"{field} exceeds {count} entries or {length} characters per entry")
+    if len({_text(path) for path in supplied.get("target_files") or []}) > MAX_BUILDER_PACKAGE_TARGET_FILES:
+        envelope_errors.append(f"target_files exceeds {MAX_BUILDER_PACKAGE_TARGET_FILES} files")
+    if envelope_errors:
+        missing.append("split_ticket_envelope")
     if not _text(hints.get("profile")):
         missing.append("profile")
     if not hints.get("target_files"):
@@ -1494,6 +1504,7 @@ def _autonomous_repair_qualification(ticket: Mapping[str, Any]) -> dict[str, Any
         "model_call_expected": ready and route not in {"structured_edits", "validation_only"},
         "expected_model_tokens": 0 if route in {"structured_edits", "validation_only"} else None,
         "missing_fields": missing,
+        "envelope_errors": envelope_errors,
         "profile": hints.get("profile"),
         "concepts": list(hints.get("concepts") or []),
         "prompt_facts": _mapping(hints.get("prompt_facts")),
@@ -2107,6 +2118,8 @@ def _autonomous_package_brief(
 ) -> str:
     context = _mapping(repair.get("context"))
     package = _mapping(context.get("package"))
+    plan = _mapping(package.get("work_plan"))
+    outcomes = _mapping(plan.get("outcomes"))
     ticket_items = []
     for ticket in tickets:
         ticket_id = _text(ticket.get("ticket_id"))
@@ -2140,6 +2153,7 @@ def _autonomous_package_brief(
                 "tool": "get_dev_ticket",
                 "arguments": {"ticket_id": ticket_id},
             },
+            **({"planned_outcome": outcomes[ticket_id]} if ticket_id in outcomes else {}),
         })
     repair_hints = _mapping(package.get("repair_hints"))
     if _text(repair_hints.get("execution_route")) == "prototype_first":
@@ -2161,6 +2175,7 @@ def _autonomous_package_brief(
         "summary": _text(repair.get("summary")),
         "target": target,
         "issues": ticket_items,
+        **({"approved_iteration": {key: plan[key] for key in ("iteration_id", "track", "goal", "basis")}} if plan else {}),
         "policy": {
             "publication_required": True,
             "one_release_for_package": True,
@@ -4375,6 +4390,76 @@ class DevelopmentTicketService:
             raise KeyError(ticket_id)
         return _autonomous_repair_qualification(ticket)
 
+    def planning_scope(self, ticket_id: str, *, resolve_target: bool = True) -> dict[str, Any]:
+        """Return the reviewed execution inputs without preparing a source or creating work."""
+        ticket = self.get_ticket(ticket_id)
+        if not ticket:
+            raise KeyError(ticket_id)
+        identity = _project_identity_from_ticket(ticket)
+        hints = _autonomous_repair_qualification(ticket)
+        return {
+            "ticket_id": ticket_id, "project_id": identity.get("project_id"),
+            "target": _automation_target_from_ticket(ticket) if resolve_target else None, "summary": ticket["summary"],
+            "terminal": ticket["status"] in TERMINAL_TICKET_STATES,
+            "qualification": hints,
+        }
+
+    def bind_support_iteration(self, project_id: str, iteration: Mapping[str, Any]) -> None:
+        """An approved maintenance case needs independent evidence on both release tracks."""
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            changed = False
+            for package in iteration["packages"]:
+                for card in package["cards"]:
+                    ticket = state["tickets"].get(card["ticket_id"])
+                    if not ticket or _project_identity_from_ticket(ticket).get("project_id") != project_id:
+                        raise ValueError("the approved maintenance ticket is outside the publisher project")
+                    basis = {"iteration_id": iteration["iteration_id"], "base": iteration["basis"],
+                             "case_ref": card["maintenance_decision"]["reproduction_ref"],
+                             "check_id": card["maintenance_decision"]["check_id"], "outcome": card["outcome"]}
+                    obligations = ticket.get("release_obligations")
+                    if obligations:
+                        if any(any(obligations.get(track, {}).get("basis", {}).get(key) != basis[key]
+                                   for key in ("base", "case_ref", "check_id")) for track in ("maintenance", "development")):
+                            raise ValueError("this Dev Ticket already tracks another supported release case")
+                        continue
+                    ticket["release_obligations"] = {track: {"basis": basis, "status": "verification_required"}
+                                                     for track in ("maintenance", "development")}
+                    ticket["updated_at"] = _now()
+                    self._append_history(ticket, {"kind": "release_obligations_opened", "iteration_id": iteration["iteration_id"],
+                                                  "actor": iteration["approved_by"], "recorded_at": ticket["updated_at"]})
+                    self._validate_ticket(ticket)
+                    changed = True
+            if changed:
+                self._write(state)
+
+    def record_track_verification(self, ticket_id: str, track: str, *, evidence: Mapping[str, Any],
+                                  actor: str, expected_revision: int) -> None:
+        """Persist the exact proof checked by the publisher work plan, independently for each track."""
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            ticket = state["tickets"].get(ticket_id)
+            obligation = (ticket or {}).get("release_obligations", {}).get(track)
+            if not obligation:
+                raise ValueError("the Dev Ticket has no verification obligation on this track")
+            if obligation["status"] == "verified":
+                if obligation["evidence"] != evidence:
+                    raise ValueError("this track is already verified for a different release or report")
+                return
+            self._assert_expected_revision(ticket, expected_revision)
+            obligation.update(status="verified", evidence=dict(evidence), verified_by=actor, verified_at=_now())
+            ticket["updated_at"] = obligation["verified_at"]
+            self._append_history(ticket, {"kind": "track_verified", "track": track, "actor": actor,
+                                          "release_digest": evidence["release_digest"], "recorded_at": ticket["updated_at"]})
+            self._validate_ticket(ticket)
+            self._write(state)
+
+    @staticmethod
+    def _require_track_verifications(ticket: Mapping[str, Any]) -> None:
+        pending = [track for track, row in (ticket.get("release_obligations") or {}).items() if row.get("status") != "verified"]
+        if pending:
+            raise ValueError("Record the missing release verification in the work plan for " + ", ".join(sorted(pending)))
+
     def plan_builder_package(
         self,
         ticket_ids: Sequence[str],
@@ -4384,12 +4469,25 @@ class DevelopmentTicketService:
         execution_budget: Mapping[str, Any] | None = None,
         workspace_service: Any | None = None,
         source_strategy: str | None = None,
+        idempotency_key: str | None = None,
+        work_plan: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         ids = list(dict.fromkeys(_text(item) for item in ticket_ids if _text(item)))
         if not ids:
             raise ValueError("Builder package requires ticket_ids")
         if len(ids) > 12:
             raise ValueError("Builder package supports at most 12 tickets")
+        service = repair_service or BuilderRepairService(state_dir=self.state_dir)
+        request = {"tickets": ids, "budget": execution_budget, "source_strategy": source_strategy, "work_plan": work_plan}
+        request_digest = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+        package_id = f"bpackage.{new_id()}"
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key.strip()) <= 200:
+                raise ValueError("Builder package command key must contain 1 to 200 characters")
+            package_id = "bpackage." + hashlib.sha256(idempotency_key.encode()).hexdigest()
+            existing = service.list(package_id=package_id)
+            if existing:
+                return self._package_receipt(service, existing[0], request_digest=request_digest, actor=actor)
         tickets: list[dict[str, Any]] = []
         for ticket_id in ids:
             ticket = self.get_ticket(ticket_id)
@@ -4407,6 +4505,9 @@ class DevelopmentTicketService:
         project_identity = _project_identity_for_package(tickets)
         qualification_candidates: dict[str, dict[str, Any]] = {}
         qualifications = [_autonomous_repair_qualification(ticket) for ticket in tickets]
+        for ticket, qualification in zip(tickets, qualifications, strict=True):
+            if qualification["envelope_errors"]:
+                raise ValueError(f"Split Dev Ticket {ticket['ticket_id']}: " + ", ".join(qualification["envelope_errors"]))
         for index, (ticket, qualification) in enumerate(
             zip(tickets, qualifications, strict=True)
         ):
@@ -4558,14 +4659,21 @@ class DevelopmentTicketService:
                 for qualification in qualifications
                 for ref in qualification.get("target_refs") or []
             )
-        )[:20]
+        )
         acceptance_checks = list(
             dict.fromkeys(
                 check
                 for qualification in qualifications
                 for check in qualification.get("acceptance_checks") or []
             )
-        )[:24]
+        )
+        if work_plan:
+            acceptance_checks = list(dict.fromkeys([*acceptance_checks, *work_plan["outcomes"].values()]))
+        if len(target_refs) > 20 or len(acceptance_checks) > 24:
+            raise ValueError(
+                f"Builder package has {len(target_refs)} target refs and {len(acceptance_checks)} "
+                "acceptance checks. Split the package into groups of at most 20 refs and 24 checks."
+            )
         requires_root_mcp = any(
             qualification.get("requires_root_mcp") is True
             for qualification in qualifications
@@ -4593,16 +4701,13 @@ class DevelopmentTicketService:
                 target_files=target_files,
                 strict=True,
             )
-        source_preconditions = list(
-            {
-                _text(item.get("path")): dict(item)
-                for qualification in qualifications
-                for item in _sequence_of_mappings(
-                    qualification.get("source_preconditions") or []
-                )
-                if _text(item.get("path"))
-            }.values()
-        )
+        preconditions_by_path = {}
+        for qualification in qualifications:
+            for item in qualification.get("source_preconditions") or []:
+                path = item["path"]
+                if preconditions_by_path.setdefault(path, item) != item:
+                    raise ValueError(f"Builder tickets require different source revisions of {path}. Requalify the tickets against one source.")
+        source_preconditions = list(preconditions_by_path.values())
         contract_paths = list(
             dict.fromkeys(
                 path
@@ -4614,7 +4719,6 @@ class DevelopmentTicketService:
                 if _text(path)
             )
         )
-        package_id = f"bpackage.{new_id()}"
         budget = dict(execution_budget) if isinstance(execution_budget, Mapping) else {
             "schema": "adaos.builder.execution_budget.v1",
             "source": "development_ticket.bounded_package",
@@ -4669,7 +4773,6 @@ class DevelopmentTicketService:
             {"type": "dev_ticket", "id": _text(ticket.get("ticket_id"))}
             for ticket in tickets
         ]
-        service = repair_service or BuilderRepairService(state_dir=self.state_dir)
         report = service.report(
             project_id=_text(project_identity.get("project_id")) or target["object_id"],
             signal_type="other",
@@ -4681,6 +4784,8 @@ class DevelopmentTicketService:
                     "schema": "adaos.builder.work_package.v1",
                     "package_id": package_id,
                     "ticket_ids": ids,
+                    "request_digest": request_digest,
+                    **({"work_plan": dict(work_plan)} if work_plan else {}),
                     "target": target,
                     **project_identity,
                     "repair_hints": repair_hints,
@@ -4699,30 +4804,38 @@ class DevelopmentTicketService:
             dedup_key=f"builder-package:{package_id}",
         )
         repair = report["task"]
+        return {
+            **self._package_receipt(service, repair, actor=actor, request_digest=request_digest),
+            "project_resolution": project_resolution,
+            "source_materialization": source_materialization,
+        }
+
+    def _package_receipt(
+        self, service: BuilderRepairService, repair: Mapping[str, Any], *, actor: str, request_digest: str,
+    ) -> dict[str, Any]:
+        package = repair["context"]["package"]
+        if package["request_digest"] != request_digest:
+            raise ValueError("Builder package command key was already used for a different request")
         linked = [
             self._link_builder_repair(
-                ticket["ticket_id"],
-                repair,
-                mode="package",
-                actor=_text(actor) or "builder",
+                ticket_id, repair, mode="package", actor=_text(actor) or "builder",
             )
-            for ticket in tickets
+            for ticket_id in package["ticket_ids"]
         ]
         return {
             "ok": True,
             "ready": True,
             "status": "planned",
-            "package_id": package_id,
-            "ticket_ids": ids,
-            "target": target,
-            **project_identity,
-            "project_resolution": project_resolution,
-            "source_materialization": source_materialization,
+            "package_id": package["package_id"],
+            "ticket_ids": package["ticket_ids"],
+            "target": package["target"],
+            "project_id": package["project_id"],
+            "project_ref": package["project_ref"],
             "repair": repair,
             "tickets": linked,
-            "repair_hints": repair_hints,
-            "execution_budget": budget,
-            "rollup": service.package_rollup(package_id),
+            "repair_hints": package["repair_hints"],
+            "execution_budget": package["execution_budget"],
+            "rollup": service.package_rollup(package["package_id"]),
         }
 
     def start_autonomous_package(
@@ -4740,12 +4853,17 @@ class DevelopmentTicketService:
         mcp: Mapping[str, Any] | None = None,
         prototype_submitter: Callable[..., Mapping[str, Any]] | None = None,
         prototype_status_reader: Callable[..., Mapping[str, Any]] | None = None,
+        _queued_iteration: str | None = None,
     ) -> dict[str, Any]:
         service = repair_service or BuilderRepairService(state_dir=self.state_dir)
         matches = service.list(package_id=_text(package_id))
         if len(matches) != 1:
             raise KeyError(package_id)
         repair = matches[0]
+        package = _mapping(_mapping(repair.get("context")).get("package"))
+        plan = _mapping(package.get("work_plan"))
+        if plan and (plan.get("iteration_id") != _queued_iteration or plan.get("track") != "development"):
+            raise ValueError("Start this approved iteration from the work plan so Builder can reconcile the current writer")
         ticket_ids = [_text(item) for item in repair.get("ticket_ids") or [] if _text(item)]
         tickets = [self.get_ticket(ticket_id) for ticket_id in ticket_ids]
         if not tickets or any(ticket is None for ticket in tickets):
@@ -4816,7 +4934,6 @@ class DevelopmentTicketService:
                 or development_source
             )
 
-        package = _mapping(_mapping(repair.get("context")).get("package"))
         planned_project_identity = {
             key: _text(package.get(key))
             for key in ("project_ref", "project_id")
@@ -7295,6 +7412,7 @@ class DevelopmentTicketService:
             raise KeyError(ticket_id)
         if _text(ticket.get("owner_area")) == "core":
             raise ValueError("Core Dev Ticket resolution requires the released lifecycle transition")
+        self._require_track_verifications(ticket)
         linked_repair_id = _text(repair_id) or self._latest_repair_id(ticket)
         if repair_service is not None and linked_repair_id:
             repair_service.record_acceptance(
@@ -7323,6 +7441,7 @@ class DevelopmentTicketService:
                 raise KeyError(ticket["ticket_id"])
             self._assert_expected_revision(stored, expected_revision)
             blockers = self._unresolved_core_blockers(stored, state)
+            self._require_track_verifications(stored)
             if blockers and not accept_reduced_scope:
                 raise ValueError(
                     "Dev Ticket cannot be resolved while blocked by unresolved Core Dev Tickets: "
@@ -7458,6 +7577,7 @@ class DevelopmentTicketService:
             self._assert_expected_revision(ticket, expected_revision)
             if _text(ticket.get("status")) != "resolved":
                 raise ValueError("ticket verification requires resolved status")
+            self._require_track_verifications(ticket)
             missing_publication_evidence = self._missing_publication_verification_evidence(
                 ticket,
                 refs,
@@ -7749,6 +7869,7 @@ class DevelopmentTicketService:
         status_group: str | None = None,
         target_id: str | None = None,
         target_tokens: Sequence[str] = (),
+        project_ids: Sequence[str] = (),
         kind: str | None = None,
         exclude_kind: str | None = None,
         scenario_id: str | None = None,
@@ -7774,6 +7895,9 @@ class DevelopmentTicketService:
             _normalized_ticket_view(item)
             for item in self._read_snapshot()["tickets"].values()
         ]
+        if project_ids:
+            projects = set(project_ids)
+            tickets = [item for item in tickets if _project_identity_from_ticket(item).get("project_id") in projects]
         if status:
             allowed = {_text(part) for part in _text(status).split(",") if _text(part)}
             tickets = [item for item in tickets if _text(item.get("status")) in allowed]
@@ -8616,7 +8740,11 @@ class DevelopmentTicketService:
             ticket = state["tickets"].get(_text(ticket_id))
             if not ticket:
                 raise KeyError(ticket_id)
-            ticket["status"] = "in_builder"
+            if mode == "package":
+                if any(item.get("repair_id") == repair_id for item in ticket.get("builder_refs") or []):
+                    return _normalized_ticket(ticket)
+            else:
+                ticket["status"] = "in_builder"
             ticket["builder_refs"] = _merge_refs(ticket.get("builder_refs") or [], [ref])
             ticket["updated_at"] = _now()
             self._append_history(
@@ -10264,6 +10392,8 @@ class DevelopmentTicketService:
             self._assert_expected_revision(ticket, expected_revision)
             if normal_close and _text(ticket.get("status")) != "verified":
                 raise ValueError("normal Dev Ticket closure requires verified status")
+            if ticket_status == "closed":
+                self._require_track_verifications(ticket)
             now = _now()
             ticket["status"] = ticket_status
             ticket["closure"] = {

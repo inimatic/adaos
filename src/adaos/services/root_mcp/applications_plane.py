@@ -64,6 +64,36 @@ def _builder_contracts() -> list[RootMcpToolContract]:
     }
     result = [
         RootMcpToolContract(
+            id="applications.development.work_plan", title="Read publisher work plan",
+            surface=RootMcpSurface.DEVELOPMENT, summary="Read both release tracks, draft order, approved packages and observed work.",
+            input_schema=schema_object(properties=application_id, required=["application_id"]), output_schema=deepcopy(response),
+            required_capability="applications.develop", metadata={**metadata, "handler": "publisher_work_plan"},
+        ),
+        RootMcpToolContract(
+            id="applications.development.change_work_plan", title="Change publisher work plan",
+            surface=RootMcpSurface.DEVELOPMENT, summary="Edit the draft, approve its exact revision, or enqueue approved work.",
+            input_schema=schema_object(properties={
+                **application_id, "track": {"enum": ["development", "maintenance"]},
+                "action": {"enum": ["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "verify_obligation"]},
+                "expected_revision": {"type": "integer", "minimum": 0},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+                "data": schema_object(properties={
+                    "goal": {"type": "string", "maxLength": 1000}, "max_tokens": {"type": "integer", "minimum": 1},
+                    "ticket_id": {"type": "string", "maxLength": 180}, "outcome": {"type": "string", "maxLength": 500},
+                    "ticket_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 180},
+                                   "minItems": 1, "maxItems": 50, "uniqueItems": True},
+                    "before_ticket_id": {"type": ["string", "null"], "maxLength": 180},
+                    "iteration_id": {"type": "string", "maxLength": 180}, "release_digest": digest_or_null,
+                    "reproduction_ref": {"type": "string", "maxLength": 200},
+                    "report_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                    "expected_ticket_revision": {"type": "integer", "minimum": 1},
+                    "autostart": {"type": "boolean"},
+                }),
+            }, required=["application_id", "track", "action", "expected_revision", "idempotency_key", "data"]),
+            output_schema=deepcopy(response), required_capability="applications.develop", side_effects="write",
+            metadata={**metadata, "handler": "publisher_change_work_plan"},
+        ),
+        RootMcpToolContract(
             id="applications.development.list_operations",
             title="List Application development operations",
             surface=RootMcpSurface.DEVELOPMENT,
@@ -2713,6 +2743,30 @@ def contracts() -> list[RootMcpToolContract]:
             metadata={**published, "handler": "applications_accept_development_report"},
         ),
         RootMcpToolContract(
+            id="applications.review_development_reports",
+            title="Review incoming Development Reports",
+            surface=RootMcpSurface.OPERATIONS,
+            summary="Review selected reports for one publisher Application and return each decision receipt.",
+            input_schema=schema_object(
+                properties={
+                    "application_id": {"type": "string", "minLength": 1},
+                    "decisions": {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(
+                        properties={
+                            "report_id": {"type": "string", "minLength": 1},
+                            "expected_revision": {"type": "integer", "minimum": 1},
+                            "decision": {"enum": ["accept", "declined", "duplicate"]},
+                            "reason_code": {"type": ["string", "null"], "maxLength": 128},
+                        }, required=["report_id", "expected_revision", "decision"],
+                    )},
+                    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 180},
+                }, required=["application_id", "decisions", "idempotency_key"],
+            ),
+            output_schema=response(),
+            required_capability="applications.publisher.triage",
+            side_effects="write",
+            metadata={**published, "handler": "applications_review_development_reports"},
+        ),
+        RootMcpToolContract(
             id="applications.set_development_report_status",
             title="Set Development Report work status",
             surface=RootMcpSurface.OPERATIONS,
@@ -2720,7 +2774,7 @@ def contracts() -> list[RootMcpToolContract]:
             input_schema=schema_object(
                 properties={
                     "report_id": {"type": "string"},
-                    "status": {"enum": ["planned", "prerelease_available", "released"]},
+                    "status": {"enum": ["planned", "deferred", "prerelease_available", "released"]},
                     "reason_code": {"type": ["string", "null"]},
                     "release_digest": {
                         "type": ["string", "null"],
@@ -3937,6 +3991,15 @@ def _handle_accept_development_report(
     )
 
 
+def _handle_review_development_reports(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return {"would_review_reports": len(arguments["decisions"]), "application_id": arguments["application_id"]}
+    return _sdk().review_development_reports(
+        arguments["application_id"], arguments["decisions"],
+        **_mcp_mutation_context(arguments, "applications.publisher.triage"),
+    )
+
+
 def _handle_set_development_report_status(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
@@ -4009,6 +4072,20 @@ def _handle_request_development_report_resync(
 
 def _builder_request(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in arguments.items() if key != "_mcp_context"}
+
+
+def _handle_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    return _builder_sdk().get_work_plan(arguments["application_id"])
+
+
+def _handle_change_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return {"would_apply": arguments["action"], "track": arguments["track"], "expected_revision": arguments["expected_revision"]}
+    return _builder_sdk().change_work_plan(
+        arguments["application_id"], arguments["track"], action=arguments["action"],
+        data=arguments["data"], expected_revision=arguments["expected_revision"],
+        **_mcp_mutation_context(arguments, "applications.develop"),
+    )
 
 
 def _handle_development_list_operations(
@@ -4764,6 +4841,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.sync_development_reports": _handle_sync_development_reports,
         "applications.triage_development_report": _handle_triage_development_report,
         "applications.accept_development_report": _handle_accept_development_report,
+        "applications.review_development_reports": _handle_review_development_reports,
         "applications.set_development_report_status": _handle_set_development_report_status,
         "applications.submit_development_report_appeal": _handle_submit_development_report_appeal,
         "applications.resolve_development_report_appeal": _handle_resolve_development_report_appeal,
@@ -4782,6 +4860,8 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.set_prerelease_rollout": _handle_set_prerelease_rollout,
         "applications.record_prerelease_health": _handle_record_prerelease_health,
         "applications.development.list_operations": _handle_development_list_operations,
+        "applications.development.work_plan": _handle_work_plan,
+        "applications.development.change_work_plan": _handle_change_work_plan,
         "applications.development.get_operation": _handle_development_get_operation,
         "applications.development.reconcile_operation": _handle_development_reconcile_operation,
         "applications.development.create": _handle_development_create,
