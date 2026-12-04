@@ -265,6 +265,8 @@ class BuilderPreviewReconciler:
                 evidence = _review_evidence(current, materialization_identity)
                 if not evidence:
                     return current
+                if current.get("status") == "ready" and current.get("review_evidence") == evidence:
+                    return current
                 current["review_evidence"] = evidence
                 observed_version = evidence["revision"]
             now = time.time()

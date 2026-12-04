@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 import sqlite3
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -523,6 +524,39 @@ async def test_exact_alpha_needs_materialized_revision_on_its_reserved_preview(t
     assert ready["review_evidence"]["ui_digest"] == "sha256:" + "b" * 64
     restarted = BuilderPreviewReconciler(state_dir=tmp_path)
     assert restarted.describe("dev1-dev")["review_evidence"] == ready["review_evidence"]
+
+
+@pytest.mark.asyncio
+async def test_review_observer_requires_the_current_materializer_receipt(monkeypatch, tmp_path):
+    from adaos.services.builder import workbench
+    from adaos.services.scenario import webspace_runtime
+
+    registry = WebspaceRelationshipRegistry(_Sql(tmp_path / "relations.db"))
+    registry.sql.workspace("desktop")
+    relation, _ = registry.ensure("desktop", purpose=BUILDER_PROJECT_PREVIEW, scenario_id="recipes")
+    preview = relation.target_webspace_id
+    service = BuilderWorkbenchService(state_dir=tmp_path, relationship_registry=registry)
+    monkeypatch.setattr(workbench, "BuilderWorkbenchService", lambda: service)
+    current, _ = service.reconciler.request(source_webspace_id="desktop", preview_webspace_id=preview,
+        project_kind="scenario", project_id="recipes", desired_scenario="recipes", target_stage="prototype", target_revision="002")
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": preview,
+                "scenario_id": "recipes", "revision": "002", "source_fingerprint": "prototype_sha256_" + "b" * 64}
+    request_id = "builder-materialization-2"
+    operation_id = current["operation_id"]
+    event = SimpleNamespace(type="builder.preview.materialized", source="scenario.webspace_runtime", payload={
+        "webspace_id": preview, "scenario_id": "recipes", "operation_id": operation_id,
+        "request_id": request_id, "materialization_identity": dict(identity, source_fingerprint="prototype_sha256_" + "c" * 64)})
+    receipt = {"request_id": request_id, "operation_id": operation_id, "identity": identity}
+    for committed in (None, dict(receipt, request_id="other"), dict(receipt, operation_id="other")):
+        monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _, row=committed: {"builder_preview_receipt": row})
+        await workbench._on_builder_preview_webspace_reloaded(event)
+        assert service.reconciler.describe("desktop")["review_evidence"] is None
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _: {"builder_preview_receipt": receipt})
+    await workbench._on_builder_preview_webspace_reloaded(event)
+    ready = service.reconciler.describe("desktop")
+    assert ready["review_evidence"]["ui_digest"] == "sha256:" + "b" * 64
+    await workbench._on_builder_preview_webspace_reloaded(event)
+    assert service.reconciler.describe("desktop")["updated_at"] == ready["updated_at"]
 
 
 def test_preview_reconciler_serializes_materialization_across_event_loops(tmp_path: Path) -> None:

@@ -2785,11 +2785,18 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
     )
     if incoming is None or incoming.purpose != BUILDER_PROJECT_PREVIEW:
         return
-    # Only the Core materializer can attest the committed view. The ordinary
-    # desktop reload remains useful to report scenario drift.
-    core_identity = payload.get("materialization_identity") if (
-        getattr(evt, "type", None) == "builder.preview.materialized" and getattr(evt, "source", None) == "scenario.webspace_runtime"
-    ) else None
+    core_identity = None
+    if getattr(evt, "type", None) == "builder.preview.materialized":
+        from adaos.services.scenario.webspace_runtime import describe_webspace_rebuild_state
+
+        # The event wakes the observer. The materializer owns the evidence.
+        completed = describe_webspace_rebuild_state(preview_webspace_id).get("builder_preview_receipt") or {}
+        if (not completed or completed.get("request_id") != payload.get("request_id")
+                or completed.get("operation_id") != payload.get("operation_id")):
+            return
+        core_identity = completed.get("identity")
+        if not isinstance(core_identity, Mapping) or core_identity.get("scenario_id") != observed_scenario:
+            return
     await asyncio.to_thread(
         service.reconciler.observe,
         source_webspace_id=incoming.source_webspace_id,

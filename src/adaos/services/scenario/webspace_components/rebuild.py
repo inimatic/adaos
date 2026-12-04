@@ -863,9 +863,7 @@ class WebspaceRebuildService:
             }
 
         event_topic = None
-        if requested_action == "builder_revision_apply" and effective_materialization_identity:
-            event_topic = "builder.preview.materialized"
-        elif requested_action in {"reload", "reset", "scenario_switch_rebuild"}:
+        if requested_action in {"reload", "reset", "scenario_switch_rebuild"}:
             # A scenario materialization owns the declarative document but it
             # deliberately does not persist Core/skill live projections such
             # as data.dialog, data.browsers, data.infrastate, and dashboard
@@ -891,8 +889,6 @@ class WebspaceRebuildService:
                 if target_scenario:
                     payload["scenario_id"] = target_scenario
                 payload["_event_type"] = event_topic
-                if event_topic == "builder.preview.materialized":
-                    payload["materialization_identity"] = effective_materialization_identity
                 payload.pop("recreate_room", None)
                 operations.emit(ctx.bus, event_topic, payload, "scenario.webspace_runtime")
             except Exception:
@@ -955,7 +951,17 @@ class WebspaceRebuildService:
                 "room_dropped": False,
             }
             result["ystore_reset"] = bool(ystore_reset)
-        operations.set_rebuild_status_if_current(
+        preview_receipt = None
+        if requested_action == "builder_revision_apply" and effective_materialization_identity and request_id:
+            preview_receipt = {
+                "request_id": request_id,
+                "operation_id": (event_payload or {}).get("operation_id"),
+                "identity": {
+                    key: effective_materialization_identity.get(key)
+                    for key in ("schema", "webspace_id", "scenario_id", "revision", "source_fingerprint")
+                },
+            }
+        committed = operations.set_rebuild_status_if_current(
             webspace_id,
             request_id,
             status="ready",
@@ -975,11 +981,25 @@ class WebspaceRebuildService:
             ydoc_timings_ms=ydoc_timings,
             phase_timings_ms=phase_timings,
             materialization=final_materialization,
+            builder_preview_receipt=preview_receipt,
             materialized_payload=materialized_payload,
             live_room_update_requested=bool(live_room_update_requested),
             live_room_publish=bool(publish_live_room),
             live_room_refresh=live_room_refresh_result,
         )
+        if preview_receipt and preview_receipt["operation_id"]:
+            if not isinstance(committed, Mapping) or committed.get("builder_preview_receipt") != preview_receipt or committed.get("request_id") != request_id:
+                # Another rebuild owns the current room. Its caller will observe
+                # that room; this result must not qualify the displaced Preview.
+                result.update(ok=False, error="Preview was superseded. Open the selected revision again")
+                return result
+            try:
+                operations.emit(ctx.bus, "builder.preview.materialized", {
+                    "webspace_id": webspace_id, "scenario_id": target_scenario,
+                    "request_id": request_id, "operation_id": preview_receipt["operation_id"],
+                }, "scenario.webspace_runtime")
+            except Exception:
+                operations.log.debug("failed to announce committed Builder Preview %s", request_id, exc_info=True)
         operations.log.info(
             "semantic rebuild completed webspace=%s action=%s scenario=%s timings_ms=%s semantic_timings_ms=%s",
             webspace_id,

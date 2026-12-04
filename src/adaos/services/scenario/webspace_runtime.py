@@ -5263,6 +5263,11 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
         "ydoc_timings_ms": _copy_timing_map(current.get("ydoc_timings_ms")),
         "phase_timings_ms": _copy_timing_map(current.get("phase_timings_ms")),
         "materialization": _copy_materialization_snapshot(current.get("materialization")),
+        "builder_preview_receipt": dict(current["builder_preview_receipt"])
+        if isinstance(current.get("builder_preview_receipt"), Mapping)
+        and current.get("status") == "ready"
+        and current["builder_preview_receipt"].get("request_id") == current.get("request_id")
+        else None,
         "live_room_update_requested": bool(current.get("live_room_update_requested"))
         if current.get("live_room_update_requested") is not None
         else None,
