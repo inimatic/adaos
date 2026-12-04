@@ -175,7 +175,19 @@ def present(action: Mapping[str, Any], ticket: Mapping[str, Any], request: Mappi
     }
 
 
-async def list_personal_actions(ctx: Any, *, principal: Mapping[str, Any], locale: str = "en") -> list[dict[str, Any]]:
+def _past_requests(ticket: Mapping[str, Any]):
+    scope = ticket.get("target_scope") or {}
+    for ref in ticket.get("pending_action_refs") or []:
+        if (ref.get("kind") == PUBLICATION_PERMISSION_PENDING_ACTION_KIND
+                and ref.get("status") in {"responded", "expired", "cancelled", "superseded"}
+                and all(ref.get(key) for key in ("id", "task_id", "package_digest", "webspace_id"))):
+            yield {"action_id": ref["id"], "ticket_id": ticket["ticket_id"],
+                   "object_type": scope.get("type"), "object_id": scope.get("id"),
+                   **{key: ref[key] for key in ("task_id", "package_digest", "webspace_id")}}
+
+
+async def list_personal_actions(ctx: Any, *, principal: Mapping[str, Any], locale: str = "en",
+                                history: bool = False) -> list[dict[str, Any]]:
     """Render the same legacy action in the owner's authenticated sessions."""
     if principal.get("kind") != "user" or principal.get("actor_id") != owner_ref(ctx):
         return []
@@ -184,20 +196,35 @@ async def list_personal_actions(ctx: Any, *, principal: Mapping[str, Any], local
 
     tickets = await run_runtime_interactive(
         DevelopmentTicketService().list_tickets,
-        status="accepted,waiting_for_user", source="builder_publication_gate", limit=50,
+        status=None if history else "accepted,waiting_for_user", source="builder_publication_gate", limit=50,
     )
     projections: dict[str, dict[str, Any]] = {}
     result = []
     for ticket in tickets:
-        request = active_request(ticket)
-        if not request:
-            continue
-        webspace_id = request["webspace_id"]
-        if webspace_id not in projections:
-            snapshot = await list_pending_actions_async(webspace_id=webspace_id, include_terminal=False)
-            projections[webspace_id] = snapshot["by_id"]
-        action = projections[webspace_id].get(request["action_id"])
-        if action and matches_action(request, action):
+        requests = _past_requests(ticket) if history else [active_request(ticket)]
+        for request in requests:
+            if not request:
+                continue
+            webspace_id = request["webspace_id"]
+            if webspace_id not in projections:
+                snapshot = await list_pending_actions_async(webspace_id=webspace_id, include_terminal=history)
+                projections[webspace_id] = snapshot["by_id"]
+            action = projections[webspace_id].get(request["action_id"])
+            if not action or not matches_action(request, action):
+                continue
+            if history:
+                if action.get("status") not in {"responded", "expired", "cancelled", "superseded"}:
+                    continue
+                responder = (action.get("response") or {}).get("responder") or {}
+                if action["status"] == "responded" and (
+                        responder.get("verified") is not True or responder.get("actor") != principal["actor_id"]):
+                    continue
+                action = {**action, "allowed_actions": []}
+                meta = ticket.get("metadata") or {}
+                if not all(meta.get(key) == request[key] for key in ("task_id", "package_digest")):
+                    result.append(action)
+                    continue
+                request = {**request, "permissions": (action.get("metadata") or {}).get("permissions") or []}
             result.append(await run_runtime_interactive(present, action, ticket, request, locale=locale))
     return result
 
