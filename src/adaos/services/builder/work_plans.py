@@ -575,7 +575,7 @@ class BuilderWorkPlans:
                 if reviewed := _reviewed_alpha(ticket):
                     card["reviewed_alpha"] = reviewed
                 rows.append({**card, "id": ticket_id, "title": ticket["summary"], "track": track,
-                             "revision": state["revision"], "ticket_revision": ticket["revision"],
+                             "revision": state["revision"], "ticket_revision": ticket["revision"], "ticket_status": ticket["status"],
                              "pending_action_refs": ticket.get("pending_action_refs", []), "obligation": obligation})
             tracks[track] = {**{key: state[key] for key in ("revision", "draft", "iterations")}, "cards": rows}
             if track == "maintenance" and maintenance_notice:

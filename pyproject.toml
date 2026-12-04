@@ -8,7 +8,7 @@ license = {text = "MIT"}
 name = "adaos"
 readme = "README.md"
 requires-python = ">=3.11.9,<3.12"
-version = "0.1.1253"
+version = "0.1.1254"
 
 authors = [
   {name = "AdaOS Team"},
