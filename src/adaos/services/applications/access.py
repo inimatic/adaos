@@ -239,6 +239,32 @@ class TrialAccessService:
         token = hashlib.sha256(redemption_id.encode("utf-8")).hexdigest()
         return self.store.root / "trial_access_redemptions" / f"{token}.json"
 
+    @property
+    def _pending_redemption(self) -> Path:
+        return self.store.root / "trial_access_redemptions" / "pending.json"
+
+    def _finish_redemption(self) -> None:
+        """Finish an admitted use under the store lock before accepting another mutation."""
+        if not self._pending_redemption.is_file():
+            return
+        pending = _read(self._pending_redemption)
+        receipt = pending["receipt"]
+        updated = TrialAccessGrant.from_mapping(pending["grant"])
+        current = self.store.get_grant(updated.grant_id)
+        receipt_path = self._redemption_path(receipt["redemption_id"])
+        stored = _read(receipt_path) if receipt_path.is_file() else None
+        if stored is not None and stored != receipt:
+            raise TrialAccessError("Trial redemption receipt differs from the admitted use")
+        if current != updated:
+            if (current.status != "active" or current.uses + 1 != updated.uses
+                    or current.revision + 1 != updated.revision
+                    or replace(current, uses=updated.uses, status=updated.status, revision=updated.revision) != updated):
+                raise TrialAccessError("Trial grant changed during its admitted redemption")
+            self.store.save_grant(updated, expected_revision=current.revision)
+        if stored is None:
+            atomic_write_json(receipt_path, receipt)
+        self._pending_redemption.unlink()
+
     def issue(
         self,
         application_id: str,
@@ -256,8 +282,6 @@ class TrialAccessService:
         application = self.store.get_application(application_id)
         if application.publisher_ref != publisher_ref:
             raise TrialAccessError("only the Application publisher may issue Trial access")
-        if self._timestamp(expires_at, field="expires_at") <= datetime.now(timezone.utc):
-            raise TrialAccessError("Trial access expiry must be in the future")
         key = str(idempotency_key or "").strip()
         if not key:
             raise TrialAccessError("idempotency_key is required")
@@ -284,12 +308,14 @@ class TrialAccessService:
             self.store.get_release(application_id, release_digest)
         token = self._token(grant_id)
         with mutation_lock(self.store.lock_path, timeout_s=30.0):
+            self._finish_redemption()
             try:
                 existing = self.store.get_grant(grant_id)
             except FileNotFoundError:
                 existing = None
             if existing is not None:
-                expected = replace(value, issued_at=existing.issued_at)
+                expected = replace(value, issued_at=existing.issued_at, uses=existing.uses,
+                                   status=existing.status, revision=existing.revision)
                 if existing != expected:
                     raise TrialAccessError("idempotency key already names different Trial access")
                 value = existing
@@ -301,13 +327,15 @@ class TrialAccessService:
                 + hashlib.sha256(key.encode("utf-8")).hexdigest(),
                 "issued_at": value.issued_at,
             }
+            credential_path = self._credential_path(grant_id)
             if existing is None:
+                if self._timestamp(expires_at, field="expires_at") <= datetime.now(timezone.utc):
+                    raise TrialAccessError("Trial access expiry must be in the future")
                 self.store.save_grant(value, expected_revision=0)
-                atomic_write_json(self._credential_path(grant_id), credential)
-            else:
-                stored_credential = _read(self._credential_path(grant_id))
-                if stored_credential != credential:
-                    raise TrialAccessError("Trial access credential record is inconsistent")
+            if not credential_path.exists() and value.revision == 1 and value.status == "active":
+                atomic_write_json(credential_path, credential)
+            elif _read(credential_path) != credential:
+                raise TrialAccessError("Trial access credential record is inconsistent")
         return {
             "grant": value.to_dict(),
             "link": f"adaos://applications/trial/{grant_id}?token={token}",
@@ -340,6 +368,7 @@ class TrialAccessService:
             raise TrialAccessError("redemption_id is required")
         current_time = self._timestamp(now or utc_now(), field="now")
         with mutation_lock(self.store.lock_path, timeout_s=30.0):
+            self._finish_redemption()
             grant = self.store.get_grant(grant_id)
             credential = _read(self._credential_path(grant_id))
             if credential.get("grant_id") != grant_id:
@@ -393,7 +422,6 @@ class TrialAccessService:
                 status="consumed" if uses >= grant.max_uses else "active",
                 revision=grant.revision + 1,
             )
-            self.store.save_grant(updated, expected_revision=grant.revision)
             receipt = {
                 "schema": "adaos.application.trial_access_redemption.v1",
                 "redemption_id": redemption_token,
@@ -407,21 +435,24 @@ class TrialAccessService:
                 "grant_revision": updated.revision,
                 "idempotent_replay": False,
             }
-            atomic_write_json(receipt_path, receipt)
+            atomic_write_json(self._pending_redemption, {"grant": updated.to_dict(), "receipt": receipt})
+            self._finish_redemption()
             return receipt
 
     def revoke(self, grant_id: str, *, publisher_ref: str, expected_revision: int) -> TrialAccessGrant:
-        grant = self.store.get_grant(grant_id)
-        if grant.publisher_ref != publisher_ref:
-            raise TrialAccessError("only the Application publisher may revoke Trial access")
-        if grant.revision != expected_revision:
-            from .store import ApplicationRevisionConflict
+        with mutation_lock(self.store.lock_path, timeout_s=30.0):
+            self._finish_redemption()
+            grant = self.store.get_grant(grant_id)
+            if grant.publisher_ref != publisher_ref:
+                raise TrialAccessError("only the Application publisher may revoke Trial access")
+            if grant.revision != expected_revision:
+                from .store import ApplicationRevisionConflict
 
-            raise ApplicationRevisionConflict(expected=expected_revision, observed=grant.revision)
-        if grant.status == "revoked":
-            return grant
-        revoked = replace(grant, status="revoked", revision=grant.revision + 1)
-        return self.store.save_grant(revoked, expected_revision=grant.revision)
+                raise ApplicationRevisionConflict(expected=expected_revision, observed=grant.revision)
+            if grant.status == "revoked":
+                return grant
+            revoked = replace(grant, status="revoked", revision=grant.revision + 1)
+            return self.store.save_grant(revoked, expected_revision=grant.revision)
 
 
 class ApplicationAccessService:

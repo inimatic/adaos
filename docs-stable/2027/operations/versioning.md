@@ -51,6 +51,12 @@ view. Core selects the running edition, admits execution, records deadlines and
 keeps the operation history. Builder's authoring history is separate: an old or
 missing workflow does not change which immutable release is running.
 
+An addressed Trial invitation is bound to the recipient subnet, key and
+allowed zone. If a node restarts while processing an admitted use, retrying
+with the same redemption ID returns the original release and consumes the
+invitation once. The publisher can repeat the original issuance request to
+recover its link and see the current use count and status.
+
 | State or action | Meaning and data handling |
 | --- | --- |
 | Temporary Trial | Has an execution deadline. Accepting its Candidate does not extend it. |
