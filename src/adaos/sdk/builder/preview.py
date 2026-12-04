@@ -1102,12 +1102,19 @@ def navigation_link(
     source_webspace_id: str | None = None,
     *,
     base_url: str | None = None,
+    review_operation_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a topology-aware Preview destination through Navigation SDK."""
 
     from adaos.sdk import navigation
     from adaos.services.workspaces.relations import preview_webspace_id
 
+    if review_operation_id is not None:
+        if not source_webspace_id:
+            raise ValueError("Alpha review requires the originating Builder desktop")
+        # A review may refer to a nested Builder host. Its captured source and
+        # operation must not be remapped or recreated as a navigation side effect.
+        return _service().review_preview_destination(source_webspace_id, review_operation_id, base_url=base_url)
     source = canonical_source_webspace_id(source_webspace_id)
     binding = get_binding(source)
     paired_id = preview_webspace_id(source)

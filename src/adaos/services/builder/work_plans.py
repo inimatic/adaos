@@ -43,6 +43,17 @@ def _draft() -> dict:
     return {"goal": "", "max_tokens": 0, "cards": []}
 
 
+def _reviewed_alpha(ticket: Mapping[str, Any]) -> dict | None:
+    subject = (ticket.get("metadata") or {}).get("reviewed_alpha")
+    keys = ("source_webspace_id", "preview_webspace_id", "scenario_id", "stage", "revision", "ui_digest")
+    if not isinstance(subject, Mapping) or not all(isinstance(subject.get(key), str) and subject[key] for key in keys):
+        return None
+    if not any(ref.get("type") == "builder_alpha_preview" and all(ref.get(key) == subject[key] for key in keys)
+               for ref in ticket.get("evidence_refs", ())):
+        return None
+    return {"id": _digest([subject[key] for key in keys]), **{key: subject[key] for key in ("stage", "revision", "ui_digest")}}
+
+
 def _public_pointer(project_id: str, channel: str):
     from adaos.apps.bootstrap import get_ctx
     from adaos.services.root.service import RootDeveloperService
@@ -325,11 +336,25 @@ class BuilderWorkPlans:
             if state["revision"] != expected_revision:
                 raise PlanRevisionConflict(f"Plan changed from revision {expected_revision} to {state['revision']}. Refresh the board")
             iteration = None
-            if action in {"configure", "add", "remove", "move"}:
-                if action == "add" and any(self._active(item) and any(
-                    card["ticket_id"] == data.get("ticket_id") for package in item["packages"] for card in package["cards"]
-                ) for item in state["iterations"]):
-                    raise ValueError("this ticket already belongs to the active iteration on this track")
+            if action in {"add", "add_review_findings"}:
+                additions = [data]
+                if action == "add_review_findings":
+                    additions = data.get("findings")
+                    if not isinstance(additions, list) or not 1 <= len(additions) <= 50 or not data.get("review_ref"):
+                        raise ValueError("Choose up to fifty findings from one Alpha review")
+                active_tickets = {card["ticket_id"] for item in state["iterations"] if self._active(item)
+                                  for package in item["packages"] for card in package["cards"]}
+                for finding in additions:
+                    if not isinstance(finding, Mapping) or not finding.get("ticket_id"):
+                        raise ValueError("Choose the Dev Ticket for each finding")
+                    if finding["ticket_id"] in active_tickets:
+                        raise ValueError("this ticket already belongs to the active iteration on this track")
+                    if action == "add_review_findings":
+                        reviewed = _reviewed_alpha(self.tickets.get_ticket(finding["ticket_id"]) or {})
+                        if not reviewed or reviewed["id"] != data["review_ref"]:
+                            raise ValueError("Select findings from the same reviewed Alpha edition")
+                    self._edit(app, track, state["draft"], "add", {**finding, "before_ticket_id": data.get("before_ticket_id")}, actor)
+            elif action in {"configure", "remove", "move"}:
                 self._edit(app, track, state["draft"], action, data, actor)
             elif action == "approve":
                 if any(self._active(item) for item in state["iterations"]):
@@ -547,6 +572,8 @@ class BuilderWorkPlans:
                 obligation = (ticket.get("release_obligations") or {}).get(track) or {}
                 if obligation.get("status") == "verified" or (not ticket.get("release_obligations") and ticket["status"] == "verified"):
                     card.update(lane="verified", allowed_destinations=[])
+                if reviewed := _reviewed_alpha(ticket):
+                    card["reviewed_alpha"] = reviewed
                 rows.append({**card, "id": ticket_id, "title": ticket["summary"], "track": track,
                              "revision": state["revision"], "ticket_revision": ticket["revision"],
                              "pending_action_refs": ticket.get("pending_action_refs", []), "obligation": obligation})

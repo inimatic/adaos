@@ -40,6 +40,7 @@ _QUERY_ORDER = (
     "space_kind",
     "expected_scenario_id",
     "expected_revision",
+    "expected_ui_digest",
     "preview_stage",
     "user_code",
     "pair_code",
@@ -115,6 +116,11 @@ def validate_destination(destination: Mapping[str, Any]) -> dict[str, Any]:
         if stage not in PREVIEW_STAGES:
             raise ValueError(f"unsupported navigation preview_stage: {stage}")
         normalized["preview_stage"] = stage
+    if "expected_ui_digest" in normalized:
+        if (intent != WEBSPACE_OPEN or stage not in {"prototype", "automation"} or
+                not normalized.get("expected_scenario_id") or not normalized.get("expected_revision") or
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", normalized["expected_ui_digest"])):
+            raise ValueError("Alpha review requires a scenario, revision, stage and SHA-256 UI digest")
     if intent == CONNECT_REGISTER and not _text(normalized.get("user_code")):
         raise ValueError("connect.register requires user_code")
     if intent == NODE_CONNECT:
@@ -204,6 +210,7 @@ def webspace_destination(
     space_kind: str,
     expected_scenario_id: str | None = None,
     expected_revision: str | None = None,
+    expected_ui_digest: str | None = None,
     preview_stage: str | None = None,
 ) -> dict[str, Any]:
     return validate_destination(
@@ -215,6 +222,7 @@ def webspace_destination(
             "space_kind": space_kind,
             "expected_scenario_id": expected_scenario_id,
             "expected_revision": expected_revision,
+            "expected_ui_digest": expected_ui_digest,
             "preview_stage": preview_stage,
         }
     )
@@ -383,12 +391,25 @@ def resolve_destination(
     current_kind = _text(context.get("space_kind")).lower()
     if current_kind and current_kind != target["space_kind"]:
         return _resolution("blocked", "unsupported", "space_kind_mismatch", target, context)
+    if target.get("expected_ui_digest") and context.get("target_status") in {"not_found", "unavailable"}:
+        return _resolution("blocked", "unsupported", "reviewed_preview_unavailable", target, context,
+                           choices=[{"id": "cancel", "label": "Close", "mutating": False}])
     if not bool(context.get("state_sync_fresh")):
         return _resolution("waiting", "wait_for_sync", "state_sync_not_fresh", target, context)
     expected_scenario = _text(target.get("expected_scenario_id"))
     current_scenario = _text(context.get("current_scenario_id"))
     expected_revision = _text(target.get("expected_revision"))
     current_revision = _text(context.get("current_revision"))
+    if target.get("expected_ui_digest"):
+        observed = context.get("materialization_identity") or {}
+        fingerprint = target["preview_stage"] + "_sha256_" + target["expected_ui_digest"][7:]
+        if (not isinstance(observed, Mapping) or observed.get("schema") != "adaos.materialization.identity.v1"
+                or observed.get("webspace_id") != target["webspace_id"] or observed.get("scenario_id") != expected_scenario
+                or current_scenario != expected_scenario or observed.get("revision") != expected_revision
+                or observed.get("source_fingerprint") != fingerprint):
+            return _resolution("blocked", "unsupported", "reviewed_preview_unavailable", target, context,
+                               choices=[{"id": "cancel", "label": "Close", "mutating": False}])
+        return _resolution("ready", "open", "reviewed_preview_matches", target, context)
     if (expected_scenario and expected_scenario != current_scenario) or (
         expected_revision and current_revision and expected_revision != current_revision
     ):

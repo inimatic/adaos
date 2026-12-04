@@ -1302,6 +1302,11 @@ def test_builder_api_exposes_workbench_endpoints(tmp_path: Path) -> None:
     preview_id = response.json()["binding"]["preview_webspace_id"]
     assert preview_id == "desktop-dev"
 
+    unavailable = client.get("/api/builder/workbench/review-preview",
+                             params={"source_webspace_id": "desktop", "operation_id": "unfinished"})
+    assert unavailable.status_code == 409
+    assert unavailable.json()["detail"]["code"] == "review_preview_unavailable"
+
     response = client.get("/api/builder/workbench/binding", params={"webspace_id": "desktop"})
     assert response.status_code == 200
     assert response.json()["binding"]["active_draft_id"] == "draft.one"

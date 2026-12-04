@@ -59,6 +59,38 @@ def test_board_signal_follows_durable_change_and_contains_no_ticket_data(plannin
     assert observed == [("builder.work_plan.changed", {}, 1)]
 
 
+def test_review_findings_enter_one_draft_atomically_without_approving_work(planning):
+    plans, _ = planning
+    subject = {"source_webspace_id": "desktop", "preview_webspace_id": "desktop-dev", "scenario_id": "recipes",
+               "revision": "002", "stage": "prototype", "ui_digest": "sha256:" + "a" * 64}
+
+    def finding(summary, edition):
+        signal = plans.tickets.capture_signal(kind="feedback_note", summary=summary,
+            owner_scope={"type": "workspace", "id": "desktop-dev"}, origin_scope={"type": "ui"},
+            target_scope={"type": "project", "id": "recipes", "project_id": "recipes"},
+            metadata={"reviewed_alpha": edition},
+            evidence_refs=[{"type": "builder_alpha_preview", "id": "preview-1", **edition}])["signal"]
+        return plans.tickets.ensure_ticket_for_signal(signal, kind="feedback", status="captured")["ticket"]["ticket_id"]
+
+    first, second = finding("Wide layout", subject), finding("Keyboard navigation", subject)
+    other = finding("Other desktop", {**subject, "source_webspace_id": "dev1", "preview_webspace_id": "dev1-dev"})
+    board = plans.board("app_recipes")["tracks"]["development"]
+    ref = next(row["reviewed_alpha"]["id"] for row in board["cards"] if row["id"] == first)
+    def data(tickets):
+        return {"review_ref": ref, "findings": [{"ticket_id": key, "outcome": "Check the reviewed behaviour"} for key in tickets]}
+    with pytest.raises(ValueError, match="same reviewed Alpha"):
+        command(plans, "add_review_findings", 0, data([first, other]))
+    assert plans.board("app_recipes")["tracks"]["development"]["draft"]["cards"] == []
+    with pytest.raises(ValueError, match="maintenance|Stable"):
+        command(plans, "add_review_findings", 0, data([first, second]), track="maintenance")
+    receipt = command(plans, "add_review_findings", 0, data([second, first]))
+    assert command(plans, "add_review_findings", 0, data([second, first])) == receipt
+    reloaded = BuilderWorkPlans(plans.state_dir, plans.publisher_ref, public_pointer=plans.public_pointer)
+    next_board = reloaded.board("app_recipes")["tracks"]["development"]
+    assert [row["ticket_id"] for row in next_board["draft"]["cards"]] == [second, first]
+    assert next_board["revision"] == 1 and not next_board["iterations"] and not plans.repairs.list()
+
+
 def test_draft_reorder_freeze_and_recover_package_without_duplicate_work(planning, tmp_path, monkeypatch):
     plans, ids = planning
     before = [plans.tickets.get_ticket(key) for key in ids]
