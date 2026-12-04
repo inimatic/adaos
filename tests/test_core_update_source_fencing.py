@@ -424,6 +424,74 @@ def test_autostart_keeps_the_selected_original_transition_when_supervisor_skips_
     assert calls == ['command'] and core_slots.selected_slot() == 'B'
 
 
+def test_prepared_runner_restarts_without_replaying_the_selected_root_handoff(update, monkeypatch):
+    from adaos.apps import autostart_runner as runner
+
+    plan, calls = update
+    prepared = core_update.prepare_pending_update(plan)
+    core_update.execute_pending_update(prepared["plan"])
+    restart = {**prepared["plan"], "state": "prepared_restart"}
+    core_update.write_plan(restart)
+    core_update.write_status({**restart, "state": "succeeded", "phase": "root_promoted",
+                              "restart_requested_by_instance_id": "original-supervisor"})
+    monkeypatch.setattr(runner, "_parse_args", lambda: SimpleNamespace(host="127.0.0.1", port=8777, token=None))
+    monkeypatch.setattr(runner, "init_ctx", lambda: None)
+    monkeypatch.setattr(runner, "load_config", lambda: None)
+    monkeypatch.setattr(runner, "runtime_transition_role", lambda: "active")
+    monkeypatch.setattr(runner, "_skip_pending_update_requested", lambda: False)
+
+    def reached_listener(*args):
+        raise SystemExit(0)
+
+    monkeypatch.setattr(runner, "_resolve_bind", reached_listener)
+    with pytest.raises(SystemExit) as stopped:
+        runner.main()
+    assert stopped.value.code == 0
+    assert calls == ["command"]
+    assert core_update.read_status()["phase"] == "root_promoted"
+    assert core_update.read_status()["restart_requested_by_instance_id"] == "original-supervisor"
+    assert core_update.read_plan()["state"] == "prepared_restart"
+
+
+@pytest.mark.parametrize("case", ["match", "outgoing", "wrong_source", "different_target", "later_request"])
+def test_supervisor_recovers_erased_handoff_only_for_its_verified_predecessor(update, monkeypatch, case):
+    import time
+    from adaos.apps import supervisor
+
+    plan, _ = update
+    prepared = core_update.prepare_pending_update(plan)
+    core_update.execute_pending_update(prepared["plan"])
+    restart = {**prepared["plan"], "state": "prepared_restart"}
+    started = time.time() - 3
+    monkeypatch.setattr(supervisor, "_SUPERVISOR_INSTANCE_STARTED_AT", started)
+    owner = supervisor._SUPERVISOR_INSTANCE_ID if case == "outgoing" else "previous-supervisor"
+    requested = started + 1 if case == "later_request" else started - 1
+    handoff = {**restart, "state": "succeeded", "phase": "root_promoted",
+               "restart_requested_by_instance_id": owner, "restart_requested_at": requested}
+    queued = {**plan, "target_version": "c" * 40}
+    supervisor._write_update_attempt({**handoff, "state": "awaiting_root_restart", "last_status": handoff,
+        "target_version": "b" * 40 if case == "different_target" else plan["target_version"],
+        "subsequent_transition": True, "subsequent_transition_request": queued})
+    core_update.write_status({**plan, "plan": restart, "state": "succeeded", "phase": "validate",
+                              "root_promotion_required": False})
+    observed = {"active_slot": "B", "runtime_api_ready": True, "runtime_instance_id": "rt-api",
+        "managed_runtime_api_identity": {"verified": True, "observed_at": time.time(),
+            "slot": "B", "transition_role": "active", "shared_state_write_authorized": True,
+            "runtime_instance_id": "rt-api", "source": {"branch": "main",
+                "commit": ("b" if case == "wrong_source" else "a") * 40, "version": "1.0.0"}}}
+    result = supervisor._reconcile_update_status({"status": core_update.read_status(), "runtime": observed})
+    if case == "match":
+        assert result["attempt"]["state"] == "completed"
+        assert result["attempt"]["subsequent_transition_request"] == queued
+        assert result["status"]["root_restart_completed_by_instance_id"] == supervisor._SUPERVISOR_INSTANCE_ID
+        monkeypatch.setattr(supervisor, "_SUPERVISOR_INSTANCE_ID", "a-later-supervisor")
+        repeated = supervisor._reconcile_update_status({"status": core_update.read_status(), "runtime": observed})
+        assert repeated["status"]["root_restart_completed_by_instance_id"] == result["status"]["root_restart_completed_by_instance_id"]
+    else:
+        assert result["attempt"]["state"] == "awaiting_root_restart"
+        assert not result["status"].get("root_restart_completed_at")
+
+
 def test_recovery_does_not_erase_original_root_restart_generation(update):
     plan, calls = update
     prepared = core_update.prepare_pending_update(plan)

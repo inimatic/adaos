@@ -2,8 +2,10 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+from jsonschema import validate
 
 from adaos.services.builder.work_plans import BuilderWorkPlans, PlanRevisionConflict
+from adaos.services.root_mcp.applications_plane import contracts
 from test_development_report_service import DIGEST_A, _application, _release
 from test_development_tickets import _FakeBuilderAutomation, _bounded_demo_ticket
 
@@ -26,6 +28,18 @@ def planning(tmp_path):
 def command(plans, action, revision, data, *, key=None, track="development"):
     return plans.command("app_recipes", track, action=action, data=data, actor="publisher",
                          expected_revision=revision, idempotency_key=key or f"{action}.{revision}")
+
+
+def test_publisher_can_bind_draft_revision_and_add_receipt_to_webui(planning):
+    plans, ids = planning
+    schemas = {contract.id: contract.output_schema["properties"]["result"] for contract in contracts()}
+    board = plans.board("app_recipes")
+    validate(board, schemas["applications.development.work_plan"])
+    revision = board["tracks"]["development"]["revision"]
+    receipt = command(plans, "add", revision, {"ticket_id": ids[0], "outcome": "Verify first scenario"})
+    validate(receipt, schemas["applications.development.change_work_plan"])
+    assert receipt["revision"] == revision + 1 and receipt["iteration_id"] is None
+    assert not plans.repairs.list()
 
 
 def test_draft_reorder_freeze_and_recover_package_without_duplicate_work(planning, tmp_path, monkeypatch):

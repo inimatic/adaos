@@ -740,7 +740,11 @@ class DevelopmentReportService:
                     delivery = {}
                     if committed is None:
                         if type(row.get("expected_revision")) is not int or row["expected_revision"] != intake.revision:
-                            raise DevelopmentReportServiceError("publisher intake revision conflict")
+                            results.append({
+                                "ok": False, "report_id": report_id, "code": "revision_conflict",
+                                "reason": "publisher intake revision conflict", "current_revision": intake.revision,
+                            })
+                            continue
                         if intake.status not in {"quarantined", "triaged"}:
                             raise DevelopmentReportServiceError("report has already been decided")
                         decision, reason = row.get("decision"), row.get("reason_code")

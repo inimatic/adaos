@@ -2586,8 +2586,10 @@ def test_supervisor_prepare_emits_progress_heartbeat(monkeypatch, tmp_path) -> N
     monkeypatch.setenv("ADAOS_SUPERVISOR_MIN_UPDATE_PERIOD_SEC", "0")
     monkeypatch.setattr(update_execution, "PREPARE_HEARTBEAT_SEC", 0.01)
 
+    heartbeat_observed = threading.Event()
+
     def _slow_prepare(plan):
-        time.sleep(0.04)
+        assert heartbeat_observed.wait(timeout=5.0)
         return {
             "state": "failed",
             "phase": "prepare",
@@ -2601,6 +2603,8 @@ def test_supervisor_prepare_emits_progress_heartbeat(monkeypatch, tmp_path) -> N
 
     def _record_status(payload):
         status_writes.append(dict(payload))
+        if payload.get("prepare_heartbeat_at") and payload.get("prepare_elapsed_s", 0) > 0:
+            heartbeat_observed.set()
         return original_write_status(payload)
 
     monkeypatch.setattr(supervisor, "prepare_pending_update", _slow_prepare)

@@ -1260,7 +1260,11 @@ def main() -> None:
         if plan:
             plan_state = str(plan.get("state") or "").strip().lower()
             plan_action = str(plan.get("action") or "update").strip().lower()
-            if plan_state == "prepared_restart" and plan_action == "update":
+            if plan_state == "prepared_restart" and _selected_update_waits_for_boot(current_status, plan):
+                # The selected slot already reached readiness or root promotion.
+                # The receiving Supervisor owns the remaining boot proof.
+                prepared_restart_boot = True
+            elif plan_state == "prepared_restart" and plan_action == "update":
                 phase = "prepared_restart"
                 target_slot = str(plan.get("target_slot") or active_slot() or "").strip().upper()
                 manifest, manifest_wait = _wait_for_prepared_restart_manifest(target_slot, plan=plan)
