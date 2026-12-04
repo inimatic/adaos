@@ -914,21 +914,11 @@ class WorkspaceActivationManager:
         suffix = canonical_payload_digest({"project_id": project_id}).split(":", 1)[1][:16]
         return f"project-{suffix}"
 
-    def admit_release_candidate(
-        self,
-        plan: ReleasePlan,
-        *,
-        slot_id: str = "primary",
-        audience: str | None = None,
-        data_mode: str | None = None,
-        data_ref: str | None = None,
-        fetch_package: Callable[[ArtifactPackageRef], bytes] | None = None,
-        desired_lock_updated_at: str | None = None,
-    ) -> dict[str, Any]:
-        """Verify code and workflow policy as one pre-publication gate."""
-
+    def _verify_candidate_dependencies(
+        self, plan: ReleasePlan, slot_id: str,
+        fetch_package: Callable[[ArtifactPackageRef], bytes] | None,
+    ) -> tuple[WorkspaceLock | None, tuple[Mapping[str, Any], ...]]:
         self._assert_plan(plan)
-        verified: list[ArtifactPackageRef] = []
         for package in plan.packages:
             try:
                 if not self.package_store.has(package.digest):
@@ -949,7 +939,6 @@ class WorkspaceActivationManager:
                 raise ActivationError(
                     f"verified package reference differs from release: {package.key}"
                 )
-            verified.append(observed.ref)
         current = self.load_lock()
         replaced_release = self._active_release(current, slot_id=slot_id)
         unresolved_conflicts, shared_rebinding_evidence = (
@@ -961,8 +950,37 @@ class WorkspaceActivationManager:
             )
         )
         if unresolved_conflicts:
-            raise SharedSkillConflict(unresolved_conflicts,
-                active_packages=current.components if current else (), candidate_packages=plan.packages)
+            raise SharedSkillConflict(
+                unresolved_conflicts, active_packages=current.components if current else (),
+                candidate_packages=plan.packages,
+            )
+        return current, tuple(shared_rebinding_evidence)
+
+    def verify_reconciliation_dependencies(
+        self, plan: ReleasePlan, *, slot_id: str,
+        fetch_package: Callable[[ArtifactPackageRef], bytes] | None = None,
+    ) -> None:
+        """Check the admitted packages against active slots before recovering an unapplied attempt."""
+        current, rebindings = self._verify_candidate_dependencies(plan, slot_id, fetch_package)
+        self._resolve_workspace_contents(
+            current=current, plan=plan, slot_id=slot_id,
+            audience=None, data_mode=None, data_ref=None, shared_rebinding_evidence=rebindings,
+        )
+
+    def admit_release_candidate(
+        self,
+        plan: ReleasePlan,
+        *,
+        slot_id: str = "primary",
+        audience: str | None = None,
+        data_mode: str | None = None,
+        data_ref: str | None = None,
+        fetch_package: Callable[[ArtifactPackageRef], bytes] | None = None,
+        desired_lock_updated_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify code and workflow policy as one pre-publication gate."""
+
+        current, shared_rebinding_evidence = self._verify_candidate_dependencies(plan, slot_id, fetch_package)
         desired = self._desired_lock(
             current=current,
             plan=plan,
@@ -970,7 +988,7 @@ class WorkspaceActivationManager:
             audience=audience,
             data_mode=data_mode,
             data_ref=data_ref,
-            shared_rebinding_evidence=tuple(shared_rebinding_evidence),
+            shared_rebinding_evidence=shared_rebinding_evidence,
             updated_at=desired_lock_updated_at,
         )
         return self._release_admission_record(
@@ -978,7 +996,7 @@ class WorkspaceActivationManager:
             desired=desired,
             plan=plan,
             slot_id=slot_id,
-            verified_packages=tuple(verified),
+            verified_packages=tuple(plan.packages),
             shared_rebinding_evidence=tuple(shared_rebinding_evidence),
         )
 
@@ -1095,6 +1113,29 @@ class WorkspaceActivationManager:
             raise ActivationError(
                 "CBS-managed WorkspaceLock cannot be downgraded by legacy activation"
             )
+        slots, components, bindings = self._resolve_workspace_contents(
+            current=current, plan=plan, slot_id=slot_id, audience=audience,
+            data_mode=data_mode, data_ref=data_ref, shared_rebinding_evidence=shared_rebinding_evidence,
+        )
+        revision = (current.lock_revision if current else 0) + 1
+        try:
+            return WorkspaceLock(
+                lock_revision=revision,
+                previous_lock_revision=current.lock_revision if current else None,
+                updated_at=updated_at or _now_iso(),
+                slots=slots,
+                components=components,
+                bindings=bindings,
+                cbs=dict(cbs) if cbs is not None else None,
+            )
+        except ArtifactReleaseContractError as exc:
+            raise ActivationError(f"activation would create an incompatible WorkspaceLock: {exc}") from exc
+
+    def _resolve_workspace_contents(
+        self, *, current: WorkspaceLock | None, plan: ReleasePlan, slot_id: str,
+        audience: str | None, data_mode: str | None, data_ref: str | None,
+        shared_rebinding_evidence: tuple[Mapping[str, Any], ...],
+    ) -> tuple[tuple[WorkspaceSlot, ...], tuple[ArtifactPackageRef, ...], tuple[DependencyBinding, ...]]:
         release_digest = plan.release.release_digest or plan.release.computed_digest()
         slots = {item.slot_id: item for item in (current.slots if current else ())}
         slots[slot_id] = WorkspaceSlot(
@@ -1209,19 +1250,7 @@ class WorkspaceActivationManager:
             for key, binding in bindings.items()
             if binding.consumer in reachable and binding.dependency in reachable
         }
-        revision = (current.lock_revision if current else 0) + 1
-        try:
-            return WorkspaceLock(
-                lock_revision=revision,
-                previous_lock_revision=current.lock_revision if current else None,
-                updated_at=updated_at or _now_iso(),
-                slots=tuple(slots.values()),
-                components=tuple(components.values()),
-                bindings=tuple(bindings.values()),
-                cbs=dict(cbs) if cbs is not None else None,
-            )
-        except ArtifactReleaseContractError as exc:
-            raise ActivationError(f"activation would create an incompatible WorkspaceLock: {exc}") from exc
+        return tuple(slots.values()), tuple(components.values()), tuple(bindings.values())
 
     def _write_lock(self, lock: WorkspaceLock) -> None:
         atomic_write_json(self.lock_path, lock.to_dict())
