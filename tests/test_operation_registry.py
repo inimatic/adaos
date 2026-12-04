@@ -119,3 +119,62 @@ def test_existing_revision_replays_when_the_release_projection_gains_fields(tmp_
     assert store.record_development_progress(owner) == first
     row = application_metadata(development_progress(owner), "node", "tenant")
     assert (row["version"], row["release_digest"]) == ("1.2", "sha256:" + "1" * 64)
+
+
+def test_supervisor_attempts_replay_after_drain_and_reach_another_member(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from adaos.apps import supervisor
+    from adaos.services import node_config
+    from adaos.services.core_update_observation import catch_up
+
+    base = tmp_path / "member"
+    base.mkdir()
+    (base / "node.yaml").touch()
+    monkeypatch.setattr(supervisor, "current_base_dir", lambda: base)
+    monkeypatch.setattr(node_config, "load_config", lambda: SimpleNamespace(subnet_id="subnet", node_id="origin"))
+    member = OperationRegistry(base / "state", "subnet", "origin")
+    hub = OperationRegistry(tmp_path / "hub", "subnet", "hub")
+    viewer = OperationRegistry(tmp_path / "viewer", "subnet", "viewer")
+    attempt = {"authority": "supervisor", "action": "update", "state": "active", "accepted": True,
+               "requested_at": 1001.1, "target_version": "a" * 40, "source_policy": {"hub_id": "subnet", "confirmed": True},
+               "prepare_lease_token": "private", "reason": "private"}
+    for now, state, phase in [(1002, "countdown", "countdown"), (1003, "preparing", "prepare"),
+                              (1004, "preparing", "prepare"), (1005, "validated", "root_promotion")]:
+        supervisor._write_update_attempt({**attempt, "updated_at": now, "last_status": {"state": state, "phase": phase}})
+    final = {**attempt, "state": "completed", "updated_at": 1006, "completed_at": 1006}
+    supervisor._write_update_attempt(final)
+    stamp, indexed = catch_up(member, None)
+    assert indexed == 4 and catch_up(member, stamp) == (stamp, 0)
+    # A late heartbeat cannot reopen a terminal attempt. A later genuine attempt has its own identity.
+    supervisor._write_update_attempt({**attempt, "updated_at": 1007})
+    supervisor._write_update_attempt({**attempt, "requested_at": 1100, "updated_at": 1101})
+    stamp, indexed = catch_up(member, stamp)
+    assert indexed == 1
+    exchange(member, hub)
+    exchange(viewer, hub)
+    exchange(member, hub)
+    items = viewer.snapshot()["items"]
+    assert len(items) == 2 and "private" not in json.dumps(items)
+    completed = next(row for row in items if row["status"] == "completed")
+    history = viewer.history("origin", completed["operation_id"])
+    assert [(row["status"],row["stage"]) for row in history] == [
+        ("queued","waiting"), ("running","planned"), ("running","confirming"), ("completed","completed")]
+    assert all(row["kind"] == "core_update" and row["version"] == "a"*40 for row in history)
+
+
+def test_legacy_core_attempt_requires_local_policy_and_catches_up_after_upgrade(tmp_path):
+    from adaos.services.core_update_observation import catch_up
+
+    registry = OperationRegistry(tmp_path, "subnet", "node")
+    path = tmp_path / "supervisor" / "update_attempt.json"
+    path.parent.mkdir()
+    attempt = {"authority":"supervisor", "action":"update", "state":"completed", "requested_at":100,
+               "updated_at":200, "accepted":True, "target_version":"/private/path", "secret":"private"}
+    for policy in ({}, {"hub_id":"other","confirmed":True}, {"hub_id":"subnet","confirmed":False}):
+        path.write_text(json.dumps({**attempt,"source_policy":policy}), encoding="utf-8")
+        assert catch_up(registry, None)[1] == 0
+    path.write_text(json.dumps({**attempt,"source_policy":{"hub_id":"subnet","confirmed":True}}), encoding="utf-8")
+    assert catch_up(registry, None)[1] == 1
+    row, = registry.snapshot()["items"]
+    assert row["kind"] == "core_update" and row["status"] == "completed" and "version" not in row
+    assert "private" not in json.dumps(row)
