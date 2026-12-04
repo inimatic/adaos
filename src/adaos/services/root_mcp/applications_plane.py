@@ -13,6 +13,12 @@ from .model import (
 )
 
 
+def result_response(result_schema: Mapping[str, Any]) -> dict[str, Any]:
+    envelope = deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
+    envelope["properties"]["result"] = dict(result_schema)
+    return envelope
+
+
 def _sdk():
     from adaos.sdk import applications
 
@@ -62,16 +68,32 @@ def _builder_contracts() -> list[RootMcpToolContract]:
         "maxItems": 200,
         "uniqueItems": True,
     }
+    revision = {"type": "integer", "minimum": 0}
+    track_view = schema_object(properties={
+        "revision": revision,
+        "draft": schema_object(properties={
+            "goal": {"type": "string"}, "max_tokens": revision, "cards": {"type": "array", "items": {"type": "object"}},
+        }, required=["goal", "max_tokens", "cards"]),
+        "cards": {"type": "array", "items": {"type": "object"}},
+        "iterations": {"type": "array", "items": {"type": "object"}},
+    }, required=["revision", "draft", "cards", "iterations"])
     result = [
         RootMcpToolContract(
             id="applications.development.work_plan", title="Read publisher work plan",
             surface=RootMcpSurface.DEVELOPMENT, summary="Read both release tracks, draft order, approved packages and observed work.",
-            input_schema=schema_object(properties=application_id, required=["application_id"]), output_schema=deepcopy(response),
+            input_schema=schema_object(properties=application_id, required=["application_id"]),
+            output_schema=result_response(schema_object(properties={
+                "schema": {"const": "adaos.builder.work_plan_board.v1"}, **application_id, "project_id": {"type": "string"},
+                "lanes": {"type": "array", "items": {"type": "string"}},
+                "tracks": schema_object(properties={"development": track_view, "maintenance": deepcopy(track_view)},
+                                        required=["development", "maintenance"]),
+            }, required=["schema", "application_id", "project_id", "lanes", "tracks"])),
             required_capability="applications.develop", metadata={**metadata, "handler": "publisher_work_plan"},
         ),
         RootMcpToolContract(
             id="applications.development.change_work_plan", title="Change publisher work plan",
-            surface=RootMcpSurface.DEVELOPMENT, summary="Edit the draft, approve its exact revision, or enqueue approved work.",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="Read the track revision with applications.development.work_plan first. Add edits the draft. Only an explicit enqueue can start approved work.",
             input_schema=schema_object(properties={
                 **application_id, "track": {"enum": ["development", "maintenance"]},
                 "action": {"enum": ["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation"]},
@@ -90,7 +112,16 @@ def _builder_contracts() -> list[RootMcpToolContract]:
                     "autostart": {"type": "boolean"},
                 }),
             }, required=["application_id", "track", "action", "expected_revision", "idempotency_key", "data"]),
-            output_schema=deepcopy(response), required_capability="applications.develop", side_effects="write",
+            output_schema=result_response({"oneOf": [
+                schema_object(properties={
+                    "request": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "action": {"type": "string"}, "revision": revision,
+                    "iteration_id": {"type": ["string", "null"]}, "recorded_at": {"type": "string"},
+                }, required=["action", "revision", "iteration_id", "recorded_at", "request"]),
+                schema_object(properties={
+                    "would_apply": {"type": "string"}, "track": {"enum": ["development", "maintenance"]},
+                    "expected_revision": revision,
+                }, required=["would_apply", "track", "expected_revision"]),
+            ]}), required_capability="applications.develop", side_effects="write",
             metadata={**metadata, "handler": "publisher_change_work_plan"},
         ),
         RootMcpToolContract(
@@ -580,11 +611,6 @@ def contracts() -> list[RootMcpToolContract]:
     from adaos.services.applications.release_contract import release_list_result_schema
     def response() -> dict[str, Any]:
         return deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
-
-    def result_response(result_schema: Mapping[str, Any]) -> dict[str, Any]:
-        envelope = response()
-        envelope["properties"]["result"] = dict(result_schema)
-        return envelope
 
     published = {
         "published_by": "plane:applications",
@@ -2746,7 +2772,7 @@ def contracts() -> list[RootMcpToolContract]:
             id="applications.review_development_reports",
             title="Review incoming Development Reports",
             surface=RootMcpSurface.OPERATIONS,
-            summary="Review selected reports for one publisher Application and return each decision receipt.",
+            summary="Review up to 50 reports. Retry the same decisions with the same key to recover committed receipts. Review a changed row before sending revised decisions with a new key.",
             input_schema=schema_object(
                 properties={
                     "application_id": {"type": "string", "minLength": 1},
@@ -2761,7 +2787,24 @@ def contracts() -> list[RootMcpToolContract]:
                     "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 180},
                 }, required=["application_id", "decisions", "idempotency_key"],
             ),
-            output_schema=response(),
+            output_schema=result_response({"oneOf": [
+                schema_object(properties={
+                    "batch_id": {"type": "string"}, "complete": {"type": "boolean"},
+                    "results": {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(properties={
+                        "ok": {"type": "boolean"}, "report_id": {"type": "string"},
+                        "status": {"enum": ["accepted", "declined", "duplicate"]}, "revision": {"type": "integer", "minimum": 1},
+                        "ticket_refs": {"type": "array", "items": {"type": "string"}, "description": "Publisher Dev Ticket IDs accepted for this report."},
+                        "code": {"const": "revision_conflict"}, "current_revision": {"type": "integer", "minimum": 1},
+                        "reason": {"type": "string"}, "status_delivery": schema_object(properties={
+                            "status": {"type": "string"}, "retryable": {"type": "boolean"}, "error_type": {"type": "string"},
+                        }, required=["status", "retryable"]),
+                    }, required=["ok", "report_id"])},
+                }, required=["batch_id", "complete", "results"]),
+                schema_object(properties={
+                    "would_review_reports": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "application_id": {"type": "string"},
+                }, required=["would_review_reports", "application_id"]),
+            ]}),
             required_capability="applications.publisher.triage",
             side_effects="write",
             metadata={**published, "handler": "applications_review_development_reports"},

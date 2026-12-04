@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from jsonschema import validate
 
 from adaos.domain.application import Application, ApplicationInstallation, ApplicationRelease
 from adaos.domain.artifact_release import ArtifactPackageRef, ArtifactSourceRef, ProjectRelease
@@ -141,7 +142,16 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path) -> None
     def review():
         return publisher.review_batch("app_recipes", decisions, actor="user:publisher", idempotency_key="selection-1")
 
+    stale = publisher.review_batch("app_recipes", [{**decisions[0], "expected_revision": intake["revision"] + 1}],
+                                   actor="user:publisher", idempotency_key="stale-selection")
+    assert stale["results"] == [{"ok": False, "report_id": report_id, "code": "revision_conflict",
+                                 "reason": "publisher intake revision conflict", "current_revision": intake["revision"]}]
+    assert not publisher.ticket_service.list_tickets()
     decision = review()
+    from adaos.services.root_mcp.applications_plane import contracts
+    schema = next(c.output_schema["properties"]["result"] for c in contracts() if c.id == "applications.review_development_reports")
+    validate(stale, schema)
+    validate(decision, schema)
     assert not decision["complete"]
     assert len(decision["results"][0]["ticket_refs"]) == 1
     assert not decision["results"][1]["ok"]
