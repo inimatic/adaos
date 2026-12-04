@@ -11056,9 +11056,11 @@ def test_governed_aprobation_trial_forwards_only_exact_bound_permission_decision
     assert observed["verification_evidence"] == verification_evidence
 
 
+@pytest.mark.parametrize("candidate_version", ["0.1.76", None])
 def test_existing_trial_uses_project_version_when_delivery_omits_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    candidate_version: str | None,
 ) -> None:
     service = _service(tmp_path)
     monkeypatch.setattr(
@@ -11087,7 +11089,7 @@ def test_existing_trial_uses_project_version_when_delivery_omits_it(
         projects,
         "get_candidate",
         lambda candidate_id: {
-            "candidate": {"candidate_id": candidate_id},
+            "candidate": {"candidate_id": candidate_id, "version": candidate_version},
             "trial_activation": {
                 "status": "active",
                 "runtime_binding": {
@@ -11112,7 +11114,7 @@ def test_existing_trial_uses_project_version_when_delivery_omits_it(
         record_update=False,
     )
 
-    assert receipt["trial"]["version"] == "0.11.4"
+    assert receipt["trial"]["version"] == (candidate_version or "0.11.4")
 
 
 def test_existing_trial_reconciles_missing_derived_workspace(
@@ -12516,6 +12518,34 @@ def test_completed_trial_reconciliation_recovers_missing_trial_receipt(
     assert service._reconcile_completed_workflow(conflicting) is None
     assert len(trial_calls) == 1
 
+    # A transport failure after placement used to erase the local Forge receipt.
+    # The canonical workflow still records both the component and the composed release.
+    readiness = session["completion_readiness"]
+    readiness["vcs_checkpoints"] = []
+    assert service._reconcile_completed_workflow(session) is None
+    workflow["change"]["member_change_ids"] = [session["change_id"]]
+    workflow["history"] = [
+        {"action": "checkpoint_recorded", "metadata": {
+            "confirmed": True, "change_id": session["change_id"], "task_id": "task.1",
+            "checkpoint_ref": "skill:subscription_status_skill", "version": "0.1.1",
+            "source_revision": "commit.1", "package_digest": "sha256:" + "1" * 64}},
+        {"action": "candidate_prepared", "metadata": {
+            "confirmed": True, "originating_change_id": "change.workflow", "candidate_id": candidate_id,
+            "release_digest": workflow["delivery"]["release_digest"], "package_digest": candidate_digest}},
+    ]
+    repaired = service._reconcile_completed_workflow(session)
+    assert repaired["status"] == "completed"
+    restored, = repaired["completion_readiness"]["vcs_checkpoints"]
+    assert (restored["source_revision"], restored["package_digest"]) == ("commit.1", "sha256:" + "1" * 64)
+    for row, key in [(0, "change_id"), (0, "task_id"), (0, "checkpoint_ref"),
+                     (1, "originating_change_id"), (1, "candidate_id"), (1, "release_digest"), (1, "package_digest")]:
+        metadata = workflow["history"][row]["metadata"]
+        original = metadata[key]
+        metadata[key] = "unrelated"
+        assert service._reconcile_completed_workflow(session) is None
+        metadata[key] = original
+    assert len(trial_calls) == 2
+
 
 def test_completed_automation_synchronizes_linked_dev_ticket_without_status_recursion(
     tmp_path: Path,
@@ -13245,11 +13275,15 @@ def test_finalize_records_reconciliation_failure_as_durable_gate_failure(
             "current_task_id": "task.1",
             "change_id": "change-1",
             "status": "commit_ready",
+            "completion_readiness": {"task_id": "task.1", "vcs_checkpoints": [
+                {"ok": True, "source_revision": "confirmed-source"}]},
         }
     )
 
     assert saved[-1]["status"] == "failed"
     assert saved[-1]["last_failure"]["stage"] == "live_readiness"
+    assert saved[-1]["completion_readiness"]["vcs_checkpoints"] == [
+        {"ok": True, "source_revision": "confirmed-source"}]
     assert "Final Verification evidence" in saved[-1]["last_failure"]["message"]
     assert transitions == ["automation_failed"]
 

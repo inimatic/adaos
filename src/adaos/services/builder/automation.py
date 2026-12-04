@@ -13239,6 +13239,33 @@ class BuilderAutomationService:
                     self.event_sink(finalizing_projection)
                 self._finalize_completed_session(session)
 
+    @staticmethod
+    def _trial_checkpoint_from_history(
+        workflow: Mapping[str, Any], *, object_type: str, object_id: str, task_id: str, change_id: str,
+    ) -> dict[str, Any] | None:
+        """Recover the component receipt that preceded this particular admitted Trial."""
+        change = workflow.get("change") or {}
+        delivery = workflow["delivery"]
+        if change_id not in [change.get("change_id"), *(change.get("member_change_ids") or [])]:
+            return None
+        events = [row for row in workflow.get("history") or [] if isinstance(row, Mapping)
+                  and row.get("action") in {"checkpoint_recorded", "candidate_prepared"}]
+        if len(events) < 2 or [row["action"] for row in events[-2:]] != ["checkpoint_recorded", "candidate_prepared"]:
+            return None
+        checkpoint = events[-2].get("metadata") or {}
+        prepared = events[-1].get("metadata") or {}
+        if (prepared.get("confirmed") is not True or prepared.get("originating_change_id") != change.get("change_id")
+                or not all(delivery.get(key) and prepared.get(key) == delivery[key]
+                           for key in ("candidate_id", "release_digest", "package_digest"))):
+            return None
+        if (checkpoint.get("confirmed") is not True or checkpoint.get("task_id") != task_id
+                or checkpoint.get("change_id") != change_id or checkpoint.get("checkpoint_ref") != f"{object_type}:{object_id}"
+                or not checkpoint.get("package_digest") or not checkpoint.get("source_revision")):
+            return None
+        return {"ok": True, "kind": object_type, "name": object_id, "version": checkpoint.get("version"),
+                "commit": checkpoint["source_revision"], "source_revision": checkpoint["source_revision"],
+                "package_digest": checkpoint["package_digest"], "reconciled_from": "canonical_builder_history"}
+
     def _reconcile_completed_workflow(
         self,
         session: Mapping[str, Any],
@@ -13308,6 +13335,13 @@ class BuilderAutomationService:
             and str(automation.get("head_task_id") or "").strip() == task_id
         )
         delivery_status = str(delivery.get("status") or "").strip()
+        if (not confirmed_checkpoints and automation_matches and delivery_status == "trial"
+                and readiness.get("task_id") == task_id):
+            recovered = self._trial_checkpoint_from_history(
+                workflow, object_type=object_type, object_id=object_id, task_id=task_id, change_id=change_id,
+            )
+            if recovered:
+                confirmed_checkpoints = checkpoints = [recovered]
         primary = next((item for item in confirmed_checkpoints
             if str(item.get("kind") or "").strip().lower().rstrip("s") == object_type
             and str(item.get("name") or "").strip() == object_id), None)
@@ -13441,6 +13475,8 @@ class BuilderAutomationService:
                 "ok": True,
                 "task_id": task_id,
                 "iteration": int(current.get("iteration") or 0),
+                "stage": "completed",
+                "stage_message": "Verified the committed Builder workflow and its delivery receipt",
                 "vcs_checkpoints": checkpoints,
                 "completed_at": completed_at,
                 "workflow_reconciliation": {
@@ -14531,6 +14567,12 @@ class BuilderAutomationService:
             snapshot_project_ref = ""
         try:
             if reconciliation_error is not None:
+                previous = current.get("completion_readiness") or {}
+                if previous.get("task_id") == readiness["task_id"]:
+                    for key in ("vcs_checkpoints", "project_composition_checkpoint", "workflow_checkpoint",
+                                "acceptance", "browser_feedback", "aprobation"):
+                        if key in previous:
+                            readiness[key] = copy.deepcopy(previous[key])
                 raise reconciliation_error
             if object_type == "scenario" and object_id:
                 from adaos.services.builder.workbench import BuilderWorkbenchService
@@ -16292,8 +16334,9 @@ class BuilderAutomationService:
                 ).strip()
                 or None,
                 "version": str(
-                    delivery.get("version")
+                    candidate.get("version")
                     or release.get("version")
+                    or delivery.get("version")
                     or self._project_version(object_type, object_id)
                     or ""
                 ).strip()

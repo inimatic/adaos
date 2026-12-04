@@ -849,8 +849,11 @@ def refresh_placement(webspace_id: str) -> dict[str, Any]:
     base = resolve_control_base_url(prefer_local=True)
     with requests.Session() as session:
         session.trust_env = False
-        response = session.post(f"{base.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}/refresh",
-            headers={"X-AdaOS-Token": resolve_control_token(base_url=base)}, timeout=30)
+        try:
+            response = session.post(f"{base.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}/refresh",
+                headers={"X-AdaOS-Token": resolve_control_token(base_url=base)}, timeout=30)
+        except requests.Timeout:
+            return {"ok": False, "error": "webspace_rebuild_timeout", "materialization": {"ready": False}}
         response.raise_for_status()
         result = response.json()
         # Builder records the owner's reason and request ID and reconciles
