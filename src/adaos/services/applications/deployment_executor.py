@@ -663,6 +663,7 @@ class ApplicationDeploymentExecutor:
         *,
         plan: Mapping[str, Any],
         admission: Mapping[str, Any],
+        reconcile: bool = False,
     ) -> Mapping[str, Any] | None:
         application_id = str(plan.get("application_id") or "").strip()
         if self.workspace_root is None:
@@ -678,11 +679,13 @@ class ApplicationDeploymentExecutor:
         release_plan = self.runtime.releases.get_release(
             project_id, release_digest
         )
-        activation = NativeApplicationCBSActivationService(
+        service = NativeApplicationCBSActivationService(
             state_dir=self.state_dir,
             workspace_root=self.workspace_root,
             package_store=self.package_store,
-        ).activate(
+        )
+        apply = service.reconcile if reconcile else service.activate
+        activation = apply(
             admission=admission,
             release_plan=release_plan,
             application_id=application_id,
@@ -775,6 +778,7 @@ class ApplicationDeploymentExecutor:
                 "idempotency_key": idempotency_key,
             },
             admission=admission,
+            reconcile=True,
         )
         return {
             "status": "current" if before.get("current") is True else "reconciled",
