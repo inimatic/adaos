@@ -19,6 +19,7 @@
     },
     "expected_scenario_id": { "type": "string", "minLength": 1, "maxLength": 128 },
     "expected_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "expected_ui_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "preview_stage": {
       "enum": ["prototype", "automation", "trial", "publication"]
     },
@@ -28,6 +29,13 @@
     "try_local_hub": { "type": "boolean" }
   },
   "allOf": [
+    {
+      "if": { "required": ["expected_ui_digest"] },
+      "then": {
+        "required": ["expected_scenario_id", "expected_revision", "preview_stage"],
+        "properties": { "intent": { "const": "webspace.open" }, "preview_stage": { "enum": ["prototype", "automation"] } }
+      }
+    },
     {
       "if": { "properties": { "intent": { "const": "connect.register" } } },
       "then": { "required": ["user_code"] }

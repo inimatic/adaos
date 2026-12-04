@@ -792,6 +792,17 @@ def get_workbench_binding(
     return {"ok": True, "binding": service.get_workspace_binding(webspace_id)}
 
 
+@router.get("/workbench/review-preview")
+def get_review_preview(
+    source_webspace_id: str, operation_id: str,
+    service: BuilderWorkbenchService = Depends(_get_workbench_service),
+) -> dict[str, Any]:
+    try:
+        return {"ok": True, **service.review_preview_destination(source_webspace_id, operation_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={"code": "review_preview_unavailable", "message": str(exc)}) from exc
+
+
 @router.get("/workbench/context-inspector")
 def get_workbench_context_inspector(
     webspace_id: str | None = None,
