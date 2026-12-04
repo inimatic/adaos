@@ -5229,6 +5229,13 @@ class RouterService:
                 trace_id = str(action_meta.get("turn_trace_id") or "")
                 source_id = str(action_meta.get("source_message_id") or "")
                 source = await asyncio.to_thread(conversation_store.get_message, source_id)
+                if source is None:
+                    # The optimistic user turn can still be writing to the ledger.
+                    # Wait behind that append on this desktop before addressing the reply.
+                    append_lock = self._voice_chat_append_locks.get(_voice_chat_persist_key(webspace_id, target_node_id))
+                    if append_lock is not None:
+                        async with append_lock:
+                            source = await asyncio.to_thread(conversation_store.get_message, source_id)
                 if not source or source.get("from") != "user" or source.get("webspace_id") != webspace_id:
                     return
                 message_id = f"m.builder.accepted.{hashlib.sha256(source_id.encode()).hexdigest()}"
