@@ -5283,6 +5283,41 @@ def test_surgical_repair_preloads_quoted_json_literals_when_refs_are_semantic(
     assert "Locate one exact target ID" not in prompt
 
 
+def test_file_repair_preloads_named_definitions_across_the_admitted_files(tmp_path, monkeypatch):
+    from adaos.services import skill_factory_worker as factory
+
+    worker = tmp_path / "worker.py"
+    worker.write_text("def _run_job():\n" + "    pass\n" * 150
+                      + "\ndef test_copy():\n    pass\n", encoding="utf-8")
+    (tmp_path / "repository.py").write_text("class Library:\n    async def claim_job(self):\n        pass\n",
+                                            encoding="utf-8")
+    (tmp_path / "README.md").write_text("Python code uses .py and copies data from YAML.", encoding="utf-8")
+    (tmp_path / "excluded.py").write_text("def _checkpoint():\n    pass\n", encoding="utf-8")
+    files = ["worker.py", "README.md", "repository.py"]
+    hints = {"target_files": files, "target_refs": [f"file:{path}" for path in files],
+             "acceptance_checks": ["Resume worker._run_job and Library.claim_job after _checkpoint."]}
+    monkeypatch.setattr(factory, "BOUNDED_REPAIR_TARGET_CONTEXT_BYTES", 520)
+    result = factory._bounded_repair_target_context(tmp_path, hints)
+    assert [(s["file"], s["symbol"]) for s in result["source_slices"]] == [
+        ("worker.py", "_run_job"), ("repository.py", "claim_job")]
+    assert all(s["line_end"] - s["line_start"] < 8 for s in result["source_slices"])
+    assert result["bytes"] <= 520
+    assert result["coverage"]["covered_files"] == ["repository.py", "worker.py"]
+    assert not result["coverage"]["complete"]
+    assert factory._brief_literal_anchors("Use the existing 'visible result' heading.") == ["visible result"]
+
+
+def test_qualified_repair_resolves_exact_sdk_methods_from_acceptance():
+    bundle = worker_module._implementation_sdk_contract_bundle()
+    signatures = worker_module._named_sdk_signatures(bundle, [
+        "Arm continuations.defer_current before effects, then continuations.complete.",
+        "Use adaos.sdk.continuations.get(key).next_action. Ignore thirdparty.continuations.get and continuations.unknown.",
+        "Replay continuations.complete once.",
+    ])
+    assert [s.split("(", 1)[0] for s in signatures] == [
+        "adaos.sdk.continuations.defer_current", "adaos.sdk.continuations.complete", "adaos.sdk.continuations.get"]
+
+
 def test_bounded_repair_preloads_python_symbol_and_local_helper(
     tmp_path: Path,
 ) -> None:
