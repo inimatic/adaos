@@ -90,15 +90,17 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             surface=RootMcpSurface.DEVELOPMENT,
             summary="Inspect one explicit source or test file range from a publisher's confirmed whole-Project release.",
             input_schema=schema_object(properties={
-                **application_id, "release_digest": release_digest, "path": {"type": "string", "minLength": 1, "maxLength": 400},
+                **application_id, "release_digest": release_digest,
+                "component_ref": {"type": "string", "pattern": "^(project|skill|scenario):[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+                "entry_name": {"type": "string", "minLength": 1, "maxLength": 400},
                 "start_line": {"type": "integer", "minimum": 1}, "line_count": {"type": "integer", "minimum": 1, "maximum": 40}
-            }, required=["application_id", "release_digest", "path", "start_line", "line_count"]),
+            }, required=["application_id", "release_digest", "component_ref", "entry_name", "start_line", "line_count"]),
             output_schema=result_response(schema_object(properties={
                 "schema": {"const": "adaos.builder.edition_source_excerpt.v1"}, **application_id, "release_digest": release_digest,
                 "source_ref": {"type": "object"}, "snapshot_digest": release_digest, "file_digest": release_digest,
-                "path": {"type": "string"}, "start_line": revision, "end_line": revision, "total_lines": revision,
+                "component_ref": {"type": "string"}, "entry_name": {"type": "string"}, "start_line": revision, "end_line": revision, "total_lines": revision,
                 "text": {"type": "string", "maxLength": 8192}
-            }, required=["schema", "application_id", "release_digest", "source_ref", "snapshot_digest", "path", "start_line",
+            }, required=["schema", "application_id", "release_digest", "source_ref", "snapshot_digest", "component_ref", "entry_name", "start_line",
                          "file_digest", "end_line", "total_lines", "text"])),
             required_capability="applications.develop", metadata={**metadata, "handler": "publisher_read_edition_source",
                 "prerequisite_reads": ["applications.development.compare_editions"]},

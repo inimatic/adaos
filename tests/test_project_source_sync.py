@@ -317,8 +317,11 @@ def test_wrong_remote_tree_is_not_a_confirmation(source):
 def test_edition_source_read_keeps_remote_identity_and_returns_only_requested_lines(source, monkeypatch):
     from adaos.services.builder import edition_evidence
     workspace, remote, service = source
-    path = 'skills/worker/tests/test_worker.py'
+    entry = 'tests/test_worker.py'
+    path = 'skills/worker/' + entry
     (workspace / path).write_bytes(b'def test_retained():\n    assert True\n')
+    (workspace / "skills/worker/tests/snapshot.bin").write_bytes(b"\x00\xff")
+    (workspace / "skills/worker/tests/long.txt").write_text("a" * 8193, encoding="utf-8")
     sync = service()
     custody = sync.checkpoint('demo', 'change_one', operation_id='edition-one')['confirmed']
     (workspace / path).write_text('raise RuntimeError("later DEV")', encoding='utf-8')
@@ -329,22 +332,31 @@ def test_edition_source_read_keeps_remote_identity_and_returns_only_requested_li
     monkeypatch.setattr(edition_evidence, '_retained_edition', lambda *_: (SimpleNamespace(project_release=project), candidate))
     digest = sha256_digest(b'release')
     app = SimpleNamespace(application_id='demo')
-    def read(name, start=1, count=1):
-        return edition_evidence.read_edition_source(None, app, digest, name, start, count, sync=sync)
-    sample = read(path, 2)
+    def read(name, start=1, count=1, component="skill:worker"):
+        return edition_evidence.read_edition_source(None, app, digest, component, name, start, count, sync=sync)
+    sample = read(entry, 2)
+    assert (sample["component_ref"], sample["entry_name"]) == ("skill:worker", entry)
     assert sample['text'] == '    assert True' and sample['end_line'] == sample['total_lines'] == 2
     assert sample['file_digest'] == sha256_digest(b'def test_retained():\n    assert True\n')
     assert sample['snapshot_digest'] == custody['snapshot_digest']
-    for outside in ('../other', 'skills/worker/../../other', 'skills/worker/.env', 'skills/other/source.py'):
+    for outside in ('../other', 'tests/../../other', '.env', '/tmp/worker', 'c:/worker', 'missing.py'):
         with pytest.raises(ValueError):
             read(outside)
+    with pytest.raises(ValueError, match="absent"):
+        read(entry, component="skill:other")
+    with pytest.raises(ValueError, match="UTF-8"):
+        read("tests/snapshot.bin")
+    with pytest.raises(ValueError, match="8192"):
+        read("tests/long.txt")
+    with pytest.raises(ValueError, match="2 lines"):
+        read(entry, 3)
     with pytest.raises(ValueError, match='up to 40'):
-        read(path, 1, 41)
+        read(entry, 1, 41)
     with pytest.raises(SourceSyncError, match='another change'):
         sync.read_confirmed_snapshot('demo', 'other_change', operation_id='edition-one')
     remote.receipts['edition-one']['tree'] = 'f' * 40
     with pytest.raises(SourceSyncError, match='proof differs'):
-        read(path)
+        read(entry)
 
 
 @pytest.mark.skipif(not os.getenv('ADAOS_SOURCE_SYNC_MODULE'), reason='requires explicitly built Root source module')

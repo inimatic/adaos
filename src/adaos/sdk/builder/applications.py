@@ -79,10 +79,11 @@ def compare_editions(application_id: str, left_release_digest: str, right_releas
     return development_tickets.compare_editions(application_id, left_release_digest, right_release_digest, check_ids)
 
 
-def read_edition_source(application_id: str, release_digest: str, path: str, start_line: int, line_count: int) -> dict[str, Any]:
+def read_edition_source(application_id: str, release_digest: str, component_ref: str, entry_name: str,
+                        start_line: int, line_count: int) -> dict[str, Any]:
     """Inspect one declared file range from a publisher's immutable Project release."""
     from adaos.sdk import development_tickets
-    return development_tickets.read_edition_source(application_id, release_digest, path, start_line, line_count)
+    return development_tickets.read_edition_source(application_id, release_digest, component_ref, entry_name, start_line, line_count)
 
 
 def change_work_plan(application_id: str, track: str, *, action: str, data: Mapping[str, Any],

@@ -574,14 +574,15 @@ class BuilderWorkPlans:
         app, _ = self._scope(application_id, "development")
         return compare_editions(self.applications, app, left_digest, right_digest, check_ids)
 
-    def read_edition_source(self, application_id: str, release_digest: str, path: str, start_line: int, line_count: int) -> dict:
+    def read_edition_source(self, application_id: str, release_digest: str, component_ref: str, entry_name: str,
+                            start_line: int, line_count: int) -> dict:
         from adaos.services.builder.edition_evidence import read_edition_source
         from adaos.services.agent_context import get_ctx
         from adaos.services.root.service import RootDeveloperService
 
         app, _ = self._scope(application_id, "development")
         sync = RootDeveloperService(ctx=get_ctx()).project_source_sync()
-        return read_edition_source(self.applications, app, release_digest, path, start_line, line_count, sync=sync)
+        return read_edition_source(self.applications, app, release_digest, component_ref, entry_name, start_line, line_count, sync=sync)
 
     def board(self, application_id: str) -> dict:
         tracks = {}
