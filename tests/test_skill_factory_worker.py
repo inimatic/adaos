@@ -12905,8 +12905,9 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert "do not try to recreate its canonicalization" in prompt
 
 
+@pytest.mark.parametrize("continuation", [False, True])
 def test_worker_binds_new_external_mcp_contract_named_by_approved_brief(
-    tmp_path: Path,
+    tmp_path: Path, continuation: bool,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     project_id = "applications"
@@ -12951,16 +12952,28 @@ def test_worker_binds_new_external_mcp_contract_named_by_approved_brief(
         dev_scenarios_root=tmp_path / "dev" / "scenarios",
     )
 
+    if continuation:
+        assignment["realize_request"]["artifacts"].update(
+            base_implementation_brief="Review reports with applications.review_development_reports "
+                                      "and add accepted tickets using applications.development.change_work_plan.",
+            implementation_brief="Continue the approved work after the SDK update.",
+        )
     worker._build_packet(assignment, workspace, tmp_path / "input")
 
     contracts = json.loads(
         (tmp_path / "input" / "external-mcp-contracts.json").read_text(encoding="utf-8")
     )
     assert contracts["unresolved_tool_ids"] == []
-    assert [item["id"] for item in contracts["contracts"]] == [
-        "applications.set_home_pin"
-    ]
-    assert contracts["contracts"][0]["binding_usage"] == ["brief_reference"]
+    bindings = {row["id"]: row["binding_usage"] for row in contracts["contracts"]}
+    if continuation:
+        assert bindings == {
+            "applications.review_development_reports": ["brief_reference"],
+            "applications.development.change_work_plan": ["brief_reference"],
+            "applications.list_development_report_intakes": ["prerequisite_read"],
+            "applications.development.work_plan": ["prerequisite_read"],
+        }
+    else:
+        assert bindings == {"applications.set_home_pin": ["brief_reference"]}
 
 
 def test_external_mcp_contracts_keep_operational_editions_and_continuation_interfaces(tmp_path):

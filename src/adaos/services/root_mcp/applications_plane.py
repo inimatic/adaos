@@ -129,7 +129,8 @@ def _builder_contracts() -> list[RootMcpToolContract]:
                     "expected_revision": revision,
                 }, required=["would_apply", "track", "expected_revision"]),
             ]}), required_capability="applications.develop", side_effects="write",
-            metadata={**metadata, "handler": "publisher_change_work_plan"},
+            metadata={**metadata, "handler": "publisher_change_work_plan",
+                      "prerequisite_reads": ["applications.development.work_plan"]},
         ),
         RootMcpToolContract(
             id="applications.development.list_operations",
@@ -2826,7 +2827,8 @@ def contracts() -> list[RootMcpToolContract]:
             ]}),
             required_capability="applications.publisher.triage",
             side_effects="write",
-            metadata={**published, "handler": "applications_review_development_reports"},
+            metadata={**published, "handler": "applications_review_development_reports",
+                      "prerequisite_reads": ["applications.list_development_report_intakes"]},
         ),
         RootMcpToolContract(
             id="applications.set_development_report_status",
