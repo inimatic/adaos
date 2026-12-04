@@ -2574,6 +2574,10 @@ def _persisted_descriptor_working_set_evidence(
     }
 
 
+class _MissingTaskTargetRead(ValueError):
+    """The event trace contains no successful read of the admitted target."""
+
+
 def _codex_jsonl_root_mcp_evidence(
     path: Path,
     *,
@@ -2642,7 +2646,9 @@ def _codex_jsonl_root_mcp_evidence(
                 if isinstance(result.get("structuredContent"), Mapping)
                 else {}
             )
-            result_target = str(structured.get("target_id") or "").strip()
+            target = structured.get("target")
+            target = target if tool == "get_managed_target" and isinstance(target, Mapping) else structured
+            result_target = str(target.get("target_id") or "").strip()
             if bound_target_id and (
                 (argument_target and argument_target != bound_target_id)
                 or (result_target and result_target != bound_target_id)
@@ -2668,7 +2674,7 @@ def _codex_jsonl_root_mcp_evidence(
                 "bound_target_id": bound_target_id or None,
                 "argument_target_id": argument_target or None,
                 "result_target_id": result_target or None,
-                "result_state": str(structured.get("state") or "").strip() or None,
+                "result_state": str(target.get("state") or "").strip() or None,
                 "result_digest": result_digest,
                 "trace_path": str(path),
                 "recorded_at": _now_iso(),
@@ -2676,10 +2682,19 @@ def _codex_jsonl_root_mcp_evidence(
     except OSError as exc:
         raise ValueError("Root MCP evidence trace could not be read") from exc
     allowed_label = ", ".join(sorted(allowed_tools)) or "an admitted tool"
-    raise ValueError(
+    raise _MissingTaskTargetRead(
         "repair requires successful Root MCP evidence for "
         f"{expected_server}:{allowed_label} on {bound_target_id or 'the admitted target'}"
     )
+
+
+def _root_mcp_evidence_after_model(
+    path: Path, *, assignment: Mapping[str, Any], root_mcp: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    try:
+        return _codex_jsonl_root_mcp_evidence(path, assignment=assignment, root_mcp=root_mcp)
+    except _MissingTaskTargetRead:
+        return _task_mcp_validation_evidence(assignment=assignment, root_mcp=root_mcp)
 
 
 def _task_mcp_validation_evidence(
@@ -2687,7 +2702,7 @@ def _task_mcp_validation_evidence(
     assignment: Mapping[str, Any],
     root_mcp: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Run one bounded worker-owned Root MCP read for validation-only continuations."""
+    """Collect a bounded read receipt using the current task's Root authority."""
 
     if not _root_mcp_required(assignment):
         return None
@@ -2717,9 +2732,10 @@ def _task_mcp_validation_evidence(
     candidates: list[tuple[str, dict[str, Any]]] = []
     if bound_target_id:
         candidates.append(("get_managed_target", {"target_id": bound_target_id}))
-    if "run_staging_validation" in scopes:
-        candidates.append(("list_managed_targets", {}))
-    candidates.append(("foundation", {}))
+    else:
+        if "run_staging_validation" in scopes:
+            candidates.append(("list_managed_targets", {}))
+        candidates.append(("foundation", {}))
     selected = next(
         (
             (tool, arguments)
@@ -2769,6 +2785,11 @@ def _task_mcp_validation_evidence(
         raise ValueError(
             f"task-scoped Root MCP validation returned no structured result for {tool}"
         )
+    target = structured.get("target")
+    target = target if tool == "get_managed_target" and isinstance(target, Mapping) else structured
+    result_target = str(target.get("target_id") or "").strip()
+    if bound_target_id and result_target != bound_target_id:
+        raise ValueError("task-scoped Root MCP validation did not confirm the admitted target")
     result_digest = (
         "sha256:"
         + hashlib.sha256(
@@ -2790,8 +2811,8 @@ def _task_mcp_validation_evidence(
         "lease_id": str(profile.get("lease_id") or "").strip() or None,
         "bound_target_id": bound_target_id or None,
         "argument_target_id": str(arguments.get("target_id") or "").strip() or None,
-        "result_target_id": str(structured.get("target_id") or "").strip() or None,
-        "result_state": str(structured.get("state") or "").strip() or None,
+        "result_target_id": result_target or None,
+        "result_state": str(target.get("state") or "").strip() or None,
         "result_digest": result_digest,
         "recorded_at": _now_iso(),
     }
@@ -6734,26 +6755,36 @@ def requalified_feedback_message(
 def recovered_terminal_outcome_message(
     run_root: Path, failure: Mapping[str, Any]
 ) -> str | None:
-    """Requalify a completed typed outcome after a transport-level CLI exit.
-
-    The Codex process can exit nonzero after persisting ``turn.completed`` and
-    its schema-validated final response (for example, when a later WebSocket
-    reconnect receives 403). The completed source still requires every trusted
-    worker validation gate; this helper only prevents another model call.
-    """
-
-    if (
-        str(failure.get("stage") or "").strip() != "model_execution"
-        or str(failure.get("failure_class") or "").strip() != "platform_failure"
-        or "Codex exited with code" not in str(failure.get("message") or "")
-    ):
+    """Recover completed model output for trusted revalidation after a CLI or Root read failure."""
+    stage = failure.get("stage")
+    kind = failure.get("failure_class")
+    error = str(failure.get("message") or "")
+    cli_exit = (
+        stage == "model_execution" and kind == "platform_failure" and "Codex exited with code" in error
+    )
+    # Older workers reported a missing target read under model_execution.
+    root_read = kind == "external_failure" and (
+        stage == "root_mcp_validation"
+        or (
+            stage == "model_execution"
+            and error.startswith("ValueError: repair requires successful Root MCP evidence for ")
+        )
+    )
+    if not (cli_exit or root_read):
         return None
     events_path = run_root / "output" / "codex-live.jsonl"
     try:
         events = events_path.read_text(encoding="utf-8", errors="replace")
         if not _codex_events_completed(events):
             return None
-        message = _retained_codex_report(run_root)
+        if root_read:
+            raw = _retained_codex_final_message(run_root)
+            value = json.loads(raw)
+            if not isinstance(value, Mapping) or value.get("status") != "completed":
+                return None
+            message = outcome_message(raw)
+        else:
+            message = _retained_codex_report(run_root)
         items = parse_development_feedback(message)
         if any(item.get("blocking") for item in items) or parse_development_escalations(
             message
@@ -8479,10 +8510,9 @@ class LocalSkillFactoryWorker:
                         f"{_codex_failure_detail(codex_result)}"
                     )
                 if root_mcp_evidence is None:
-                    root_mcp_evidence = _codex_jsonl_root_mcp_evidence(
-                        output_dir / "codex-live.jsonl",
-                        assignment=assignment,
-                        root_mcp=root_mcp,
+                    failure_stage = "root_mcp_validation"
+                    root_mcp_evidence = _root_mcp_evidence_after_model(
+                        output_dir / "codex-live.jsonl", assignment=assignment, root_mcp=root_mcp
                     )
 
             candidate_checkpoint_ready = True
@@ -10638,8 +10668,8 @@ class LocalSkillFactoryWorker:
             "changed_paths": restored_paths,
             "root_mcp_evidence": root_mcp_evidence,
             **(
-                {"requalified_feedback_message": feedback_message}
-                if feedback_message
+                {"requalified_feedback_message": feedback_message or recovered_terminal_message}
+                if feedback_message or recovered_terminal_message
                 else {}
             ),
             **(
