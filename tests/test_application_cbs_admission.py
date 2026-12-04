@@ -564,6 +564,40 @@ def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_rele
     assert executor.package_store.verify(missing.digest).ref == missing
 
 
+def test_auto_reconciliation_after_prewrite_failure_preserves_a_later_workspace(tmp_path):
+    from adaos.services.artifact_pipeline.activation import ActivationError, WorkspaceActivationManager
+
+    plan, store = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    comp = _compilation()
+    comp["application_ref"] = "application:mail_client"
+    comp["compilation_digest"] = canonical_payload_digest({k:v for k,v in comp.items() if k != "compilation_digest"})
+    admitted = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref="application:mail_client", compilation=comp, release_plan=plan, package_store=store,
+        workspace_ref="workspace:home", evidence_context={"application_id":"mail_client"})
+    manager = WorkspaceActivationManager(workspace_root=workspace, state_root=state, package_store=store)
+    key = "test-workspace-reconcile"
+    def interrupt(phase):
+        if phase == "verify":
+            raise ActivationError("provider temporarily missing")
+    with pytest.raises(ActivationError, match="provider temporarily missing"):
+        manager.activate(plan, idempotency_key="native-cbs:"+key, slot_id="mail_client", phase_hook=interrupt)
+    failed_id = manager.operation_id("native-cbs:"+key)
+    assert manager.failed_before_proposed_lock(manager._read_operation(failed_id))
+    other = _scenario_named(tmp_path / "separate", "notes")
+    store.put(other.archive_bytes, expected_digest=other.ref.digest)
+    notes = build_project_release(project_id="notes",version="1.0.0",source_ref=_source("projects/notes/"),
+                                  components=(other.ref,),catalog=PackageCatalog())
+    later = manager.activate(notes, idempotency_key="independent", slot_id="notes", permission_decision=True,
+                             reload_runtime=lambda _lock: True, health_check=lambda _lock: True).workspace_lock
+    result = NativeApplicationCBSActivationService(state, workspace, store, activation_manager=manager).reconcile(
+        admission=admitted,release_plan=plan,application_id="mail_client",idempotency_key=key,actor_ref="system:applications")
+    receipt = manager._read_operation(failed_id)["recovery_receipt"]
+    assert receipt["status"] == "verified_no_workspace_mutation"
+    assert receipt["observed_lock_digest"] == later.to_dict()["lock_digest"]
+    assert {s.project_id for s in result.activation.workspace_lock.slots} == {"mail_client", "notes"}
+
+
 def test_auto_reconciliation_survives_another_workspace_generation_and_retains_unknown_work(tmp_path):
     from adaos.services.artifact_pipeline.activation import ActivationReplayBlocked
 

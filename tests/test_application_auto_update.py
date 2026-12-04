@@ -618,6 +618,22 @@ def test_automatic_update_repairs_missing_native_cbs_workspace_authority(
     )
 
 
+def test_auto_update_keeps_exact_conflict_and_report_action_for_publisher_review(tmp_path):
+    from adaos.services.artifact_pipeline.activation import WorkspaceSlotPackageConflict
+    class ConflictService(_ApplicationService):
+        def plan_operation(self, *_args, **_kwargs):
+            slot = SimpleNamespace(project_id="notes", slot_id="notes")
+            active = SimpleNamespace(key="skill:provider", version="1.0.0", digest="sha256:"+"a"*64)
+            proposed = SimpleNamespace(key=active.key, version="2.0.0", digest="sha256:"+"b"*64)
+            raise WorkspaceSlotPackageConflict(slot, active, proposed)
+    result = ApplicationAutoUpdateService(tmp_path, ConflictService(_plan())).run(subnet_ref="subnet:test", trigger="registry_sync")
+    outcome = result["outcomes"][0]
+    assert result["review_required_count"] == 1 and result["failed_count"] == 0
+    assert outcome["status"] == "review_required" and outcome["blockers"] == ["component_conflicts"]
+    assert outcome["conflict"]["project_id"] == "notes" and outcome["conflict"]["active_version"] == "1.0.0"
+    assert outcome["next_action"] == "applications.submit_development_report"
+
+
 def test_automatic_update_does_not_replace_active_beta_runtime(tmp_path) -> None:
     class BetaService(_ApplicationService):
         def list_models(self, **_kwargs):
