@@ -2600,6 +2600,10 @@ class DevelopmentTicketService:
     state_dir: Path | None = None
 
     @property
+    def application_store(self) -> ApplicationStore:
+        return ApplicationStore(self.state_dir or current_authority_state_dir())
+
+    @property
     def root(self) -> Path:
         path = Path(self.state_dir or current_authority_state_dir()) / "development_tickets"
         path.mkdir(parents=True, exist_ok=True)
@@ -4431,7 +4435,7 @@ class DevelopmentTicketService:
         return self.planning_scope_for_ticket(ticket, resolve_target=resolve_target)
 
     def planning_scope_for_ticket(self, ticket: Mapping[str, Any], *, resolve_target: bool = True) -> dict[str, Any]:
-        identity = _project_identity_from_ticket(ticket, applications=ApplicationStore(self.state_dir))
+        identity = _project_identity_from_ticket(ticket, applications=self.application_store)
         hints = _autonomous_repair_qualification(ticket)
         return {
             "ticket_id": ticket["ticket_id"], "project_id": identity.get("project_id"),
@@ -4442,7 +4446,7 @@ class DevelopmentTicketService:
 
     def bind_support_iteration(self, project_id: str, iteration: Mapping[str, Any]) -> None:
         """An approved maintenance case needs independent evidence on both release tracks."""
-        applications = ApplicationStore(self.state_dir)
+        applications = self.application_store
         with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._read()
             changed = False
@@ -4539,7 +4543,7 @@ class DevelopmentTicketService:
         if len(target_keys) != 1:
             raise ValueError("Builder package tickets must target one skill or scenario")
         target = targets[0]
-        project_identity = _project_identity_for_package(tickets, applications=ApplicationStore(self.state_dir))
+        project_identity = _project_identity_for_package(tickets, applications=self.application_store)
         qualification_candidates: dict[str, dict[str, Any]] = {}
         qualifications = [_autonomous_repair_qualification(ticket) for ticket in tickets]
         for ticket, qualification in zip(tickets, qualifications, strict=True):
@@ -4676,7 +4680,7 @@ class DevelopmentTicketService:
                 )
                 for ticket in tickets
             ]
-            project_identity = _project_identity_for_package(tickets, applications=ApplicationStore(self.state_dir))
+            project_identity = _project_identity_for_package(tickets, applications=self.application_store)
 
         target_files = list(
             dict.fromkeys(
@@ -4914,7 +4918,7 @@ class DevelopmentTicketService:
         if len({(item["object_type"], item["object_id"]) for item in targets}) != 1:
             raise ValueError("Builder package target changed since planning")
         target = targets[0]
-        project_identity = _project_identity_for_package(ticket_list, applications=ApplicationStore(self.state_dir))
+        project_identity = _project_identity_for_package(ticket_list, applications=self.application_store)
         development_source = development_source_options(_development_source_scope(ticket_list[0], target))
         materialization: dict[str, Any] | None = None
         if automation_service is None:
