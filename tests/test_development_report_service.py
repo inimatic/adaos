@@ -134,8 +134,17 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path) -> None
 
     guest.receive()
     assert guest.public_status(report_id)["status"] == "received"
-    accepted = publisher.accept(report_id, actor="user:publisher")
-    assert len(accepted["ticket_refs"]) == 1
+    decisions = [
+        {"report_id": report_id, "expected_revision": intake["revision"], "decision": "accept"},
+        {"report_id": "report.missing", "expected_revision": 1, "decision": "accept"},
+    ]
+    def review():
+        return publisher.review_batch("app_recipes", decisions, actor="user:publisher", idempotency_key="selection-1")
+
+    decision = review()
+    assert not decision["complete"]
+    assert len(decision["results"][0]["ticket_refs"]) == 1
+    assert not decision["results"][1]["ok"]
     ticket = publisher.ticket_service.list_tickets()[0]
     assert ticket["metadata"]["external_development_report"]["report_id"] == report_id
     assert "Bearer abcdefghijklmnopqrstuvwxyz" not in str(ticket)
@@ -146,6 +155,17 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path) -> None
         publisher.validate_release_addresses(
             "app_recipes", DIGEST_B, (report_id,)
         )
+    publisher.set_public_status(report_id, status="planned")
+    assert publisher.accept(report_id, actor="user:publisher")["duplicate"]
+    assert publisher.public_status(report_id)["status"] == "planned"
+    assert review() == decision
+    with pytest.raises(ValueError, match="different decisions"):
+        publisher.review_batch("app_recipes", decisions[:1], actor="user:publisher", idempotency_key="selection-1")
+    with pytest.raises(ValueError, match="reason code"):
+        publisher.set_public_status(report_id, status="deferred")
+    publisher.set_public_status(report_id, status="deferred", reason_code="iteration_changed")
+    guest.receive()
+    assert guest.public_status(report_id)["reason_code"] == "iteration_changed"
     publisher.set_public_status(report_id, status="planned")
     validation = publisher.validate_release_addresses(
         "app_recipes", DIGEST_B, (report_id,)
@@ -174,6 +194,12 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path) -> None
     publisher.receive()
     guest.receive()
     assert guest.public_status(report_id)["status"] == "verified"
+
+    verified = publisher.public_status(report_id)
+    assert review() == decision
+    assert publisher.accept(report_id, actor="user:publisher")["duplicate"]
+    assert publisher.public_status(report_id) == verified
+    assert len(publisher.ticket_service.list_tickets()) == 1
 
     guest.store.mutate(lambda state: state["events"].__setitem__(report_id, []))
     guest.request_resync(report_id, after_revision=0)

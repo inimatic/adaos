@@ -4095,6 +4095,14 @@ def accept_development_report(
     )
 
 
+def review_development_reports(
+    application_id: str, decisions: Sequence[Mapping[str, Any]], *, actor_ref: str,
+    subnet_ref: str, capability: str, idempotency_key: str,
+) -> dict[str, Any]:
+    _report_identity(actor_ref, subnet_ref, capability, idempotency_key, required_capability="applications.publisher.triage")
+    return get_development_report_service().review_batch(application_id, decisions, actor=actor_ref, idempotency_key=idempotency_key)
+
+
 def set_development_report_status(
     report_id: str,
     *,
@@ -5608,6 +5616,7 @@ def explain_plan(operation_id: str) -> dict[str, Any]:
 
 __all__ = [
     "accept_development_report",
+    "review_development_reports",
     "apply_operation",
     "apply_update_batch",
     "assess_updates",

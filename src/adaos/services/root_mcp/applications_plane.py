@@ -2713,6 +2713,30 @@ def contracts() -> list[RootMcpToolContract]:
             metadata={**published, "handler": "applications_accept_development_report"},
         ),
         RootMcpToolContract(
+            id="applications.review_development_reports",
+            title="Review incoming Development Reports",
+            surface=RootMcpSurface.OPERATIONS,
+            summary="Review selected reports for one publisher Application and return each decision receipt.",
+            input_schema=schema_object(
+                properties={
+                    "application_id": {"type": "string", "minLength": 1},
+                    "decisions": {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(
+                        properties={
+                            "report_id": {"type": "string", "minLength": 1},
+                            "expected_revision": {"type": "integer", "minimum": 1},
+                            "decision": {"enum": ["accept", "declined", "duplicate"]},
+                            "reason_code": {"type": ["string", "null"], "maxLength": 128},
+                        }, required=["report_id", "expected_revision", "decision"],
+                    )},
+                    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 180},
+                }, required=["application_id", "decisions", "idempotency_key"],
+            ),
+            output_schema=response(),
+            required_capability="applications.publisher.triage",
+            side_effects="write",
+            metadata={**published, "handler": "applications_review_development_reports"},
+        ),
+        RootMcpToolContract(
             id="applications.set_development_report_status",
             title="Set Development Report work status",
             surface=RootMcpSurface.OPERATIONS,
@@ -2720,7 +2744,7 @@ def contracts() -> list[RootMcpToolContract]:
             input_schema=schema_object(
                 properties={
                     "report_id": {"type": "string"},
-                    "status": {"enum": ["planned", "prerelease_available", "released"]},
+                    "status": {"enum": ["planned", "deferred", "prerelease_available", "released"]},
                     "reason_code": {"type": ["string", "null"]},
                     "release_digest": {
                         "type": ["string", "null"],
@@ -3937,6 +3961,15 @@ def _handle_accept_development_report(
     )
 
 
+def _handle_review_development_reports(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return {"would_review_reports": len(arguments["decisions"]), "application_id": arguments["application_id"]}
+    return _sdk().review_development_reports(
+        arguments["application_id"], arguments["decisions"],
+        **_mcp_mutation_context(arguments, "applications.publisher.triage"),
+    )
+
+
 def _handle_set_development_report_status(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
@@ -4764,6 +4797,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.sync_development_reports": _handle_sync_development_reports,
         "applications.triage_development_report": _handle_triage_development_report,
         "applications.accept_development_report": _handle_accept_development_report,
+        "applications.review_development_reports": _handle_review_development_reports,
         "applications.set_development_report_status": _handle_set_development_report_status,
         "applications.submit_development_report_appeal": _handle_submit_development_report_appeal,
         "applications.resolve_development_report_appeal": _handle_resolve_development_report_appeal,
