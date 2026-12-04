@@ -1696,14 +1696,8 @@ class WorkspaceActivationManager:
                 )
             )
             if unresolved_conflicts:
-                summary = "; ".join(
-                    f"{item['skill']} used by {', '.join(item['active_consumers'])}"
-                    for item in unresolved_conflicts
-                )
-                raise ActivationError(
-                    "activation would replace a shared active skill without "
-                    "contract-preserving rebinding evidence: " + summary
-                )
+                raise SharedSkillConflict(unresolved_conflicts,
+                    active_packages=current.components if current else (), candidate_packages=plan.packages)
             operation["shared_skill_rebindings"] = shared_rebinding_evidence
             self._write_operation(operation)
 
@@ -2259,6 +2253,12 @@ class WorkspaceActivationManager:
             and [event.get("phase") for event in events] == list(phases[:phases.index(phase) + 1])
         )
 
+    def failed_before_proposed_lock(self, operation: Mapping[str, Any]) -> bool:
+        """Only resolve/fetch/verify can fail before the desired Workspace exists."""
+        return (self._failed_before_workspace_mutation(operation)
+                and operation.get("phase") in {"resolve", "fetch", "verify"}
+                and all(key not in operation for key in ("desired_lock", "migration_execution", "migration_rollback", "runtime_rollback")))
+
     def _verify_already_rolled_back(self, operation, observed):
         """Retire a proven rollback or pre-write failure without reverting later releases."""
         previous_raw, desired_raw = operation.get('previous_lock'), operation.get('desired_lock')
@@ -2322,6 +2322,13 @@ class WorkspaceActivationManager:
             raise FileNotFoundError(f"activation operation not found: {operation_id}")
         if operation.get("status") == "completed":
             raise ActivationReplayBlocked("completed activation does not need recovery")
+        if self.failed_before_proposed_lock(operation):
+            operation.update(status="recovered", recovered_at=_now_iso(), recovery_receipt={
+                "status": "verified_no_workspace_mutation", "phase": operation["phase"],
+                "observed_lock_digest": self._lock_digest(self.load_lock()),
+            })
+            self._write_operation(operation)
+            return operation
         migration_state = operation.get("migration_execution")
         migration_status = (
             str(migration_state.get("status") or "").strip().lower()
