@@ -98,6 +98,9 @@ def _review_accepted_intake_in_draft(tmp_path: Path, monkeypatch, report_id: str
     monkeypatch.setattr("adaos.services.development_tickets.current_authority_state_dir", lambda: tmp_path / "publisher")
     owner_tickets = DevelopmentTicketService()
     assert owner_tickets.planning_scope(ticket_ids[0], resolve_target=False)["project_id"] == "recipes"
+    assert owner_tickets.bind_ticket_project_scope(ticket_ids[0], project_id="recipes")["ticket_id"] == ticket_ids[0]
+    with pytest.raises(ValueError, match="different Project"):
+        owner_tickets.bind_ticket_project_scope(ticket_ids[0], project_id="other-project")
     draft = plans.board("app_recipes")["tracks"]["development"]
     assert [card["ticket_id"] for card in draft["draft"]["cards"]] == ticket_ids
     assert draft["draft"]["cards"][0]["report_id"] == report_id
