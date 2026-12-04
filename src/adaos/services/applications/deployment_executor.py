@@ -683,6 +683,7 @@ class ApplicationDeploymentExecutor:
             state_dir=self.state_dir,
             workspace_root=self.workspace_root,
             package_store=self.package_store,
+            fetch_package=getattr(self.runtime.releases, "fetch_package", None),
         )
         apply = service.reconcile if reconcile else service.activate
         activation = apply(

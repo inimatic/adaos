@@ -535,6 +535,35 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         assert observed.authority_epoch == item["authority_epoch"]
 
 
+def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_release_transport(tmp_path):
+    plan, upstream = _release(tmp_path)
+    state = tmp_path / "state"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest({k: v for k, v in compilation.items() if k != "compilation_digest"})
+    NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref="application:mail_client", compilation=compilation, release_plan=plan, package_store=upstream,
+        workspace_ref="workspace:home", evidence_context={"application_id": "mail_client"})
+    missing = next(p for p in plan.packages if p.kind == "skill")
+    fetched = []
+    def fetch(package):
+        fetched.append(package)
+        return upstream.read(package.digest)
+    provider = SimpleNamespace(get_release=lambda project, digest: plan, fetch_package=fetch)
+    executor = ApplicationDeploymentExecutor(runtime=SimpleNamespace(releases=provider), state_dir=state,
+                                             workspace_root=tmp_path / "workspace")
+    for package in plan.packages:
+        if package != missing:
+            executor.package_store.put(upstream.read(package.digest), expected_digest=package.digest)
+    request = dict(application_id="mail_client", project_id="mail_client", release_digest=plan.release.release_digest,
+                   subnet_ref="subnet:publisher", actor_ref="system:applications",
+                   idempotency_key="test-admitted-release")
+    assert executor.reconcile_native_cbs_workspace(**request)["status"] == "reconciled"
+    assert executor.reconcile_native_cbs_workspace(**request)["status"] == "current"
+    assert fetched == [missing]
+    assert executor.package_store.verify(missing.digest).ref == missing
+
+
 def test_auto_reconciliation_survives_another_workspace_generation_and_retains_unknown_work(tmp_path):
     from adaos.services.artifact_pipeline.activation import ActivationReplayBlocked
 
