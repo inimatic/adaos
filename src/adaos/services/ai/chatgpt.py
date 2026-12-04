@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import httpx
 from cryptography.hazmat.primitives import hashes
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 AUTH = 'https://auth.openai.com'
@@ -80,9 +80,16 @@ class KeyringVault:
                 return None
             if self.path.stat().st_size > 256 * 1024:
                 raise AccountError('Сохранённая сессия повреждена. Подключите аккаунт повторно.')
-            return json.loads(Fernet(self._key()).decrypt(self.path.read_bytes()))
+            record = json.loads(Fernet(self._key()).decrypt(self.path.read_bytes()))
+            if not isinstance(record, dict):
+                raise AccountError('Сохранённая сессия повреждена. Подключите аккаунт повторно.')
+            return record
+        except AccountError:
+            raise
+        except (InvalidToken, ValueError) as exc:
+            raise AccountError('Не удалось прочитать сохранённую сессию. Подключите аккаунт ChatGPT повторно.') from exc
         except Exception as exc:
-            raise AccountError('Защищённое хранилище ОС недоступно.') from exc
+            raise AccountError('Защищённое хранилище ОС недоступно. Проверьте доступ службы AdaOS к хранилищу текущего пользователя и повторите проверку.') from exc
 
     def write(self, value):
         staged = self.path.with_name(self.path.name + '.' + secrets.token_hex(8) + '.new')
@@ -147,18 +154,19 @@ class ChatGPTAccount:
             self._http = value
 
     def status(self):
+        error = self.error
         try:
             credentials = self.vault.read() or {}
         except AccountError as exc:
             credentials = {}
-            self.error = str(exc)
+            error = str(exc)
         expired = (credentials.get('expires_at', 0) <= time.time() and not credentials.get('refresh_token')) or self.store.setting('account_reauth') == self._registration(credentials)
         enabled = bool(credentials.get('access_token') and PLAN_SCOPE in credentials.get('scope', '').split() and not expired)
         proof = self.store.setting('inference_verification', {})
         verified = bool(enabled and proof.get('registration') == self._registration(credentials))
         return {'connected': bool(credentials.get('access_token')), 'plan_enabled': enabled,
                 'binding_ref': self._registration(credentials) if enabled else None,
-                'email': credentials.get('email', ''), 'error': self.error,
+                'email': credentials.get('email', ''), 'error': error,
                 'needs_reauth': bool(credentials.get('access_token') and expired),
                 'generation': self.generation, 'inference_verified': verified,
                 'verified_model': proof.get('model', '') if verified else '',
