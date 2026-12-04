@@ -863,7 +863,9 @@ class WebspaceRebuildService:
             }
 
         event_topic = None
-        if requested_action in {"reload", "reset", "scenario_switch_rebuild"}:
+        if requested_action == "builder_revision_apply" and effective_materialization_identity:
+            event_topic = "builder.preview.materialized"
+        elif requested_action in {"reload", "reset", "scenario_switch_rebuild"}:
             # A scenario materialization owns the declarative document but it
             # deliberately does not persist Core/skill live projections such
             # as data.dialog, data.browsers, data.infrastate, and dashboard
@@ -889,6 +891,8 @@ class WebspaceRebuildService:
                 if target_scenario:
                     payload["scenario_id"] = target_scenario
                 payload["_event_type"] = event_topic
+                if event_topic == "builder.preview.materialized":
+                    payload["materialization_identity"] = effective_materialization_identity
                 payload.pop("recreate_room", None)
                 operations.emit(ctx.bus, event_topic, payload, "scenario.webspace_runtime")
             except Exception:

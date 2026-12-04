@@ -1103,6 +1103,10 @@ class BuilderWorkbenchService:
                         if isinstance(legacy_binding.get("preview_target"), Mapping)
                         else {}
                     )
+                    target_stage = str(selected_preview_target.get("stage") or "").strip().lower()
+                    target_revision = str(selected_preview_target.get("revision") or "").strip()
+                    target_scenario = str(selected_preview_target.get("scenario_id") or selected_preview_target.get("object_id") or "").strip()
+                    exact_revision = bool(target_stage in {"prototype", "automation"} and target_revision and target_scenario == runtime_scenario)
 
                     _requested, coalesced = self.reconciler.request(
                         source_webspace_id=source_id,
@@ -1111,37 +1115,22 @@ class BuilderWorkbenchService:
                         project_id=runtime_scenario,
                         desired_scenario=runtime_scenario,
                         force=force_runtime_reload,
+                        target_stage=target_stage if exact_revision else None,
+                        target_revision=target_revision if exact_revision else None,
                     )
 
                     async def _apply_preview(record: Mapping[str, Any]) -> Mapping[str, Any]:
                         desired = str(record.get("desired_scenario") or "").strip()
                         preview_id = str(record.get("preview_webspace_id") or "").strip()
-                        target_stage = str(
-                            selected_preview_target.get("stage") or ""
-                        ).strip().lower()
-                        target_scenario = str(
-                            selected_preview_target.get("scenario_id")
-                            or selected_preview_target.get("object_id")
-                            or ""
-                        ).strip()
-                        target_revision = str(
-                            selected_preview_target.get("revision") or ""
-                        ).strip()
-                        if (
-                            force_runtime_reload
-                            and target_stage in {"prototype", "automation"}
-                            and target_scenario == desired
-                            and target_revision
-                        ):
+                        # Reconciliation can consume a newer request after this closure
+                        # was scheduled. Always use the selected generation's target.
+                        target = record.get("exact_target") or {}
+                        if target:
                             return await apply_builder_revision_materialization(
                                 preview_id,
                                 scenario_id=desired,
-                                revision=target_revision,
-                                preview_stage=target_stage,
-                                preview_label=str(
-                                    selected_preview_target.get("label") or ""
-                                ).strip()
-                                or None,
+                                revision=target["revision"],
+                                preview_stage=target["stage"],
                                 event_payload={
                                     "source": "builder.workbench.preview_target_apply",
                                     "source_webspace_id": source_id,
@@ -2775,6 +2764,7 @@ async def _on_builder_preview_transitioned(evt: Any) -> None:
 
 
 @subscribe("desktop.webspace.reloaded")
+@subscribe("builder.preview.materialized")
 async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
     """Project runtime truth back to the owning Builder after reload/reconnect."""
 
@@ -2795,11 +2785,18 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
     )
     if incoming is None or incoming.purpose != BUILDER_PROJECT_PREVIEW:
         return
+    # Only the Core materializer can attest the committed view. The ordinary
+    # desktop reload remains useful to report scenario drift.
+    core_identity = payload.get("materialization_identity") if (
+        getattr(evt, "type", None) == "builder.preview.materialized" and getattr(evt, "source", None) == "scenario.webspace_runtime"
+    ) else None
     await asyncio.to_thread(
         service.reconciler.observe,
         source_webspace_id=incoming.source_webspace_id,
         preview_webspace_id=preview_webspace_id,
         observed_scenario=observed_scenario,
         observed_version=str(payload.get("version") or payload.get("revision") or "").strip() or None,
+        operation_id=str(payload.get("operation_id") or "") if core_identity else None,
+        materialization_identity=core_identity if isinstance(core_identity, Mapping) else None,
         reason=str(payload.get("reason") or payload.get("action") or "webspace_reloaded"),
     )

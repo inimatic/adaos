@@ -493,6 +493,38 @@ async def test_preview_reconciler_applies_only_latest_generation(tmp_path: Path)
     assert applied == ["first", "second"]
 
 
+@pytest.mark.asyncio
+async def test_exact_alpha_needs_materialized_revision_on_its_reserved_preview(tmp_path: Path) -> None:
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    target = dict(source_webspace_id="dev1-dev", preview_webspace_id="dev1-dev-dev", project_kind="scenario",
+                  project_id="recipes", desired_scenario="recipes", target_stage="prototype")
+    first, _ = reconciler.request(**target, target_revision="001")
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "dev1-dev-dev", "scenario_id": "recipes",
+                "revision": "001", "source_fingerprint": "prototype_sha256_" + "a" * 64}
+
+    async def apply(_):
+        return {"ok": True, "accepted": True, "materialization_identity": identity}
+    ready = await reconciler.reconcile("dev1-dev", apply, wait=True)
+    assert ready["review_evidence"]["ui_digest"] == "sha256:" + "a" * 64
+    second, coalesced = reconciler.request(**target, target_revision="002")
+    assert not coalesced and second["generation"] > first["generation"]
+    assert second["review_evidence"] is None and second["result"] is None
+    async def scheduled(_):
+        return {"ok": True, "scheduled": True}
+    queued = await reconciler.reconcile("dev1-dev", scheduled, wait=True)
+    assert queued["status"] == "accepted"
+    location = dict(source_webspace_id="dev1-dev", preview_webspace_id="dev1-dev-dev", observed_scenario="recipes")
+    assert reconciler.observe(**location, observed_version="002")["status"] == "accepted"
+    assert reconciler.observe(**location, operation_id=first["operation_id"], materialization_identity=identity)["review_evidence"] is None
+    assert reconciler.observe(**location, operation_id=second["operation_id"], materialization_identity=identity)["review_evidence"] is None
+    proof = dict(identity, revision="002", source_fingerprint="prototype_sha256_" + "b" * 64)
+    ready = reconciler.observe(**location, operation_id=second["operation_id"], materialization_identity=proof)
+    assert ready["status"] == "ready" and ready["review_evidence"]["revision"] == "002"
+    assert ready["review_evidence"]["ui_digest"] == "sha256:" + "b" * 64
+    restarted = BuilderPreviewReconciler(state_dir=tmp_path)
+    assert restarted.describe("dev1-dev")["review_evidence"] == ready["review_evidence"]
+
+
 def test_preview_reconciler_serializes_materialization_across_event_loops(tmp_path: Path) -> None:
     reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
     first_started = threading.Event()

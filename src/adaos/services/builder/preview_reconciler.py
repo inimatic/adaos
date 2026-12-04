@@ -26,6 +26,20 @@ _TERMINAL_STATUSES = frozenset({"ready", "failed", "superseded", "drifted"})
 _HISTORY_LIMIT = 24
 
 
+def _review_evidence(record: Mapping[str, Any], identity: Any) -> dict[str, Any] | None:
+    target = record.get("exact_target")
+    if not target or not isinstance(identity, Mapping):
+        return None
+    # Materialization normalizes separators in source_fingerprint.
+    fingerprint = re.fullmatch(re.escape(target["stage"]) + r"_sha256_([0-9a-f]{64})", str(identity.get("source_fingerprint") or ""))
+    if (not fingerprint or identity.get("schema") != "adaos.materialization.identity.v1"
+            or identity.get("webspace_id") != record["preview_webspace_id"] or identity.get("scenario_id") != record["desired_scenario"]
+            or identity.get("revision") != target["revision"]):
+        return None
+    return {**target, "scenario_id": record["desired_scenario"], "preview_webspace_id": record["preview_webspace_id"],
+            "ui_digest": "sha256:" + fingerprint.group(1), "operation_id": record["operation_id"]}
+
+
 def _source_lock(registry: dict[str, Any], source_webspace_id: str, factory: Callable[[], Any]) -> Any:
     with _LOCK_REGISTRY_GUARD:
         lock = registry.get(source_webspace_id)
@@ -109,6 +123,8 @@ class BuilderPreviewReconciler:
         project_id: str,
         desired_scenario: str,
         force: bool = False,
+        target_stage: str | None = None,
+        target_revision: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         source = str(source_webspace_id or "").strip()
         preview = str(preview_webspace_id or "").strip()
@@ -122,10 +138,16 @@ class BuilderPreviewReconciler:
                 "kind": str(project_kind or "scenario").strip().lower() or "scenario",
                 "id": str(project_id or desired).strip() or desired,
             }
+            exact = None
+            if target_stage or target_revision:
+                if target_stage not in {"prototype", "automation"} or not str(target_revision or "").strip():
+                    raise ValueError("A revision Preview requires its stage and exact revision")
+                exact = {"stage": target_stage, "revision": str(target_revision).strip()}
             same_request = (
                 str(current.get("preview_webspace_id") or "").strip() == preview
                 and current.get("selected_project") == selected_project
                 and str(current.get("desired_scenario") or "").strip() == desired
+                and current.get("exact_target") == exact
             )
             if (
                 not force
@@ -168,6 +190,12 @@ class BuilderPreviewReconciler:
                 "preview_webspace_id": preview,
                 "selected_project": selected_project,
                 "desired_scenario": desired,
+                "exact_target": exact,
+                "review_evidence": None,
+                "result": None,
+                "observed_scenario": None,
+                "observed_version": None,
+                "observed_at": None,
                 "generation": int(current.get("generation") or 0) + 1,
                 "operation_id": f"preview-{secrets.token_hex(8)}",
                 "status": "requested",
@@ -194,6 +222,8 @@ class BuilderPreviewReconciler:
             current = self.describe(source_webspace_id)
             if int(current.get("generation") or 0) != int(generation):
                 return current, False
+            if changes.get("status") == "accepted" and current.get("status") == "ready" and current.get("review_evidence"):
+                return current, True
             current.update(changes)
             current["updated_at"] = time.time()
             _write_json(self.state_path(source_webspace_id), current)
@@ -208,6 +238,8 @@ class BuilderPreviewReconciler:
         observed_scenario: str | None,
         observed_version: str | None = None,
         reason: str = "runtime_observed",
+        operation_id: str | None = None,
+        materialization_identity: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record runtime truth without silently changing desired state."""
 
@@ -224,6 +256,17 @@ class BuilderPreviewReconciler:
                 return current
             desired = str(current.get("desired_scenario") or "").strip() or None
             matches = bool(desired and observed and desired == observed)
+            if matches and current.get("exact_target"):
+                # A desktop reload names its scenario; it can arrive from an older
+                # revision of that same scenario while the new revision is opening.
+                # Only this generation's completed apply can attest the bytes.
+                if operation_id != current.get("operation_id"):
+                    return current
+                evidence = _review_evidence(current, materialization_identity)
+                if not evidence:
+                    return current
+                current["review_evidence"] = evidence
+                observed_version = evidence["revision"]
             now = time.time()
             current["observed_scenario"] = observed
             current["observed_version"] = str(observed_version or "").strip() or None
@@ -236,6 +279,7 @@ class BuilderPreviewReconciler:
                 current["drift"] = None
             elif desired:
                 current["status"] = "drifted"
+                current["review_evidence"] = None
                 current["drift"] = {
                     "reason": str(reason or "runtime_observed"),
                     "desired_scenario": desired,
@@ -245,6 +289,8 @@ class BuilderPreviewReconciler:
                 }
             _write_json(self.state_path(source), current)
             self._publish_transition(current, event="observed")
+            if matches and current.get("review_evidence"):
+                self._publish_observed(current)
             return current
 
     @staticmethod
@@ -385,11 +431,23 @@ class BuilderPreviewReconciler:
                     if current:
                         return accepted_record
                     continue
+                target = started.get("exact_target")
+                evidence = None
+                if target:
+                    evidence = _review_evidence(started, result.get("materialization_identity"))
+                    if not evidence:
+                        failed, current = self._update_if_current(source_webspace_id, generation, status="failed",
+                            completed_at=time.time(), review_evidence=None, error="Reopen the selected Alpha revision to verify its Preview content")
+                        if current:
+                            return failed
+                        continue
                 ready, current = self._update_if_current(
                     source_webspace_id,
                     generation,
                     status="ready",
                     observed_scenario=desired,
+                    observed_version=target["revision"] if target else result.get("version"),
+                    review_evidence=evidence,
                     completed_at=time.time(),
                     error=None,
                     result=result,
