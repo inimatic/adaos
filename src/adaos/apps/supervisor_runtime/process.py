@@ -349,7 +349,8 @@ class ProcessSupervisor:
                         break
                 except Exception:
                     continue
-        else:
+        reported_instance_id = str(identity.get("runtime_instance_id") or "").strip()
+        if not reported_instance_id:
             managed = operations.proc_details(adopted, cwd_hint=str(adopted.cwd or "").strip() or None)
             expected_executable, expected_cwd, matches_active_slot = manager._managed_runtime_slot_expectations(
                 manifest=operations.active_slot_manifest(),
@@ -376,12 +377,13 @@ class ProcessSupervisor:
                 persisted_pid = 0
             if persisted_pid == listener_pid:
                 identity = {
+                    **identity,
                     "runtime_instance_id": persisted.get("runtime_instance_id"),
-                    "transition_role": persisted.get("transition_role"),
-                    "slot": persisted.get("managed_slot"),
+                    "transition_role": identity.get("transition_role") or persisted.get("transition_role"),
+                    "slot": identity.get("slot") or persisted.get("managed_slot"),
                 }
             operations.logger.info(
-                "supervisor adopting slot-matched runtime listener before API readiness slot=%s url=%s pid=%s",
+                "supervisor adopting slot-matched runtime listener before API identity verification slot=%s url=%s pid=%s",
                 current_slot,
                 runtime_url,
                 listener_pid,
@@ -396,8 +398,13 @@ class ProcessSupervisor:
             raise RuntimeError(
                 f"runtime listener on {runtime_url} reports transition role {reported_role or 'unknown'}"
             )
+        launch_instance_id = getattr(adopted, "launch_instance_id", None)
+        if reported_instance_id and launch_instance_id and reported_instance_id != launch_instance_id:
+            raise RuntimeError(f"runtime listener on {runtime_url} differs from its launched instance")
         manager._process_supervisor.track_active(adopted)
-        manager._managed_runtime_instance_id = str(identity.get("runtime_instance_id") or "").strip() or None
+        manager._managed_runtime_instance_id = (
+            launch_instance_id or str(identity.get("runtime_instance_id") or "").strip() or None
+        )
         manager._managed_transition_role = "active"
         manager._managed_slot = current_slot
         manager._managed_runtime_port = runtime_port
@@ -410,7 +417,7 @@ class ProcessSupervisor:
             and current_slot
             and reported_slot == current_slot
             and reported_role == "active"
-            and str(identity.get("runtime_instance_id") or "").strip()
+            and reported_instance_id
         )
         manager._managed_runtime_api_identity_observed_at = time.time() if identity else None
         manager._managed_runtime_api_identity = dict(identity) if identity else {}
@@ -456,6 +463,16 @@ class AdoptedProcess:
                 return None
             return process
         except Exception:
+            return None
+
+    @property
+    def launch_instance_id(self) -> str | None:
+        process = self._process()
+        if process is None:
+            return None
+        try:
+            return str(process.environ().get("ADAOS_RUNTIME_INSTANCE_ID") or "").strip() or None
+        except (OSError, self._psutil.Error):
             return None
 
     def poll(self) -> int | None:

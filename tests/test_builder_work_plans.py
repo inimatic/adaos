@@ -190,6 +190,36 @@ def test_queue_reviewed_subset_and_keep_other_cards_in_next_draft(planning):
         plans.tickets.start_autonomous_package(package["package_id"], actor="publisher", repair_service=plans.repairs)
 
 
+def test_confirmed_worker_failure_can_enter_a_new_plan_with_its_validation_ticket(planning):
+    plans, ids = planning
+    app = "app_recipes"
+    goal = {"max_tokens": 45000, "goal": "Check release"}
+    card = {"ticket_id": ids[0], "outcome": "Verify metrics"}
+    command(plans, "configure", 0, goal)
+    command(plans, "add", 1, card)
+    approval = command(plans, "approve", 2, {})
+    command(plans, "enqueue", 3, {"iteration_id": approval["iteration_id"], "autostart": True})
+    item = plans.repairs.list()[0]
+    link = {"session_id": "automation.recipes", "task_id": "task.original", "status": "failed", "busy": False}
+    plans.repairs.link_automation(item["repair_id"], automation=link, actor="builder")
+    with pytest.raises(ValueError, match="active iteration"):
+        command(plans, "add", 4, card)
+    plans.repairs.link_automation(item["repair_id"], automation={**link, "terminal": True}, actor="builder")
+    track = plans.board(app)["tracks"]["development"]
+    failed = next(row for row in track["cards"] if row["id"] == ids[0])
+    assert failed["lane"] == "backlog"
+    assert failed["allowed_destinations"] == ["planned"]
+    assert plans.dispatch_next(app, "development", _FakeBuilderAutomation()) is None
+    command(plans, "add", 4, card)
+    command(plans, "add", 5, {"ticket_id": ids[1], "outcome": "Refresh the independently checked fixture"})
+    command(plans, "configure", 6, goal)
+    next_approval = command(plans, "approve", 7, {})
+    assert next_approval["iteration_id"] != approval["iteration_id"]
+    old, new = plans.board(app)["tracks"]["development"]["iterations"]
+    assert old["packages"][0]["work_items"][0]["work_status"] == "failed"
+    assert [row["ticket_id"] for row in new["packages"][0]["cards"]] == ids
+
+
 def test_changed_basis_can_return_unstarted_work_for_a_new_approval(planning, monkeypatch):
     plans, ids = planning
     app = "app_recipes"
