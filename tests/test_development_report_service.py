@@ -18,6 +18,7 @@ from adaos.services.applications.report_triage import DevelopmentReportTriageSer
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.builder.work_plans import BuilderWorkPlans
 from adaos.services.builder.workspace import BuilderWorkspaceService
+from adaos.services.development_tickets import DevelopmentTicketService
 
 
 DIGEST_A = "sha256:" + "a" * 64
@@ -94,6 +95,9 @@ def _review_accepted_intake_in_draft(tmp_path: Path, monkeypatch, report_id: str
         add_selected(ticket_ids, track="maintenance")
     receipt = add_selected(ticket_ids)
     assert receipt == add_selected(ticket_ids)
+    monkeypatch.setattr("adaos.services.development_tickets.current_authority_state_dir", lambda: tmp_path / "publisher")
+    owner_tickets = DevelopmentTicketService()
+    assert owner_tickets.planning_scope(ticket_ids[0], resolve_target=False)["project_id"] == "recipes"
     draft = plans.board("app_recipes")["tracks"]["development"]
     assert [card["ticket_id"] for card in draft["draft"]["cards"]] == ticket_ids
     assert draft["draft"]["cards"][0]["report_id"] == report_id
