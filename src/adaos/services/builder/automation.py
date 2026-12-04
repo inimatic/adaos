@@ -5382,9 +5382,10 @@ class BuilderAutomationService:
             run_root, source_failure
         )
         validation_stopped = source_failed and _retained_validation_boundary(run_root, source_failure)
+        completed_turn = source_failed and bool(recovered_terminal_outcome_message(run_root, source_failure))
         record(
             "blocking_feedback",
-            bool(blocking_feedback or explicitly_cancelled or validation_stopped or expired_at),
+            bool(blocking_feedback or explicitly_cancelled or validation_stopped or completed_turn or expired_at),
             (
                 "structured blocking development feedback is preserved"
                 if blocking_feedback
@@ -5394,6 +5395,8 @@ class BuilderAutomationService:
                 if expired_at
                 else "executor retained the candidate at deterministic validation; all checks must run again"
                 if validation_stopped
+                else "model output is complete and the worker must verify the retained candidate"
+                if completed_turn
                 else "source task has no preserved structured blocking development feedback"
             ),
         )
@@ -5724,6 +5727,8 @@ class BuilderAutomationService:
                     if expired_at
                     else "deterministic_validation_failure"
                     if validation_stopped
+                    else "terminal_outcome_recovered"
+                    if completed_turn
                     else "manifest_scope_requalified_after_guard"
                     if manifest_scope_feedback
                     else "blocking_development_feedback"
@@ -7060,7 +7065,9 @@ class BuilderAutomationService:
                         source_task = {}
                     validate_retained = bool(retained_validation_expiry(run_root, source_task))
                 else:
-                    validate_retained = _retained_validation_boundary(run_root, observed_failure)
+                    validate_retained = _retained_validation_boundary(run_root, observed_failure) or bool(
+                        recovered_terminal_outcome_message(run_root, observed_failure)
+                    )
             if validate_retained:
                 # The mutation already ran. An ordinary retry must validate its
                 # exact retained result, rather than apply the old patch twice.

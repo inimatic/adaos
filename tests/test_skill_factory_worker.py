@@ -930,6 +930,39 @@ def test_codex_jsonl_root_mcp_evidence_is_bounded_and_target_scoped(
     assert evidence["result_digest"].startswith("sha256:")
 
 
+@pytest.mark.parametrize("model_read_target", [False, True])
+def test_root_mcp_uses_task_read_only_when_model_has_no_target_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_read_target: bool,
+) -> None:
+    target_id = "hub:sn_demo"
+    assignment = {"task_id": "task.bound", "realize_request": {"artifacts": {"repair_hints": {"requires_root_mcp": True}}}}
+    profile = {"server_name": "task_root", "enabled_tools": ["search_descriptors", "get_managed_target"],
+               "bound_target_id": target_id, "lease_id": "lease.bound", "url": "http://root.test/mcp",
+               "_bearer_token_value": "private"}
+    scoped_catalog = {"ok": True, "scope": {"subnet_id": "sn_demo"}, "response": {"ok": True}}
+    managed_target = {"ok": True, "target": {"target_id": target_id, "state": "ready"}}
+    journal = tmp_path / "events.jsonl"
+    journal.write_text(json.dumps({"type": "item.completed", "item": {
+        "type": "mcp_tool_call", "status": "completed", "server": "task_root",
+        "tool": "get_managed_target" if model_read_target else "search_descriptors", "arguments": {},
+        "result": {"structured_content": managed_target if model_read_target else scoped_catalog},
+    }}), encoding="utf-8")
+    calls = []
+
+    def read_target(url, **kwargs):
+        assert url == profile["url"] and kwargs["headers"]["Authorization"] == "Bearer private"
+        calls.append(kwargs["json"]["params"])
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
+            "result": {"structuredContent": managed_target}
+        })
+
+    monkeypatch.setattr(worker_module.httpx, "post", read_target)
+    proof = worker_module._root_mcp_evidence_after_model(journal, assignment=assignment, root_mcp=profile)
+    assert proof["result_target_id"] == proof["bound_target_id"] == target_id
+    assert proof["tool"] == "get_managed_target" and "private" not in json.dumps(proof)
+    assert calls == ([] if model_read_target else [{"name": "get_managed_target", "arguments": {"target_id": target_id}}])
+
+
 def test_codex_jsonl_root_mcp_evidence_rejects_wrong_target(tmp_path: Path) -> None:
     journal = tmp_path / "codex.jsonl"
     journal.write_text(
@@ -1067,10 +1100,19 @@ def test_task_mcp_validation_evidence_uses_bounded_task_lease(
     }
 
 
+@pytest.mark.parametrize("target_format", ["flat", "envelope", "different", "missing"])
 def test_task_mcp_validation_prefers_bound_target(
     monkeypatch: pytest.MonkeyPatch,
+    target_format: str,
 ) -> None:
     observed: dict[str, Any] = {}
+    target = {"target_id": "hub:sn_demo", "state": "ready"}
+    structured = {
+        "flat": target,
+        "envelope": {"ok": True, "target": target},
+        "different": {"ok": True, "target": {"target_id": "hub:other"}},
+        "missing": {"ok": True, "scope": {"subnet_id": "sn_demo"}},
+    }[target_format]
 
     class _Response:
         def raise_for_status(self) -> None:
@@ -1082,10 +1124,7 @@ def test_task_mcp_validation_prefers_bound_target(
                 "id": "builder-validation-task.bound",
                 "result": {
                     "content": [{"type": "text", "text": "not persisted"}],
-                    "structuredContent": {
-                        "target_id": "hub:sn_demo",
-                        "state": "ready",
-                    },
+                    "structuredContent": structured,
                 },
             }
 
@@ -1094,7 +1133,7 @@ def test_task_mcp_validation_prefers_bound_target(
         return _Response()
 
     monkeypatch.setattr(worker_module.httpx, "post", _post)
-    evidence = _task_mcp_validation_evidence(
+    params = dict(
         assignment={
             "task_id": "task.bound",
             "mcp": {"scope": ["run_staging_validation"]},
@@ -1111,7 +1150,11 @@ def test_task_mcp_validation_prefers_bound_target(
             "_bearer_token_value": "secret-not-evidence",
         },
     )
-
+    if target_format in {"different", "missing"}:
+        with pytest.raises(ValueError, match="did not confirm the admitted target"):
+            _task_mcp_validation_evidence(**params)
+        return
+    evidence = _task_mcp_validation_evidence(**params)
     assert evidence is not None
     assert evidence["tool"] == "get_managed_target"
     assert evidence["bound_target_id"] == "hub:sn_demo"
