@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -225,9 +226,35 @@ class BuilderWorkPlans:
             return True
         for package in iteration["packages"]:
             items = self.repairs.list(package_id=package["package_id"])
+            if any(item["context"].get("returned_iteration_id") == iteration["iteration_id"] for item in items):
+                # The repair registry committed before the board write. The
+                # same return command can finish restoring the original draft.
+                return True
             if not items or any(item["work_status"] not in {"completed", "superseded"} for item in items):
                 return True
         return False
+
+    def _return_to_draft(self, iteration, draft, actor):
+        if iteration["state"] != "queued":
+            raise ValueError("Select an unstarted queued iteration to return to the draft")
+        restored = []
+        for package in iteration["packages"]:
+            dispatch = package.get("dispatch") or {}
+            unstarted = dispatch.get("status") in {None, "waiting"} or (
+                dispatch.get("status") == "input_required" and dispatch.get("reason") == "review_changed_iteration_inputs"
+            )
+            if not unstarted:
+                raise ValueError("Builder may have started this package. Reconcile its original operation first")
+            restored.extend({key: card[key] for key in ("ticket_id", "outcome", "maintenance_decision") if key in card}
+                            for card in package["cards"])
+        if len(restored) + len(draft["cards"]) > 50:
+            raise ValueError("Make room in the current draft before returning its queued tickets")
+        self.repairs.retire_unstarted_iteration(iteration["iteration_id"],
+                                                [pkg["package_id"] for pkg in iteration["packages"]], actor=actor)
+        if not draft["goal"] and not draft["max_tokens"]:
+            draft.update(goal=iteration["goal"], max_tokens=iteration["max_tokens"])
+        draft["cards"] = restored + draft["cards"]
+        iteration.update(state="withdrawn", returned_to_draft_at=_now())
 
     def _bind_support(self, app, path, state, iteration):
         if iteration.get("ticket_binding") == "pending":
@@ -276,7 +303,8 @@ class BuilderWorkPlans:
             raise ValueError("plan command requires actor, bounded command key and reviewed revision")
         request = _digest([action, expected_revision, dict(data)])
         key = _digest([actor, idempotency_key])
-        with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+        dispatch_lock = mutation_lock(path.parent / "dispatch.lock", timeout_s=30) if action == "return_to_draft" else nullcontext()
+        with dispatch_lock, mutation_lock(path.with_suffix(".lock"), timeout_s=30):
             state = self._read(path)
             state["application_id"] = application_id
             for existing in state["iterations"]:
@@ -315,11 +343,13 @@ class BuilderWorkPlans:
                 state["draft"] = {**_draft(), "cards": [card for card in draft["cards"] if card["ticket_id"] not in chosen]}
             elif action == "verify_obligation":
                 self._verify_obligation(app, track, data, actor)
-            elif action in {"enqueue", "withdraw"}:
+            elif action in {"enqueue", "withdraw", "return_to_draft"}:
                 iteration = next((row for row in state["iterations"] if row["iteration_id"] == data.get("iteration_id")), None)
                 if iteration is None:
                     raise ValueError("select an approved iteration on this track")
-                if action == "withdraw":
+                if action == "return_to_draft":
+                    self._return_to_draft(iteration, state["draft"], actor)
+                elif action == "withdraw":
                     if iteration["state"] != "approved" or any(pkg["package_id"] or self.repairs.list(
                         package_id="bpackage." + hashlib.sha256(pkg["key"].encode()).hexdigest()
                     ) for pkg in iteration["packages"]):
@@ -400,6 +430,9 @@ class BuilderWorkPlans:
         dispatch = package.get("dispatch") or {}
         if dispatch.get("status") in {"starting", "reconciling"}:
             return self._dispatch_status(path, pid, "reconciling", reason="check_original_builder_request")
+        if dispatch.get("status") == "input_required" and dispatch.get("reason") == "review_changed_iteration_inputs":
+            return self._dispatch_status(path, pid, "input_required", reason="review_changed_iteration_inputs",
+                                         next_action="return_to_draft")
         if dispatch.get("status") in {"acknowledged", "input_required"}:
             return dispatch
         head = automation.current_workflow_head(**target)
@@ -408,11 +441,14 @@ class BuilderWorkPlans:
         if (self._basis(app, track) != iteration["basis"] or any(
             _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]
         )):
-            return self._dispatch_status(path, pid, "input_required", reason="review_changed_iteration_inputs")
+            return self._dispatch_status(path, pid, "input_required", reason="review_changed_iteration_inputs",
+                                         next_action="return_to_draft")
         self._dispatch_status(path, pid, "starting")
         try:
-            result = self.tickets.start_autonomous_package(pid, actor=iteration["enqueued_by"], repair_service=self.repairs,
-                                                           automation_service=automation, _queued_iteration=iteration["iteration_id"])
+            result = self.tickets.start_autonomous_package(
+                pid, actor=iteration["enqueued_by"], repair_service=self.repairs, automation_service=automation,
+                confirmed_technical_application_id=app.legacy_project_id, _queued_iteration=iteration["iteration_id"],
+            )
         except Exception as exc:
             # A timeout can follow worker admission. Preserve that boundary for
             # reconciliation against the original package and session.

@@ -853,8 +853,10 @@ def refresh_placement(webspace_id: str) -> dict[str, Any]:
             headers={"X-AdaOS-Token": resolve_control_token(base_url=base)}, timeout=30)
         response.raise_for_status()
         result = response.json()
-        if not result.get("ok"):
-            raise ValueError("Trial selection retained, but owner runtime refresh failed")
+        # Builder records the owner's reason and request ID and reconciles
+        # transient room rebuilds independently of a committed publication.
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            raise ValueError("Invalid desktop refresh receipt")
         return result
 
 

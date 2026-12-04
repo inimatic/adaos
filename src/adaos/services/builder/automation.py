@@ -9417,6 +9417,8 @@ class BuilderAutomationService:
                 accepted=accepted,
                 actor=actor_token,
                 idempotency_key=f"trial-decision:{candidate_id}:{decision_token}",
+                expected_candidate_id=candidate_id,
+                expected_candidate_digest=candidate_digest,
             )
         if not accepted:
             decided_candidate = (
@@ -9480,6 +9482,8 @@ class BuilderAutomationService:
                         project_id,
                         actor=actor_token,
                         idempotency_key=f"trial-publication:{candidate_id}",
+                        expected_candidate_id=candidate_id,
+                        expected_candidate_digest=candidate_digest,
                     )
                 )
                 if not bool(publication.get("ok", True)) or publication.get("error"):

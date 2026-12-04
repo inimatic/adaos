@@ -21,6 +21,21 @@ from adaos.services.applications import (
 )
 
 
+def test_desktop_refresh_keeps_the_owner_retry_receipt(monkeypatch):
+    from requests import Session, Response
+    from adaos.apps.cli import active_control
+
+    receipt = {"ok": False, "error": "stale_rebuild_superseded", "request_id": "room-2",
+               "materialization": {"ready": False}}
+    response = Response()
+    response.status_code = 200
+    response._content = json.dumps(receipt).encode()
+    monkeypatch.setattr(active_control, "resolve_control_base_url", lambda **_: "http://localhost")
+    monkeypatch.setattr(active_control, "resolve_control_token", lambda **_: "test")
+    monkeypatch.setattr(Session, "post", lambda *_a, **_kw: response)
+    assert applications.refresh_placement("desktop") == receipt
+
+
 def test_development_request_observation_recovers_lost_response_by_exact_key(tmp_path, monkeypatch):
     coordinator = ApplicationDevelopmentCoordinator(tmp_path)
     monkeypatch.setattr(applications, "_coordinator", lambda: coordinator)
