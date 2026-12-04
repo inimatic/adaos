@@ -127,6 +127,96 @@ def test_exact_trial_link_is_targeted_bounded_and_idempotent(tmp_path: Path) -> 
     assert access.store.get_grant(issued["grant"]["grant_id"]).status == "consumed"
 
 
+@pytest.mark.parametrize("interrupted_at", ["grant", "receipt"])
+def test_restart_completes_the_original_addressed_redemption_before_another_use(tmp_path, monkeypatch, interrupted_at):
+    import adaos.services.applications.access as module
+
+    service, access, release_digest = _core(tmp_path)
+    spec = dict(publisher_ref="subnet:publisher", recipient_subnet_ref="subnet:guest",
+                recipient_key_ref="subnet-key:guest", scope="exact_release", release_digest=release_digest,
+                expires_at=_expiry(), allowed_zones=("zone-a",), max_uses=1, idempotency_key="review-patch")
+    issued = access.issue("app_recipes", **spec)
+    recipient = dict(recipient_subnet_ref=spec["recipient_subnet_ref"], recipient_key_ref=spec["recipient_key_ref"], zone="zone-a")
+    receipt_path = access._redemption_path("first")
+    if interrupted_at == "grant":
+        def stop_before_count(*args, **kwargs):
+            raise OSError("worker stopped")
+        monkeypatch.setattr(access.store, "save_grant", stop_before_count)
+    else:
+        write = module.atomic_write_json
+        def stop_before_receipt(path, value):
+            if path == receipt_path:
+                raise OSError("worker stopped")
+            return write(path, value)
+        monkeypatch.setattr(module, "atomic_write_json", stop_before_receipt)
+    with pytest.raises(OSError, match="worker stopped"):
+        access.resolve(issued["link"], **recipient, redemption_id="first")
+    monkeypatch.undo()
+
+    restarted = TrialAccessService(service)
+    with pytest.raises(TrialAccessError, match="consumed"):
+        restarted.resolve(issued["link"], **recipient, redemption_id="second")
+    original = restarted.resolve(issued["link"], **recipient, redemption_id="first")
+    assert original["idempotent_replay"] and original["release_digest"] == release_digest
+    replay = restarted.issue("app_recipes", **spec)
+    assert replay["link"] == issued["link"]
+    assert (replay["grant"]["status"], replay["grant"]["uses"], replay["grant"]["revision"]) == ("consumed", 1, 2)
+
+
+def test_revocation_recovers_an_admitted_trial_use_and_checks_the_new_revision(tmp_path, monkeypatch):
+    import adaos.services.applications.access as module
+    from adaos.services.applications.store import ApplicationRevisionConflict
+
+    service, access, release_digest = _core(tmp_path)
+    recipient = dict(recipient_subnet_ref="subnet:guest", recipient_key_ref="subnet-key:guest")
+    issued = access.issue("app_recipes", publisher_ref="subnet:publisher", **recipient, scope="exact_release",
+                          release_digest=release_digest, expires_at=_expiry(), allowed_zones=("zone-a",),
+                          max_uses=2, idempotency_key="issue-for-review")
+    write = module.atomic_write_json
+    def interrupt(path, value):
+        if path == access._redemption_path("admitted-use"):
+            raise OSError("worker stopped")
+        return write(path, value)
+    monkeypatch.setattr(module, "atomic_write_json", interrupt)
+    with pytest.raises(OSError):
+        access.resolve(issued["link"], **recipient, zone="zone-a", redemption_id="admitted-use")
+    monkeypatch.undo()
+    restarted = TrialAccessService(service)
+    grant_id = issued["grant"]["grant_id"]
+    with pytest.raises(ApplicationRevisionConflict):
+        restarted.revoke(grant_id, publisher_ref="subnet:publisher", expected_revision=1)
+    revoked = restarted.revoke(grant_id, publisher_ref="subnet:publisher", expected_revision=2)
+    assert (revoked.status, revoked.uses) == ("revoked", 1)
+    assert restarted.resolve(issued["link"], **recipient, zone="zone-a", redemption_id="admitted-use")["idempotent_replay"]
+    with pytest.raises(TrialAccessError, match="revoked"):
+        restarted.resolve(issued["link"], **recipient, zone="zone-a", redemption_id="another-use")
+
+
+def test_reissue_recovers_a_grant_interrupted_before_credential_delivery(tmp_path, monkeypatch):
+    import adaos.services.applications.access as module
+
+    service, access, release_digest = _core(tmp_path)
+    spec = dict(publisher_ref="subnet:publisher", recipient_subnet_ref="subnet:guest",
+                recipient_key_ref="subnet-key:guest", scope="exact_release", release_digest=release_digest,
+                expires_at=_expiry(), allowed_zones=("zone-a",), idempotency_key="issue-patch")
+    write = module.atomic_write_json
+    def stop_before_credential(path, value):
+        if path.parent.name == "trial_access_credentials":
+            raise OSError("worker stopped")
+        return write(path, value)
+    monkeypatch.setattr(module, "atomic_write_json", stop_before_credential)
+    with pytest.raises(OSError, match="worker stopped"):
+        access.issue("app_recipes", **spec)
+    monkeypatch.undo()
+    restarted = TrialAccessService(service)
+    with pytest.raises(TrialAccessError, match="different Trial access"):
+        restarted.issue("app_recipes", **{**spec, "recipient_key_ref": "subnet-key:other"})
+    recovered = restarted.issue("app_recipes", **spec)
+    assert recovered["grant"]["revision"] == 1
+    assert restarted.resolve(recovered["link"], recipient_subnet_ref="subnet:guest",
+                             recipient_key_ref="subnet-key:guest", zone="zone-a", redemption_id="accepted-invite")["grant_revision"] == 2
+
+
 def test_trial_redemption_replay_reauthenticates_bearer_and_binding(tmp_path: Path) -> None:
     _, access, release_digest = _core(tmp_path)
     issued = access.issue(
