@@ -2014,6 +2014,36 @@ def test_automation_transition_uses_canonical_acceptance_admission(
     assert calls == [("scenario", "recipes")]
 
 
+def test_approved_plan_can_retire_its_exact_failed_change(workflow_project):
+    from types import SimpleNamespace
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    workflow, _ = workflow_project
+    target = {"object_type": "scenario", "object_id": "recipes"}
+    change_id, task_id = "CH-failed-plan", "task.failed"
+    workflow.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": change_id, "request": "Verify metrics",
+        "issues": [{"issue_id": "metrics", "title": "Verify metrics", "lane": "automation",
+                    "acceptance_criteria": ["The metric has an independent test."]}]})
+    workflow.transition("scenario", "recipes", "automation_started", metadata={"task_id": task_id, "confirmed": True})
+    workflow.transition("scenario", "recipes", "automation_failed", metadata={"task_id": task_id, "error": "fixture missing"})
+    session = {"status": "failed", "current_task_id": task_id, "change_set_id": change_id,
+               "links": {"builder_package_id": "package.original"}}
+    worker = {"status": "failed", "task_id": task_id, "terminal": True, "busy": False}
+    service = SimpleNamespace(_workflow=lambda: workflow, _project_ref=lambda kind, project: (kind, project),
+                              status=lambda **_: {"session": session, "automation": worker})
+    service.current_workflow_head = BuilderAutomationService.current_workflow_head.__get__(service)
+    retire = BuilderAutomationService.supersede_failed_planned_package.__get__(service)
+    command = {**target, "previous_package_id": "package.original", "successor_package_id": "package.successor",
+               "iteration_id": "iteration.successor", "failed_task_id": task_id, "change_set_id": change_id, "actor": "publisher"}
+    assert not retire(**{**command, "failed_task_id": "task.superseded"})
+    assert retire(**command)
+    assert not retire(**command)
+    result = workflow.describe("scenario", "recipes")
+    assert result["change_set"]["status"] == "superseded"
+    assert result["automation"]["head_task_id"] == task_id
+
+
 def test_change_set_projects_one_canonical_change_and_transition_runs(
     workflow_project: tuple[BuilderWorkflowService, Path],
 ) -> None:

@@ -451,6 +451,36 @@ class BuilderWorkPlans:
                 notify_work_plan_changed(self.state_dir)
             return package["dispatch"]
 
+    def _failed_predecessor(self, item, session, head):
+        if head.get("change_set_status") != "blocked":
+            return None
+        links = session.get("links") or {}
+        previous_id = links.get("builder_package_id")
+        if not previous_id or previous_id == item["package_id"]:
+            return None
+        matches = self.repairs.list(project_id=item["project_id"], package_id=previous_id)
+        if len(matches) != 1 or not _worker_finished_with_failure(matches[0]):
+            return None
+        previous = matches[0]
+        prior = previous["context"]["package"]
+        successor = item["context"]["package"]
+        plan = prior.get("work_plan") or {}
+        new_plan = successor["work_plan"]
+        old_ids, new_ids = previous["ticket_ids"], item["ticket_ids"]
+        if (not old_ids or old_ids[0] != new_ids[0] or not set(old_ids).issubset(new_ids)
+                or prior["target"] != successor["target"] or not plan.get("iteration_id")
+                or plan["iteration_id"] == new_plan["iteration_id"]
+                or any(plan.get(key) != new_plan[key] for key in ("track", "application_id", "basis"))
+                or any(not (plan.get("outcomes") or {}).get(tid) or
+                       plan["outcomes"][tid] != new_plan["outcomes"].get(tid) for tid in old_ids)):
+            return None
+        worker = previous["context"]["automation"]
+        if (previous["repair_id"] != links.get("builder_repair_id") or links.get("development_ticket_id") != old_ids[0]
+                or worker["session_id"] != session.get("session_id") or worker["task_id"] != session.get("current_task_id")
+                or worker.get("change_set_id") != head["change_set_id"] or session.get("status") != "failed"):
+            return None
+        return previous
+
     def _dispatch_package(self, app, track, path, iteration, package, item, automation):
         pid = package["package_id"]
         target = dict(zip(("object_type", "object_id"), package["target"], strict=True))
@@ -479,13 +509,24 @@ class BuilderWorkPlans:
         if dispatch.get("status") in {"acknowledged", "input_required"}:
             return dispatch
         head = automation.current_workflow_head(**target)
+        predecessor = None
         if head.get("change_set_id") and head.get("change_set_status") not in {"published", "rejected", "superseded"}:
-            return self._dispatch_status(path, pid, "waiting", reason="current_builder_change", change_id=head["change_set_id"])
+            predecessor = self._failed_predecessor(item, session, head)
+            if not predecessor:
+                return self._dispatch_status(path, pid, "waiting", reason="current_builder_change", change_id=head["change_set_id"])
         if (self._basis(app, track) != iteration["basis"] or any(
             _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]
         )):
             return self._dispatch_status(path, pid, "input_required", reason="review_changed_iteration_inputs",
                                          next_action="return_to_draft")
+        if predecessor:
+            retired = automation.supersede_failed_planned_package(
+                **target, previous_package_id=predecessor["package_id"], successor_package_id=pid,
+                iteration_id=iteration["iteration_id"], failed_task_id=session["current_task_id"],
+                change_set_id=head["change_set_id"], actor=iteration["enqueued_by"],
+            )
+            reason = "previous_attempt_superseded" if retired else "current_builder_change"
+            return self._dispatch_status(path, pid, "waiting", reason=reason, change_id=head["change_set_id"])
         self._dispatch_status(path, pid, "starting")
         try:
             result = self.tickets.start_autonomous_package(
