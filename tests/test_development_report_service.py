@@ -16,6 +16,9 @@ from adaos.services.applications.report_keys import SubnetPurposeKeyStore
 from adaos.services.applications.report_relay import DurableDevelopmentReportRelay
 from adaos.services.applications.report_triage import DevelopmentReportTriageService
 from adaos.services.applications.store import ApplicationStore
+from adaos.services.builder.work_plans import BuilderWorkPlans
+from adaos.services.builder.workspace import BuilderWorkspaceService
+from adaos.services.development_tickets import DevelopmentTicketService
 
 
 DIGEST_A = "sha256:" + "a" * 64
@@ -77,7 +80,72 @@ def _prepare_application(store: ApplicationStore, release: ApplicationRelease, *
         ), expected_revision=0)
 
 
-def test_offline_report_accept_release_verify_round_trip(tmp_path: Path) -> None:
+def _review_accepted_intake_in_draft(tmp_path: Path, monkeypatch, report_id: str, ticket_ids: list[str]) -> None:
+    """Follow the Applications result-row command through an approved development iteration."""
+    plans = BuilderWorkPlans(tmp_path / "publisher", "subnet:publisher")
+
+    def add_selected(ids, track="development"):
+        return plans.command("app_recipes", track, action="add", expected_revision=0,
+                             idempotency_key="intake-draft", actor="user:publisher", data={"ticket_ids": ids})
+
+    for rejected in ([*ticket_ids, "other-ticket"], ticket_ids * 2):
+        with pytest.raises(ValueError):
+            add_selected(rejected)
+    with pytest.raises(ValueError):
+        add_selected(ticket_ids, track="maintenance")
+    receipt = add_selected(ticket_ids)
+    assert receipt == add_selected(ticket_ids)
+    monkeypatch.setattr("adaos.services.development_tickets.current_authority_state_dir", lambda: tmp_path / "publisher")
+    owner_tickets = DevelopmentTicketService()
+    assert owner_tickets.planning_scope(ticket_ids[0], resolve_target=False)["project_id"] == "recipes"
+    assert owner_tickets.bind_ticket_project_scope(ticket_ids[0], project_id="recipes")["ticket_id"] == ticket_ids[0]
+    with pytest.raises(ValueError, match="different Project"):
+        owner_tickets.bind_ticket_project_scope(ticket_ids[0], project_id="other-project")
+    draft = plans.board("app_recipes")["tracks"]["development"]
+    assert [card["ticket_id"] for card in draft["draft"]["cards"]] == ticket_ids
+    assert draft["draft"]["cards"][0]["report_id"] == report_id
+    assert draft["revision"] == 1 and not draft["iterations"] and not plans.repairs.list()
+    assert draft["draft"]["cards"][0]["outcome"] == ""
+
+    def edit_draft(action, revision, data):
+        return plans.command("app_recipes", "development", action=action, expected_revision=revision,
+                             idempotency_key=f"{action}-{revision}", actor="user:publisher", data=data)
+
+    workspace = BuilderWorkspaceService(state_dir=tmp_path / "publisher", workspace_root=tmp_path / "workspace",
+                                       dev_skills_root=tmp_path / "dev/skills", dev_scenarios_root=tmp_path / "dev/scenarios")
+    manifest = tmp_path / "workspace/projects/recipes/project.yaml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("""schema: adaos.project.v1
+kind: project
+id: recipes
+version: 1.0.0
+profiles: []
+catalog: {title: Recipes, description: Recipe imports, categories: [], tags: []}
+lifecycle: {uninstall: {components: remove_if_unreferenced, runtime_data: retain, source_artifacts: retain}}
+components: {owned: [{ref: 'scenario:recipes', role: primary}], dependencies: []}
+entrypoints: [{id: main, presentation: 'scenario:recipes', default: true, bindings: {}}]
+""", encoding="utf-8")
+    monkeypatch.setattr(BuilderWorkspaceService, "from_context", classmethod(lambda cls: workspace))
+    edit_draft("configure", 1, {"goal": "Repair the accepted import report", "max_tokens": 2000})
+    with pytest.raises(ValueError):
+        edit_draft("approve", 2, {})
+    check = "A submitted recipe import opens after reconnecting."
+    checks = [check, "A second open preserves the imported fields."]
+    ticket = plans.tickets.get_ticket(ticket_ids[0])
+    plans.tickets.requalify_builder_repair(ticket_ids[0], actor="user:publisher", reason="Confirm the import regression",
+        expected_revision=ticket["revision"], expected_updated_at=ticket["updated_at"], builder_repair={
+            "profile": "surgical_ui", "target_files": ["scenarios/recipes/webui.json"],
+            "target_refs": ["widget:import"], "target_object_type": "scenario", "target_object_id": "recipes",
+            "max_changed_files": 1, "acceptance_checks": checks})
+    assert plans.board("app_recipes")["tracks"]["development"]["draft"]["cards"][0]["outcome"] == check
+    edit_draft("approve", 2, {})
+    approved, = plans.board("app_recipes")["tracks"]["development"]["iterations"]
+    card, = approved["packages"][0]["cards"]
+    assert (card["report_id"], card["outcome"], card["checks"]) == (report_id, check, checks)
+    assert approved["state"] == "approved" and not plans.repairs.list()
+
+
+def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeypatch) -> None:
     clock = [datetime(2026, 9, 5, 12, tzinfo=timezone.utc)]
     base_release = _release("1.0.0", DIGEST_A)
     guest_store = ApplicationStore(tmp_path / "guest")
@@ -155,6 +223,8 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path) -> None
     assert not decision["complete"]
     assert len(decision["results"][0]["ticket_refs"]) == 1
     assert not decision["results"][1]["ok"]
+    _review_accepted_intake_in_draft(tmp_path, monkeypatch, report_id, decision["results"][0]["ticket_refs"])
+
     def recovered():
         inbox = publisher.publisher_inbox("app_recipes", actor="user:publisher")
         shape = next(c.output_schema["properties"]["result"] for c in contracts() if c.id == "applications.list_development_report_intakes")

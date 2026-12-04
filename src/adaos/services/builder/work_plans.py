@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_json_bytes
+from adaos.services.applications.development_reports import DevelopmentReportStore
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.access_management import ApplicationAccessManagementService
 from adaos.services.applications.service import ApplicationService
@@ -129,6 +130,8 @@ class BuilderWorkPlans:
             if not qualification["ready"]:
                 missing = ", ".join(qualification["envelope_errors"] or qualification["missing_fields"])
                 raise ValueError(f"Qualify {card['ticket_id']} before approval: {missing}")
+            if card.get("report_id"):
+                card = {**card, "outcome": qualification["acceptance_checks"][0]}
             if track == "maintenance" and card["maintenance_decision"]["release_digest"] != basis["release_digest"]:
                 raise ValueError("supported Stable changed. Review reproduction on the new release")
             for entry in qualification["source_preconditions"]:
@@ -160,12 +163,14 @@ class BuilderWorkPlans:
         return {"iteration_id": iteration_id, "approved_revision": revision, "goal": draft["goal"], "basis": basis,
                 "max_tokens": draft["max_tokens"], "approved_by": actor, "approved_at": _now(), "packages": packages, "state": "approved"}
 
-    def _admit_card(self, app, track, data, actor):
+    def _admit_card(self, app, track, data, actor, *, report_id=None):
         scope = self._ticket(app, data["ticket_id"], resolve_target=False)
         outcome = str(data.get("outcome") or "").strip()
-        if not outcome or len(outcome) > 500:
+        if (not outcome and not report_id) or len(outcome) > 500:
             raise ValueError("give this ticket a verifiable outcome of at most 500 characters")
         card = {"ticket_id": scope["ticket_id"], "outcome": outcome}
+        if report_id:
+            card["report_id"] = report_id
         if track == "maintenance":
             ticket = self.tickets.get_ticket(scope["ticket_id"])
             stable = self._basis(app, track)["release_digest"]
@@ -184,7 +189,7 @@ class BuilderWorkPlans:
         return {ref["id"]: ref for ref in [*ticket.get("evidence_refs", []), *(ticket.get("artifact_refs") or [])]
                 if ref.get("id") and ref.get("release_digest") == digest}
 
-    def _edit(self, app, track, draft, action, data, actor):
+    def _edit(self, app, track, draft, action, data, actor, *, report_id=None):
         if action == "configure":
             goal = str(data.get("goal") or "").strip()
             tokens = data.get("max_tokens")
@@ -200,7 +205,7 @@ class BuilderWorkPlans:
                 raise ValueError("the draft already contains this ticket or has reached 50 cards")
             if not ticket_id:
                 raise ValueError("choose a Dev Ticket to add")
-            card = self._admit_card(app, track, data, actor)
+            card = self._admit_card(app, track, data, actor, report_id=report_id)
         else:
             if current is None:
                 raise ValueError("ticket is outside this draft")
@@ -277,7 +282,7 @@ class BuilderWorkPlans:
             )
             if not unstarted:
                 raise ValueError("Builder may have started this package. Reconcile its original operation first")
-            restored.extend({key: card[key] for key in ("ticket_id", "outcome", "maintenance_decision") if key in card}
+            restored.extend({key: card[key] for key in ("ticket_id", "outcome", "maintenance_decision", "report_id") if key in card}
                             for card in package["cards"])
         if len(restored) + len(draft["cards"]) > 50:
             raise ValueError("Make room in the current draft before returning its queued tickets")
@@ -351,6 +356,17 @@ class BuilderWorkPlans:
             iteration = None
             if action in {"add", "add_review_findings"}:
                 additions = [data]
+                reports = {}
+                if action == "add" and "ticket_ids" in data:
+                    ids = data["ticket_ids"]
+                    if (track != "development" or data.keys() - {"ticket_ids", "before_ticket_id"}
+                            or not isinstance(ids, list) or not 1 <= len(ids) <= 50
+                            or not all(isinstance(item, str) and 1 <= len(item) <= 180 for item in ids)
+                            or len(ids) != len(set(ids))):
+                        raise ValueError("Choose up to fifty distinct accepted report tickets for the development draft")
+                    store = DevelopmentReportStore(self.state_dir, subnet_ref=self.publisher_ref)
+                    reports = store.accepted_ticket_reports(application_id, ids)
+                    additions = [{"ticket_id": ticket_id} for ticket_id in ids]
                 if action == "add_review_findings":
                     additions = data.get("findings")
                     if not isinstance(additions, list) or not 1 <= len(additions) <= 50 or not data.get("review_ref"):
@@ -366,7 +382,8 @@ class BuilderWorkPlans:
                         reviewed = _reviewed_alpha(self.tickets.get_ticket(finding["ticket_id"]) or {})
                         if not reviewed or reviewed["id"] != data["review_ref"]:
                             raise ValueError("Select findings from the same reviewed Alpha edition")
-                    self._edit(app, track, state["draft"], "add", {**finding, "before_ticket_id": data.get("before_ticket_id")}, actor)
+                    self._edit(app, track, state["draft"], "add", {**finding, "before_ticket_id": data.get("before_ticket_id")},
+                               actor, report_id=reports.get(finding["ticket_id"]))
             elif action in {"configure", "remove", "move"}:
                 self._edit(app, track, state["draft"], action, data, actor)
             elif action == "approve":
@@ -626,6 +643,10 @@ class BuilderWorkPlans:
                         iteration["available_actions"].append("enable_autostart")
             for card in state["draft"]["cards"]:
                 # Dict insertion order is the reviewed rank of draft cards.
+                if card.get("report_id") and card["ticket_id"] in tickets:
+                    scope = self.tickets.planning_scope_for_ticket(tickets[card["ticket_id"]], resolve_target=False)
+                    checks = scope["qualification"]["acceptance_checks"]
+                    card["outcome"] = checks[0] if checks else ""
                 cards.pop(card["ticket_id"], None)
                 cards[card["ticket_id"]] = {**card, "lane": "planned", "allowed_destinations": ["planned", "backlog"]}
             rows = []

@@ -9,7 +9,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator
 
@@ -23,6 +23,9 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation
 from adaos.services.builder.repair import BuilderRepairService
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_authority_state_dir
+
+if TYPE_CHECKING:
+    from adaos.services.applications.store import ApplicationStore
 
 
 DEVELOPMENT_SIGNAL_SCHEMA = "adaos.development_signal.v1"
@@ -533,7 +536,12 @@ def _automation_target_from_ticket(ticket: Mapping[str, Any]) -> dict[str, str]:
         from adaos.services.builder.workspace import BuilderWorkspaceService
 
         preferred = f"{qualified_type}:{qualified_id}" if qualified_type in {"skill", "scenario"} and qualified_id else None
-        return BuilderWorkspaceService.from_context().resolve_project_repair_target(target_id, preferred_ref=preferred)
+        workspace = BuilderWorkspaceService.from_context()
+        if target_type == "application" and workspace.state_dir is not None:
+            from adaos.services.applications.store import ApplicationStore
+
+            target_id = _application_project_id(target_id, ApplicationStore(workspace.state_dir))
+        return workspace.resolve_project_repair_target(target_id, preferred_ref=preferred)
     if qualified_type in {"skill", "scenario"} and qualified_id:
         return {"object_type": qualified_type, "object_id": qualified_id}
     if target_type in {"skill", "scenario"} and target_id:
@@ -649,11 +657,22 @@ def _project_id_for_materialization(ticket: Mapping[str, Any], development_sourc
     return None
 
 
-def _project_identity_from_ticket(ticket: Mapping[str, Any]) -> dict[str, str]:
+def _application_project_id(application_id: str, applications: ApplicationStore) -> str:
+    try:
+        return applications.get_application(application_id).legacy_project_id
+    except FileNotFoundError:
+        # Older tickets used the project name before Application registration.
+        return application_id
+
+
+def _project_identity_from_ticket(ticket: Mapping[str, Any], *, applications: ApplicationStore | None = None) -> dict[str, str]:
     target = _mapping(ticket.get("target_scope"))
     metadata = _mapping(ticket.get("metadata"))
-    if _text(target.get("type")).lower() in {"application", "project"} and _text(target.get("id")):
-        project_id = _text(target["id"])
+    target_type = _text(target.get("type")).lower().rstrip("s")
+    project_id = _text(target.get("id") or target.get("name"))
+    if target_type in {"application", "project"} and project_id:
+        if target_type == "application" and applications is not None:
+            project_id = _application_project_id(project_id, applications)
         return {"project_ref": f"project:{project_id}", "project_id": project_id}
     for source in (target, metadata):
         project_ref = _text(source.get("project_ref"))
@@ -671,8 +690,8 @@ def _project_identity_from_ticket(ticket: Mapping[str, Any]) -> dict[str, str]:
     return {}
 
 
-def _project_identity_for_package(tickets: Sequence[Mapping[str, Any]]) -> dict[str, str]:
-    identities = [_project_identity_from_ticket(ticket) for ticket in tickets]
+def _project_identity_for_package(tickets: Sequence[Mapping[str, Any]], *, applications: ApplicationStore) -> dict[str, str]:
+    identities = [_project_identity_from_ticket(ticket, applications=applications) for ticket in tickets]
     known = [identity for identity in identities if identity]
     if known and len(known) != len(identities):
         raise ValueError("Builder package project scope is incomplete")
@@ -2585,6 +2604,12 @@ class DevelopmentTicketService:
     state_dir: Path | None = None
 
     @property
+    def application_store(self) -> ApplicationStore:
+        from adaos.services.applications.store import ApplicationStore
+
+        return ApplicationStore(self.state_dir or current_authority_state_dir())
+
+    @property
     def root(self) -> Path:
         path = Path(self.state_dir or current_authority_state_dir()) / "development_tickets"
         path.mkdir(parents=True, exist_ok=True)
@@ -4223,7 +4248,7 @@ class DevelopmentTicketService:
             "development_ticket_owner_area": _text(handoff["ticket"].get("owner_area")) or None,
             **{
                 f"development_ticket_{key}": value
-                for key, value in _project_identity_from_ticket(handoff["ticket"]).items()
+                for key, value in _project_identity_from_ticket(handoff["ticket"], applications=self.application_store).items()
             },
             "development_source_materialization": _source_materialization_ref(
                 materialization
@@ -4413,10 +4438,13 @@ class DevelopmentTicketService:
         ticket = self.get_ticket(ticket_id)
         if not ticket:
             raise KeyError(ticket_id)
-        identity = _project_identity_from_ticket(ticket)
+        return self.planning_scope_for_ticket(ticket, resolve_target=resolve_target)
+
+    def planning_scope_for_ticket(self, ticket: Mapping[str, Any], *, resolve_target: bool = True) -> dict[str, Any]:
+        identity = _project_identity_from_ticket(ticket, applications=self.application_store)
         hints = _autonomous_repair_qualification(ticket)
         return {
-            "ticket_id": ticket_id, "project_id": identity.get("project_id"),
+            "ticket_id": ticket["ticket_id"], "project_id": identity.get("project_id"),
             "target": _automation_target_from_ticket(ticket) if resolve_target else None, "summary": ticket["summary"],
             "terminal": ticket["status"] in TERMINAL_TICKET_STATES,
             "qualification": hints,
@@ -4424,13 +4452,14 @@ class DevelopmentTicketService:
 
     def bind_support_iteration(self, project_id: str, iteration: Mapping[str, Any]) -> None:
         """An approved maintenance case needs independent evidence on both release tracks."""
+        applications = self.application_store
         with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._read()
             changed = False
             for package in iteration["packages"]:
                 for card in package["cards"]:
                     ticket = state["tickets"].get(card["ticket_id"])
-                    if not ticket or _project_identity_from_ticket(ticket).get("project_id") != project_id:
+                    if not ticket or _project_identity_from_ticket(ticket, applications=applications).get("project_id") != project_id:
                         raise ValueError("the approved maintenance ticket is outside the publisher project")
                     basis = {"iteration_id": iteration["iteration_id"], "base": iteration["basis"],
                              "case_ref": card["maintenance_decision"]["reproduction_ref"],
@@ -4520,7 +4549,7 @@ class DevelopmentTicketService:
         if len(target_keys) != 1:
             raise ValueError("Builder package tickets must target one skill or scenario")
         target = targets[0]
-        project_identity = _project_identity_for_package(tickets)
+        project_identity = _project_identity_for_package(tickets, applications=self.application_store)
         qualification_candidates: dict[str, dict[str, Any]] = {}
         qualifications = [_autonomous_repair_qualification(ticket) for ticket in tickets]
         for ticket, qualification in zip(tickets, qualifications, strict=True):
@@ -4657,7 +4686,7 @@ class DevelopmentTicketService:
                 )
                 for ticket in tickets
             ]
-            project_identity = _project_identity_for_package(tickets)
+            project_identity = _project_identity_for_package(tickets, applications=self.application_store)
 
         target_files = list(
             dict.fromkeys(
@@ -4895,7 +4924,7 @@ class DevelopmentTicketService:
         if len({(item["object_type"], item["object_id"]) for item in targets}) != 1:
             raise ValueError("Builder package target changed since planning")
         target = targets[0]
-        project_identity = _project_identity_for_package(ticket_list)
+        project_identity = _project_identity_for_package(ticket_list, applications=self.application_store)
         development_source = development_source_options(_development_source_scope(ticket_list[0], target))
         materialization: dict[str, Any] | None = None
         if automation_service is None:
@@ -9980,7 +10009,7 @@ class DevelopmentTicketService:
             if not ticket:
                 raise KeyError(ticket_id)
             self._assert_expected_revision(ticket, expected_revision)
-            current = _project_identity_from_ticket(ticket)
+            current = _project_identity_from_ticket(ticket, applications=self.application_store)
             if current:
                 if _text(current.get("project_id")) != project_token:
                     raise ValueError("Dev Ticket is already bound to a different Project")
