@@ -162,11 +162,22 @@ def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement
         "kind":"isolated_trial_workspace", "authority":"immutable_candidate", "path":"trials/recipes-1"}}
     ready = {"mode":"immutable_candidate_trial_workspace", "ok":True, "webspace_id":"desktop", "trial":trial, "activation":activation}
     with monkeypatch.context() as patched:
-        patched.setattr(automation, "status", lambda **_: {"session":{"status":"completed", "change_set_id":"unrelated",
-            "links":{"development_ticket_id":ids[1]}, "completion_readiness":{"aprobation":ready}}})
+        session = {"status":"completed", "change_set_id":"unrelated", "links":{"development_ticket_id":ids[1]},
+                   "completion_readiness":{"aprobation":ready}, "current_task_id":"task.ready", "project_ref":"project:recipes",
+                   "object_type":"skill", "object_id":"demo_metrics_skill"}
+        patched.setattr(automation, "status", lambda **_: {"session":session})
         wait = plans.dispatch_next("app_recipes", "development", automation)
         assert wait["reason"] == "review_current_trial" and wait["status"] == "waiting"
         assert wait["review"] == {**identity, "version":"1.0.1", "webspace_id":"desktop", "ticket_id":ids[1]}
+        legacy = {"target_scope":{"component_ref":"skill:demo_metrics_skill"},
+                  "evidence_refs":[{"type":"skill_factory_task","id":"task.ready"}]}
+        with monkeypatch.context() as legacy_ticket:
+            legacy_ticket.setattr(type(plans.tickets), "get_ticket", lambda *args: legacy)
+            legacy_ticket.setattr(type(plans.tickets), "planning_scope_for_ticket", lambda *_, **_opts: {"project_id":None})
+            app, _ = plans._scope("app_recipes", "development")
+            assert plans._current_trial_review(app, head, session)["ticket_id"] == ids[1]
+            legacy["evidence_refs"][0]["id"] = "task.superseded"
+            assert "ticket_id" not in plans._current_trial_review(app, head, session)
         trial["status"] = "accepted"
         assert plans.dispatch_next("app_recipes", "development", automation)["reason"] == "current_builder_change"
         trial["status"] = "trial"

@@ -522,8 +522,16 @@ class BuilderWorkPlans:
         ticket_id = (session.get("links") or {}).get("development_ticket_id")
         if ticket_id:
             ticket = self.tickets.get_ticket(ticket_id)
-            if ticket and self.tickets.planning_scope_for_ticket(ticket, resolve_target=False)["project_id"] in {app.application_id, app.legacy_project_id}:
-                review["ticket_id"] = ticket_id
+            if ticket:
+                scope = self.tickets.planning_scope_for_ticket(ticket, resolve_target=False)
+                # Legacy component tickets keep the worker receipt instead of a Project field.
+                component = f"{session.get('object_type')}:{session.get('object_id')}"
+                owns_task = (not scope["project_id"] and session.get("project_ref") == f"project:{app.legacy_project_id}"
+                             and (ticket.get("target_scope") or {}).get("component_ref") == component
+                             and any(ref.get("type") == "skill_factory_task" and ref.get("id") == session.get("current_task_id")
+                                     for ref in ticket.get("evidence_refs", ()) if ref.get("id")))
+                if scope["project_id"] in {app.application_id, app.legacy_project_id} or owns_task:
+                    review["ticket_id"] = ticket_id
         return review
 
     def _dispatch_package(self, app, track, path, iteration, package, item, automation):
