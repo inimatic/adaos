@@ -594,6 +594,8 @@ class DevTicketRelatedRequest(BaseModel):
     relation: str = "related"
     actor: str = "ui"
     expected_revision: int | None = Field(default=None, ge=1)
+    previous_relation: Literal["blocked_by"] | None = None
+    reason: str = Field(default="", max_length=1000)
 
 
 class DevTicketExternalDraftRequest(BaseModel):
@@ -2621,6 +2623,8 @@ def related_ticket(
             relation=body.relation,
             actor=body.actor,
             expected_revision=body.expected_revision,
+            previous_relation=body.previous_relation,
+            reason=body.reason,
         )
         return {"ok": True, "ticket": ticket, "detail": _ticket_detail(service, ticket)}
     except KeyError as exc:

@@ -4225,6 +4225,64 @@ def test_core_release_fanout_unblocks_project_only_after_verification(tmp_path: 
     Draft202012Validator(_schema("dev_ticket.lifecycle_event.v1.schema.json")).validate(events[-1])
 
 
+def test_core_verification_offers_resume_after_every_blocker_is_verified(tmp_path: Path, monkeypatch) -> None:
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    ticket = _bounded_demo_ticket(service, summary="Review and submit a report batch",
+                                  target_files=["skills/demo_metrics_skill/handlers/main.py"],
+                                  acceptance="Each row has a receipt")
+    ticket_id = ticket["ticket_id"]
+    offers = []
+    monkeypatch.setattr(DevelopmentTicketService, "publish_core_capability_pending_action",
+                        lambda self, target, *, core_ticket_id: offers.append((target, core_ticket_id)))
+    blockers = []
+    for symbol in ("review.edit", "review.receipt"):
+        dependency = service.create_core_capability_request(
+            summary="Publish " + symbol, component_ref="core:sdk", desired_contract=symbol,
+            actor="builder:test", impact="blocker", blocked_ticket_ids=[ticket_id],
+            evidence_refs=[{"type": "contract", "id": symbol}],
+        )["ticket"]["ticket_id"]
+        service.transition_core_ticket(dependency, transition="released", actor="core:maintainer",
+                                       release_ref={"version": "1.2.3"}, evidence_refs=[{"type": "release", "id": symbol}])
+        blockers.append(dependency)
+    for index, dependency in enumerate(blockers):
+        service.transition_core_ticket(dependency, transition="verified", actor="core:evaluator",
+                                       evidence_refs=[{"type": "test", "id": dependency}])
+        if index == 0:
+            assert service.get_ticket(ticket_id)["status"] == "waiting_for_core"
+            assert not offers
+            retried = service.start_autonomous_repair(ticket_id, actor="publisher", automation_service=object())
+            assert not retried["started"] and retried["blocked_by"] == blockers[1:]
+    assert service.get_ticket(ticket_id)["status"] == "ready_for_builder"
+    assert offers == [(ticket_id, blockers[-1])]
+
+
+def test_publisher_can_reclassify_an_obsolete_blocker_without_closing_the_core_ticket(tmp_path: Path) -> None:
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    ticket = _bounded_demo_ticket(service, summary="Group publisher decisions",
+                                  target_files=["skills/demo_metrics_skill/handlers/main.py"],
+                                  acceptance="Each decision survives restart")
+    ticket_id = ticket["ticket_id"]
+    core = service.create_core_capability_request(
+        summary="Enforce finite budgets", component_ref="core:builder", desired_contract="iteration.limit",
+        actor="builder:test", impact="blocker", blocked_ticket_ids=[ticket_id],
+        evidence_refs=[{"type": "contract", "id": "finite-budget"}],
+    )["ticket"]
+    initial = service.get_ticket(ticket_id)
+    args = dict(related_ticket_id=core["ticket_id"], actor="publisher", relation="related",
+                previous_relation="blocked_by", expected_revision=initial["revision"])
+    with pytest.raises(ValueError, match="reason"):
+        service.relate_ticket(ticket_id, **args)
+    reason = "This iteration has a newly authorized budget without a token ceiling"
+    updated = service.relate_ticket(ticket_id, reason=reason, **args)
+    assert updated["status"] == "ready_for_builder" and updated["history"][-1]["reason"] == reason
+    upstream = service.get_ticket(core["ticket_id"])
+    assert upstream["status"] == "accepted"
+    assert [r["relation"] for r in upstream["relation_refs"] if r.get("ticket_id") == ticket_id] == ["related"]
+    assert [r["relation"] for r in updated["relation_refs"] if r.get("ticket_id") == core["ticket_id"]] == ["related"]
+    with pytest.raises(ValueError, match="revision"):
+        service.relate_ticket(ticket_id, reason=reason, **args)
+
+
 def test_generic_core_verify_and_reopen_use_core_lifecycle(tmp_path: Path) -> None:
     service = DevelopmentTicketService(state_dir=tmp_path)
     created = service.create_core_capability_request(
