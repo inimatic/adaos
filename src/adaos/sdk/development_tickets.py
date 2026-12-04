@@ -55,6 +55,12 @@ def compare_editions(application_id: str, left_release_digest: str, right_releas
         application_id, left_release_digest, right_release_digest, check_ids)
 
 
+def read_edition_source(application_id: str, release_digest: str, component_ref: str, entry_name: str,
+                        start_line: int, line_count: int) -> dict[str, Any]:
+    return _publisher_plans("applications.develop").read_edition_source(
+        application_id, release_digest, component_ref, entry_name, start_line, line_count)
+
+
 def change_work_plan(application_id: str, track: str, *, action: str, expected_revision: int,
                      idempotency_key: str, actor: str, data: Mapping[str, Any]) -> dict[str, Any]:
     return _publisher_plans("applications.develop").command(
@@ -300,6 +306,8 @@ __all__ = [
     "get_artifact",
     "get_ticket",
     "get_work_plan",
+    "compare_editions",
+    "read_edition_source",
     "change_work_plan",
     "list_artifacts",
     "list_core_backlog",

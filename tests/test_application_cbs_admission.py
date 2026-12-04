@@ -535,6 +535,69 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         assert observed.authority_epoch == item["authority_epoch"]
 
 
+def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_release_transport(tmp_path):
+    plan, upstream = _release(tmp_path)
+    state = tmp_path / "state"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest({k: v for k, v in compilation.items() if k != "compilation_digest"})
+    NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref="application:mail_client", compilation=compilation, release_plan=plan, package_store=upstream,
+        workspace_ref="workspace:home", evidence_context={"application_id": "mail_client"})
+    missing = next(p for p in plan.packages if p.kind == "skill")
+    fetched = []
+    def fetch(package):
+        fetched.append(package)
+        return upstream.read(package.digest)
+    provider = SimpleNamespace(get_release=lambda project, digest: plan, fetch_package=fetch)
+    executor = ApplicationDeploymentExecutor(runtime=SimpleNamespace(releases=provider), state_dir=state,
+                                             workspace_root=tmp_path / "workspace")
+    for package in plan.packages:
+        if package != missing:
+            executor.package_store.put(upstream.read(package.digest), expected_digest=package.digest)
+    request = dict(application_id="mail_client", project_id="mail_client", release_digest=plan.release.release_digest,
+                   subnet_ref="subnet:publisher", actor_ref="system:applications",
+                   idempotency_key="test-admitted-release")
+    assert executor.reconcile_native_cbs_workspace(**request)["status"] == "reconciled"
+    assert executor.reconcile_native_cbs_workspace(**request)["status"] == "current"
+    assert fetched == [missing]
+    assert executor.package_store.verify(missing.digest).ref == missing
+
+
+def test_auto_reconciliation_after_prewrite_failure_preserves_a_later_workspace(tmp_path):
+    from adaos.services.artifact_pipeline.activation import ActivationError, WorkspaceActivationManager
+
+    plan, store = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    comp = _compilation()
+    comp["application_ref"] = "application:mail_client"
+    comp["compilation_digest"] = canonical_payload_digest({k:v for k,v in comp.items() if k != "compilation_digest"})
+    admitted = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref="application:mail_client", compilation=comp, release_plan=plan, package_store=store,
+        workspace_ref="workspace:home", evidence_context={"application_id":"mail_client"})
+    manager = WorkspaceActivationManager(workspace_root=workspace, state_root=state, package_store=store)
+    key = "test-workspace-reconcile"
+    def interrupt(phase):
+        if phase == "verify":
+            raise ActivationError("provider temporarily missing")
+    with pytest.raises(ActivationError, match="provider temporarily missing"):
+        manager.activate(plan, idempotency_key="native-cbs:"+key, slot_id="mail_client", phase_hook=interrupt)
+    failed_id = manager.operation_id("native-cbs:"+key)
+    assert manager.failed_before_proposed_lock(manager._read_operation(failed_id))
+    other = _scenario_named(tmp_path / "separate", "notes")
+    store.put(other.archive_bytes, expected_digest=other.ref.digest)
+    notes = build_project_release(project_id="notes",version="1.0.0",source_ref=_source("projects/notes/"),
+                                  components=(other.ref,),catalog=PackageCatalog())
+    later = manager.activate(notes, idempotency_key="independent", slot_id="notes", permission_decision=True,
+                             reload_runtime=lambda _lock: True, health_check=lambda _lock: True).workspace_lock
+    result = NativeApplicationCBSActivationService(state, workspace, store, activation_manager=manager).reconcile(
+        admission=admitted,release_plan=plan,application_id="mail_client",idempotency_key=key,actor_ref="system:applications")
+    receipt = manager._read_operation(failed_id)["recovery_receipt"]
+    assert receipt["status"] == "verified_no_workspace_mutation"
+    assert receipt["observed_lock_digest"] == later.to_dict()["lock_digest"]
+    assert {s.project_id for s in result.activation.workspace_lock.slots} == {"mail_client", "notes"}
+
+
 def test_auto_reconciliation_survives_another_workspace_generation_and_retains_unknown_work(tmp_path):
     from adaos.services.artifact_pipeline.activation import ActivationReplayBlocked
 

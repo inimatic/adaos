@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
-from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
+from adaos.domain.artifact_release import ArtifactPackageRef, WorkspaceLock, canonical_payload_digest
 from adaos.domain.capability_binding_state import (
     ApplicationResolution,
     BindingInstance,
@@ -104,6 +104,7 @@ class NativeApplicationCBSActivationService:
     package_store: ContentAddressedPackageStore
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     activation_manager: WorkspaceActivationManager | None = None
+    fetch_package: Callable[[ArtifactPackageRef], bytes] | None = None
 
     def __post_init__(self) -> None:
         self.state_dir = Path(self.state_dir).expanduser().resolve()
@@ -447,6 +448,12 @@ class NativeApplicationCBSActivationService:
             if operation is not None:
                 if operation["release_digest"] != release_plan.release.release_digest:
                     raise ActivationReplayBlocked("Workspace reconciliation belongs to another release")
+                if manager.failed_before_proposed_lock(operation):
+                    # Preserve the original journal while a dependency still conflicts.
+                    # Re-evaluate the exact closure before retiring an unapplied attempt.
+                    manager.admit_release_candidate(release_plan, slot_id=release_plan.release.project_id,
+                                                    fetch_package=self.fetch_package)
+                    operation = manager.recover_interrupted(previous_id)
                 if operation["status"] not in {"completed", "recovered"}:
                     raise ActivationReplayBlocked(f"Recover workspace activation {previous_id} before continuing reconciliation")
             current = manager.load_lock()
@@ -632,7 +639,7 @@ class NativeApplicationCBSActivationService:
             release_plan,
             idempotency_key=f"native-cbs:{idempotency_key}",
             slot_id=release_plan.release.project_id,
-            fetch_package=lambda package: self.package_store.read(package.digest),
+            fetch_package=self.fetch_package or (lambda package: self.package_store.read(package.digest)),
             reload_runtime=reload_runtime,
             health_check=health_check,
             reload_policy=skip_policy if reload_runtime is None else None,

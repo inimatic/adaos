@@ -2011,6 +2011,7 @@ class BuilderAutomationService:
             for item in change_set.get("source_message_ids") or []
             if str(item).strip()
         ][:32]
+        delivery = workflow.get("delivery") or {}
         return {
             "schema": "adaos.builder.workflow_head.v1",
             "object_type": kind,
@@ -2020,6 +2021,8 @@ class BuilderAutomationService:
             "workflow_generation": workflow.get("generation"),
             "change_set_id": str(change_set.get("change_set_id") or "").strip() or None,
             "change_set_status": str(change_set.get("status") or "").strip() or None,
+            "review_trial": {key: delivery.get(key) for key in ("candidate_id", "package_digest", "release_digest")}
+                if governed.get("state") == "trial_review" and delivery.get("status") == "trial" and not delivery.get("decided_at") else None,
             # Package routing must bind Automation to the exact accepted
             # Prototype rather than treating any historical package link as
             # sufficient.  Keep this projection intentionally small: callers

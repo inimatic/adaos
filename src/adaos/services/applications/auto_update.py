@@ -21,6 +21,7 @@ from adaos.services.applications.service import (
     APPLICATION_OPERATION_PLANNER_REVISION,
     ApplicationService,
 )
+from adaos.services.artifact_pipeline.activation import SharedSkillConflict, WorkspaceSlotPackageConflict
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.runtime_lifecycle import admit_runtime_work, is_draining
 
@@ -718,6 +719,10 @@ class ApplicationAutoUpdateService:
                     item["retried_terminal_operation_ids"] = retry_chain
                 if failed_retry_chain:
                     item["retried_failed_operation_ids"] = failed_retry_chain
+            except (SharedSkillConflict, WorkspaceSlotPackageConflict) as exc:
+                from adaos.services.applications.finalization_runtime import finalization_failure
+                item.update(status="review_required", blockers=["component_conflicts"],
+                            conflict=finalization_failure(exc), next_action="applications.submit_development_report")
             except Exception as exc:
                 item["status"] = "failed"
                 item["error"] = {
