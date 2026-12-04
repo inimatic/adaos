@@ -184,7 +184,7 @@ class ProjectSourceSync:
         folder = self.root / scope['project_id'] / 'operations' / _token(operation_id)
         return folder / 'intent.json', folder / 'source.zip'
 
-    def _verify(self, intent: dict, response: dict) -> dict:
+    def _verified_snapshot(self, intent: dict, response: dict) -> SourceSnapshot:
         for key, expected in intent['request'].items():
             if key != 'archive_b64' and response.get(key) != expected:
                 raise SourceSyncError(f'Remote source marker differs: {key}')
@@ -202,7 +202,7 @@ class ProjectSourceSync:
             raise SourceSyncError('Remote full-Project source proof differs from retained snapshot')
         if intent.get('commit') and intent['commit'] != response['commit']:
             raise SourceSyncError('Source receipt commit changed')
-        return {k: v for k, v in response.items() if k != 'archive_b64'}
+        return snapshot
 
     def _reconcile(self, intent: dict, intent_path: Path) -> dict:
         request = intent['request']
@@ -212,7 +212,8 @@ class ProjectSourceSync:
             if intent.get('state') == 'remote_confirmed':
                 raise SourceSyncError('Previously confirmed remote source retention ref disappeared')
             return intent
-        receipt = self._verify(intent, response)
+        self._verified_snapshot(intent, response)
+        receipt = {k: v for k, v in response.items() if k != 'archive_b64'}
         result = {**intent, 'state': 'remote_confirmed', 'commit': receipt['commit'], 'receipt': receipt}
         atomic_write_json(intent_path, result)
         confirmed_path = self.root / scope['project_id'] / 'confirmed.json'
@@ -431,21 +432,27 @@ class ProjectSourceSync:
                     'project_count': len(projects), 'projects': projects, 'conflicting_owners': conflicts,
                     'unowned_components': unowned, 'remote_proof': 'receipt_inventory_only_not_fresh_remote_verification'}
 
-    def restore(self, project_id: str, change_id: str, *, operation_id: str, destination: Path) -> dict:
-        """Restore only into a clean destination; applying to active DEV is separate."""
+    def read_confirmed_snapshot(self, project_id: str, change_id: str, *, operation_id: str) -> tuple[dict, SourceSnapshot]:
+        """Read a retained whole-Project generation through the publisher's remote proof."""
         scope = self._scope(project_id, change_id)
         intent_path, _ = self._paths(scope, operation_id)
         intent = self._read_json(intent_path)
         if not intent or intent['state'] != 'remote_confirmed':
             raise SourceSyncError('Restore requires a confirmed source operation')
+        if any(intent['request'].get(key) != value for key, value in scope.items()):
+            raise SourceSyncError('Confirmed source belongs to another change or publisher')
         response = self.transport.read(scope, operation_id, intent['commit'])
         if not response:
             raise SourceSyncError('Confirmed remote source is unavailable')
-        self._verify(intent, response)
-        snapshot = SourceSnapshot.from_archive(base64.b64decode(response['archive_b64'], validate=True))
+        snapshot = self._verified_snapshot(intent, response)
+        return {key: value for key, value in response.items() if key != 'archive_b64'}, snapshot
+
+    def restore(self, project_id: str, change_id: str, *, operation_id: str, destination: Path) -> dict:
+        """Restore only into a clean destination; applying to active DEV is separate."""
+        receipt, snapshot = self.read_confirmed_snapshot(project_id, change_id, operation_id=operation_id)
         snapshot.materialize(Path(destination))
         restored = capture_project(Path(destination), project_id)
         if restored.digest != snapshot.digest:
             raise SourceSyncError('Clean restore inventory differs')
-        return {'state': 'restored', 'project_id': project_id, 'commit': intent['commit'],
+        return {'state': 'restored', 'project_id': project_id, 'commit': receipt['commit'],
                 'snapshot_digest': restored.digest, 'inventory': restored.inventory}

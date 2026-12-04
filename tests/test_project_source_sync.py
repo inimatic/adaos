@@ -314,6 +314,39 @@ def test_wrong_remote_tree_is_not_a_confirmation(source):
         service().checkpoint('demo', 'change_one', operation_id='op_one')
 
 
+def test_edition_source_read_keeps_remote_identity_and_returns_only_requested_lines(source, monkeypatch):
+    from adaos.services.builder import edition_evidence
+    workspace, remote, service = source
+    path = 'skills/worker/tests/test_worker.py'
+    (workspace / path).write_bytes(b'def test_retained():\n    assert True\n')
+    sync = service()
+    custody = sync.checkpoint('demo', 'change_one', operation_id='edition-one')['confirmed']
+    (workspace / path).write_text('raise RuntimeError("later DEV")', encoding='utf-8')
+    ref = SimpleNamespace(repository=custody['repository'], revision=custody['commit'],
+                          to_dict=lambda: {'repository': custody['repository'], 'revision': custody['commit']})
+    project = SimpleNamespace(project_id='demo', source_ref=ref, validation_evidence=[{'source_custody': custody}])
+    candidate = SimpleNamespace(project_id='demo', change_ids=['previous_change', 'change_one'])
+    monkeypatch.setattr(edition_evidence, '_retained_edition', lambda *_: (SimpleNamespace(project_release=project), candidate))
+    digest = sha256_digest(b'release')
+    app = SimpleNamespace(application_id='demo')
+    def read(name, start=1, count=1):
+        return edition_evidence.read_edition_source(None, app, digest, name, start, count, sync=sync)
+    sample = read(path, 2)
+    assert sample['text'] == '    assert True' and sample['end_line'] == sample['total_lines'] == 2
+    assert sample['file_digest'] == sha256_digest(b'def test_retained():\n    assert True\n')
+    assert sample['snapshot_digest'] == custody['snapshot_digest']
+    for outside in ('../other', 'skills/worker/../../other', 'skills/worker/.env', 'skills/other/source.py'):
+        with pytest.raises(ValueError):
+            read(outside)
+    with pytest.raises(ValueError, match='up to 40'):
+        read(path, 1, 41)
+    with pytest.raises(SourceSyncError, match='another change'):
+        sync.read_confirmed_snapshot('demo', 'other_change', operation_id='edition-one')
+    remote.receipts['edition-one']['tree'] = 'f' * 40
+    with pytest.raises(SourceSyncError, match='proof differs'):
+        read(path)
+
+
 @pytest.mark.skipif(not os.getenv('ADAOS_SOURCE_SYNC_MODULE'), reason='requires explicitly built Root source module')
 def test_core_root_git_process_boundary_and_clean_restore(source, tmp_path):
     workspace, _, _ = source

@@ -3974,6 +3974,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "applications.review_development_reports": "applications.publisher.triage",
         "applications.development.work_plan": "applications.develop",
         "applications.development.compare_editions": "applications.develop",
+        "applications.development.read_edition_source": "applications.develop",
         "applications.development.change_work_plan": "applications.develop",
         "applications.development.list_operations": "applications.develop",
         "applications.development.get_operation": "applications.develop",

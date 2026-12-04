@@ -133,7 +133,7 @@ def component_only_trial(candidate_basis, monkeypatch):
             assert operation_id == 'original-checkpoint'
             return state / 'intent.json', state / 'source.zip'
         def _read_json(self, path):
-            return {'state': 'remote_confirmed', 'receipt': receipt}
+            return {'state': 'remote_confirmed', 'request': {'change_id': 'original-change'}, 'receipt': receipt}
         def restore(self, project_id, change_id, *, operation_id, destination):
             calls.append(destination)
             source.materialize(destination)
