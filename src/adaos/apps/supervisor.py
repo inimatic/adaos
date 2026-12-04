@@ -915,11 +915,23 @@ def _read_update_attempt() -> dict[str, Any] | None:
 
 
 def _write_update_attempt(payload: dict[str, Any]) -> dict[str, Any]:
-    return _UPDATE_ATTEMPTS.write(
-        _supervisor_update_attempt_path(),
-        payload,
-        write_json=_write_json,
-    )
+    path = _supervisor_update_attempt_path()
+    attempt = _UPDATE_ATTEMPTS.write(path, payload, write_json=_write_json)
+    try:
+        from adaos.services.core_update_observation import record_attempt
+        from adaos.services.node_config import load_config
+        from adaos.services.operation_registry import OperationRegistry
+
+        base = current_base_dir()
+        if path == base / "state" / "supervisor" / "update_attempt.json" and (base / "node.yaml").is_file():
+            config = load_config()
+            journal = OperationRegistry(path.parent, config.subnet_id, config.node_id)
+            # A busy observer must not hold up the update. The active runtime
+            # can recover the authoritative attempt file independently.
+            record_attempt(journal, attempt, timeout=0.1)
+    except Exception:
+        _LOG.exception("Unable to record public Core update progress for later exchange")
+    return attempt
 
 
 def _write_update_attempt_preserving_subsequent_transition(

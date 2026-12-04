@@ -73,9 +73,9 @@ class OperationRegistry:
         return cls(ctx.paths.state_dir(), ctx.config.subnet_id, ctx.config.node_id)
 
     @contextmanager
-    def connect(self):
+    def connect(self, *, timeout=5):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+        with closing(sqlite3.connect(self.path, timeout=timeout)) as db:
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 db.execute("PRAGMA journal_mode=WAL")
                 db.executescript("""
@@ -171,6 +171,9 @@ class OperationRegistry:
         return {"epoch": epoch, "start": start, "seq": rows[-1][0] if rows else start,
                 "rows": [json.loads(row[1]) for row in rows]}
 
+    def local_page(self, db, cursor):
+        return self._page(db, cursor, self.node_id, upstream=True)
+
     def _ingest(self, db, peer, page, *, upstream):
         if not isinstance(page, dict) or not isinstance(page.get("rows"), list) or len(page["rows"]) > PAGE_SIZE:
             raise ValueError("Invalid operation page")
@@ -194,7 +197,7 @@ class OperationRegistry:
     def request(self, hub):
         with self.connect() as db:
             return {"t": "operations.exchange", "seen": self.cursor(db, "read:" + hub),
-                    "page": self._page(db, self.cursor(db, "sent:" + hub), hub, upstream=True)}
+                    "page": self.local_page(db, self.cursor(db, "sent:" + hub))}
 
     def respond(self, peer, request):
         seen = request.get("seen")
