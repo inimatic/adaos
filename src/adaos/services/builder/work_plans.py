@@ -569,6 +569,11 @@ class BuilderWorkPlans:
             if state.get("application_id") and any(row.get("autostart") for row in state["iterations"]):
                 self.dispatch_next(state["application_id"], path.stem, automation)
 
+    def compare_editions(self, application_id: str, left_digest: str, right_digest: str, check_ids: list[str]) -> dict:
+        from adaos.services.builder.edition_evidence import compare_editions
+        app, _ = self._scope(application_id, "development")
+        return compare_editions(self.applications, app, left_digest, right_digest, check_ids)
+
     def board(self, application_id: str) -> dict:
         tracks = {}
         app, _ = self._scope(application_id, "development")
