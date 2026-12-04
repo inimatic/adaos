@@ -1827,6 +1827,43 @@ def _fail_root_restart_attempt(
     )
 
 
+def _validated_restart_owner(status: dict[str, Any], runtime: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Recover a prepared runner's lost root handoff from the Supervisor-owned attempt."""
+    plan = status.get("plan") or {}
+    if not (
+        runtime and runtime.get("runtime_api_ready") is True
+        and (status.get("state"), status.get("phase")) == ("succeeded", "validate")
+        and status.get("root_promotion_required") is False
+        and isinstance(plan, dict) and plan.get("state") == "prepared_restart"
+    ):
+        return None
+    attempt = _read_update_attempt() or {}
+    origin = attempt.get("restart_requested_by_instance_id")
+    requested_at = _epoch(attempt.get("restart_requested_at"))
+    handoff = attempt.get("last_status") or {}
+    if not (
+        _is_root_restart_pending_attempt(attempt) and attempt.get("action") == "update"
+        and origin and origin != _SUPERVISOR_INSTANCE_ID
+        and 0 < requested_at <= _SUPERVISOR_INSTANCE_STARTED_AT
+        and isinstance(handoff, dict) and _is_root_restart_pending_status(handoff)
+        and handoff.get("restart_requested_by_instance_id") == origin
+        and _epoch(handoff.get("restart_requested_at")) == requested_at
+    ):
+        return None
+    slot = status.get("target_slot")
+    commit = attempt.get("target_version")
+    manifest = active_slot_manifest() or {}
+    if not (
+        slot and slot == runtime.get("active_slot") == handoff.get("target_slot") == manifest.get("slot")
+        and commit and commit == status.get("target_version") == handoff.get("target_version") == manifest.get("git_commit")
+        and manifest.get("source_policy") and manifest["source_policy"] == attempt.get("source_policy")
+    ):
+        return None
+    from adaos.services.core_update_admission import confirm_ready_source
+
+    return attempt if confirm_ready_source(slot, manifest, serving_runtime=runtime) else None
+
+
 def _finalize_runtime_boot_status_from_supervisor(*, runtime: dict[str, Any] | None = None) -> dict[str, Any] | None:
     current = read_core_update_status()
     if _is_root_restart_pending_status(current) and not _root_restart_crossed_supervisor_generation(current):
@@ -1835,23 +1872,29 @@ def _finalize_runtime_boot_status_from_supervisor(*, runtime: dict[str, Any] | N
         **({"serving_runtime": runtime} if runtime is not None else {}))
     if not isinstance(finalized, dict):
         return None
-    if float(finalized.get("root_restart_completed_at") or 0.0) > 0.0:
-        finalized = dict(finalized)
-        for key in (
-            "root_promotion_supervisor_instance_id",
-            "root_promotion_supervisor_pid",
-            "root_promotion_supervisor_started_at",
-            "restart_requested_by_instance_id",
-            "restart_requested_by_pid",
-            "restart_requested_by_started_at",
-        ):
-            if key not in finalized and current.get(key) is not None:
-                finalized[key] = current[key]
-        finalized["root_restart_completed_by_instance_id"] = _SUPERVISOR_INSTANCE_ID
-        finalized["root_restart_completed_by_pid"] = os.getpid()
-        finalized["root_restart_completed_by_started_at"] = _SUPERVISOR_INSTANCE_STARTED_AT
-        finalized = write_core_update_status(finalized)
-    return finalized
+    if finalized.get("root_restart_completed_by_instance_id"):
+        return finalized
+    owner = current
+    if not _epoch(finalized.get("root_restart_completed_at")):
+        owner = _validated_restart_owner(finalized, runtime)
+        if owner is None:
+            return finalized
+        finalized = {**finalized, "root_restart_completed_at": time.time()}
+    finalized = dict(finalized)
+    for key in (
+        "root_promotion_supervisor_instance_id",
+        "root_promotion_supervisor_pid",
+        "root_promotion_supervisor_started_at",
+        "restart_requested_by_instance_id",
+        "restart_requested_by_pid",
+        "restart_requested_by_started_at",
+    ):
+        if key not in finalized and owner.get(key) is not None:
+            finalized[key] = owner[key]
+    finalized["root_restart_completed_by_instance_id"] = _SUPERVISOR_INSTANCE_ID
+    finalized["root_restart_completed_by_pid"] = os.getpid()
+    finalized["root_restart_completed_by_started_at"] = _SUPERVISOR_INSTANCE_STARTED_AT
+    return write_core_update_status(finalized)
 
 
 def _reconcile_update_status(payload: dict[str, Any]) -> dict[str, Any]:
