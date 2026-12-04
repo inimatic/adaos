@@ -67,6 +67,22 @@ def _application_service():
     return get_application_service(_state_dir())
 
 
+def get_work_plan(application_id: str) -> dict[str, Any]:
+    from adaos.sdk import development_tickets
+    return development_tickets.get_work_plan(application_id)
+
+
+def change_work_plan(application_id: str, track: str, *, action: str, data: Mapping[str, Any],
+                     expected_revision: int, actor_ref: str, subnet_ref: str, capability: str,
+                     idempotency_key: str) -> dict[str, Any]:
+    from adaos.sdk import development_tickets
+    from adaos.sdk.applications import _mutation_identity
+    actor, _, _, key = _mutation_identity(actor_ref, subnet_ref, capability, idempotency_key,
+                                          required_capability="applications.develop")
+    return development_tickets.change_work_plan(application_id, track, action=action, data=data,
+                                                expected_revision=expected_revision, actor=actor, idempotency_key=key)
+
+
 def _distribution_service():
     try:
         return get_application_distribution_service()

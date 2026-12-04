@@ -2118,6 +2118,8 @@ def _autonomous_package_brief(
 ) -> str:
     context = _mapping(repair.get("context"))
     package = _mapping(context.get("package"))
+    plan = _mapping(package.get("work_plan"))
+    outcomes = _mapping(plan.get("outcomes"))
     ticket_items = []
     for ticket in tickets:
         ticket_id = _text(ticket.get("ticket_id"))
@@ -2151,6 +2153,7 @@ def _autonomous_package_brief(
                 "tool": "get_dev_ticket",
                 "arguments": {"ticket_id": ticket_id},
             },
+            **({"planned_outcome": outcomes[ticket_id]} if ticket_id in outcomes else {}),
         })
     repair_hints = _mapping(package.get("repair_hints"))
     if _text(repair_hints.get("execution_route")) == "prototype_first":
@@ -2172,6 +2175,7 @@ def _autonomous_package_brief(
         "summary": _text(repair.get("summary")),
         "target": target,
         "issues": ticket_items,
+        **({"approved_iteration": {key: plan[key] for key in ("iteration_id", "track", "goal", "basis")}} if plan else {}),
         "policy": {
             "publication_required": True,
             "one_release_for_package": True,
@@ -4386,6 +4390,20 @@ class DevelopmentTicketService:
             raise KeyError(ticket_id)
         return _autonomous_repair_qualification(ticket)
 
+    def planning_scope(self, ticket_id: str, *, resolve_target: bool = True) -> dict[str, Any]:
+        """Return the reviewed execution inputs without preparing a source or creating work."""
+        ticket = self.get_ticket(ticket_id)
+        if not ticket:
+            raise KeyError(ticket_id)
+        identity = _project_identity_from_ticket(ticket)
+        hints = _autonomous_repair_qualification(ticket)
+        return {
+            "ticket_id": ticket_id, "project_id": identity.get("project_id"),
+            "target": _automation_target_from_ticket(ticket) if resolve_target else None, "summary": ticket["summary"],
+            "terminal": ticket["status"] in TERMINAL_TICKET_STATES,
+            "qualification": hints,
+        }
+
     def plan_builder_package(
         self,
         ticket_ids: Sequence[str],
@@ -4396,6 +4414,7 @@ class DevelopmentTicketService:
         workspace_service: Any | None = None,
         source_strategy: str | None = None,
         idempotency_key: str | None = None,
+        work_plan: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         ids = list(dict.fromkeys(_text(item) for item in ticket_ids if _text(item)))
         if not ids:
@@ -4403,7 +4422,7 @@ class DevelopmentTicketService:
         if len(ids) > 12:
             raise ValueError("Builder package supports at most 12 tickets")
         service = repair_service or BuilderRepairService(state_dir=self.state_dir)
-        request = {"tickets": ids, "budget": execution_budget, "source_strategy": source_strategy}
+        request = {"tickets": ids, "budget": execution_budget, "source_strategy": source_strategy, "work_plan": work_plan}
         request_digest = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
         package_id = f"bpackage.{new_id()}"
         if idempotency_key is not None:
@@ -4592,6 +4611,8 @@ class DevelopmentTicketService:
                 for check in qualification.get("acceptance_checks") or []
             )
         )
+        if work_plan:
+            acceptance_checks = list(dict.fromkeys([*acceptance_checks, *work_plan["outcomes"].values()]))
         if len(target_refs) > 20 or len(acceptance_checks) > 24:
             raise ValueError(
                 f"Builder package has {len(target_refs)} target refs and {len(acceptance_checks)} "
@@ -4708,6 +4729,7 @@ class DevelopmentTicketService:
                     "package_id": package_id,
                     "ticket_ids": ids,
                     "request_digest": request_digest,
+                    **({"work_plan": dict(work_plan)} if work_plan else {}),
                     "target": target,
                     **project_identity,
                     "repair_hints": repair_hints,
@@ -4775,12 +4797,17 @@ class DevelopmentTicketService:
         mcp: Mapping[str, Any] | None = None,
         prototype_submitter: Callable[..., Mapping[str, Any]] | None = None,
         prototype_status_reader: Callable[..., Mapping[str, Any]] | None = None,
+        _queued_iteration: str | None = None,
     ) -> dict[str, Any]:
         service = repair_service or BuilderRepairService(state_dir=self.state_dir)
         matches = service.list(package_id=_text(package_id))
         if len(matches) != 1:
             raise KeyError(package_id)
         repair = matches[0]
+        package = _mapping(_mapping(repair.get("context")).get("package"))
+        plan = _mapping(package.get("work_plan"))
+        if plan and (plan.get("iteration_id") != _queued_iteration or plan.get("track") != "development"):
+            raise ValueError("Start this approved iteration from the work plan so Builder can reconcile the current writer")
         ticket_ids = [_text(item) for item in repair.get("ticket_ids") or [] if _text(item)]
         tickets = [self.get_ticket(ticket_id) for ticket_id in ticket_ids]
         if not tickets or any(ticket is None for ticket in tickets):
@@ -4851,7 +4878,6 @@ class DevelopmentTicketService:
                 or development_source
             )
 
-        package = _mapping(_mapping(repair.get("context")).get("package"))
         planned_project_identity = {
             key: _text(package.get(key))
             for key in ("project_ref", "project_id")
@@ -7784,6 +7810,7 @@ class DevelopmentTicketService:
         status_group: str | None = None,
         target_id: str | None = None,
         target_tokens: Sequence[str] = (),
+        project_ids: Sequence[str] = (),
         kind: str | None = None,
         exclude_kind: str | None = None,
         scenario_id: str | None = None,
@@ -7809,6 +7836,9 @@ class DevelopmentTicketService:
             _normalized_ticket_view(item)
             for item in self._read_snapshot()["tickets"].values()
         ]
+        if project_ids:
+            projects = set(project_ids)
+            tickets = [item for item in tickets if _project_identity_from_ticket(item).get("project_id") in projects]
         if status:
             allowed = {_text(part) for part in _text(status).split(",") if _text(part)}
             tickets = [item for item in tickets if _text(item.get("status")) in allowed]

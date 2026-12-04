@@ -37,6 +37,26 @@ def get_ticket(ticket_id: str) -> dict[str, Any] | None:
     return _service().get_ticket(ticket_id)
 
 
+def _publisher_plans(capability: str):
+    from adaos.sdk.applications import _admit_active_skill_capability, _local_subnet_ref
+    from adaos.services.builder.work_plans import BuilderWorkPlans
+    from adaos.services.runtime_paths import current_authority_state_dir
+    _admit_active_skill_capability(capability)
+    return BuilderWorkPlans(current_authority_state_dir(), _local_subnet_ref())
+
+
+def get_work_plan(application_id: str) -> dict[str, Any]:
+    return _publisher_plans("applications.develop").board(application_id)
+
+
+def change_work_plan(application_id: str, track: str, *, action: str, expected_revision: int,
+                     idempotency_key: str, actor: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    return _publisher_plans("applications.develop").command(
+        application_id, track, action=action, expected_revision=expected_revision,
+        idempotency_key=idempotency_key, actor=actor, data=data,
+    )
+
+
 def list_core_backlog(**filters: Any) -> dict[str, Any]:
     return _service().list_core_backlog(**filters)
 
@@ -273,6 +293,8 @@ __all__ = [
     "create_ticket",
     "get_artifact",
     "get_ticket",
+    "get_work_plan",
+    "change_work_plan",
     "list_artifacts",
     "list_core_backlog",
     "list_events",

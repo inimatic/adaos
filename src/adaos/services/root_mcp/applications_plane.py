@@ -64,6 +64,32 @@ def _builder_contracts() -> list[RootMcpToolContract]:
     }
     result = [
         RootMcpToolContract(
+            id="applications.development.work_plan", title="Read publisher work plan",
+            surface=RootMcpSurface.DEVELOPMENT, summary="Read both release tracks, draft order, approved packages and observed work.",
+            input_schema=schema_object(properties=application_id, required=["application_id"]), output_schema=deepcopy(response),
+            required_capability="applications.develop", metadata={**metadata, "handler": "publisher_work_plan"},
+        ),
+        RootMcpToolContract(
+            id="applications.development.change_work_plan", title="Change publisher work plan",
+            surface=RootMcpSurface.DEVELOPMENT, summary="Edit the draft, approve its exact revision, or enqueue approved work.",
+            input_schema=schema_object(properties={
+                **application_id, "track": {"enum": ["development", "maintenance"]},
+                "action": {"enum": ["configure", "add", "remove", "move", "approve", "enqueue", "withdraw"]},
+                "expected_revision": {"type": "integer", "minimum": 0},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+                "data": schema_object(properties={
+                    "goal": {"type": "string", "maxLength": 1000}, "max_tokens": {"type": "integer", "minimum": 1},
+                    "ticket_id": {"type": "string", "maxLength": 180}, "outcome": {"type": "string", "maxLength": 500},
+                    "before_ticket_id": {"type": ["string", "null"], "maxLength": 180},
+                    "iteration_id": {"type": "string", "maxLength": 180}, "release_digest": digest_or_null,
+                    "reproduction_ref": {"type": "string", "maxLength": 200},
+                    "autostart": {"type": "boolean"},
+                }),
+            }, required=["application_id", "track", "action", "expected_revision", "idempotency_key", "data"]),
+            output_schema=deepcopy(response), required_capability="applications.develop", side_effects="write",
+            metadata={**metadata, "handler": "publisher_change_work_plan"},
+        ),
+        RootMcpToolContract(
             id="applications.development.list_operations",
             title="List Application development operations",
             surface=RootMcpSurface.DEVELOPMENT,
@@ -4044,6 +4070,20 @@ def _builder_request(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in arguments.items() if key != "_mcp_context"}
 
 
+def _handle_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    return _builder_sdk().get_work_plan(arguments["application_id"])
+
+
+def _handle_change_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return {"would_apply": arguments["action"], "track": arguments["track"], "expected_revision": arguments["expected_revision"]}
+    return _builder_sdk().change_work_plan(
+        arguments["application_id"], arguments["track"], action=arguments["action"],
+        data=arguments["data"], expected_revision=arguments["expected_revision"],
+        **_mcp_mutation_context(arguments, "applications.develop"),
+    )
+
+
 def _handle_development_list_operations(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
@@ -4816,6 +4856,8 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.set_prerelease_rollout": _handle_set_prerelease_rollout,
         "applications.record_prerelease_health": _handle_record_prerelease_health,
         "applications.development.list_operations": _handle_development_list_operations,
+        "applications.development.work_plan": _handle_work_plan,
+        "applications.development.change_work_plan": _handle_change_work_plan,
         "applications.development.get_operation": _handle_development_get_operation,
         "applications.development.reconcile_operation": _handle_development_reconcile_operation,
         "applications.development.create": _handle_development_create,
