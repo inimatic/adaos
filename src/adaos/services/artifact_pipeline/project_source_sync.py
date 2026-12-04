@@ -184,6 +184,44 @@ class ProjectSourceSync:
         folder = self.root / scope['project_id'] / 'operations' / _token(operation_id)
         return folder / 'intent.json', folder / 'source.zip'
 
+    def _change_heads(self, project_id: str) -> dict:
+        index = self.root / project_id / 'change-heads.json'
+        if index.is_file():
+            return self._read_json(index)
+        operations = index.parent / 'operations'
+        if not operations.is_dir():
+            return {}
+        # Older stores kept a single Project head. The confirmed intents still
+        # identify each Change and its sequence, including changes now offline.
+        heads = {}
+        for path in operations.glob('*/intent.json'):
+            intent = self._read_json(path)
+            if intent.get('state') != 'remote_confirmed':
+                continue
+            request = intent['request']
+            if (request['project_id'], request['subnet_id'], request['node_id']) != (project_id, self.subnet, self.node):
+                raise SourceSyncError('Confirmed source belongs to another publisher or Project')
+            change = _token(request['change_id'])
+            if intent['sequence'] > heads.get(change, {}).get('sequence', 0):
+                heads[change] = {'sequence': intent['sequence'], 'operation_id': request['operation_id']}
+        atomic_write_json(index, heads)
+        return heads
+
+    def _confirmation(self, scope: dict) -> dict:
+        project = scope['project_id']
+        latest = self._read_json(self.root / project / 'confirmed.json')
+        head = self._change_heads(project).get(scope['change_id'])
+        if not head or (head['operation_id'] == latest.get('operation_id') and latest.get('change_id') == scope['change_id']):
+            return latest
+        path, _ = self._paths(scope, head['operation_id'])
+        intent = self._read_json(path)
+        receipt = intent.get('receipt') or {}
+        if (intent.get('state') != 'remote_confirmed' or intent.get('sequence') != head['sequence']
+                or receipt.get('operation_id') != head['operation_id']
+                or any(receipt.get(key) != value for key, value in scope.items())):
+            raise SourceSyncError('Change source head differs from its retained operation')
+        return {**receipt, 'local_sequence': head['sequence']}
+
     def _verified_snapshot(self, intent: dict, response: dict) -> SourceSnapshot:
         for key, expected in intent['request'].items():
             if key != 'archive_b64' and response.get(key) != expected:
@@ -216,6 +254,10 @@ class ProjectSourceSync:
         receipt = {k: v for k, v in response.items() if k != 'archive_b64'}
         result = {**intent, 'state': 'remote_confirmed', 'commit': receipt['commit'], 'receipt': receipt}
         atomic_write_json(intent_path, result)
+        heads = self._change_heads(scope['project_id'])
+        if intent['sequence'] > heads.get(scope['change_id'], {}).get('sequence', 0):
+            heads[scope['change_id']] = {'sequence': intent['sequence'], 'operation_id': request['operation_id']}
+            atomic_write_json(self.root / scope['project_id'] / 'change-heads.json', heads)
         confirmed_path = self.root / scope['project_id'] / 'confirmed.json'
         previous = self._read_json(confirmed_path)
         if int(intent['sequence']) >= int(previous.get('local_sequence', 0)):
@@ -335,12 +377,14 @@ class ProjectSourceSync:
             # A malformed/ambiguous current DEV must not hide a retained receipt
             # or remote outage. Capture/write admission remains strict.
             local_diagnostic = {'code': getattr(exc, 'code', 'local_source_unverified'), 'detail': str(exc)}
-        confirmed = self._read_json(self.root / scope['project_id'] / 'confirmed.json')
+        confirmed = self._confirmation(scope)
         return {'project_id': scope['project_id'], 'local_revision': local_revision,
                 'local_availability': 'verified' if local_revision else 'unverified',
                 'local_diagnostic': local_diagnostic,
                 'captured_revision': (intent or {}).get('snapshot_digest'),
                 'confirmed_revision': confirmed.get('snapshot_digest'), 'confirmed': confirmed or None,
+                'confirmation_scope': ('change' if confirmed.get('change_id') == scope['change_id'] else
+                                       'project' if confirmed else None),
                 'integration': confirmed.get('integration'),
                 'state': ('local_unverified' if local_revision is None else
                           'synchronized' if confirmed.get('snapshot_digest') == local_revision else 'local_changes'),
@@ -364,16 +408,19 @@ class ProjectSourceSync:
                     observed = self._reconcile(self._read_json(path), path)
                     if observed['state'] in {'remote_confirmed', 'rejected'}:
                         atomic_write_json(self.root / 'active.json', {})
+                        active = {}
                     else:
                         pending_remote = remote if active['scope'] == scope else self.transport.status(active['scope'])
                         expected = observed['request']
                         if any(pending_remote.get(key) != expected['expected_' + key] for key in ('base', 'head', 'writer')):
                             divergent = True
-                confirmed = self._read_json(self.root / project_id / 'confirmed.json')
+                confirmed = self._confirmation(scope)
                 if confirmed:
                     path, _ = self._paths(scope, confirmed['operation_id'])
                     # Receipt belongs to its original Change, not the requested current Change.
-                    observed = self._reconcile(self._read_json(path), path)
+                    verified = self._reconcile(self._read_json(path), path)
+                    if not active:
+                        observed = verified
                     if confirmed.get('change_id') == change_id and remote.get('head') != confirmed['commit']:
                         divergent = True
             except Exception as exc:
