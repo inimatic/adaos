@@ -8,6 +8,7 @@ from adaos.services.applications.auto_update import (
     ApplicationAutoUpdateService,
     automatic_update_blockers,
 )
+from adaos.services.applications.store import ApplicationStore
 
 
 def _model(*, auto: bool = True) -> dict:
@@ -633,7 +634,9 @@ def test_auto_update_keeps_exact_conflict_and_report_action_for_publisher_review
     assert result["status"] == "input_required"
     run_folder = tmp_path / "applications" / "auto_update_runs" / result["run_id"]
     assert json.loads((run_folder / "run.json").read_bytes())["status"] == result["status"]
-    assert json.loads((run_folder / "observation.json").read_bytes())["status"] == result["status"]
+    events, _ = ApplicationStore(tmp_path).list_operation_events()
+    assert [event["operation"]["status"] for event in events
+            if event["operation"]["operation_id"] == result["run_id"]] == ["running", "input_required"]
     assert outcome["status"] == "review_required" and outcome["blockers"] == ["component_conflicts"]
     assert outcome["conflict"]["project_id"] == "notes" and outcome["conflict"]["active_version"] == "1.0.0"
     assert outcome["next_action"] == "applications.submit_development_report"
