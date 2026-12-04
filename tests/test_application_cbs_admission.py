@@ -564,7 +564,8 @@ def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_rele
     assert executor.package_store.verify(missing.digest).ref == missing
 
 
-def test_auto_reconciliation_after_prewrite_failure_preserves_a_later_workspace(tmp_path):
+@pytest.mark.parametrize("managed_workspace", [False, True])
+def test_auto_reconciliation_after_prewrite_failure_preserves_a_later_workspace(tmp_path, managed_workspace):
     from adaos.services.artifact_pipeline.activation import ActivationError, WorkspaceActivationManager
 
     plan, store = _release(tmp_path)
@@ -588,9 +589,23 @@ def test_auto_reconciliation_after_prewrite_failure_preserves_a_later_workspace(
     store.put(other.archive_bytes, expected_digest=other.ref.digest)
     notes = build_project_release(project_id="notes",version="1.0.0",source_ref=_source("projects/notes/"),
                                   components=(other.ref,),catalog=PackageCatalog())
+    service = NativeApplicationCBSActivationService(state, workspace, store, activation_manager=manager)
+    authority = {}
+    if managed_workspace:
+        initial = service.activate(
+            admission=admitted, release_plan=plan, application_id="mail_client",
+            idempotency_key="working-mail", actor_ref="system:applications",
+        )
+        authority = dict(cbs_lock=initial.activation.workspace_lock.cbs,
+                         application_resolution_digest=initial.resolution_set_digest,
+                         resolution_plan_digest=initial.plan_set_digest)
     later = manager.activate(notes, idempotency_key="independent", slot_id="notes", permission_decision=True,
-                             reload_runtime=lambda _lock: True, health_check=lambda _lock: True).workspace_lock
-    result = NativeApplicationCBSActivationService(state, workspace, store, activation_manager=manager).reconcile(
+                             reload_runtime=lambda _lock: True, health_check=lambda _lock: True, **authority).workspace_lock
+    if managed_workspace:
+        with pytest.raises(ActivationError, match="cannot be downgraded"):
+            manager.admit_release_candidate(plan, slot_id="mail_client")
+        assert manager.load_lock().to_dict() == later.to_dict()
+    result = service.reconcile(
         admission=admitted,release_plan=plan,application_id="mail_client",idempotency_key=key,actor_ref="system:applications")
     receipt = manager._read_operation(failed_id)["recovery_receipt"]
     assert receipt["status"] == "verified_no_workspace_mutation"
