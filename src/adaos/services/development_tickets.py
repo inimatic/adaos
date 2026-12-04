@@ -9,7 +9,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator
 
@@ -20,10 +20,12 @@ from adaos.domain.development_escalations import (
     normalize_development_escalations,
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
-from adaos.services.applications.store import ApplicationStore
 from adaos.services.builder.repair import BuilderRepairService
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_authority_state_dir
+
+if TYPE_CHECKING:
+    from adaos.services.applications.store import ApplicationStore
 
 
 DEVELOPMENT_SIGNAL_SCHEMA = "adaos.development_signal.v1"
@@ -536,6 +538,8 @@ def _automation_target_from_ticket(ticket: Mapping[str, Any]) -> dict[str, str]:
         preferred = f"{qualified_type}:{qualified_id}" if qualified_type in {"skill", "scenario"} and qualified_id else None
         workspace = BuilderWorkspaceService.from_context()
         if target_type == "application" and workspace.state_dir is not None:
+            from adaos.services.applications.store import ApplicationStore
+
             target_id = _application_project_id(target_id, ApplicationStore(workspace.state_dir))
         return workspace.resolve_project_repair_target(target_id, preferred_ref=preferred)
     if qualified_type in {"skill", "scenario"} and qualified_id:
@@ -2601,6 +2605,8 @@ class DevelopmentTicketService:
 
     @property
     def application_store(self) -> ApplicationStore:
+        from adaos.services.applications.store import ApplicationStore
+
         return ApplicationStore(self.state_dir or current_authority_state_dir())
 
     @property
@@ -4242,7 +4248,7 @@ class DevelopmentTicketService:
             "development_ticket_owner_area": _text(handoff["ticket"].get("owner_area")) or None,
             **{
                 f"development_ticket_{key}": value
-                for key, value in _project_identity_from_ticket(handoff["ticket"]).items()
+                for key, value in _project_identity_from_ticket(handoff["ticket"], applications=self.application_store).items()
             },
             "development_source_materialization": _source_materialization_ref(
                 materialization
@@ -10003,7 +10009,7 @@ class DevelopmentTicketService:
             if not ticket:
                 raise KeyError(ticket_id)
             self._assert_expected_revision(ticket, expected_revision)
-            current = _project_identity_from_ticket(ticket)
+            current = _project_identity_from_ticket(ticket, applications=self.application_store)
             if current:
                 if _text(current.get("project_id")) != project_token:
                     raise ValueError("Dev Ticket is already bound to a different Project")
