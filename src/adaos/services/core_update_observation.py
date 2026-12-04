@@ -23,6 +23,8 @@ def _progress(attempt):
         return "cancelled", None, 10
     if state == "awaiting_root_restart":
         return "reconciling", "reconciling", 6
+    if state == "planned":
+        return "queued", "planned", 0
     if state != "active":
         return None
     status = attempt.get("last_status")
@@ -36,7 +38,24 @@ def _progress(attempt):
     return "running", "applying", 4
 
 
-def record_attempt(journal, attempt, *, timeout=5):
+def _retire_displaced_preparations(journal, db, current):
+    # Older Supervisors minted another ID at countdown. Their single admitted
+    # attempt file proves an earlier preparation is no longer active, but does
+    # not attest to its outcome. Keep its original event and retire the head.
+    rows = db.execute("""
+        SELECT o.body FROM heads h JOIN operations o ON o.seq=h.seq
+        WHERE h.node=? AND h.id GLOB 'coreupdate.*' AND h.id<>?
+          AND o.status='running' AND o.revision<?
+    """, (journal.node_id, current["operation_id"], current["revision"]))
+    for (body,) in rows.fetchall():
+        old = json.loads(body)
+        if (old["kind"] == "core_update" and old.get("stage") == "planned"
+                and old["updated_at"] <= current["started_at"] and old["started_at"] < current["started_at"]):
+            journal.store(db, {**old, "status": "cancelled", "updated_at": current["updated_at"],
+                               "revision": current["revision"]})
+
+
+def record_attempt(journal, attempt, *, timeout=5, replay=False):
     if not isinstance(attempt, dict):
         return
     policy = attempt.get("source_policy") or {}
@@ -69,6 +88,8 @@ def record_attempt(journal, attempt, *, timeout=5):
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute("SELECT o.body FROM heads h JOIN operations o ON h.seq=o.seq WHERE h.node=? AND h.id=?",
                               (journal.node_id, row["operation_id"])).fetchone()
+        if not previous or replay:
+            _retire_displaced_preparations(journal, db, row)
         if previous:
             last = json.loads(previous[0])
             if (last["revision"] >= row["revision"] or last["status"] in _TERMINAL
@@ -87,7 +108,7 @@ def catch_up(registry, last_write):
     except FileNotFoundError:
         stamp = None
     if stamp is not None and stamp != last_write:
-        record_attempt(journal, json.loads(attempt.read_bytes()))
+        record_attempt(journal, json.loads(attempt.read_bytes()), replay=last_write is None)
     if not journal.path.is_file():
         return stamp, 0
     with journal.connect() as source, registry.connect() as index, index:

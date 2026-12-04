@@ -1380,7 +1380,10 @@ def _last_update_completion_at(status: dict[str, Any] | None, attempt: dict[str,
     )
 
 
-def _build_attempt_payload(*, action: str, request: dict[str, Any], status: dict[str, Any] | None, accepted: bool) -> dict[str, Any]:
+def _build_attempt_payload(
+    *, action: str, request: dict[str, Any], status: dict[str, Any] | None, accepted: bool,
+    requested_at: float | None = None,
+) -> dict[str, Any]:
     now = time.time()
     current_status = dict(status or {})
     countdown_sec = float(request.get("countdown_sec") or current_status.get("countdown_sec") or 0.0)
@@ -1388,7 +1391,7 @@ def _build_attempt_payload(*, action: str, request: dict[str, Any], status: dict
     return {
         "state": "active" if accepted else "rejected",
         "action": str(action or current_status.get("action") or "update"),
-        "requested_at": now,
+        "requested_at": requested_at or now,
         "transitioned_at": scheduled_for if accepted else now,
         "countdown_sec": countdown_sec,
         "drain_timeout_sec": float(request.get("drain_timeout_sec") or current_status.get("drain_timeout_sec") or 0.0),
@@ -8455,6 +8458,7 @@ class SupervisorManager:
                 request=request_payload,
                 status=persisted_status,
                 accepted=True,
+                requested_at=_epoch(request_payload.get("requested_at")),
             ),
         )
         self._update_state_machine.start_task(
@@ -8518,6 +8522,7 @@ class SupervisorManager:
 
     def _begin_prepare_transition_admitted(self, request: dict[str, Any]) -> dict[str, Any]:
         started_at = time.time()
+        requested_at = _epoch(request.get("requested_at")) or started_at
         try:
             candidate_prewarm_deferral_count = max(
                 0,
@@ -8565,7 +8570,7 @@ class SupervisorManager:
                 {
                     "state": "active",
                     "accepted": True,
-                    "requested_at": _epoch(request.get("requested_at")) or started_at,
+                    "requested_at": requested_at,
                     "prepare_started_at": started_at,
                     "prepare_timeout_sec": prepare_timeout_sec,
                     "prepare_lease_path": str(prepare_lease_path),
@@ -8593,6 +8598,7 @@ class SupervisorManager:
                 prepare_lease_path=str(prepare_lease_path),
                 prepare_lease_token=prepare_lease_token,
                 prepare_timeout_sec=prepare_timeout_sec,
+                requested_at=requested_at,
                 candidate_prewarm_deferral_count=candidate_prewarm_deferral_count,
                 source_policy_snapshot=request.get("source_policy"),
             ),

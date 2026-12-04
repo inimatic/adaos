@@ -178,3 +178,39 @@ def test_legacy_core_attempt_requires_local_policy_and_catches_up_after_upgrade(
     row, = registry.snapshot()["items"]
     assert row["kind"] == "core_update" and row["status"] == "completed" and "version" not in row
     assert "private" not in json.dumps(row)
+
+
+def test_replay_retires_legacy_preparation_on_all_nodes_and_keeps_real_retries(tmp_path):
+    from adaos.services.core_update_observation import catch_up, record_attempt
+
+    member = OperationRegistry(tmp_path / "member", "subnet", "member")
+    journal = OperationRegistry(member.state / "supervisor", "subnet", member.node_id)
+    hub = OperationRegistry(tmp_path / "hub", "subnet", "hub")
+    base = {"authority": "supervisor", "action": "update", "accepted": True, "target_version": "a" * 40,
+            "source_policy": {"hub_id": "subnet", "confirmed": True}}
+    done = {**base, "requested_at": 200, "updated_at": 202, "state": "completed"}
+    record_attempt(journal, done)
+    # Recreate the two pre-upgrade heads. Both had already reached the remote Hub.
+    record_attempt(journal, {**base, "requested_at": 100, "updated_at": 101, "state": "active",
+                             "last_status": {"state": "preparing"}})
+    path = journal.state / "update_attempt.json"
+    path.write_text(json.dumps(done), encoding="utf-8")
+    catch_up(member, path.stat().st_mtime_ns)
+    exchange(member, hub)
+    assert [row["status"] for row in hub.snapshot()["items"]] == ["running", "completed"]
+
+    stamp, indexed = catch_up(member, None)
+    assert indexed == 1 and catch_up(member, None) == (stamp, 0)
+    exchange(member, hub)
+    assert [row["status"] for row in hub.history("member", "coreupdate.100000000")] == ["running", "cancelled"]
+    assert [row["status"] for row in hub.history("member", "coreupdate.200000000")] == ["completed"]
+
+    retry = {**base, "requested_at": 300, "updated_at": 301, "state": "planned"}
+    record_attempt(journal, retry)
+    record_attempt(journal, {**retry, "updated_at": 302, "state": "active", "last_status": {"state": "preparing"}})
+    record_attempt(journal, {**retry, "updated_at": 303, "state": "active", "last_status": {"state": "countdown"}})
+    catch_up(member, stamp)
+    exchange(member, hub)
+    history = hub.history("member", "coreupdate.300000000")
+    assert [(row["status"], row["stage"]) for row in history] == [
+        ("queued", "planned"), ("running", "planned"), ("queued", "waiting")]
