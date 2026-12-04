@@ -36,6 +36,21 @@ def test_desktop_refresh_keeps_the_owner_retry_receipt(monkeypatch):
     assert applications.refresh_placement("desktop") == receipt
 
 
+def test_desktop_refresh_timeout_reports_only_the_unobserved_projection(monkeypatch):
+    from requests import Session, ReadTimeout
+    from adaos.apps.cli import active_control
+
+    def timeout(*args, **kwargs):
+        raise ReadTimeout("no owner receipt")
+
+    monkeypatch.setattr(active_control, "resolve_control_base_url", lambda **_: "http://localhost")
+    monkeypatch.setattr(active_control, "resolve_control_token", lambda **_: "test")
+    monkeypatch.setattr(Session, "post", timeout)
+    assert applications.refresh_placement("desktop") == {
+        "ok": False, "error": "webspace_rebuild_timeout", "materialization": {"ready": False},
+    }
+
+
 def test_development_request_observation_recovers_lost_response_by_exact_key(tmp_path, monkeypatch):
     coordinator = ApplicationDevelopmentCoordinator(tmp_path)
     monkeypatch.setattr(applications, "_coordinator", lambda: coordinator)
