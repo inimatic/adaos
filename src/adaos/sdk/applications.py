@@ -3973,6 +3973,12 @@ def list_development_report_intakes() -> list[dict[str, Any]]:
     return get_development_report_service().list_publisher_intakes()
 
 
+def publisher_report_inbox(application_id: str, *, actor_ref: str, subnet_ref: str, before_batch_id: str | None = None) -> dict[str, Any]:
+    if subnet_ref != _local_subnet_ref():
+        raise ValueError("Development Report subnet does not match local identity")
+    return get_development_report_service().publisher_inbox(application_id, actor=actor_ref, before_batch_id=before_batch_id)
+
+
 def list_development_report_appeals(
     report_id: str | None = None,
 ) -> list[dict[str, Any]]:

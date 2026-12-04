@@ -623,6 +623,21 @@ def contracts() -> list[RootMcpToolContract]:
         "published_by": "plane:applications",
         "adapter": "adaos.sdk.applications",
     }
+    review_decisions = {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(properties={
+        "report_id": {"type": "string", "minLength": 1},
+        "expected_revision": {"type": "integer", "minimum": 1},
+        "decision": {"enum": ["accept", "declined", "duplicate"]},
+        "reason_code": {"type": ["string", "null"], "maxLength": 128},
+    }, required=["report_id", "expected_revision", "decision"])}
+    row_outcome = {
+        "ok": {"type": "boolean"}, "report_id": {"type": "string"},
+        "status": {"enum": ["accepted", "declined", "duplicate"]}, "revision": {"type": "integer", "minimum": 1},
+        "ticket_refs": {"type": "array", "items": {"type": "string"}, "description": "Publisher Dev Ticket IDs accepted for this report."},
+        "code": {"const": "revision_conflict"}, "current_revision": {"type": "integer", "minimum": 1},
+        "reason": {"type": "string"}, "status_delivery": schema_object(properties={
+            "status": {"type": "string"}, "retryable": {"type": "boolean"}, "error_type": {"type": "string"},
+        }, required=["status", "retryable"]),
+    }
     application_identity = schema_object(
         properties={
             "application_id": {"type": "string", "minLength": 1},
@@ -2618,9 +2633,20 @@ def contracts() -> list[RootMcpToolContract]:
             id="applications.list_development_report_intakes",
             title="List publisher Development Report intakes",
             surface=RootMcpSurface.OPERATIONS,
-            summary="List publisher-local quarantined and accepted report intake metadata.",
-            input_schema=schema_object(),
-            output_schema=response(),
+            summary="List publisher intake metadata. With an application_id, also recover the current actor's reviewed batches, frozen requests and per-report outcomes after reconnect.",
+            input_schema=schema_object(properties={"application_id": {"type": "string", "minLength": 1},
+                                                   "before_batch_id": {"type": "string", "minLength": 1}}),
+            output_schema=result_response(schema_object(properties={
+                "intakes": {"type": "array", "items": {"type": "object"}},
+                "next_batch_cursor": {"type": ["string", "null"]},
+                "review_batches": {"type": "array", "maxItems": 10, "items": schema_object(properties={
+                    "batch_id": {"type": "string"}, "application_id": {"type": "string"}, "created_at": {"type": "string"},
+                    "idempotency_key": {"type": "string"}, "decisions": review_decisions, "complete": {"type": "boolean"},
+                    "results": {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(properties={
+                        **row_outcome, "code": {"enum": ["revision_conflict", "awaiting_result"]},
+                    }, required=["ok", "report_id"])},
+                }, required=["batch_id", "application_id", "created_at", "idempotency_key", "decisions", "results", "complete"])},
+            }, required=["intakes"])),
             required_capability="applications.publisher.read",
             metadata={
                 **published,
@@ -2783,29 +2809,15 @@ def contracts() -> list[RootMcpToolContract]:
             input_schema=schema_object(
                 properties={
                     "application_id": {"type": "string", "minLength": 1},
-                    "decisions": {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(
-                        properties={
-                            "report_id": {"type": "string", "minLength": 1},
-                            "expected_revision": {"type": "integer", "minimum": 1},
-                            "decision": {"enum": ["accept", "declined", "duplicate"]},
-                            "reason_code": {"type": ["string", "null"], "maxLength": 128},
-                        }, required=["report_id", "expected_revision", "decision"],
-                    )},
+                    "decisions": review_decisions,
                     "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 180},
                 }, required=["application_id", "decisions", "idempotency_key"],
             ),
             output_schema=result_response({"oneOf": [
                 schema_object(properties={
                     "batch_id": {"type": "string"}, "complete": {"type": "boolean"},
-                    "results": {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(properties={
-                        "ok": {"type": "boolean"}, "report_id": {"type": "string"},
-                        "status": {"enum": ["accepted", "declined", "duplicate"]}, "revision": {"type": "integer", "minimum": 1},
-                        "ticket_refs": {"type": "array", "items": {"type": "string"}, "description": "Publisher Dev Ticket IDs accepted for this report."},
-                        "code": {"const": "revision_conflict"}, "current_revision": {"type": "integer", "minimum": 1},
-                        "reason": {"type": "string"}, "status_delivery": schema_object(properties={
-                            "status": {"type": "string"}, "retryable": {"type": "boolean"}, "error_type": {"type": "string"},
-                        }, required=["status", "retryable"]),
-                    }, required=["ok", "report_id"])},
+                    "results": {"type": "array", "minItems": 1, "maxItems": 50,
+                                "items": schema_object(properties=row_outcome, required=["ok", "report_id"])},
                 }, required=["batch_id", "complete", "results"]),
                 schema_object(properties={
                     "would_review_reports": {"type": "integer", "minimum": 1, "maximum": 50},
@@ -3955,6 +3967,12 @@ def _handle_development_report_status(
 def _handle_development_report_intakes(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
+    if arguments.get("application_id"):
+        actor, subnet = _context(arguments)
+        return _sdk().publisher_report_inbox(arguments["application_id"], actor_ref=actor, subnet_ref=subnet,
+                                             before_batch_id=arguments.get("before_batch_id"))
+    if arguments.get("before_batch_id"):
+        raise ValueError("Choose the publisher Application before loading more reviews")
     return {"intakes": _sdk().list_development_report_intakes()}
 
 

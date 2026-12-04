@@ -3940,6 +3940,26 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["op", "path", "match", "changes"],
+          "description": "Locally edit a single selected row. Match its immutable scalar identity and revision exactly. Only the declared scalar fields change. Conflicts preserve the whole draft.",
+          "properties": {
+            "op": {"const": "patchArrayItem"},
+            "path": {"$ref": "#/$defs/fieldPath"},
+            "match": {
+              "type": "object", "minProperties": 1, "maxProperties": 8,
+              "propertyNames": {"$ref": "#/$defs/draftFieldName"},
+              "additionalProperties": {"type": ["boolean", "number", "string"]}
+            },
+            "changes": {
+              "type": "object", "minProperties": 1, "maxProperties": 32,
+              "propertyNames": {"$ref": "#/$defs/draftFieldName"},
+              "additionalProperties": {"type": ["boolean", "number", "string", "null"]}
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["op", "path"],
           "properties": {
             "op": { "const": "remove" },
@@ -3947,6 +3967,12 @@
           }
         }
       ]
+    },
+
+    "draftFieldName": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "not": {"enum": ["__proto__", "constructor", "prototype"]}
     },
 
     "declarativeExpression": {

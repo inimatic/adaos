@@ -155,6 +155,32 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path) -> None
     assert not decision["complete"]
     assert len(decision["results"][0]["ticket_refs"]) == 1
     assert not decision["results"][1]["ok"]
+    def recovered():
+        inbox = publisher.publisher_inbox("app_recipes", actor="user:publisher")
+        shape = next(c.output_schema["properties"]["result"] for c in contracts() if c.id == "applications.list_development_report_intakes")
+        validate(inbox, shape)
+        return {batch["batch_id"]: batch for batch in inbox["review_batches"]}
+    original = recovered()[decision["batch_id"]]
+    assert original["decisions"] == decisions and original["idempotency_key"] == "selection-1"
+    assert original["results"] == decision["results"] and not original["complete"]
+    assert recovered()[stale["batch_id"]]["results"][0]["current_revision"] == intake["revision"]
+    assert not publisher.publisher_inbox("app_recipes", actor="user:someone-else")["review_batches"]
+    with pytest.raises(ValueError, match="cursor"):
+        publisher.publisher_inbox("app_recipes", actor="user:someone-else", before_batch_id=decision["batch_id"])
+    with pytest.raises(ValueError, match="publisher"):
+        guest.publisher_inbox("app_recipes", actor="user:publisher")
+    # A worker can stop after committing the ticket and before recording its final response.
+    publisher.store.mutate(lambda state: state["review_batches"][decision["batch_id"]].pop("outcomes"))
+    interrupted = recovered()[decision["batch_id"]]
+    assert interrupted["results"][0]["ticket_refs"] == decision["results"][0]["ticket_refs"]
+    assert interrupted["results"][1]["code"] == "awaiting_result"
+    # Older stores held only a fingerprint. The caller must supply the original payload to recover it.
+    def older_format(state):
+        batches = state["review_batches"]
+        batches[decision["batch_id"]] = batches[decision["batch_id"]]["digest"]
+    publisher.store.mutate(older_format)
+    assert decision["batch_id"] not in recovered()
+    assert review() == decision and recovered()[decision["batch_id"]]["decisions"] == decisions
     ticket = publisher.ticket_service.list_tickets()[0]
     assert ticket["metadata"]["external_development_report"]["report_id"] == report_id
     assert "Bearer abcdefghijklmnopqrstuvwxyz" not in str(ticket)
