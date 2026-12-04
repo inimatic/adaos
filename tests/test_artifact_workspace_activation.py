@@ -260,6 +260,9 @@ def test_preflight_reports_a_package_pinned_as_another_projects_root(tmp_path):
     with pytest.raises(WorkspaceSlotPackageConflict) as rejected:
         manager.admit_release_candidate(_plan_with_skill(scenario, required), slot_id='recipes')
 
+    with pytest.raises(WorkspaceSlotPackageConflict) as reconciliation:
+        manager.verify_reconciliation_dependencies(_plan_with_skill(scenario, required), slot_id='recipes')
+    assert reconciliation.value.conflict == rejected.value.conflict
     assert rejected.value.conflict == {
         'component_ref': 'skill:shopping', 'project_id': 'shopping', 'slot_id': 'shopping',
         'active_version': '1.0.7', 'active_digest': current.ref.digest,

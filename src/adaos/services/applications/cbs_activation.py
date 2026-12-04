@@ -451,8 +451,9 @@ class NativeApplicationCBSActivationService:
                 if manager.failed_before_proposed_lock(operation):
                     # Preserve the original journal while a dependency still conflicts.
                     # Re-evaluate the exact closure before retiring an unapplied attempt.
-                    manager.admit_release_candidate(release_plan, slot_id=release_plan.release.project_id,
-                                                    fetch_package=self.fetch_package)
+                    manager.verify_reconciliation_dependencies(
+                        release_plan, slot_id=release_plan.release.project_id, fetch_package=self.fetch_package,
+                    )
                     operation = manager.recover_interrupted(previous_id)
                 if operation["status"] not in {"completed", "recovered"}:
                     raise ActivationReplayBlocked(f"Recover workspace activation {previous_id} before continuing reconciliation")
