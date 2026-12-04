@@ -624,6 +624,20 @@ def _implementation_sdk_contract_bundle() -> dict[str, Any]:
     return copy.deepcopy(_cached_implementation_sdk_contract_bundle())
 
 
+def _named_sdk_signatures(bundle, checks):
+    """Resolve explicit SDK references from accepted checks against this Core's exports."""
+    contracts = {entry["name"]: entry["signature"] for entry in bundle["contracts"]}
+    selected = []
+    for check in checks:
+        for token in re.findall(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", check):
+            name = token if token.startswith("adaos.sdk.") else "adaos.sdk." + token
+            if name in contracts and contracts[name] not in selected:
+                selected.append(contracts[name])
+                if len(selected) == 12:
+                    return selected
+    return selected
+
+
 @lru_cache(maxsize=1)
 def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
     """Return the bounded public SDK closure needed by application realization."""
@@ -4586,6 +4600,9 @@ def _source_target_anchors(target_ref: str) -> list[str]:
     raw = str(target_ref or "").strip()
     if not raw:
         return []
+    # A qualified file ref selects a file, not a symbol named after its suffix.
+    if raw.startswith("file:") or ("/" in raw and ":" not in raw and "#" not in raw):
+        return []
     selector_match = re.search(r"\[id=([^\]]+)\]", raw)
     body = raw.split(":", 1)[1] if ":" in raw else raw
     candidates: list[str] = []
@@ -4623,7 +4640,7 @@ def _brief_literal_anchors(value: str) -> list[str]:
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
-        parsed = {}
+        parsed = raw
     texts: list[str] = []
     if isinstance(parsed, Mapping):
         texts.append(str(parsed.get("summary") or ""))
@@ -4644,6 +4661,41 @@ def _brief_literal_anchors(value: str) -> list[str]:
             if len(result) >= 8:
                 return result
     return result
+
+
+def _named_repair_slices(workspace: Path, files: Sequence[str], checks: Sequence[str]):
+    """Round-robin short definitions named in the qualified acceptance checks."""
+    identifiers = set(re.findall(r"\b[A-Za-z_]\w*\b", "\n".join(checks), re.ASCII))
+    names = {name for name in identifiers if "_" in name}
+    if not names:
+        return
+    by_file = []
+    for relative in files:
+        path = (workspace / relative).resolve()
+        if path.suffix != ".py" or workspace.resolve() not in path.parents or not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > 1024 * 1024:
+                continue
+            source = path.read_text(encoding="utf-8")
+            module = ast.parse(source)
+        except (OSError, UnicodeError, SyntaxError, ValueError):
+            continue
+        lines = source.splitlines()
+        matches = []
+        for node in ast.walk(module):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or node.name not in names:
+                continue
+            start = node.lineno - 1
+            end = min(node.end_lineno or node.lineno, start + 8)
+            matches.append({"file": relative, "anchor": node.name, "symbol": node.name,
+                            "line_start": start + 1, "line_end": end, "source": "\n".join(lines[start:end])})
+        if matches:
+            by_file.append(sorted(matches, key=lambda match: match["line_start"])[:8])
+    for index in range(max((len(matches) for matches in by_file), default=0)):
+        for matches in by_file:
+            if index < len(matches):
+                yield matches[index]
 
 
 def _python_symbol_ranges(source: str, anchors: Sequence[str]) -> list[dict[str, Any]]:
@@ -4877,7 +4929,14 @@ def _bounded_repair_target_context(
         str(item.get("file") or "") for item in resolved if str(item.get("file") or "")
     }
     source_slices: list[dict[str, Any]] = []
-    for relative in target_files:
+    file_refs = {ref.removeprefix("file:") for ref in refs}
+    named_files = [relative for relative in target_files if relative in file_refs]
+    for excerpt in _named_repair_slices(workspace, named_files, _string_list(repair_hints.get("acceptance_checks"))):
+        size = len(json.dumps(excerpt, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        if size <= 8 * 1024 and used_bytes + size <= BOUNDED_REPAIR_TARGET_CONTEXT_BYTES:
+            source_slices.append(excerpt)
+            used_bytes += size
+    for relative in (target_files if anchors else ()):
         is_json = relative.lower().endswith(".json")
         path = (workspace / relative).resolve(strict=False)
         if workspace.resolve() not in path.parents or not path.is_file():
@@ -12183,10 +12242,13 @@ class LocalSkillFactoryWorker:
             # revision, invalidation and unavailable-state contracts required to
             # repair an existing integration without inventing runtime semantics.
             public_sdk_contracts_path = input_dir / "public-sdk-contracts.json"
-            _write_compact_json(
-                public_sdk_contracts_path,
-                _implementation_sdk_contract_bundle(),
-            )
+            sdk_contracts = _implementation_sdk_contract_bundle()
+            _write_compact_json(public_sdk_contracts_path, sdk_contracts)
+            hints = artifacts.get("repair_hints") or {}
+            if isinstance(hints, Mapping):
+                signatures = _named_sdk_signatures(sdk_contracts, _string_list(hints.get("acceptance_checks")))
+                if signatures:
+                    packet["required_sdk_signatures"] = signatures
             packet["public_sdk_contracts_ref"] = (
                 public_sdk_contracts_path.resolve().as_posix()
             )
@@ -12668,6 +12730,10 @@ Core is absent in isolation; origin validates. Parse selected entries, never pri
             if packet.get("public_sdk_contracts_ref")
             else ""
         )
+        if packet.get("required_sdk_signatures"):
+            public_sdk_contracts_section += "\nSDK calls named by the acceptance checks:\n" + "\n".join(
+                "- " + signature for signature in packet["required_sdk_signatures"]
+            ) + "\n"
         external_mcp_section = ""
         if packet.get("external_mcp_contracts_ref"):
             external_mcp_section = """## Exact external MCP contracts
