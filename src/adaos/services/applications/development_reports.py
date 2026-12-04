@@ -190,6 +190,36 @@ class DevelopmentReportService:
         state = self.store.read()
         return [dict(state["intakes"][key]) for key in sorted(state["intakes"])]
 
+    def publisher_inbox(self, application_id: str, *, actor: str, before_batch_id: str | None = None) -> dict[str, Any]:
+        if not actor or self.application_store.get_application(application_id).publisher_ref != self.subnet_ref:
+            raise DevelopmentReportServiceError("Only the publisher can recover a report review")
+        state = self.store.read()
+        batches = sorted(
+            (batch for batch in state.get("review_batches", {}).values()
+             if isinstance(batch, dict) and batch["application_id"] == application_id and batch["actor"] == actor),
+            key=lambda batch: (batch["created_at"], batch["batch_id"]), reverse=True,
+        )
+        if before_batch_id:
+            position = next((i for i, batch in enumerate(batches) if batch["batch_id"] == before_batch_id), None)
+            if position is None:
+                raise DevelopmentReportServiceError("Reload the publisher inbox to obtain a current review cursor")
+            batches = batches[position + 1:]
+        reviews = []
+        receipts = state.get("decision_receipts", {})
+        for batch in batches[:10]:
+            results = []
+            for row in batch["decisions"]:
+                report_id = row["report_id"]
+                receipt = receipts.get(_id("decision", batch["batch_id"], report_id))
+                result = batch.get("outcomes", {}).get(report_id, {"report_id": report_id, "ok": False, "code": "awaiting_result"})
+                if receipt:
+                    result = {**(result if result.get("ok") else {}), **receipt, "ok": True}
+                results.append(result)
+            reviews.append({**{key: batch[key] for key in ("batch_id", "application_id", "created_at", "idempotency_key", "decisions")},
+                            "results": results, "complete": all(row["ok"] for row in results)})
+        return {"intakes": [row for _, row in sorted(state["intakes"].items()) if row["application_id"] == application_id],
+                "review_batches": reviews, "next_batch_cursor": reviews[-1]["batch_id"] if len(batches) > len(reviews) else None}
+
     def list_appeals(self, report_id: str | None = None) -> list[dict[str, Any]]:
         appeals = self.store.read()["appeals"].values()
         return [
@@ -724,8 +754,24 @@ class DevelopmentReportService:
 
         def reserve(state: dict[str, Any]) -> None:
             batches = state.setdefault("review_batches", {})
-            if batches.setdefault(batch_id, fingerprint) != fingerprint:
+            previous = batches.get(batch_id)
+            previous_digest = previous["digest"] if isinstance(previous, dict) else previous
+            if previous_digest is not None and previous_digest != fingerprint:
                 raise DevelopmentReportServiceError("review command key was already used for different decisions")
+            if previous is None:
+                batches[batch_id] = fingerprint
+            if not isinstance(previous, dict) and all(
+                not (row.keys() - {"report_id", "expected_revision", "decision", "reason_code"})
+                and type(row.get("expected_revision")) is int and row["expected_revision"] >= 1
+                and row.get("decision") in ("accept", "declined", "duplicate")
+                and (row.get("reason_code") is None or isinstance(row["reason_code"], str) and len(row["reason_code"]) <= 128)
+                for row in rows
+            ):
+                # The earlier store retained only the fingerprint. An exact replay
+                # supplies its original payload; the existing row receipts stay in place.
+                batches[batch_id] = {"batch_id": batch_id, "digest": fingerprint, "application_id": application_id,
+                                     "actor": actor, "created_at": self.now().isoformat(), "idempotency_key": idempotency_key,
+                                     "decisions": rows}
         self.store.mutate(reserve)
         results = []
         for row in rows:
@@ -774,6 +820,11 @@ class DevelopmentReportService:
                 committed = self.store.read().get("decision_receipts", {}).get(receipt)
                 results.append({"ok": bool(committed), "report_id": report_id, **(committed or {}),
                                 "status_delivery": {"status": "deferred", "retryable": True, "error_type": type(exc).__name__}})
+        def finish(state: dict[str, Any]) -> None:
+            batch = state["review_batches"][batch_id]
+            if isinstance(batch, dict):
+                batch["outcomes"] = {row["report_id"]: row for row in results}
+        self.store.mutate(finish)
         return {"batch_id": batch_id, "results": results, "complete": all(row["ok"] for row in results)}
 
     def _best_effort_acceptance_status(self, report: DevelopmentReport) -> dict[str, Any]:

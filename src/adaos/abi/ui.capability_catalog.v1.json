@@ -1,6 +1,6 @@
 {
   "schema": "adaos.ui.capability_catalog.v1",
-  "catalog_version": "3.12.0",
+  "catalog_version": "3.13.0",
   "webui_schema": "adaos.webui.v1",
   "navigation_contracts": {
     "local_modal_close": {
@@ -761,6 +761,7 @@
         "inputs.headerActions renders compact collection commands beside the heading; inputs.buttons renders explicit per-record commands in the trailing actions column.",
         "inputs.selectedStateKey plus selectionIndicator=radio exposes the selected record visually and with aria-selected. The radio marker selects without dispatching collectionRowActivated; activating the rest of the row may independently reveal a details widget whose inputs.activationSourceWidgetId matches this table id. relationshipEmphasis={stateKey,fieldKey} keeps the full collection visible while softly marking related rows.",
         "selectionIndicator=checkbox binds selectedStateKey to an array of scalar rowKey identities. A select action with type=mutateState and operations=[{op:toggleArrayItem,path:<selectedStateKey>,value:$event.id}] toggles membership. Positive maxSelected prevents adding a row beyond the limit while allowing removal; selectionLimitText supports {count}/{max}. Checkbox selection never emits collectionRowActivated or changes business data. Set layout.interaction.selection=multiple where appropriate.",
+        "For batch review use bounded checkbox selection and a second toggleArrayItem operation keyed by the row ID to capture a small record with its immutable ID and expected revision. Open a ui.form to edit decisions with patchArrayItem. The ui.form editable_batch contract describes a single retryable submission.",
         "inputs.compactPresentation=cards preserves the same columns and row actions while replacing compact horizontal overflow with labeled row cards; desktop remains tabular.",
         "columns[*].sortable=true enables local sorting before pagination; inputs.sort={key,direction} selects the initial order. Sorting is unavailable for server-paginated data. kind=datetime formats an ISO timestamp in the active locale and local timezone.",
         "Page size and declared filter modes persist within the active subnet, page scope and widget identity. inputs.preferences=false disables persistence; inputs.preferences.filterStateKeys adds explicit scalar filter modes. Search, selection, records and cursors are not persisted. inputs.refresh=true adds a targeted datasource reload button."
@@ -857,6 +858,12 @@
           "selector",
           "input.selector"
         ],
+        "editable_batch": {
+          "selection": "Bind ui.table checkbox selection to its scalar selected IDs and maxSelected. In the same select action toggle a small working record in a separate array using itemKey. Capture the canonical ID and expected revision when the reviewer selects the row.",
+          "edit": {"type": "mutateState", "params": {"operations": [{"op": "patchArrayItem", "path": "draftRows", "match": {"report_id": "$event.record.report_id", "expected_revision": "$event.record.expected_revision"}, "changes": {"decision": "$event.values.decision", "reason_code": "$event.values.reason_code"}}]}},
+          "commit": "Bind the editor to the selected draft record. A stale, missing or ambiguous match keeps the draft intact. Freeze the reviewed Application ID and rows together with updateState before calling the owning MCP command. Use idempotencyKey=auto and idempotencyKeyStateKey for the reviewed request, pendingStateKey for transport, and resultStateKey for the per-row outcomes. A retry sends the frozen snapshot with its original key. A fresh editing decision starts a new intent.",
+          "reconnect": "For publisher report reviews call applications.list_development_report_intakes with application_id after a browser restart. review_batches contains the authenticated actor's original decisions, idempotency_key and individual results. Pass next_batch_cursor as before_batch_id for more. A new review requires a new key."
+        },
         "conditional_required": "Set required=true on the dependent field and use a string visibleIf expression such as $state.result === 'defect'. ui.form evaluates the expression against a snapshot that includes sibling form values and validates visible required fields before submit. Never use an object-shaped condition or synthesize errors with updateState.",
         "record_editor": "A resourceQuery with query.id=$state.<selection> loads the selected record into local fields. Empty selection means create mode, not the first returned record. inputs.buttons[*].id dispatches only matching actions[*].id in declaration order. Post-success steps share that SAME id; on=submit alone does not bind them. False/throw (including cancelled confirmation) stops the sequence. Multiple unrelated submit mutations must never execute together. Declared button enabledIf controls availability. closeOnSuccess dismisses the editor only after a successful command.",
         "dynamic_record_editor": "For trusted provider-projected schemas, inputs.recordsPath selects a record collection from the authenticated dataSource result; fieldsPath selects formField declarations in the chosen record and valuesPath selects their values. selectedStateKey chooses the record. Provider data cannot supply actions, option sources, or upload/read targets; declared package actions use $event.record for immutable identity and expected revision and $event.values for the typed draft. Missing or malformed dynamic fields block submission.",
