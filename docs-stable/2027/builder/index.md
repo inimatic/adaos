@@ -156,6 +156,12 @@ checks access and places the Trial for the existing application. Recovery uses
 the saved checkpoint and evidence, including after further development edits.
 This path does not run new research or generation on your behalf.
 
+The source status of an existing Change shows its own latest confirmed
+checkpoint, including when a second Change in the same project has advanced.
+For a new Change, `confirmation_scope: project` identifies the inherited
+project checkpoint. Once that Change has a confirmed write its scope becomes
+`change`. After reconnection Core checks the retained receipt against Forge.
+
 ## Desktop launchers
 
 An application contributes one desktop launcher through its primary scenario
