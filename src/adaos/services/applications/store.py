@@ -509,10 +509,11 @@ class ApplicationStore:
                     f"registry cannot move a locally published {channel} channel"
                 )
             channel_status = "unchanged"
-            if observed_channel != channel_digest:
+            retire_prerelease = channel == "stable" and channels["channels"].get("prerelease") == channel_digest
+            if observed_channel != channel_digest or retire_prerelease:
                 updated_channels = dict(channels.get("channels") or {})
                 updated_channels[channel] = channel_digest
-                if channel == "stable":
+                if retire_prerelease:
                     updated_channels.pop("prerelease", None)
                 atomic_write_json(
                     channels_path,
