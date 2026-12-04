@@ -78,7 +78,31 @@ def _builder_contracts() -> list[RootMcpToolContract]:
         "cards": {"type": "array", "items": {"type": "object"}},
         "iterations": {"type": "array", "items": {"type": "object"}},
     }, required=["revision", "draft", "cards", "iterations"])
+    release_digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    edition_view = schema_object(properties={
+        "release_digest": release_digest, "version": {"type": "string"}, "source_ref": {"type": "object"},
+        "candidate_id": {"type": ["string", "null"]}, "parent_release_digest": digest_or_null,
+        "report_digest": digest_or_null, "checks": {"type": "object", "maxProperties": 24},
+    }, required=["release_digest", "version", "source_ref", "candidate_id", "parent_release_digest", "report_digest", "checks"])
     result = [
+        RootMcpToolContract(
+            id="applications.development.compare_editions", title="Compare Application edition evidence",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="Inspect named acceptance checks on two exact retained releases and their nearest verified common ancestor.",
+            input_schema=schema_object(properties={
+                **application_id, "left_release_digest": release_digest, "right_release_digest": release_digest,
+                "check_ids": {"type": "array", "minItems": 1, "maxItems": 24, "uniqueItems": True,
+                              "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+            }, required=["application_id", "left_release_digest", "right_release_digest", "check_ids"]),
+            output_schema=result_response(schema_object(properties={
+                "schema": {"const": "adaos.builder.edition_comparison.v1"}, **application_id,
+                "left": edition_view, "right": edition_view, "common_ancestor": {"anyOf": [edition_view, {"type": "null"}]},
+                "ancestry": schema_object(properties={"left": {"type": "string"}, "right": {"type": "string"}},
+                                          required=["left", "right"]),
+            }, required=["schema", "application_id", "left", "right", "common_ancestor", "ancestry"])),
+            required_capability="applications.develop", metadata={**metadata, "handler": "publisher_compare_editions",
+                "prerequisite_reads": ["applications.list_releases"]},
+        ),
         RootMcpToolContract(
             id="applications.development.work_plan", title="Read publisher work plan",
             surface=RootMcpSurface.DEVELOPMENT, summary="Read both release tracks, draft order, approved packages and observed work.",
@@ -4148,6 +4172,10 @@ def _handle_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, 
     return _builder_sdk().get_work_plan(arguments["application_id"])
 
 
+def _handle_compare_editions(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    return _builder_sdk().compare_editions(**_builder_request(arguments))
+
+
 def _handle_change_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     if dry_run:
         return {"would_apply": arguments["action"], "track": arguments["track"], "expected_revision": arguments["expected_revision"]}
@@ -4931,6 +4959,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.record_prerelease_health": _handle_record_prerelease_health,
         "applications.development.list_operations": _handle_development_list_operations,
         "applications.development.work_plan": _handle_work_plan,
+        "applications.development.compare_editions": _handle_compare_editions,
         "applications.development.change_work_plan": _handle_change_work_plan,
         "applications.development.get_operation": _handle_development_get_operation,
         "applications.development.reconcile_operation": _handle_development_reconcile_operation,

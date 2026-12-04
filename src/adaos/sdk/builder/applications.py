@@ -72,6 +72,13 @@ def get_work_plan(application_id: str) -> dict[str, Any]:
     return development_tickets.get_work_plan(application_id)
 
 
+def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,
+                     check_ids: list[str]) -> dict[str, Any]:
+    """Compare two exact releases and their retained common ancestor by acceptance check."""
+    from adaos.sdk import development_tickets
+    return development_tickets.compare_editions(application_id, left_release_digest, right_release_digest, check_ids)
+
+
 def change_work_plan(application_id: str, track: str, *, action: str, data: Mapping[str, Any],
                      expected_revision: int, actor_ref: str, subnet_ref: str, capability: str,
                      idempotency_key: str) -> dict[str, Any]:

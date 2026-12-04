@@ -49,6 +49,12 @@ def get_work_plan(application_id: str) -> dict[str, Any]:
     return _publisher_plans("applications.develop").board(application_id)
 
 
+def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,
+                     check_ids: list[str]) -> dict[str, Any]:
+    return _publisher_plans("applications.develop").compare_editions(
+        application_id, left_release_digest, right_release_digest, check_ids)
+
+
 def change_work_plan(application_id: str, track: str, *, action: str, expected_revision: int,
                      idempotency_key: str, actor: str, data: Mapping[str, Any]) -> dict[str, Any]:
     return _publisher_plans("applications.develop").command(
