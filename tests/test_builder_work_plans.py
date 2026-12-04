@@ -389,3 +389,15 @@ def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path)
     assert remote.get_channel("recipes", "prerelease").release_digest == beta.release.release_digest
     verify("development", development, 0, proof["check_id"])
     assert plans.tickets.get_ticket(tid)["release_obligations"]["development"]["evidence"]["version"] == "1.5.0"
+    comparison = plans.compare_editions("app_recipes", fix.release_digest, development.release_digest, [proof["check_id"]])
+    schema = next(c.output_schema["properties"]["result"] for c in contracts() if c.id == "applications.development.compare_editions")
+    validate(comparison, schema)
+    assert comparison["common_ancestor"]["release_digest"] == stable.release_digest
+    assert comparison["common_ancestor"]["checks"][proof["check_id"]]["result"] == "not_observed"
+    for role, expected in (("left", fix), ("right", development)):
+        assert comparison[role]["source_ref"] == expected.source_ref.to_dict()
+        assert comparison[role]["parent_release_digest"] == stable.release_digest
+        assert comparison[role]["checks"][proof["check_id"]]["result"] == "passed"
+    with pytest.raises(ValueError, match="publisher"):
+        BuilderWorkPlans(plans.state_dir, "subnet:other").compare_editions(
+            "app_recipes", fix.release_digest, development.release_digest, [proof["check_id"]])

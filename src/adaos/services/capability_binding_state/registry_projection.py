@@ -532,9 +532,13 @@ class SemanticRegistryProjection:
                 "release_key": release_key,
                 "projection_digest": payload["projection_digest"],
             }
-            catalog["applications"][app.application_id] = (
-                {**baseline, "prerelease": observation} if channel == "prerelease" else observation
-            )
+            if channel == "prerelease":
+                observation = {**baseline, "prerelease": observation}
+            elif isinstance(baseline, Mapping) and baseline.get("publisher_ref") == app.publisher_ref:
+                prerelease = baseline.get("prerelease")
+                if isinstance(prerelease, Mapping) and prerelease.get("prerelease_release_digest") != app_release.release_digest:
+                    observation["prerelease"] = dict(prerelease)
+            catalog["applications"][app.application_id] = observation
             catalog.pop("index_digest", None)
             catalog["index_digest"] = canonical_payload_digest(catalog)
             if not path.is_file():
