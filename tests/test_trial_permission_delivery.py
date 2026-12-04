@@ -159,6 +159,7 @@ async def test_selected_telegram_and_max_buttons_share_the_exact_decision(
                         lambda _ctx: SimpleNamespace(get_profile=lambda: profile))
     first = publish_notice(ctx, ticket, action)
     assert publish_notice(ctx, ticket, action, locale="ru") == first
+    assert publish_notice(ctx, ticket, action, locale="en") == first
     active = service.list(binding.principal_ref, view="needs_action", kind="pending_action")["items"]
     assert [item["kind"] for item in active] == ["pending_action"]
     assert service.list(binding.principal_ref, view="needs_action", kind="notification")["items"] == []
