@@ -205,6 +205,7 @@ def test_automatic_update_requires_review_for_authority_or_migration_change(tmp_
 
         assert result["applied_count"] == 0
         assert result["review_required_count"] == 1
+        assert result["status"] == "input_required"
         assert blocker in result["outcomes"][0]["blockers"]
         assert application_service.applied == []
 
@@ -629,6 +630,10 @@ def test_auto_update_keeps_exact_conflict_and_report_action_for_publisher_review
     result = ApplicationAutoUpdateService(tmp_path, ConflictService(_plan())).run(subnet_ref="subnet:test", trigger="registry_sync")
     outcome = result["outcomes"][0]
     assert result["review_required_count"] == 1 and result["failed_count"] == 0
+    assert result["status"] == "input_required"
+    run_folder = tmp_path / "applications" / "auto_update_runs" / result["run_id"]
+    assert json.loads((run_folder / "run.json").read_bytes())["status"] == result["status"]
+    assert json.loads((run_folder / "observation.json").read_bytes())["status"] == result["status"]
     assert outcome["status"] == "review_required" and outcome["blockers"] == ["component_conflicts"]
     assert outcome["conflict"]["project_id"] == "notes" and outcome["conflict"]["active_version"] == "1.0.0"
     assert outcome["next_action"] == "applications.submit_development_report"
