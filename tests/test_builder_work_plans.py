@@ -191,6 +191,8 @@ def test_queue_reviewed_subset_and_keep_other_cards_in_next_draft(planning):
 
 
 def test_confirmed_worker_failure_can_enter_a_new_plan_with_its_validation_ticket(planning):
+    from adaos.services.builder.automation import BuilderAutomationService
+
     plans, ids = planning
     app = "app_recipes"
     goal = {"max_tokens": 45000, "goal": "Check release"}
@@ -200,7 +202,8 @@ def test_confirmed_worker_failure_can_enter_a_new_plan_with_its_validation_ticke
     approval = command(plans, "approve", 2, {})
     command(plans, "enqueue", 3, {"iteration_id": approval["iteration_id"], "autostart": True})
     item = plans.repairs.list()[0]
-    link = {"session_id": "automation.recipes", "task_id": "task.original", "status": "failed", "busy": False}
+    link = {"session_id": "automation.recipes", "task_id": "task.original", "change_set_id": "change.original",
+            "status": "failed", "busy": False}
     plans.repairs.link_automation(item["repair_id"], automation=link, actor="builder")
     with pytest.raises(ValueError, match="active iteration"):
         command(plans, "add", 4, card)
@@ -218,6 +221,40 @@ def test_confirmed_worker_failure_can_enter_a_new_plan_with_its_validation_ticke
     old, new = plans.board(app)["tracks"]["development"]["iterations"]
     assert old["packages"][0]["work_items"][0]["work_status"] == "failed"
     assert [row["ticket_id"] for row in new["packages"][0]["cards"]] == ids
+
+    command(plans, "enqueue", 8, {"iteration_id": next_approval["iteration_id"], "autostart": True})
+    successor_id = plans.board(app)["tracks"]["development"]["iterations"][1]["packages"][0]["package_id"]
+    head = {"change_set_id": "change.unrelated", "change_set_status": "blocked", "workflow_generation": 12}
+    session = {"status": "failed", "session_id": link["session_id"], "current_task_id": link["task_id"],
+               "change_set_id": link["change_set_id"], "links": {"builder_package_id": item["package_id"],
+               "builder_repair_id": item["repair_id"], "development_ticket_id": ids[0]}}
+    worker = {**link, "busy": False, "terminal": True}
+    automation = _FakeBuilderAutomation()
+    automation.status = lambda **_: {"session": session, "automation": worker}
+    automation.current_workflow_head = lambda **_: dict(head)
+    transitions = []
+
+    def transition(kind, project, action, *, actor, reason, metadata, expected_generation):
+        assert action == "supersede_change" and expected_generation == head["workflow_generation"]
+        assert metadata["previous_package_id"] == item["package_id"]
+        assert metadata["successor_package_id"] == successor_id
+        transitions.append(action)
+        head["change_set_status"] = "superseded"
+        return {"ok": True}
+
+    automation._workflow = lambda: SimpleNamespace(transition=transition)
+    automation.supersede_failed_planned_package = BuilderAutomationService.supersede_failed_planned_package.__get__(automation)
+    assert plans.dispatch_next(app, "development", automation)["reason"] == "current_builder_change"
+    head["change_set_id"] = link["change_set_id"]
+    worker["busy"] = True
+    assert plans.dispatch_next(app, "development", automation)["reason"] == "current_builder_change"
+    assert not transitions and not automation.calls
+    worker["busy"] = False
+    assert plans.dispatch_next(app, "development", automation)["reason"] == "previous_attempt_superseded"
+    assert plans.dispatch_next(app, "development", automation)["status"] == "acknowledged"
+    assert plans.dispatch_next(app, "development", automation)["status"] == "acknowledged"
+    assert len(automation.calls) == len(transitions) == 1
+    assert automation.calls[0]["links"]["development_ticket_ids"] == ids
 
 
 def test_changed_basis_can_return_unstarted_work_for_a_new_approval(planning, monkeypatch):
