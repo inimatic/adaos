@@ -731,6 +731,20 @@ class ApplicationAutoUpdateService:
                 }
             outcomes.append(item)
 
+        for item in outcomes:
+            if item.get("status") != "review_required" or not item.get("conflict"):
+                continue
+            from adaos.services.development_tickets import DevelopmentTicketService
+            try:
+                review = DevelopmentTicketService(self.state_dir).observe_installed_release_conflict(
+                    application_id=item["application_id"], project_id=item["project_id"],
+                    release_digest=item["target_release_digest"], subnet_ref=subnet, webspace_id=webspace_id,
+                    run_id=run_id, conflict=item["conflict"],
+                )
+                item["compatibility_review"] = {"status": "captured", **review}
+            except (OSError, ValueError, RuntimeError) as error:
+                item["compatibility_review"] = {"status": "pending", "reason": type(error).__name__}
+
         applied = sum(1 for item in outcomes if item.get("status") == "succeeded")
         review_required = sum(
             1 for item in outcomes if item.get("status") == "review_required"
