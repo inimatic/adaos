@@ -107,6 +107,19 @@ class DevelopmentReportStore:
                 raise DevelopmentReportServiceError(f"Development Report {field} state is invalid")
         return state
 
+    def accepted_ticket_reports(self, application_id: str, ticket_ids: list[str]) -> dict[str, str]:
+        """Resolve selected tickets through the publisher's committed intake decisions."""
+        selected = set(ticket_ids)
+        reports = {
+            ticket_id: intake["report_id"]
+            for intake in self.read()["intakes"].values()
+            if intake["application_id"] == application_id and intake["status"] == "accepted"
+            for ticket_id in intake["internal_ticket_refs"] if ticket_id in selected
+        }
+        if reports.keys() != selected:
+            raise DevelopmentReportServiceError("Choose only tickets from accepted reports for this Application")
+        return reports
+
     def mutate(self, callback: Callable[[dict[str, Any]], Any]) -> Any:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             state = self.read()
