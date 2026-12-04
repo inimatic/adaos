@@ -348,7 +348,7 @@ def test_return_to_draft_preserves_a_worker_with_an_uncertain_acknowledgement(pl
     assert plans.repairs.list()[0]["work_status"] == "planned"
 
 
-def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path):
+def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path, monkeypatch):
     from dataclasses import replace
     from adaos.domain.application_access import ApplicationVerificationReport, VerificationCheck
     from adaos.services.applications.access_management import ApplicationAccessManagementService
@@ -376,10 +376,11 @@ def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path)
     plans.applications.put_release(fixed_release)
     plans.applications.set_channel("app_recipes", "stable", fix.release_digest, expected_release_digest=stable.release_digest)
     proof = {"type": "reproduction", "id": "recipe.import", "release_digest": stable.release_digest, "check_id": "recipe.import.empty"}
+    release_link = {"type": "release", "id": "release.reference", "release_digest": stable.release_digest}
     example = _bounded_demo_ticket(plans.tickets, project_id="recipes", summary="Compare imports", target_files=["skills/demo_metrics_skill/webui.json"],
                                    acceptance="Import an empty recipe on the exact candidate")
     signal = plans.tickets.capture_signal(kind="runtime_failure", summary="Supported release fails to import", source="client_feedback",
-        target_scope=example["target_scope"], severity="critical", evidence_refs=[proof], metadata=example["metadata"])["signal"]
+        target_scope=example["target_scope"], severity="critical", evidence_refs=[release_link, proof], metadata=example["metadata"])["signal"]
     ticket = plans.tickets.ensure_ticket_for_signal(signal, kind="runtime_failure", status="ready_for_builder", metadata=example["metadata"])["ticket"]
     tid = ticket["ticket_id"]
     backlog = plans.board("app_recipes")["tracks"]["maintenance"]["cards"]
@@ -389,6 +390,18 @@ def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path)
     command(plans, "configure", 0, {"max_tokens": 45000, "goal": "Fix import on supported Stable"}, track="maintenance")
     command(plans, "add", 1, {"ticket_id": tid, "outcome": "Import empty recipe", "release_digest": stable.release_digest,
                                "reproduction_ref": proof["id"]}, track="maintenance")
+    current_ticket = plans.tickets.get_ticket(tid)
+    for changed in (
+        {**current_ticket, "severity": "warning"},
+        {**current_ticket, "evidence_refs": [release_link]},
+        {**current_ticket, "evidence_refs": [{**proof, "check_id": "recipe.import.other"}]},
+        {**current_ticket, "evidence_refs": [proof, {**proof, "check_id": "recipe.import.other"}]},
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(type(plans.tickets), "get_ticket", lambda self, ticket_id: changed if ticket_id == tid else None)
+            with pytest.raises(ValueError, match="Review critical impact and reproduction"):
+                command(plans, "approve", 2, {}, track="maintenance")
+        assert not plans.tickets.get_ticket(tid).get("release_obligations")
     command(plans, "approve", 2, {}, track="maintenance")
     waiting = plans.board("app_recipes")["tracks"]["maintenance"]["iterations"][0]
     assert waiting["available_actions"] == ["withdraw"]
@@ -427,6 +440,22 @@ def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path)
         assert comparison[role]["source_ref"] == expected.source_ref.to_dict()
         assert comparison[role]["parent_release_digest"] == stable.release_digest
         assert comparison[role]["checks"][proof["check_id"]]["result"] == "passed"
+    evidence = updated["maintenance"]["evidence"]
+    original = report_owner.read_verification_report("app_recipes", fix.release_digest, "publication", evidence["report_digest"])
+    newer = replace(original, created_at="2099-12-01T10:00:00Z", report_digest=None,
+                    checks=(VerificationCheck("other.case", "hard_gate", "passed", evidence="receipt:other"),)).seal()
+    report_owner.save_verification_report(newer)
+    left = plans.compare_editions("app_recipes", fix.release_digest, development.release_digest, [proof["check_id"], "other.case"])["left"]
+    assert left["checks"][proof["check_id"]]["report_digest"] == original.report_digest
+    assert left["checks"]["other.case"]["report_digest"] == newer.report_digest
+    failure = replace(newer, created_at="2099-12-01T12:00:00+02:00", report_digest=None,
+                      checks=(VerificationCheck("other.case", "hard_gate", "failed", evidence="receipt:repeat"),)).seal()
+    report_owner.save_verification_report(failure)
+    check = plans.compare_editions("app_recipes", fix.release_digest, development.release_digest, ["other.case"])["left"]["checks"]["other.case"]
+    assert check["result"] == "inconclusive" and check["reason"] == "conflicting_reports"
+    assert {row["result"]: row["report_digest"] for row in check["observations"]} == {
+        "failed": failure.report_digest, "passed": newer.report_digest,
+    }
     with pytest.raises(ValueError, match="publisher"):
         BuilderWorkPlans(plans.state_dir, "subnet:other").compare_editions(
             "app_recipes", fix.release_digest, development.release_digest, [proof["check_id"]])

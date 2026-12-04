@@ -72,8 +72,11 @@ action that can send that evidence to the publisher.
 
 Publishers can use `applications.development.compare_editions` to compare two
 exact release digests and their named acceptance checks. The result identifies
-their common ancestor when the retained history supports it. A check without
-recorded evidence has the status `not_observed`.
+their common ancestor when the retained history supports it. Each observed check
+links to the most recent publication report that ran it on that exact release,
+source and permission profile. An unobserved check has the status
+`not_observed`. When simultaneous reports disagree, the check is
+`inconclusive` and includes both report digests.
 
 To inspect an implementation or its tests, call
 `applications.development.read_edition_source` with the application ID,
