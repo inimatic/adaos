@@ -11,7 +11,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from adaos.domain.notifications import ProducerBinding, digest
+from adaos.domain.notifications import NotificationConflict, ProducerBinding, digest
 from adaos.services.notifications.runtime import NotificationService
 from adaos.services.personalization_runtime import current_user_profile_service
 from adaos.services.trial_permission_actions import active_request, decision_copy, owner_ref
@@ -168,8 +168,26 @@ def publish_notice(ctx: Any, ticket: Mapping[str, Any], action: Mapping[str, Any
                               authority=authority)
     service = NotificationService(ctx)
     service.admit_catalog(binding, _MANIFEST)
-    return service.emit(binding, category_id=CATEGORY, event_id=request["action_id"], source_id=request["action_id"],
-                        source_revision=1, occurred_at=action["created_at"], payload={"message": message}, locale=locale)
+    with service.store.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        previous = con.execute("""SELECT record_json FROM notification_records
+            WHERE principal_ref=? AND subnet_ref=? AND application_id=? AND instance_id=?
+            AND namespace=? AND category_id=? AND source_id=?""", (
+                binding.principal_ref, binding.subnet_ref, APPLICATION, binding.instance_id,
+                binding.namespace, CATEGORY, request["action_id"],
+            )).fetchone()
+        if previous:
+            record = json.loads(previous[0])
+            original = notice_authority(record)
+            identity = ("action_id", "ticket_id", "task_id", "package_digest", "application_id", "webspace_id")
+            if not original or any(original.get(key) != authority[key] for key in identity):
+                raise NotificationConflict("Trial notification belongs to a different decision")
+            # The inbox may now render a newer translation or a verified project
+            # version. Replaying a delivery uses its admitted original message.
+            message = record["text"]
+        return service.emit(binding, category_id=CATEGORY, event_id=request["action_id"], source_id=request["action_id"],
+                            source_revision=1, occurred_at=action["created_at"], payload={"message": message},
+                            locale=locale, connection=con)
 
 
 def _compact(raw: bytes) -> str:
