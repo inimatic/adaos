@@ -551,6 +551,10 @@ async def test_ensure_dev_webspace_force_reload_reapplies_exact_preview_target(
             "accepted": True,
             "scenario_id": scenario_id,
             "action": "builder_revision_apply",
+            "materialization_identity": webspace_runtime.canonical_materialization_identity(
+                webspace_id=webspace_id, scenario_id=scenario_id, revision=revision,
+                source_fingerprint=f"{preview_stage}:sha256:" + "d" * 64,
+            ),
         }
 
     monkeypatch.setattr(webspace_runtime, "WebspaceService", lambda: _Webspaces())
@@ -586,6 +590,7 @@ async def test_ensure_dev_webspace_force_reload_reapplies_exact_preview_target(
     preview_id = result["preview_webspace_id"]
     assert result["runtime"]["coalesced"] is False
     assert result["runtime"]["switch"]["action"] == "builder_revision_apply"
+    assert service.reconciler.describe("desktop")["review_evidence"]["ui_digest"] == "sha256:" + "d" * 64
     assert revision_calls == [
         (
             preview_id,
