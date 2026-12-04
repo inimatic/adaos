@@ -4292,9 +4292,17 @@ def test_project_validation_failure_preserves_candidate_for_structured_repair(
     assert checkpoint["mode"] == "resume_preserved_candidate"
 
 
-def test_completed_terminal_outcome_after_transport_exit_revalidates_without_model(
+@pytest.mark.parametrize(("stage", "failure_class", "failure_message"), [
+    ("model_execution", "platform_failure", "RuntimeError: Codex exited with code 1: websocket 403"),
+    ("model_execution", "external_failure", "ValueError: repair requires successful Root MCP evidence for task_root on hub:sn_demo"),
+    ("root_mcp_validation", "external_failure", "ValueError: task-scoped Root MCP validation call failed for get_managed_target"),
+])
+def test_completed_terminal_outcome_revalidates_without_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    failure_class: str,
+    failure_message: str,
 ) -> None:
     service = _service(tmp_path)
     task_id = "task.transport-terminal"
@@ -4328,9 +4336,9 @@ def test_completed_terminal_outcome_after_transport_exit_revalidates_without_mod
     )
     failure = {
         "failure_id": "failure.transport",
-        "stage": "model_execution",
-        "failure_class": "platform_failure",
-        "message": "RuntimeError: Codex exited with code 1: websocket 403",
+        "stage": stage,
+        "failure_class": failure_class,
+        "message": failure_message,
         "details": {
             "classification": {
                 "schema": "adaos.builder.failure_classification.v1",
@@ -5025,7 +5033,7 @@ def test_preserved_candidate_preflight_keeps_durable_lineage_after_package_repla
 
 
 @pytest.mark.parametrize("boundary", ["cancelled", "validation_timeout", "authoring_failure", "incomplete_candidate",
-                                      "expired_validation", "expired_before_validation"])
+                                      "expired_validation", "expired_before_validation", "root_read", "root_incomplete"])
 def test_preserved_candidate_preflight_admits_only_retained_validation_boundaries(
     tmp_path: Path,
     boundary: str,
@@ -5086,6 +5094,15 @@ def test_preserved_candidate_preflight_admits_only_retained_validation_boundarie
             "error": failure["message"], "classification": {
                 "schema": "adaos.builder.failure_classification.v1",
                 "candidate_checkpoint_ready": boundary != "incomplete_candidate"}}), encoding="utf-8")
+    if boundary.startswith("root_"):
+        failure.update(stage="model_execution", failure_class="external_failure",
+                       message="ValueError: repair requires successful Root MCP evidence for task_root on hub:sn_demo")
+        (run_root / "output").mkdir()
+        terminal = "turn.completed" if boundary == "root_read" else "turn.failed"
+        (run_root / "output/codex-live.jsonl").write_text(json.dumps({"type": terminal}), encoding="utf-8")
+        (run_root / "output/last_message.md").write_text(json.dumps({
+            "status": "completed", "report": "Ready for independent validation.", "questions": [],
+        }), encoding="utf-8")
     expired = boundary.startswith("expired_")
     if expired:
         (run_root / "runtime" / "state.json").write_text(json.dumps({"status": "cancelled"}))
@@ -5116,7 +5133,7 @@ def test_preserved_candidate_preflight_admits_only_retained_validation_boundarie
         source_task_id=task_id,
     )
 
-    if boundary in {"authoring_failure", "incomplete_candidate", "expired_before_validation"}:
+    if boundary in {"authoring_failure", "incomplete_candidate", "expired_before_validation", "root_incomplete"}:
         assert admission["eligible"] is False
         assert any(item["code"] == "blocking_feedback" for item in admission["blockers"])
         return
@@ -5124,6 +5141,7 @@ def test_preserved_candidate_preflight_admits_only_retained_validation_boundarie
     checkpoint = admission["checkpoint"]
     assert checkpoint["model_policy"] == "forbid"
     assert checkpoint["reason"] == {"cancelled": "operator_cancelled_revalidation",
+                                     "root_read": "terminal_outcome_recovered",
                                      "expired_validation": "expired_validation_timeout"}.get(boundary, "deterministic_validation_failure")
     if expired:
         assert checkpoint["source_expired_at"] == "2026-10-16T00:02:00+00:00"
