@@ -232,6 +232,7 @@ class SupervisorUpdateExecution:
         prepare_timeout_sec: float | None = None,
         source_policy_snapshot: dict[str, Any] | None = None,
         candidate_prewarm_deferral_count: int = 0,
+        requested_at: float | None = None,
     ) -> None:
         cancel_phase = "prepare"
         failure_phase = "prepare"
@@ -252,6 +253,7 @@ class SupervisorUpdateExecution:
         prepare_timed_out = False
         try:
             prepare_started_at = time.time()
+            requested_at = requested_at or prepare_started_at
             prepare_task = asyncio.create_task(
                 asyncio.to_thread(
                     operations.prepare_pending_update,
@@ -518,6 +520,7 @@ class SupervisorUpdateExecution:
                     },
                     status=status,
                     accepted=True,
+                    requested_at=requested_at,
                 )
             )
             cancel_phase = "countdown"
@@ -618,6 +621,7 @@ class SupervisorUpdateExecution:
                         "drain_timeout_sec": drain_timeout_sec,
                         "signal_delay_sec": signal_delay_sec,
                         "candidate_prewarm_deferral_count": next_deferral_count,
+                        "requested_at": requested_at,
                     },
                     scheduled_for=scheduled_for,
                     planned_reason="candidate_memory_blocked" if blocked_by_memory else "candidate_not_ready",
@@ -776,6 +780,7 @@ class SupervisorUpdateExecution:
                         manager._schedule_planned_transition(
                             {
                                 "action": action,
+                                "requested_at": requested_at,
                                 "target_rev": target_rev,
                                 "target_version": target_version,
                                 "source_policy": source_policy_snapshot,
