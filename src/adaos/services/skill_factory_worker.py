@@ -10944,6 +10944,7 @@ class LocalSkillFactoryWorker:
         *,
         target_id: str,
         implementation_brief: str = "",
+        base_implementation_brief: str = "",
         iteration_instruction: str = "",
         required_tool_ids: Sequence[str] = (),
     ) -> dict[str, Any] | None:
@@ -10996,6 +10997,7 @@ class LocalSkillFactoryWorker:
             value
             for value in (
                 str(implementation_brief or "").strip(),
+                str(base_implementation_brief or "").strip(),
                 str(iteration_instruction or "").strip(),
             )
             if value
@@ -11009,6 +11011,15 @@ class LocalSkillFactoryWorker:
                     usage.setdefault(contract.id, set()).add("brief_reference")
         if not usage:
             return None
+
+        # A draft edit can require a revision obtained from a separate read.
+        # Bind the authoritative schemas without changing the execution scope.
+        for tool_id in tuple(usage):
+            operation = get_tool_contract(tool_id)
+            if operation is None:
+                continue
+            for read_id in operation.metadata.get("prerequisite_reads", ()):
+                usage.setdefault(read_id, set()).add("prerequisite_read")
 
         contracts: list[dict[str, Any]] = []
         unresolved: list[str] = []
@@ -12154,6 +12165,7 @@ class LocalSkillFactoryWorker:
                 workspace,
                 target_id=target_id,
                 implementation_brief=brief,
+                base_implementation_brief=artifacts.get("base_implementation_brief") or "",
                 iteration_instruction=iteration,
                 required_tool_ids=tuple((artifacts.get("continuation_checkpoint") or {}).get("required_external_tool_ids") or ()),
             )
