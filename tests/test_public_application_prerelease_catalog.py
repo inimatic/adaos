@@ -20,7 +20,7 @@ def catalog(tmp_path, monkeypatch):
     index = _empty_index()
     # CBS compilation is qualified separately. These sealed semantic records
     # isolate the channel transport and real ApplicationStore hydration here.
-    for release in (stable, beta):
+    for release in (stable, beta, _release(version="1.0.1")):
         semantic = {'project_id': app.legacy_project_id, 'project_release_digest': release.release_digest}
         semantic['projection_digest'] = canonical_payload_digest(semantic)
         relative = 'semantic/applications/recipes/' + release.release_digest[7:] + '.json'
@@ -70,6 +70,34 @@ def test_finalize_same_release_uses_a_separate_immutable_catalog_record(catalog,
     assert beta_path.read_bytes() == beta_bytes
     projection.import_public_applications(application_store=store,local_publisher_ref='subnet:receiver')
     assert store.get_channels(app.application_id)['channels'] == {'stable':beta.release_digest}
+
+
+def test_stable_patch_preserves_public_beta_on_publisher_and_subscribers(catalog, tmp_path):
+    projection, app, stable, beta = catalog
+    fix = _release(version="1.0.1")
+    projection.prepare_public_application(app, stable)
+    projection.prepare_public_application(app, beta, channel="prerelease")
+    hot = ApplicationStore(tmp_path / "subscribed")
+    projection.import_public_applications(application_store=hot, local_publisher_ref="subnet:subscribed")
+    release_path = projection._public_application_release_path(app.application_id, beta.release_digest, channel="prerelease")
+    beta_bytes = release_path.read_bytes()
+    before = json.loads(projection.application_catalog_path.read_bytes())["applications"][app.application_id]["prerelease"]
+    projection.prepare_public_application(app, fix)
+    projection.prepare_public_application(app, fix)
+    published = json.loads(projection.application_catalog_path.read_bytes())["applications"][app.application_id]
+    assert published["stable_release_digest"] == fix.release_digest and published["prerelease"] == before
+    assert release_path.read_bytes() == beta_bytes
+    # A subscriber can first receive the single Stable observation, then see the
+    # complete catalog, or import both channels on a new node.
+    hot.import_public_registry_release(app, fix, stable_release_digest=fix.release_digest)
+    expected = {"stable": fix.release_digest, "prerelease": beta.release_digest}
+    assert hot.get_channels(app.application_id)["channels"] == expected
+    for store in (hot, ApplicationStore(tmp_path / "fresh")):
+        projection.import_public_applications(application_store=store, local_publisher_ref="subnet:subscribed")
+        observed = store.get_channels(app.application_id)
+        assert observed["channels"] == expected
+        projection.import_public_applications(application_store=store, local_publisher_ref="subnet:subscribed")
+        assert store.get_channels(app.application_id) == observed
 
 
 def test_beta_requires_a_stable_baseline_before_catalog_or_store_writes(catalog, tmp_path):
