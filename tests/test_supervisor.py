@@ -2765,17 +2765,17 @@ def test_prepare_worker_writes_prepared_restart_plan_and_reenables_runtime(monke
     monkeypatch.setattr(supervisor, "activate_slot", lambda slot: activated_slots.append(str(slot)))
     monkeypatch.setattr(manager, "_persist_runtime_state", lambda: desired_running_states.append(bool(manager._desired_running)))
 
-    asyncio.run(
-        manager._prepare_and_countdown_update_worker(
-            action="update",
-            target_rev="rev2026",
-            target_version="1.2.3",
-            reason="test.update",
-            countdown_sec=0.0,
-            drain_timeout_sec=10.0,
-            signal_delay_sec=0.25,
+    async def run_admitted_update():
+        request = supervisor._transition_request_payload(
+            action="update", target_rev="rev2026", target_version="1.2.3", reason="test.update",
+            countdown_sec=0.0, drain_timeout_sec=10.0, signal_delay_sec=0.25, requested_at=111.0,
         )
-    )
+        manager._begin_prepare_transition_admitted(request)
+        assert supervisor._read_update_attempt()["requested_at"] == 111.0
+        await manager._update_task
+        assert supervisor._read_update_attempt()["requested_at"] == 111.0
+
+    asyncio.run(run_admitted_update())
 
     plan = read_plan()
     assert isinstance(plan, dict)
