@@ -86,6 +86,15 @@
     "occurrence_count": { "type": "integer", "minimum": 1 },
     "source": { "type": "string", "minLength": 1 },
     "evidence_refs": { "type": "array", "items": { "type": "object" } },
+    "release_obligations": {
+      "type": "object",
+      "required": ["maintenance", "development"],
+      "additionalProperties": false,
+      "properties": {
+        "maintenance": { "$ref": "#/$defs/releaseObligation" },
+        "development": { "$ref": "#/$defs/releaseObligation" }
+      }
+    },
     "pending_action_refs": { "type": "array", "items": { "type": "object" } },
     "builder_refs": { "type": "array", "items": { "type": "object" } },
     "external_refs": { "type": "array", "items": { "type": "object" } },
@@ -96,5 +105,24 @@
     "closure": { "type": "object" },
     "created_at": { "type": "string", "format": "date-time" },
     "updated_at": { "type": "string", "format": "date-time" }
+  },
+  "$defs": {
+    "releaseObligation": {
+      "type": "object",
+      "required": ["basis", "status"],
+      "properties": {
+        "status": { "enum": ["verification_required", "verified"] },
+        "basis": {
+          "type": "object",
+          "required": ["iteration_id", "base", "case_ref", "check_id", "outcome"]
+        },
+        "evidence": {
+          "type": "object",
+          "required": ["release_digest", "version", "candidate_id", "report_digest", "check_id", "source_commit"]
+        }
+      },
+      "if": { "properties": { "status": { "const": "verified" } } },
+      "then": { "required": ["evidence", "verified_by", "verified_at"] }
+    }
   }
 }

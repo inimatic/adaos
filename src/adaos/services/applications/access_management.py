@@ -1931,6 +1931,13 @@ class ApplicationAccessManagementService:
             if not application_id or item.get("application_id") == application_id
         ]
 
+    def read_verification_report(self, application_id: str, release_digest: str, scope: str, digest: str) -> ApplicationVerificationReport:
+        key = "\0".join((application_id, release_digest, scope, digest))
+        report = ApplicationVerificationReport.from_mapping(_read(self._document_path("verification_reports", key)))
+        if (report.application_id, report.release_digest, report.release_scope, report.computed_digest()) != (application_id, release_digest, scope, digest):
+            raise ApplicationAccessError("verification receipt differs from the selected release and scope")
+        return report
+
     def admit_release_stage(
         self,
         application_id: str,

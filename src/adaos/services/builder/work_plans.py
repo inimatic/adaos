@@ -11,6 +11,9 @@ from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_json_bytes
 from adaos.services.applications.store import ApplicationStore
+from adaos.services.applications.access_management import ApplicationAccessManagementService
+from adaos.services.applications.service import ApplicationService
+from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.builder import release_basis
 from adaos.services.builder.repair import BuilderRepairService
@@ -38,13 +41,22 @@ def _draft() -> dict:
     return {"goal": "", "max_tokens": 0, "cards": []}
 
 
+def _public_pointer(project_id: str, channel: str):
+    from adaos.apps.bootstrap import get_ctx
+    from adaos.services.root.service import RootDeveloperService
+    ctx = get_ctx()
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return RootDeveloperService(ctx=owner).artifact_release_repository(role="hub").get_channel(project_id, channel)
+
+
 class BuilderWorkPlans:
-    def __init__(self, state_dir: Path, publisher_ref: str):
+    def __init__(self, state_dir: Path, publisher_ref: str, *, public_pointer=_public_pointer):
         self.state_dir = Path(state_dir)
         self.publisher_ref = publisher_ref
         self.applications = ApplicationStore(self.state_dir)
         self.tickets = DevelopmentTicketService(self.state_dir)
         self.repairs = BuilderRepairService(self.state_dir)
+        self.public_pointer = public_pointer
 
     def _scope(self, application_id: str, track: str):
         if track not in TRACKS:
@@ -73,6 +85,8 @@ class BuilderWorkPlans:
         stable = self.applications.get_channels(app.application_id)["channels"].get("stable")
         if not stable or app.visibility != "public":
             raise ValueError("maintenance requires a public supported Stable")
+        if self.public_pointer(app.legacy_project_id, "stable").release_digest != stable:
+            raise ValueError("Refresh the supported public Stable before qualifying a maintenance case")
         release = self.applications.get_release(app.application_id, stable)
         return {"release_digest": stable, "version": release.project_release.version, "source": release.project_release.source_ref.to_dict()}
 
@@ -131,11 +145,11 @@ class BuilderWorkPlans:
             stable = self._basis(app, track)["release_digest"]
             evidence = str(data.get("reproduction_ref") or "")
             refs = [*ticket["evidence_refs"], *(ticket.get("artifact_refs") or [])]
-            if ticket.get("severity") != "critical" or data.get("release_digest") != stable or not evidence or not any(
-                ref.get("id") == evidence and ref.get("release_digest") == stable for ref in refs
-            ):
+            repro = next((ref for ref in refs if ref.get("id") == evidence and ref.get("release_digest") == stable), {})
+            if ticket.get("severity") != "critical" or data.get("release_digest") != stable or not evidence or not repro:
                 raise ValueError("maintenance requires critical impact and ticket reproduction evidence on the current supported Stable")
-            card["maintenance_decision"] = {"release_digest": stable, "reproduction_ref": evidence, "qualified_by": actor}
+            card["maintenance_decision"] = {"release_digest": stable, "reproduction_ref": evidence, "qualified_by": actor,
+                                            "check_id": str(repro.get("check_id") or evidence)}
         return card
 
     def _edit(self, app, track, draft, action, data, actor):
@@ -215,6 +229,46 @@ class BuilderWorkPlans:
                 return True
         return False
 
+    def _bind_support(self, app, path, state, iteration):
+        if iteration.get("ticket_binding") == "pending":
+            self.tickets.bind_support_iteration(app.legacy_project_id, iteration)
+            iteration["ticket_binding"] = "bound"
+            atomic_write_json(path, state)
+
+    def _verify_obligation(self, app, track, data, actor):
+        ticket = self.tickets.get_ticket(str(data.get("ticket_id") or ""))
+        obligation = (ticket or {}).get("release_obligations", {}).get(track)
+        if not obligation or self.tickets.planning_scope(ticket["ticket_id"], resolve_target=False)["project_id"] not in {app.application_id, app.legacy_project_id}:
+            raise ValueError("select a verification obligation on this Application and track")
+        digest, report_digest = data.get("release_digest"), data.get("report_digest")
+        revision = data.get("expected_ticket_revision")
+        if not isinstance(digest, str) or not isinstance(report_digest, str) or type(revision) is not int or revision < 1:
+            raise ValueError("review the ticket revision, exact release and its verification report")
+        recorded = obligation.get("evidence") or {}
+        if obligation["status"] == "verified" and recorded.get("release_digest") == digest and recorded.get("report_digest") == report_digest:
+            return
+        channel = "stable" if track == "maintenance" else "prerelease"
+        release = self.applications.get_release(app.application_id, digest)
+        if release.publisher_ref != self.publisher_ref or self.public_pointer(app.legacy_project_id, channel).release_digest != digest:
+            raise ValueError("select the current release on the reviewed public channel")
+        candidate = CandidateStore(self.state_dir / "artifact_pipeline" / "candidates").load(release.accepted_candidate_id)
+        if (candidate.project_id != app.legacy_project_id or candidate.release_digest != digest or candidate.status != "accepted"
+                or candidate.source_ref != release.project_release.source_ref):
+            raise ValueError("the release requires its exact accepted Candidate and source")
+        basis = obligation["basis"]
+        if track == "maintenance" and (digest == basis["base"]["release_digest"] or candidate.base_release_digest != basis["base"]["release_digest"]
+                                       or candidate.base_source_ref.to_dict() != basis["base"]["source"]):
+            raise ValueError("the maintenance fix must descend from the qualified Stable")
+        reports = ApplicationAccessManagementService(ApplicationService(self.applications))
+        report = reports.read_verification_report(app.application_id, digest, "publication", report_digest)
+        if (report.overall != "passed" or report.source_commit != candidate.source_ref.revision
+                or report.permission_profile_digest != release.permission_profile.digest
+                or not any(check.check_id == basis["check_id"] and check.result == "passed" and check.evidence for check in report.checks)):
+            raise ValueError("run the ticket's exact acceptance check on this release and attach its passed verification report")
+        evidence = {"release_digest": digest, "version": release.project_release.version, "candidate_id": candidate.candidate_id,
+                    "report_digest": report_digest, "check_id": basis["check_id"], "source_commit": report.source_commit}
+        self.tickets.record_track_verification(ticket["ticket_id"], track, evidence=evidence, actor=actor, expected_revision=revision)
+
     def command(self, application_id: str, track: str, *, action: str, expected_revision: int,
                 idempotency_key: str, actor: str, data: Mapping[str, Any]) -> dict:
         app, path = self._scope(application_id, track)
@@ -225,6 +279,8 @@ class BuilderWorkPlans:
         with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
             state = self._read(path)
             state["application_id"] = application_id
+            for existing in state["iterations"]:
+                self._bind_support(app, path, state, existing)
             receipt = state["receipts"].get(key)
             if receipt:
                 if receipt["request"] != request:
@@ -253,8 +309,12 @@ class BuilderWorkPlans:
                 if not chosen or len(approved_cards) != len(selected):
                     raise ValueError("select distinct tickets already in the reviewed draft")
                 iteration = self._approval(app, track, {**draft, "cards": approved_cards}, expected_revision, actor)
+                if track == "maintenance":
+                    iteration["ticket_binding"] = "pending"
                 state["iterations"].append(iteration)
                 state["draft"] = {**_draft(), "cards": [card for card in draft["cards"] if card["ticket_id"] not in chosen]}
+            elif action == "verify_obligation":
+                self._verify_obligation(app, track, data, actor)
             elif action in {"enqueue", "withdraw"}:
                 iteration = next((row for row in state["iterations"] if row["iteration_id"] == data.get("iteration_id")), None)
                 if iteration is None:
@@ -281,6 +341,8 @@ class BuilderWorkPlans:
                        "iteration_id": iteration["iteration_id"] if iteration else None, "recorded_at": _now()}
             state["receipts"][key] = receipt
             atomic_write_json(path, state)
+            if iteration:
+                self._bind_support(app, path, state, iteration)
             return deepcopy(receipt)
 
     def dispatch_next(self, application_id: str, track: str, automation) -> dict | None:

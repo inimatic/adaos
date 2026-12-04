@@ -477,10 +477,13 @@ class DevelopmentReportService:
         status: str,
         reason_code: str | None = None,
         release_digest: str | None = None,
+        expected_previous_revision: int | None = None,
     ) -> DevelopmentReportStatusEvent:
         state = self.store.read()
         events = state["events"].get(report.report_id) or []
         revision = int(events[-1]["revision"]) + 1 if events else 1
+        if expected_previous_revision is not None and revision != expected_previous_revision + 1:
+            raise DevelopmentReportServiceError("public report advanced. Review its current status before retrying")
         return DevelopmentReportStatusEvent(
             event_id=_id("report_event", report.report_id, revision, status, release_digest or ""),
             report_id=report.report_id, application_id=report.application_id,
@@ -708,8 +711,11 @@ class DevelopmentReportService:
         self, application_id: str, decisions: Sequence[Mapping[str, Any]], *, actor: str, idempotency_key: str,
     ) -> dict[str, Any]:
         """Review each publisher record independently and resume a partially delivered batch."""
-        if not application_id or not actor or not idempotency_key or not 1 <= len(decisions) <= 50:
+        if not application_id or not actor or not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200 or not 1 <= len(decisions) <= 50:
             raise DevelopmentReportServiceError("application, actor, command key and 1 to 50 decisions are required")
+        if not all(isinstance(row, Mapping) and isinstance(row.get("report_id"), str)
+                   and 1 <= len(row["report_id"]) <= 200 for row in decisions):
+            raise DevelopmentReportServiceError("every decision needs a bounded report ID")
         rows = [dict(row) for row in decisions]
         if len({row.get("report_id") for row in rows}) != len(rows):
             raise DevelopmentReportServiceError("a batch must contain distinct report IDs")
@@ -731,6 +737,7 @@ class DevelopmentReportService:
                     if report.application_id != application_id or report.publisher_ref != self.subnet_ref:
                         raise DevelopmentReportServiceError("report is outside the publisher Application scope")
                     committed = self.store.read().get("decision_receipts", {}).get(receipt)
+                    delivery = {}
                     if committed is None:
                         if type(row.get("expected_revision")) is not int or row["expected_revision"] != intake.revision:
                             raise DevelopmentReportServiceError("publisher intake revision conflict")
@@ -738,8 +745,10 @@ class DevelopmentReportService:
                             raise DevelopmentReportServiceError("report has already been decided")
                         decision, reason = row.get("decision"), row.get("reason_code")
                         if decision == "accept":
-                            self._accept(report_id, actor=actor, receipt=receipt)
-                        elif decision in {"declined", "duplicate"} and reason:
+                            accepted = self._accept(report_id, actor=actor, receipt=receipt)
+                            if (accepted.get("status_delivery") or {}).get("retryable"):
+                                delivery["status_delivery"] = accepted["status_delivery"]
+                        elif decision in ("declined", "duplicate") and isinstance(reason, str) and reason:
                             # Validate the public reason before committing the publisher disposition.
                             self._next_event(report, status=decision, reason_code=reason)
                             self._triage(report_id, outcome=decision, reason_code=reason, receipt=receipt)
@@ -750,9 +759,17 @@ class DevelopmentReportService:
                         public = self.public_status(report_id)
                         if public is None or public["status"] in {"received", "triaged"}:
                             self._send_status(report, self._next_event(report, status=committed["status"], reason_code=row.get("reason_code") if committed["status"] != "accepted" else None))
-                    results.append({"ok": True, **committed})
+                    results.append({"ok": True, **committed, **delivery})
             except ValueError as exc:
-                results.append({"ok": False, "report_id": report_id, "reason": str(exc)})
+                committed = self.store.read().get("decision_receipts", {}).get(receipt)
+                if committed:
+                    results.append({"ok": True, **committed, "status_delivery": {"status": "deferred", "retryable": True, "error_type": type(exc).__name__}})
+                else:
+                    results.append({"ok": False, "report_id": report_id, "reason": str(exc)})
+            except OSError as exc:
+                committed = self.store.read().get("decision_receipts", {}).get(receipt)
+                results.append({"ok": bool(committed), "report_id": report_id, **(committed or {}),
+                                "status_delivery": {"status": "deferred", "retryable": True, "error_type": type(exc).__name__}})
         return {"batch_id": batch_id, "results": results, "complete": all(row["ok"] for row in results)}
 
     def _best_effort_acceptance_status(self, report: DevelopmentReport) -> dict[str, Any]:
@@ -818,7 +835,8 @@ class DevelopmentReportService:
             expected_status = "released" if channels.get("stable") == release_digest or release.lifecycle == "stable" else "prerelease_available"
             if status != expected_status:
                 raise DevelopmentReportServiceError("release lifecycle does not match public status")
-        return self._send_status(report, self._next_event(report, status=status, reason_code=reason_code, release_digest=release_digest))
+        return self._send_status(report, self._next_event(report, status=status, reason_code=reason_code, release_digest=release_digest,
+                                 expected_previous_revision=int(current_raw["revision"]) if current_raw else 0))
 
     def validate_release_addresses(
         self,

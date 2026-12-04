@@ -4404,6 +4404,62 @@ class DevelopmentTicketService:
             "qualification": hints,
         }
 
+    def bind_support_iteration(self, project_id: str, iteration: Mapping[str, Any]) -> None:
+        """An approved maintenance case needs independent evidence on both release tracks."""
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            changed = False
+            for package in iteration["packages"]:
+                for card in package["cards"]:
+                    ticket = state["tickets"].get(card["ticket_id"])
+                    if not ticket or _project_identity_from_ticket(ticket).get("project_id") != project_id:
+                        raise ValueError("the approved maintenance ticket is outside the publisher project")
+                    basis = {"iteration_id": iteration["iteration_id"], "base": iteration["basis"],
+                             "case_ref": card["maintenance_decision"]["reproduction_ref"],
+                             "check_id": card["maintenance_decision"]["check_id"], "outcome": card["outcome"]}
+                    obligations = ticket.get("release_obligations")
+                    if obligations:
+                        if any(any(obligations.get(track, {}).get("basis", {}).get(key) != basis[key]
+                                   for key in ("base", "case_ref", "check_id")) for track in ("maintenance", "development")):
+                            raise ValueError("this Dev Ticket already tracks another supported release case")
+                        continue
+                    ticket["release_obligations"] = {track: {"basis": basis, "status": "verification_required"}
+                                                     for track in ("maintenance", "development")}
+                    ticket["updated_at"] = _now()
+                    self._append_history(ticket, {"kind": "release_obligations_opened", "iteration_id": iteration["iteration_id"],
+                                                  "actor": iteration["approved_by"], "recorded_at": ticket["updated_at"]})
+                    self._validate_ticket(ticket)
+                    changed = True
+            if changed:
+                self._write(state)
+
+    def record_track_verification(self, ticket_id: str, track: str, *, evidence: Mapping[str, Any],
+                                  actor: str, expected_revision: int) -> None:
+        """Persist the exact proof checked by the publisher work plan, independently for each track."""
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            ticket = state["tickets"].get(ticket_id)
+            obligation = (ticket or {}).get("release_obligations", {}).get(track)
+            if not obligation:
+                raise ValueError("the Dev Ticket has no verification obligation on this track")
+            if obligation["status"] == "verified":
+                if obligation["evidence"] != evidence:
+                    raise ValueError("this track is already verified for a different release or report")
+                return
+            self._assert_expected_revision(ticket, expected_revision)
+            obligation.update(status="verified", evidence=dict(evidence), verified_by=actor, verified_at=_now())
+            ticket["updated_at"] = obligation["verified_at"]
+            self._append_history(ticket, {"kind": "track_verified", "track": track, "actor": actor,
+                                          "release_digest": evidence["release_digest"], "recorded_at": ticket["updated_at"]})
+            self._validate_ticket(ticket)
+            self._write(state)
+
+    @staticmethod
+    def _require_track_verifications(ticket: Mapping[str, Any]) -> None:
+        pending = [track for track, row in (ticket.get("release_obligations") or {}).items() if row.get("status") != "verified"]
+        if pending:
+            raise ValueError("Record the missing release verification in the work plan for " + ", ".join(sorted(pending)))
+
     def plan_builder_package(
         self,
         ticket_ids: Sequence[str],
@@ -7356,6 +7412,7 @@ class DevelopmentTicketService:
             raise KeyError(ticket_id)
         if _text(ticket.get("owner_area")) == "core":
             raise ValueError("Core Dev Ticket resolution requires the released lifecycle transition")
+        self._require_track_verifications(ticket)
         linked_repair_id = _text(repair_id) or self._latest_repair_id(ticket)
         if repair_service is not None and linked_repair_id:
             repair_service.record_acceptance(
@@ -7384,6 +7441,7 @@ class DevelopmentTicketService:
                 raise KeyError(ticket["ticket_id"])
             self._assert_expected_revision(stored, expected_revision)
             blockers = self._unresolved_core_blockers(stored, state)
+            self._require_track_verifications(stored)
             if blockers and not accept_reduced_scope:
                 raise ValueError(
                     "Dev Ticket cannot be resolved while blocked by unresolved Core Dev Tickets: "
@@ -7519,6 +7577,7 @@ class DevelopmentTicketService:
             self._assert_expected_revision(ticket, expected_revision)
             if _text(ticket.get("status")) != "resolved":
                 raise ValueError("ticket verification requires resolved status")
+            self._require_track_verifications(ticket)
             missing_publication_evidence = self._missing_publication_verification_evidence(
                 ticket,
                 refs,
@@ -10333,6 +10392,8 @@ class DevelopmentTicketService:
             self._assert_expected_revision(ticket, expected_revision)
             if normal_close and _text(ticket.get("status")) != "verified":
                 raise ValueError("normal Dev Ticket closure requires verified status")
+            if ticket_status == "closed":
+                self._require_track_verifications(ticket)
             now = _now()
             ticket["status"] = ticket_status
             ticket["closure"] = {
