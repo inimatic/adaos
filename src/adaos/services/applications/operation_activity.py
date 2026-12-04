@@ -201,12 +201,14 @@ def _read_subscriptions(owner, state: Path):
 
 async def _observe(owner, state: Path):
     from adaos.services.continuation_observation import project_events
+    from adaos.services.core_update_observation import catch_up as observe_core_updates
     from adaos.services.operation_registry import OperationRegistry, PAGE_SIZE
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
     from adaos.services.tool_continuations import _database
 
     registry = OperationRegistry.from_context(owner)
     continuation_db = _database(owner)
+    core_attempt_write = None
     try:
         while True:
             indexed = 0
@@ -220,6 +222,11 @@ async def _observe(owner, state: Path):
                     indexed = max(indexed, continuations)
                 except Exception:
                     _LOG.exception("Unable to index the retained continuation journal")
+                try:
+                    core_attempt_write, count = await asyncio.to_thread(observe_core_updates, registry, core_attempt_write)
+                    indexed = max(indexed, count)
+                except Exception:
+                    _LOG.exception("Unable to index the Supervisor update history")
             await asyncio.to_thread(_read_subscriptions, owner, state)
             await asyncio.sleep(0.1 if indexed == PAGE_SIZE else 2)
     finally:
