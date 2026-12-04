@@ -71,6 +71,7 @@ def _builder_contracts() -> list[RootMcpToolContract]:
     revision = {"type": "integer", "minimum": 0}
     track_view = schema_object(properties={
         "revision": revision,
+        "admission_notice": {"type": "string"},
         "draft": schema_object(properties={
             "goal": {"type": "string"}, "max_tokens": revision, "cards": {"type": "array", "items": {"type": "object"}},
         }, required=["goal", "max_tokens", "cards"]),
