@@ -20,6 +20,25 @@ class Vault:
     def clear(self): self.data = None
 
 
+def test_unreadable_saved_subscription_reports_recovery_and_clears_after_reconnect(tmp_path, monkeypatch):
+    import keyring
+    from cryptography.fernet import Fernet
+
+    path = tmp_path / 'connection.enc'
+    vault = KeyringVault('fixture', path)
+    account = ChatGPTAccount(Store(tmp_path), vault)
+    key = Fernet.generate_key()
+    session = {'access_token': 'fixture', 'scope': PLAN_SCOPE, 'expires_at': time.time() + 3600}
+    path.write_bytes(Fernet(key).encrypt(json.dumps(session).encode()))
+    monkeypatch.setattr(keyring, 'get_password', lambda *_: None)
+    assert 'Ключ сессии недоступен' in account.status()['error']
+    monkeypatch.setattr(keyring, 'get_password', lambda *_: Fernet.generate_key().decode())
+    assert 'Подключите аккаунт ChatGPT повторно' in account.status()['error']
+    monkeypatch.setattr(keyring, 'get_password', lambda *_: key.decode())
+    status = account.status()
+    assert status['plan_enabled'] and not status['error']
+
+
 def test_local_account_observation_does_not_construct_an_http_transport(tmp_path, monkeypatch):
     from adaos.services.ai import chatgpt
     constructed = []
