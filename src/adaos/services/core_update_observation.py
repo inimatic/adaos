@@ -39,13 +39,12 @@ def _progress(attempt):
 
 
 def _retire_displaced_preparations(journal, db, current):
-    # Older Supervisors minted another ID at countdown. Their single admitted
-    # attempt file proves an earlier preparation is no longer active, but does
-    # not attest to its outcome. Keep its original event and retire the head.
+    # Older Supervisors minted another ID at countdown or while refreshing a
+    # deferred cutover. The single admitted attempt supersedes that preparation.
     rows = db.execute("""
         SELECT o.body FROM heads h JOIN operations o ON o.seq=h.seq
         WHERE h.node=? AND h.id GLOB 'coreupdate.*' AND h.id<>?
-          AND o.status='running' AND o.revision<?
+          AND o.status IN ('running','queued') AND o.revision<?
     """, (journal.node_id, current["operation_id"], current["revision"]))
     for (body,) in rows.fetchall():
         old = json.loads(body)

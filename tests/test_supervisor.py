@@ -4251,6 +4251,23 @@ def test_supervisor_active_slot_dedupe_preserves_different_planned_update(monkey
     assert attempt["target_version"] == planned_target
 
 
+def test_repeat_release_signal_preserves_deferred_cutover(monkeypatch, tmp_path):
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="test")
+    target = "a" * 40
+    request = {"action": "update", "target_rev": "rev2026", "target_version": target}
+    monkeypatch.setattr(supervisor, "active_slot_manifest", lambda: {})
+    manager._schedule_planned_transition(
+        {**request, "requested_at": 200.0}, scheduled_for=supervisor.time.time() + 300,
+        planned_reason="candidate_cutover_failed", message="Waiting for the recovery window",
+        extra_attempt={"candidate_prewarm_deferral_count": 1})
+    before = supervisor._read_update_attempt()
+    result = asyncio.run(manager.start_update(**request, reason="periodic release check",
+        countdown_sec=0.0, drain_timeout_sec=10.0, signal_delay_sec=0.25))
+    assert result["deduplicated"] and result["planned"]
+    assert supervisor._read_update_attempt() == before
+
+
 def test_supervisor_start_update_refreshes_existing_planned_update(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("ADAOS_SUPERVISOR_MIN_UPDATE_PERIOD_SEC", "300")

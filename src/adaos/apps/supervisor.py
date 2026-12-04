@@ -9134,6 +9134,13 @@ class SupervisorManager:
                 current_attempt=current_attempt,
             )
 
+        if (action == "update" and (current_attempt or {}).get("state") == "planned"
+                and _transition_request_same_target(request, current_attempt)):
+            # A repeated release announcement must retain the cutover recovery
+            # deadline, readiness checks and request identity owned by the monitor.
+            return {"ok": True, "accepted": True, "planned": True, "deduplicated": True,
+                    "same_target": True, "status": dict(current_status or {}), "_served_by": "supervisor"}
+
         decision = await self._transition_continuity_guard_decision_async(operation=action)
         if decision is not None:
             return self._schedule_continuity_guarded_transition(
