@@ -340,6 +340,12 @@ def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path)
     distribution.promote_stable("app_recipes", stable.candidate_id, publisher_ref=plans.publisher_ref, expected_stable_digest=None)
     development, beta = candidate("1.5.0", base)
     distribution.publish_trial("app_recipes", development.candidate_id, publisher_ref=plans.publisher_ref, mode="prerelease")
+    # The publisher can qualify its private patch while customers still use 1.4.2.
+    fix, plan = candidate("1.4.3", base)
+    fixed_release = replace(plans.applications.get_release("app_recipes", stable.release_digest),
+                            project_release=plan.release, accepted_candidate_id=fix.candidate_id)
+    plans.applications.put_release(fixed_release)
+    plans.applications.set_channel("app_recipes", "stable", fix.release_digest, expected_release_digest=stable.release_digest)
     proof = {"type": "reproduction", "id": "recipe.import", "release_digest": stable.release_digest, "check_id": "recipe.import.empty"}
     example = _bounded_demo_ticket(plans.tickets, project_id="recipes", summary="Compare imports", target_files=["skills/demo_metrics_skill/webui.json"],
                                    acceptance="Import an empty recipe on the exact candidate")
@@ -359,13 +365,8 @@ def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path)
     assert waiting["available_actions"] == ["withdraw"]
     assert waiting["waiting_reason"] == "maintenance_writer_required"
     report_owner = ApplicationAccessManagementService(distribution.applications)
-    fix, plan = candidate("1.4.3", base)
     remote.put_release(plan, {})
     remote.set_channel(plan, "stable", expected_release_digest=stable.release_digest)
-    fixed_release = replace(plans.applications.get_release("app_recipes", stable.release_digest),
-                            project_release=plan.release, accepted_candidate_id=fix.candidate_id)
-    plans.applications.put_release(fixed_release)
-    plans.applications.set_channel("app_recipes", "stable", fix.release_digest, expected_release_digest=stable.release_digest)
 
     def verify(track, version, revision, check_id):
         release = plans.applications.get_release("app_recipes", version.release_digest)
