@@ -741,10 +741,17 @@ class ApplicationAutoUpdateService:
             for item in outcomes
             if item.get("status") in {"unknown", "applying", "reconciling"}
         )
+        status = "completed"
+        if failed:
+            status = "failed"
+        elif uncertain:
+            status = "uncertain"
+        elif review_required:
+            status = "input_required"
         payload = {
             "schema": AUTO_UPDATE_RUN_SCHEMA,
             "run_id": run_id,
-            "status": "failed" if failed else "uncertain" if uncertain else "completed",
+            "status": status,
             "trigger": trigger_token,
             "subnet_ref": subnet,
             "webspace_id": _text(webspace_id) or "desktop",
@@ -761,8 +768,8 @@ class ApplicationAutoUpdateService:
         }
         saved = self._persist(payload)
         if candidates:
-            status = "failed" if failed else "reconciling" if uncertain else "input_required" if review_required else "completed"
-            journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id, status=status)
+            journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id,
+                                                status="reconciling" if status == "uncertain" else status)
             checkpoint.unlink(missing_ok=True)
         return saved
 
