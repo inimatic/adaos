@@ -29,6 +29,21 @@ def test_version_equality_never_grants_exact_selected_release_identity():
     assert not rows[0]['canOpenPublication']
 
 
+def test_only_the_release_bound_to_the_current_candidate_offers_publication():
+    rows = [{'kind': 'publication_release', 'release': digest, 'candidate_id': candidate, 'version': '1.4.3',
+             'canOpenPublication': True} for digest, candidate in (
+                 ('old-digest', 'old'), ('fixed-digest', 'current'), ('fixed-digest', 'old'))]
+    workflow = {'delivery': {'candidate_id': 'current'},
+                'workflow_description': {'allowed_commands': [{'command': 'begin_publication'}]}}
+    life = {'runtime': {'release_digest': 'old-digest', 'admission_kind': 'stable', 'version': '1.4.3'},
+            'candidate': {'candidate_id': 'current', 'release_digest': 'fixed-digest'}}
+    projected = project_release_lineage(rows, lifecycle=life, workflow=workflow)
+    assert [row['canOpenPublication'] for row in projected] == [False, True, False]
+    assert projected[0]['selected']
+    for unavailable in ({'available': False}, {'candidate': {}}, {'candidate': {'candidate_id': 'current'}}):
+        assert not any(row['canOpenPublication'] for row in project_release_lineage(rows, lifecycle=unavailable, workflow=workflow))
+
+
 def test_unretained_old_automation_never_previews_newer_mutable_dev_under_an_old_label():
     nodes = [{'kind': 'stage', 'version': '0.5.2', 'children': [
         {'kind': 'automation_result', 'version': '0.5.0', 'canPreview': True, 'canOpenAutomation': True}]}]
