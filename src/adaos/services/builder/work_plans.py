@@ -102,13 +102,18 @@ class BuilderWorkPlans:
         if track == "development":
             basis = release_basis.capture(self.state_dir, app.legacy_project_id)
             return {"ref": basis["ref"], "digest": basis["digest"]}
-        stable = self.applications.get_channels(app.application_id)["channels"].get("stable")
-        if not stable or app.visibility != "public":
+        if app.visibility != "public":
             raise ValueError("maintenance requires a public supported Stable")
         pointer = self.public_pointer(app.legacy_project_id, "stable")
-        if getattr(pointer, "release_digest", None) != stable:
-            raise ValueError("Refresh the supported public Stable before qualifying a maintenance case")
-        release = self.applications.get_release(app.application_id, stable)
+        stable = getattr(pointer, "release_digest", None)
+        if not stable:
+            raise ValueError("maintenance requires a public supported Stable")
+        try:
+            release = self.applications.get_release(app.application_id, stable)
+        except FileNotFoundError as exc:
+            raise ValueError("Refresh the supported public Stable before qualifying a maintenance case") from exc
+        if release.publisher_ref != self.publisher_ref or release.project_release.project_id != app.legacy_project_id:
+            raise ValueError("supported Stable belongs to another publisher or project")
         return {"release_digest": stable, "version": release.project_release.version, "source": release.project_release.source_ref.to_dict()}
 
     def _approval(self, app, track, draft, revision, actor):
@@ -552,16 +557,17 @@ class BuilderWorkPlans:
         app, _ = self._scope(application_id, "development")
         tickets = {item["ticket_id"]: item for item in self.tickets.list_tickets(project_ids=[app.application_id, app.legacy_project_id])}
         items = {item["package_id"]: item for item in self.repairs.list(project_id=app.legacy_project_id) if item.get("package_id")}
-        stable = self.applications.get_channels(app.application_id)["channels"].get("stable") if app.visibility == "public" else None
-        eligible = {tid: sorted(refs) for tid, ticket in tickets.items() if ticket["status"] not in TERMINAL_TICKET_STATES
-                    and (refs := self._reproductions(ticket, stable))}
+        stable = None
+        eligible = {}
+        critical = [ticket for ticket in tickets.values()
+                    if ticket["status"] not in TERMINAL_TICKET_STATES and ticket.get("severity") == "critical"
+                    and any(ref.get("release_digest") for ref in [*ticket.get("evidence_refs", ()), *(ticket.get("artifact_refs") or ())])]
         maintenance_notice = None
-        if eligible:
+        if app.visibility == "public" and critical:
             try:
-                # The local channel can lag the publisher's supported release.
-                self._basis(app, "maintenance")
-            except (ValueError, KeyError, OSError) as exc:
-                eligible.clear()
+                stable = self._basis(app, "maintenance")["release_digest"]
+                eligible = {t["ticket_id"]: sorted(refs) for t in critical if (refs := self._reproductions(t, stable))}
+            except (ValueError, KeyError, OSError, RuntimeError) as exc:
                 maintenance_notice = str(exc)
         for track in TRACKS:
             _, path = self._scope(application_id, track)
