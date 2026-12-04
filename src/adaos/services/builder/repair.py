@@ -421,6 +421,32 @@ class BuilderRepairService:
     def start(self, repair_id: str) -> dict[str, Any]:
         return self._set_status(repair_id, "in_progress")
 
+    def retire_unstarted_iteration(self, iteration_id: str, package_ids: Sequence[str], *, actor: str) -> None:
+        """Retire the whole unclaimed package set in one repair-store write."""
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            wanted = set(package_ids)
+            items = [task for task in state["tasks"].values() if task.get("package_id") in wanted]
+            if not wanted or len(items) != len(wanted) or {task["package_id"] for task in items} != wanted:
+                raise ValueError("Reconcile the missing Builder package before returning this iteration")
+            changed = False
+            for task in items:
+                context = task["context"]
+                plan = (context.get("package") or {}).get("work_plan") or {}
+                if plan.get("iteration_id") != iteration_id:
+                    raise ValueError("Builder package belongs to another approved iteration")
+                if task["work_status"] == "superseded" and context.get("returned_iteration_id") == iteration_id:
+                    continue
+                if task["work_status"] != "planned" or context.get("automation") or context.get("prototype"):
+                    raise ValueError("Builder already claimed this work. Review its original operation")
+                self._set_work_status_locked(task, "superseded", actor=actor, reason="Publisher returned the iteration to draft")
+                task["status"] = "superseded"
+                context["returned_iteration_id"] = iteration_id
+                self._validate(task)
+                changed = True
+            if changed:
+                self._write(state)
+
     def transition_work_item(
         self,
         repair_id: str,

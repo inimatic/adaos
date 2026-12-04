@@ -126,6 +126,68 @@ def test_queue_reviewed_subset_and_keep_other_cards_in_next_draft(planning):
         plans.tickets.start_autonomous_package(package["package_id"], actor="publisher", repair_service=plans.repairs)
 
 
+def test_changed_basis_can_return_unstarted_work_for_a_new_approval(planning, monkeypatch):
+    plans, ids = planning
+    app = "app_recipes"
+    goal = {"max_tokens": 45000, "goal": "Check release"}
+    card = {"ticket_id": ids[0], "outcome": "Verify metrics"}
+    command(plans, "configure", 0, goal)
+    command(plans, "add", 1, card)
+    approval = command(plans, "approve", 2, {})
+    queued = {"iteration_id": approval["iteration_id"], "autostart": True}
+    command(plans, "enqueue", 3, queued)
+    next_card = {"ticket_id": ids[1], "outcome": "Check another edition"}
+    command(plans, "add", 4, next_card)
+    release = _release("1.4.2", DIGEST_A)
+    plans.applications.put_release(release)
+    plans.applications.set_channel(app, "stable", release.release_digest, expected_release_digest=None)
+    automation = _FakeBuilderAutomation()
+    automation.current_workflow_head = lambda **_: {}
+    waiting = plans.dispatch_next(app, "development", automation)
+    assert waiting["next_action"] == "return_to_draft"
+    retire = plans.repairs.retire_unstarted_iteration
+
+    def interrupt(*args, **kwargs):
+        retire(*args, **kwargs)
+        raise InterruptedError("lost return acknowledgement")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(type(plans.repairs), "retire_unstarted_iteration", lambda self, *a, **kw: interrupt(*a, **kw))
+        with pytest.raises(InterruptedError):
+            command(plans, "return_to_draft", 5, queued)
+    with pytest.raises(ValueError, match="active iteration"):
+        command(plans, "add", 5, card)
+    receipt = command(plans, "return_to_draft", 5, queued)
+    assert command(plans, "return_to_draft", 5, queued) == receipt
+    board = plans.board(app)["tracks"]["development"]
+    assert board["draft"] == {**goal, "cards": [card, next_card]}
+    assert board["iterations"][0]["state"] == "withdrawn"
+    assert plans.dispatch_next(app, "development", automation) is None
+    approved_again = command(plans, "approve", 6, {"ticket_ids": [ids[0]]})
+    assert approved_again["iteration_id"] != queued["iteration_id"]
+    assert automation.calls == []
+
+
+def test_return_to_draft_preserves_a_worker_with_an_uncertain_acknowledgement(planning, monkeypatch):
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 45000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Verify metrics"})
+    approval = command(plans, "approve", 2, {})
+    queued = {"iteration_id": approval["iteration_id"], "autostart": True}
+    command(plans, "enqueue", 3, queued)
+    automation = _FakeBuilderAutomation()
+    automation.current_workflow_head = lambda **_: {}
+
+    def lost(*args, **kwargs):
+        raise TimeoutError("worker acknowledgement lost")
+
+    monkeypatch.setattr(type(plans.tickets), "start_autonomous_package", lost)
+    assert plans.dispatch_next("app_recipes", "development", automation)["status"] == "reconciling"
+    with pytest.raises(ValueError, match="Reconcile its original operation"):
+        command(plans, "return_to_draft", 4, queued)
+    assert plans.repairs.list()[0]["work_status"] == "planned"
+
+
 def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path):
     from dataclasses import replace
     from adaos.domain.application_access import ApplicationVerificationReport, VerificationCheck

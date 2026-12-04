@@ -74,7 +74,7 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             surface=RootMcpSurface.DEVELOPMENT, summary="Edit the draft, approve its exact revision, or enqueue approved work.",
             input_schema=schema_object(properties={
                 **application_id, "track": {"enum": ["development", "maintenance"]},
-                "action": {"enum": ["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "verify_obligation"]},
+                "action": {"enum": ["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation"]},
                 "expected_revision": {"type": "integer", "minimum": 0},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
                 "data": schema_object(properties={

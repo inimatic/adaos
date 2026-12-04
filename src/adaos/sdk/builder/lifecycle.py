@@ -560,7 +560,9 @@ def decide_trial(
 ) -> dict[str, Any]:
     state = workflow.get_state(object_type, object_id)
     candidate_id, candidate_digest = _candidate_identity(state)
-    if expected_candidate_id is not None and (candidate_id, candidate_digest) != (expected_candidate_id, expected_candidate_digest):
+    if (expected_candidate_id is not None or expected_candidate_digest is not None) and (
+        candidate_id, candidate_digest
+    ) != (expected_candidate_id, expected_candidate_digest):
         raise ValueError("The reviewed Candidate changed; reopen its changelog")
     evidence_refs: list[str] = []
     if accepted and _mapping(state.get("delivery")).get("status") == "trial":
@@ -618,11 +620,12 @@ def decide_trial(
     # try to replay accept_trial from that state: resume the explicit
     # reconciliation/publication path instead.
     projected = workflow.get_state(object_type, object_id)
+    if _candidate_identity(projected) != (candidate_id, candidate_digest):
+        raise ValueError("The reviewed Candidate decision was recorded. Refresh the replacement before deciding on it")
     projected_delivery = _mapping(projected.get("delivery"))
     projected_publication = _mapping(projected.get("publication"))
     decision_already_projected = (
         accepted
-        and _candidate_identity(projected) == (candidate_id, candidate_digest)
         and (
             str(projected_delivery.get("status") or "").strip()
             in {"accepted", "published"}
@@ -645,6 +648,7 @@ def decide_trial(
         object_id,
         "candidate_accepted" if accepted else "candidate_rejected",
         actor=actor,
+        expected_generation=projected.get("generation"),
         metadata={
             "confirmed": True,
             "candidate_id": candidate_id,
@@ -925,6 +929,8 @@ def invoke_activity_command(
             accepted=token == "accept_trial",
             actor=actor,
             idempotency_key=idempotency_key,
+            expected_candidate_id=details.get("expected_candidate_id"),
+            expected_candidate_digest=details.get("expected_candidate_digest"),
         )
     return publish_candidate(
         object_type,

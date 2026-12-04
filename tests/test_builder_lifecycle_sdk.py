@@ -1060,3 +1060,27 @@ def test_activity_dispatch_preserves_expected_candidate_identity_for_publication
         == "automation_manager_prototype-0-1-6-candidate"
     )
     assert captured["expected_candidate_digest"] == candidate_digest
+
+
+@pytest.mark.parametrize("command", ["accept_trial", "reject_trial"])
+def test_activity_decision_rejects_replaced_candidate_before_writing(command, monkeypatch):
+    monkeypatch.setattr(lifecycle.workflow, "get_state", lambda *_: {
+        "delivery": {"candidate_id": "replacement", "package_digest": "sha256:" + "b" * 64},
+    })
+    monkeypatch.setattr(lifecycle.projects, "decide_candidate", lambda *_a, **_kw: pytest.fail("unexpected decision"))
+    with pytest.raises(ValueError, match="reviewed Candidate changed"):
+        lifecycle.invoke_activity_command(command, "scenario", "recipes", actor="user:test", idempotency_key="review-1",
+            input_value={"expected_candidate_id": "reviewed", "expected_candidate_digest": "sha256:" + "a" * 64})
+
+
+def test_decision_for_old_candidate_cannot_advance_replacement_workflow(monkeypatch):
+    states = iter([{"delivery": {"candidate_id": item, "package_digest": "sha256:" + item[0] * 64}}
+                   for item in ("a-old", "b-new")])
+    decisions = []
+    monkeypatch.setattr(lifecycle.workflow, "get_state", lambda *_: next(states))
+    monkeypatch.setattr(lifecycle.projects, "decide_candidate", lambda cid, **_: decisions.append(cid) or {})
+    monkeypatch.setattr(lifecycle.workflow, "transition", lambda *_a, **_kw: pytest.fail("replacement advanced"))
+    with pytest.raises(ValueError, match="decision was recorded"):
+        lifecycle.decide_trial("scenario", "recipes", accepted=True, actor="user:test", idempotency_key="accept-1",
+                              expected_candidate_id="a-old", expected_candidate_digest="sha256:" + "a" * 64)
+    assert decisions == ["a-old"]

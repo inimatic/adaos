@@ -494,7 +494,7 @@ class DevTicketPackagePlanRequest(BaseModel):
 
 
 class WorkPlanCommand(BaseModel):
-    action: Literal["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "verify_obligation"]
+    action: Literal["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation"]
     expected_revision: int = Field(ge=0)
     idempotency_key: str = Field(min_length=1, max_length=200)
     actor: str = Field(min_length=1, max_length=200)
