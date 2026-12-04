@@ -50,11 +50,38 @@ async def test_trial_decision_is_one_personal_card_without_writing_other_desktop
     assert card["id"] == action["id"]
     assert card["domain_ref"]["ticket_id"] == ticket["ticket_id"]
     assert card["webspace_id"] == "release-desk"
-    assert "Infrastructure 0.1.8" in card["title"]
+    assert card["title"] == "Infrastructure · Разрешения для Trial"
+    assert "Пакет сценария infra_ops 0.1.8" in card["request_text"]
     assert "читать данные рабочего пространства" in card["request_text"]
     assert "При отказе" in card["request_text"]
     assert await list_personal_actions(ctx, principal={"kind": "user", "actor_id": "user:guest"}) == []
     assert set(pending_action_docs) == {"release-desk"}
+
+
+def test_trial_versions_follow_the_same_task_and_exact_package(trial_request, monkeypatch):
+    from adaos.services.builder.automation import BuilderAutomationService
+    from adaos.services.trial_permission_actions import active_request, decision_copy, reviewed_trial_project
+
+    _, ticket, _ = trial_request
+    req = active_request(ticket)
+    session = {"session_id": "automation.scenario.infra_ops", "current_task_id": req["task_id"],
+               "completion_readiness": {"project_composition_checkpoint": {
+                   "status": "applied", "project_ref": "project:infra_ops", "version": "0.1.5",
+                   "task_id": req["task_id"], "checkpointed_component_refs": ["scenario:infra_ops"]},
+                   "vcs_checkpoints": [{"ok": True, "kind": "scenario", "name": "infra_ops", "package_digest": req["package_digest"]}]}}
+    project = reviewed_trial_project(session, "scenario", "infra_ops", req["task_id"], req["package_digest"])
+    recorded = {**ticket, "metadata": {**ticket["metadata"], "trial_project": project}}
+    copy = decision_copy(recorded, req, locale="ru")
+    assert copy["title"] == "Infrastructure 0.1.5 · Разрешения для Trial"
+    assert "Пакет сценария infra_ops 0.1.8" in copy["request_text"]
+    assert "0.1.5" not in decision_copy(recorded, {**req, "package_digest": "another-package"}, locale="en")["title"]
+    assert reviewed_trial_project(session, "scenario", "infra_ops", "other-task", req["package_digest"]) is None
+    legacy = {**ticket, "metadata": {**ticket["metadata"], "session_id": session["session_id"]}}
+    monkeypatch.setattr(BuilderAutomationService, "from_context",
+                        classmethod(lambda cls, **kwargs: SimpleNamespace(get_session=lambda *args: session)))
+    assert decision_copy(legacy, req, locale="en")["title"] == "Infrastructure 0.1.5 · Trial permissions"
+    session["completion_readiness"]["project_composition_checkpoint"]["status"] = "superseded"
+    assert decision_copy(legacy, req, locale="en")["title"] == "Infrastructure · Trial permissions"
 
 
 def test_closing_trial_ticket_cancels_the_card_in_its_original_webspace(trial_request, pending_action_docs):
@@ -141,11 +168,13 @@ async def test_selected_telegram_and_max_buttons_share_the_exact_decision(
 
     tg_buttons = sent[0]["keyboard"]["inline_keyboard"][0]
     assert "Разрешения для Trial" in sent[0]["text"]
+    assert "Пакет сценария infra_ops 0.1.8" in sent[0]["text"]
     assert [button["text"] for button in tg_buttons] == ["Разрешить для Trial", "Отказать"]
     assert all(len(button["callback_data"].encode()) <= 64 for button in tg_buttons)
     with service.store.connect() as con:
         max_message = json.loads(con.execute("SELECT request_json FROM max_outbound_attempts").fetchone()[0])["messages"][0]
     assert "Разрешения для Trial" in max_message["text"]
+    assert "Пакет сценария infra_ops 0.1.8" in max_message["text"]
     assert max_message["keyboard"]["inline_keyboard"][0][0]["text"] == "Разрешить для Trial"
     max_button = max_message["keyboard"]["inline_keyboard"][1][0]["callback_data"]
     assert max_button != tg_buttons[1]["callback_data"]
@@ -281,7 +310,8 @@ async def test_one_shot_max_uses_private_trial_outbox_under_pa_mute(trial_reques
     assert conversation_delivery.dispatch_once(now=clock[0], transport="max")
     with service.store.connect() as con:
         messages = json.loads(con.execute("SELECT request_json FROM max_outbound_attempts").fetchone()[0])["messages"]
-    assert "Infrastructure 0.1.8" in messages[0]["text"]
+    assert "Infrastructure · Разрешения для Trial" in messages[0]["text"]
+    assert "Пакет сценария infra_ops 0.1.8" in messages[0]["text"]
     assert "Разрешения для Trial" in messages[0]["text"]
     buttons = messenger_buttons(envelope)
     assert [button["label"] for button in buttons] == ["Разрешить для Trial", "Отказать"]

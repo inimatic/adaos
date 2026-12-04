@@ -16540,6 +16540,11 @@ class BuilderAutomationService:
             package_version = delivery.get("version")
         except Exception:
             pass
+        from adaos.services.trial_permission_actions import reviewed_trial_project
+
+        trial_project = reviewed_trial_project(
+            session, object_type, object_id, str(session.get("current_task_id") or ""), package_digest,
+        ) if permission_decision_required else None
         service = DevelopmentTicketService(state_dir=self.state_dir)
         result = service.report_publication_gate_failure(
             component_type=object_type,
@@ -16574,6 +16579,7 @@ class BuilderAutomationService:
                 "declared_permissions": permission_ids,
                 "package_digest": package_digest or None,
                 "package_version": package_version,
+                "trial_project": trial_project,
                 "notify_trial_owner": permission_decision_required,
             },
         )
