@@ -208,6 +208,8 @@ def test_automatic_update_requires_review_for_authority_or_migration_change(tmp_
         assert result["review_required_count"] == 1
         assert result["status"] == "input_required"
         assert blocker in result["outcomes"][0]["blockers"]
+        assert "compatibility_review" not in result["outcomes"][0]
+        assert not (tmp_path / name / "development_tickets" / "state.json").exists()
         assert application_service.applied == []
 
 
@@ -620,15 +622,30 @@ def test_automatic_update_repairs_missing_native_cbs_workspace_authority(
     )
 
 
-def test_auto_update_keeps_exact_conflict_and_report_action_for_publisher_review(tmp_path):
+def test_auto_update_keeps_exact_conflict_and_report_action_for_publisher_review(tmp_path, monkeypatch):
     from adaos.services.artifact_pipeline.activation import WorkspaceSlotPackageConflict
+    from adaos.services.development_tickets import DevelopmentTicketService
     class ConflictService(_ApplicationService):
         def plan_operation(self, *_args, **_kwargs):
             slot = SimpleNamespace(project_id="notes", slot_id="notes")
             active = SimpleNamespace(key="skill:provider", version="1.0.0", digest="sha256:"+"a"*64)
             proposed = SimpleNamespace(key=active.key, version="2.0.0", digest="sha256:"+"b"*64)
             raise WorkspaceSlotPackageConflict(slot, active, proposed)
-    result = ApplicationAutoUpdateService(tmp_path, ConflictService(_plan())).run(subnet_ref="subnet:test", trigger="registry_sync")
+    worker = ApplicationAutoUpdateService(tmp_path, ConflictService(_plan()))
+    args = {"subnet_ref": "subnet:test", "trigger": "registry_sync"}
+    # Lose the ticket write once, after the durable signal. The update must still
+    # report the actual dependency conflict and recover the same observation.
+    with monkeypatch.context() as patch:
+        def unavailable(*_args, **_kwargs):
+            raise TimeoutError("ticket registry busy")
+        patch.setattr(DevelopmentTicketService, "ensure_ticket_for_signal", unavailable)
+        first = worker.run(**args)
+    assert first["status"] == "input_required"
+    assert first["outcomes"][0]["compatibility_review"] == {"status": "pending", "reason": "TimeoutError"}
+    service = DevelopmentTicketService(tmp_path)
+    signals = list(service._read()["signals"])
+    assert len(signals) == 1
+    result = worker.run(**args)
     outcome = result["outcomes"][0]
     assert result["review_required_count"] == 1 and result["failed_count"] == 0
     assert result["status"] == "input_required"
@@ -636,10 +653,39 @@ def test_auto_update_keeps_exact_conflict_and_report_action_for_publisher_review
     assert json.loads((run_folder / "run.json").read_bytes())["status"] == result["status"]
     events, _ = ApplicationStore(tmp_path).list_operation_events()
     assert [event["operation"]["status"] for event in events
-            if event["operation"]["operation_id"] == result["run_id"]] == ["running", "input_required"]
+            if event["operation"]["operation_id"] == result["run_id"]][-2:] == ["running", "input_required"]
     assert outcome["status"] == "review_required" and outcome["blockers"] == ["component_conflicts"]
     assert outcome["conflict"]["project_id"] == "notes" and outcome["conflict"]["active_version"] == "1.0.0"
     assert outcome["next_action"] == "applications.submit_development_report"
+    review = outcome["compatibility_review"]
+    assert review == {"status": "captured", "ticket_id": review["ticket_id"], "signal_id": signals[0]}
+    ticket = service.get_ticket(review["ticket_id"])
+    assert ticket["status"] == "captured" and ticket["target_scope"]["source"] == "installed"
+    assert ticket["metadata"]["context"]["conflict"] == outcome["conflict"]
+    assert ticket["policy"]["autonomous_repair_eligible"] is False
+    assert not ticket["pending_action_refs"]
+    service.close_ticket(ticket["ticket_id"], reason="refused", actor="operator")
+    replay = worker.run(**args, registry_index_digest="sha256:" + "f" * 64)
+    assert replay["outcomes"][0]["compatibility_review"] == review
+    assert service.get_ticket(ticket["ticket_id"])["status"] == "closed"
+    assert list(service._read()["signals"]) == signals
+
+
+def test_shared_component_review_distinguishes_changed_dependencies_without_reopening_on_reorder(tmp_path):
+    from adaos.services.development_tickets import DevelopmentTicketService
+
+    service = DevelopmentTicketService(tmp_path)
+    target = {"application_id": "notes", "project_id": "notes", "release_digest": "sha256:" + "a" * 64,
+              "subnet_ref": "subnet:test", "webspace_id": "desktop", "run_id": "appautorun.first"}
+    parser = {"skill": "skill:parser", "active_version": "1.1", "candidate_version": "1.0",
+              "active_consumers": ["scenario:editor", "scenario:reader"]}
+    renderer = {**parser, "skill": "skill:renderer"}
+    def observe(*rows):
+        return service.observe_installed_release_conflict(
+            **target, conflict={"code": "SharedSkillConflict", "conflicts": rows})
+    original = observe(parser, renderer)
+    assert observe(renderer, {**parser, "active_consumers": list(reversed(parser["active_consumers"]))}) == original
+    assert observe({**parser, "active_version": "2.0"}, renderer)["ticket_id"] != original["ticket_id"]
 
 
 def test_automatic_update_does_not_replace_active_beta_runtime(tmp_path) -> None:
