@@ -322,6 +322,21 @@ def _normalize_relation_refs(*groups: Sequence[Mapping[str, Any]]) -> list[dict[
     return _merge_refs([], refs)
 
 
+def _reclassify_blocker_refs(record: dict, previous: str, target: str) -> None:
+    for field in ("relation_refs", "related_refs"):
+        if field not in record:
+            continue
+        updated = []
+        for ref in record[field]:
+            link = _normalize_relation_ref(ref)
+            if link and link.get("ticket_id") == target and link["relation"] == previous:
+                ref = {**ref, "relation": "related"}
+                if ref.get("type") == previous:
+                    ref["type"] = "related"
+            updated.append(ref)
+        record[field] = _merge_refs([], updated)
+
+
 def _normalized_ticket_view(ticket: Mapping[str, Any]) -> dict[str, Any]:
     """Build a shallow normalized view suitable for filtering and sorting."""
 
@@ -4075,6 +4090,9 @@ class DevelopmentTicketService:
             raise KeyError(ticket_id)
         if _text(ticket.get("status")) in TERMINAL_TICKET_STATES:
             raise ValueError("terminal Dev Ticket cannot start autonomous repair")
+        if blockers := self._builder_core_blockers([ticket]):
+            return {"ok": True, "started": False, "status": "waiting_for_core",
+                    "reason": "core_dependencies_unverified", "blocked_by": blockers, "ticket": ticket}
         target = _automation_target_from_ticket(ticket)
         development_source = development_source_options(_development_source_scope(ticket, target))
         strategy = _text(source_strategy)
@@ -4869,6 +4887,10 @@ class DevelopmentTicketService:
         if not tickets or any(ticket is None for ticket in tickets):
             raise ValueError("Builder package contains missing Dev Tickets")
         ticket_list = [dict(ticket) for ticket in tickets if isinstance(ticket, Mapping)]
+        if blockers := self._builder_core_blockers(ticket_list):
+            return {"ok": True, "started": False, "status": "waiting_for_core",
+                    "reason": "core_dependencies_unverified", "blocked_by": blockers,
+                    "package_id": package_id, "repair": repair, "tickets": ticket_list}
         targets = [_automation_target_from_ticket(ticket) for ticket in ticket_list]
         if len({(item["object_type"], item["object_id"]) for item in targets}) != 1:
             raise ValueError("Builder package target changed since planning")
@@ -6539,7 +6561,7 @@ class DevelopmentTicketService:
                     recorded_at=now,
                 )
                 if transition_token == "verified":
-                    pending_ticket_ids = [item["ticket_id"] for item in affected]
+                    pending_ticket_ids = [item["ticket_id"] for item in affected if item["status"] == "ready_for_builder"]
             self._validate_ticket(ticket)
             self._write(state)
             normalized = _normalized_ticket(ticket)
@@ -6595,7 +6617,10 @@ class DevelopmentTicketService:
             if not ticket:
                 continue
             if transition == "verified":
-                ticket["status"] = "ready_for_builder"
+                if self._unresolved_core_blockers(ticket, state):
+                    ticket["status"] = "waiting_for_core"
+                else:
+                    ticket["status"] = "ready_for_builder"
             elif transition in {"reopened", "deferred"}:
                 ticket["status"] = "waiting_for_core"
             metadata = _mapping(ticket.get("metadata"))
@@ -6625,7 +6650,7 @@ class DevelopmentTicketService:
             for signal_id in ticket.get("signal_ids") or []:
                 signal = state["signals"].get(signal_id)
                 if signal:
-                    signal["status"] = "in_progress" if transition == "verified" else "deferred"
+                    signal["status"] = "in_progress" if ticket["status"] == "ready_for_builder" else "deferred"
                     signal["updated_at"] = recorded_at
                     self._validate_signal(signal)
             self._validate_ticket(ticket)
@@ -7486,6 +7511,11 @@ class DevelopmentTicketService:
             "closure": _clone(closure),
         }
 
+    def _builder_core_blockers(self, tickets: Sequence[Mapping[str, Any]]) -> list[str]:
+        state = self._read()
+        return sorted({blocker for ticket in tickets for blocker in
+                       self._unresolved_core_blockers(state["tickets"][ticket["ticket_id"]], state)})
+
     @staticmethod
     def _unresolved_core_blockers(
         ticket: Mapping[str, Any],
@@ -7685,6 +7715,8 @@ class DevelopmentTicketService:
         relation: str = "related",
         actor: str,
         expected_revision: int | None = None,
+        previous_relation: str | None = None,
+        reason: str = "",
     ) -> dict[str, Any]:
         related = _text(related_ticket_id)
         if not related:
@@ -7692,6 +7724,11 @@ class DevelopmentTicketService:
         relation_token = (_text(relation) or "related").lower()
         if relation_token not in TICKET_RELATION_KINDS:
             raise ValueError(f"unsupported ticket relation: {relation_token}")
+        if previous_relation is not None and (
+            previous_relation != "blocked_by" or relation_token != "related" or
+            expected_revision is None or not _text(reason)
+        ):
+            raise ValueError("Reclassifying a Core blocker requires the reviewed ticket revision and a reason")
         actor_token = _text(actor) or "system"
         with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._read()
@@ -7702,6 +7739,31 @@ class DevelopmentTicketService:
             if related not in state["tickets"]:
                 raise KeyError(related)
             now = _now()
+            change = {}
+            if previous_relation is not None:
+                core = state["tickets"][related]
+                if core.get("owner_area") != "core" or not any(
+                    ref.get("relation") == "blocked_by" and ref.get("ticket_id") == related
+                    for ref in ticket.get("relation_refs") or []
+                ):
+                    raise ValueError("The reviewed Core blocker is no longer linked to this ticket")
+                _reclassify_blocker_refs(ticket, previous_relation, related)
+                _reclassify_blocker_refs(core, "blocks", ticket["ticket_id"])
+                change = {"previous_relation": previous_relation, "reason": _text(reason)}
+                self._append_history(core, {"kind": "related", "actor": actor_token, "related_ticket_id": ticket["ticket_id"],
+                                            "relation": "related", "previous_relation": "blocks", "reason": _text(reason), "recorded_at": now})
+                core["updated_at"] = now
+                self._validate_ticket(core)
+                if ticket["status"] == "waiting_for_core" and not self._unresolved_core_blockers(ticket, state):
+                    ticket["status"] = "ready_for_builder"
+                for signal_id in ticket.get("signal_ids") or []:
+                    signal = state["signals"].get(signal_id)
+                    if signal:
+                        _reclassify_blocker_refs(signal, previous_relation, related)
+                        if ticket["status"] == "ready_for_builder":
+                            signal["status"] = "in_progress"
+                        signal["updated_at"] = now
+                        self._validate_signal(signal)
             ref = {
                 "type": relation_token,
                 "relation": relation_token,
@@ -7724,6 +7786,7 @@ class DevelopmentTicketService:
                     "actor": actor_token,
                     "related_ticket_id": related,
                     "relation": relation_token,
+                    **change,
                     "recorded_at": now,
                 },
             )
