@@ -43,6 +43,13 @@ def _draft() -> dict:
     return {"goal": "", "max_tokens": 0, "cards": []}
 
 
+def _worker_finished_with_failure(item: Mapping[str, Any]) -> bool:
+    worker = (item.get("context") or {}).get("automation") or {}
+    return bool(item.get("work_status") == "failed" and worker.get("status") == "failed"
+                and worker.get("terminal") is True and worker.get("busy") is False
+                and worker.get("session_id") and worker.get("task_id"))
+
+
 def _reviewed_alpha(ticket: Mapping[str, Any]) -> dict | None:
     subject = (ticket.get("metadata") or {}).get("reviewed_alpha")
     keys = ("source_webspace_id", "preview_webspace_id", "scenario_id", "stage", "revision", "ui_digest")
@@ -249,7 +256,8 @@ class BuilderWorkPlans:
                 # The repair registry committed before the board write. The
                 # same return command can finish restoring the original draft.
                 return True
-            if not items or any(item["work_status"] not in {"completed", "superseded"} for item in items):
+            if not items or any(item["work_status"] not in {"completed", "superseded"} and
+                                not _worker_finished_with_failure(item) for item in items):
                 return True
         return False
 
@@ -421,7 +429,7 @@ class BuilderWorkPlans:
             for iteration, package in selections:
                 pid = package["package_id"]
                 item = next(iter(self.repairs.list(package_id=pid)), None)
-                if item and item["work_status"] in {"completed", "superseded"}:
+                if item and (item["work_status"] in {"completed", "superseded"} or _worker_finished_with_failure(item)):
                     continue
                 if item is None:
                     return self._dispatch_status(path, pid, "input_required", reason="missing_builder_work_item")
@@ -545,9 +553,18 @@ class BuilderWorkPlans:
                     if item:
                         lane = {"planned": "queued", "claimed": "queued", "in_progress": "in_progress", "validating": "in_verification",
                                 "published": "in_verification", "completed": "in_verification"}.get(item["work_status"], "in_progress")
+                    can_replan = item and _worker_finished_with_failure(item) and not self._active(iteration)
+                    if can_replan:
+                        lane = "backlog"
                     for card in package["cards"]:
+                        ticket_id = card["ticket_id"]
+                        ticket = tickets.get(ticket_id)
+                        eligible_track = track == "development" or ticket_id in eligible
+                        destinations = ["planned"] if can_replan and ticket and ticket["status"] not in TERMINAL_TICKET_STATES and eligible_track else []
                         cards[card["ticket_id"]] = {**card, "lane": lane, "iteration_id": iteration["iteration_id"],
-                                                     "work": observation, "dispatch": package.get("dispatch"), "allowed_destinations": []}
+                                                     "work": observation, "dispatch": package.get("dispatch"), "allowed_destinations": destinations}
+                        if destinations and track == "maintenance":
+                            cards[ticket_id]["maintenance_candidate"] = {"release_digest": stable, "reproduction_refs": eligible[ticket_id]}
                 if iteration["state"] == "approved":
                     if not partially_enqueued:
                         iteration["available_actions"].append("withdraw")
