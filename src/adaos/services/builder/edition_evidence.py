@@ -1,6 +1,7 @@
 """Compare retained Application editions by logical release ancestry and named checks."""
 from __future__ import annotations
 
+from datetime import datetime
 from hashlib import sha256
 from pathlib import PurePosixPath
 import re
@@ -117,15 +118,37 @@ def compare_editions(store, app, left_digest, right_digest, check_ids):
     def view(digest):
         release, candidate = editions[digest]
         source = release.project_release
-        report = next((row for row in reports if row["release_digest"] == digest
-                       and row["source_commit"] == source.source_ref.revision and row["release_scope"] == "publication"
-                       and row["permission_profile_digest"] == release.permission_profile.digest), None)
-        checks = {check["id"]: check for check in report["checks"]} if report else {}
+        matching = [row for row in reports if row["release_digest"] == digest
+                    and row["source_commit"] == source.source_ref.revision and row["release_scope"] == "publication"
+                    and row["permission_profile_digest"] == release.permission_profile.digest]
+        observations = {key: [] for key in check_ids}
+        matching.sort(key=lambda row: (datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")), row["report_digest"]),
+                      reverse=True)
+        for report in matching:
+            at = datetime.fromisoformat(report["created_at"].replace("Z", "+00:00"))
+            for check in report["checks"]:
+                latest = observations.get(check["id"])
+                if latest is not None and (not latest or latest[0][0] == at):
+                    latest.append((at, report["report_digest"], check))
+
+        checks = {}
+        for key, latest in observations.items():
+            if not latest:
+                checks[key] = {"id": key, "result": "not_observed"}
+                continue
+            observed_at, report_digest, check = latest[0]
+            different = next((row for row in latest if row[2]["result"] != check["result"]), None)
+            if different:
+                checks[key] = {"id": key, "result": "inconclusive", "reason": "conflicting_reports",
+                               "observed_at": observed_at.isoformat(),
+                               "observations": [{"result": record["result"], "report_digest": witness}
+                                                for _, witness, record in (latest[0], different)]}
+            else:
+                checks[key] = {**check, "report_digest": report_digest, "observed_at": observed_at.isoformat()}
         return {"release_digest": digest, "version": source.version, "source_ref": source.source_ref.to_dict(),
                 "candidate_id": candidate.candidate_id if candidate else None,
                 "parent_release_digest": candidate.base_release_digest if candidate and candidate.base_release_digest != GENESIS_RELEASE_DIGEST else None,
-                "report_digest": report["report_digest"] if report else None,
-                "checks": {key: checks.get(key, {"id": key, "result": "not_observed"}) for key in check_ids}}
+                "report_digest": matching[0]["report_digest"] if matching else None, "checks": checks}
 
     return {"schema": "adaos.builder.edition_comparison.v1", "application_id": app.application_id,
             "left": view(left_digest), "right": view(right_digest), "common_ancestor": view(ancestor) if ancestor else None,

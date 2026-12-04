@@ -132,8 +132,14 @@ class BuilderWorkPlans:
                 raise ValueError(f"Qualify {card['ticket_id']} before approval: {missing}")
             if card.get("report_id"):
                 card = {**card, "outcome": qualification["acceptance_checks"][0]}
-            if track == "maintenance" and card["maintenance_decision"]["release_digest"] != basis["release_digest"]:
-                raise ValueError("supported Stable changed. Review reproduction on the new release")
+            if track == "maintenance":
+                decision = card["maintenance_decision"]
+                if decision["release_digest"] != basis["release_digest"]:
+                    raise ValueError("supported Stable changed. Review reproduction on the new release")
+                ticket = self.tickets.get_ticket(card["ticket_id"])
+                case = self._reproductions(ticket or {}, basis["release_digest"]).get(decision["reproduction_ref"])
+                if not case or (case.get("check_id") or case["id"]) != decision["check_id"]:
+                    raise ValueError(f"Review critical impact and reproduction on the supported Stable for {card['ticket_id']}")
             for entry in qualification["source_preconditions"]:
                 if preconditions.setdefault(entry["path"], entry) != entry:
                     raise ValueError(f"Tickets use different source revisions of {entry['path']}. Requalify them before approval")
@@ -186,8 +192,20 @@ class BuilderWorkPlans:
     def _reproductions(ticket, digest):
         if ticket.get("severity") != "critical" or not digest:
             return {}
-        return {ref["id"]: ref for ref in [*ticket.get("evidence_refs", []), *(ticket.get("artifact_refs") or [])]
-                if ref.get("id") and ref.get("release_digest") == digest}
+        cases = {}
+        ambiguous = set()
+        for ref in [*(ticket.get("evidence_refs") or []), *(ticket.get("artifact_refs") or [])]:
+            if ref.get("type") != "reproduction" or ref.get("release_digest") != digest:
+                continue
+            case_id = ref.get("id")
+            check_id = ref.get("check_id") or case_id
+            if not isinstance(case_id, str) or not case_id.strip() or not isinstance(check_id, str) or not check_id.strip():
+                continue
+            previous = cases.get(case_id)
+            if previous and (previous.get("check_id") or case_id) != check_id:
+                ambiguous.add(case_id)
+            cases[case_id] = ref
+        return {key: value for key, value in cases.items() if key not in ambiguous}
 
     def _edit(self, app, track, draft, action, data, actor, *, report_id=None):
         if action == "configure":
