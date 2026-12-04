@@ -557,6 +557,27 @@ async def test_review_observer_requires_the_current_materializer_receipt(monkeyp
     assert ready["review_evidence"]["ui_digest"] == "sha256:" + "b" * 64
     await workbench._on_builder_preview_webspace_reloaded(event)
     assert service.reconciler.describe("desktop")["updated_at"] == ready["updated_at"]
+    from adaos.sdk import navigation
+    monkeypatch.setattr(navigation, "runtime_scope", lambda: {"zone": "lo", "subnet_id": "sn_review"})
+    target = {"object_id": "recipes", "stage": "prototype", "revision": "002", "follow_active": False}
+    service.set_preview_target(source_webspace_id="desktop", target=target)
+    from adaos.sdk.builder import preview as preview_sdk
+    monkeypatch.setattr(preview_sdk, "_service", lambda: service)
+    link = preview_sdk.navigation_link("desktop", review_operation_id=operation_id, base_url="http://localhost:8100")
+    assert link["url"].startswith("http://localhost:8100/")
+    assert navigation.parse_url(link["url"]) == link["destination"]
+    assert link["destination"]["expected_ui_digest"] == ready["review_evidence"]["ui_digest"]
+    assert link["destination"]["webspace_id"] == preview
+    assert service.reconciler.describe("desktop") == ready
+    ref = service.feedback_preview_ref(preview, link["destination"])
+    assert ref["id"] == operation_id and ref["revision"] == "002" and ref["ui_digest"] == ready["review_evidence"]["ui_digest"]
+    with pytest.raises(ValueError, match="different desktop|before attaching"):
+        service.feedback_preview_ref("unrelated", link["destination"])
+    with pytest.raises(ValueError, match="Alpha review changed"):
+        service.feedback_preview_ref(preview, {**link["destination"], "expected_ui_digest": "sha256:" + "d" * 64})
+    service.set_preview_target(source_webspace_id="desktop", target={**target, "revision": "003"})
+    with pytest.raises(ValueError, match="selection changed"):
+        service.review_preview_destination("desktop", operation_id)
 
 
 def test_preview_reconciler_serializes_materialization_across_event_loops(tmp_path: Path) -> None:

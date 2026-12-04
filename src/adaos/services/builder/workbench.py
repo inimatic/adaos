@@ -630,6 +630,7 @@ def _preview_runtime_projection(value: Any) -> dict[str, Any]:
             "drift",
             "observed_version",
             "observed_at",
+            "review_evidence",
         )
     }
 
@@ -1735,6 +1736,53 @@ class BuilderWorkbenchService:
         }
         self.set_preview_target(source_webspace_id=source, target=target)
         return target
+
+    def review_preview_destination(
+        self, source_webspace_id: str, operation_id: str, *, base_url: str | None = None
+    ) -> dict[str, Any]:
+        """Resolve the retained preview for inspection without selecting or advancing an edition."""
+        from adaos.sdk import navigation
+        from adaos.sdk.builder.preview import public_app_base
+
+        source = safe_source_webspace_id(source_webspace_id)
+        current = self.reconciler.describe(source)
+        evidence = current.get("review_evidence") or {}
+        preview = str(evidence.get("preview_webspace_id") or "")
+        relation = self.relationships.get_incoming(preview) if preview else None
+        if (current.get("status") != "ready" or not operation_id or evidence.get("operation_id") != operation_id
+                or not relation or relation.purpose != BUILDER_PROJECT_PREVIEW or relation.source_webspace_id != source):
+            raise ValueError("Reopen the selected Alpha revision in Builder to renew its Preview")
+        selected = self.existing_preview_target(preview) or {}
+        scenario = selected.get("scenario_id") or selected.get("object_id")
+        if (scenario != evidence["scenario_id"] or selected.get("stage") != evidence["stage"]
+                or selected.get("revision") != evidence["revision"]):
+            raise ValueError("The Preview selection changed. Open the reviewed revision in Builder")
+        destination = navigation.webspace_destination(
+            **navigation.runtime_scope(), webspace_id=preview, space_kind="development",
+            expected_scenario_id=scenario, expected_revision=evidence["revision"],
+            expected_ui_digest=evidence["ui_digest"], preview_stage=evidence["stage"],
+        )
+        return {"schema": "adaos.builder.preview_navigation.v1", "destination": destination,
+                "url": navigation.build_url(destination, base_url=base_url or public_app_base()),
+                "source_webspace_id": source, "preview_webspace_id": preview, "target": selected,
+                "label": selected.get("label") or scenario, "evidence": dict(evidence)}
+
+    def feedback_preview_ref(self, webspace_id: str, destination: Mapping[str, Any]) -> dict[str, Any]:
+        """Bind a finding to the Alpha that the reviewer opened in this desktop."""
+        from adaos.sdk import navigation
+
+        claimed = navigation.validate_destination(destination)
+        if not claimed.get("expected_ui_digest") or claimed.get("webspace_id") != webspace_id:
+            raise ValueError("Open the reviewed Alpha before attaching feedback to its revision")
+        relation = self.relationships.get_incoming(webspace_id)
+        if relation is None or relation.purpose != BUILDER_PROJECT_PREVIEW:
+            raise ValueError("The reviewed Alpha belongs to a different desktop")
+        source = relation.source_webspace_id
+        operation = self.reconciler.describe(source).get("operation_id")
+        link = self.review_preview_destination(source, operation)
+        if link["destination"] != claimed:
+            raise ValueError("The Alpha review changed. Reopen its Preview before saving this finding")
+        return {"type": "builder_alpha_preview", "id": operation, "source_webspace_id": source, **link["evidence"]}
 
     def open_dev_webspace(self, source_webspace_id: str | None = None, *, base_url: str | None = None) -> dict[str, Any]:
         binding = self.get_workspace_binding(source_webspace_id)

@@ -403,6 +403,7 @@ class DevTicketCreateRequest(BaseModel):
     priority: str | None = Field(default=None, pattern="^(must|should|could|deferred)$")
     dedup_key: str | None = None
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
+    review_destination: dict[str, Any] | None = None
     evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
     artifact_refs: list[dict[str, Any]] = Field(default_factory=list)
     relation_refs: list[dict[str, Any]] = Field(default_factory=list)
@@ -1636,6 +1637,30 @@ def create_ticket(
             }
         ticket_kind = _ticket_kind_for_create(body.kind, body.ticket_kind)
         signal_kind = _signal_kind_for_create(body.kind, body.signal_kind, ticket_kind)
+        evidence = list(body.evidence_refs)
+        metadata = dict(body.metadata)
+        dedup_key = body.dedup_key
+        if "reviewed_alpha" in metadata:
+            raise ValueError("Alpha review metadata is assigned when Core verifies the Preview")
+        if any(ref.get("type") == "builder_alpha_preview" for ref in evidence):
+            raise ValueError("Use the reviewed Preview destination to attach Alpha evidence")
+        if body.review_destination is not None:
+            from adaos.services.builder.workbench import BuilderWorkbenchService
+
+            owner = body.owner_scope or {}
+            try:
+                workbench = BuilderWorkbenchService.from_context()
+                preview_ref = workbench.feedback_preview_ref(
+                    owner.get("id") if owner.get("type") == "workspace" else "", body.review_destination,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail={"code": "review_preview_changed", "message": str(exc)}) from exc
+            evidence.append(preview_ref)
+            metadata["reviewed_alpha"] = {key: preview_ref[key] for key in
+                                          ("source_webspace_id", "preview_webspace_id", "scenario_id", "stage", "revision", "ui_digest")}
+            if dedup_key:
+                from adaos.domain.artifact_release import canonical_payload_digest
+                dedup_key = canonical_payload_digest([dedup_key, metadata["reviewed_alpha"]])
         signal_result = service.capture_signal(
             kind=signal_kind,
             summary=body.summary,
@@ -1645,11 +1670,11 @@ def create_ticket(
             severity=body.severity,
             blocking=body.blocking,
             source=body.source,
-            dedup_key=body.dedup_key,
+            dedup_key=dedup_key,
             artifact_refs=body.artifact_refs,
-            evidence_refs=body.evidence_refs,
+            evidence_refs=evidence,
             policy=body.policy,
-            metadata=body.metadata,
+            metadata=metadata,
             owner_area=body.owner_area,
             component_ref=body.component_ref,
             web_component=body.web_component,
@@ -1661,8 +1686,8 @@ def create_ticket(
             status=body.status,
             priority=body.priority,
             source=body.source,
-            dedup_key=body.dedup_key,
-            metadata=body.metadata,
+            dedup_key=dedup_key,
+            metadata=metadata,
             policy=body.policy,
             owner_area=body.owner_area,
             component_ref=body.component_ref,

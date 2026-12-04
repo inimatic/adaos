@@ -15,6 +15,25 @@ def test_registration_url_uses_intent_as_the_only_discriminator() -> None:
     assert navigation.parse_url(url) == destination
 
 
+def test_alpha_review_link_requires_the_ui_rendered_on_the_selected_desktop() -> None:
+    digest = "a" * 64
+    target = navigation.webspace_destination(zone="lo", subnet_id="sn_test", webspace_id="dev1-dev-dev",
+        space_kind="development", expected_scenario_id="recipes", expected_revision="003",
+        preview_stage="prototype", expected_ui_digest="sha256:" + digest)
+    assert navigation.parse_url(navigation.build_url(target)) == target
+    context = {"zone": "lo", "subnet_id": "sn_test", "authenticated": True, "webspace_id": "dev1-dev-dev",
+               "state_sync_fresh": True, "current_scenario_id": "recipes", "current_revision": "003"}
+    identity = {"schema": "adaos.materialization.identity.v1", "scenario_id": "recipes", "revision": "003",
+        "webspace_id": "dev1-dev-dev", "source_fingerprint": "prototype_sha256_" + digest}
+    for different in (None, {}, dict(identity, revision="004"), dict(identity, webspace_id="dev1-dev"),
+                      dict(identity, source_fingerprint="automation_sha256_" + digest)):
+        resolution = navigation.resolve_destination(target, current={**context, "materialization_identity": different})
+        assert resolution["status"] == "blocked" and [choice["id"] for choice in resolution["choices"]] == ["cancel"]
+    assert navigation.resolve_destination(target, current={**context, "materialization_identity": identity})["reason"] == "reviewed_preview_matches"
+    with pytest.raises(ValueError, match="Alpha review"):
+        navigation.validate_destination({**target, "expected_revision": ""})
+
+
 def test_node_connect_url_carries_root_join_code_and_local_hint() -> None:
     destination = navigation.node_connect_destination(
         "ABCD-EFGH",

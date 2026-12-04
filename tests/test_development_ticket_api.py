@@ -311,6 +311,44 @@ def test_development_ticket_api_replays_create_request_without_new_occurrence(tm
     assert replayed.json()["ticket"]["occurrence_count"] == 1
 
 
+def test_alpha_review_findings_keep_their_edition_and_replay_after_supersession(tmp_path, monkeypatch):
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+
+    client = _client(DevelopmentTicketService(state_dir=tmp_path))
+    monkeypatch.setattr(tickets_api, "_schedule_ticket_development_report_sync", lambda *args, **kwargs: None)
+    observed = {"type": "builder_alpha_preview", "id": "preview-1", "operation_id": "preview-1",
+                "source_webspace_id": "dev1", "preview_webspace_id": "dev1-dev", "scenario_id": "recipes",
+                "revision": "002", "stage": "prototype", "ui_digest": "sha256:" + "1" * 64}
+
+    def verified(webspace_id, destination):
+        if webspace_id != observed["preview_webspace_id"] or destination["expected_ui_digest"] != observed["ui_digest"]:
+            raise ValueError("Reopen the reviewed Alpha")
+        return dict(observed)
+
+    monkeypatch.setattr(BuilderWorkbenchService, "from_context", lambda: SimpleNamespace(feedback_preview_ref=verified))
+    def capture(summary, request_id, key):
+        return client.post("/api/development-tickets", headers=_headers(), json={
+            "summary": summary, "kind": "feedback", "owner_scope": {"type": "workspace", "id": "dev1-dev"},
+            "target_scope": {"type": "scenario", "id": "recipes"}, "review_destination": {"expected_ui_digest": key},
+            "request_id": request_id, "dedup_key": summary,
+        })
+
+    original = observed["ui_digest"]
+    a = capture("Check labels", "first", original)
+    b = capture("Check keyboard", "second", original)
+    assert a.status_code == b.status_code == 201
+    ticket = a.json()["ticket"]
+    assert ticket["ticket_id"] != b.json()["ticket"]["ticket_id"]
+    assert ticket["metadata"]["reviewed_alpha"]["ui_digest"] == original
+    assert ticket["evidence_refs"] == [observed]
+    observed.update(revision="003", ui_digest="sha256:" + "2" * 64)
+    stale = capture("Check filters", "third", original)
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "review_preview_changed"
+    assert capture("Check labels", "first", original).json()["ticket"]["ticket_id"] == ticket["ticket_id"]
+    next_edition = capture("Check labels", "fourth", observed["ui_digest"])
+    assert next_edition.status_code == 201 and next_edition.json()["ticket"]["ticket_id"] != ticket["ticket_id"]
+
+
 def test_development_ticket_api_updates_and_filters_priority(tmp_path: Path) -> None:
     client = _client(DevelopmentTicketService(state_dir=tmp_path))
 

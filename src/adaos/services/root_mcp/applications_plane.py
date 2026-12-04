@@ -97,7 +97,7 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             summary="Read the track revision with applications.development.work_plan first. Add edits the draft. Only an explicit enqueue can start approved work.",
             input_schema=schema_object(properties={
                 **application_id, "track": {"enum": ["development", "maintenance"]},
-                "action": {"enum": ["configure", "add", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation"]},
+                "action": {"enum": ["configure", "add", "add_review_findings", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation"]},
                 "expected_revision": {"type": "integer", "minimum": 0},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
                 "data": schema_object(properties={
@@ -106,6 +106,12 @@ def _builder_contracts() -> list[RootMcpToolContract]:
                     "ticket_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 180},
                                    "minItems": 1, "maxItems": 50, "uniqueItems": True},
                     "before_ticket_id": {"type": ["string", "null"], "maxLength": 180},
+                    "review_ref": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    "findings": {"type": "array", "minItems": 1, "maxItems": 50, "items": schema_object(properties={
+                        "ticket_id": {"type": "string", "minLength": 1, "maxLength": 180},
+                        "outcome": {"type": "string", "minLength": 1, "maxLength": 500},
+                        "release_digest": digest_or_null, "reproduction_ref": {"type": "string", "maxLength": 200},
+                    }, required=["ticket_id", "outcome"])},
                     "iteration_id": {"type": "string", "maxLength": 180}, "release_digest": digest_or_null,
                     "reproduction_ref": {"type": "string", "maxLength": 200},
                     "report_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
