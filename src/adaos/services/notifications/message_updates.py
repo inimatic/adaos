@@ -36,7 +36,8 @@ def _delivered_copy(con, intent_id):
     ).fetchone()
     if not row or row["transport"] not in _BUTTON_PART:
         return None
-    data = json.loads(row["envelope"])["payload"]["data"]
+    payload = json.loads(row["envelope"])["payload"]
+    data = payload["data"]
     proof = json.loads(row["attempt"]).get("receipt") or {}
     ids = proof.get("external_message_ids") or []
     if (not data.get("trial_permission_buttons") or not ids or proof.get("delivered") is not True
@@ -55,7 +56,7 @@ def _delivered_copy(con, intent_id):
         if not (message_id.isascii() and message_id.isdigit() and 0 < int(message_id) < 2**53):
             return None
         message_id = str(int(message_id))
-    return row, data, message_id
+    return row, payload, message_id
 
 
 def edit_digest(route, message_id, text):
@@ -101,28 +102,34 @@ def authorize_edit(con, record, endpoint, route, envelope, ctx, *, now):
     if (not copy or not _editable_binding(endpoint, route, record, data["route_digest"], now)
         or record["principal_ref"] != owner_ref(ctx)):
         return None
-    original, old_data, message_id = copy
+    original, old_payload, message_id = copy
     if (
         original["notification_id"] != record["notification_id"]
         or original["content_revision"] != record["content_revision"]
         or original["endpoint_id"] != endpoint["endpoint_id"]
         or original["route_id"] != route["route_id"]
-        or old_data["route_digest"] != data["route_digest"]
+        or old_payload["data"]["route_digest"] != data["route_digest"]
         or edit["external_message_id"] != message_id
     ):
         return None
     return edit_digest(route, message_id, envelope["payload"]["text"])
 
 
-def _result_text(data, outcome):
+def _result_text(payload, outcome):
+    data = payload["data"]
     status, choice = outcome
     # Older Trial messages used a Russian status line even with English labels.
     russian = str(data.get("presentation_locale") or "ru").lower().startswith("ru")
     if status == "responded":
         label = data["trial_permission_buttons"].get(choice)
+        if not label:
+            return None
         prefix = "Выбрано" if russian else "Selected"
-        return f"✓ {prefix}: {label}" if label else None
-    return _CLOSED[status][0 if russian else 1]
+        result = f"✓ {prefix}: {label}"
+    else:
+        result = _CLOSED[status][0 if russian else 1]
+    heading = (payload.get("text") or "").partition("\n")[0].strip()
+    return f"{heading}\n{result}" if heading else result
 
 
 def _record_check(service, original_id, outcome, now):
@@ -137,16 +144,16 @@ def _record_check(service, original_id, outcome, now):
         copy = _delivered_copy(con, original_id) if outcome else None
         update_id = None
         if copy:
-            original, data, message_id = copy
+            original, payload, message_id = copy
             record = _row_record(con, original["notification_id"])
             endpoint = con.execute("SELECT * FROM notification_endpoints WHERE endpoint_id=?",
                                    (original["endpoint_id"],)).fetchone()
             route_row = con.execute("SELECT payload_json FROM conversation_reply_routes WHERE route_id=?",
                                     (original["route_id"],)).fetchone()
             route = json.loads(route_row[0]) if route_row else None
-            text = _result_text(data, outcome)
+            text = _result_text(payload, outcome)
             if (text and endpoint and endpoint["route_id"] == original["route_id"]
-                and _editable_binding(endpoint, route, record, data["route_digest"], now)
+                and _editable_binding(endpoint, route, record, payload["data"]["route_digest"], now)
                 and original["content_revision"] == record["content_revision"]):
                 update_id = _enqueue(service, con, record, endpoint, text=text, message_update={
                     "original_intent_id": original_id, "external_message_id": message_id,
