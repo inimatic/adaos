@@ -97,6 +97,19 @@ def test_closing_trial_ticket_cancels_the_card_in_its_original_webspace(trial_re
 
 
 @pytest.mark.asyncio
+async def test_personal_history_restores_terminal_trial_without_offering_a_second_decision(trial_request):
+    ctx, ticket, action = trial_request
+    principal = {"kind": "user", "actor_id": owner_ref(ctx)}
+    assert await list_personal_actions(ctx, principal=principal, history=True) == []
+    DevelopmentTicketService().close_ticket(ticket["ticket_id"], reason="obsolete", actor=principal["actor_id"])
+    card, = await list_personal_actions(ctx, principal=principal, history=True, locale="ru")
+    assert (card["id"], card["webspace_id"], card["status"]) == (action["id"], "release-desk", "cancelled")
+    assert card["allowed_actions"] == [] and "Разрешения для Trial" in card["title"]
+    assert await list_personal_actions(ctx, principal=principal) == []
+    assert await list_personal_actions(ctx, principal={"kind": "user", "actor_id": "user:guest"}, history=True) == []
+
+
+@pytest.mark.asyncio
 async def test_response_to_stale_trial_retires_it_without_a_decision(trial_request, monkeypatch):
     from adaos.services import pending_actions
 

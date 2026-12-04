@@ -11582,11 +11582,12 @@ async def _process_events_command_impl(
                     cursor=str(event_payload.get("cursor") or "").strip() or None,
                     view=view,
                 )
-                if view == "active" and not event_payload.get("cursor") and principal.get("kind") == "user":
+                if view in {"active", "history"} and not event_payload.get("cursor") and principal.get("kind") == "user":
                     from adaos.services.trial_permission_actions import list_personal_actions
 
                     result["personal_items"] = await list_personal_actions(
                         get_agent_ctx(), principal=principal, locale=str(event_payload.get("locale") or "en"),
+                        history=view == "history",
                     )
             await _ack(data=result)
         except Exception as exc:
