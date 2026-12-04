@@ -24,28 +24,31 @@ class CandidateTestSourceListChanged(ValueError):
     """The retained Candidate belongs to another source list."""
 
 
-def _restore_candidate_test_source(owner, candidate, release, custody, destination):
-    """Read the original whole-Project receipt, never today's DEV or a component ZIP."""
-    from adaos.services.root.service import RootDeveloperService
-
+def confirmed_source_change(sync, candidate, release, custody):
+    """Resolve the change that retained this immutable Candidate's whole Project."""
     if (custody.get('commit') != release.source_ref.revision
             or custody.get('repository') != release.source_ref.repository):
         raise ValueError('Candidate source custody differs from its release')
-    sync = RootDeveloperService(ctx=owner).project_source_sync()
     for change_id in candidate.change_ids:
         intent_path, _ = sync._paths(sync._scope(candidate.project_id, change_id), custody['operation_id'])
         intent = sync._read_json(intent_path)
         receipt = intent.get('receipt') or {}
         fields = ('repository', 'commit', 'tree', 'snapshot_digest', 'retention_ref', 'operation_id')
-        if (intent.get('state') == 'remote_confirmed' and not receipt.get('custody')
+        if (intent.get('state') == 'remote_confirmed' and (intent.get('request') or {}).get('change_id') == change_id
+                and not receipt.get('custody')
                 and all(receipt.get(key) == custody.get(key) for key in fields)):
-            restored = sync.restore(candidate.project_id, change_id,
-                operation_id=custody['operation_id'], destination=destination)
-            if (restored.get('commit') != custody['commit']
-                    or restored.get('snapshot_digest') != custody['snapshot_digest']):
-                raise ValueError('Restored Candidate source differs from its custody')
-            return
+            return change_id
     raise ValueError('Candidate has no matching confirmed whole-Project source receipt')
+
+
+def _restore_candidate_test_source(owner, candidate, release, custody, destination):
+    from adaos.services.root.service import RootDeveloperService
+
+    sync = RootDeveloperService(ctx=owner).project_source_sync()
+    change_id = confirmed_source_change(sync, candidate, release, custody)
+    restored = sync.restore(candidate.project_id, change_id, operation_id=custody['operation_id'], destination=destination)
+    if restored.get('commit') != custody['commit'] or restored.get('snapshot_digest') != custody['snapshot_digest']:
+        raise ValueError('Restored Candidate source differs from its custody')
 
 
 @contextmanager
