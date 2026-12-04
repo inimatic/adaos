@@ -2440,6 +2440,7 @@
         "compact": { "type": "boolean" },
         "dragDrop": { "type": "boolean" },
         "reorderWithinLane": { "type": "boolean" },
+        "moveTargetsKey": { "$ref": "#/$defs/fieldPath" },
         "loadingText": { "type": "string" },
         "loadingText_i18n": { "$ref": "#/$defs/i18nTextSpec" },
         "emptyText": { "type": "string" },
