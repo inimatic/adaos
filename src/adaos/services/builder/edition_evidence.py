@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import PurePosixPath
+import re
 
 from adaos.services.applications.access_management import ApplicationAccessManagementService
 from adaos.services.applications.service import ApplicationService
@@ -26,15 +27,21 @@ def _retained_edition(store, app, digest):
     return release, candidate
 
 
-def read_edition_source(store, app, digest, path, start_line, line_count, *, sync):
+def read_edition_source(store, app, digest, component_ref, entry_name, start_line, line_count, *, sync):
     """Return one bounded excerpt backed by the exact published source receipt."""
     from adaos.services.applications.test_acceptance import confirmed_source_change
 
-    name = PurePosixPath(path)
-    if (name.as_posix() != path or len(path) > 400 or len(name.parts) < 3 or name.parts[0] not in {"projects", "skills", "scenarios"}
-            or any(part.startswith(".") or ":" in part or "\\" in part for part in name.parts)
+    if not isinstance(component_ref, str) or not re.fullmatch(r"(project|skill|scenario):[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", component_ref):
+        raise ValueError("Select an owned Project, skill or scenario component")
+    if not isinstance(entry_name, str) or not entry_name or len(entry_name) > 400:
+        raise ValueError("Select an entry from the retained component inventory")
+    name = PurePosixPath(entry_name)
+    if (not name.parts or name.is_absolute() or name.as_posix() != entry_name
+            or any(part.startswith(".") or ":" in part or "\\" in part or any(ord(char) < 32 for char in part) for part in name.parts)
             or type(start_line) is not int or start_line < 1 or type(line_count) is not int or not 1 <= line_count <= 40):
-        raise ValueError("Select one owned Project source path, its first line, and up to 40 lines")
+        raise ValueError("Select one component inventory entry, its first line, and up to 40 lines")
+    kind, component_id = component_ref.split(":", 1)
+    inventory_key = f"{kind}s/{component_id}/{entry_name}"
     record, candidate = _retained_edition(store, app, digest)
     source = record.project_release
     receipts = [v["source_custody"] for v in source.validation_evidence if isinstance(v.get("source_custody"), dict)]
@@ -45,7 +52,7 @@ def read_edition_source(store, app, digest, path, start_line, line_count, *, syn
     confirmed, snapshot = sync.read_confirmed_snapshot(source.project_id, change, operation_id=custody["operation_id"])
     if any(confirmed.get(k) != custody.get(k) for k in ("commit", "repository", "tree", "snapshot_digest", "retention_ref", "operation_id")):
         raise ValueError("The live source proof differs from the accepted edition")
-    data = next((raw for entry, raw in snapshot.entries if entry == path), None)
+    data = next((raw for entry, raw in snapshot.entries if entry == inventory_key), None)
     if data is None:
         raise ValueError("This path is absent from the retained Project source inventory")
     if b"\x00" in data:
@@ -62,7 +69,8 @@ def read_edition_source(store, app, digest, path, start_line, line_count, *, syn
         raise ValueError("Select a shorter range within the 8192-byte excerpt limit")
     return {"schema": "adaos.builder.edition_source_excerpt.v1", "application_id": app.application_id,
             "release_digest": digest, "source_ref": source.source_ref.to_dict(), "snapshot_digest": snapshot.digest,
-            "path": path, "file_digest": "sha256:" + sha256(data).hexdigest(), "start_line": start_line,
+            "component_ref": component_ref, "entry_name": entry_name,
+            "file_digest": "sha256:" + sha256(data).hexdigest(), "start_line": start_line,
             "end_line": start_line + len(excerpt) - 1, "total_lines": len(lines), "text": body}
 
 
