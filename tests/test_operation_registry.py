@@ -180,7 +180,8 @@ def test_legacy_core_attempt_requires_local_policy_and_catches_up_after_upgrade(
     assert "private" not in json.dumps(row)
 
 
-def test_replay_retires_legacy_preparation_on_all_nodes_and_keeps_real_retries(tmp_path):
+@pytest.mark.parametrize("old_state,previous_status", [("active", "running"), ("planned", "queued")])
+def test_replay_retires_legacy_preparation_on_all_nodes_and_keeps_real_retries(tmp_path, old_state, previous_status):
     from adaos.services.core_update_observation import catch_up, record_attempt
 
     member = OperationRegistry(tmp_path / "member", "subnet", "member")
@@ -191,18 +192,18 @@ def test_replay_retires_legacy_preparation_on_all_nodes_and_keeps_real_retries(t
     done = {**base, "requested_at": 200, "updated_at": 202, "state": "completed"}
     record_attempt(journal, done)
     # Recreate the two pre-upgrade heads. Both had already reached the remote Hub.
-    record_attempt(journal, {**base, "requested_at": 100, "updated_at": 101, "state": "active",
+    record_attempt(journal, {**base, "requested_at": 100, "updated_at": 101, "state": old_state,
                              "last_status": {"state": "preparing"}})
     path = journal.state / "update_attempt.json"
     path.write_text(json.dumps(done), encoding="utf-8")
     catch_up(member, path.stat().st_mtime_ns)
     exchange(member, hub)
-    assert [row["status"] for row in hub.snapshot()["items"]] == ["running", "completed"]
+    assert [row["status"] for row in hub.snapshot()["items"]] == [previous_status, "completed"]
 
     stamp, indexed = catch_up(member, None)
     assert indexed == 1 and catch_up(member, None) == (stamp, 0)
     exchange(member, hub)
-    assert [row["status"] for row in hub.history("member", "coreupdate.100000000")] == ["running", "cancelled"]
+    assert [row["status"] for row in hub.history("member", "coreupdate.100000000")] == [previous_status, "cancelled"]
     assert [row["status"] for row in hub.history("member", "coreupdate.200000000")] == ["completed"]
 
     retry = {**base, "requested_at": 300, "updated_at": 301, "state": "planned"}
