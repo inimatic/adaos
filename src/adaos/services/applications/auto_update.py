@@ -295,7 +295,7 @@ class ApplicationAutoUpdateService:
                     project_release_digest=release_digest,
                     admission_digest=str(admission.get("admission_digest") or ""),
                 )
-                activation = activation_service.activate(
+                activation = activation_service.reconcile(
                     admission=admission,
                     release_plan=release_plan,
                     application_id=application_id,

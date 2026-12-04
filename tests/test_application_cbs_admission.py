@@ -535,6 +535,55 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         assert observed.authority_epoch == item["authority_epoch"]
 
 
+def test_auto_reconciliation_survives_another_workspace_generation_and_retains_unknown_work(tmp_path):
+    from adaos.services.artifact_pipeline.activation import ActivationReplayBlocked
+
+    plan, store = _release(tmp_path)
+    state = tmp_path / "state"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest({k: v for k, v in compilation.items() if k != "compilation_digest"})
+    admitted = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref="application:mail_client", compilation=compilation, release_plan=plan, package_store=store,
+        workspace_ref="workspace:home", evidence_context={"application_id": "mail_client"})
+    service = NativeApplicationCBSActivationService(state_dir=state, workspace_root=tmp_path / "workspace",
+                                                   package_store=store, now=lambda: FIXED_NOW)
+    request = dict(admission=admitted, release_plan=plan, application_id="mail_client",
+                   idempotency_key="application-auto-update:workspace-reconcile:mail_client:" + plan.release.release_digest,
+                   actor_ref="system:applications")
+    legacy = service.activate(**request)
+    other = _scenario_named(tmp_path / "second", "notes")
+    store.put(other.archive_bytes, expected_digest=other.ref.digest)
+    notes = build_project_release(project_id="notes", version="1.0.0", source_ref=_source("projects/notes/"),
+                                  components=(other.ref,), catalog=PackageCatalog(), validation_evidence=({"status": "passed"},))
+    policy = {"mode": "skip", "approved_by": "system:applications", "reason": "already healthy deployment"}
+    manager = service.activation_manager
+    manager.activate(notes, idempotency_key="install-notes", slot_id="notes", permission_decision=True,
+                     cbs_lock=legacy.activation.workspace_lock.cbs, application_resolution_digest=legacy.resolution_set_digest,
+                     resolution_plan_digest=legacy.plan_set_digest, reload_policy=policy, health_policy=policy)
+    assert service.reconcile(**request).activation.idempotent_replay
+    # The same release now has a refreshed admission on the advanced shared workspace.
+    compilation["source_acceptance_digest"] = canonical_payload_digest({"acceptance": "mail-client-requalified"})
+    compilation["compilation_digest"] = canonical_payload_digest({k: v for k, v in compilation.items() if k != "compilation_digest"})
+    request["admission"] = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW + timedelta(minutes=5)).admit(
+        application_ref="application:mail_client", compilation=compilation, release_plan=plan, package_store=store,
+        workspace_ref="workspace:home", evidence_context={"application_id": "mail_client", "operation": "workspace_reconcile"})
+    assert request["admission"]["admission_digest"] != admitted["admission_digest"]
+    with pytest.raises(ActivationReplayBlocked):
+        service.activate(**request)
+    fixed = service.reconcile(**request)
+    assert fixed.activation.operation_id != legacy.activation.operation_id
+    assert {s.project_id for s in fixed.activation.workspace_lock.slots} == {"notes", "mail_client"}
+    again = service.reconcile(**request)
+    assert again.activation.idempotent_replay and again.activation.workspace_lock == fixed.activation.workspace_lock
+    pending = manager._read_operation(fixed.activation.operation_id)
+    pending["status"] = "running"
+    manager._write_operation(pending)
+    with pytest.raises(ActivationReplayBlocked, match=fixed.activation.operation_id):
+        service.reconcile(**request)
+    assert manager.load_lock() == fixed.activation.workspace_lock
+
+
 def test_ui_admission_proves_logical_presentation_from_exact_skill_package(
     tmp_path: Path,
 ) -> None:

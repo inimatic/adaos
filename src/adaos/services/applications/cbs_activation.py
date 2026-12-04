@@ -22,6 +22,7 @@ from adaos.domain.capability_binding_state import (
     BindingInstance,
 )
 from adaos.services.artifact_pipeline.activation import (
+    ActivationReplayBlocked,
     ActivationResult,
     WorkspaceActivationManager,
 )
@@ -429,6 +430,41 @@ class NativeApplicationCBSActivationService:
             "state_attachments": states,
             "evidence_set_digest": canonical_payload_digest(evidence),
         }
+
+    def reconcile(self, *, admission: Mapping[str, Any], release_plan: ReleasePlan, application_id: str,
+                  idempotency_key: str, actor_ref: str) -> NativeApplicationCBSActivationResult:
+        """Converge an installed release on the observed shared workspace generation."""
+        manager = self.activation_manager
+        if manager is None:
+            raise NativeApplicationCBSActivationError("Workspace activation manager is unavailable")
+        legacy_id = manager.operation_id(f"native-cbs:{idempotency_key}")
+        path = self.root / "reconciliations" / f"{legacy_id}.json"
+        with mutation_lock(manager.writer_lock_path):
+            previous = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            # Include journals created before reconciliation tracked generations.
+            previous_id = previous.get("operation_id", legacy_id)
+            operation = manager._read_operation(previous_id)
+            if operation is not None:
+                if operation["release_digest"] != release_plan.release.release_digest:
+                    raise ActivationReplayBlocked("Workspace reconciliation belongs to another release")
+                if operation["status"] not in {"completed", "recovered"}:
+                    raise ActivationReplayBlocked(f"Recover workspace activation {previous_id} before continuing reconciliation")
+            current = manager.load_lock()
+            basis = {"workspace_lock_digest": current.to_dict()["lock_digest"] if current else None,
+                     "admission_digest": admission.get("admission_digest"), "release_digest": release_plan.release.release_digest}
+            if operation and operation["status"] == "recovered":
+                basis["after_recovery"] = previous_id
+            elif previous.get("after_recovery") and all(previous.get(field) == value for field, value in basis.items()):
+                basis["after_recovery"] = previous["after_recovery"]
+            status = self.current_status(application_ref=str(admission.get("application_ref") or ""),
+                                         project_release_digest=basis["release_digest"], admission_digest=basis["admission_digest"])
+            key = idempotency_key + ":" + canonical_payload_digest(basis)
+            if not status["current"]:
+                record = {**basis, "operation_id": manager.operation_id(f"native-cbs:{key}")}
+                if record != previous:
+                    atomic_write_json(path, record)
+            return self.activate(admission=admission, release_plan=release_plan, application_id=application_id,
+                                 idempotency_key=key, actor_ref=actor_ref)
 
     def activate(
         self,
