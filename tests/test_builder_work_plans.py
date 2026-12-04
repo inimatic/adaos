@@ -6,7 +6,7 @@ from jsonschema import validate
 
 from adaos.services.builder.work_plans import BuilderWorkPlans, PlanRevisionConflict
 from adaos.services.root_mcp.applications_plane import contracts
-from test_development_report_service import DIGEST_A, _application, _release
+from test_development_report_service import DIGEST_A, DIGEST_B, _application, _release
 from test_development_tickets import _FakeBuilderAutomation, _bounded_demo_ticket
 
 
@@ -155,6 +155,24 @@ def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement
     status = plans.dispatch_next("app_recipes", "development", automation)
     assert status["reason"] == "current_builder_change"
     assert automation.calls == []
+    identity = {"candidate_id":"recipes-1", "release_digest":DIGEST_A, "package_digest":DIGEST_B}
+    head.update(change_set_status="trial", review_trial=identity)
+    trial = {"status":"trial", "version":"1.0.1", "candidate_id":"recipes-1", "release_digest":DIGEST_A, "candidate_digest":DIGEST_B}
+    activation = {"status":"active", "candidate_ref":identity.copy(), "runtime_binding":{
+        "kind":"isolated_trial_workspace", "authority":"immutable_candidate", "path":"trials/recipes-1"}}
+    ready = {"mode":"immutable_candidate_trial_workspace", "ok":True, "webspace_id":"desktop", "trial":trial, "activation":activation}
+    with monkeypatch.context() as patched:
+        patched.setattr(automation, "status", lambda **_: {"session":{"status":"completed", "change_set_id":"unrelated",
+            "links":{"development_ticket_id":ids[1]}, "completion_readiness":{"aprobation":ready}}})
+        wait = plans.dispatch_next("app_recipes", "development", automation)
+        assert wait["reason"] == "review_current_trial" and wait["status"] == "waiting"
+        assert wait["review"] == {**identity, "version":"1.0.1", "webspace_id":"desktop", "ticket_id":ids[1]}
+        trial["status"] = "accepted"
+        assert plans.dispatch_next("app_recipes", "development", automation)["reason"] == "current_builder_change"
+        trial["status"] = "trial"
+        activation["candidate_ref"]["release_digest"] = DIGEST_B
+        assert "review" not in plans.dispatch_next("app_recipes", "development", automation)
+        assert automation.calls == []
     head.clear()
     start = type(plans.tickets).start_autonomous_package
     def lose_ack(service, *args, **kwargs):

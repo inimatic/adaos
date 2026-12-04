@@ -503,6 +503,29 @@ class BuilderWorkPlans:
             return None
         return previous
 
+    def _current_trial_review(self, app, head, session):
+        target = head.get("review_trial")
+        if (not target or session.get("status") != "completed" or head.get("change_set_status") != "trial"
+                or session.get("change_set_id") != head["change_set_id"]):
+            return None
+        from .automation import BuilderAutomationService
+        ready = (session.get("completion_readiness") or {}).get("aprobation") or {}
+        trial = ready.get("trial") or {}
+        activated = (ready.get("activation") or {}).get("candidate_ref") or {}
+        if (trial.get("status") != "trial" or trial.get("decision") or not trial.get("version")
+                or not ready.get("webspace_id") or not BuilderAutomationService._aprobation_trial_ready(ready)):
+            return None
+        for field, stamp in (("candidate_id", "candidate_id"), ("package_digest", "candidate_digest"), ("release_digest", "release_digest")):
+            if not target.get(field) or not target[field] == activated.get(field) == trial.get(stamp):
+                return None
+        review = {**target, "version": trial["version"], "webspace_id": ready["webspace_id"]}
+        ticket_id = (session.get("links") or {}).get("development_ticket_id")
+        if ticket_id:
+            ticket = self.tickets.get_ticket(ticket_id)
+            if ticket and self.tickets.planning_scope_for_ticket(ticket, resolve_target=False)["project_id"] in {app.application_id, app.legacy_project_id}:
+                review["ticket_id"] = ticket_id
+        return review
+
     def _dispatch_package(self, app, track, path, iteration, package, item, automation):
         pid = package["package_id"]
         target = dict(zip(("object_type", "object_id"), package["target"], strict=True))
@@ -535,6 +558,9 @@ class BuilderWorkPlans:
         if head.get("change_set_id") and head.get("change_set_status") not in {"published", "rejected", "superseded"}:
             predecessor = self._failed_predecessor(item, session, head)
             if not predecessor:
+                if review := self._current_trial_review(app, head, session):
+                    return self._dispatch_status(path, pid, "waiting", reason="review_current_trial",
+                                                 change_id=head["change_set_id"], review=review)
                 return self._dispatch_status(path, pid, "waiting", reason="current_builder_change", change_id=head["change_set_id"])
         if (self._basis(app, track) != iteration["basis"] or any(
             _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]
