@@ -102,6 +102,7 @@ def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement
         assert plans.dispatch_next("app_recipes", "development", automation)["status"] == "reconciling"
     assert plans.dispatch_next("app_recipes", "development", automation)["status"] == "acknowledged"
     assert len(automation.calls) == 1
+    assert automation.calls[0]["confirmed_technical_application_id"] == "recipes"
     row = next(item for item in plans.board("app_recipes")["tracks"]["development"]["cards"] if item["id"] == ids[0])
     assert row["dispatch"]["status"] == "acknowledged"
     assert row["allowed_destinations"] == []

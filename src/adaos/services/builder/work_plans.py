@@ -445,8 +445,10 @@ class BuilderWorkPlans:
                                          next_action="return_to_draft")
         self._dispatch_status(path, pid, "starting")
         try:
-            result = self.tickets.start_autonomous_package(pid, actor=iteration["enqueued_by"], repair_service=self.repairs,
-                                                           automation_service=automation, _queued_iteration=iteration["iteration_id"])
+            result = self.tickets.start_autonomous_package(
+                pid, actor=iteration["enqueued_by"], repair_service=self.repairs, automation_service=automation,
+                confirmed_technical_application_id=app.legacy_project_id, _queued_iteration=iteration["iteration_id"],
+            )
         except Exception as exc:
             # A timeout can follow worker admission. Preserve that boundary for
             # reconciliation against the original package and session.
