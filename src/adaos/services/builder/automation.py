@@ -2045,6 +2045,43 @@ class BuilderAutomationService:
             "source_message_ids": source_message_ids,
         }
 
+    def supersede_failed_planned_package(
+        self, *, object_type: str, object_id: str, previous_package_id: str, successor_package_id: str,
+        iteration_id: str, failed_task_id: str, change_set_id: str, actor: str,
+    ) -> bool:
+        """Retire the exact stopped writer of an approved successor, preserving both work items."""
+        from .workflow import BuilderWorkflowError
+
+        with _LOCK:
+            snapshot = self.status(object_type=object_type, object_id=object_id)
+            session = snapshot.get("session") or {}
+            worker = snapshot.get("automation") or {}
+            head = self.current_workflow_head(object_type=object_type, object_id=object_id)
+            if (not all((previous_package_id, successor_package_id, iteration_id, failed_task_id, change_set_id))
+                    or previous_package_id == successor_package_id or head.get("workflow_generation") is None
+                    or head.get("change_set_id") != change_set_id or head.get("change_set_status") != "blocked"
+                    or worker.get("status") != "failed" or worker.get("task_id") != failed_task_id
+                    or worker.get("terminal") is not True or worker.get("busy") is not False
+                    or session.get("status") != "failed" or session.get("current_task_id") != failed_task_id
+                    or session.get("change_set_id") != change_set_id
+                    or (session.get("links") or {}).get("builder_package_id") != previous_package_id):
+                return False
+            try:
+                result = self._workflow().transition(
+                    object_type, object_id, "supersede_change", actor="builder.work_plan",
+                    reason="The publisher approved a successor iteration for the stopped package",
+                    metadata={"change_id": change_set_id, "originating_change_id": change_set_id,
+                              "previous_package_id": previous_package_id, "successor_package_id": successor_package_id,
+                              "iteration_id": iteration_id, "failed_task_id": failed_task_id, "initiated_by": actor},
+                    expected_generation=head["workflow_generation"],
+                )
+            except BuilderWorkflowError:
+                latest = self.current_workflow_head(object_type=object_type, object_id=object_id)
+                if latest["workflow_generation"] != head["workflow_generation"] or latest["change_set_id"] != change_set_id:
+                    return False
+                raise
+            return bool(result.get("ok"))
+
     def release_failed_prototype_launch(
         self,
         *,
