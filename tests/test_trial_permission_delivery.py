@@ -18,6 +18,21 @@ from test_notification_runtime import notification_runtime
 from test_pending_actions import pending_action_docs
 
 
+@pytest.mark.parametrize(("outcome", "label"), [
+    (("responded", "refuse"), "✓ Selected: Refuse"),
+    (("expired", None), "Request expired"),
+    (("superseded", None), "Request superseded"),
+])
+def test_closed_message_keeps_the_original_trial_heading(outcome, label):
+    from adaos.services.notifications.message_updates import _result_text
+
+    heading = "Applications 0.1.76 · Trial permissions"
+    payload = {"text": f"{heading}\n\nOriginal permission details",
+               "data": {"presentation_locale": "en", "trial_permission_buttons": {"refuse": "Refuse"}}}
+    assert _result_text(payload, outcome) == f"{heading}\n{label}"
+    assert _result_text({"data": payload["data"]}, outcome) == label
+
+
 @pytest.fixture
 def trial_request(tmp_path, monkeypatch, pending_action_docs):
     monkeypatch.setattr("adaos.services.development_tickets.current_authority_state_dir", lambda: tmp_path)
@@ -405,7 +420,9 @@ async def test_trial_response_updates_delivered_surfaces_and_late_receipts(trial
         edits = {row["original_intent_id"]: row["update_intent_id"] for row in con.execute(
             "SELECT original_intent_id,update_intent_id FROM notification_message_updates"
         )}
-    expected = "✓ Выбрано: Разрешить для Trial"
+    heading = original_envelope["payload"]["text"].splitlines()[0]
+    assert "Trial" in heading
+    expected = f"{heading}\n✓ Выбрано: Разрешить для Trial"
     for original, mid in ((original_max, "mid.original"), (original_tg, "412")):
         envelope = durable_delivery.get_envelope(edits[original["intent_id"]])
         assert envelope["payload"]["text"] == expected
