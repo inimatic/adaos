@@ -1320,6 +1320,17 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     acknowledgement_visible = asyncio.Event()
     if slow_builder:
         monkeypatch.setattr(router_service_module, "_BUILDER_CHAT_ACK_DELAY_S", 0.01)
+        # Reproduce an acknowledgement lookup racing the optimistic user append.
+        read_message = conversation_store.get_message
+        missed_user_append = []
+
+        def read_during_append(message_id):
+            if not missed_user_append:
+                missed_user_append.append(message_id)
+                return None
+            return read_message(message_id)
+
+        monkeypatch.setattr(conversation_store, "get_message", read_during_append)
 
     monkeypatch.setattr(
         router_service_module,
@@ -1466,6 +1477,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
         try:
             await asyncio.wait_for(acknowledgement_visible.wait(), timeout=6)
             await _drain_voice_chat_persist(router)
+            assert missed_user_append == [calls[0][2]["_meta"]["source_message_id"]]
             trace = conversation_store.get_turn_trace(calls[0][2]["_meta"]["turn_trace_id"])
             assert trace["status"] == "started"
         finally:
