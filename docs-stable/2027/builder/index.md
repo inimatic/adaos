@@ -62,6 +62,26 @@ Connected members exchange retained revisions with their hub. An offline node
 can show an older observation until it reconnects. A public release can be
 correlated with an installation on another subnet using the release digest.
 
+An automatic update that needs a permission decision, migration review or
+component repair reports `input_required`. Inspect the individual application's
+outcome in the update run. A shared component conflict identifies the active
+dependency and the proposed version. The outcome names the development-report
+action that can send that evidence to the publisher.
+
+### Comparing released editions
+
+Publishers can use `applications.development.compare_editions` to compare two
+exact release digests and their named acceptance checks. The result identifies
+their common ancestor when the retained history supports it. A check without
+recorded evidence has the status `not_observed`.
+
+To inspect an implementation or its tests, call
+`applications.development.read_edition_source` with the application ID,
+release digest, component reference, entry name and a range of up to 40 lines.
+For example, the entry `tests/fixtures/root_contracts.json` belongs to
+`scenario:applications`. The response identifies the whole snapshot and the
+file by digest so another reviewer can reproduce the comparison.
+
 Core records the lifecycle of a new SDK continuation when its admitted
 invocation has a desktop. The operation ID is the ID in the continuation
 receipt. The node records scheduling, waiting, each execution attempt and the
