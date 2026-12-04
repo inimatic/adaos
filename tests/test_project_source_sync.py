@@ -267,6 +267,45 @@ def test_local_source_fault_never_hides_remote_status_or_retained_receipt(source
     assert remote.writes == 1
 
 
+def test_independent_change_receipts_survive_another_checkpoint_and_index_upgrade(source):
+    workspace, remote, factory = source
+    edit = workspace / 'skills/worker/tests/test_worker.py'
+    supported = factory().checkpoint('demo', 'development', operation_id='stable')['confirmed']
+    edit.write_text('assert 5 == 5\n', encoding='utf-8')
+    development = factory().checkpoint('demo', 'development', operation_id='next_release')['confirmed']
+    _, base = factory().read_confirmed_snapshot('demo', 'development', operation_id='stable')
+    patch = factory().checkpoint_frozen('demo', 'maintenance', operation_id='supported_patch', snapshot=base)['confirmed']
+    # Rebuild from the pre-upgrade layout with only the project-wide head.
+    (factory().root / 'demo' / 'change-heads.json').unlink()
+    remote.available = False
+    offline = factory().status('demo', 'development')
+    assert offline['confirmed'] == development and offline['remote_availability'] == 'unverified'
+    remote.available = True
+    view = factory().status('demo', 'development')
+    assert view['state'] == 'synchronized' and view['confirmation_scope'] == 'change'
+    assert view['confirmed']['commit'] != supported['commit'] and view['confirmed'] == development
+    assert factory().status('demo', 'maintenance')['confirmed'] == patch
+    assert factory().status('demo', 'new_change')['confirmation_scope'] == 'project'
+    assert factory().checkpoint('demo', 'development', operation_id='stable')['confirmed'] == development
+    remote.heads['development'] = 'f' * 40
+    assert factory().status('demo', 'development')['state'] == 'diverged'
+    assert factory().status('demo', 'maintenance')['state'] != 'diverged'
+    assert remote.writes == 3
+
+
+def test_unconfirmed_writer_remains_observable_when_checking_another_confirmed_change(source):
+    _, remote, factory = source
+    known = factory().checkpoint('demo', 'development', operation_id='op_one')['confirmed']
+    def unavailable(_request):
+        raise TimeoutError('no acknowledgement')
+    remote.write = unavailable
+    with pytest.raises(TimeoutError):
+        factory().checkpoint('demo', 'maintenance', operation_id='new_patch')
+    pending = factory().status('demo', 'development')
+    assert pending['confirmed'] == known and pending['state'] == 'reconciling'
+    assert pending['pending_operation']['operation_id'] == 'new_patch'
+
+
 def test_replaying_older_operation_does_not_rewind_last_confirmation(source):
     workspace, _, service = source
     service().checkpoint('demo', 'change_one', operation_id='op_one')
