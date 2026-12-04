@@ -2988,6 +2988,50 @@ class DevelopmentTicketService:
             "pending_action_published": pending_action_published,
         }
 
+    def observe_installed_release_conflict(
+        self, *, application_id: str, project_id: str, release_digest: str,
+        subnet_ref: str, webspace_id: str, run_id: str, conflict: Mapping[str, Any],
+    ) -> dict[str, str]:
+        """Record one local review for the exact release and its incompatible dependencies."""
+        details = dict(conflict)
+        if details["code"] == "SharedSkillConflict":
+            details["conflicts"] = sorted(
+                ({**row, "active_consumers": sorted(row["active_consumers"])} for row in details["conflicts"]),
+                key=lambda row: row["skill"],
+            )
+            components = ", ".join(row["skill"] for row in details["conflicts"])
+        elif details["code"] == "WorkspaceSlotPackageConflict":
+            components = details["component_ref"]
+        else:
+            raise ValueError("An installed release review requires an observed component conflict")
+        key = _fingerprint("compat.application.update", subnet_ref, application_id, release_digest, details)
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read_snapshot()
+            # A repeated observation must also respect a review the operator already closed.
+            for ticket in state["tickets"].values():
+                if ticket.get("dedup_key") == key:
+                    return {"ticket_id": ticket["ticket_id"], "signal_id": ticket["signal_ids"][0]}
+            signal = next((s for s in state["signals"].values() if s.get("dedup_key") == key), None)
+            if signal:
+                # The previous worker may have stopped between the signal and its ticket.
+                ticket = self.ensure_ticket_for_signal(signal, kind="runtime_compatibility_debt",
+                                                     status="captured", dedup_key=key)["ticket"]
+            else:
+                finding = self.report_compatibility_finding(
+                    code=details["code"], summary=f"Review {components} before activating the {project_id} update",
+                    target_scope={"type": "project", "id": project_id, "project_id": project_id,
+                                  "application_id": application_id, "release_digest": release_digest, "source": "installed"},
+                    owner_scope={"type": "subnet", "id": subnet_ref},
+                    origin_scope={"type": "runtime", "id": webspace_id, "surface": "applications.auto_update"},
+                    evidence_refs=[{"type": "application_operation", "id": run_id},
+                                   {"type": "release", "id": release_digest}],
+                    context={"conflict": details, "next_action": "applications.submit_development_report"},
+                    severity="medium", blocking=False, run_policy="degrade", autonomous_repair_eligible=False,
+                    source="applications.auto_update", dedup_key=key,
+                )
+                signal, ticket = finding["signal"], finding["ticket"]
+            return {"ticket_id": ticket["ticket_id"], "signal_id": signal["signal_id"]}
+
     def report_stream_receiver_compatibility_finding(
         self,
         *,

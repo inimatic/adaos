@@ -96,6 +96,12 @@ preserves the original authenticated actor; it does not impersonate another user
 Stable package deployment still uses the running Core executor. None of these
 commands requires a running Builder or Applications UI.
 
+When an automatic update encounters incompatible versions of a shared component,
+the operation shows **Input required**. The subscribing node records a local Dev
+Ticket with the installed application, target release, conflicting versions and
+original update operation. Rechecking the same conflict opens the same record.
+The owner can send a development report to the publisher from Applications.
+
 These controls are beta behavior shipped with the corresponding Core and consumer
 updates. Backward-schema migration of newer Beta writes, automatic destructive
 purging, automatic Trial renewal and autonomous publication are not supported by
