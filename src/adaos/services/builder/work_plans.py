@@ -17,8 +17,9 @@ from adaos.services.applications.service import ApplicationService
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.builder import release_basis
+from adaos.services.builder.work_plan_events import notify_work_plan_changed
 from adaos.services.builder.repair import BuilderRepairService
-from adaos.services.development_tickets import MAX_BUILDER_PACKAGE_TARGET_FILES, DevelopmentTicketService
+from adaos.services.development_tickets import MAX_BUILDER_PACKAGE_TARGET_FILES, TERMINAL_TICKET_STATES, DevelopmentTicketService
 from adaos.services.runtime_lifecycle import admit_runtime_work
 
 
@@ -86,7 +87,8 @@ class BuilderWorkPlans:
         stable = self.applications.get_channels(app.application_id)["channels"].get("stable")
         if not stable or app.visibility != "public":
             raise ValueError("maintenance requires a public supported Stable")
-        if self.public_pointer(app.legacy_project_id, "stable").release_digest != stable:
+        pointer = self.public_pointer(app.legacy_project_id, "stable")
+        if getattr(pointer, "release_digest", None) != stable:
             raise ValueError("Refresh the supported public Stable before qualifying a maintenance case")
         release = self.applications.get_release(app.application_id, stable)
         return {"release_digest": stable, "version": release.project_release.version, "source": release.project_release.source_ref.to_dict()}
@@ -145,13 +147,19 @@ class BuilderWorkPlans:
             ticket = self.tickets.get_ticket(scope["ticket_id"])
             stable = self._basis(app, track)["release_digest"]
             evidence = str(data.get("reproduction_ref") or "")
-            refs = [*ticket["evidence_refs"], *(ticket.get("artifact_refs") or [])]
-            repro = next((ref for ref in refs if ref.get("id") == evidence and ref.get("release_digest") == stable), {})
-            if ticket.get("severity") != "critical" or data.get("release_digest") != stable or not evidence or not repro:
+            repro = self._reproductions(ticket, stable).get(evidence)
+            if data.get("release_digest") != stable or not repro:
                 raise ValueError("maintenance requires critical impact and ticket reproduction evidence on the current supported Stable")
             card["maintenance_decision"] = {"release_digest": stable, "reproduction_ref": evidence, "qualified_by": actor,
                                             "check_id": str(repro.get("check_id") or evidence)}
         return card
+
+    @staticmethod
+    def _reproductions(ticket, digest):
+        if ticket.get("severity") != "critical" or not digest:
+            return {}
+        return {ref["id"]: ref for ref in [*ticket.get("evidence_refs", []), *(ticket.get("artifact_refs") or [])]
+                if ref.get("id") and ref.get("release_digest") == digest}
 
     def _edit(self, app, track, draft, action, data, actor):
         if action == "configure":
@@ -373,6 +381,7 @@ class BuilderWorkPlans:
             atomic_write_json(path, state)
             if iteration:
                 self._bind_support(app, path, state, iteration)
+            notify_work_plan_changed(self.state_dir)
             return deepcopy(receipt)
 
     def dispatch_next(self, application_id: str, track: str, automation) -> dict | None:
@@ -406,6 +415,7 @@ class BuilderWorkPlans:
             if {k: v for k, v in existing.items() if k != "updated_at"} != value:
                 package["dispatch"] = {**value, "updated_at": _now()}
                 atomic_write_json(path, state)
+                notify_work_plan_changed(self.state_dir)
             return package["dispatch"]
 
     def _dispatch_package(self, app, track, path, iteration, package, item, automation):
@@ -468,20 +478,42 @@ class BuilderWorkPlans:
         app, _ = self._scope(application_id, "development")
         tickets = {item["ticket_id"]: item for item in self.tickets.list_tickets(project_ids=[app.application_id, app.legacy_project_id])}
         items = {item["package_id"]: item for item in self.repairs.list(project_id=app.legacy_project_id) if item.get("package_id")}
+        stable = self.applications.get_channels(app.application_id)["channels"].get("stable") if app.visibility == "public" else None
+        eligible = {tid: sorted(refs) for tid, ticket in tickets.items() if ticket["status"] not in TERMINAL_TICKET_STATES
+                    and (refs := self._reproductions(ticket, stable))}
+        maintenance_notice = None
+        if eligible:
+            try:
+                # The local channel can lag the publisher's supported release.
+                self._basis(app, "maintenance")
+            except (ValueError, KeyError, OSError) as exc:
+                eligible.clear()
+                maintenance_notice = str(exc)
         for track in TRACKS:
             _, path = self._scope(application_id, track)
             state = self._read(path)
             cards = {}
             for ticket_id, ticket in tickets.items():
                 obligations = ticket.get("release_obligations") or {}
-                if track == "development" or track in obligations:
-                    if ticket["status"] not in {"closed", "stale", "superseded"} or track in obligations:
-                        cards[ticket_id] = {"lane": "backlog", "allowed_destinations": ["planned"]}
+                can_add = ticket["status"] not in TERMINAL_TICKET_STATES and (track == "development" or ticket_id in eligible)
+                if can_add or track in obligations:
+                    cards[ticket_id] = {"lane": "backlog", "allowed_destinations": ["planned"] if can_add else []}
+                    if track == "maintenance" and can_add:
+                        cards[ticket_id]["maintenance_candidate"] = {"release_digest": stable, "reproduction_refs": eligible[ticket_id]}
             for iteration in state["iterations"]:
+                iteration["available_actions"] = []
                 if iteration["state"] == "withdrawn":
                     continue
+                can_return = True
+                partially_enqueued = False
                 for package in iteration["packages"]:
                     item = items.get(package["package_id"])
+                    partially_enqueued |= bool(package["package_id"])
+                    dispatch = package.get("dispatch") or {}
+                    can_return &= (not item or item["work_status"] == "planned") and (
+                        dispatch.get("status") in {None, "waiting"} or
+                        dispatch.get("status") == "input_required" and dispatch.get("reason") == "review_changed_iteration_inputs"
+                    )
                     observation = {key: item[key] for key in ("work_item_id", "work_status", "updated_at", "acceptance")} if item else None
                     package["work_items"] = [observation] if observation else []
                     lane = "planned"
@@ -491,6 +523,18 @@ class BuilderWorkPlans:
                     for card in package["cards"]:
                         cards[card["ticket_id"]] = {**card, "lane": lane, "iteration_id": iteration["iteration_id"],
                                                      "work": observation, "dispatch": package.get("dispatch"), "allowed_destinations": []}
+                if iteration["state"] == "approved":
+                    if not partially_enqueued:
+                        iteration["available_actions"].append("withdraw")
+                    if track == "development":
+                        iteration["available_actions"].append("enqueue")
+                    else:
+                        iteration["waiting_reason"] = "maintenance_writer_required"
+                elif iteration["state"] == "queued":
+                    if can_return:
+                        iteration["available_actions"].append("return_to_draft")
+                    if track == "development" and not iteration.get("autostart"):
+                        iteration["available_actions"].append("enable_autostart")
             for card in state["draft"]["cards"]:
                 # Dict insertion order is the reviewed rank of draft cards.
                 cards.pop(card["ticket_id"], None)
@@ -507,5 +551,7 @@ class BuilderWorkPlans:
                              "revision": state["revision"], "ticket_revision": ticket["revision"],
                              "pending_action_refs": ticket.get("pending_action_refs", []), "obligation": obligation})
             tracks[track] = {**{key: state[key] for key in ("revision", "draft", "iterations")}, "cards": rows}
+            if track == "maintenance" and maintenance_notice:
+                tracks[track]["admission_notice"] = maintenance_notice
         return {"schema": "adaos.builder.work_plan_board.v1", "application_id": application_id,
                 "project_id": app.legacy_project_id, "lanes": list(LANES), "tracks": tracks}

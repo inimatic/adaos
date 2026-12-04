@@ -1055,7 +1055,10 @@ class BuilderRepairService:
         )
 
     def _write(self, state: Mapping[str, Any]) -> None:
+        from adaos.services.builder.work_plan_events import notify_work_plan_changed
+
         atomic_write_json(self.state_path, dict(state))
+        notify_work_plan_changed(self.root.parent.parent)
 
     @staticmethod
     def _merge_refs(current: Sequence[Mapping[str, Any]], incoming: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

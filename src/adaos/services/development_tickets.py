@@ -10537,6 +10537,9 @@ class DevelopmentTicketService:
         atomic_write_json(self.state_path, dict(state))
         with _LOCK:
             _STATE_READ_CACHE.pop(str(self.state_path.resolve()), None)
+        from adaos.services.builder.work_plan_events import notify_work_plan_changed
+
+        notify_work_plan_changed(self.root.parent)
 
     @staticmethod
     def _validate_signal(signal: Mapping[str, Any]) -> None:

@@ -42,6 +42,23 @@ def test_publisher_can_bind_draft_revision_and_add_receipt_to_webui(planning):
     assert not plans.repairs.list()
 
 
+def test_board_signal_follows_durable_change_and_contains_no_ticket_data(planning, monkeypatch):
+    from adaos.services.builder import work_plan_events
+
+    plans, ids = planning
+    observed = []
+    def observe(event):
+        board = plans.board("app_recipes")
+        observed.append((event.type, event.payload, board["tracks"]["development"]["revision"]))
+
+    monkeypatch.setattr(work_plan_events, "get_ctx", lambda: SimpleNamespace(bus=SimpleNamespace(publish=observe)))
+    monkeypatch.setattr(work_plan_events, "current_authority_state_dir", lambda: plans.state_dir)
+    data = {"ticket_id": ids[0], "outcome": "Check the reviewed import"}
+    command(plans, "add", 0, data)
+    command(plans, "add", 0, data)
+    assert observed == [("builder.work_plan.changed", {}, 1)]
+
+
 def test_draft_reorder_freeze_and_recover_package_without_duplicate_work(planning, tmp_path, monkeypatch):
     plans, ids = planning
     before = [plans.tickets.get_ticket(key) for key in ids]
@@ -231,10 +248,17 @@ def test_stable_repair_and_beta_check_have_independent_ticket_evidence(tmp_path)
         target_scope=example["target_scope"], severity="critical", evidence_refs=[proof], metadata=example["metadata"])["signal"]
     ticket = plans.tickets.ensure_ticket_for_signal(signal, kind="runtime_failure", status="ready_for_builder", metadata=example["metadata"])["ticket"]
     tid = ticket["ticket_id"]
+    backlog = plans.board("app_recipes")["tracks"]["maintenance"]["cards"]
+    assert [(card["id"], card["allowed_destinations"], card["maintenance_candidate"]) for card in backlog] == [
+        (tid, ["planned"], {"release_digest": stable.release_digest, "reproduction_refs": [proof["id"]]})
+    ]
     command(plans, "configure", 0, {"max_tokens": 45000, "goal": "Fix import on supported Stable"}, track="maintenance")
     command(plans, "add", 1, {"ticket_id": tid, "outcome": "Import empty recipe", "release_digest": stable.release_digest,
                                "reproduction_ref": proof["id"]}, track="maintenance")
     command(plans, "approve", 2, {}, track="maintenance")
+    waiting = plans.board("app_recipes")["tracks"]["maintenance"]["iterations"][0]
+    assert waiting["available_actions"] == ["withdraw"]
+    assert waiting["waiting_reason"] == "maintenance_writer_required"
     report_owner = ApplicationAccessManagementService(distribution.applications)
     fix, plan = candidate("1.4.3", base)
     remote.put_release(plan, {})
