@@ -339,6 +339,8 @@ class BuilderRepairService:
         with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._read()
             for task in state["tasks"].values():
+                if details.get("package_id") and task.get("package_id") == details["package_id"]:
+                    return {"ok": True, "duplicate": True, "task": _clone(task)}
                 if task.get("dedup_key") == key and task.get("status") in ACTIVE_REPAIR_STATES:
                     task["occurrence_count"] = int(task.get("occurrence_count") or 1) + 1
                     task["source_refs"] = self._merge_refs(task.get("source_refs") or [], source_refs)

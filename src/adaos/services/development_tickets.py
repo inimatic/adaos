@@ -1445,6 +1445,16 @@ def _autonomous_repair_qualification(ticket: Mapping[str, Any]) -> dict[str, Any
     validation_only = hints.get("validation_only") is True
     contract_closure = _mapping(hints.get("contract_closure"))
     missing: list[str] = []
+    supplied = _mapping(_mapping(ticket.get("metadata")).get("builder_repair"))
+    envelope_errors = []
+    for field, count, length in (("acceptance_checks", 12, 500), ("target_refs", 20, 300)):
+        values = [_text(value) for value in supplied.get(field) or [] if _text(value)]
+        if len(values) > count or any(len(value) > length for value in values):
+            envelope_errors.append(f"{field} exceeds {count} entries or {length} characters per entry")
+    if len({_text(path) for path in supplied.get("target_files") or []}) > MAX_BUILDER_PACKAGE_TARGET_FILES:
+        envelope_errors.append(f"target_files exceeds {MAX_BUILDER_PACKAGE_TARGET_FILES} files")
+    if envelope_errors:
+        missing.append("split_ticket_envelope")
     if not _text(hints.get("profile")):
         missing.append("profile")
     if not hints.get("target_files"):
@@ -1494,6 +1504,7 @@ def _autonomous_repair_qualification(ticket: Mapping[str, Any]) -> dict[str, Any
         "model_call_expected": ready and route not in {"structured_edits", "validation_only"},
         "expected_model_tokens": 0 if route in {"structured_edits", "validation_only"} else None,
         "missing_fields": missing,
+        "envelope_errors": envelope_errors,
         "profile": hints.get("profile"),
         "concepts": list(hints.get("concepts") or []),
         "prompt_facts": _mapping(hints.get("prompt_facts")),
@@ -4384,12 +4395,24 @@ class DevelopmentTicketService:
         execution_budget: Mapping[str, Any] | None = None,
         workspace_service: Any | None = None,
         source_strategy: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ids = list(dict.fromkeys(_text(item) for item in ticket_ids if _text(item)))
         if not ids:
             raise ValueError("Builder package requires ticket_ids")
         if len(ids) > 12:
             raise ValueError("Builder package supports at most 12 tickets")
+        service = repair_service or BuilderRepairService(state_dir=self.state_dir)
+        request = {"tickets": ids, "budget": execution_budget, "source_strategy": source_strategy}
+        request_digest = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+        package_id = f"bpackage.{new_id()}"
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key.strip()) <= 200:
+                raise ValueError("Builder package command key must contain 1 to 200 characters")
+            package_id = "bpackage." + hashlib.sha256(idempotency_key.encode()).hexdigest()
+            existing = service.list(package_id=package_id)
+            if existing:
+                return self._package_receipt(service, existing[0], request_digest=request_digest, actor=actor)
         tickets: list[dict[str, Any]] = []
         for ticket_id in ids:
             ticket = self.get_ticket(ticket_id)
@@ -4407,6 +4430,9 @@ class DevelopmentTicketService:
         project_identity = _project_identity_for_package(tickets)
         qualification_candidates: dict[str, dict[str, Any]] = {}
         qualifications = [_autonomous_repair_qualification(ticket) for ticket in tickets]
+        for ticket, qualification in zip(tickets, qualifications, strict=True):
+            if qualification["envelope_errors"]:
+                raise ValueError(f"Split Dev Ticket {ticket['ticket_id']}: " + ", ".join(qualification["envelope_errors"]))
         for index, (ticket, qualification) in enumerate(
             zip(tickets, qualifications, strict=True)
         ):
@@ -4558,14 +4584,19 @@ class DevelopmentTicketService:
                 for qualification in qualifications
                 for ref in qualification.get("target_refs") or []
             )
-        )[:20]
+        )
         acceptance_checks = list(
             dict.fromkeys(
                 check
                 for qualification in qualifications
                 for check in qualification.get("acceptance_checks") or []
             )
-        )[:24]
+        )
+        if len(target_refs) > 20 or len(acceptance_checks) > 24:
+            raise ValueError(
+                f"Builder package has {len(target_refs)} target refs and {len(acceptance_checks)} "
+                "acceptance checks. Split the package into groups of at most 20 refs and 24 checks."
+            )
         requires_root_mcp = any(
             qualification.get("requires_root_mcp") is True
             for qualification in qualifications
@@ -4593,16 +4624,13 @@ class DevelopmentTicketService:
                 target_files=target_files,
                 strict=True,
             )
-        source_preconditions = list(
-            {
-                _text(item.get("path")): dict(item)
-                for qualification in qualifications
-                for item in _sequence_of_mappings(
-                    qualification.get("source_preconditions") or []
-                )
-                if _text(item.get("path"))
-            }.values()
-        )
+        preconditions_by_path = {}
+        for qualification in qualifications:
+            for item in qualification.get("source_preconditions") or []:
+                path = item["path"]
+                if preconditions_by_path.setdefault(path, item) != item:
+                    raise ValueError(f"Builder tickets require different source revisions of {path}. Requalify the tickets against one source.")
+        source_preconditions = list(preconditions_by_path.values())
         contract_paths = list(
             dict.fromkeys(
                 path
@@ -4614,7 +4642,6 @@ class DevelopmentTicketService:
                 if _text(path)
             )
         )
-        package_id = f"bpackage.{new_id()}"
         budget = dict(execution_budget) if isinstance(execution_budget, Mapping) else {
             "schema": "adaos.builder.execution_budget.v1",
             "source": "development_ticket.bounded_package",
@@ -4669,7 +4696,6 @@ class DevelopmentTicketService:
             {"type": "dev_ticket", "id": _text(ticket.get("ticket_id"))}
             for ticket in tickets
         ]
-        service = repair_service or BuilderRepairService(state_dir=self.state_dir)
         report = service.report(
             project_id=_text(project_identity.get("project_id")) or target["object_id"],
             signal_type="other",
@@ -4681,6 +4707,7 @@ class DevelopmentTicketService:
                     "schema": "adaos.builder.work_package.v1",
                     "package_id": package_id,
                     "ticket_ids": ids,
+                    "request_digest": request_digest,
                     "target": target,
                     **project_identity,
                     "repair_hints": repair_hints,
@@ -4699,30 +4726,38 @@ class DevelopmentTicketService:
             dedup_key=f"builder-package:{package_id}",
         )
         repair = report["task"]
+        return {
+            **self._package_receipt(service, repair, actor=actor, request_digest=request_digest),
+            "project_resolution": project_resolution,
+            "source_materialization": source_materialization,
+        }
+
+    def _package_receipt(
+        self, service: BuilderRepairService, repair: Mapping[str, Any], *, actor: str, request_digest: str,
+    ) -> dict[str, Any]:
+        package = repair["context"]["package"]
+        if package["request_digest"] != request_digest:
+            raise ValueError("Builder package command key was already used for a different request")
         linked = [
             self._link_builder_repair(
-                ticket["ticket_id"],
-                repair,
-                mode="package",
-                actor=_text(actor) or "builder",
+                ticket_id, repair, mode="package", actor=_text(actor) or "builder",
             )
-            for ticket in tickets
+            for ticket_id in package["ticket_ids"]
         ]
         return {
             "ok": True,
             "ready": True,
             "status": "planned",
-            "package_id": package_id,
-            "ticket_ids": ids,
-            "target": target,
-            **project_identity,
-            "project_resolution": project_resolution,
-            "source_materialization": source_materialization,
+            "package_id": package["package_id"],
+            "ticket_ids": package["ticket_ids"],
+            "target": package["target"],
+            "project_id": package["project_id"],
+            "project_ref": package["project_ref"],
             "repair": repair,
             "tickets": linked,
-            "repair_hints": repair_hints,
-            "execution_budget": budget,
-            "rollup": service.package_rollup(package_id),
+            "repair_hints": package["repair_hints"],
+            "execution_budget": package["execution_budget"],
+            "rollup": service.package_rollup(package["package_id"]),
         }
 
     def start_autonomous_package(
@@ -8616,7 +8651,11 @@ class DevelopmentTicketService:
             ticket = state["tickets"].get(_text(ticket_id))
             if not ticket:
                 raise KeyError(ticket_id)
-            ticket["status"] = "in_builder"
+            if mode == "package":
+                if any(item.get("repair_id") == repair_id for item in ticket.get("builder_refs") or []):
+                    return _normalized_ticket(ticket)
+            else:
+                ticket["status"] = "in_builder"
             ticket["builder_refs"] = _merge_refs(ticket.get("builder_refs") or [], [ref])
             ticket["updated_at"] = _now()
             self._append_history(

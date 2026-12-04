@@ -484,6 +484,7 @@ class DevTicketAutonomousRepairRequest(BaseModel):
 
 class DevTicketPackagePlanRequest(BaseModel):
     ticket_ids: list[str] = Field(..., min_length=1, max_length=12)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
     actor: str = Field(default="builder", min_length=1)
     execution_budget: dict[str, Any] | None = None
     source_strategy: str | None = Field(
@@ -1859,6 +1860,7 @@ def plan_builder_package(
         return service.plan_builder_package(
             body.ticket_ids,
             actor=body.actor,
+            idempotency_key=body.idempotency_key,
             repair_service=_repair_service_for(service),
             execution_budget=body.execution_budget,
             source_strategy=body.source_strategy,
