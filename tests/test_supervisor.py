@@ -9184,7 +9184,8 @@ def test_retired_runtime_stop_uses_runtime_lifecycle_scope(monkeypatch, tmp_path
     ]
 
 
-def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("retained_identity", [True, False])
+def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(monkeypatch, tmp_path, retained_identity) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
 
@@ -9213,7 +9214,7 @@ def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(mon
         "_read_json",
         lambda _path: {
             "managed_pid": 4242,
-            "runtime_instance_id": "rt-b-c-existing",
+            "runtime_instance_id": "rt-b-c-existing" if retained_identity else None,
             "transition_role": "active",
             "managed_slot": "B",
         },
@@ -9221,6 +9222,8 @@ def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(mon
     monkeypatch.setattr(manager, "slot_runtime_port", lambda slot=None: 8778)
     monkeypatch.setattr(manager, "slot_runtime_base_url", lambda slot=None: "http://127.0.0.1:8778")
     monkeypatch.setattr(manager, "_reset_memory_baseline_scope", lambda **_kwargs: None)
+    if not retained_identity:
+        _ExistingProc.launch_instance_id = "rt-b-c-existing"
 
     adopted = manager._adopt_active_runtime_listener(reason="supervisor.start")
 
@@ -9229,9 +9232,15 @@ def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(mon
     assert manager._proc.pid == 4242
     assert manager._managed_runtime_instance_id == "rt-b-c-existing"
     assert manager._managed_start_reason == "supervisor.start"
+    assert manager._managed_runtime_api_identity_verified is False
+    identity = {"slot": "B", "transition_role": "active", "runtime_instance_id": "another-runtime"}
+    assert manager._refresh_managed_runtime_api_identity(current_slot="B", probe={"runtime": identity}) is False
+    identity["runtime_instance_id"] = "rt-b-c-existing"
+    assert manager._refresh_managed_runtime_api_identity(current_slot="B", probe={"runtime": identity}) is True
 
 
-def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("launch_id", ["rt-a-a-existing", "different-launch"])
+def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch, tmp_path, launch_id) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
 
@@ -9268,6 +9277,7 @@ def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch
             return None
 
     requested: list[str] = []
+    _ExistingProc.launch_instance_id = launch_id
 
     monkeypatch.setattr(supervisor, "active_slot", lambda: "A")
     monkeypatch.setattr(
@@ -9285,6 +9295,11 @@ def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch
     )
     monkeypatch.setattr(manager, "_reset_memory_baseline_scope", lambda **_kwargs: None)
 
+    if launch_id == "different-launch":
+        with pytest.raises(RuntimeError, match="launched instance"):
+            manager._adopt_active_runtime_listener(reason="supervisor.start")
+        assert manager._proc is None
+        return
     adopted = manager._adopt_active_runtime_listener(reason="supervisor.start")
 
     assert adopted is True
