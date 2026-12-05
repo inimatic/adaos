@@ -77,27 +77,29 @@ def test_dashboard_projection_does_not_expand_development_history_and_keeps_targ
     assert result['local_development']['builder'] == {'selected_object_type':'scenario','selected_object_id':'one'}
 
 
-def test_dashboard_uses_exact_publication_receipt_without_invented_status(monkeypatch):
+def test_dashboard_uses_the_publishers_project_channel_and_does_not_resurrect_a_cleared_release(monkeypatch):
     digest = "sha256:" + "a" * 64
     release = {"release_digest": digest, "version": "1.0.0"}
-    model = {"application": {"application_id": "one", "publisher_ref": "subnet:home"},
-        "channels": {"stable": digest}, "installed_release": release}
+    model = {"application": {"application_id": "one", "legacy_project_id": "project-one", "publisher_ref": "subnet:home"},
+        "channels": {"stable": digest}, "installed_release": release,
+        "local_development": {"source_registry": {"status": "published", "release_digest": digest,
+                            "application_catalog_publication": {"application_id": "one", "release_digest": digest}}}}
     lifecycle = {"installation": {"stable_release_digest": digest, "stable_baseline_present": True}}
     monkeypatch.setattr(applications, "get_runtime_revisions", lambda *a, **k: {})
     monkeypatch.setattr(applications, "get_lifecycle", lambda *a, **k: lifecycle)
     monkeypatch.setattr(applications, "enrich_application_conditions", lambda m: m)
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
-    monkeypatch.setattr(applications, "_service", lambda: SimpleNamespace(
-        store=SimpleNamespace(list_release_digests=lambda _: ["sha256:" + "b" * 64, digest],
-                               get_release=lambda _, key: {digest: SimpleNamespace(to_dict=lambda: dict(release))}[key])))
-    receipt = {"application_id": "one", "release_digest": digest, "published_at": "2026-11-04",
-        "application_catalog_publication": {"application_id": "one", "release_digest": digest}}
-    monkeypatch.setattr(applications, "_stable_source_projection_receipt", lambda *a: receipt)
+    observed = {"stable": {"state": "published", "release": {**release, "published_at": "2026-11-04"}},
+                "prerelease": {"state": "absent"}}
+    def public_channels(project_id):
+        assert project_id == "project-one"
+        return observed
+    monkeypatch.setattr(applications, "_publisher_channels", public_channels)
     result = applications._with_application_runtime_facts(dict(model), "one", "desktop")
     rows = result["dashboard"]["positions"]
     assert [row["id"] for row in rows] == ["public_stable"]
     assert rows[0]["available_at"] == "2026-11-04"
-    receipt["application_catalog_publication"]["application_id"] = "another"
+    observed["stable"] = {"state": "absent"}
     result = applications._with_application_runtime_facts(dict(model), "one", "desktop")
     assert [row["id"] for row in result["dashboard"]["positions"]] == ["private_stable"]
 
