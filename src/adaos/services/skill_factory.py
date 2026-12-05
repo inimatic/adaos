@@ -1849,7 +1849,13 @@ class SkillFactoryService:
 
     def read_task(self, task_id: str) -> dict[str, Any]:
         """Read one task without participating in the mutation protocol."""
+        return self._compat_task(self._task_record(task_id))
 
+    def read_task_status(self, task_id: str) -> str:
+        """Read the cancellation fence without loading prompts, source or result artifacts."""
+        return _text(self._task_record(task_id).get("status"))
+
+    def _task_record(self, task_id: str) -> dict[str, Any]:
         task_token = _text(task_id)
         if not task_token:
             raise ValueError("task_id is required")
@@ -1875,7 +1881,7 @@ class SkillFactoryService:
             task = self._read_archived_task(task_token)
         if not task:
             raise KeyError(task_token)
-        return self._compat_task(task)
+        return task
 
     def _read_archive_index(self) -> dict[str, Any]:
         try:

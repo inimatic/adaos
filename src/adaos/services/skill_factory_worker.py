@@ -9149,10 +9149,10 @@ class LocalSkillFactoryWorker:
 
     def _task_status(self, task_id: str) -> str:
         try:
-            task = self.factory.read_task(task_id)
+            status = self.factory.read_task_status(task_id)
         except KeyError:
             return "missing"
-        return str(task.get("status") or "missing").strip().lower()
+        return status.strip().lower() or "missing"
 
     def _ensure_task_active(self, task_id: str) -> None:
         status = self._task_status(task_id)

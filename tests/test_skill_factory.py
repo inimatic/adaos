@@ -651,6 +651,9 @@ def test_task_query_reuses_only_unchanged_atomic_state_and_returns_detached_valu
     first["status"] = "caller mutation"
     for _ in range(10):
         assert service.read_task(task["task_id"])["status"] == "queued"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(SkillFactoryService, "_compat_task", lambda *_: pytest.fail("hydrated task during status check"))
+        assert service.read_task_status(task["task_id"]) == "queued"
     assert len(reads) == 1
     service.cancel_task(task["task_id"], actor="operator")
     assert service.read_task(task["task_id"])["status"] == "cancelled"
