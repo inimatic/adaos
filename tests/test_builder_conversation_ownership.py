@@ -55,6 +55,36 @@ def test_lifecycle_recovers_only_known_legacy_identity(monkeypatch):
     assert session["conversation_id"] == links.BUILDER_CONVERSATION_ID
 
 
+def test_builder_recovers_owned_legacy_replies_without_moving_other_dialogs():
+    canonical = links.BUILDER_CONVERSATION_ID
+    legacy = f"{canonical}.review"
+    foreign = f"{canonical}.someone-else"
+    similar = legacy.replace("builder_skill", "builderXskill")
+    for cid, owner in ((legacy, links.BUILDER_OWNER), (foreign, "skill:other"), (similar, links.BUILDER_OWNER)):
+        conversation_store.upsert_conversation(conversation_id=cid, owner=owner, webspace_id="review")
+
+    def write(cid, owner, role):
+        return conversation_store.append_message(
+            conversation_id=cid, owner=owner, webspace_id="review", channel_id="builder",
+            thread_id="project-review", role=role, text="review", payload={"from": role},
+        )["id"]
+
+    source = write(legacy, links.BUILDER_OWNER, "user")
+    untouched = write(foreign, "skill:other", "user")
+    unrelated = write(similar, links.BUILDER_OWNER, "user")
+    assert links.ensure_builder_conversation("review")["conversation_id"] == canonical
+    assert links.builder_conversation_id("review", legacy) == canonical
+    assert conversation_store.get_conversation(legacy)["status"] == "merged"
+    # An older writer may already have been in flight when the alias was merged.
+    reply = write(legacy, links.BUILDER_OWNER, "assistant")
+    links.ensure_builder_conversation("review")
+    links.ensure_builder_conversation("review")
+    projection = conversation_store.list_projection(canonical, thread_id="project-review")
+    assert [row["id"] for row in projection["messages"]] == [source, reply]
+    assert conversation_store.get_message(untouched)["conversation_id"] == foreign
+    assert conversation_store.get_message(unrelated)["conversation_id"] == similar
+
+
 def test_builder_context_refresh_keeps_owner_output_policy():
     conversation_store.upsert_conversation(conversation_id=links.BUILDER_CONVERSATION_ID,
         owner='core:general_assistant',webspace_id='default')

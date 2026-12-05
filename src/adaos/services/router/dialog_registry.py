@@ -11,7 +11,7 @@ from typing import Any
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.node_config import load_config
-from adaos.services import conversation_store
+from adaos.services import conversation_links, conversation_store
 from adaos.services.subnet_alias import display_subnet_alias, load_subnet_alias
 
 
@@ -170,6 +170,8 @@ def _general_conversation_id(webspace_id: str) -> str:
 def _skill_conversation_id(skill_id: str, webspace_id: str) -> str:
     skill = str(skill_id or "skill").strip() or "skill"
     ws = str(webspace_id or "default").strip() or "default"
+    if skill == BUILDER_SKILL_ID:
+        return conversation_links.builder_conversation_id(ws)
     return f"conv.skill.{skill}.default.{ws}"
 
 
@@ -556,7 +558,11 @@ def _conversation_manifest_channel_records(webspace_id: str, *, owner_skill_id: 
                 tool = default_tool_ref
             if not skill or not tool:
                 continue
-            conversation_id = str(raw.get("conversation_id") or _skill_conversation_id(skill, ws)).strip()
+            conversation_id = str(raw.get("conversation_id") or "").strip()
+            if skill == BUILDER_SKILL_ID and owner == conversation_links.BUILDER_OWNER:
+                conversation_id = conversation_links.builder_conversation_id(ws, conversation_id)
+            elif not conversation_id:
+                conversation_id = _skill_conversation_id(skill, ws)
             policy = raw.get("policy") if isinstance(raw.get("policy"), dict) else _dialog_channel_policy(channel_id, default_tool=default_tool_ref)
             policy = dict(policy)
             renderer_capabilities = _normalize_manifest_renderer_capabilities(raw)
@@ -610,14 +616,21 @@ def _conversation_manifest_channel_records(webspace_id: str, *, owner_skill_id: 
 def _seed_manifest_dialog_channels(webspace_id: str) -> None:
     for channel in _conversation_manifest_channel_records(webspace_id):
         try:
-            conversation_store.upsert_conversation(
-                conversation_id=channel["conversation_id"],
-                webspace_id=webspace_id,
-                owner=channel["owner"],
-                kind="dialog",
-                title=channel["label"],
-                meta={"channel_id": channel["id"], "source": (channel.get("meta") or {}).get("source")},
-            )
+            if (
+                channel["owner"] == conversation_links.BUILDER_OWNER
+                and channel["id"] == BUILDER_DIALOG_CHANNEL_ID
+                and channel["conversation_id"] == conversation_links.builder_conversation_id(webspace_id)
+            ):
+                conversation_links.ensure_builder_conversation(webspace_id)
+            else:
+                conversation_store.upsert_conversation(
+                    conversation_id=channel["conversation_id"],
+                    webspace_id=webspace_id,
+                    owner=channel["owner"],
+                    kind="dialog",
+                    title=channel["label"],
+                    meta={"channel_id": channel["id"], "source": (channel.get("meta") or {}).get("source")},
+                )
             conversation_store.upsert_dialog_channel(
                 webspace_id=webspace_id,
                 channel_id=channel["id"],

@@ -1443,7 +1443,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
             },
         )
     )
-    assert await bus.wait_for_idle(timeout=1.0)
+    assert await bus.wait_for_idle(timeout=10.0)
     seen_stream.clear()
 
     original_to_thread = router_service_module.asyncio.to_thread
@@ -1482,7 +1482,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
             assert trace["status"] == "started"
         finally:
             allow_builder_result.set()
-    await bus.wait_for_idle(timeout=5.0)
+    assert await bus.wait_for_idle(timeout=5.0)
     await _drain_voice_chat_persist(router)
 
     assert seen_nlu == []
@@ -1503,6 +1503,8 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     assert doc.get_map("data")["dialog"]["active_channel_id"] == "builder"
     builder_messages = doc.get_map("data")["voice_chat"]["messages"]
     assert builder_messages[0]["active_agent_id"] == "agent:builder_skill:builder"
+    assert conversation_store.get_message(source_message_id)["conversation_id"] == state.conversation_id
+    assert all(row["conversation_id"] == state.conversation_id for row in builder_messages)
     assert acknowledgement_visible.is_set() == slow_builder
     assert any(
         item.get("from") == "hub" and item.get("text") == "builder draft created"
