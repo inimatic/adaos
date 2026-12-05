@@ -395,6 +395,7 @@ class ApplicationAutoUpdateService:
         subnet_ref: str,
         trigger: str,
         registry_index_digest: str | None = None,
+        registry_notice: Mapping[str, str] | None = None,
         application_ids: list[str] | tuple[str, ...] | None = None,
         webspace_id: str = "desktop",
     ) -> dict[str, Any]:
@@ -409,9 +410,10 @@ class ApplicationAutoUpdateService:
             if not admitted:
                 return {"schema": AUTO_UPDATE_RUN_SCHEMA, "status": "deferred", "reason": "runtime_unavailable"}
             with mutation_lock(checkpoint.with_suffix(".lock"), timeout_s=30.0):
-                return self._run_admitted(subnet, webspace_id, trigger_token, requested, registry_index_digest, checkpoint)
+                return self._run_admitted(subnet, webspace_id, trigger_token, requested, registry_index_digest, checkpoint, registry_notice)
 
-    def _run_admitted(self, subnet, webspace_id, trigger_token, requested, registry_index_digest, checkpoint):
+    def _run_admitted(self, subnet, webspace_id, trigger_token, requested, registry_index_digest, checkpoint, registry_notice):
+        started_at = utc_now()
         models = self.application_service.list_models(
             installed_only=True,
             subscriber_subnet_ref=subnet,
@@ -515,6 +517,8 @@ class ApplicationAutoUpdateService:
             candidates = pending["candidates"]
             registry_index_digest = pending["registry_index_digest"]
             trigger_token = pending["trigger"]
+            registry_notice = pending.get("registry_notice")
+            started_at = pending.get("started_at")
         identity = canonical_payload_digest(
             {
                 "subnet_ref": subnet,
@@ -528,7 +532,8 @@ class ApplicationAutoUpdateService:
         journal = ApplicationStore(self.state_dir)
         if candidates and not pending:
             pending = {"run_id": run_id, "candidates": candidates, "outcomes": [],
-                       "registry_index_digest": registry_index_digest, "trigger": trigger_token}
+                       "registry_index_digest": registry_index_digest, "trigger": trigger_token,
+                       "started_at": started_at, "registry_notice": registry_notice}
             atomic_write_json(checkpoint, pending)
         if candidates:
             journal.record_auto_update_progress(run_id, subnet_ref=subnet, webspace_id=webspace_id, status="running")
@@ -768,6 +773,8 @@ class ApplicationAutoUpdateService:
             "status": status,
             "trigger": trigger_token,
             "subnet_ref": subnet,
+            **({"started_at": started_at} if started_at else {}),
+            **({"registry_notice": registry_notice} if registry_notice else {}),
             "webspace_id": _text(webspace_id) or "desktop",
             "registry_index_digest": _text(registry_index_digest) or None,
             "candidate_count": len(candidates),

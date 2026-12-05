@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from adaos.domain import Event
+from adaos.domain.application import utc_now
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
 from adaos.services.workspace_sync import sync_workspace_sparse_to_registry
@@ -19,7 +20,7 @@ from adaos.services.workspace_sync import sync_workspace_sparse_to_registry
 
 _LOG = logging.getLogger("adaos.applications.auto_update")
 _TASK: asyncio.Task[Any] | None = None
-_PENDING_TRIGGER: str | None = None
+_PENDING_TRIGGER: tuple[str, dict | None] | None = None
 
 
 def _runtime_selections_for_context(ctx: Any) -> tuple[Any, ...]:
@@ -283,73 +284,51 @@ def _development_workspace_preflight(ctx: Any) -> dict[str, Any] | None:
     }
 
 
-async def _run_updates(initial_trigger: str) -> None:
+async def _sync_once(trigger: str, notice: dict | None) -> None:
+    ctx = get_ctx()
+    result = await asyncio.to_thread(_development_workspace_preflight, ctx)
+    if result is None:
+        result = await asyncio.to_thread(sync_workspace_sparse_to_registry, ctx, trigger=trigger, registry_notice=notice)
+    auto_update = result.get("application_auto_update") if isinstance(result, dict) else None
+    if isinstance(auto_update, dict):
+        reconciled = await _reconcile_application_materializations(ctx, auto_update, trigger=trigger)
+        auto_update["materialization_reconcile"] = reconciled
+        result["post_application_materialization"] = reconciled
+        _publish_contribution_notification(auto_update)
+    ctx.bus.publish(Event(type="applications.auto_update.completed", payload={
+        "trigger": trigger, "workspace_sync_ok": bool(isinstance(result, dict) and result.get("ok")),
+        "result": auto_update if isinstance(auto_update, dict) else {},
+        **({"registry_notice": notice} if notice else {}),
+    }, source="applications.auto_update_runtime", ts=time.time()))
+
+
+async def _run_updates(trigger: str, notice: dict | None = None) -> None:
     global _PENDING_TRIGGER, _TASK
-    trigger = initial_trigger
-    if trigger == "sys.ready":
-        await asyncio.sleep(_startup_delay_s())
     try:
+        if trigger == "sys.ready":
+            await asyncio.sleep(_startup_delay_s())
         while True:
-            _PENDING_TRIGGER = None
-            ctx = get_ctx()
-            result = await asyncio.to_thread(_development_workspace_preflight, ctx)
-            if result is None:
-                result = await asyncio.to_thread(sync_workspace_sparse_to_registry, ctx)
-            auto_update = (
-                result.get("application_auto_update")
-                if isinstance(result, dict)
-                else None
-            )
-            if isinstance(auto_update, dict):
-                materialization_reconcile = await _reconcile_application_materializations(
-                    ctx,
-                    auto_update,
-                    trigger=trigger,
-                )
-                auto_update["materialization_reconcile"] = materialization_reconcile
-                if isinstance(result, dict):
-                    result["post_application_materialization"] = materialization_reconcile
-                _publish_contribution_notification(auto_update)
             try:
-                get_ctx().bus.publish(
-                    Event(
-                        type="applications.auto_update.completed",
-                        payload={
-                            "trigger": trigger,
-                            "workspace_sync_ok": bool(
-                                isinstance(result, dict) and result.get("ok")
-                            ),
-                            "result": auto_update
-                            if isinstance(auto_update, dict)
-                            else {},
-                        },
-                        source="applications.auto_update_runtime",
-                        ts=time.time(),
-                    )
-                )
+                await _sync_once(trigger, notice)
             except Exception:
-                _LOG.debug("failed to publish Application auto-update result", exc_info=True)
-            pending = _PENDING_TRIGGER
-            if not pending:
+                _LOG.warning("Application registry synchronization failed trigger=%s", trigger, exc_info=True)
+            if _PENDING_TRIGGER is None:
                 break
-            trigger = pending
-    except Exception:
-        _LOG.warning(
-            "Application registry synchronization failed trigger=%s",
-            trigger,
-            exc_info=True,
-        )
+            trigger, notice = _PENDING_TRIGGER
+            _PENDING_TRIGGER = None
     finally:
         _TASK = None
 
 
-def request_application_registry_sync(trigger: str) -> bool:
+def request_application_registry_sync(trigger: str, *, registry_notice: dict | None = None) -> bool:
     """Coalesce update notices without delaying the event publisher."""
 
     global _PENDING_TRIGGER, _TASK
     token = str(trigger or "registry_event").strip() or "registry_event"
-    _PENDING_TRIGGER = token
     if _TASK is not None and not _TASK.done():
+        # A generic wakeup cannot erase a verified revision awaiting reconciliation.
+        if registry_notice or _PENDING_TRIGGER is None or _PENDING_TRIGGER[1] is None:
+            _PENDING_TRIGGER = (token, registry_notice)
         return False
     try:
         loop = asyncio.get_running_loop()
@@ -357,7 +336,7 @@ def request_application_registry_sync(trigger: str) -> bool:
         _LOG.debug("Application registry sync ignored without a running event loop")
         return False
     _TASK = loop.create_task(
-        _run_updates(token),
+        _run_updates(token, registry_notice),
         name="application-registry-auto-update",
     )
     return True
@@ -372,6 +351,7 @@ async def on_runtime_ready(_event: Any) -> None:
 async def on_application_registry_updated(_event: Any) -> None:
     from adaos.services.source_policy import source_policy, verify_source_release, SourcePolicyError
     payload = getattr(_event, "payload", None)
+    notice = None
     if isinstance(payload, Mapping):
         branch = str(payload.get("source_branch") or payload.get("registry_ref") or "main")
         revision = str(payload.get("registry_revision") or "")
@@ -379,12 +359,13 @@ async def on_application_registry_updated(_event: Any) -> None:
             selected = source_policy()
             if revision:
                 verify_source_release(branch, revision, policy=selected)
+                notice = {"branch": branch, "revision": revision, "received_at": utc_now()}
             elif not selected.get("confirmed") or selected["branch"] != branch:
                 return
         except SourcePolicyError as exc:
             _LOG.info("Application registry notice rejected: %s", exc)
             return
-    request_application_registry_sync("applications.registry.updated")
+    request_application_registry_sync("applications.registry.updated", registry_notice=notice)
 
 
 __all__ = [
