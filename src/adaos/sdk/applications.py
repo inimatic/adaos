@@ -2319,6 +2319,9 @@ def get_edition_facts(application_id: str, *, webspace_id: str = "desktop", hist
 
 
 def _source_alignment(application_id):
+    from functools import partial
+    from adaos.sdk.developer import compositions
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.source_alignment import SourceAlignment
     from adaos.services.root.service import RootDeveloperService
 
@@ -2327,8 +2330,16 @@ def _source_alignment(application_id):
     owner = getattr(ctx, "authority_context", None) or ctx
     root = RootDeveloperService(ctx=owner)
     releases = root.artifact_release_repository(role="hub")
-    return SourceAlignment(store, app, root.project_source_sync(),
-                           lambda: releases.get_channel(app.legacy_project_id, "stable").release_digest)
+    refresh = partial(
+        ApplicationRegistryProjection(store.state_dir).refresh_development_manifest,
+        parser=compositions._parse_project,
+        schema_bytes=compositions._schema_path().read_bytes(),
+    )
+    return SourceAlignment(
+        store, app, root.project_source_sync(),
+        lambda: releases.get_channel(app.legacy_project_id, "stable").release_digest,
+        refresh_catalog=refresh,
+    )
 
 
 def plan_source_alignment(application_id: str, release_digest: str) -> dict:

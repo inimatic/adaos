@@ -100,7 +100,16 @@ def test_other_publisher_cannot_read_private_edition_or_adopt_source(monkeypatch
 
 
 def make_source(tmp_path, monkeypatch):
-    manifest = b"id: project1\nversion: 1.0.0\ncomponents:\n  owned: []\n"
+    from functools import partial
+    from adaos.sdk.developer import compositions
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    manifest = json.dumps({
+        "schema": "adaos.project.v1", "kind": "project", "id": "project1", "version": "1.0.0",
+        "profiles": [], "components": {"owned": [], "dependencies": []}, "entrypoints": [],
+        "catalog": {"title": "Project 1", "description": "Development", "categories": [], "tags": []},
+        "lifecycle": {"uninstall": {"components": "retain", "runtime_data": "retain", "source_artifacts": "retain"}},
+    }).encode()
     prefix = "projects/project1/"
     def snapshot(version, **files):
         return SourceSnapshot(tuple(sorted([(prefix + "project.yaml", manifest.replace(b"1.0.0", version.encode())),
@@ -126,7 +135,13 @@ def make_source(tmp_path, monkeypatch):
                     "commit": "commit", "branch": "refs/heads/development"}}
     sync = SimpleNamespace(workspace=workspace, root=tmp_path / "private", checkpoint_frozen=checkpoint)
     app = SimpleNamespace(application_id="app", legacy_project_id="project1", publisher_ref="owner")
-    service = source_alignment.SourceAlignment(SimpleNamespace(state_dir=tmp_path / "state"), app, sync, lambda: "new")
+    state = tmp_path / "state"
+    registry = ApplicationRegistryProjection(state)
+    refresh = partial(registry.refresh_development_manifest, parser=compositions._parse_project,
+                      schema_bytes=compositions._schema_path().read_bytes())
+    refresh(workspace / prefix / "project.yaml")
+    service = source_alignment.SourceAlignment(SimpleNamespace(state_dir=state), app, sync, lambda: "new",
+                                                refresh_catalog=refresh)
     return service, workspace / prefix, saved
 
 
@@ -149,6 +164,28 @@ def test_alignment_recovers_mid_write_and_keeps_unreleased_work(tmp_path, monkey
     assert result["source_commit"] == "commit" and "1.0.1" in (files / "project.yaml").read_text()
     assert result["result_digest"] == saved[0].digest and (files / "local").read_bytes() == b"unreleased"
     assert service.apply("new", plan["plan_digest"]) == result and len(saved) == 1
+
+
+def test_catalog_recovers_after_file_alignment_before_forge_checkpoint(tmp_path, monkeypatch):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    service, files, saved = make_source(tmp_path, monkeypatch)
+    catalog = ApplicationRegistryProjection(service.store.state_dir)
+    plan = service.plan("new")
+    refresh = service.refresh_catalog
+
+    def interrupted(path):
+        raise OSError("catalog interrupted")
+
+    monkeypatch.setattr(service, "refresh_catalog", interrupted)
+    with pytest.raises(OSError, match="catalog interrupted"):
+        service.apply("new", plan["plan_digest"])
+    assert not saved and "1.0.1" in (files / "project.yaml").read_text()
+    assert catalog.get_development_project("project1")["version"] == "1.0.0"
+    monkeypatch.setattr(service, "refresh_catalog", refresh)
+    receipt = service.apply("new", plan["plan_digest"])
+    assert catalog.list_development_projects()[0]["version"] == receipt["version"] == "1.0.1"
+    assert service.apply("new", plan["plan_digest"]) == receipt and len(saved) == 1
 
 
 def test_conflicting_changes_or_stale_preconditions_never_overwrite_dev(tmp_path, monkeypatch):
