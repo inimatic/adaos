@@ -58,6 +58,8 @@ def _publication_task(operation, candidate_version):
             else "failed" if i == index and task["status"] == "failed" else "pending"} for i, name in enumerate(_STAGES)]
     if stage == "testing" and operation.get("test_suite"):
         task["test_suite"] = operation["test_suite"]
+    if operation.get("test_recheck_pending"):
+        task["message"] = "The test environment changed. A fresh test run for this Beta is queued."
     return task
 
 

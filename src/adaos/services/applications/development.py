@@ -8,10 +8,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from adaos.domain.application import utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .publication_attempts import PublicationReviewRequired, reviewed_publication, observed_recovered_adoption
+
+
+def utc_now() -> str:
+    # Admissions in the same second must keep their order. Operation IDs are
+    # intent hashes and cannot distinguish an earlier request from a later one.
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 # These bounded adapters reconcile exact remote receipts before resuming their
@@ -161,9 +166,15 @@ class ApplicationDevelopmentCoordinator:
         it stale immediately. Recovery always reads the original journal.
         """
         parent = self.root_path / "operations"
-        return [self._summary(path) for path in parent.glob("*.json")]
+        try:
+            entries = os.scandir(parent)
+        except FileNotFoundError:
+            return []
+        with entries:
+            return [self._summary(Path(entry.path), entry.stat()) for entry in entries
+                    if entry.name.endswith(".json") and entry.is_file()]
 
-    def _summary(self, path: Path) -> dict[str, Any]:
+    def _summary(self, path: Path, observed_stat: os.stat_result | None = None) -> dict[str, Any]:
         from .read_cache import stat_bound_projection
 
         def project():
@@ -174,7 +185,8 @@ class ApplicationDevelopmentCoordinator:
             summary["intent"] = {"source_webspace_id": (operation.get("intent") or {}).get("source_webspace_id")}
             return summary
 
-        return stat_bound_projection(path, self.root_path / "summary-cache" / path.name, project)
+        return stat_bound_projection(path, self.root_path / "summary-cache" / path.name, project,
+                                     observed_stat=observed_stat)
 
     def queued_publications(self) -> list[dict[str, Any]]:
         """Rediscover writes from every producer, including operations retained across restart."""
@@ -464,6 +476,17 @@ class ApplicationDevelopmentCoordinator:
                 )
             if queued_only and (not operation.get("queued_for_core") or operation["status"] not in {"planned", "applying"}):
                 return operation
+            if operation.get("test_recheck_pending"):
+                newer = any(row["application_id"] == operation["application_id"] and row["action"] == operation["action"]
+                            and row["operation_id"] != operation_id and row["created_at"] >= operation["created_at"]
+                            for row in self.summaries())
+                operation.pop("test_recheck_pending")
+                if newer:
+                    operation.update(status="failed", recovery_reason="PublicationSuperseded", result={
+                        "ok": False, "status": "superseded", "error": {"code": "PublicationSuperseded"}},
+                        revision=operation["revision"] + 1, updated_at=utc_now())
+                    self._persist(self._path(operation_id), operation)
+                    return operation
             if operation["status"] not in {"applying", "unknown"} and not (
                     operation.get("queued_for_core") and operation["status"] == "planned"):
                 return operation
@@ -523,6 +546,16 @@ class ApplicationDevelopmentCoordinator:
                 or operation["action"] == "publish_to_registry" and operation.get("stage") == "testing") else None
             with mutation_lock(self.lock_path, timeout_s=30.0):
                 current = self.get(operation_id)
+                if (rejection and rejection["error"]["code"] == "CandidateTestEnvironmentChanged"
+                        and current.get("action") == "publish_prerelease" and current.get("queued_for_core")
+                        and current.get("effects_started") is False and current.get("stage") == "testing"
+                        and not current.get("test_recheck_count")):
+                    current.pop("test_suite", None)
+                    current.update(status="planned", stage="queued", result={}, recovery_reason="CandidateTestEnvironmentChanged",
+                                   test_recheck_pending=True, test_recheck_count=1,
+                                   revision=current["revision"] + 1, updated_at=utc_now())
+                    self._persist(self._path(operation_id), current)
+                    return current
                 current.update(
                     status="failed" if rejection else "unknown",
                     recovery_reason=rejection['error']['code'] if rejection else f"recovery_outcome_unknown:{type(exc).__name__}:{exc}"[:1000],

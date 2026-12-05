@@ -74,6 +74,59 @@ def test_subscription_recovers_snapshot_and_only_pushes_changed_facts(tmp_path, 
         subscription(event)
 
 
+@pytest.mark.parametrize("second_change", [False, True])
+def test_beta_repeats_environment_invalidated_tests_once_before_effects(tmp_path, monkeypatch, second_change):
+    from adaos.sdk.builder import applications
+    c = ApplicationDevelopmentCoordinator(tmp_path)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    operation = c.execute("publish_prerelease", "example", actor_ref="user:owner", subnet_ref="subnet:owner",
+        capability="applications.publish", expected_revision=2, idempotency_key="beta", intent={"candidate_id": "exact"},
+        queue=True, callback=lambda: pytest.fail("ran in request"))
+    calls = []
+
+    def replay(row):
+        calls.append((row["operation_id"], row["intent"]["candidate_id"]))
+        publication_stage("testing")
+        if len(calls) == 1 or second_change:
+            raise PublicationPreconditionFailed("CandidateTestEnvironmentChanged")
+        publication_stage("publishing")
+        return {"ok": True}
+
+    monkeypatch.setattr(applications, "_replay_development_operation", replay)
+    reconcile_queued_publication(owner, c)
+    identity = operation["operation_id"]
+    queued = c.get(identity)
+    assert queued["status"] == "planned" and queued["test_recheck_pending"] and not queued["effects_started"]
+    assert operation_activity._publication_task(queued, "1.0")["status"] == "queued"
+    reconcile_queued_publication(owner, c)
+    reconcile_queued_publication(owner, c)
+    assert calls == [(identity, "exact"), (identity, "exact")]
+    assert c.get(identity)["status"] == ("failed" if second_change else "succeeded")
+
+
+def test_newer_beta_supersedes_recheck_and_effects_are_never_replayed(tmp_path):
+    c = ApplicationDevelopmentCoordinator(tmp_path)
+    auth = dict(actor_ref="user:owner", subnet_ref="subnet:owner")
+    def create(key):
+        return c.execute("publish_prerelease", "example", **auth, capability="applications.publish",
+                         expected_revision=2, idempotency_key=key, intent={"candidate_id": key}, queue=True,
+                         callback=lambda: pytest.fail("ran in request"))["operation_id"]
+    def reject(stage):
+        publication_stage(stage)
+        raise PublicationPreconditionFailed("CandidateTestEnvironmentChanged")
+
+    older = create("older")
+    recovery = dict(**auth, capability="applications.recover", queued_only=True)
+    assert c.recover(older, **recovery, callback=lambda _: reject("testing"))["test_recheck_pending"]
+    newer = create("newer")
+    previous = c.recover(older, **recovery, callback=lambda _: pytest.fail("replayed superseded candidate"))
+    assert previous["recovery_reason"] == "PublicationSuperseded"
+    with pytest.raises(PublicationPreconditionFailed):
+        c.recover(newer, **recovery, callback=lambda _: reject("publishing"))
+    assert c.get(newer)["status"] == "unknown"
+    assert c.get(newer)["effects_started"] and c.queued_publications() == []
+
+
 def test_queue_observes_other_process_writes_and_never_replays_a_stale_unknown(tmp_path, monkeypatch):
     reader = ApplicationDevelopmentCoordinator(tmp_path)
     writer = ApplicationDevelopmentCoordinator(tmp_path)
