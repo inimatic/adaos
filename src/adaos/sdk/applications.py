@@ -2267,26 +2267,32 @@ def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_
     from adaos.services.applications.dashboard import project_application_dashboard
 
     local_subnet = _local_subnet_ref() if (model.get("application") or {}).get("publisher_ref") else ""
-    public_stable = (_publisher_stable_release(token)
-                     if (model.get("application") or {}).get("publisher_ref") == local_subnet else None)
+    public_channels = None
+    if local_subnet and (model.get("application") or {}).get("publisher_ref") == local_subnet:
+        project_id = model["application"].get("legacy_project_id") or _service().store.get_application(token).legacy_project_id
+        public_channels = _publisher_channels(project_id)
     model["dashboard"] = project_application_dashboard(
-        model, local_subnet_ref=local_subnet, public_stable=public_stable)
+        model, local_subnet_ref=local_subnet, public_channels=public_channels)
     return model
 
 
-def _publisher_stable_release(application_id: str) -> dict | None:
-    store = _service().store
-    published = []
-    for digest in store.list_release_digests(application_id):
-        receipt = _stable_source_projection_receipt(application_id, digest) or {}
-        catalog = receipt.get("application_catalog_publication") or {}
-        if (catalog.get("application_id") == application_id
-                and catalog.get("release_digest") == digest):
-            published.append((str(receipt.get("published_at") or ""), digest))
-    if not published:
-        return None
-    timestamp, digest = max(published)
-    return {**store.get_release(application_id, digest).to_dict(), "published_at": timestamp or None}
+def _publisher_registry():
+    from adaos.services.root.service import RootDeveloperService
+
+    ctx = require_ctx("sdk.applications")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return RootDeveloperService(ctx=owner).artifact_release_repository(role="hub")
+
+
+def _publisher_channels(project_id, *, reuse_recent=True):
+    from adaos.services.applications.public_editions import observe_public_channels
+
+    try:
+        registry = _publisher_registry()
+    except (OSError, RuntimeError, ValueError):
+        return {key: {"state": "unavailable"} for key in ("stable", "prerelease")}
+    return observe_public_channels(project_id, registry, scope=(_service().store.state_dir, _local_subnet_ref()),
+                                   reuse_recent=reuse_recent)
 
 
 def _publisher_application(application_id: str):
@@ -2306,7 +2312,7 @@ def get_edition_facts(application_id: str, *, webspace_id: str = "desktop", hist
 
     store, app = _publisher_application(application_id)
     lifecycle = get_lifecycle(app.application_id, webspace_id=webspace_id)
-    positions = _publisher_edition_positions(app.application_id, lifecycle)
+    positions = _publisher_edition_positions(app.application_id, lifecycle, require_public=True)
     return edition_facts(app.application_id, webspace_id, positions, lifecycle.get("runtime") or {},
                         basis=read_basis(store.state_dir, app), history_offset=history_offset,
                         history_limit=history_limit, expected_revision=expected_revision)
@@ -2335,9 +2341,9 @@ def apply_source_alignment(application_id: str, release_digest: str, plan_digest
     return _source_alignment(application_id).apply(release_digest, plan_digest)
 
 
-def _publisher_edition_positions(application_id: str, lifecycle: Mapping) -> dict:
+def _publisher_edition_positions(application_id: str, lifecycle: Mapping, *, require_public=False) -> dict:
     from adaos.services.applications.runtime_integrity import observe_development_alpha
-    from adaos.services.builder.edition_evidence import published_parent, release_source_position
+    from adaos.services.applications.edition_source import published_parent, release_source_position
     from adaos.services.builder.work_plans import BuilderWorkPlans
 
     ctx = require_ctx("sdk.applications")
@@ -2354,21 +2360,24 @@ def _publisher_edition_positions(application_id: str, lifecycle: Mapping) -> dic
     alpha = observe_development_alpha(owner, app.legacy_project_id)
     if alpha and alpha.get("status") == "mutable_source":
         positions["alpha"] = alpha.get("version")
-    stable = _publisher_stable_release(application_id)
+    observed = _publisher_channels(app.legacy_project_id, reuse_recent=not require_public)
+    if require_public and any(item["state"] == "unavailable" for item in observed.values()):
+        raise ValueError("Public release channels could not be verified. Reconnect to the registry and refresh editions")
+    stable = observed["stable"].get("release")
     if stable:
         digest = stable["release_digest"]
-        positions.update(stable=stable["project_release"]["version"], digest=digest,
-                         parent=published_parent(store, app, digest))
-        if stable.get("accepted_candidate_id"):
-            positions["stable_source"] = release_source_position(store, app, digest, stable["accepted_candidate_id"], changes)
-    channel = store.get_channels(application_id)["channels"].get("prerelease")
-    if channel and channel != positions.get("digest"):
+        positions.update(stable=stable["version"], digest=digest, parent=published_parent(store, app, digest),
+                         stable_source={"source_commit": stable["source_commit"]})
         try:
-            release = store.get_release(application_id, channel)
+            release = store.get_release(application_id, digest)
         except FileNotFoundError:
             pass
         else:
-            positions["public_beta"] = {"version": release.project_release.version, "release_digest": channel}
+            if release.accepted_candidate_id:
+                positions["stable_source"].update(release_source_position(store, app, digest, release.accepted_candidate_id, changes))
+    beta = observed["prerelease"].get("release")
+    if beta and beta["release_digest"] != positions.get("digest"):
+        positions["public_beta"] = beta
     private = list(lifecycle.get("retained_betas") or [])
     runtime = lifecycle.get("runtime") or {}
     candidate = lifecycle.get("candidate") or {}

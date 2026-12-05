@@ -179,7 +179,7 @@ def _compact_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _jsonify_result(value: Any) -> Any:
-    """Serialize a successful tool result without erasing empty collections."""
+    """Keep JSON result values, including explicit nulls and their positions in lists."""
 
     if isinstance(value, Enum):
         return value.value
@@ -190,13 +190,9 @@ def _jsonify_result(value: Any) -> Any:
             if (raw := getattr(value, item.name)) is not None
         }
     if isinstance(value, Mapping):
-        return {
-            str(key): _jsonify_result(item)
-            for key, item in value.items()
-            if item is not None
-        }
+        return {str(key): _jsonify_result(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
-        return [item for item in (_jsonify_result(sub_item) for sub_item in value) if item is not None]
+        return [_jsonify_result(item) for item in value]
     return value
 
 

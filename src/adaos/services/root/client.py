@@ -1584,6 +1584,7 @@ class RootHttpClient:
         project_id: str,
         channel: str = "stable",
         source_branch: str = "main",
+        timeout: float = 120.0,
         verify: str | bool | ssl.SSLContext = None,
         cert: tuple[str, str] | None = None,
     ) -> dict:
@@ -1596,7 +1597,7 @@ class RootHttpClient:
                 **({"params": {"source_branch": source_branch}} if source_branch != "main" else {}),
                 verify=(self.verify if verify is None else verify),
                 cert=(self.cert if cert is None else cert),
-                timeout=120.0,
+                timeout=timeout,
             )
         )
 

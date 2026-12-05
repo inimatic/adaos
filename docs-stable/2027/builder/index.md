@@ -17,6 +17,9 @@ A publisher can read `adaos.sdk.applications.get_edition_facts(application_id, w
 The versioned result identifies the editable Alpha, the selected runtime in that desktop,
 the public Beta and Stable, and the admitted private candidate on each work track.
 History pages use the revision from the first page. A changed revision requires a fresh read.
+Public versions come from the distributor's current channel pointers. Refresh the editions
+after reconnecting if the registry is unavailable. The Applications dashboard keeps local
+editions visible and marks publication actions that need a verified public channel.
 Compare release digests when versions match. The application package owns the labels, layout,
 navigation and translation of these facts.
 

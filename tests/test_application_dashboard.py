@@ -85,6 +85,22 @@ def test_dashboard_publication_takes_precedence_without_using_builder_history():
     assert "0.1.65" not in str(value) and "0.1.38" not in str(value)
 
 
+@pytest.mark.parametrize("state", ["absent", "unavailable", "published"])
+def test_publisher_dashboard_uses_distributor_channels_even_with_older_local_receipts(state):
+    observed = {"stable": {"state": state}, "prerelease": {"state": "absent"}}
+    if state == "published":
+        observed["stable"]["release"] = release("0.1.53", "distributed")
+    result = project_application_dashboard(dashboard_model(), local_subnet_ref="subnet:owner", public_channels=observed)
+    positions = {p["id"]: p for p in result["positions"]}
+    assert "public_beta" not in positions
+    assert result["public_channel_status"]["stable"] == state
+    assert ("public_stable" in positions) == (state == "published")
+    if state == "published":
+        assert positions["public_stable"]["release_digest"] == "distributed"
+    else:
+        assert not positions["private_beta"]["actions"]["publish_beta"]["eligible"]
+
+
 @pytest.mark.parametrize(("stage", "task_status"), [("applying", "running"), ("recovery_required", "unknown")])
 def test_dashboard_uses_the_active_transition_instead_of_an_unrelated_publication(stage, task_status):
     model = dashboard_model()
