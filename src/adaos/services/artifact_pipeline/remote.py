@@ -289,10 +289,11 @@ class RemoteReleaseRepository:
             raise ValueError("artifact registry channel points at a different release")
         return result
 
-    def get_channel(self, project_id: str, channel: str = "stable") -> ChannelPointer:
+    def get_channel(self, project_id: str, channel: str = "stable", *, timeout: float | None = None) -> ChannelPointer:
         response = self.client.get_artifact_channel(
             project_id=project_id,
             channel=channel,
+            **({"timeout": timeout} if timeout is not None else {}),
             **self._source(),
             **self._transport(),
         )

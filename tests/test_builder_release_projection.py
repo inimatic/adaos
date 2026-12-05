@@ -5,7 +5,7 @@ from adaos.sdk.builder._legacy_edition_tree import project_release_lineage
 
 
 def test_maintenance_source_position_requires_the_approved_stable_source_and_unambiguous_change(tmp_path, monkeypatch):
-    from adaos.services.builder import edition_evidence
+    from adaos.services.applications import edition_source as edition_evidence
 
     parent = SimpleNamespace(to_dict=lambda: {"revision": "stable-commit"})
     source = SimpleNamespace(revision="patch-commit")

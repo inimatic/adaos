@@ -34,7 +34,8 @@ def _runtime_issues(components):
 
 
 def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref: str,
-                                  public_stable: Mapping[str, Any] | None = None) -> dict:
+                                  public_stable: Mapping[str, Any] | None = None,
+                                  public_channels: Mapping[str, Any] | None = None) -> dict:
     application = model.get("application") or {}
     lifecycle = model.get("lifecycle") or {}
     runtime = lifecycle.get("runtime") or {}
@@ -160,16 +161,24 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
 
     receipt = local.get("source_registry") or {}
     catalog_receipt = receipt.get("application_catalog_publication") or {}
-    if public_stable is None:
+    stable_known = beta_known = True
+    if public_channels is not None:
+        stable_known = public_channels["stable"]["state"] != "unavailable"
+        beta_known = public_channels["prerelease"]["state"] != "unavailable"
+        public_stable = public_channels["stable"].get("release")
+        prerelease = public_channels["prerelease"].get("release") or {}
+        prerelease_digest = prerelease.get("release_digest")
+    else:
+        prerelease = find(prerelease_digest)
+    if public_channels is None and public_stable is None:
         if not publisher and application.get("visibility") == "public":
             public_stable = stable
         elif (receipt.get("status") == "published" and receipt.get("release_digest") == stable_digest
               and catalog_receipt.get("release_digest") == stable_digest):
             public_stable = stable
-    prerelease = find(prerelease_digest)
     # Local acceptance and public distribution are independent. An exact public
     # prerelease may coexist with the previously published Public Stable.
-    if public_stable and prerelease and prerelease_digest != public_stable.get("release_digest"):
+    if prerelease and (public_channels is not None or public_stable) and prerelease_digest != (public_stable or {}).get("release_digest"):
         append("public_beta", "public", "beta", prerelease,
                available_at=prerelease.get("published_at"), source="prerelease")
     # Removing/advancing a registry channel does not uninstall its previously
@@ -221,6 +230,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
         if row["id"] == "private_beta":
             publication_reason = (
                 "RuntimeOperationPending" if busy else
+                "PublicChannelUnavailable" if not stable_known or not beta_known else
                 "PublicStableRequired" if not public_stable else
                 "PublicVisibilityRequired" if application.get("visibility") != "public" else
                 "BetaUnavailable" if row.get("availability") != "ready" else
@@ -229,7 +239,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 str((candidate.get("publication_blocker") or {}).get("error")) if candidate.get("publication_blocker") else
                 "AlreadyPublicBeta" if digest == prerelease_digest else None)
             row["publication_reason"] = publication_reason
-            row["actions"]["publish_beta"] = action(bool(public_stable) and application.get("visibility") == "public"
+            row["actions"]["publish_beta"] = action(beta_known and bool(public_stable) and application.get("visibility") == "public"
                 and row.get("availability") == "ready" and candidate.get("accepted")
                 and candidate.get("candidate_id") == row.get("candidate_id")
                 and not candidate.get("publication_blocker") and digest != prerelease_digest,
@@ -238,9 +248,10 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                     "expected_prerelease_digest": prerelease_digest})
         if row["id"] == "private_stable":
             row["publication_reason"] = ("RuntimeOperationPending" if busy else
+                "PublicChannelUnavailable" if not stable_known else
                 str((exact_stable.get("publication_blocker") or {}).get("error")) if exact_stable.get("publication_blocker") else
                 "ExactStableCandidateRequired" if not publishable else None)
-            row["actions"]["publish_initial_stable"] = action(publishable and digest != (public_stable or {}).get("release_digest"),
+            row["actions"]["publish_initial_stable"] = action(stable_known and publishable and digest != (public_stable or {}).get("release_digest"),
                 capability="applications.publish", reason=row["publication_reason"] or "ExactPrivateStablePublicationRequired",
                 tool="applications.development.publish_to_registry", arguments={"release_digest": digest})
         if row["scope"] == "public":
@@ -267,8 +278,8 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 reason="InstalledPrereleaseNoLongerOffered" if row.get("distribution_status") == "installed_only" else "ExactReviewedOperationRequired",
                 capability="applications.read", tool="applications.list_releases")
             if row["stage"] == "beta" and publisher:
-                row["actions"]["promote_public_stable"] = action(publishable and digest == stable_digest,
-                    capability="applications.publish", reason="ExactAcceptedPublicationDigestRequired",
+                row["actions"]["promote_public_stable"] = action(stable_known and publishable and digest == stable_digest,
+                    capability="applications.publish", reason="ExactAcceptedPublicationDigestRequired" if stable_known else "PublicChannelUnavailable",
                     tool="applications.development.publish_to_registry", arguments={"release_digest": digest})
 
     # Prefer public availability for a shared artifact. A selected local Trial
@@ -372,5 +383,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             "operation": {**progress, "source_version": transition.get("source_version") or runtime.get("version"),
                           "stable_version": stable.get("version")} if progress else None,
             "read_only": True}
+    if public_channels is not None:
+        result["public_channel_status"] = {name: observation["state"] for name, observation in public_channels.items()}
     result["revision"] = canonical_payload_digest({key: value for key, value in result.items() if key != "observed_at"})
     return result
