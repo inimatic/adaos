@@ -74,17 +74,25 @@ async function scenario(id){
  },{webspace,id})
  if(!accepted)report.navigationRejections.push({scenario:id,state:await inspect()})
  await ready(id)
- report.steps.push({action:'scenario',scenario:id,durationMs:Date.now()-started,state:await inspect()})
- console.log(JSON.stringify({phase:'scenario',id,accepted,durationMs:Date.now()-started}))
+ const projectionMs=Date.now()-started
+ if(id==='builder')await projectSelector().waitFor({state:'visible',timeout:30000})
+ const durationMs=Date.now()-started
+ report.steps.push({action:'scenario',scenario:id,projectionMs,durationMs,state:await inspect()})
+ console.log(JSON.stringify({phase:'scenario',id,accepted,projectionMs,durationMs}))
+}
+function projectSelector(){
+ return page.locator('[data-webui-widget-id="design-workbench-header"]:visible [data-command-id="applications"]:visible').first()
 }
 async function picker(){
  const started=Date.now()
- assert.equal(await page.evaluate(()=>window.ng.getComponent(document.querySelector('ada-desktop')).pageActions.handle(
-  {type:'openModal',params:{modalId:'project-picker'}})),true)
- const table=page.locator('[data-webui-widget-id$="project-picker-table"]')
+ await projectSelector().click()
+ const table=page.locator('[data-webui-widget-id$="project-picker-table"]:visible').last()
+ await table.waitFor({state:'visible',timeout:30000})
+ const shellMs=Date.now()-started
  await table.locator('tr[data-record-id]').first().waitFor({state:'visible',timeout:30000})
- report.steps.push({action:'project-picker',durationMs:Date.now()-started,rows:await table.locator('tr[data-record-id]').count()})
- console.log(JSON.stringify({phase:'picker',durationMs:Date.now()-started}))
+ const durationMs=Date.now()-started
+ report.steps.push({action:'project-picker',shellMs,durationMs,rows:await table.locator('tr[data-record-id]').count()})
+ console.log(JSON.stringify({phase:'picker',shellMs,durationMs}))
  await page.keyboard.press('Escape')
 }
 async function home(entryMode, source='shell'){
