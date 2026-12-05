@@ -192,7 +192,7 @@ def _release_observation(ctx, release, *, root: Path, runtime_root_ref: str, dee
             "evidence_scope": "package_identity_and_packaged_files" if deep else "slot_package_identity"}
 
 
-def _alpha_observation(ctx: Any, project_id: str, *, deep: bool) -> dict[str, Any] | None:
+def observe_development_alpha(ctx: Any, project_id: str, *, deep: bool = False) -> dict[str, Any] | None:
     import yaml
 
     dev_method = getattr(ctx.paths, "dev_dir", None)
@@ -286,7 +286,7 @@ def observe_application_revisions(ctx: Any, application_id: str, *, webspace_id:
             row["reason"] = "TrialExpired"
         row["admission_status"] = activation.get("status")
         beta.append(row)
-    alpha = _alpha_observation(ctx, app.legacy_project_id, deep=deep)
+    alpha = observe_development_alpha(ctx, app.legacy_project_id, deep=deep)
     if selected and selected.source == "local_trial":
         active = next((row for row in beta if row["runtime_root_ref"] == selected.runtime_root_ref
                        and row["release_digest"] == selected.release_digest), None)

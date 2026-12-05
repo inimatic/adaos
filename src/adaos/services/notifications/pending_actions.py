@@ -14,6 +14,7 @@ from adaos.services.notifications.policy import effective_choice
 from adaos.services.notifications.runtime import NotificationService
 from adaos.services.notifications.source_controls import rule_view, set_rule
 from adaos.services.trial_permission_notifications import APPLICATION, CATEGORY, notice_authority, notice_content
+from adaos.services import core_capability_notifications as core_notice
 
 
 _RECORD_LIMIT = 100
@@ -43,8 +44,8 @@ class PendingActionChannels:
                     WHERE json_extract(a.value, '$.kind')='interaction' AND json_extract(a.value, '$.target')=?))"""
             params.extend((action_id, action_id))
         else:
-            filters = "n.application_id=? AND n.category_id=? AND n.source_id=?"
-            params.extend((APPLICATION, CATEGORY, action_id))
+            filters = "n.application_id=? AND n.category_id IN (?,?) AND n.source_id=?"
+            params.extend((APPLICATION, CATEGORY, core_notice.CATEGORY, action_id))
         rows = con.execute(
             """SELECT n.* FROM notification_records n
             WHERE n.principal_ref=? AND n.subnet_ref=? AND n.expires_at>? AND """ + filters
@@ -167,7 +168,7 @@ class PendingActionChannels:
     def _available(self, con, record, action_id):
         if record["source_state"] != "active" or decision_refs(record) != (action_id,):
             return False
-        if notice_authority(record):
+        if notice_authority(record) or core_notice.notice_authority(record):
             return live_application_authority(record, self.service.ctx)
         return (bool(record["text"]) and decision_generation(con, record, action_id, now=self.service.clock()) is not None
                 and live_application_authority(record, self.service.ctx))
@@ -258,8 +259,9 @@ class PendingActionChannels:
             prefs = self.service.preferences.read(self.principal, self.subnet, connection=con)
             if not self._already_sent(self._outputs(con, [record]), record, endpoint, prefs["revision"]):
                 trial = notice_authority(record)
-                generation = None if trial else decision_generation(con, record, action_id, now=self.service.clock())
-                if not trial and generation is None:
+                legacy = trial or core_notice.notice_authority(record)
+                generation = None if legacy else decision_generation(con, record, action_id, now=self.service.clock())
+                if not legacy and generation is None:
                     raise NotificationConflict("pending action no longer waits for an answer")
                 labels = None
                 if trial:

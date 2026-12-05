@@ -220,6 +220,9 @@ class NotificationService:
                 "decision_refs": [action["target"] for action in actions if action["kind"] == "interaction"],
                 "producer_binding": asdict(binding), "admitted_endpoint_ids": [], "admission_muted": False,
             }
+            from adaos.services.core_capability_notifications import notice_authority as core_authority
+            if source := core_authority(record):
+                record["decision_refs"] = [source["action_id"]]
             if old and not category["material_updates"]:
                 # Progress advances its content while keeping a read/archived choice.
                 if old["read_revision"] >= old["content_revision"]:
@@ -321,12 +324,14 @@ class NotificationService:
             raise NotificationError("notification page limit must be 1..100")
         from adaos.services.notifications.actions import decision_generation, decision_refs
         from adaos.services.trial_permission_notifications import APPLICATION, CATEGORY, ORIGIN, notice_authority, notice_is_current
+        from adaos.services import core_capability_notifications as core_notice
 
-        trial = """COALESCE((application_id=? AND category_id=?
+        trial = """COALESCE((application_id=?
             AND json_extract(record_json,'$.author_ref')='core:pending-actions'
             AND json_extract(record_json,'$.producer_binding.principal_ref')=principal_ref
-            AND json_extract(record_json,'$.producer_binding.authority.origin')=?),0)"""
-        trial_args = (APPLICATION, CATEGORY, ORIGIN)
+            AND ((category_id=? AND json_extract(record_json,'$.producer_binding.authority.origin')=?)
+              OR (category_id=? AND json_extract(record_json,'$.producer_binding.authority.origin')=?))),0)"""
+        trial_args = (APPLICATION, CATEGORY, ORIGIN, core_notice.CATEGORY, core_notice.ORIGIN)
         references = """SELECT value FROM json_each(notification_records.record_json,'$.decision_refs')
             UNION SELECT json_extract(value,'$.target')
             FROM json_each(notification_records.record_json,'$.actions')
@@ -383,7 +388,8 @@ class NotificationService:
                     continue
                 refs = decision_refs(record)
                 if view == "needs_action":
-                    current = (notice_is_current(record, self.ctx) if notice_authority(record)
+                    current = (core_notice.notice_is_current(record, self.ctx) if core_notice.notice_authority(record)
+                               else notice_is_current(record, self.ctx) if notice_authority(record)
                                else any(decision_generation(con, record, ref, now=now) is not None for ref in refs))
                     if not current:
                         continue

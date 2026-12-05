@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 
-def project_release_lineage(nodes, *, lifecycle, workflow):
+def project_release_lineage(nodes, *, lifecycle, workflow, positions=None):
     rows = deepcopy(nodes)
     runtime = lifecycle.get('runtime') or {}
     candidate = lifecycle.get('candidate') or {}
@@ -45,6 +45,91 @@ def project_release_lineage(nodes, *, lifecycle, workflow):
             visit(child, dev_version)
     for row in rows:
         visit(row, row.get('version'))
-        if selected:
+        if selected and not positions:
             row['subtitle'] = f"Installed: {stage} {runtime.get('version')}"
-    return rows
+    versions = positions or {}
+    if not versions:
+        return rows
+    development = _edition_group('development', 'Development', 'Разработка')
+    maintenance = _edition_group('maintenance', 'Stable maintenance', 'Поддержка Stable')
+    public = _edition_group('distribution', 'Public releases', 'Публичные релизы')
+    groups = {'development': development, 'maintenance': maintenance}
+    if versions.get('alpha'):
+        development['children'].append(_edition_row('alpha', f"Alpha {versions['alpha']}", 'Editable project version in DEV.',
+                                                    'Версия проекта в рабочей копии DEV.'))
+    historical = []
+    current_tracks = set()
+    for beta in versions.get('private_betas', []):
+        track = beta.get('track')
+        row = _edition_row('beta-' + beta['candidate_id'], f"Private Beta {beta['version']}",
+                           'Private test candidate.', 'Кандидат для закрытого тестирования.')
+        row.update(candidate_id=beta['candidate_id'], release_digest=beta['release_digest'])
+        if track not in groups:
+            en, ru = 'The original release did not record an approved track.', 'В исходном релизе линия разработки не указана.'
+        elif track == 'maintenance' and beta.get('base_release_digest') != versions.get('digest'):
+            en, ru = 'Based on a previous public Stable.', 'Основана на предыдущей версии Public Stable.'
+        elif track in current_tracks:
+            en, ru = 'A later candidate was admitted on this track.', 'На эту линию уже принят более новый кандидат.'
+        else:
+            if beta.get('availability') == 'unavailable':
+                en, ru = 'The local Beta runtime is unavailable.', 'Локальная среда этой Beta недоступна.'
+                row.update(subtitle=en, subtitle_i18n={'values': {'en': en, 'ru': ru}})
+            groups[track]['children'].append(row)
+            current_tracks.add(track)
+            continue
+        row.update(subtitle=en, subtitle_i18n={'values': {'en': en, 'ru': ru}})
+        historical.append(row)
+    if versions.get('stable'):
+        base = _edition_row('maintenance-base', f"Public Stable {versions['stable']}",
+                            'Base for critical fixes.', 'Исходная версия для критических исправлений.')
+        base['release_digest'] = versions['digest']
+        maintenance['children'].insert(0, base)
+        parent = versions.get('parent')
+        en = 'Published release.'
+        ru = 'Опубликованный релиз.'
+        if parent:
+            en = f"Published from release {parent['version']}. DEV keeps its own working version."
+            ru = f"Выпущена на основе релиза {parent['version']}. У рабочей копии DEV своя версия."
+            if parent.get('separate_change'):
+                en = f"Published from a separate Forge change based on release {parent['version']}. DEV keeps its own working version."
+                ru = f"Выпущена из отдельного изменения Forge на основе релиза {parent['version']}. У рабочей копии DEV своя версия."
+        row = _edition_row('public-stable', f"Public Stable {versions['stable']}", en, ru)
+        row['release_digest'] = versions['digest']
+        if parent:
+            row['parent_release_digest'] = parent['release_digest']
+        source = versions.get('stable_source') or {}
+        if source.get('source_commit'):
+            track = groups.get(source.get('track'))
+            child = _edition_row('source', f"Forge · {source['source_commit'][:10]}",
+                track['title'] if track else 'The original release did not record an approved track.',
+                track['title_i18n']['values']['ru'] if track else 'В исходном релизе линия разработки не указана.')
+            child.update(source_commit=source['source_commit'], change_ids=source['change_ids'])
+            row['children'].append(child)
+        public['children'].append(row)
+    if beta := versions.get('public_beta'):
+        row = _edition_row('public-beta', f"Public Beta {beta['version']}", 'Available for public testing.',
+                          'Доступна для открытого тестирования.')
+        row['release_digest'] = beta['release_digest']
+        public['children'].append(row)
+    for track, group in groups.items():
+        count = (versions.get('tracks', {}).get(track) or {}).get('draft_count', 0)
+        if count:
+            group['subtitle'] = f"Tickets in the next draft: {count}"
+            group['subtitle_i18n'] = {'values': {'en': group['subtitle'], 'ru': f'Задач в следующем черновике: {count}'}}
+    result = [development, maintenance, public]
+    if historical:
+        history = _edition_group('history', 'Private Beta history', 'История Private Beta')
+        history['children'] = historical
+        result.append(history)
+    return result + rows
+
+
+def _edition_row(identity, title, english, russian):
+    return {'id': f'edition-{identity}', 'kind': 'release_position', 'title': title,
+            'subtitle': english, 'subtitle_i18n': {'values': {'en': english, 'ru': russian}},
+            'children': []}
+
+
+def _edition_group(identity, english, russian):
+    return {'id': f'edition-{identity}', 'kind': 'release_track', 'title': english,
+            'title_i18n': {'values': {'en': english, 'ru': russian}}, 'children': []}

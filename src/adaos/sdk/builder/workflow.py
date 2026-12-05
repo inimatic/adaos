@@ -41,7 +41,11 @@ def project_release_lineage(nodes: list[dict[str, Any]], *, lifecycle: Mapping[s
                             workflow: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read-only edition labels and actions from exact runtime/workflow facts."""
     from adaos.services.builder.release_projection import project_release_lineage as project
-    return project(nodes, lifecycle=lifecycle, workflow=workflow)
+    from adaos.sdk.applications import _publisher_edition_positions
+
+    application_id = lifecycle.get("application_id")
+    positions = _publisher_edition_positions(application_id, lifecycle) if application_id else {}
+    return project(nodes, lifecycle=lifecycle, workflow=workflow, positions=positions)
 
 
 def get_lifecycle_state(object_type: str, object_id: str) -> dict[str, Any]:

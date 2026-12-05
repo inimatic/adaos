@@ -6744,19 +6744,41 @@ class DevelopmentTicketService:
             raise KeyError(ticket_id if not ticket else core_ticket_id)
         if _mapping(ticket.get("policy")).get("notify_core_available") is False:
             return {"ok": True, "published": False, "reason": "notification_disabled"}
+        from adaos.services import core_capability_notifications, pending_actions
+        from adaos.services.agent_context import get_ctx
+
+        dependency = _mapping(_mapping(ticket.get("metadata")).get("core_capability"))
+        if (ticket.get("status") != "ready_for_builder" or core_ticket.get("status") != "verified"
+                or dependency.get("stage") != "verified" or dependency.get("core_ticket_id") != core_ticket_id):
+            return {"ok": True, "published": False, "reason": "dependency_no_longer_current"}
+        verified_at = _text(dependency.get("updated_at"))
+        ctx = ctx or get_ctx()
         existing = [
             ref
             for ref in _sequence_of_mappings(ticket.get("pending_action_refs") or [])
             if ref.get("kind") == CORE_CAPABILITY_PENDING_ACTION_KIND
             and _text(ref.get("core_ticket_id")) == _text(core_ticket_id)
+            and (not ref.get("verified_at") or ref["verified_at"] == verified_at)
         ]
         if existing:
+            reference = existing[-1]
+            source_space = reference.get("webspace_id") or webspace_id or _mapping(ticket.get("owner_scope")).get("webspace_id") or "desktop"
+            action = pending_actions.list_pending_actions(webspace_id=source_space)["by_id"].get(reference["id"])
+            if action:
+                core_capability_notifications.publish_notice(ctx, ticket, action)
             return {"ok": True, "published": False, "reason": "pending_action_already_linked", "pending_action": existing[-1]}
-        from adaos.services import pending_actions
 
+        identity = hashlib.sha256(f"{ticket_id}|{core_ticket_id}|{verified_at}".encode()).hexdigest()[:32]
+        choices = [{"id": "open_builder", "label": "Open Builder", "terminal": False},
+                   {"id": "acknowledge", "label": "Done", "terminal": True},
+                   {"id": "postpone", "label": "Later", "terminal": True}]
+        resume = self._core_repair_continuation(ticket)
+        if resume:
+            choices.append({"id": "start_autonomous_repair", "label": "Resume in Builder", "terminal": True})
         action = pending_actions.publish_pending_action(
             ctx=ctx,
             webspace_id=webspace_id,
+            action_id=f"pa.core.{identity}", retain_existing=True,
             kind=CORE_CAPABILITY_PENDING_ACTION_KIND,
             title="Core capability is available",
             summary=f"{ticket['summary']} - the blocking AdaOS capability is now verified.",
@@ -6767,11 +6789,7 @@ class DevelopmentTicketService:
                 "core_ticket_id": core_ticket_id,
                 "target_scope": ticket.get("target_scope") or {},
             },
-            allowed_actions=[
-                {"id": "postpone", "label": "Later", "terminal": True},
-                {"id": "open_builder", "label": "Open Builder", "terminal": True},
-                {"id": "start_autonomous_repair", "label": "Resume autonomously", "terminal": True},
-            ],
+            allowed_actions=choices,
             response_topic=CORE_CAPABILITY_RESPONSE_TOPIC,
             metadata={
                 "schema": "adaos.dev_ticket.core_capability.pending_action_metadata.v1",
@@ -6787,6 +6805,9 @@ class DevelopmentTicketService:
             "core_ticket_id": core_ticket_id,
             "status": action.get("status"),
             "created_at": action.get("created_at"),
+            "webspace_id": action["webspace_id"],
+            "verified_at": verified_at,
+            "continuation": resume,
         }
         updated = self._update_ticket(
             ticket["ticket_id"],
@@ -6797,7 +6818,52 @@ class DevelopmentTicketService:
                 "core_ticket_id": core_ticket_id,
             },
         )
-        return {"ok": True, "published": True, "pending_action": action, "ticket": updated}
+        notice = core_capability_notifications.publish_notice(ctx, updated, action)
+        return {"ok": True, "published": True, "pending_action": action, "ticket": updated, "notification": notice}
+
+    @staticmethod
+    def _core_repair_continuation(ticket):
+        if not ticket.get("builder_refs"):
+            return None
+        from adaos.services.builder.automation import BuilderAutomationService
+        try:
+            target = _automation_target_from_ticket(ticket)
+            session = BuilderAutomationService.from_context().get_session(target["object_type"], target["object_id"]) or {}
+        except (ValueError, FileNotFoundError):
+            return None
+        links = _mapping(session.get("links"))
+        task_id = session.get("current_task_id") or session.get("task_id")
+        if session.get("status") != "waiting_for_core" or not task_id:
+            return None
+        if (links.get("development_ticket_id") == ticket["ticket_id"]
+                or ticket["ticket_id"] in (links.get("development_ticket_ids") or [])):
+            return {"task_id": task_id, "package_id": links.get("builder_package_id")}
+        return None
+
+    def handle_core_capability_response(self, ticket_id, core_ticket_id, action_id, choice, responder):
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.trial_permission_actions import owner_ref
+
+        ticket = self.get_ticket(ticket_id)
+        ref = next((r for r in (ticket or {}).get("pending_action_refs", []) if r.get("id") == action_id
+                    and r.get("kind") == CORE_CAPABILITY_PENDING_ACTION_KIND and r.get("core_ticket_id") == core_ticket_id), None)
+        if not ref or choice in {"open_builder", "acknowledge"}:
+            return
+        if responder.get("verified") is not True or responder.get("actor") != owner_ref(get_ctx()):
+            raise PermissionError("Core dependency response requires its authenticated owner")
+        dependency = (ticket.get("metadata") or {}).get("core_capability") or {}
+        if (ticket["status"] != "ready_for_builder" or dependency.get("core_ticket_id") != core_ticket_id
+                or dependency.get("stage") != "verified" or ref.get("verified_at", dependency.get("updated_at")) != dependency.get("updated_at")):
+            return
+        if choice == "postpone":
+            return self.defer_ticket(ticket_id, actor=responder["actor"], reason="core_dependency_postponed")
+        if choice == "start_autonomous_repair":
+            continuation = ref.get("continuation")
+            if not continuation or self._core_repair_continuation(ticket) != continuation:
+                return
+            if continuation.get("package_id"):
+                return self.start_autonomous_package(continuation["package_id"], actor=responder["actor"], webspace_id=ref["webspace_id"])
+            return self.start_autonomous_repair(ticket_id, actor=responder["actor"], webspace_id=ref["webspace_id"])
 
     def record_sdk_understanding_signal(
         self,
@@ -9167,6 +9233,16 @@ class DevelopmentTicketService:
             except (KeyError, OSError, RuntimeError, ValueError):
                 logging.getLogger(__name__).warning("Trial permission request could not be restored: %s", ticket_id, exc_info=True)
 
+    def restore_ticket_pending_actions(self) -> None:
+        self.restore_publication_permission_projections()
+        for ticket in self.list_tickets(status="ready_for_builder"):
+            dependency = (ticket.get("metadata") or {}).get("core_capability") or {}
+            if dependency.get("stage") == "verified" and dependency.get("core_ticket_id"):
+                try:
+                    self.publish_core_capability_pending_action(ticket["ticket_id"], core_ticket_id=dependency["core_ticket_id"])
+                except (KeyError, OSError, RuntimeError, ValueError):
+                    _log.warning("Core dependency notification could not be restored for %s", ticket["ticket_id"], exc_info=True)
+
     def handle_publication_permission_response(
         self,
         *,
@@ -10697,7 +10773,6 @@ class DevelopmentTicketService:
 
 
 @subscribe(COMPATIBILITY_RESPONSE_TOPIC)
-@subscribe(CORE_CAPABILITY_RESPONSE_TOPIC)
 async def _on_compatibility_pending_action_response(evt: Any) -> None:
     payload = _event_payload(evt)
     response = _mapping(payload.get("response"))
@@ -10717,6 +10792,16 @@ async def _on_compatibility_pending_action_response(evt: Any) -> None:
         )
     except Exception:
         _log.warning("failed to handle compatibility ticket pending action response", exc_info=True)
+
+
+@subscribe(CORE_CAPABILITY_RESPONSE_TOPIC)
+async def _on_core_capability_response(evt: Any) -> None:
+    payload = _event_payload(evt)
+    domain = _mapping(payload.get("domain_ref"))
+    response = _mapping(payload.get("response"))
+    await asyncio.to_thread(DevelopmentTicketService().handle_core_capability_response,
+        domain.get("ticket_id"), domain.get("core_ticket_id"), payload.get("pending_action_id"),
+        payload.get("response_action_id") or response.get("response_action_id"), _mapping(response.get("responder")))
 
 
 @subscribe(BUILDER_CLARIFICATION_RESPONSE_TOPIC)

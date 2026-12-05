@@ -1873,18 +1873,13 @@ class BuilderWorkbenchService:
         if bool(selected_type) != bool(selected_id):
             raise ValueError("selected_object_type and selected_object_id must be provided together")
 
-        existing = self.get_workspace_binding(source_webspace_id)
-        binding = await self.ensure_dev_webspace(
-            source_webspace_id,
-            active_draft_id=(
-                active_draft_id
-                if active_draft_id is not None
-                else existing.get("active_draft_id")
-            ),
-            runtime_scenario_id=(
-                runtime_scenario_id or existing.get("runtime_scenario_id")
-            ),
-        )
+        binding = await asyncio.to_thread(self.get_workspace_binding, source_webspace_id)
+        if target_surface == "preview":
+            binding = await self.ensure_dev_webspace(
+                source_webspace_id,
+                active_draft_id=active_draft_id if active_draft_id is not None else binding.get("active_draft_id"),
+                runtime_scenario_id=runtime_scenario_id or binding.get("runtime_scenario_id"),
+            )
         source_id = self.resolve_source_webspace_id(
             binding.get("source_webspace_id") or source_webspace_id
         )
@@ -1894,7 +1889,8 @@ class BuilderWorkbenchService:
                     raise ValueError(str(evidence.get("detail") or evidence.get("error") or "Builder Preview unavailable"))
         ticket_token = str(ticket_id or "").strip()
         if ticket_token:
-            binding = self.select_development_ticket(
+            binding = await asyncio.to_thread(
+                self.select_development_ticket,
                 source_webspace_id=source_id,
                 ticket_id=ticket_token,
                 object_type=selected_type or None,
@@ -1902,7 +1898,8 @@ class BuilderWorkbenchService:
                 persist_projection=False,
             )
         elif selected_type and selected_id:
-            binding = self.set_selected_project(
+            binding = await asyncio.to_thread(
+                self.set_selected_project,
                 source_webspace_id=source_id,
                 object_type=selected_type,
                 object_id=selected_id,

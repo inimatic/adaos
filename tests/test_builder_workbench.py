@@ -1289,7 +1289,7 @@ def test_project_projection_keeps_project_context_and_primary_conversation(tmp_p
     assert "thread_id" not in projection["selection"]
 
 
-def test_builder_api_exposes_workbench_endpoints(tmp_path: Path) -> None:
+def test_builder_api_exposes_workbench_endpoints(tmp_path: Path, monkeypatch) -> None:
     service = BuilderWorkbenchService(state_dir=tmp_path / "state", webspace_service=_WorkbenchWebspaces())
     app = FastAPI()
     app.include_router(builder_api.router, prefix="/api/builder")
@@ -1324,6 +1324,9 @@ def test_builder_api_exposes_workbench_endpoints(tmp_path: Path) -> None:
     assert response.json()["binding"]["runtime_scenario_id"] == "demo_scenario"
     assert service.webspace_service.items[preview_id].home_scenario == "web_desktop"
 
+    def unexpected_preview(*args, **kwargs):
+        pytest.fail("opening the authoring surface must not prepare or replace the paired Preview")
+    monkeypatch.setattr(BuilderWorkbenchService, "ensure_dev_webspace", unexpected_preview)
     response = client.get(
         "/api/builder/workbench/open",
         params={

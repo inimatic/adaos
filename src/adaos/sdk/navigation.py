@@ -39,6 +39,7 @@ _QUERY_ORDER = (
     "webspace_id",
     "space_kind",
     "expected_scenario_id",
+    "builder_ticket_id",
     "expected_revision",
     "expected_ui_digest",
     "preview_stage",
@@ -121,6 +122,12 @@ def validate_destination(destination: Mapping[str, Any]) -> dict[str, Any]:
                 not normalized.get("expected_scenario_id") or not normalized.get("expected_revision") or
                 not re.fullmatch(r"sha256:[0-9a-f]{64}", normalized["expected_ui_digest"])):
             raise ValueError("Alpha review requires a scenario, revision, stage and SHA-256 UI digest")
+    if "builder_ticket_id" in normalized and (
+        intent != WEBSPACE_OPEN or normalized.get("expected_scenario_id") != "builder"
+        or stage or normalized.get("expected_revision") or normalized.get("expected_ui_digest")
+        or not re.fullmatch(r"dticket\.[A-Za-z0-9_-]{1,100}", normalized["builder_ticket_id"])
+    ):
+        raise ValueError("A Builder ticket link requires its authoring scenario and an exact ticket id")
     if intent == CONNECT_REGISTER and not _text(normalized.get("user_code")):
         raise ValueError("connect.register requires user_code")
     if intent == NODE_CONNECT:
@@ -209,6 +216,7 @@ def webspace_destination(
     webspace_id: str,
     space_kind: str,
     expected_scenario_id: str | None = None,
+    builder_ticket_id: str | None = None,
     expected_revision: str | None = None,
     expected_ui_digest: str | None = None,
     preview_stage: str | None = None,
@@ -221,6 +229,7 @@ def webspace_destination(
             "webspace_id": webspace_id,
             "space_kind": space_kind,
             "expected_scenario_id": expected_scenario_id,
+            "builder_ticket_id": builder_ticket_id,
             "expected_revision": expected_revision,
             "expected_ui_digest": expected_ui_digest,
             "preview_stage": preview_stage,
@@ -396,6 +405,8 @@ def resolve_destination(
                            choices=[{"id": "cancel", "label": "Close", "mutating": False}])
     if not bool(context.get("state_sync_fresh")):
         return _resolution("waiting", "wait_for_sync", "state_sync_not_fresh", target, context)
+    if target.get("builder_ticket_id") and context.get("target_status") not in {"not_found", "unavailable"}:
+        return _resolution("ready", "open", "builder_ticket_workspace_ready", target, context)
     expected_scenario = _text(target.get("expected_scenario_id"))
     current_scenario = _text(context.get("current_scenario_id"))
     expected_revision = _text(target.get("expected_revision"))
