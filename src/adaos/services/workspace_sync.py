@@ -98,6 +98,7 @@ def _import_semantic_registry(ctx, workspace_root: Path) -> dict[str, Any]:
 def _apply_automatic_application_updates(
     ctx,
     semantic_registry: dict[str, Any] | None,
+    *, trigger: str = "registry_sync", registry_notice: dict | None = None,
 ) -> dict[str, Any]:
     """Apply safe auto-compatible updates after the registry import commits."""
 
@@ -157,7 +158,8 @@ def _apply_automatic_application_updates(
         get_application_service(state_dir),
     ).run(
         subnet_ref=subnet_ref,
-        trigger="registry_sync",
+        trigger=trigger,
+        registry_notice=registry_notice,
         registry_index_digest=str(
             application_catalog.get("index_digest")
             or semantic_registry.get("index_digest")
@@ -170,9 +172,10 @@ def _apply_automatic_application_updates(
 def _automatic_application_update_result(
     ctx,
     semantic_registry: dict[str, Any] | None,
+    *, trigger: str = "registry_sync", registry_notice: dict | None = None,
 ) -> dict[str, Any]:
     try:
-        return _apply_automatic_application_updates(ctx, semantic_registry)
+        return _apply_automatic_application_updates(ctx, semantic_registry, trigger=trigger, registry_notice=registry_notice)
     except Exception as exc:
         _LOG.warning("automatic Application update failed after registry import", exc_info=True)
         return {
@@ -1130,7 +1133,7 @@ def _workspace_sync_mutation_timeout_s() -> float:
     return max(60.0, min(value, 3600.0))
 
 
-def sync_workspace_sparse_to_registry(ctx) -> dict[str, Any]:
+def sync_workspace_sparse_to_registry(ctx, *, trigger: str = "registry_sync", registry_notice: dict | None = None) -> dict[str, Any]:
     """Synchronize registry source without racing project materialization.
 
     Sparse Git alignment mutates the same canonical component paths that a
@@ -1154,6 +1157,7 @@ def sync_workspace_sparse_to_registry(ctx) -> dict[str, Any]:
     application_auto_update = _automatic_application_update_result(
         ctx,
         result.get("semantic_registry"),
+        trigger=trigger, registry_notice=registry_notice,
     )
     result["application_auto_update"] = application_auto_update
     try:

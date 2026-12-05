@@ -111,12 +111,15 @@ def test_restart_observes_committed_install_without_repeating_the_effect(tmp_pat
             raise PowerLoss()
 
     service = InterruptedService(_plan())
+    notice = {"branch": "main", "revision": "a" * 40, "received_at": "2026-12-01T10:00:00+00:00"}
     with pytest.raises(PowerLoss):
-        ApplicationAutoUpdateService(tmp_path, service).run(subnet_ref="subnet:test", trigger="notice")
+        ApplicationAutoUpdateService(tmp_path, service).run(subnet_ref="subnet:test", trigger="notice", registry_notice=notice)
     pending, = (tmp_path / "applications" / "auto_update_runs" / "pending").glob("*.json")
     original_id = json.loads(pending.read_bytes())["run_id"]
     recovered = ApplicationAutoUpdateService(tmp_path, service).run(subnet_ref="subnet:test", trigger="sys.ready")
     assert recovered["run_id"] == original_id
+    assert recovered["registry_notice"] == notice and recovered["trigger"] == "notice"
+    assert recovered["started_at"] <= recovered["updated_at"]
     assert recovered["applied_count"] == 1
     assert recovered["outcomes"][0]["target_release_digest"] == service.installed
     assert len(service.applied) == 1

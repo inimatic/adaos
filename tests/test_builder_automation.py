@@ -951,6 +951,25 @@ def test_compact_status_omits_private_session_payload_and_stays_bounded(
     assert len(json.dumps(status, ensure_ascii=False).encode("utf-8")) < 32 * 1024
 
 
+def test_legacy_compact_status_has_only_observed_stages_of_its_task(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    path = service._session_path("scenario", "recipes")
+    compact = service._compact_status_path("scenario", "recipes")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    task = {"task_id": "task.1", "status": "completed", "attempts": 1,
+            "created_at": "2026-01-01T10:00:00Z", "assigned_at": "2026-01-01T10:00:02Z"}
+    path.write_text(json.dumps({"current_task_id": "task.1", "task": task}), encoding="utf-8")
+    compact.write_text(json.dumps({"session": {"current_task_id": "task.1"}}), encoding="utf-8")
+    def observed():
+        return service._read_compact_status("scenario", "recipes")["session"]["execution_stages"]
+    first = observed()
+    assert first[0]["elapsed_ms"] == 2000
+    first.clear()
+    assert [row["stage"] for row in observed()] == ["queued", "assigned"]
+    path.write_text(json.dumps({"current_task_id": "task.2", "task": task}), encoding="utf-8")
+    assert observed() == []
+
+
 def test_dev_ticket_repair_projects_minimal_diff_constraints(tmp_path: Path) -> None:
     service = _service(tmp_path)
 

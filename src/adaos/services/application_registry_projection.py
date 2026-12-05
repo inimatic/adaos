@@ -1678,7 +1678,8 @@ class ApplicationRegistryProjection:
                 payload.get("profiles") or []
             ):
                 continue
-            result.append(deepcopy(payload))
+            # Each selected row was decoded into a fresh object for this caller.
+            result.append(payload)
             if len(result) >= maximum:
                 break
         return result

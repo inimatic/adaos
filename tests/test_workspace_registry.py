@@ -1384,7 +1384,8 @@ def test_workspace_sync_releases_materialization_lock_before_auto_update(
         finally:
             lock_state["active"] = False
 
-    def _automatic_update(_ctx, observed):
+    def _automatic_update(_ctx, observed, *, trigger, registry_notice):
+        assert (trigger, registry_notice) == ("registry_sync", None)
         assert lock_state["active"] is False
         assert observed is semantic_registry
         return {"status": "completed", "applied_count": 1}
@@ -1470,6 +1471,7 @@ def test_application_auto_update_composes_cli_deployment_executor(
     assert observed["run"] == {
         "subnet_ref": "subnet:sn_test",
         "trigger": "registry_sync",
+        "registry_notice": None,
         "registry_index_digest": "sha256:catalog",
     }
 

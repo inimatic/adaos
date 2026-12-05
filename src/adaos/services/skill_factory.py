@@ -108,6 +108,52 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def task_execution_stages(task: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Observed wall-clock intervals for the current assignment, in journal order."""
+    attempt = task.get("attempts", 0)
+    status = task.get("status")
+    assigned = task.get("assigned_at")
+    if not assigned and status != "queued":
+        return []
+    starts = []
+    if attempt == 0 or attempt == 1 and assigned and not task.get("retry_requested"):
+        starts.append(("queued", task.get("created_at")))
+    elif status == "queued":
+        starts.append(("queued", (task.get("retry") or {}).get("at") or task.get("updated_at")))
+    if assigned:
+        starts.append(("assigned", assigned))
+        for event in task.get("progress") or ():
+            if not isinstance(event, Mapping):
+                continue
+            owner = event.get("attempt")
+            # Older receipts did not identify their attempt. A later assignment
+            # can share their second-resolution timestamp.
+            if (owner is not None and owner != attempt) or (owner is None and attempt not in (0, 1)):
+                continue
+            stage = event.get("stage") or event.get("status")
+            if isinstance(stage, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", stage):
+                starts.append((stage, event.get("at")))
+    stages = []
+    for stage, raw in starts:
+        if not raw:
+            continue
+        if stages and stage == stages[-1]["stage"]:
+            continue
+        stages.append({"stage": stage, "started_at": raw})
+    terminal_at = task.get(f"{status}_at") if status in TASK_TERMINAL_STATES else None
+    for index, row in enumerate(stages):
+        end = stages[index + 1]["started_at"] if index + 1 < len(stages) else terminal_at
+        if end:
+            row["ended_at"] = end
+            try:
+                delta = datetime.fromisoformat(end) - datetime.fromisoformat(row["started_at"])
+                if delta >= timedelta(0):
+                    row["elapsed_ms"] = round(delta.total_seconds() * 1000)
+            except (ValueError, TypeError):
+                pass
+    return stages
+
+
 def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
@@ -666,6 +712,7 @@ class SkillFactoryService:
 
     def _compat_task(self, task: Mapping[str, Any]) -> dict[str, Any]:
         value = _json_clone(task)
+        value["execution_stages"] = task_execution_stages(task)
         if not isinstance(value.get("realize_request"), Mapping):
             value["realize_request"] = self._realize_request(task)
         if not isinstance(value.get("snapshot_context"), Mapping):
@@ -846,6 +893,8 @@ class SkillFactoryService:
     def _persistence_task(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """Store authoritative task payloads by ref while preserving read compatibility."""
 
+        if not any(key in task for key in ("realize_request", "snapshot_context", "result", "provenance")):
+            return dict(task)
         compact = _json_clone(task)
         request = _mapping(compact.get("realize_request"))
         if request:
@@ -1385,6 +1434,7 @@ class SkillFactoryService:
             entry = {
                 "event_id": event_id,
                 "at": now,
+                "attempt": task.get("attempts", 0),
                 "node_id": node_id or task.get("assigned_node_id"),
                 "status": status,
                 "stage": _text(payload.get("stage")) or status,
@@ -1849,7 +1899,13 @@ class SkillFactoryService:
 
     def read_task(self, task_id: str) -> dict[str, Any]:
         """Read one task without participating in the mutation protocol."""
+        return self._compat_task(self._task_record(task_id))
 
+    def read_task_status(self, task_id: str) -> str:
+        """Read the cancellation fence without loading prompts, source or result artifacts."""
+        return _text(self._task_record(task_id).get("status"))
+
+    def _task_record(self, task_id: str) -> dict[str, Any]:
         task_token = _text(task_id)
         if not task_token:
             raise ValueError("task_id is required")
@@ -1875,7 +1931,7 @@ class SkillFactoryService:
             task = self._read_archived_task(task_token)
         if not task:
             raise KeyError(task_token)
-        return self._compat_task(task)
+        return task
 
     def _read_archive_index(self) -> dict[str, Any]:
         try:
@@ -2273,7 +2329,9 @@ class SkillFactoryService:
         return state
 
     def _write_state(self, state: Mapping[str, Any]) -> None:
-        payload = _json_clone(state)
+        # The state lock protects synchronous serialization. Only tasks with
+        # inline artifacts need normalization and a detached nested copy.
+        payload = dict(state)
         payload["tasks"] = {
             str(task_id): self._persistence_task(_mapping(task))
             for task_id, task in _mapping(payload.get("tasks")).items()
