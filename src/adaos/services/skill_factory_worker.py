@@ -4441,9 +4441,7 @@ def _prompt_rule_capsules_markdown(
         if accent and "mandatory" not in (capsule.get("selection_reason") or []):
             lines.append(accent)
             lines.append("Search hooks (not authority): " + ", ".join(capsule.get("search_hooks") or []))
-            lines.append(f"Selected by: {','.join(capsule.get('selection_reason') or [])}; "
-                         f"exact rule: packet.json prompt_rule_capsules[{capsule.get('id')}]; "
-                         f"{capsule.get('context_ref')} ({capsule.get('context_digest')}).")
+            lines.append("Full rule and provenance: packet.json prompt_rule_capsules, under the ID above.")
         else:
             lines.extend(f"- {str(rule).strip()}" for rule in capsule.get("rules") or [] if str(rule).strip())
         lines.append("")
@@ -8309,6 +8307,8 @@ class LocalSkillFactoryWorker:
             target_id = _safe_token(target.get("id"), fallback="generated_skill")
             # Verify accepted design identity against the pristine submitted
             # source. A restored Automation candidate is expected to differ.
+            self._progress(task_id, "workspace_preparing", "Preparing the qualified Builder task context",
+                           stage="context_preparation")
             accepted_prototype_identity = None
             if target_type == "scenario":
                 accepted_prototype_identity = (
@@ -8450,6 +8450,7 @@ class LocalSkillFactoryWorker:
                     task_id,
                     "tests_running",
                     "Materialized accepted declarative resources without a model call",
+                    stage="prototype_resource_handoff",
                 )
                 self._ensure_task_active(task_id)
                 codex_result = CodexRunResult(
@@ -8468,6 +8469,7 @@ class LocalSkillFactoryWorker:
                         if structured_edits
                         else "Validating preserved Codex candidate"
                     ),
+                    stage="structured_edits" if structured_edits else "candidate_recovery",
                 )
                 root_mcp_evidence = (
                     dict(continuation.get("root_mcp_evidence") or {}) or None
@@ -8504,6 +8506,7 @@ class LocalSkillFactoryWorker:
                     task_id,
                     "tests_running",
                     "Validating the qualified source snapshot without a model call",
+                    stage="validation_only",
                 )
                 self._ensure_task_active(task_id)
                 _write_json(runtime_dir / "validation-only.json", validation_only)
@@ -8523,6 +8526,7 @@ class LocalSkillFactoryWorker:
                     task_id,
                     "in_progress",
                     "Applying qualified structured edits without a model call",
+                    stage="structured_edits",
                 )
                 self._ensure_task_active(task_id)
                 structured_edit_receipt = self._apply_structured_edits(
@@ -8546,6 +8550,7 @@ class LocalSkillFactoryWorker:
                     task_id,
                     "in_progress",
                     "Codex is implementing the requested skill changes",
+                    stage="model_execution",
                 )
                 self._ensure_task_active(task_id)
                 codex_result = self._execute_codex(
@@ -8634,6 +8639,7 @@ class LocalSkillFactoryWorker:
                     task_id,
                     "tests_running",
                     "Validating generated manifests, Python and Web UI",
+                    stage="deterministic_validation",
                 )
                 self._cleanup_generated_files(workspace)
                 changed_paths = self._changed_from_baseline(workspace) if development_escalations else self._changed_paths(workspace)
@@ -8744,6 +8750,7 @@ class LocalSkillFactoryWorker:
                     task_id,
                     "in_progress",
                     "Codex is repairing deterministic validation failures",
+                    stage="model_repair",
                 )
                 repair_prompt = _deterministic_repair_prompt(
                     prompt, test_report["errors"]
@@ -8962,6 +8969,8 @@ class LocalSkillFactoryWorker:
                 final_changed_paths = self._changed_from_baseline(workspace)
                 self._ensure_task_active(task_id)
                 failure_stage = "artifact_activation"
+                self._progress(task_id, "commit_ready", "Activating the validated task artifacts",
+                               stage="artifact_activation")
                 self._sync_artifacts(assignment, workspace)
             self._ensure_task_active(task_id)
             result = {
@@ -9752,13 +9761,13 @@ class LocalSkillFactoryWorker:
         return {"context_use": use,
                 "final_input_budget": _read_json(budget_path) if budget_path.is_file() else {}}
 
-    def _progress(self, task_id: str, status: str, message: str) -> None:
+    def _progress(self, task_id: str, status: str, message: str, *, stage: str | None = None) -> None:
         self.factory.report_progress(
             task_id,
             {
                 "node_id": self.node_id,
                 "status": status,
-                "stage": status,
+                "stage": stage or status,
                 "message": message,
             },
         )
@@ -12534,16 +12543,16 @@ placeholder files or invented enum values. Exact repair feedback field mask:
 7. Do not edit anything outside these task paths: {allowed_paths}.
 8. Do not edit `.builder_previous_automation`; it is immutable input."""
                 if workflow_transition == "return_to_prototype"
-                else """1. This is AdaOS project source work, not Codex skill authoring. Do not load generic skill-creator instructions or personal/global skills.
-2. The packet, accepted prototype, companion scaffold, and rule capsules are authoritative; do not rediscover them.{accepted_prototype_instruction}
-3. Use public `adaos.sdk` contracts only. Edit only: {allowed_paths}. Preserve unrelated behavior, immutable inputs, and manifest `version`/`updated_at`; Forge owns release metadata. Write text as UTF-8 without BOM; Windows PowerShell `-Encoding UTF8` can emit a BOM, so use a BOM-free writer for JSON.
-4. Inspect manifests/handlers, UI bindings, and tests in exact files or JSON slices: at most {command_output_lines} lines and {command_output_bytes} bytes per response; there is no fixed first-edit line quota for a full implementation. Do not scan the complete SDK, repository, or task tree.
-5. Search compact MCP headers, then read the selected method. Repeat for independently needed contracts and reuse prior results. Empty search/catalog headers are not proof of a missing capability: narrow the query or read the admitted public symbol before reporting a blocker.
-6. Use `ADAOS_PYTHON`, commit-bound `ADAOS_REPO_ROOT`/`PYTHONPATH`, `skill_data_root()` and ContentRef. Runtime files belong under `ADAOS_BASE_DIR`/`ADAOS_TASK_RUNTIME_DIR`. Declare imports, tools and data routes.
-7. Implement the behavior and focused coverage. Use `ADAOS_PYTHON` for bounded checks within {generated_test_timeout_seconds} seconds; inspect only scoped diff/status. Candidate checks are diagnostic. The trusted worker reruns tests and install-strict validation; independent acceptance owns browser journeys and deployed-runtime checks.
-8. For application_permissions, Project uses permission_profile/application_roles, never application_permissions. Align capabilities, tool roles and access tests.
-9. No publication/install/activation or external IO except admitted read-only MCP discovery; the trusted worker owns finalization and rollback evidence.
-10. Map acceptance to source/test or blockers. Mark unexecuted checks. Claims are not acceptance: never claim browser/restart/authorization success without evidence."""
+                else """AdaOS source, not Codex skill authoring. Do not load generic skill-creator instructions or personal/global skills.
+Use the admitted packet, prototype, scaffold and capsules.{accepted_prototype_instruction}
+Use public `adaos.sdk` contracts only. Edit only: {allowed_paths}. Preserve other behavior, inputs and manifest version/updated_at. Forge versions releases. Write UTF-8 without BOM.
+Read exact files/JSON slices, at most {command_output_lines} lines and {command_output_bytes} bytes per response; there is no fixed first-edit line quota for a full implementation. Do not scan the complete SDK, repository, or task tree.
+Search MCP headers and read the selected method. Repeat for independently needed contracts and reuse prior results. On an empty search, narrow it or read the admitted symbol before reporting a blocker.
+Use `ADAOS_PYTHON`, pinned `ADAOS_REPO_ROOT`/`PYTHONPATH`, `skill_data_root()` and ContentRef. Runtime data: `ADAOS_BASE_DIR`/`ADAOS_TASK_RUNTIME_DIR`. Declare imports, tools and data routes.
+Implement and test within {generated_test_timeout_seconds} seconds per focused check. Inspect scoped diffs. Candidate checks are diagnostic. The worker reruns tests and install-strict; independent acceptance checks the browser and deployed runtime.
+For application_permissions, Project uses permission_profile/application_roles, never application_permissions. Align capabilities, roles and tests.
+No publish/install/activation or external IO except admitted read-only MCP; the trusted worker owns finalization and rollback evidence.
+Map acceptance to source/tests or blockers. Mark unrun checks and support browser/restart/authorization claims with evidence."""
             )
         required_result = required_result.format(
             target_id=target_id,
@@ -12575,7 +12584,7 @@ placeholder files or invented enum values. Exact repair feedback field mask:
         )
         development_inputs = (
             json.dumps(
-                development_context, ensure_ascii=False, indent=2, sort_keys=True
+                development_context, ensure_ascii=False, separators=(",", ":"), sort_keys=True
             )
             if development_context
             else "No external Development Session inputs were admitted."
@@ -12970,11 +12979,7 @@ Read compiler_view only as needed.
 
 ## Governed Development Session inputs
 
-The following receipt identifies immutable read-only artifacts and typed
-instruction files materialized inside this isolated checkout. Read the listed
-relative paths when present. Do not edit them, scan their parent directories,
-or substitute undeclared context. Their content and the receipt digest are
-part of the submitted source snapshot.
+Immutable inputs and limits from the source snapshot. Read only the listed paths.
 
 ```json
 {development_inputs}
@@ -13008,7 +13013,7 @@ part of the submitted source snapshot.
 
 {required_result}
 
-Summarize behavior/checks. Only the worker creates result/provenance and git commits.
+Summarize behavior and checks. The worker records results, provenance and commits.
 """
         context_files = []
         prompt += (
@@ -13081,9 +13086,16 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
         prompt_input_refs = [{"name": "task-input-index.json", "path": task_input_index.resolve().as_posix(),
                               "bytes": len(task_input_index_raw),
                               "sha256": hashlib.sha256(task_input_index_raw).hexdigest()}]
-        # Preserve the directly listed receipts consumed by Prototype recovery.
-        prompt_input_refs.extend(item for item in context_files if item["name"] in
-                                 {"packet.json", "prototype-resource-handoff.json", "implementation-bindings.json"})
+        # The adaptive governed section already links the packet. Its digest is
+        # retained in the input index for every strategy.
+        strategy = context_strategy(
+            artifacts.get("context_strategy") or os.getenv("ADAOS_BUILDER_CONTEXT_STRATEGY")
+        )
+        direct_inputs = {"prototype-resource-handoff.json", "implementation-bindings.json"}
+        if (not context_projection or strategy == "full" or is_dev_ticket_repair
+                or any(item["name"] in direct_inputs for item in context_files)):
+            direct_inputs.add("packet.json")
+        prompt_input_refs.extend(item for item in context_files if item["name"] in direct_inputs)
         context_files.append(prompt_input_refs[0])
         prompt += (
             "\n## Read-only task inputs\n\n"
@@ -13091,9 +13103,6 @@ Summarize behavior/checks. Only the worker creates result/provenance and git com
             "Read needed JSON fields only; never edit inputs, enumerate sibling tasks, or read credentials.\n\n```json\n"
             + json.dumps(prompt_input_refs, ensure_ascii=False, separators=(",", ":"))
             + "\n```\n"
-        )
-        strategy = context_strategy(
-            artifacts.get("context_strategy") or os.getenv("ADAOS_BUILDER_CONTEXT_STRATEGY")
         )
         execution_budget = dict(artifacts.get("execution_budget") or {})
         capacity = int(execution_budget.get("max_context_tokens") or 64_000)

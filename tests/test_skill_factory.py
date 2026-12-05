@@ -641,6 +641,25 @@ def test_skill_factory_cancel_is_terminal_for_late_worker_updates(tmp_path: Path
     assert service.read_task(task["task_id"])["status"] == "cancelled"
 
 
+def test_task_stages_follow_persisted_receipts_and_separate_attempts():
+    from adaos.services.skill_factory import task_execution_stages
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    start = "2026-12-01T10:00:00+00:00"
+    task = {"task_id": "task.example", "status": "in_progress", "attempts": 2, "assigned_at": start,
+            "progress": [{"stage": "model_execution", "attempt": 1, "at": start},
+                         {"stage": "in_progress", "at": start},
+                         {"stage": "context_preparation", "attempt": 2, "at": start},
+                         {"stage": "deterministic_validation", "attempt": 2, "at": "2026-12-01T10:00:02+00:00"}]}
+    rows = task_execution_stages(task)
+    assert [row["stage"] for row in rows] == ["assigned", "context_preparation", "deterministic_validation"]
+    assert rows[1]["elapsed_ms"] == 2000 and "ended_at" not in rows[-1]
+    task.update(status="cancelled", cancelled_at="2026-12-01T10:00:05+00:00")
+    summary = BuilderAutomationService.compact_session({"current_task_id": task["task_id"], "task": task})
+    assert summary["execution_stages"][-1]["elapsed_ms"] == 3000
+    assert not BuilderAutomationService.compact_session({"current_task_id": "other", "task": task})["execution_stages"]
+
+
 def test_task_query_reuses_only_unchanged_atomic_state_and_returns_detached_values(tmp_path, monkeypatch):
     service = SkillFactoryService(state_dir=tmp_path)
     task = service.submit_realize_request({"target": {"type": "skill", "id": "query_cache"}})["task"]

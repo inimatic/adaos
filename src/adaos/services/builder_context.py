@@ -203,9 +203,7 @@ def compile_automation_prompt(
         if strategy != "full" and title == "Governed Change context" and projection:
             text = (
                 "## Governed Change context\n\n"
-                "Exact authority, requirements and active acceptance constraints follow. "
-                f"Contract bodies and history are retained in {packet_ref}; "
-                "read digest-bound compiler views only for the behavior being implemented.\n\n"
+                f"Authority and acceptance below. Read scoped contract bodies/history from {packet_ref}.\n\n"
                 f"```json\n{canonical(automation_core_projection(projection))}\n```"
             )
         if strategy != "full" and title in _CONTRACT_SECTIONS:
