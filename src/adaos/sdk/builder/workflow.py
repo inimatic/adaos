@@ -39,8 +39,8 @@ def plan_implementation_change(object_type: str, object_id: str, *, project_id: 
 
 def project_release_lineage(nodes: list[dict[str, Any]], *, lifecycle: Mapping[str, Any],
                             workflow: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Read-only edition labels and actions from exact runtime/workflow facts."""
-    from adaos.services.builder.release_projection import project_release_lineage as project
+    """Compatibility entry point for immutable packages predating get_edition_facts."""
+    from ._legacy_edition_tree import project_release_lineage as project
     from adaos.sdk.applications import _publisher_edition_positions
 
     application_id = lifecycle.get("application_id")

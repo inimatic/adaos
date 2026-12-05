@@ -6,7 +6,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.builder.traceability import digest
 
 
-def capture(state_dir, project_id):
+def capture(state_dir, project_id, *, include_development_basis=True):
     store = get_application_service(Path(state_dir)).store
     applications = [app for app in store.list_applications() if app.legacy_project_id == project_id]
     if len(applications) > 1:
@@ -16,6 +16,12 @@ def capture(state_dir, project_id):
     if applications:
         app = applications[0]
         payload["application_id"] = app.application_id
+        if include_development_basis:
+            from adaos.services.applications.source_alignment import read_basis
+            development = read_basis(state_dir, app)
+            if development:
+                payload["development_source_basis"] = {key: development[key] for key in
+                    ("release_digest", "source_commit", "result_digest")}
         try:
             installation = store.get_installation(app.application_id)
         except FileNotFoundError:
@@ -43,7 +49,7 @@ def require_current(state_dir, reference):
     payload = json.loads(path.read_text(encoding="utf-8"))
     if digest(payload) != "sha256:" + key:
         raise ValueError("Implementation basis integrity mismatch")
-    current = capture(state_dir, payload["project_id"])
+    current = capture(state_dir, payload["project_id"], include_development_basis="development_source_basis" in payload)
     if current["basis"] != payload:
         raise ValueError("Application implementation basis changed; rebase the Change before Trial preparation")
     return current

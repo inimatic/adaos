@@ -354,6 +354,7 @@ def test_wrong_remote_tree_is_not_a_confirmation(source):
 
 
 def test_edition_source_read_keeps_remote_identity_and_returns_only_requested_lines(source, monkeypatch):
+    from adaos.services.applications import edition_source
     from adaos.services.builder import edition_evidence
     workspace, remote, service = source
     entry = 'tests/test_worker.py'
@@ -368,7 +369,7 @@ def test_edition_source_read_keeps_remote_identity_and_returns_only_requested_li
                           to_dict=lambda: {'repository': custody['repository'], 'revision': custody['commit']})
     project = SimpleNamespace(project_id='demo', source_ref=ref, validation_evidence=[{'source_custody': custody}])
     candidate = SimpleNamespace(project_id='demo', change_ids=['previous_change', 'change_one'])
-    monkeypatch.setattr(edition_evidence, '_retained_edition', lambda *_: (SimpleNamespace(project_release=project), candidate))
+    monkeypatch.setattr(edition_source, 'retained_edition', lambda *_: (SimpleNamespace(project_release=project), candidate))
     digest = sha256_digest(b'release')
     app = SimpleNamespace(application_id='demo')
     def read(name, start=1, count=1, component="skill:worker"):

@@ -11,6 +11,22 @@ observed, and rolled back.
 
 ## Current Shape
 
+### Application editions
+
+A publisher can read `adaos.sdk.applications.get_edition_facts(application_id, webspace_id=...)`.
+The versioned result identifies the editable Alpha, the selected runtime in that desktop,
+the public Beta and Stable, and the admitted private candidate on each work track.
+History pages use the revision from the first page. A changed revision requires a fresh read.
+Compare release digests when versions match. The application package owns the labels, layout,
+navigation and translation of these facts.
+
+To bring a published correction into DEV, review `plan_source_alignment(application_id, release_digest)`.
+The publisher needs the accepted Stable, its verified parent and their retained project sources.
+The review lists incoming files and conflicting paths. A ready review can be applied with
+`apply_source_alignment(application_id, release_digest, plan_digest)`. A retry uses the same
+plan digest. Independent edits remain in DEV and the resulting inventory receives a Forge
+checkpoint. The checkpoint and its integration into the target Git branch have separate receipts.
+
 ### Long-running work
 
 Use the existing Core operation for publication, Beta acceptance and automatic

@@ -372,6 +372,11 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.request_development_report_resync",
         "applications.development.list_operations",
         "applications.development.work_plan",
+        "applications.development.compare_editions",
+        "applications.development.read_edition_source",
+        "applications.development.get_edition_facts",
+        "applications.development.plan_source_alignment",
+        "applications.development.apply_source_alignment",
         "applications.development.change_work_plan",
         "applications.development.get_operation",
         "applications.development.reconcile_operation",
@@ -401,10 +406,12 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.record_prerelease_health",
     }
     forbidden = {"path", "command", "process", "git_credentials", "registry_path"}
+    project_source_tools = {"applications.development.get_edition_facts", "applications.development.plan_source_alignment",
+                            "applications.development.apply_source_alignment"}
     for contract in contracts:
         expected_adapter = (
             "adaos.sdk.builder.applications"
-            if contract.id.startswith("applications.development.")
+            if contract.id.startswith("applications.development.") and contract.id not in project_source_tools
             else "adaos.sdk.applications"
         )
         assert contract.metadata["adapter"] == expected_adapter
