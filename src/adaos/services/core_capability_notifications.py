@@ -35,20 +35,51 @@ def notice_authority(record):
     return None
 
 
-def _matches(ticket, action, principal):
-    if not ticket or not action or action.get("kind") != KIND or action.get("status") != "pending":
+def _belongs_to_ticket(ticket, action, principal):
+    if not ticket or not action or action.get("kind") != KIND:
         return False
     scope = action.get("owner_scope") or {}
     scoped_user = scope.get("user_id") or (scope.get("id") if scope.get("type") == "user" else None)
     if scoped_user and str(scoped_user).removeprefix("user:") != principal.removeprefix("user:"):
         return False
     domain = action.get("domain_ref") or {}
-    dependency = (ticket.get("metadata") or {}).get("core_capability") or {}
-    return (ticket.get("status") == "ready_for_builder" and (ticket.get("policy") or {}).get("notify_core_available") is not False
-            and domain.get("ticket_id") == ticket["ticket_id"] and dependency.get("stage") == "verified"
-            and dependency.get("core_ticket_id") == domain.get("core_ticket_id")
+    return (domain.get("ticket_id") == ticket["ticket_id"] and domain.get("core_ticket_id")
             and any(ref.get("kind") == KIND and ref.get("id") == action["id"]
                     and ref.get("core_ticket_id") == domain.get("core_ticket_id") for ref in ticket["pending_action_refs"]))
+
+
+def _matches(ticket, action, principal):
+    if not _belongs_to_ticket(ticket, action, principal) or action.get("status") != "pending":
+        return False
+    dependency = (ticket.get("metadata") or {}).get("core_capability") or {}
+    return (ticket.get("status") == "ready_for_builder" and (ticket.get("policy") or {}).get("notify_core_available") is not False
+            and dependency.get("stage") == "verified" and dependency.get("core_ticket_id") == action["domain_ref"]["core_ticket_id"])
+
+
+async def personal_actions(principal, history, read_room):
+    from adaos.services.development_tickets import DevelopmentTicketService
+    from adaos.services.runtime_executor import run_runtime_interactive
+
+    result = {}
+    tickets = await run_runtime_interactive(DevelopmentTicketService().tickets_with_pending_action, KIND)
+    for ticket in tickets:
+        for ref in ticket["pending_action_refs"]:
+            if ref.get("kind") != KIND or not ref.get("id"):
+                continue
+            room = ref.get("webspace_id") or (ticket.get("owner_scope") or {}).get("webspace_id") or "desktop"
+            action = (await read_room(room)).get(ref["id"])
+            if not _belongs_to_ticket(ticket, action, principal):
+                continue
+            if history:
+                status = action.get("status")
+                responder = (action.get("response") or {}).get("responder") or {}
+                if status not in {"responded", "expired", "cancelled", "superseded"} or (status == "responded" and
+                        (responder.get("verified") is not True or responder.get("actor") != principal)):
+                    continue
+                result[action["id"]] = {**action, "allowed_actions": []}
+            elif _matches(ticket, action, principal):
+                result[action["id"]] = action
+    return list(result.values())
 
 
 def notice_is_current(record, ctx):
