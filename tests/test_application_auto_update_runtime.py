@@ -24,7 +24,7 @@ def test_runtime_ready_schedules_registry_sync_on_running_loop(monkeypatch) -> N
     monkeypatch.setattr(
         runtime,
         "sync_workspace_sparse_to_registry",
-        lambda observed: calls.append(observed)
+        lambda observed, **kwargs: calls.append((observed, kwargs))
         or {
             "ok": True,
             "application_auto_update": {
@@ -43,7 +43,7 @@ def test_runtime_ready_schedules_registry_sync_on_running_loop(monkeypatch) -> N
 
     asyncio.run(exercise())
 
-    assert calls == [ctx]
+    assert calls == [(ctx, {"trigger": "sys.ready", "registry_notice": None})]
     assert len(bus.events) == 1
     assert bus.events[0].type == "applications.auto_update.completed"
     assert bus.events[0].payload["trigger"] == "sys.ready"
@@ -61,7 +61,7 @@ def test_runtime_registry_event_coalesces_while_sync_is_running(monkeypatch) -> 
     runtime._TASK = None
     runtime._PENDING_TRIGGER = None
 
-    def sync(observed):
+    def sync(observed, **kwargs):
         calls.append(observed)
         if len(calls) == 1:
             started_loop.call_soon_threadsafe(started.set)
@@ -88,6 +88,37 @@ def test_runtime_registry_event_coalesces_while_sync_is_running(monkeypatch) -> 
         "applications.registry.updated",
         "applications.registry.updated",
     ]
+
+
+def test_verified_notice_survives_startup_and_a_failed_sync(monkeypatch):
+    from adaos.services import source_policy
+    bus = _Bus()
+    ctx = SimpleNamespace(bus=bus)
+    calls = []
+    revision = "a" * 40
+    monkeypatch.setattr(runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime, "_startup_delay_s", lambda: 0)
+    monkeypatch.setattr(runtime, "_development_workspace_preflight", lambda _: None)
+    monkeypatch.setattr(source_policy, "source_policy", lambda: {"branch": "main", "confirmed": True})
+
+    def sync(_ctx, *, trigger, registry_notice):
+        calls.append((trigger, registry_notice))
+        if trigger == "sys.ready":
+            raise OSError("temporarily disconnected")
+        return {"ok": True}
+
+    monkeypatch.setattr(runtime, "sync_workspace_sparse_to_registry", sync)
+    async def exercise():
+        await runtime.on_runtime_ready(None)
+        await runtime.on_application_registry_updated(SimpleNamespace(payload={"source_branch": "main", "registry_revision": revision}))
+        await runtime.on_application_registry_updated(SimpleNamespace(payload={"source_branch": "dev2027", "registry_revision": "b" * 40}))
+        runtime.request_application_registry_sync("registry_event")
+        await runtime._TASK
+
+    asyncio.run(exercise())
+    assert [row[0] for row in calls] == ["sys.ready", "applications.registry.updated"]
+    assert calls[1][1] == bus.events[-1].payload["registry_notice"]
+    assert calls[1][1]["revision"] == revision and calls[1][1]["received_at"]
 
 
 def test_runtime_skips_dirty_development_workspace_without_registry_mutation(

@@ -41,7 +41,7 @@ from adaos.services.context_control import ContextControlService
 from adaos.services.builder_context import automation_core_projection, context_strategy
 from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.runtime_paths import current_repo_root, current_state_dir
-from adaos.services.skill_factory import SkillFactoryService
+from adaos.services.skill_factory import SkillFactoryService, task_execution_stages
 from adaos.services.skill_factory_sources import (
     is_ephemeral_workfile,
     SourceSnapshotError,
@@ -567,6 +567,23 @@ def _context_margin_envelope(
             else "not_requested"
         ),
     }
+
+
+@lru_cache(maxsize=128)
+def _saved_execution_stages(
+    path: Path, task_id: str, file_identity: tuple[int, ...],
+) -> list[dict[str, Any]]:
+    """Project a pre-timeline snapshot once per atomic file revision."""
+    try:
+        saved = read_atomic_json(path)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    if not isinstance(saved, Mapping) or saved.get("current_task_id") != task_id:
+        return []
+    task = saved.get("task")
+    if not isinstance(task, Mapping) or task.get("task_id") != task_id:
+        return []
+    return task_execution_stages(task)[-64:]
 
 
 def _safe_token(value: Any, *, fallback: str = "project") -> str:
@@ -9246,6 +9263,10 @@ class BuilderAutomationService:
         }
         return {
             "schema": "adaos.builder.automation_session_summary.v1",
+            "execution_stages": task_execution_stages(session["task"])[-64:]
+            if session.get("current_task_id") and isinstance(session.get("task"), Mapping)
+            and session["current_task_id"] == session["task"].get("task_id")
+            else [],
             "session_id": str(session.get("session_id") or "") or None,
             "object_type": str(session.get("object_type") or "") or None,
             "object_id": str(session.get("object_id") or "") or None,
@@ -17747,6 +17768,19 @@ class BuilderAutomationService:
         if not isinstance(payload, Mapping):
             return None
         session = payload.get("session") or {}
+        if "execution_stages" not in session:
+            stages = []
+            if session.get("current_task_id"):
+                path = self._session_path(kind, project_id)
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    identity = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    stages = _saved_execution_stages(path, session["current_task_id"], identity)
+            session = {**session, "execution_stages": [dict(row) for row in stages]}
+            payload = {**payload, "session": session}
         failure = session.get("failure") or {}
         if (
             session.get("status") == "failed"

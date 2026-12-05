@@ -8239,9 +8239,13 @@ def test_worker_prompt_compiles_only_relevant_sdk_workflow_and_utf8_rules(
         ).encode("utf-8")
     )
     assert len(prompt.encode("utf-8")) - clarification_bytes < 9_500
+    durable = next(item for item in packet["prompt_rule_capsules"] if item["id"] == "adaos.builder.durable_work.v1")
+    assert "adaos.sdk.continuations" in prompt
+    assert "exactly one business effect" in " ".join(durable["rules"])
     assert [item["id"] for item in packet["prompt_rule_capsules"]] == [
         "adaos.builder.execution_boundary.v1",
         "adaos.skill.sdk_boundary.v1",
+        "adaos.builder.durable_work.v1",
         "adaos.builder.workflow_definition.v1",
     ]
     assert packet["context_packet_digest"] == "sha256:" + "a" * 64

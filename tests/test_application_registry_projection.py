@@ -11,6 +11,24 @@ from adaos.sdk.developer import compositions
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
 
+def test_operation_summaries_reuse_an_exact_revision_and_detach_nested_values(tmp_path):
+    from adaos.services.applications.read_cache import stat_bound_projection
+
+    source, cache = tmp_path / "operation", tmp_path / "summary"
+    source.write_text("first", encoding="utf-8")
+    def project():
+        return {"nested": {"value": source.read_text(encoding="utf-8")}}
+    assert stat_bound_projection(source, cache, project)["nested"]["value"] == "first"
+    cached = stat_bound_projection(source, cache, project)
+    cached["nested"]["value"] = "modified by caller"
+    cache.unlink()
+    assert stat_bound_projection(source, cache, lambda: pytest.fail("read unchanged source")) == project()
+    replacement = tmp_path / "next"
+    replacement.write_text("second", encoding="utf-8")
+    replacement.replace(source)
+    assert stat_bound_projection(source, cache, project)["nested"]["value"] == "second"
+
+
 _DIGEST_A = "sha256:" + "a" * 64
 _DIGEST_B = "sha256:" + "b" * 64
 _DIGEST_C = "sha256:" + "c" * 64
@@ -289,6 +307,8 @@ def test_registry_projection_rebuilds_dev_projects_and_queries_without_manifest_
 
     assert [item["id"] for item in listed] == ["beta"]
     assert listed[0]["readme"] == "# Beta\n\nOperator setup guide.\n"
+    listed[0]["components"]["owned"].clear()
+    assert service.list_development_projects(query="beta title")[0]["components"]["owned"]
     assert owners[0]["id"] == "alpha"
     assert owners[0]["primary_ref"] == "scenario:alpha"
 
