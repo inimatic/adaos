@@ -1776,7 +1776,9 @@ def get_conversation(conversation_id: str, *, include_redacted: bool = False) ->
     return _row_to_conversation(row) if row else None
 
 
-def merge_conversations(*, source_conversation_id: str, target_conversation_id: str) -> dict[str, Any]:
+def merge_conversations(
+    *, source_conversation_id: str, target_conversation_id: str, expected_owner: str | None = None
+) -> dict[str, Any]:
     source_id = str(source_conversation_id or "").strip()
     target_id = str(target_conversation_id or "").strip()
     if not source_id or not target_id:
@@ -1786,8 +1788,9 @@ def merge_conversations(*, source_conversation_id: str, target_conversation_id: 
     moved = 0
     with _sql().connect() as con:  # type: ignore[union-attr]
         con.row_factory = sqlite3.Row
+        con.execute("BEGIN IMMEDIATE")
         target = con.execute(
-            "SELECT conversation_id FROM conversation_conversations WHERE conversation_id=?",
+            "SELECT owner FROM conversation_conversations WHERE conversation_id=?",
             (target_id,),
         ).fetchone()
         source = con.execute(
@@ -1798,8 +1801,9 @@ def merge_conversations(*, source_conversation_id: str, target_conversation_id: 
             return {"ok": True, "source": source_id, "target": target_id, "messages_moved": 0}
         if not target:
             raise ValueError(f"target conversation does not exist: {target_id}")
+        if expected_owner is not None and (source["owner"] != expected_owner or target["owner"] != expected_owner):
+            return {"ok": False, "source": source_id, "target": target_id, "messages_moved": 0}
         try:
-            con.execute("BEGIN IMMEDIATE")
             next_seq = int(
                 con.execute(
                     "SELECT COALESCE(MAX(seq), 0) FROM conversation_messages WHERE conversation_id=?",
@@ -1863,18 +1867,30 @@ def merge_conversations(*, source_conversation_id: str, target_conversation_id: 
     return {"ok": True, "source": source_id, "target": target_id, "messages_moved": moved}
 
 
-def merge_conversations_by_prefix(*, prefix: str, target_conversation_id: str) -> dict[str, Any]:
+def merge_conversations_by_prefix(
+    *, prefix: str, target_conversation_id: str, expected_owner: str | None = None
+) -> dict[str, Any]:
     token = str(prefix or "").strip()
     target_id = str(target_conversation_id or "").strip()
     if not token or not target_id or not ensure_schema():
         return {"ok": True, "target": target_id, "sources": [], "messages_moved": 0}
     with _sql().connect() as con:  # type: ignore[union-attr]
-        rows = con.execute(
-            "SELECT conversation_id FROM conversation_conversations WHERE conversation_id LIKE ? AND conversation_id!=? AND status!='merged'",
-            (f"{token}%", target_id),
-        ).fetchall()
+        query = """
+            SELECT c.conversation_id FROM conversation_conversations AS c
+            WHERE instr(c.conversation_id, ?) = 1 AND c.conversation_id!=?
+            AND (c.status!='merged' OR EXISTS (
+                SELECT 1 FROM conversation_messages AS m WHERE m.conversation_id=c.conversation_id
+            ))
+        """
+        params = [token, target_id]
+        if expected_owner is not None:
+            query += " AND owner=?"
+            params.append(expected_owner)
+        rows = con.execute(query, params).fetchall()
     results = [
-        merge_conversations(source_conversation_id=str(row[0]), target_conversation_id=target_id)
+        merge_conversations(
+            source_conversation_id=str(row[0]), target_conversation_id=target_id, expected_owner=expected_owner
+        )
         for row in rows
     ]
     return {
