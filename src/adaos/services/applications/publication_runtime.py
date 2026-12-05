@@ -17,15 +17,14 @@ _LOG = logging.getLogger(__name__)
 _TASKS: dict[Path, asyncio.Task] = {}
 
 
-def reconcile_queued_publication(owner) -> None:
+def reconcile_queued_publication(owner, coordinator=None) -> None:
     if not runtime_shared_state_write_authorized():
         return
     from adaos.sdk.builder.applications import _replay_development_operation
 
-    coordinator = ApplicationDevelopmentCoordinator(Path(owner.paths.state_dir()))
-    queued = sorted((item for item in coordinator.summaries() if item.get("queued_for_core")
-                     and item["status"] in {"planned", "applying"}), key=lambda item: item["created_at"])
-    for item in queued:
+    if coordinator is None:
+        coordinator = ApplicationDevelopmentCoordinator(Path(owner.paths.state_dir()))
+    for item in coordinator.queued_publications():
         try:
             with admit_runtime_work("applications.publication", item["operation_id"]) as admitted, use_ctx(owner):
                 if not admitted:
@@ -33,7 +32,7 @@ def reconcile_queued_publication(owner) -> None:
                 operation = coordinator.get(item["operation_id"])
                 coordinator.recover(operation["operation_id"], actor_ref=operation["actor_ref"],
                     subnet_ref=operation["subnet_ref"], capability="applications.recover",
-                    callback=_replay_development_operation)
+                    callback=_replay_development_operation, queued_only=True)
             return
         except (MutationLockTimeout, ApplicationDevelopmentOutcomeUnknown):
             continue
@@ -43,10 +42,11 @@ def reconcile_queued_publication(owner) -> None:
 
 
 async def _run(owner, key: Path) -> None:
+    coordinator = ApplicationDevelopmentCoordinator(key)
     try:
         while True:
             try:
-                await asyncio.to_thread(reconcile_queued_publication, owner)
+                await asyncio.to_thread(reconcile_queued_publication, owner, coordinator)
             except Exception:
                 _LOG.exception("Unable to observe the Application publication queue")
             await asyncio.sleep(2)

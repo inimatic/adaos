@@ -74,6 +74,34 @@ def test_subscription_recovers_snapshot_and_only_pushes_changed_facts(tmp_path, 
         subscription(event)
 
 
+def test_queue_observes_other_process_writes_and_never_replays_a_stale_unknown(tmp_path, monkeypatch):
+    reader = ApplicationDevelopmentCoordinator(tmp_path)
+    writer = ApplicationDevelopmentCoordinator(tmp_path)
+    auth = dict(actor_ref="user:owner", subnet_ref="subnet:owner")
+    assert reader.queued_publications() == []
+    started = writer.execute("publish_to_registry", "example", **auth, capability="applications.publish",
+                             expected_revision=1, intent={"release_digest": "release"}, idempotency_key="stable",
+                             queue=True, callback=lambda: pytest.fail("executed on admission"))
+    identity = started["operation_id"]
+    assert reader.queued_publications()[0]["operation_id"] == identity
+    with monkeypatch.context() as scoped:
+        scoped.setattr(reader, "_summary", lambda *_: pytest.fail("reopened unchanged journal"))
+        assert reader.queued_publications()[0]["operation_id"] == identity
+
+    def disconnect(_op):
+        publication_stage("publishing")
+        raise ConnectionError("receipt unavailable")
+
+    with pytest.raises(ConnectionError):
+        writer.recover(identity, **auth, capability="applications.recover", callback=disconnect)
+    stale = reader.recover(identity, **auth, capability="applications.recover",
+                           callback=lambda *_: pytest.fail("retried after effects"), queued_only=True)
+    assert stale["status"] == "unknown" and stale["effects_started"]
+    assert reader.queued_publications() == []
+    writer.queue_publication_recovery(identity, **auth, capability="applications.recover")
+    assert reader.queued_publications()[0]["operation_id"] == identity
+
+
 def test_stable_publication_reuses_exact_request_and_streams_each_checkpoint(tmp_path, monkeypatch):
     from adaos.sdk.builder import applications
     from adaos.services.artifact_pipeline.source_validation import _SUITE_OBSERVER

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +88,7 @@ class ApplicationDevelopmentCoordinator:
 
     def __init__(self, state_dir: Path) -> None:
         self.state_dir = Path(state_dir).expanduser().resolve()
+        self._queue_snapshot = {}
 
     @property
     def root_path(self) -> Path:
@@ -158,20 +160,52 @@ class ApplicationDevelopmentCoordinator:
         Old installations populate each entry once; any operation write makes
         it stale immediately. Recovery always reads the original journal.
         """
-        values = []
         parent = self.root_path / "operations"
+        return [self._summary(path) for path in parent.glob("*.json")]
+
+    def _summary(self, path: Path) -> dict[str, Any]:
         from .read_cache import stat_bound_projection
-        for path in parent.glob("*.json"):
-            cached_path = self.root_path / "summary-cache" / path.name
-            def project():
-                operation = self._read(path)
-                summary = {key: operation.get(key) for key in (
-                    "operation_id", "application_id", "action", "status", "subnet_ref", "created_at", "updated_at",
-                    "queued_for_core")}
-                summary["intent"] = {"source_webspace_id": (operation.get("intent") or {}).get("source_webspace_id")}
-                return summary
-            values.append(stat_bound_projection(path, cached_path, project))
-        return values
+
+        def project():
+            operation = self._read(path)
+            summary = {key: operation.get(key) for key in (
+                "operation_id", "application_id", "action", "status", "subnet_ref", "created_at", "updated_at",
+                "queued_for_core")}
+            summary["intent"] = {"source_webspace_id": (operation.get("intent") or {}).get("source_webspace_id")}
+            return summary
+
+        return stat_bound_projection(path, self.root_path / "summary-cache" / path.name, project)
+
+    def queued_publications(self) -> list[dict[str, Any]]:
+        """Rediscover writes from every producer, including operations retained across restart."""
+        try:
+            entries = os.scandir(self.root_path / "operations")
+        except FileNotFoundError:
+            self._queue_snapshot.clear()
+            return []
+        observed = {}
+        queued = []
+        with entries:
+            for entry in entries:
+                if not entry.name.endswith(".json") or not entry.is_file():
+                    continue
+                try:
+                    stat = entry.stat()
+                    signature = stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
+                    prior = self._queue_snapshot.get(entry.name)
+                    if prior is not None and prior[0] == signature:
+                        item = prior[1]
+                    else:
+                        row = self._summary(Path(entry.path))
+                        item = ((row["created_at"], row["operation_id"])
+                                if row.get("queued_for_core") and row["status"] in {"planned", "applying"} else None)
+                except FileNotFoundError:
+                    continue
+                observed[entry.name] = (signature, item)
+                if item is not None:
+                    queued.append(item)
+        self._queue_snapshot = observed
+        return [{"created_at": created, "operation_id": identity} for created, identity in sorted(queued)]
 
     def publication_summaries(self, application_id: str | None = None) -> list[dict[str, Any]]:
         """Exact release notes without loading unrelated retained build results."""
@@ -374,12 +408,13 @@ class ApplicationDevelopmentCoordinator:
         subnet_ref: str,
         capability: str,
         callback: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+        queued_only: bool = False,
     ) -> dict[str, Any]:
         """Retry one stored intent after its bounded adapter outcome became unknown."""
         identity = hashlib.sha256(self._identity(operation_id, "operation_id").encode()).hexdigest()
         with mutation_lock(self.root_path / "execution-leases" / f"{identity}.lock", timeout_s=.25):
             return self._recover(operation_id, actor_ref=actor_ref, subnet_ref=subnet_ref,
-                capability=capability, callback=callback)
+                capability=capability, callback=callback, queued_only=queued_only)
 
     def queue_publication_recovery(self, operation_id: str, *, actor_ref: str,
                                    subnet_ref: str, capability: str) -> dict[str, Any]:
@@ -416,7 +451,7 @@ class ApplicationDevelopmentCoordinator:
             return operation
 
     def _recover(self, operation_id: str, *, actor_ref: str, subnet_ref: str, capability: str,
-                 callback: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> dict[str, Any]:
+                 callback: Callable[[Mapping[str, Any]], Mapping[str, Any]], queued_only: bool = False) -> dict[str, Any]:
         actor = self._identity(actor_ref, "actor_ref")
         subnet = self._identity(subnet_ref, "subnet_ref").lower()
         if capability != "applications.recover":
@@ -427,6 +462,8 @@ class ApplicationDevelopmentCoordinator:
                 raise ApplicationDevelopmentError(
                     "only the original actor and publisher subnet may recover this operation"
                 )
+            if queued_only and (not operation.get("queued_for_core") or operation["status"] not in {"planned", "applying"}):
+                return operation
             if operation["status"] not in {"applying", "unknown"} and not (
                     operation.get("queued_for_core") and operation["status"] == "planned"):
                 return operation
