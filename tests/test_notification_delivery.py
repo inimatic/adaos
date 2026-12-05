@@ -21,6 +21,55 @@ class Adapter:
         return {"delivered": True, "receipt": {"provider_message_id": str(len(self.sent)), "evidence": "provider_created"}}
 
 
+def test_verified_core_dependency_uses_selected_personal_channels_and_replay_retains_exact_ticket(notification_runtime, monkeypatch):
+    from types import SimpleNamespace
+    from adaos.sdk.navigation import parse_url
+    from adaos.services import core_capability_notifications as notices, pending_actions
+    from adaos.services.development_tickets import DevelopmentTicketService
+    from adaos.services.notifications.pending_actions import PendingActionChannels
+    from adaos.services.trial_permission_notifications import messenger_buttons
+    from adaos.services import personalization_runtime
+
+    service, binding, _, clock = notification_runtime
+    clock[0] = time.time()
+    _, _, endpoints = configure(service, binding)
+    channels = PendingActionChannels(binding.principal_ref, binding.subnet_ref, service=service)
+    channels.write(None, {"mode": "immediate", "endpoint_ids": [e["endpoint_id"] for e in endpoints]}, expected_revision=1)
+    card = {"id": "pa.core.42", "kind": notices.KIND, "webspace_id": "desktop", "status": "pending", "created_at": clock[0],
+            "domain_ref": {"ticket_id": "dticket.42", "core_ticket_id": "dticket.core"}}
+    ticket = {"ticket_id": "dticket.42", "status": "ready_for_builder", "summary": "Applications",
+              "metadata": {"core_capability": {"stage": "verified", "core_ticket_id": "dticket.core"}},
+              "target_scope": {"project_id": "applications"},
+              "pending_action_refs": [{"kind": notices.KIND, "id": card["id"], "core_ticket_id": "dticket.core"}]}
+    monkeypatch.setattr(notices, "owner_ref", lambda ctx: binding.principal_ref)
+    monkeypatch.setattr(notices, "NotificationService", lambda ctx: service)
+    monkeypatch.setattr(personalization_runtime, "current_user_profile_service",
+        lambda ctx: SimpleNamespace(get_profile=lambda: SimpleNamespace(language="ru", locale="ru")))
+    monkeypatch.setattr(DevelopmentTicketService, "get_ticket", lambda self, key: ticket if key == ticket["ticket_id"] else None)
+    monkeypatch.setattr(pending_actions, "list_pending_actions", lambda *, webspace_id: {"by_id": {card["id"]: card}})
+    receipt = notices.publish_notice(service.ctx, ticket, card)
+    assert notices.publish_notice(service.ctx, ticket, card)["notification_id"] == receipt["notification_id"]
+    record = service.get(binding.principal_ref, receipt["notification_id"])
+    assert record["decision_refs"] == [card["id"]] and notices.notice_is_current(record, service.ctx)
+    assert channels.delivery(card["id"], canonical=False)["source_available"]
+    assert [item["source_id"] for item in service.list(binding.principal_ref, kind="pending_action", view="needs_action")["items"]] == [card["id"]]
+    adapter = Adapter()
+    assert conversation_delivery.dispatch_once(adapter, now=clock[0])
+    assert conversation_delivery.dispatch_once(adapter, now=clock[0])
+    assert not conversation_delivery.dispatch_once(adapter, now=clock[0])
+    assert {route["transport"] for _, route, _ in adapter.sent} == {"telegram", "max"}
+    for envelope, _, _ in adapter.sent:
+        button, = messenger_buttons(envelope)
+        destination = parse_url(button["url"])
+        assert (destination["builder_ticket_id"], destination["subnet_id"], destination["webspace_id"]) == ("dticket.42", "A", "desktop")
+        assert button["label"] == "Открыть задачу в Builder" and "token" not in button
+    assert not notices.notice_is_current({**record, "principal_ref": "user:other"}, service.ctx)
+    card["status"] = "responded"
+    assert not notices.notice_is_current(record, service.ctx)
+    assert notices.publish_notice(service.ctx, ticket, card) is None
+    assert not service.list(binding.principal_ref, view="needs_action")["items"]
+
+
 def configure(service, binding, *, transports=("telegram", "max")):
     ctx = get_ctx()
     from types import SimpleNamespace

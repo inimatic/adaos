@@ -5,6 +5,19 @@ import pytest
 from adaos.sdk import navigation
 
 
+def test_builder_ticket_link_requires_exact_authenticated_builder_destination():
+    target = navigation.webspace_destination(zone="ru", subnet_id="A", webspace_id="desktop", space_kind="workspace",
+                                             expected_scenario_id="builder", builder_ticket_id="dticket.42")
+    assert navigation.parse_url(navigation.build_url(target)) == target
+    current = {"authenticated": True, "zone": "ru", "subnet_id": "A", "webspace_id": "desktop",
+               "state_sync_fresh": True, "current_scenario_id": "applications"}
+    assert navigation.resolve_destination(target, current=current)["action"] == "open"
+    assert navigation.resolve_destination(target, current={**current, "subnet_id": "B"})["action"] == "switch_subnet"
+    for different in ({"expected_scenario_id": "applications"}, {"intent": "auth.login"}, {"builder_ticket_id": "../42"}):
+        with pytest.raises(ValueError):
+            navigation.validate_destination({**target, **different})
+
+
 def test_registration_url_uses_intent_as_the_only_discriminator() -> None:
     destination = navigation.registration_destination("4931-E638", zone="ru")
 

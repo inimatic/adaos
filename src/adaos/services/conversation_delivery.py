@@ -121,7 +121,8 @@ class TelegramAdapter:
         buttons = messenger_buttons(envelope)
         if buttons and messages:
             messages[-1]["keyboard"] = {"inline_keyboard": [
-                [{"text": button["label"], "callback_data": button["token"]} for button in buttons],
+                [{"text": button["label"], **({"url": button["url"]} if "url" in button else {"callback_data": button["token"]})}
+                 for button in buttons],
             ]}
         has_bot, has_chat = bool(destination.get("bot_id")), bool(destination.get("chat_id"))
         if has_bot != has_chat:

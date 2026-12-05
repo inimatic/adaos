@@ -2267,23 +2267,75 @@ def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_
     from adaos.services.applications.dashboard import project_application_dashboard
 
     local_subnet = _local_subnet_ref() if (model.get("application") or {}).get("publisher_ref") else ""
-    public_stable = None
-    if (model.get("application") or {}).get("publisher_ref") == local_subnet:
-        published = []
-        for release in _service().store.list_releases(token):
-            receipt = _stable_source_projection_receipt(token, release.release_digest) or {}
-            catalog = receipt.get("application_catalog_publication") or {}
-            # inspect() returns an identity-validated immutable publication
-            # receipt. Its schema has no synthetic "status" field.
-            if (receipt and catalog.get("application_id") == token
-                    and catalog.get("release_digest") == release.release_digest):
-                published.append((str(receipt.get("published_at") or ""),
-                    {**release.to_dict(), "published_at": receipt.get("published_at")}))
-        if published:
-            public_stable = max(published, key=lambda item: item[0])[1]
+    public_stable = (_publisher_stable_release(token)
+                     if (model.get("application") or {}).get("publisher_ref") == local_subnet else None)
     model["dashboard"] = project_application_dashboard(
         model, local_subnet_ref=local_subnet, public_stable=public_stable)
     return model
+
+
+def _publisher_stable_release(application_id: str) -> dict | None:
+    published = []
+    for release in _service().store.list_releases(application_id):
+        receipt = _stable_source_projection_receipt(application_id, release.release_digest) or {}
+        catalog = receipt.get("application_catalog_publication") or {}
+        if (catalog.get("application_id") == application_id
+                and catalog.get("release_digest") == release.release_digest):
+            published.append((str(receipt.get("published_at") or ""),
+                {**release.to_dict(), "published_at": receipt.get("published_at")}))
+    return max(published, key=lambda item: item[0])[1] if published else None
+
+
+def _publisher_edition_positions(application_id: str, lifecycle: Mapping) -> dict:
+    from adaos.services.applications.runtime_integrity import observe_development_alpha
+    from adaos.services.builder.edition_evidence import published_parent, release_source_position
+    from adaos.services.builder.work_plans import BuilderWorkPlans
+
+    ctx = require_ctx("sdk.applications")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    store = _service().store
+    try:
+        app = store.get_application(application_id)
+    except FileNotFoundError:
+        return {}
+    if app.publisher_ref != _local_subnet_ref():
+        return {}
+    tracks, changes = BuilderWorkPlans(store.state_dir, app.publisher_ref).edition_tracks(application_id)
+    positions = {"tracks": tracks, "private_betas": []}
+    alpha = observe_development_alpha(owner, app.legacy_project_id)
+    if alpha and alpha.get("status") == "mutable_source":
+        positions["alpha"] = alpha.get("version")
+    stable = _publisher_stable_release(application_id)
+    if stable:
+        digest = stable["release_digest"]
+        positions.update(stable=stable["project_release"]["version"], digest=digest,
+                         parent=published_parent(store, app, digest))
+        if stable.get("accepted_candidate_id"):
+            positions["stable_source"] = release_source_position(store, app, digest, stable["accepted_candidate_id"], changes)
+    channel = store.get_channels(application_id)["channels"].get("prerelease")
+    if channel and channel != positions.get("digest"):
+        try:
+            release = store.get_release(application_id, channel)
+        except FileNotFoundError:
+            pass
+        else:
+            positions["public_beta"] = {"version": release.project_release.version, "release_digest": channel}
+    private = list(lifecycle.get("retained_betas") or [])
+    runtime = lifecycle.get("runtime") or {}
+    candidate = lifecycle.get("candidate") or {}
+    if runtime.get("source") == "local_trial" and runtime.get("release_digest") == candidate.get("release_digest"):
+        private.append({**candidate, "version": runtime.get("version"), "available_at": candidate.get("created_at")})
+    private.sort(key=lambda beta: (str(beta.get("available_at") or ""), str(beta.get("candidate_id") or "")), reverse=True)
+    seen = set()
+    for beta in private:
+        digest, identity = beta.get("release_digest"), beta.get("candidate_id")
+        if not digest or not identity or not beta.get("version") or digest == positions.get("digest") or digest in seen:
+            continue
+        seen.add(digest)
+        positions["private_betas"].append({"version": beta["version"], "release_digest": digest,
+            "candidate_id": identity, "availability": beta.get("availability"),
+            **release_source_position(store, app, digest, identity, changes)})
+    return positions
 
 
 def get_application(

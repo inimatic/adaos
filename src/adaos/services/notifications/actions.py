@@ -22,8 +22,12 @@ def decision_refs(record):
 
 
 def decision_application(record):
+    from adaos.services.core_capability_notifications import notice_authority as core_authority
     from adaos.services.trial_permission_notifications import notice_authority
 
+    core = core_authority(record)
+    if core:
+        return core["application_id"]
     trial = notice_authority(record)
     if not trial:
         return record.get("application_id")
@@ -61,7 +65,8 @@ def one_shot_current(con, record, one_shot, *, now):
         return False
     from adaos.services.trial_permission_notifications import notice_authority
 
-    if notice_authority(record):
+    from adaos.services.core_capability_notifications import notice_authority as core_authority
+    if notice_authority(record) or core_authority(record):
         # Local and relay dispatch separately recheck the active Trial request.
         return one_shot["generation"] is None
     generation = decision_generation(con, record, ref, now=now)
