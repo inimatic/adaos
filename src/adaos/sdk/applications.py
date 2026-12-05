@@ -2275,15 +2275,18 @@ def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_
 
 
 def _publisher_stable_release(application_id: str) -> dict | None:
+    store = _service().store
     published = []
-    for release in _service().store.list_releases(application_id):
-        receipt = _stable_source_projection_receipt(application_id, release.release_digest) or {}
+    for digest in store.list_release_digests(application_id):
+        receipt = _stable_source_projection_receipt(application_id, digest) or {}
         catalog = receipt.get("application_catalog_publication") or {}
         if (catalog.get("application_id") == application_id
-                and catalog.get("release_digest") == release.release_digest):
-            published.append((str(receipt.get("published_at") or ""),
-                {**release.to_dict(), "published_at": receipt.get("published_at")}))
-    return max(published, key=lambda item: item[0])[1] if published else None
+                and catalog.get("release_digest") == digest):
+            published.append((str(receipt.get("published_at") or ""), digest))
+    if not published:
+        return None
+    timestamp, digest = max(published)
+    return {**store.get_release(application_id, digest).to_dict(), "published_at": timestamp or None}
 
 
 def _publisher_edition_positions(application_id: str, lifecycle: Mapping) -> dict:

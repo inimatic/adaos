@@ -199,17 +199,21 @@ async def list_personal_actions(ctx: Any, *, principal: Mapping[str, Any], local
         status=None if history else "accepted,waiting_for_user", source="builder_publication_gate", limit=50,
     )
     projections: dict[str, dict[str, Any]] = {}
-    result = []
+    async def read_room(webspace_id):
+        if webspace_id not in projections:
+            snapshot = await list_pending_actions_async(webspace_id=webspace_id, include_terminal=history)
+            projections[webspace_id] = snapshot["by_id"]
+        return projections[webspace_id]
+
+    from adaos.services import core_capability_notifications
+    result = await core_capability_notifications.personal_actions(principal["actor_id"], history, read_room)
     for ticket in tickets:
         requests = _past_requests(ticket) if history else [active_request(ticket)]
         for request in requests:
             if not request:
                 continue
             webspace_id = request["webspace_id"]
-            if webspace_id not in projections:
-                snapshot = await list_pending_actions_async(webspace_id=webspace_id, include_terminal=history)
-                projections[webspace_id] = snapshot["by_id"]
-            action = projections[webspace_id].get(request["action_id"])
+            action = (await read_room(webspace_id)).get(request["action_id"])
             if not action or not matches_action(request, action):
                 continue
             if history:

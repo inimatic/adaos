@@ -88,8 +88,8 @@ def test_dashboard_uses_exact_publication_receipt_without_invented_status(monkey
     monkeypatch.setattr(applications, "enrich_application_conditions", lambda m: m)
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
     monkeypatch.setattr(applications, "_service", lambda: SimpleNamespace(
-        store=SimpleNamespace(list_releases=lambda _: [SimpleNamespace(
-            release_digest=digest, to_dict=lambda: dict(release))])))
+        store=SimpleNamespace(list_release_digests=lambda _: ["sha256:" + "b" * 64, digest],
+                               get_release=lambda _, key: {digest: SimpleNamespace(to_dict=lambda: dict(release))}[key])))
     receipt = {"application_id": "one", "release_digest": digest, "published_at": "2026-11-04",
         "application_catalog_publication": {"application_id": "one", "release_digest": digest}}
     monkeypatch.setattr(applications, "_stable_source_projection_receipt", lambda *a: receipt)

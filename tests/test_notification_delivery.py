@@ -69,6 +69,17 @@ def test_verified_core_dependency_uses_selected_personal_channels_and_replay_ret
     assert notices.publish_notice(service.ctx, ticket, card) is None
     assert not service.list(binding.principal_ref, view="needs_action")["items"]
 
+    import asyncio
+    async def room(webspace):
+        assert webspace == 'desktop'
+        return {card['id']: card}
+    monkeypatch.setattr(DevelopmentTicketService, 'tickets_with_pending_action', lambda self, kind: [ticket])
+    card['response'] = {'responder': {'verified': True, 'actor': binding.principal_ref}}
+    history = asyncio.run(notices.personal_actions(binding.principal_ref, True, room))
+    assert history == [{**card, 'allowed_actions': []}]
+    assert not asyncio.run(notices.personal_actions('user:other', True, room))
+    assert not asyncio.run(notices.personal_actions(binding.principal_ref, False, room))
+
 
 def configure(service, binding, *, transports=("telegram", "max")):
     ctx = get_ctx()

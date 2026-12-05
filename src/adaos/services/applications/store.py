@@ -660,6 +660,12 @@ class ApplicationStore:
             summary["created_at"] = raw["created_at"]
         return summary
 
+    def list_release_digests(self, application_id: str) -> tuple[str, ...]:
+        """File identities for receipt lookup. Read the selected release to verify its contents."""
+        parent = self.root / "releases" / _key(application_id)
+        return tuple(sorted("sha256:" + path.stem for path in parent.glob("*.json")
+                            if len(path.stem) == 64 and all(char in "0123456789abcdef" for char in path.stem)))
+
     def list_releases(self, application_id: str) -> tuple[ApplicationRelease, ...]:
         parent = self.root / "releases" / _key(application_id)
         if not parent.is_dir():

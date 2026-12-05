@@ -6818,6 +6818,8 @@ class DevelopmentTicketService:
                 "core_ticket_id": core_ticket_id,
             },
         )
+        from adaos.services.trial_permission_actions import invalidate_personal_actions
+        invalidate_personal_actions()
         notice = core_capability_notifications.publish_notice(ctx, updated, action)
         return {"ok": True, "published": True, "pending_action": action, "ticket": updated, "notification": notice}
 
@@ -6828,7 +6830,7 @@ class DevelopmentTicketService:
         from adaos.services.builder.automation import BuilderAutomationService
         try:
             target = _automation_target_from_ticket(ticket)
-            session = BuilderAutomationService.from_context().get_session(target["object_type"], target["object_id"]) or {}
+            session = BuilderAutomationService.from_context(background=False).get_session(target["object_type"], target["object_id"]) or {}
         except (ValueError, FileNotFoundError):
             return None
         links = _mapping(session.get("links"))
@@ -9232,6 +9234,11 @@ class DevelopmentTicketService:
                 self.reconcile_publication_permission_projection(ticket_id)
             except (KeyError, OSError, RuntimeError, ValueError):
                 logging.getLogger(__name__).warning("Trial permission request could not be restored: %s", ticket_id, exc_info=True)
+
+    def tickets_with_pending_action(self, kind: str) -> list[dict]:
+        """Read only the tickets with a retained reference to this decision family."""
+        return [_normalized_ticket_view(ticket) for ticket in self._read_snapshot()["tickets"].values()
+                if any(ref.get("kind") == kind for ref in ticket.get("pending_action_refs") or ())]
 
     def restore_ticket_pending_actions(self) -> None:
         self.restore_publication_permission_projections()

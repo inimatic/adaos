@@ -578,7 +578,7 @@ def _publish_route_response(ctx: AgentContext | None, action: dict[str, Any], re
     if route_payload:
         payload["route_payload"] = route_payload
     _emit(ctx, topic, payload, source="pending_actions.response_route")
-    if action.get("kind") == "development_ticket.publication_permission.review":
+    if action.get("kind") in {"development_ticket.publication_permission.review", "development_ticket.core_capability.available"}:
         from adaos.services.trial_permission_actions import invalidate_personal_actions
 
         invalidate_personal_actions()
