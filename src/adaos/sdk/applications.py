@@ -2269,7 +2269,8 @@ def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_
     local_subnet = _local_subnet_ref() if (model.get("application") or {}).get("publisher_ref") else ""
     public_channels = None
     if local_subnet and (model.get("application") or {}).get("publisher_ref") == local_subnet:
-        public_channels = _publisher_channels(_service().store.get_application(token).legacy_project_id)
+        project_id = model["application"].get("legacy_project_id") or _service().store.get_application(token).legacy_project_id
+        public_channels = _publisher_channels(project_id)
     model["dashboard"] = project_application_dashboard(
         model, local_subnet_ref=local_subnet, public_channels=public_channels)
     return model
