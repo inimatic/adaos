@@ -198,6 +198,32 @@ def test_response_materialization_can_leave_chat_projection_to_its_owner() -> No
     assert conversation_store.list_projection("conv.owned.projection")["messages"][0]["text"] == "Owned projection"
 
 
+def test_tool_message_actions_reach_the_live_chat_and_retained_thread() -> None:
+    bus = LocalEventBus()
+    seen: list[Event] = []
+    bus.subscribe("io.out.chat.append", seen.append)
+    action = {
+        "id": "open-preview",
+        "label": "Open Preview",
+        "action": {"type": "openUrl", "params": {"url": "/?webspace_id=desktop-dev", "target": "_blank"}},
+    }
+    scope = dict(webspace_id="desktop", conversation_id="conv.preview.link", channel_id="builder",
+                 thread_id="project.notes", owner="skill:test", request_id="preview.request", bus=bus)
+    result = {"message": "Preview is ready", "message_actions": [action]}
+    first = conversation_response.materialize_tool_result(result, **scope)
+    replay = conversation_response.materialize_tool_result(result, **scope)
+
+    assert first["stored_message"]["id"] == replay["stored_message"]["id"]
+    assert seen[0].payload["actions"] == [action]
+    messages = chat.history("conv.preview.link", thread_id="project.notes")["messages"]
+    assert len(messages) == 1
+    assert messages[0]["actions"] == [action]
+    assert "actions" not in conversation_response.materialize_tool_result(
+        {"message": "Available commands", "actions": ["repair"]},
+        **{**scope, "request_id": "separate.request"},
+    )["published_chat"][0]
+
+
 def test_tool_result_receipt_only_message_is_not_materialized() -> None:
     bus = LocalEventBus()
     seen: list[Event] = []

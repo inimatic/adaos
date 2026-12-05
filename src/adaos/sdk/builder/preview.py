@@ -350,6 +350,7 @@ def select_project(
             for item in components.get("owned") or []
             if isinstance(item, Mapping)
         ]
+        primary_ref = next((item.get("ref") for item in owned if item.get("role") == "primary"), None)
         preview_state = {
             "selected_project_ref": f"project:{project_id}",
             "selected_project_id": project_id,
@@ -374,6 +375,7 @@ def select_project(
                 object_id=project_id,
                 title=title,
                 description=description,
+                primary_ref=primary_ref,
                 persist_projection=False,
             )
         )
