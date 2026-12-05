@@ -70,10 +70,12 @@ def test_builder_recovers_owned_legacy_replies_without_moving_other_dialogs():
         )["id"]
 
     source = write(legacy, links.BUILDER_OWNER, "user")
+    assert links.builder_history_conversation_id("review", legacy) == legacy
     untouched = write(foreign, "skill:other", "user")
     unrelated = write(similar, links.BUILDER_OWNER, "user")
     assert links.ensure_builder_conversation("review")["conversation_id"] == canonical
     assert links.builder_conversation_id("review", legacy) == canonical
+    assert links.builder_history_conversation_id("review", legacy) == canonical
     assert conversation_store.get_conversation(legacy)["status"] == "merged"
     # An older writer may already have been in flight when the alias was merged.
     reply = write(legacy, links.BUILDER_OWNER, "assistant")

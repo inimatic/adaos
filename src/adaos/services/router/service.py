@@ -2412,7 +2412,7 @@ class RouterService:
             explicit_channel_id = str(requested_channel_id or "").strip()
             if explicit_conversation_id:
                 if explicit_channel_id == BUILDER_DIALOG_CHANNEL_ID:
-                    return conversation_links.builder_conversation_id(ws, explicit_conversation_id)
+                    return conversation_links.builder_history_conversation_id(ws, explicit_conversation_id)
                 return explicit_conversation_id
             if explicit_channel_id:
                 resolved = _conversation_id_for_dialog_channel(ws, explicit_channel_id)
