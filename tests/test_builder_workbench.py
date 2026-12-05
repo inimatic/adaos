@@ -1907,16 +1907,70 @@ def test_selection_bootstrap_does_not_inspect_context_or_preview(monkeypatch, tm
     assert service.selection_projection("unbound")["selection"]["object_id"] == "builder"
 
 
-@pytest.mark.asyncio
-async def test_slow_context_projection_cannot_restore_an_obsolete_project(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("kind", "selected", "topic", "thread"),
+    [
+        ("scenario", "builder", "prompt-project:scenario:builder", "prompt-project:scenario:builder"),
+        ("skill", "notes", "builder:desktop:notes", "thread.builder.desktop.notes"),
+    ],
+)
+def test_authoring_chat_uses_selected_component_while_previous_preview_is_bound(
+    tmp_path: Path, kind: str, selected: str, topic: str, thread: str
+) -> None:
     service = BuilderWorkbenchService(state_dir=tmp_path / "state")
-    service.set_selected_project(source_webspace_id="desktop", object_type="scenario",
-        object_id="first", persist_projection=False)
+    service.set_active_draft(source_webspace_id="desktop", active_draft_id=None,
+                             runtime_scenario_id="natural_retouch", persist_projection=False)
+    service.set_selected_project(source_webspace_id="desktop", object_type=kind, object_id=selected)
+
+    for read in (service.selection_projection, service.runtime_projection):
+        state = read("desktop")["selection"]
+        assert state["ref"] == f"{kind}:{selected}"
+        assert (state["conversation_topic_id"], state["conversation_thread_id"]) == (topic, thread)
+    assert service.get_workspace_binding("desktop")["runtime_scenario_id"] == "natural_retouch"
+
+
+def test_project_chat_uses_its_retained_primary_even_with_a_shared_skill_preview(monkeypatch, tmp_path: Path) -> None:
+    from adaos.sdk.builder import preview
+    from adaos.sdk.developer import compositions
+
+    service = BuilderWorkbenchService(state_dir=tmp_path / "state")
+    monkeypatch.setattr(preview, "_service", lambda: service)
+    monkeypatch.setattr(compositions, "get", lambda _: {"components": {"owned": [
+        {"role": "supporting", "ref": "scenario:shared"}, {"role": "primary", "ref": "skill:notes"},
+    ]}})
+    monkeypatch.setattr(compositions, "resolve_presentation", lambda *args, **kwargs: {"presentation": "scenario:skill_preview"})
+    result = preview.select_project("project", "notes_app", ensure_ready=False, publish_event=False)
+    assert result["runtime_scenario_id"] == "skill_preview"
+    service.set_selected_project(source_webspace_id="desktop", object_type="project", object_id="notes_app",
+                                 title="Notes")
+    for read in (service.selection_projection, service.runtime_projection):
+        state = read("desktop")["selection"]
+        assert state["context_topic_id"] == "prompt-project:project:notes_app"
+        assert state["conversation_thread_id"] == "thread.builder.desktop.notes"
+
+
+def test_selection_preserves_a_legacy_draft_conversation_without_a_scenario(tmp_path: Path) -> None:
+    service = BuilderWorkbenchService(state_dir=tmp_path / "state")
+    service.set_active_draft(source_webspace_id="desktop", active_draft_id="draft.notes",
+                             runtime_scenario_id="web_desktop", persist_projection=False)
+    for read in (service.selection_projection, service.runtime_projection):
+        assert read("desktop")["selection"]["conversation_thread_id"] == "thread.builder.desktop.draft.notes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["scenario", "project"])
+async def test_slow_context_projection_cannot_restore_an_obsolete_project(monkeypatch, tmp_path: Path, kind: str) -> None:
+    service = BuilderWorkbenchService(state_dir=tmp_path / "state")
+    def select(component):
+        service.set_selected_project(source_webspace_id="desktop", object_type=kind,
+            object_id="composed" if kind == "project" else component,
+            primary_ref=f"scenario:{component}" if kind == "project" else None,
+            persist_projection=False)
+    select("first")
     old = service.selection_projection("desktop")
 
     def slow_projection(_self, source, **_kwargs):
-        service.set_selected_project(source_webspace_id=source, object_type="scenario",
-            object_id="second", persist_projection=False)
+        select("second")
         return old
 
     monkeypatch.setattr(BuilderWorkbenchService, "runtime_projection", slow_projection)
