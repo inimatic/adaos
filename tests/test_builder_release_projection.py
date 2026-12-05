@@ -1,7 +1,7 @@
 from copy import deepcopy
 from types import SimpleNamespace
 
-from adaos.services.builder.release_projection import project_release_lineage
+from adaos.sdk.builder._legacy_edition_tree import project_release_lineage
 
 
 def test_maintenance_source_position_requires_the_approved_stable_source_and_unambiguous_change(tmp_path, monkeypatch):

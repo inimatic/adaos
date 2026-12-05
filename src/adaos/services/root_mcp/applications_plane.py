@@ -79,12 +79,59 @@ def _builder_contracts() -> list[RootMcpToolContract]:
         "iterations": {"type": "array", "items": {"type": "object"}},
     }, required=["revision", "draft", "cards", "iterations"])
     release_digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    published_position = {"type": ["object", "null"], "properties": {"version": {"type": "string"},
+                          "release_digest": release_digest}, "required": ["version", "release_digest"]}
+    track_position = schema_object(properties={"draft_count": revision, "private_beta": published_position},
+                                   required=["draft_count", "private_beta"])
     edition_view = schema_object(properties={
         "release_digest": release_digest, "version": {"type": "string"}, "source_ref": {"type": "object"},
         "candidate_id": {"type": ["string", "null"]}, "parent_release_digest": digest_or_null,
         "report_digest": digest_or_null, "checks": {"type": "object", "maxProperties": 24},
     }, required=["release_digest", "version", "source_ref", "candidate_id", "parent_release_digest", "report_digest", "checks"])
     result = [
+        RootMcpToolContract(
+            id="applications.development.get_edition_facts", title="Read publisher edition facts",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="Read exact release identities, current work tracks, working source basis and paged Beta history.",
+            input_schema=schema_object(properties={**application_id, "webspace_id": source_webspace,
+                "history_offset": revision, "history_limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "expected_revision": release_digest}, required=["application_id"]),
+            output_schema=result_response(schema_object(properties={
+                "schema": {"const": "adaos.applications.edition_facts.v1"}, **application_id, "webspace_id": source_webspace,
+                "revision": release_digest, "development": schema_object(properties={
+                    "version": {"type": ["string", "null"]}, "basis": {"type": ["object", "null"]}}, required=["version", "basis"]),
+                "channels": schema_object(properties={"stable": published_position, "beta": published_position}, required=["stable", "beta"]),
+                "tracks": schema_object(properties={"development": track_position, "maintenance": track_position},
+                                        required=["development", "maintenance"]),
+                "selected": {"type": ["object", "null"], "properties": {"release_digest": release_digest}, "required": ["release_digest"]},
+                "history": {"type": "array", "maxItems": 50, "items": {"type": "object"}},
+                "history_total": revision, "next_offset": {"type": ["integer", "null"]}},
+                required=["schema", "application_id", "webspace_id", "revision", "development", "channels",
+                          "tracks", "selected", "history", "history_total", "next_offset"])),
+            required_capability="applications.develop", metadata={**metadata, "adapter": "adaos.sdk.applications",
+                "handler": "get_edition_facts"}),
+        RootMcpToolContract(
+            id="applications.development.plan_source_alignment", title="Review development source alignment",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="Compare the exact public Stable and its accepted parent with the publisher's whole working Project.",
+            input_schema=schema_object(properties={**application_id, "release_digest": release_digest},
+                                       required=["application_id", "release_digest"]),
+            output_schema=result_response({"type": "object", "required": ["plan_digest", "release_digest", "state",
+                "working_digest", "changed_count", "conflict_count", "conflicts"]}),
+            required_capability="applications.develop", metadata={**metadata, "adapter": "adaos.sdk.applications",
+                "handler": "plan_source_alignment", "prerequisite_reads": ["applications.development.get_edition_facts"]}),
+        RootMcpToolContract(
+            id="applications.development.apply_source_alignment", title="Adopt reviewed Stable source into development",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="Apply or resume the exact publisher-reviewed plan and retain its development source in Forge.",
+            input_schema=schema_object(properties={**application_id, "release_digest": release_digest, "plan_digest": release_digest},
+                                       required=["application_id", "release_digest", "plan_digest"]),
+            output_schema=result_response({"oneOf": [
+                {"type": "object", "required": ["schema", "state", "application_id", "release_digest", "plan_digest",
+                                                "result_digest", "source_commit", "source_branch"]},
+                schema_object(properties={"would_apply": release_digest}, required=["would_apply"])]}), side_effects="write",
+            required_capability="applications.develop", metadata={**metadata, "adapter": "adaos.sdk.applications",
+                "handler": "apply_source_alignment", "prerequisite_reads": ["applications.development.plan_source_alignment"]}),
         RootMcpToolContract(
             id="applications.development.read_edition_source", title="Read retained edition source",
             surface=RootMcpSurface.DEVELOPMENT,
@@ -4196,6 +4243,20 @@ def _handle_compare_editions(arguments: dict[str, Any], *, dry_run: bool) -> dic
     return _builder_sdk().compare_editions(**_builder_request(arguments))
 
 
+def _handle_edition_facts(arguments, *, dry_run):
+    return _sdk().get_edition_facts(**_builder_request(arguments))
+
+
+def _handle_plan_source_alignment(arguments, *, dry_run):
+    return _sdk().plan_source_alignment(**_builder_request(arguments))
+
+
+def _handle_apply_source_alignment(arguments, *, dry_run):
+    if dry_run:
+        return {"would_apply": arguments["plan_digest"]}
+    return _sdk().apply_source_alignment(**_builder_request(arguments))
+
+
 def _handle_read_edition_source(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     return _builder_sdk().read_edition_source(**_builder_request(arguments))
 
@@ -4984,6 +5045,9 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.development.list_operations": _handle_development_list_operations,
         "applications.development.work_plan": _handle_work_plan,
         "applications.development.compare_editions": _handle_compare_editions,
+        "applications.development.get_edition_facts": _handle_edition_facts,
+        "applications.development.plan_source_alignment": _handle_plan_source_alignment,
+        "applications.development.apply_source_alignment": _handle_apply_source_alignment,
         "applications.development.read_edition_source": _handle_read_edition_source,
         "applications.development.change_work_plan": _handle_change_work_plan,
         "applications.development.get_operation": _handle_development_get_operation,

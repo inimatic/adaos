@@ -2289,6 +2289,52 @@ def _publisher_stable_release(application_id: str) -> dict | None:
     return {**store.get_release(application_id, digest).to_dict(), "published_at": timestamp or None}
 
 
+def _publisher_application(application_id: str):
+    _admit_active_skill_capability("applications.develop")
+    store = _service().store
+    app = store.get_application(application_id)
+    if app.publisher_ref != _local_subnet_ref():
+        raise ValueError("Only the Application publisher can read or change its development source")
+    return store, app
+
+
+def get_edition_facts(application_id: str, *, webspace_id: str = "desktop", history_offset: int = 0,
+                      history_limit: int = 20, expected_revision: str | None = None) -> dict:
+    """Read versioned edition identities, track membership and local selection."""
+    from adaos.services.applications.edition_facts import edition_facts
+    from adaos.services.applications.source_alignment import read_basis
+
+    store, app = _publisher_application(application_id)
+    lifecycle = get_lifecycle(app.application_id, webspace_id=webspace_id)
+    positions = _publisher_edition_positions(app.application_id, lifecycle)
+    return edition_facts(app.application_id, webspace_id, positions, lifecycle.get("runtime") or {},
+                        basis=read_basis(store.state_dir, app), history_offset=history_offset,
+                        history_limit=history_limit, expected_revision=expected_revision)
+
+
+def _source_alignment(application_id):
+    from adaos.services.applications.source_alignment import SourceAlignment
+    from adaos.services.root.service import RootDeveloperService
+
+    store, app = _publisher_application(application_id)
+    ctx = require_ctx("sdk.applications")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    root = RootDeveloperService(ctx=owner)
+    releases = root.artifact_release_repository(role="hub")
+    return SourceAlignment(store, app, root.project_source_sync(),
+                           lambda: releases.get_channel(app.legacy_project_id, "stable").release_digest)
+
+
+def plan_source_alignment(application_id: str, release_digest: str) -> dict:
+    """Compare DEV with the exact published source and its accepted parent."""
+    return _source_alignment(application_id).plan(release_digest)
+
+
+def apply_source_alignment(application_id: str, release_digest: str, plan_digest: str) -> dict:
+    """Resume or apply the reviewed source plan, without selecting or publishing a release."""
+    return _source_alignment(application_id).apply(release_digest, plan_digest)
+
+
 def _publisher_edition_positions(application_id: str, lifecycle: Mapping) -> dict:
     from adaos.services.applications.runtime_integrity import observe_development_alpha
     from adaos.services.builder.edition_evidence import published_parent, release_source_position
@@ -5704,6 +5750,9 @@ __all__ = [
     "get_runtime_revisions",
     "get_lifecycle",
     "get_lifecycle_for_source",
+    "get_edition_facts",
+    "plan_source_alignment",
+    "apply_source_alignment",
     "list_lifecycle_operations",
     "plan_lifecycle",
     "apply_lifecycle_operation",
