@@ -289,6 +289,8 @@ def test_registry_projection_rebuilds_dev_projects_and_queries_without_manifest_
 
     assert [item["id"] for item in listed] == ["beta"]
     assert listed[0]["readme"] == "# Beta\n\nOperator setup guide.\n"
+    listed[0]["components"]["owned"].clear()
+    assert service.list_development_projects(query="beta title")[0]["components"]["owned"]
     assert owners[0]["id"] == "alpha"
     assert owners[0]["primary_ref"] == "scenario:alpha"
 

@@ -54,7 +54,8 @@ class WorkflowAuthority:
         cls._safe_stat(path)
         return path
 
-    def _directory_path(self, project_ref):
+    @staticmethod
+    def _directory_key(project_ref):
         if not isinstance(project_ref, str):
             raise WorkflowAuthorityRejected("Invalid workflow authority target")
         kind, separator, identity = project_ref.partition(":")
@@ -66,7 +67,10 @@ class WorkflowAuthority:
             or "\0" in project_ref
         ):
             raise WorkflowAuthorityRejected("Invalid workflow authority target")
-        key = hashlib.sha256(project_ref.encode("utf-8")).hexdigest()
+        return kind, hashlib.sha256(project_ref.encode("utf-8")).hexdigest()
+
+    def _directory_path(self, project_ref):
+        kind, key = self._directory_key(project_ref)
         return self.state_dir / "builder" / "workflow_authority" / kind / key
 
     def directory(self, project_ref):
@@ -116,20 +120,20 @@ class WorkflowAuthority:
 
     def catalog_reader(self):
         """Use a directory snapshot for discovery during one catalog observation."""
-        directories: dict[Path, set[str]] = {}
+        directories: dict[str, set[str]] = {}
 
         def read(project_ref):
-            path = self._directory_path(project_ref)
-            parent = path.parent
-            if parent not in directories:
+            kind, key = self._directory_key(project_ref)
+            if kind not in directories:
+                parent = self.state_dir / "builder" / "workflow_authority" / kind
                 names: set[str] = set()
                 if self._safe_stat(parent) is not None:
                     with os.scandir(parent) as entries:
                         names = {os.path.normcase(entry.name) for entry in entries}
-                directories[parent] = names
+                directories[kind] = names
             # Validate each discovered head with the normal link, identity and
             # receipt checks. The snapshot is local to this read-only listing.
-            return self.read(project_ref) if os.path.normcase(path.name) in directories[parent] else None
+            return self.read(project_ref) if key in directories[kind] else None
 
         return read
 
