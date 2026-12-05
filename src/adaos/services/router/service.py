@@ -51,6 +51,7 @@ from adaos.services.skill.manager import SkillManager
 from adaos.sdk.io.context import io_meta
 from adaos.services import (
     conversation_context,
+    conversation_links,
     conversation_response,
     conversation_store,
     dialog_runtime,
@@ -2235,7 +2236,6 @@ class RouterService:
 
         def _source_mentions_builder_dialog(webspace_id: str, *sources: Any) -> bool:
             ws = str(webspace_id or "default").strip() or "default"
-            builder_conversation_id = _skill_conversation_id(BUILDER_SKILL_ID, ws)
             for source in sources:
                 if not isinstance(source, dict):
                     continue
@@ -2253,7 +2253,10 @@ class RouterService:
                     or source.get("conversationId")
                     or ""
                 ).strip()
-                if conversation_id == builder_conversation_id:
+                if conversation_id == f"{conversation_links.BUILDER_CONVERSATION_ID}.{ws}" or (
+                    conversation_id == conversation_links.BUILDER_CONVERSATION_ID
+                    and conversation_id == conversation_links.builder_conversation_id(ws)
+                ):
                     return True
                 owner = str(source.get("owner") or source.get("conversation_owner") or "").strip()
                 if owner == f"skill:{BUILDER_SKILL_ID}":
@@ -2406,9 +2409,11 @@ class RouterService:
         ) -> str:
             ws = str(webspace_id or "default").strip() or "default"
             explicit_conversation_id = str(requested_conversation_id or "").strip()
-            if explicit_conversation_id:
-                return explicit_conversation_id
             explicit_channel_id = str(requested_channel_id or "").strip()
+            if explicit_conversation_id:
+                if explicit_channel_id == BUILDER_DIALOG_CHANNEL_ID:
+                    return conversation_links.builder_history_conversation_id(ws, explicit_conversation_id)
+                return explicit_conversation_id
             if explicit_channel_id:
                 resolved = _conversation_id_for_dialog_channel(ws, explicit_channel_id)
                 if resolved:
@@ -5192,7 +5197,9 @@ class RouterService:
                 prefix = "agent:conversation_companions:"
                 if agent_id.startswith(prefix):
                     action_payload["character_id"] = agent_id[len(prefix):]
-            if not conversation_id:
+            if skill == BUILDER_SKILL_ID and owner == conversation_links.BUILDER_OWNER:
+                conversation_id = conversation_links.builder_conversation_id(webspace_id, conversation_id)
+            elif not conversation_id:
                 conversation_id = _skill_conversation_id(skill, webspace_id)
             await _attach_dialog_context_payload(
                 action_payload,
@@ -6850,7 +6857,7 @@ class RouterService:
                             owner=str(agent.get("owner") or f"skill:{skill}").strip(),
                             default_skill=skill,
                             default_tool=talk_tool,
-                            conversation_id=f"conv.skill.{skill}.default.{ws}",
+                            conversation_id=_skill_conversation_id(skill, ws),
                             active_agent_id=str(agent.get("id") or "").strip(),
                             active_agent_label=str(agent.get("label") or "").strip(),
                             active_agent_owner=str(agent.get("owner") or f"skill:{skill}").strip(),

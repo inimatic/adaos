@@ -24,9 +24,28 @@ def _safe_id(value: Any, default: str) -> str:
     return token or default
 
 
-def builder_conversation_id(webspace_id: str | None = None) -> str:
-    del webspace_id
+def builder_conversation_id(webspace_id: str | None = None, requested_id: str | None = None) -> str:
+    """Resolve the default Builder address, including replies carrying its old Webspace alias."""
+    scoped_id = f"{BUILDER_CONVERSATION_ID}.{_safe_id(webspace_id, 'default')}"
+    if requested_id and requested_id not in (scoped_id, BUILDER_CONVERSATION_ID):
+        return requested_id
+    if webspace_id is not None:
+        existing = conversation_store.get_conversation(BUILDER_CONVERSATION_ID)
+        if existing and existing.get("owner") != BUILDER_OWNER:
+            return scoped_id
     return BUILDER_CONVERSATION_ID
+
+
+def builder_history_conversation_id(webspace_id: str, requested_id: str) -> str:
+    """Keep existing history readable until its durable migration has completed."""
+    if requested_id == f"{BUILDER_CONVERSATION_ID}.{_safe_id(webspace_id, 'default')}":
+        legacy = conversation_store.get_conversation(requested_id)
+        if legacy and (
+            legacy.get("owner") != BUILDER_OWNER or legacy.get("status") != "merged"
+            or (legacy.get("meta") or {}).get("merged_into") != BUILDER_CONVERSATION_ID
+        ):
+            return requested_id
+    return builder_conversation_id(webspace_id, requested_id)
 
 
 def builder_topic_ref(
@@ -136,12 +155,8 @@ def ensure_builder_conversation(webspace_id: str | None = None) -> dict[str, Any
     stored = False
     try:
         if conversation_store.ensure_schema():
-            existing = conversation_store.get_conversation(cid)
-            # A legacy generic ingress may already own this identifier. Never
-            # take over that conversation or merge its messages into Builder.
-            scoped = bool(existing and existing.get("owner") != BUILDER_OWNER)
-            if scoped:
-                cid = f"{BUILDER_CONVERSATION_ID}.{ws}"
+            cid = builder_conversation_id(ws)
+            scoped = cid != BUILDER_CONVERSATION_ID
             conversation_store.upsert_conversation(
                 conversation_id=cid,
                 webspace_id=ws if scoped else "global",
@@ -159,6 +174,7 @@ def ensure_builder_conversation(webspace_id: str | None = None) -> dict[str, Any
                 conversation_store.merge_conversations_by_prefix(
                     prefix=f"{BUILDER_CONVERSATION_ID}.",
                     target_conversation_id=cid,
+                    expected_owner=BUILDER_OWNER,
                 )
             conversation_store.upsert_dialog_channel(
                 webspace_id=ws,

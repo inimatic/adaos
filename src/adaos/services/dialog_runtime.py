@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Mapping
 
-from adaos.services import conversation_store
+from adaos.services import conversation_links, conversation_store
 from adaos.services.eventbus import emit as bus_emit
 
 
@@ -238,6 +238,8 @@ def activate_channel(
     now = time.time()
     ws = _webspace_id(webspace_id)
     scope = transport_focus_scope(ws, scope_meta)
+    if channel_id == conversation_links.BUILDER_CHANNEL_ID and owner == conversation_links.BUILDER_OWNER:
+        conversation_id = conversation_links.builder_conversation_id(ws, _clean(conversation_id))
     state = DialogChannelState(
         webspace_id=ws,
         channel_id=_clean(channel_id) or "general",
