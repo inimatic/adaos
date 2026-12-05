@@ -558,6 +558,7 @@ def _project_selection(
     *,
     title: Any = None,
     description: Any = None,
+    primary_ref: str | None = None,
     previous: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     kind = str(object_type or "scenario").strip().lower().rstrip("s")
@@ -569,7 +570,7 @@ def _project_selection(
         description if description is not None else (old.get("description") if same_project else "")
     ).strip()
     context_topic_id = f"prompt-project:{kind}:{project_id}"
-    return {
+    selection = {
         "schema": "adaos.builder.project_selection.v2",
         "object_type": kind,
         "object_id": project_id,
@@ -579,6 +580,13 @@ def _project_selection(
         "context_topic_id": context_topic_id,
         "context_thread_id": context_topic_id,
     }
+    if kind == "project":
+        primary = primary_ref or (old.get("primary_ref") if same_project else None)
+        if primary:
+            if not isinstance(primary, str) or not re.fullmatch(r"(scenario|skill):[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", primary):
+                raise ValueError("the primary conversation component must identify a scenario or skill")
+            selection["primary_ref"] = primary
+    return selection
 
 
 def _require_project_selection_v2(
@@ -606,6 +614,37 @@ def _require_project_selection_v2(
         description=previous.get("description"),
         previous=previous,
     )
+
+
+def _selection_with_conversation(binding: Mapping[str, Any], source_id: str) -> dict[str, Any]:
+    from adaos.services.conversation_links import builder_topic_ref
+
+    runtime = str(binding.get("runtime_scenario_id") or "")
+    selection = _require_project_selection_v2(
+        binding.get("selection"), fallback_object_id=runtime or "builder"
+    )
+    kind, target = selection["object_type"], selection["object_id"]
+    if kind == "project":
+        if primary := selection.get("primary_ref"):
+            kind, _, target = primary.partition(":")
+        elif runtime and runtime != BUILDER_RUNTIME_FALLBACK_SCENARIO_ID:
+            # Older project bindings recorded their primary scenario as the Preview runtime.
+            kind, target = "scenario", runtime
+    legacy_draft = None
+    if kind == "scenario" and target in {"builder", BUILDER_RUNTIME_FALLBACK_SCENARIO_ID}:
+        if runtime in {"", BUILDER_RUNTIME_FALLBACK_SCENARIO_ID}:
+            legacy_draft = binding.get("active_draft_id")
+    topic = builder_topic_ref(
+        source_id, active_draft_id=legacy_draft,
+        scenario_id=target if kind == "scenario" else None,
+        project_id=legacy_draft or target,
+        dev_webspace_id=binding.get("preview_webspace_id") or f"{source_id}-dev",
+    )
+    return {
+        **selection,
+        "conversation_topic_id": topic["topic_id"],
+        "conversation_thread_id": topic["thread_id"],
+    }
 
 
 def _preview_runtime_projection(value: Any) -> dict[str, Any]:
@@ -1495,6 +1534,7 @@ class BuilderWorkbenchService:
         object_id: str,
         title: str | None = None,
         description: str | None = None,
+        primary_ref: str | None = None,
         persist_projection: bool = False,
     ) -> dict[str, Any]:
         source_id = self.resolve_source_webspace_id(source_webspace_id)
@@ -1514,6 +1554,7 @@ class BuilderWorkbenchService:
                 object_id,
                 title=title,
                 description=description,
+                primary_ref=primary_ref,
             )
             raw_binding["preview_target"] = None
             raw_binding["updated_at"] = _now()
@@ -1525,6 +1566,7 @@ class BuilderWorkbenchService:
             object_id,
             title=title,
             description=description,
+            primary_ref=primary_ref,
             previous=previous,
         )
         if selection == previous:
@@ -2465,22 +2507,7 @@ class BuilderWorkbenchService:
         source_id = self.resolve_source_webspace_id(source_webspace_id)
         binding = self.get_workspace_binding(source_id)
         data_profile = self._preview_data_profile(binding, source_id)
-        selection = _require_project_selection_v2(
-            binding.get("selection") if isinstance(binding.get("selection"), Mapping) else None
-        )
-        dialog = binding.get("dialog") if isinstance(binding.get("dialog"), Mapping) else {}
-        context_topic_id = str(selection.get("context_topic_id") or "").strip()
-        context_thread_id = str(selection.get("context_thread_id") or context_topic_id).strip()
-        conversation_topic_id = str(dialog.get("topic_id") or context_topic_id).strip()
-        conversation_thread_id = str(dialog.get("thread_id") or conversation_topic_id).strip()
-        selection.update(
-            {
-                "context_topic_id": context_topic_id,
-                "context_thread_id": context_thread_id,
-                "conversation_topic_id": conversation_topic_id,
-                "conversation_thread_id": conversation_thread_id,
-            }
-        )
+        selection = _selection_with_conversation(binding, source_id)
         return {
             "schema": "adaos.builder.runtime_projection.v1",
             "source_webspace_id": source_id,
@@ -2536,16 +2563,8 @@ class BuilderWorkbenchService:
     def selection_projection(self, source_webspace_id: str) -> dict[str, Any]:
         """Bootstrap the entity address without inspecting plans, traces or previews."""
         raw = _read_json(self.binding_path(source_webspace_id))
-        selection = _require_project_selection_v2(
-            raw.get("selection") if isinstance(raw.get("selection"), Mapping) else None,
-            fallback_object_id=str(raw.get("runtime_scenario_id") or "builder"),
-        )
-        dialog = raw.get("dialog") if isinstance(raw.get("dialog"), Mapping) else {}
-        topic = str(dialog.get("topic_id") or selection.get("context_topic_id") or "")
-        selection.update(conversation_topic_id=topic,
-            conversation_thread_id=str(dialog.get("thread_id") or topic))
         return {"schema": "adaos.builder.runtime_projection.v1",
-            "source_webspace_id": source_webspace_id, "selection": selection}
+            "source_webspace_id": source_webspace_id, "selection": _selection_with_conversation(raw, source_webspace_id)}
 
     async def publish_selection_projection(self, source_webspace_id: str) -> None:
         from adaos.services.yjs.doc import async_get_ydoc
@@ -2570,8 +2589,10 @@ class BuilderWorkbenchService:
             preview_state=preview_state,
         )
         latest = await asyncio.to_thread(self.selection_projection, source_id)
-        identity = lambda value: tuple((value.get("selection") or {}).get(key) for key in ("object_type", "object_id", "ref"))
-        if identity(snapshot) != identity(latest):
+        current_selection = latest.get("selection") or {}
+        selected = snapshot.get("selection") or {}
+        if any(selected.get(key) != current_selection.get(key)
+               for key in ("ref", "conversation_topic_id", "conversation_thread_id")):
             return {"ok": False, "reason": "selection_superseded", "published_webspaces": []}
         published: list[str] = []
         try:

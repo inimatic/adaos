@@ -320,12 +320,7 @@ def normalize_response_envelope(
     elif "response" in value and isinstance(value.get("response"), Mapping):
         value = dict(value["response"])
     elif "message" in value and "content" not in value:
-        value = {
-            "content": [{"type": "text", "text": str(value.get("message") or "")}],
-            "render_targets": value.get("render_targets") or DEFAULT_RENDER_TARGETS,
-            "speech_text": value.get("speech_text"),
-            "meta": value.get("meta") if isinstance(value.get("meta"), Mapping) else {},
-        }
+        value = _message_presentation(value)
     else:
         value = dict(value)
 
@@ -462,6 +457,19 @@ def plan_response_targets(
     }
 
 
+def _message_presentation(value: Mapping[str, Any]) -> dict[str, Any]:
+    # Domain data and business actions can coexist with a tool's chat message.
+    # Only actions explicitly attached to the message belong in the transcript.
+    return {
+        "conversation_id": value.get("conversation_id"),
+        "content": [{"type": "text", "text": str(value.get("message") or "").strip()}],
+        "actions": value.get("message_actions"),
+        "speech_text": value.get("speech_text"),
+        "render_targets": value.get("render_targets") or DEFAULT_RENDER_TARGETS,
+        "meta": value.get("meta") if isinstance(value.get("meta"), Mapping) else {},
+    }
+
+
 def _tool_result_response(result: Any) -> Any | None:
     value = _as_mapping(result)
     if value is None:
@@ -474,13 +482,7 @@ def _tool_result_response(result: Any) -> Any | None:
         if isinstance(nested, Mapping):
             return nested
     if str(value.get("message") or "").strip():
-        return {
-            "conversation_id": value.get("conversation_id"),
-            "content": [{"type": "text", "text": str(value.get("message") or "").strip()}],
-            "speech_text": value.get("speech_text"),
-            "render_targets": value.get("render_targets") or DEFAULT_RENDER_TARGETS,
-            "meta": value.get("meta") if isinstance(value.get("meta"), Mapping) else {},
-        }
+        return _message_presentation(value)
     return None
 
 
