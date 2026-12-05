@@ -2395,10 +2395,10 @@ async def _runtime_context(app: FastAPI):
                 return
             from adaos.services.development_tickets import DevelopmentTicketService
 
-            await asyncio.to_thread(DevelopmentTicketService().restore_publication_permission_projections)
+            await asyncio.to_thread(DevelopmentTicketService().restore_ticket_pending_actions)
         except Exception:
             logging.getLogger("adaos.development_tickets").warning(
-                "Trial permission requests could not be restored at startup", exc_info=True,
+                "Dev Ticket pending actions could not be restored at startup", exc_info=True,
             )
 
     _schedule_startup_tail(

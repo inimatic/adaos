@@ -205,6 +205,9 @@ def _callback(intent_id: str, choice: int, guard: Mapping[str, Any]) -> str:
 
 def messenger_buttons(envelope: Mapping[str, Any]) -> list[dict[str, str]]:
     data = envelope["payload"]["data"]
+    if link := data.get("builder_ticket_link"):
+        if data.get("relay_guard") and envelope.get("envelope_id", "").startswith("notification-output:"):
+            return [{"label": link["label"], "url": link["url"]}]
     labels = data.get("trial_permission_buttons")
     if not labels:
         return []

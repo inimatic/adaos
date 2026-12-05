@@ -636,6 +636,29 @@ class BuilderWorkPlans:
         sync = RootDeveloperService(ctx=get_ctx()).project_source_sync()
         return read_edition_source(self.applications, app, release_digest, component_ref, entry_name, start_line, line_count, sync=sync)
 
+    def edition_tracks(self, application_id: str) -> tuple[dict, dict]:
+        """Relate exact worker Changes to their approved iteration on either publisher track."""
+        tracks, packages = {}, {}
+        for track in TRACKS:
+            _, path = self._scope(application_id, track)
+            state = self._read(path)
+            tracks[track] = {"draft_count": len(state["draft"]["cards"])}
+            for iteration in state["iterations"]:
+                for package in iteration["packages"]:
+                    if package.get("package_id"):
+                        packages[package["package_id"]] = (track, iteration["basis"])
+        changes = {}
+        if packages:
+            for item in self.repairs.list():
+                position = packages.get(item.get("package_id"))
+                if not position:
+                    continue
+                worker = (item.get("context") or {}).get("automation") or {}
+                for key in ("change_id", "change_set_id"):
+                    if worker.get(key) and position not in changes.get(worker[key], []):
+                        changes.setdefault(worker[key], []).append(position)
+        return tracks, changes
+
     def board(self, application_id: str) -> dict:
         tracks = {}
         app, _ = self._scope(application_id, "development")

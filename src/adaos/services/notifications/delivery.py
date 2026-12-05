@@ -58,6 +58,10 @@ def _enqueue(service, con, record, endpoint, *, text=None, window_id=None, membe
     from adaos.services.trial_permission_notifications import notice_authority
 
     review = notice_authority(record)
+    from adaos.services.core_capability_notifications import notice_authority as core_authority
+    core = core_authority(record)
+    if core and not window_id and message_update is None and route["transport"] in {"telegram", "max"}:
+        data["builder_ticket_link"] = {"label": core["label"], "url": core["url"]}
     if review and not window_id and message_update is None and route["transport"] in {"telegram", "max"}:
         data["trial_permission_buttons"] = trial_labels if trial_labels is not None else review["labels"]
         data["presentation_locale"] = presentation_locale or review.get("locale")
@@ -139,6 +143,9 @@ def live_application_authority(record, ctx) -> bool:
 
     if notice_authority(record):
         return notice_is_current(record, ctx)
+    from adaos.services import core_capability_notifications as core_notice
+    if core_notice.notice_authority(record):
+        return core_notice.notice_is_current(record, ctx)
     probe = endpoint_probe_authority(record)
     if probe:
         try:

@@ -43,9 +43,9 @@ def test_alpha_reads_optional_bounded_readme_without_expanding_development_histo
     project = tmp_path / "dev/projects/example/project.yaml"
     project.parent.mkdir(parents=True)
     project.write_text("version: 1.2.3\ncomponents: {owned: []}\n", encoding="utf-8")
-    assert "readme" not in integrity._alpha_observation(ctx, "example", deep=False)
+    assert "readme" not in integrity.observe_development_alpha(ctx, "example")
     project.with_name("README.md").write_text("# Help\n" + "x" * 40000, encoding="utf-8")
-    result = integrity._alpha_observation(ctx, "example", deep=False)
+    result = integrity.observe_development_alpha(ctx, "example")
     assert result["readme"].startswith("# Help\n")
     assert len(result["readme"]) == 32768
     assert result["updated_at"]
@@ -61,7 +61,7 @@ def test_invalid_alpha_remains_observable_without_repair(tmp_path, monkeypatch, 
     def fail(**kwargs):
         raise RuntimeError("compiler-owned outputs differ")
     monkeypatch.setattr("adaos.services.artifact_pipeline.project_build.project_source_snapshot", fail)
-    result = integrity._alpha_observation(ctx, "example", deep=True)
+    result = integrity.observe_development_alpha(ctx, "example", deep=True)
     assert result["status"] == "invalid_source"
     assert result["source_error"]
     assert project.read_text(encoding="utf-8") == declaration
