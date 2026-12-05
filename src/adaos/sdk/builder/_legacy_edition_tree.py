@@ -1,4 +1,7 @@
-"""Keep editable Automation lineage distinct from installed release authority."""
+"""Frozen presentation adapter for released Builder packages using project_release_lineage.
+
+New packages render edition_facts.v1 inside their own versioned application.
+"""
 from copy import deepcopy
 
 
@@ -24,8 +27,9 @@ def project_release_lineage(nodes, *, lifecycle, workflow, positions=None):
                        summary='This release has no retained link to an editable Automation result. Its version does not identify the current DEV head.')
         elif (row.get('kind') == 'automation_result' and not retained and dev_version and row.get('version')
               and str(row['version']) != str(dev_version)):
-            row.update(status='Source snapshot unavailable', canPreview=False, canOpenAutomation=False,
-                       summary='The current DEV version differs from this Automation result, which has no retained source snapshot.')
+            row.update(canPreview=False, canOpenAutomation=False)
+            row.setdefault('status', 'Source snapshot unavailable')
+            row.setdefault('summary', 'The current DEV version differs from this Automation result, which has no retained source snapshot.')
         if row.get('kind') == 'publication_release':
             meta = (row.get('evidence') or {}).get('meta') or {}
             digest = row.get('release_digest') or meta.get('release_digest') or row.get('release')
