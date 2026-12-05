@@ -70,10 +70,11 @@ def combine(project, ancestor, published, working):
 
 
 class SourceAlignment:
-    def __init__(self, store, app, sync, public_digest):
+    def __init__(self, store, app, sync, public_digest, *, refresh_catalog):
         self.store, self.app, self.sync = store, app, sync
         self.project = app.legacy_project_id
         self.public_digest = public_digest
+        self.refresh_catalog = refresh_catalog
         self.folder = sync.root / self.project / "development-alignment"
 
     def _plan(self, digest):
@@ -172,6 +173,9 @@ class SourceAlignment:
                 self._apply_files(working, merged)
                 plan["local_applied"] = True
                 atomic_write_json(pending, plan)
+            projects = self.sync.workspace / "projects"
+            with source_write_admission(projects):
+                self.refresh_catalog(projects / self.project / "project.yaml")
             saved = self.sync.checkpoint_frozen(self.project, "development",
                 operation_id="align-" + plan["plan_digest"][7:], snapshot=merged)
             receipt = saved.get("confirmed") or {}

@@ -1270,6 +1270,15 @@ class ApplicationRegistryProjection:
             manifest_source_kind=manifest_source_kind,
         )
 
+    def refresh_development_manifest(
+        self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes
+    ) -> None:
+        """Refresh one source under the caller's development-source write lock."""
+        project = parser(path.read_bytes(), schema_bytes)
+        if project.get("id") != path.parent.name:
+            raise ValueError("The Project manifest identity differs from its source directory")
+        self.upsert_development_project(project, manifest_path=path, schema_bytes=schema_bytes)
+
     def upsert_development_project(
         self,
         project: Mapping[str, Any],
