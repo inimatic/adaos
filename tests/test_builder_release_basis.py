@@ -25,6 +25,24 @@ def test_actual_application_basis_is_independent_of_older_workflow_delivery(tmp_
     release_basis.require_change_basis(tmp_path, change)
 
 
+def test_new_work_pins_the_adopted_source_and_existing_work_keeps_its_reviewed_basis(tmp_path, installed):
+    from adaos.services.applications.source_alignment import basis_path
+
+    app, = release_basis.get_application_service(tmp_path).store.list_applications()
+    app.publisher_ref = "subnet:publisher"
+    previous = release_basis.capture(tmp_path, "desktop")
+    path = basis_path(tmp_path, app)
+    path.parent.mkdir(parents=True)
+    record = {"release_digest": "stable", "source_commit": "first", "result_digest": "inventory"}
+    path.write_text(json.dumps(record))
+    current = release_basis.capture(tmp_path, "desktop")
+    assert current["basis"]["development_source_basis"] == record
+    release_basis.require_current(tmp_path, previous["ref"])
+    path.write_text(json.dumps({**record, "source_commit": "next"}))
+    with pytest.raises(ValueError, match="rebase"):
+        release_basis.require_current(tmp_path, current["ref"])
+
+
 def test_installation_or_channel_change_invalidates_retained_basis(tmp_path, installed):
     installation, channels = installed
     before = release_basis.capture(tmp_path, "desktop")

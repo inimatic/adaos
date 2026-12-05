@@ -25,6 +25,8 @@ def basis_path(state, app):
 
 
 def read_basis(state, app):
+    if not getattr(app, "publisher_ref", None):
+        return None
     path = basis_path(state, app)
     if not path.is_file():
         return None
