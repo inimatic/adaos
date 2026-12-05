@@ -36,6 +36,18 @@ def builder_conversation_id(webspace_id: str | None = None, requested_id: str | 
     return BUILDER_CONVERSATION_ID
 
 
+def builder_history_conversation_id(webspace_id: str, requested_id: str) -> str:
+    """Keep existing history readable until its durable migration has completed."""
+    if requested_id == f"{BUILDER_CONVERSATION_ID}.{_safe_id(webspace_id, 'default')}":
+        legacy = conversation_store.get_conversation(requested_id)
+        if legacy and (
+            legacy.get("owner") != BUILDER_OWNER or legacy.get("status") != "merged"
+            or (legacy.get("meta") or {}).get("merged_into") != BUILDER_CONVERSATION_ID
+        ):
+            return requested_id
+    return builder_conversation_id(webspace_id, requested_id)
+
+
 def builder_topic_ref(
     webspace_id: str | None = None,
     *,
