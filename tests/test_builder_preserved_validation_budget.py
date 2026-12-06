@@ -26,6 +26,31 @@ def test_worker_admits_longer_checks_only_for_model_free_owned_revalidation():
     assert _generated_test_budget(value)['packaged_pytest_wall_seconds'] == 60
 
 
+def test_failed_suite_keeps_its_admitted_recheck_budget_and_diagnosis(tmp_path, monkeypatch):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.skill_factory_worker import failed_revalidation_suites
+
+    service = object.__new__(BuilderAutomationService)
+    service.runs_root = tmp_path
+    checkpoint = {'source_task_id': 'task.1', 'mode': 'validate_preserved_candidate', 'model_policy': 'forbid'}
+    monkeypatch.setattr(BuilderAutomationService, 'preflight_preserved_candidate', lambda *_a, **_kw: {
+        'session_id': 'owned', 'iteration': 1, 'preflight': {'eligible': True, 'checkpoint': checkpoint}})
+    monkeypatch.setattr(BuilderAutomationService, 'get_session', lambda *_a: {'execution_budget': {'max_wall_seconds': 200}})
+    monkeypatch.setattr(BuilderAutomationService, 'submit_turn', lambda _self, **kw: {'sent': kw['_continuation_checkpoint_override']})
+    check = {'ok': False, 'kind': 'pytest.packaged', 'path': 'skills/demo/tests', 'timeout_seconds': 300,
+             'validation_budget': {'source': 'builder.operator_revalidation', 'packaged_pytest_wall_seconds': 300}}
+    report = {'ok': False, 'checks': [check], 'errors': ['skills/demo/tests: packaged pytest failed: assertion']}
+    path = tmp_path / 'task.1/output/test_report.json'
+    atomic_write_json(path, report)
+    assert failed_revalidation_suites(tmp_path / 'task.1') == {'skills/demo/tests': 300}
+    result = service.validate_preserved_candidate(object_type='skill', object_id='owned')
+    assert result['model_policy'] == 'forbid'
+    assert result['sent']['validation_budget']['packaged_pytest_wall_seconds'] == 200
+    report['errors'].append('another contract check failed')
+    atomic_write_json(path, report)
+    assert failed_revalidation_suites(tmp_path / 'task.1') == {}
+
+
 @pytest.mark.parametrize('key,value', [('model_policy', 'allow'), ('mode', 'resume_preserved_candidate')])
 def test_worker_rejects_model_execution_with_validation_override(key, value):
     task = assignment()
