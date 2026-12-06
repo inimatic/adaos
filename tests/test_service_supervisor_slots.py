@@ -177,6 +177,39 @@ def test_service_startup_readiness_timeout_is_explicit(monkeypatch, tmp_path):
     )
 
 
+def test_drain_releases_startup_readiness_lock_and_checkpoints_its_child(tmp_path, monkeypatch):
+    import subprocess
+    from adaos.services.skill import service_supervisor as mod
+
+    supervisor = mod.ServiceSkillSupervisor()
+    spec = SimpleNamespace(skill="warming", base_url="http://127.0.0.1", health_path="/health",
+                           startup_ready_timeout_s=300, health_timeout_ms=50)
+    probed = threading.Event()
+    def warming(*_args, **_kwargs):
+        probed.set()
+        return 503, "warming"
+    monkeypatch.setattr(mod, "_http_get", warming)
+    checkpoint = tmp_path / "checkpoint"
+    script = "import pathlib, sys; sys.stdin.buffer.read(); pathlib.Path(sys.argv[1]).write_text('saved')"
+    proc = subprocess.Popen([sys.executable, "-c", script, str(checkpoint)], stdin=subprocess.PIPE)
+    try:
+        supervisor._procs[spec.skill] = proc
+        async def warming_service():
+            async with supervisor._operation_lock(spec.skill):
+                await supervisor._wait_ready(spec)
+        async def drain():
+            task = asyncio.create_task(warming_service())
+            assert await asyncio.to_thread(probed.wait, 4)
+            await asyncio.wait_for(asyncio.gather(supervisor.shutdown(), task), timeout=8)
+        asyncio.run(drain())
+        assert proc.poll() == 0 and checkpoint.read_text() == "saved"
+        assert spec.skill not in supervisor._procs
+        assert supervisor._health_states.get(spec.skill, {}).get("source") != "startup_readiness_timeout"
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+
 def test_service_supervisor_discovers_active_runtime_slot_instead_of_workspace_source():
     from adaos.services.agent_context import get_ctx
     from adaos.services.skill.service_supervisor import ServiceSkillSupervisor
