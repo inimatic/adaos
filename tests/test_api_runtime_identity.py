@@ -1287,6 +1287,7 @@ def test_admin_root_mcp_call_allows_application_workbench_tools(monkeypatch, too
         ("applications.get_operation", "applications.read"),
         ("applications.review_development_reports", "applications.publisher.triage"),
         ("applications.development.work_plan", "applications.develop"),
+        ("applications.development.list_planning_applications", "applications.develop"),
         ("applications.development.change_work_plan", "applications.develop"),
         ("users_access.current_profile", "profile.read.self"),
         ("users_access.update_current_profile", "profile.write.self"),
