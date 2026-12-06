@@ -143,6 +143,9 @@ def live_application_authority(record, ctx) -> bool:
 
     if notice_authority(record):
         return notice_is_current(record, ctx)
+    from adaos.services.builder import trial_review_actions
+    if trial_review_actions.notice_authority(record):
+        return trial_review_actions.notice_is_current(record, ctx)
     from adaos.services import core_capability_notifications as core_notice
     if core_notice.notice_authority(record):
         return core_notice.notice_is_current(record, ctx)

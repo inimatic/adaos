@@ -1,0 +1,153 @@
+"""Project an owner's Trial verdict into Pending Actions and selected notification channels."""
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import logging
+
+from adaos.domain.notifications import ProducerBinding
+from adaos.sdk import navigation
+from adaos.services import conversation_interactions as interactions, conversation_store
+from adaos.services.notifications.runtime import NotificationService
+from adaos.services.personalization_runtime import current_subnet_id
+from adaos.services.trial_permission_actions import owner_ref
+
+
+KIND = "builder.trial.result_review"
+OWNER = "core:builder-review"
+CATEGORY = "builder.trial_review"
+APPLICATION = "adaos.pending-actions"
+_TERMINAL = {"completed", "cancelled", "superseded", "expired"}
+_MANIFEST = {"schema": "adaos.notifications.manifest.v1", "categories": [{
+    "id": CATEGORY, "title_key": "pending_actions.trial_review.title", "purpose_key": "pending_actions.trial_review.purpose",
+    "source_event": KIND, "payload_schema": {"type": "object", "additionalProperties": False,
+        "required": ["message", "interaction_id"], "properties": {"message": {"type": "string", "maxLength": 3000},
+            "interaction_id": {"type": "string", "maxLength": 160}}},
+    "actions": [{"kind": "interaction", "target": "{interaction_id}"}],
+    "recipient_policy": "current_user", "default_mode": "center_only", "maximum_urgency": "normal",
+    "sensitivity": "private", "lifetime_seconds": 30 * 86400, "template": {"en": "{message}", "ru": "{message}"},
+}]}
+
+
+def notice_authority(record):
+    binding = record.get("producer_binding") or {}
+    source = binding.get("authority") or {}
+    if (record.get("application_id") == APPLICATION and record.get("category_id") == CATEGORY
+            and record.get("author_ref") == OWNER and source.get("origin") == KIND
+            and binding.get("principal_ref") == record.get("principal_ref") and source.get("notice_id") == record.get("source_id")):
+        return source
+    return None
+
+
+def notice_is_current(record, ctx):
+    from adaos.services.component_updates import ComponentUpdateService
+    source = notice_authority(record)
+    if not source or record["principal_ref"] != owner_ref(ctx) or record["subnet_ref"] != "subnet:" + current_subnet_id(ctx):
+        return False
+    review = ComponentUpdateService().trial_review(source["notice_id"])
+    return bool(review and review["candidate_ref"] == source["candidate_ref"] and review["application_id"] == source["application_id"])
+
+
+def _copy(review, ru):
+    title = ("Проверить " if ru else "Review ") + f"{review['title']} {review['version']}"
+    lines = [("Builder ждёт вашего решения по Trial на столе " if ru else "Builder is waiting for your Trial verdict on ") +
+             review["target"]["webspace_id"] + ".", *review["changes"][:3]]
+    if review.get("changed_path_count") is not None:
+        lines.append(("Изменено файлов — " if ru else "Files changed — ") + str(review["changed_path_count"]))
+    if review.get("tests"):
+        lines.append(("Тесты — " if ru else "Tests — ") + str(review["tests"]))
+    if review.get("commit_hash"):
+        lines.append(("Ревизия — " if ru else "Revision — ") + review["commit_hash"][:12])
+    if review["ticket_ids"]:
+        lines.append("Dev Tickets · " + ", ".join(review["ticket_ids"][:5]))
+    lines.append("Проверьте приложение. Замечания можно включить в план доработки." if ru else
+                 "Check the application. You can add findings to the rework plan.")
+    return title, "\n".join(lines)
+
+
+def _interaction(identity, principal, review, locale):
+    stored = conversation_store.get_interaction(identity)
+    if not stored:
+        ru = locale == "ru"
+        title, prompt = _copy(review, ru)
+        target = {key: review[key] for key in ("notice_id", "application_id", "candidate_ref")}
+        target.update(webspace_id=review["target"]["webspace_id"], scenario_id=review["target"]["scenario_id"])
+        choices = [("open_trial", "Открыть Trial" if ru else "Open Trial"),
+                   ("plan_changes", "План доработки" if ru else "Plan changes")]
+        stored = interactions.create_interaction(conversation_id="builder-review:" + review["notice_id"],
+            interaction_id=identity, owner=OWNER, prompt=prompt, input_spec={"kind": "choice"},
+            task_ref={"id": review["change_set_id"]}, expires_at=review["expires_at"],
+            actions=[{"action_id": key, "command": key, "value": key, "label": label, "preset": "open",
+                      "principal_scope": [principal], "target_ref": target} for key, label in choices],
+            metadata={"interaction_role": "required_decision", "pending_action_kind": KIND, "participants": [principal],
+                      "decision_authority": {"kind": "domain_record", "id": review["notice_id"]},
+                      "process_title": title, "process_stage": "trial", "evidence_refs": [
+                          {"type": "dev_ticket", "id": ticket} for ticket in review["ticket_ids"][:20]]})
+    if stored["status"] not in _TERMINAL and not conversation_store.latest_interaction_presentation(identity):
+        interactions.negotiate_presentation(stored, interactions.standard_capability_profile("web", locale=locale))
+    return stored
+
+
+def _notify(ctx, review, interaction, principal, locale):
+    target = review["target"]
+    link = navigation.build_url(navigation.webspace_destination(zone=target["zone"], subnet_id=target["subnet_id"],
+        webspace_id=target["webspace_id"], space_kind="workspace", expected_scenario_id=target["scenario_id"],
+        trial_review_id=review["notice_id"]))
+    authority = {key: review[key] for key in ("application_id", "notice_id", "candidate_ref")}
+    binding = ProducerBinding(APPLICATION, "builder-trial-reviews:" + target["subnet_id"], "trial-reviews",
+        KIND, principal, "subnet:" + target["subnet_id"], OWNER, "Builder", authority={**authority, "origin": KIND})
+    service = NotificationService(ctx)
+    service.admit_catalog(binding, _MANIFEST)
+    with service.store.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        previous = con.execute("""SELECT notification_id FROM notification_records WHERE principal_ref=? AND subnet_ref=?
+            AND application_id=? AND instance_id=? AND namespace=? AND category_id=? AND source_id=?""",
+            (principal, binding.subnet_ref, APPLICATION, binding.instance_id, binding.namespace, CATEGORY, review["notice_id"])).fetchone()
+        if previous:
+            return previous[0]
+        text = f"{interaction['metadata']['process_title']}\n{interaction['prompt']}\n{link}"
+        receipt = service.emit(binding, category_id=CATEGORY, event_id=interaction["interaction_id"], source_id=review["notice_id"],
+            source_revision=1, occurred_at=datetime.fromisoformat(interaction["created_at"]).timestamp(),
+            payload={"message": text, "interaction_id": interaction["interaction_id"]}, locale=locale, connection=con)
+        return receipt["notification_id"]
+
+
+def reconcile(service, ctx):
+    from adaos.services.artifact_pipeline.storage import mutation_lock
+    from adaos.services.builder.trial_reviews import current_review
+    from adaos.services.component_updates import _notice_id
+    from adaos.services.personalization_runtime import current_user_profile_service
+
+    principal = owner_ref(ctx)
+    profile = current_user_profile_service(ctx).get_profile()
+    locale = "ru" if str(profile.language or profile.locale or "").lower().startswith("ru") else "en"
+    result = []
+    with mutation_lock(service.root / ".review-delivery.lock", timeout_s=30):
+        state = service._read()
+        for cid, source in state.get("review_sources", {}).items():
+            if source["target"].get("subnet_id") != current_subnet_id(ctx):
+                continue
+            nid = _notice_id("scenario", source["target"]["scenario_id"], cid)
+            identity = "trial-review." + hashlib.sha256(f"{principal}|{nid}".encode()).hexdigest()[:36]
+            try:
+                notice = state["notices"].get(nid)
+                if not notice:
+                    continue
+                review = current_review(service.root.parent, notice, source)
+                if review:
+                    interaction = _interaction(identity, principal, review, locale)
+                    if interaction["status"] not in _TERMINAL:
+                        result.append(_notify(ctx, review, interaction, principal, locale))
+                else:
+                    previous = conversation_store.get_interaction(identity)
+                    if previous and previous["status"] not in _TERMINAL:
+                        verdict = source.get("verdict") or notice["review_state"]
+                        if verdict in {"accept", "accepted", "publishing", "revise", "changes_requested", "rollback", "rolled_back"}:
+                            finished = interactions.complete_domain_review(identity, owner=OWNER, record_id=nid, verdict=verdict)
+                        else:
+                            finished = interactions.transition_interaction(identity, "supersede", expected_generation=previous["generation"],
+                                reason="The reviewed Trial is no longer active on its admitted desktop")
+                        interactions.negotiate_presentation(finished, interactions.standard_capability_profile("web", locale=locale))
+            except Exception:
+                logging.getLogger(__name__).exception("Trial review reconciliation deferred for %s", nid)
+    return result

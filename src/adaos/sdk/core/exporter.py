@@ -42,6 +42,7 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
     "adaos.sdk.control_plane",
     "adaos.sdk.conversation",
     "adaos.sdk.continuations",
+    "adaos.sdk.skills.lifecycle",
     "adaos.sdk.context",
     "adaos.sdk.data.blob",
     "adaos.sdk.data.skill_env",

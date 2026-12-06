@@ -6,10 +6,11 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_token
+from adaos.apps.api.notifications import notification_user
 from adaos.services.applications.access import ApplicationAccessError
 from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 from adaos.services.artifact_pipeline.activation import ActivationError
@@ -226,6 +227,49 @@ def respond_to_component_update(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "notice": notice}
+
+
+def _review_owner(request: Request) -> str:
+    from adaos.services.personalization_runtime import current_user_id
+    principal = request.state.notification_subject.ref()
+    if principal != "user:" + current_user_id():
+        raise HTTPException(403, "This Trial is addressed to its publisher")
+    return principal
+
+
+@router.get("/{notice_id}/review", dependencies=[Depends(notification_user)])
+def open_trial_review(notice_id: str, request: Request, service: ComponentUpdateService = Depends(_get_service)):
+    _review_owner(request)
+    review = service.trial_review(notice_id)
+    if not review:
+        raise HTTPException(409, "This Trial is no longer available for review")
+    return {"ok": True, "review": review}
+
+
+class TrialReworkRequest(BaseModel):
+    application_id: str = Field(min_length=1)
+    candidate_id: str = Field(min_length=1)
+    package_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    track: str = Field(pattern=r"^(development|maintenance)$")
+    iteration_id: str = Field(min_length=1)
+    expected_revision: int = Field(ge=0)
+
+
+@router.post("/{notice_id}/request-changes", dependencies=[Depends(notification_user)])
+def request_trial_changes(notice_id: str, body: TrialReworkRequest, request: Request,
+                          service: ComponentUpdateService = Depends(_get_service)):
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.builder.automation import BuilderAutomationService
+    from adaos.services.builder.work_plans import BuilderWorkPlans
+    actor = _review_owner(request)
+    from adaos.services.personalization_runtime import current_subnet_id
+    plans = BuilderWorkPlans(service.root.parent, "subnet:" + current_subnet_id(get_ctx()))
+    try:
+        receipt = plans.request_trial_changes(**body.model_dump(), notice_id=notice_id, actor=actor,
+                                              automation=BuilderAutomationService.from_context())
+    except (ValueError, KeyError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "receipt": receipt}
 
 
 class ComponentTrialAcceptRequest(BaseModel):

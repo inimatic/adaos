@@ -636,6 +636,8 @@ def decide_trial(
             )
         )
     )
+    if not accepted and projected_delivery.get("status") == "rejected" and projected_delivery.get("decided_at"):
+        decision_already_projected = True
     if decision_already_projected:
         return {
             **dict(decided),
