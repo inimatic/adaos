@@ -1624,6 +1624,8 @@ class ServiceSkillSupervisor:
             service_status = "ready"
             try:
                 await self.ensure_started(name, spec, force=False)
+                if self._shutdown_requested:
+                    service_status = "stopping"
             except asyncio.CancelledError:
                 service_status = "cancelled"
                 raise
@@ -1855,6 +1857,10 @@ class ServiceSkillSupervisor:
         except Exception:
             await self._stop_owned(name, timeout_s=3.0)
             raise
+        if self._shutdown_requested:
+            # The stop may have raced the spawn before shutdown could see this process.
+            await self._stop_owned(name, timeout_s=3.0)
+            return
         proc_code = await asyncio.to_thread(proc.poll)
         if proc_code is not None and await asyncio.to_thread(_service_health_ok, spec):
             listener = await asyncio.to_thread(_service_listener_snapshot, spec)
@@ -2418,11 +2424,13 @@ print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
 
     async def _wait_ready(self, spec: ServiceSpec) -> None:
         timeout_s = max(0.01, float(spec.startup_ready_timeout_s))
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
         url = spec.base_url + spec.health_path
-        while time.time() < deadline:
+        while not self._shutdown_requested and time.monotonic() < deadline:
             try:
                 code, body = await asyncio.to_thread(_http_get, url, timeout_ms=spec.health_timeout_ms)
+                if self._shutdown_requested:
+                    return
                 if 200 <= code < 300:
                     # Best-effort sanity: ensure it's JSON-ish.
                     try:
@@ -2436,7 +2444,10 @@ print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
                     }
                     return
             except Exception:
-                await asyncio.sleep(0.25)
+                pass
+            await asyncio.sleep(max(0.0, min(0.25, deadline - time.monotonic())))
+        if self._shutdown_requested:
+            return
         _log.warning(
             "service skill=%s did not become ready within %.1fs (%s)",
             spec.skill,
