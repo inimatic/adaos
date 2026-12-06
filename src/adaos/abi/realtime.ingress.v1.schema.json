@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.org/abi/realtime.ingress.v1.schema.json",
+  "title": "AdaOS local realtime ingress discovery",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "node_id", "subnet_id", "runtime_instance_id", "runtime_port", "sidecar_epoch", "mode", "routes"],
+  "properties": {
+    "schema": {"const": "adaos.realtime.ingress.v1"},
+    "node_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "subnet_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "runtime_instance_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "runtime_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "sidecar_epoch": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+    "mode": {"const": "local_loopback"},
+    "routes": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ws", "yws"],
+      "properties": {"ws": {"$ref": "#/$defs/route"}, "yws": {"$ref": "#/$defs/route"}}
+    }
+  },
+  "$defs": {
+    "route": {
+      "type": "object", "additionalProperties": false,
+      "required": ["owner", "state", "reason", "port"],
+      "properties": {"owner": {}, "state": {}, "reason": {}, "port": {}},
+      "oneOf": [
+        {"properties": {"owner": {"const": "runtime"}, "state": {"const": "fallback"}, "reason": {"enum": ["sidecar_disabled", "sidecar_binding_unverified", "sidecar_route_unverified"]}, "port": {"type": "null"}}},
+        {"properties": {"owner": {"const": "sidecar_proxy"}, "state": {"const": "ready"}, "reason": {"const": "verified_runtime_binding"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}}}
+      ]
+    }
+  }
+}

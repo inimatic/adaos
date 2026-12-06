@@ -19,6 +19,21 @@ from adaos.services.artifact_identity import (
 app = typer.Typer(help="Maintenance and self-hygiene operations.")
 
 
+@app.command("yjs-authority-handoff")
+def yjs_authority_handoff(
+    webspace_id: str,
+    target_owner: str,
+    apply: bool = typer.Option(False,"--apply",help="Explicitly reserve and stop Core, transfer one admitted room."),
+    keep_stopped: bool = typer.Option(False,"--keep-stopped",help="Do not resume Core after a verified commit."),
+) -> None:
+    """Plan or apply a fenced offline Python/Go Yjs authority transfer."""
+    from adaos.services.yjs.sidecar_authority_transfer import transfer_yjs_authority
+    result=transfer_yjs_authority(webspace_id,target_owner,apply=apply,resume_runtime=not keep_stopped)
+    _emit(result,json_output=True)
+    if result.get("ok") is not True:
+        raise typer.Exit(1)
+
+
 @app.command("node-status")
 def node_status(section: str = "storage") -> None:
     """Inspect node placements, recovery or testing without moving any data."""

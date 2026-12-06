@@ -23,6 +23,7 @@ from ypy_websocket.ystore import BaseYStore, YDocNotFound
 
 from adaos.services.agent_context import get_ctx
 from adaos.sdk.core.decorators import subscribe
+from adaos.services.yjs.sidecar_authority_checkpoint import track_store_operation
 
 _log = logging.getLogger("adaos.yjs.ystore")
 
@@ -267,8 +268,28 @@ def _notify_write_listeners(webspace_id: str, update: bytes) -> None:
     _dispatch_write_callbacks(tuple(_GLOBAL_WRITE_LISTENERS), webspace_id, update)
 
 
+def notify_sidecar_authority_snapshot(webspace_id: str,update: bytes,*,generation: int,full_snapshot: bool) -> None:
+    # Do not dispatch the shadow-mirror observer. This is a committed
+    # authority observation, not a Python YStore write.
+    token=_WRITE_META.set({"source":"sidecar_authority.watch","owner":"sidecar:yjs",
+                           "channel":"sidecar.authority.snapshot","governed":True,
+                           "authority_snapshot":True,"authority_generation":generation,
+                           "full_snapshot":full_snapshot})
+    try:
+        _notify_write_listeners(webspace_id,update)
+    finally:
+        _WRITE_META.reset(token)
+
 def current_ystore_write_metadata() -> dict[str, Any]:
     return dict(_WRITE_META.get() or {})
+
+
+async def _selected_sidecar_authority(webspace_id: str):
+    from adaos.services.yjs.sidecar_authority import select_sidecar_authority, sidecar_authority_eligible
+
+    if not sidecar_authority_eligible(webspace_id):
+        return None
+    return await asyncio.to_thread(select_sidecar_authority, webspace_id)
 
 
 def _encode_snapshot_update(updates: List[Tuple[bytes, bytes, float]]) -> bytes:
@@ -763,6 +784,7 @@ class AdaosMemoryYStore(BaseYStore):
         self._runtime_projection_prepare_changed_total = 0
         self._last_runtime_projection_prepare: dict[str, Any] = {}
 
+    @track_store_operation(lambda self, *a, **k: self.path)
     async def replace_snapshot_update(
         self,
         snapshot: bytes,
@@ -909,6 +931,7 @@ class AdaosMemoryYStore(BaseYStore):
             "released_update_bytes": int(released_bytes),
         }
 
+    @track_store_operation(lambda self, *a, **k: self.path)
     async def discard_corrupt_state(self, *, delete_snapshot: bool = True) -> dict[str, Any]:
         """
         Drop replay state after a Y.apply_update panic.
@@ -919,6 +942,9 @@ class AdaosMemoryYStore(BaseYStore):
         removes the unusable runtime and persisted base so the next write starts
         a clean history.
         """
+        from adaos.services.yjs.sidecar_authority import assert_python_yjs_write_authority
+
+        await assert_python_yjs_write_authority(self.path)
         base_snapshot = b""
         base_metadata = b""
         base_timestamp = time.time()
@@ -1006,6 +1032,7 @@ class AdaosMemoryYStore(BaseYStore):
         """
         await self.write_update(data)
 
+    @track_store_operation(lambda self, *a, **k: self.path)
     async def write_update(
         self,
         data: bytes,
@@ -1175,6 +1202,14 @@ class AdaosMemoryYStore(BaseYStore):
         await self.write_update(update, update_kind="snapshot", state_vector=state_vector)
 
     async def apply_updates(self, ydoc: Y.YDoc) -> None:  # type: ignore[override]
+        authority = await _selected_sidecar_authority(self.path)
+        if authority is not None:
+            if Y.encode_state_vector(ydoc) != b"\x00":
+                from adaos.services.yjs.sidecar_authority import SidecarYjsAuthorityError
+                raise SidecarYjsAuthorityError("authoritative_snapshot_requires_empty_document")
+            snapshot = await asyncio.to_thread(authority.snapshot)
+            Y.apply_update(ydoc,snapshot.update)
+            return
         try:
             await self._load_from_disk_if_needed()
         except YStoreSnapshotValidationDeferred as exc:
@@ -1255,6 +1290,9 @@ class AdaosMemoryYStore(BaseYStore):
 
         This lets detached YDoc sessions skip one extra encode pass on entry.
         """
+        authority = await _selected_sidecar_authority(self.path)
+        if authority is not None:
+            return (await asyncio.to_thread(authority.snapshot)).state_vector
         await self._load_from_disk_if_needed()
         snapshot = b""
         with self._lock:
@@ -1601,6 +1639,11 @@ class AdaosMemoryYStore(BaseYStore):
         """
         Async iterator over stored updates (update, metadata).
         """
+        authority = await _selected_sidecar_authority(self.path)
+        if authority is not None:
+            snapshot = await asyncio.to_thread(authority.snapshot)
+            yield snapshot.update,b""
+            return
         await self._load_from_disk_if_needed()
         with self._lock:
             if not self._updates:
@@ -1641,6 +1684,7 @@ class AdaosMemoryYStore(BaseYStore):
                 atomic_write_bytes(target, snapshot)
         return f"ystore:{identity}:{digest}"
 
+    @track_store_operation(lambda self, *a, **k: self.path, checkpoint_backup=True)
     async def backup_to_disk(
         self,
         *,
@@ -1651,6 +1695,45 @@ class AdaosMemoryYStore(BaseYStore):
         """
         Persist the current YDoc state as a single update snapshot.
         """
+        authority = await _selected_sidecar_authority(self.path)
+        if authority is not None:
+            # Export a separately named, content-addressed private recovery
+            # snapshot. Never overwrite the old Python owner/rollback source.
+            if str(backup_kind or "").startswith("auto_after_compact:") and expected_checkpoint is None:
+                self._last_backup_mode = "sidecar_durable_journal"
+                return
+            snapshot = await asyncio.to_thread(authority.snapshot)
+            from adaos.services.artifact_pipeline.storage import atomic_write_bytes
+            from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+            from adaos.services.workspaces.index import is_workspace_deleted, workspace_lifecycle_lock
+
+            def export():
+                identity = hashlib.sha256(self.path.encode()).hexdigest()
+                digest = snapshot.sha256.removeprefix("sha256:")
+                target = get_ctx().paths.state_dir() / "private_recovery" / "yjs" / (
+                    f"sidecar.{identity}.{authority.generation}.{digest}.ysnap"
+                )
+                with workspace_lifecycle_lock(self.path):
+                    if not runtime_shared_state_write_authorized() or is_workspace_deleted(self.path):
+                        raise RuntimeError("sidecar_authority_backup_not_admitted")
+                    if not _snapshot_matches_file(target,snapshot.update):
+                        atomic_write_bytes(target,snapshot.update)
+                    if not _snapshot_matches_file(target,snapshot.update):
+                        raise RuntimeError("sidecar_authority_backup_readback_mismatch")
+                return f"sidecar:{identity}:{authority.generation}:{digest}"
+
+            recovery_ref = await anyio.to_thread.run_sync(export)
+            if expected_checkpoint is not None:
+                candidate = await anyio.to_thread.run_sync(_checkpoint_fingerprint_from_snapshot,snapshot.update)
+                if candidate != expected_checkpoint:
+                    raise YStoreCheckpointMismatch(recovery_ref)
+            self._last_backup_kind = str(backup_kind or "manual")
+            self._last_backup_mode = "sidecar_authority_export"
+            self._last_backup_written_bytes = len(snapshot.update)
+            self._last_backup_at = time.time()
+            self._last_backup_error = ""
+            self._backup_total += 1
+            return
         verifying_checkpoint = expected_checkpoint is not None
         if verifying_checkpoint:
             self._checkpoint_retiring = True
@@ -2082,6 +2165,9 @@ def reset_ystore_for_webspace(webspace_id: str) -> None:
     starts from a clean YDoc. Used when corrupted updates cause Y.apply_update
     panics for a webspace that is being deleted or re-seeded.
     """
+    from adaos.services.yjs.sidecar_authority import SidecarYjsAuthorityError,sidecar_authority_eligible
+    if sidecar_authority_eligible(webspace_id):
+        raise SidecarYjsAuthorityError("eligible_ystore_reset_requires_authority_check")
     store = _YSTORE_CACHE.pop(webspace_id, None)
     if store is not None:
         try:
@@ -2111,7 +2197,10 @@ def reset_ystore_for_webspace(webspace_id: str) -> None:
     loop.create_task(_remove_snapshot())
 
 
+@track_store_operation(lambda webspace_id, *a, **k: webspace_id)
 async def reset_ystore_for_webspace_async(webspace_id: str) -> None:
+    from adaos.services.yjs.sidecar_authority import assert_python_yjs_write_authority
+    await assert_python_yjs_write_authority(webspace_id)
     store = _YSTORE_CACHE.pop(webspace_id, None)
     if store is not None:
         try:
@@ -2129,12 +2218,15 @@ async def reset_ystore_for_webspace_async(webspace_id: str) -> None:
         _log.warning("failed to remove YStore snapshot for webspace=%s", webspace_id, exc_info=True)
 
 
+@track_store_operation(lambda webspace_id, *a, **k: webspace_id)
 async def restore_ystore_for_webspace(webspace_id: str) -> dict[str, Any]:
     """
     Recreate the in-memory YStore for a webspace from its last persisted
     snapshot, without reseeding from scenario sources.
     """
     key = str(webspace_id or "").strip() or "default"
+    if await _selected_sidecar_authority(key) is not None:
+        return {"ok":False,"accepted":False,"webspace_id":key,"error":"sidecar_authority_restore_requires_handoff"}
     path = ystore_path_for_webspace(key)
     snapshot_exists, _snapshot_size = await anyio.to_thread.run_sync(_snapshot_file_info, path)
     if not snapshot_exists:
@@ -2180,6 +2272,7 @@ async def restore_ystore_for_webspace(webspace_id: str) -> dict[str, Any]:
     }
 
 
+@track_store_operation(lambda webspace_id, *a, **k: webspace_id, checkpoint_backup=True)
 async def evict_ystore_for_webspace(
     webspace_id: str,
     *,
@@ -2191,6 +2284,9 @@ async def evict_ystore_for_webspace(
     expected_checkpoint: str | None = None,
 ) -> dict[str, Any]:
     key = str(webspace_id or "").strip() or "default"
+    if delete_snapshot:
+        from adaos.services.yjs.sidecar_authority import assert_python_yjs_write_authority
+        await assert_python_yjs_write_authority(key)
     cached = _YSTORE_CACHE.pop(key, None)
     extra_target = cached if cached is not None and cached is not store else None
     target = store or cached

@@ -15,6 +15,12 @@ import y_py as Y
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.yjs.scenario_projection import effective_branch, effective_map_snapshot
+from adaos.services.yjs.sidecar_authority import (
+    SidecarYjsAuthorityError,
+    select_sidecar_authority,
+    sidecar_authority_eligible,
+)
+from adaos.services.yjs.sidecar_doc import async_sidecar_ydoc, sidecar_ydoc
 from adaos.services.yjs.store import (
     YDocNotFound,
     YStoreSnapshotValidationDeferred,
@@ -570,6 +576,9 @@ def _live_room_generation(room: Any) -> int | str:
 
 def live_room_generation(webspace_id: str) -> int | str | None:
     """Return the current ready room generation without touching its YDoc."""
+    if sidecar_authority_eligible(webspace_id):
+        # A process-local generation cannot qualify a remotely owned room.
+        return None
     room = _resolve_live_room(webspace_id)
     if not _live_room_pipeline_ready(room):
         return None
@@ -608,6 +617,8 @@ def try_read_live_map_value(webspace_id: str, map_name: str, key: str) -> tuple[
     The helper only reads directly when the current thread already owns the
     room, so it stays non-blocking and safe for hot-path diagnostics.
     """
+    if sidecar_authority_eligible(webspace_id):
+        return False, None
     cache_key = (str(webspace_id or ""), str(map_name or ""), str(key or ""))
     now = time.monotonic()
     cached = _LIVE_MAP_VALUE_CACHE.get(cache_key)
@@ -645,6 +656,9 @@ def read_live_maps_snapshot_sync(
     state without replaying the shared YStore or moving native ``y_py``
     objects across threads.
     """
+    if sidecar_authority_eligible(webspace_id):
+        # Let the normal authority-aware read path take a fenced snapshot.
+        return False, {}
     room = _resolve_live_room(webspace_id)
     if not _live_room_pipeline_ready(room):
         return False, {}
@@ -713,6 +727,8 @@ def _schedule_room_update(
     receive the change immediately. Falls back silently if no room is active.
     """
     if not update:
+        return
+    if sidecar_authority_eligible(webspace_id) and not already_persisted:
         return
     room = _resolve_live_room(webspace_id)
     if not room:
@@ -853,7 +869,8 @@ def get_ydoc(
     entry and writing the resulting state back on exit.
     """
     _log.debug("get_ydoc enter webspace=%s", webspace_id)
-    room = _resolve_live_room(webspace_id)
+    eligible_authority = sidecar_authority_eligible(webspace_id)
+    room = None if eligible_authority else _resolve_live_room(webspace_id)
     if _live_room_pipeline_ready(room) and not _can_access_live_room_directly(room):
         # A cached YStore belongs to the owner runtime. Replaying it through a
         # worker thread's private asyncio loop has produced uncatchable native
@@ -889,6 +906,23 @@ def get_ydoc(
     )
     if read_only:
         owner_for_session = ""
+    if eligible_authority:
+        authority = select_sidecar_authority(webspace_id)
+        if authority is not None:
+            with sidecar_ydoc(
+                authority, read_only=read_only,
+                roots=[str(name or "").strip() for name in (load_mark_roots or ()) if str(name or "").strip()],
+                owner=owner_for_session, source=source_for_session, channel=channel_for_session,
+                governed=governed, callback=write_update_callback,
+            ) as authority_doc:
+                try:
+                    yield authority_doc
+                finally:
+                    authority_doc = None
+            return
+        room = _resolve_live_room(webspace_id)
+        if _live_room_pipeline_ready(room) and not _can_access_live_room_directly(room):
+            raise RuntimeError("sync_get_ydoc_live_room_requires_owner_handoff")
     operation_timeout_s = _sync_get_ydoc_operation_timeout_s()
     wait_started = time.perf_counter()
     sync_slot_key, sync_session_lock = _acquire_sync_get_ydoc_session(
@@ -991,6 +1025,8 @@ def get_ydoc(
                             else:
                                 persisted = bool(await ystore.write_update(b"", update_kind="diff"))
                         _record_doc_timing(timings, "ystore_write_update", stage_started, prefix=timing_prefix)
+                    except SidecarYjsAuthorityError:
+                        raise
                     except Exception:
                         _record_doc_timing(timings, "ystore_write_update", stage_started, prefix=timing_prefix)
                         if raise_flush_errors:
@@ -1026,6 +1062,8 @@ def get_ydoc(
 
         try:
             _run_blocking(_flush(), timeout_s=operation_timeout_s)
+        except SidecarYjsAuthorityError:
+            raise
         except Exception as exc:
             _log.warning("get_ydoc flush failed for webspace=%s: %s", webspace_id, exc, exc_info=True)
             if raise_flush_errors:
@@ -1231,8 +1269,8 @@ async def async_get_ydoc(
     """
     # Debug log omitted to reduce noise in dev logs.
     session_started = time.perf_counter()
-    ystore = get_ystore_for_webspace(webspace_id)
-    room = _resolve_live_room(webspace_id) if prefer_live_room else None
+    eligible_authority = sidecar_authority_eligible(webspace_id)
+    room = _resolve_live_room(webspace_id) if prefer_live_room and not eligible_authority else None
     use_live_room = _can_access_live_room_directly(room)
     inherited_write_meta = current_ystore_write_metadata()
     source_for_session = (
@@ -1262,6 +1300,21 @@ async def async_get_ydoc(
     )
     if read_only:
         owner_for_session = ""
+    if eligible_authority:
+        authority = await asyncio.to_thread(select_sidecar_authority, webspace_id)
+        if authority is not None:
+            async with async_sidecar_ydoc(
+                authority, read_only=read_only,
+                roots=[str(name or "").strip() for name in (load_mark_roots or ()) if str(name or "").strip()],
+                owner=owner_for_session, source=source_for_session, channel=channel_for_session,
+                governed=governed, callback=write_update_callback,
+            ) as authority_doc:
+                try:
+                    yield authority_doc
+                finally:
+                    authority_doc = None
+            return
+    ystore = get_ystore_for_webspace(webspace_id)
     if use_live_room and not read_only and not governed:
         try:
             from adaos.services.yjs.governance import govern_primary_doc_write
@@ -1447,6 +1500,8 @@ async def async_get_ydoc(
                                 await ystore.write_update(b"", update_kind="diff")
                         persisted = True
                         _record_doc_timing(timings, "ystore_write_update", stage_started, prefix=timing_prefix)
+                    except SidecarYjsAuthorityError:
+                        raise
                     except Exception as exc:
                         _record_doc_timing(timings, "ystore_write_update", stage_started, prefix=timing_prefix)
                         _log.warning("async_get_ydoc write_update failed for webspace=%s: %s", webspace_id, exc, exc_info=True)
@@ -1695,7 +1750,50 @@ async def submit_live_room_mutation(
 ) -> dict[str, Any]:
     """Submit a mutation to the active room owner and await its completion."""
     submitted_at = time.perf_counter()
-    room = _resolve_live_room(webspace_id)
+    if sidecar_authority_eligible(webspace_id):
+        authority = await asyncio.to_thread(select_sidecar_authority, webspace_id)
+        if authority is not None:
+            generation = f"sidecar:{authority.generation}"
+            if expected_room_generation is not None and expected_room_generation != generation:
+                raise SidecarYjsAuthorityError("sidecar_authority_room_generation_changed")
+            receipt: dict[str, Any] = {}
+
+            def _capture_receipt(value: dict[str, Any]) -> None:
+                receipt.update(value)
+                if update_callback is not None:
+                    update_callback(value)
+
+            async with async_sidecar_ydoc(
+                authority, read_only=False, roots=list(root_names or []),
+                owner=owner or _resolve_yjs_write_owner(), source=source, channel=channel,
+                governed=governed, callback=_capture_receipt,
+            ) as authority_doc:
+                try:
+                    with authority_doc.begin_transaction() as txn:
+                        mutator_result = mutator(authority_doc, txn)
+                finally:
+                    txn = None
+                    authority_doc = None
+            result = {
+                "accepted": True, "applied": True, "changed": bool(receipt),
+                "reason": "applied" if receipt else "unchanged",
+                "webspace_id": webspace_id, "source": source, "owner": owner, "channel": channel,
+                "root_names": list(root_names or []), "handoff": "sidecar_authority",
+                "room_generation": generation, "expected_room_generation": expected_room_generation,
+                "queue_ms": 0.0, "apply_ms": _elapsed_ms(submitted_at), "total_ms": _elapsed_ms(submitted_at),
+                "update_bytes": int(receipt.get("update_bytes") or 0), "encode_mode": "fenced_diff",
+                "mutator_result": mutator_result, "error": None,
+                "direct_client_broadcast_clients": 0, "direct_client_broadcast_scheduled": 0,
+                "direct_client_broadcast_bytes": 0, "direct_client_broadcast_reason": "sidecar_authority",
+                "direct_client_broadcast_error": None,
+            }
+            _record_live_room_command(result)
+            return result
+        # The configured Python canary does not use the unfenced live-room
+        # mutation fast path. Existing callers can use detached access.
+        room = None
+    else:
+        room = _resolve_live_room(webspace_id)
     if not _live_room_pipeline_ready(room):
         result = {
             "accepted": False,
@@ -1802,6 +1900,8 @@ def mutate_live_room(
     Attempt to mutate the active YDoc directly so connected clients receive the change.
     Returns False if the webspace is not currently hosted in-process.
     """
+    if sidecar_authority_eligible(webspace_id):
+        return False
     room = _resolve_live_room(webspace_id)
     if not _live_room_pipeline_ready(room):
         return False
@@ -1838,7 +1938,7 @@ def apply_update_to_live_room(
     Apply a raw Yjs update to the active in-process room (if any).
     Returns False if the webspace is not currently hosted in-process.
     """
-    if not update:
+    if not update or sidecar_authority_eligible(webspace_id):
         return False
     room = _resolve_live_room(webspace_id)
     if not _live_room_pipeline_ready(room):

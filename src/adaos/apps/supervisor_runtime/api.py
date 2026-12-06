@@ -173,6 +173,14 @@ class SupervisorApiAdapter:
             allow_active_channel_disruption=bool(payload.get("allow_active_channel_disruption", False)),
         )
 
+    async def supervisor_yjs_authority_handoff_begin(self,payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._manager().begin_yjs_authority_handoff(str(payload.get("webspace_id") or ""))
+
+    async def supervisor_yjs_authority_handoff_end(self,payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._manager().end_yjs_authority_handoff(
+            str(payload.get("reservation_id") or ""),resume_runtime=payload.get("resume_runtime",True) is True,
+        )
+
     async def supervisor_update_status(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._manager().supervisor_update_status)
 
@@ -244,6 +252,8 @@ class SupervisorApiAdapter:
                 "supervisor_runtime_candidate_start",
                 "supervisor_runtime_candidate_stop",
                 "supervisor_sidecar_restart",
+                "supervisor_yjs_authority_handoff_begin",
+                "supervisor_yjs_authority_handoff_end",
                 "supervisor_update_status",
                 "supervisor_public_update_status",
                 "supervisor_update_start",

@@ -208,6 +208,12 @@ class DesktopAccessService:
         if get_workspace(desktop_id) is None:
             raise CallerAccessDenied("desktop_access_denied")
 
+    def require_owner_session_attachment(self, principal: DesktopPrincipal | None, desktop_id: str) -> None:
+        """The bounded sidecar authority may admit only an actual owner session."""
+        if principal is None or not principal.session_id or self.access.owner not in self._subjects(principal):
+            raise CallerAccessDenied("owner_desktop_session_required")
+        self.require_attachment(principal, desktop_id)
+
     def filter_catalog(self, principal: DesktopPrincipal, items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         result = []
         subjects = self._subjects(principal)

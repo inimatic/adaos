@@ -1594,6 +1594,8 @@ def test_realtime_sidecar_yws_route_proxy_accepts_room_path(
     monkeypatch.setenv("ADAOS_RUNTIME_PORT", str(runtime_port))
     monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_proxy_port))
     monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_proxy_port))
+    monkeypatch.setenv("ADAOS_REALTIME_CONTROL_PORT", str(_free_port()))
+    monkeypatch.setenv("ADAOS_REALTIME_LIFECYCLE_REPORT_ENABLE", "0")
 
     async def _run() -> None:
         websockets = pytest.importorskip("websockets")
@@ -1611,14 +1613,22 @@ def test_realtime_sidecar_yws_route_proxy_accepts_room_path(
         server = RealtimeSidecarServer(host="127.0.0.1", port=0)
         await server.start()
         try:
+            async with websockets.connect(f"ws://127.0.0.1:{yws_proxy_port}/yws/default?rt_ingress_epoch=obsolete") as stale:
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as closed:
+                    await stale.recv()
+                assert closed.value.rcvd.code == 1012
+                assert closed.value.rcvd.reason == "sidecar_epoch_changed"
+            assert upstream_paths == []
+            epoch = server._lifecycle_source_epoch
             async with websockets.connect(
-                f"ws://127.0.0.1:{yws_proxy_port}/yws/default?token=dev",
+                f"ws://127.0.0.1:{yws_proxy_port}/yws/default?token=dev&rt_ingress_epoch={epoch}&client_yws_attempt_id=cyws-test",
                 max_size=None,
             ) as client:
                 await client.send(b"hello-yws-room")
                 echoed = await asyncio.wait_for(client.recv(), timeout=1.0)
                 assert echoed == b"hello-yws-room"
-            assert upstream_paths == ["/yws/default?token=dev"]
+            assert upstream_paths == [f"/yws/default?token=dev&rt_ingress_epoch={epoch}&client_yws_attempt_id=cyws-test"]
+            assert realtime_sidecar_mod.realtime_sidecar_route_tunnel_listeners()["yws"]["sessions"]["accepted_total"] == 1
         finally:
             await server.close()
             upstream.close()
