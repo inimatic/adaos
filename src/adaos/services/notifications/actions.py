@@ -22,6 +22,9 @@ def decision_refs(record):
 
 
 def decision_application(record):
+    from adaos.services.builder.trial_review_actions import notice_authority as review_authority
+    if review := review_authority(record):
+        return review["application_id"]
     from adaos.services.core_capability_notifications import notice_authority as core_authority
     from adaos.services.trial_permission_notifications import notice_authority
 

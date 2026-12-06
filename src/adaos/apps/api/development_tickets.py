@@ -404,6 +404,7 @@ class DevTicketCreateRequest(BaseModel):
     dedup_key: str | None = None
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
     review_destination: dict[str, Any] | None = None
+    trial_review_id: str | None = Field(default=None, pattern=r"^cupdate\.[a-f0-9]{26}$")
     evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
     artifact_refs: list[dict[str, Any]] = Field(default_factory=list)
     relation_refs: list[dict[str, Any]] = Field(default_factory=list)
@@ -1642,6 +1643,20 @@ def create_ticket(
         evidence = list(body.evidence_refs)
         metadata = dict(body.metadata)
         dedup_key = body.dedup_key
+        from adaos.domain.artifact_release import canonical_payload_digest
+        if "reviewed_trial" in metadata or any(ref.get("type") == "builder_trial_review" for ref in evidence):
+            raise ValueError("Use the Trial review notice to attach its result")
+        if body.trial_review_id:
+            from adaos.services.component_updates import ComponentUpdateService
+            review = ComponentUpdateService().trial_review(body.trial_review_id)
+            if not review or body.review_destination or body.target_scope.get("project_id") != review["application_id"]:
+                raise HTTPException(409, "The reviewed Trial changed. Reopen its work plan")
+            subject = {"notice_id": review["notice_id"], "application_id": review["application_id"],
+                       "webspace_id": review["target"]["webspace_id"], **review["candidate_ref"]}
+            evidence.append({"type": "builder_trial_review", "id": body.trial_review_id, **subject})
+            metadata["reviewed_trial"] = subject
+            if dedup_key:
+                dedup_key = canonical_payload_digest([dedup_key, subject])
         if "reviewed_alpha" in metadata:
             raise ValueError("Alpha review metadata is assigned when Core verifies the Preview")
         if any(ref.get("type") == "builder_alpha_preview" for ref in evidence):
@@ -1661,7 +1676,6 @@ def create_ticket(
             metadata["reviewed_alpha"] = {key: preview_ref[key] for key in
                                           ("source_webspace_id", "preview_webspace_id", "scenario_id", "stage", "revision", "ui_digest")}
             if dedup_key:
-                from adaos.domain.artifact_release import canonical_payload_digest
                 dedup_key = canonical_payload_digest([dedup_key, metadata["reviewed_alpha"]])
         signal_result = service.capture_signal(
             kind=signal_kind,

@@ -74,6 +74,27 @@ the captured conversation and thread, the saved result and a stable
 receipt. A replay after publication can retrieve that receipt with the same
 key and content. Core owns the external delivery retries.
 
+A service that owns a worker needs a stop path in the service process and a
+startup path that reopens its journal. On a stop request, finish a bounded
+step, commit the checkpoint and release the worker. On a new process, resume
+eligible jobs under the same ID. Preserve explicit cancellation. Validate the
+stored job and the progress response against the package schemas at the
+intermediate checkpoint. Qualify the packaged service across two processes
+for both a requested stop and abrupt loss.
+
+For an owned service, declare `service.stop_channel: stdin-eof-v1` in
+`skill.yaml` and obtain `adaos.sdk.skills.lifecycle.supervisor_stop_event()`
+in the service entry point. The event fires when the supervisor requests a
+stop or its process exits. Keep stdin for this channel. Stop accepting new
+jobs, checkpoint the active batch and exit within the supervisor's grace
+period. An abrupt termination can happen before the handler runs, so commit
+checkpoints during normal work as well.
+
+Automatic replay requires valid authority and a known outcome for each
+previous effect. If a grant has expired or an external result needs a human
+decision, keep the job waiting and send a Pending Action with the job,
+evidence and the action that can release it.
+
 Core exposes the subnet's operation metadata through
 `adaos.sdk.system.get_operational_snapshot(sections=["operations"])`.
 Each entry identifies its node, operation, status, revision and last update.
@@ -214,6 +235,12 @@ external users:
 - Generated changes remain reviewable.
 - Runtime activation is separate from drafting.
 - Validation evidence matters more than model confidence.
+
+## Review a completed Trial
+
+When Builder has a runnable Trial ready for your decision, Pending Actions shows its application, version, desktop, recorded changes, test result and linked Dev Tickets. Open Trial to inspect the candidate on its admitted desktop. Opening the application leaves the decision available. Personal notification settings control delivery to Telegram and MAX.
+
+Choose **Needs changes** in Recent Changes, or **Plan changes** in the Pending Action, to open the application's work plan. Record a finding against the Trial and add it to the development draft. Review the outcomes and budget before queuing the iteration. For a queued successor, **Request Trial changes** shows its tickets and whether Builder will start automatically. Confirming records the verdict for the displayed candidate and links the work to that iteration. **Return to draft** edits the scope of unstarted queued work. The Trial stays available for review while you edit the plan.
 
 ## Token limits for autonomous repairs
 

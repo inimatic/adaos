@@ -106,7 +106,8 @@
       "rules": [
         "For an exact admitted tool use adaos.sdk.continuations.defer_current, is_replay, get and complete. Persist the input snapshot and deduplicate each effect before submission. For governed transitions use adaos.sdk.workflow. For an admitted executable use adaos.sdk.execution.spec, submit and reconcile.",
         "Read public-sdk-contracts.json manifest_contracts.application_operation_activity for the actual Versions receiver, collection schema, emitted identities, examples and supported next actions. System operations are read through adaos.sdk.system.get_operational_snapshot(sections=['operations']).",
-        "Acceptance for durable work must interrupt the normal entry point at a checkpoint and after an external effect, restart it, and verify the same operation and exactly one business effect. Exercise reconnect and redelivery after saving the result. Document the checkpoint, deadline, observer and operator's next action."
+        "Acceptance for durable work must interrupt the normal entry point at a checkpoint and after an external effect, restart it, and verify the same operation and exactly one business effect. Exercise reconnect and redelivery after saving the result. Document the checkpoint, deadline, observer and operator's next action.",
+        "Supervised services opt into service.stop_channel=stdin-eof-v1 and observe adaos.sdk.skills.lifecycle.supervisor_stop_event(). Follow manifest_contracts.supervised_service_stop for process restart tests, recovery and owner decisions."
       ]
     },
     {

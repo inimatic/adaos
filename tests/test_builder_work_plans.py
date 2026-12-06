@@ -200,6 +200,111 @@ def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement
     assert row["allowed_destinations"] == []
 
 
+def test_trial_rework_freezes_the_owner_plan_and_recovers_lost_ack(planning, monkeypatch):
+    from adaos.services.component_updates import ComponentUpdateService
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check recovery"})
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": True})
+    package = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]
+    ref = {"candidate_id": "candidate-17", "release_digest": DIGEST_A, "package_digest": DIGEST_B}
+    nid = "cupdate.17"
+    _, path = plans._scope("app_recipes", "development")
+    plans._dispatch_status(path, package["package_id"], "waiting", reason="review_current_trial",
+                           change_id="ch-17", review={**ref, "notice_id": nid})
+    monkeypatch.setattr(ComponentUpdateService, "trial_review", lambda *_: {
+        "application_id": "app_recipes", "change_set_id": "ch-17", "candidate_ref": ref})
+    writes = []
+    def handoff(**kw):
+        assert kw["successor_package_id"] == package["package_id"] and kw["candidate_id"] == ref["candidate_id"]
+        assert ids[0] in kw["reason"] and "Check recovery" in kw["reason"]
+        if not writes:
+            writes.append(kw)
+            raise TimeoutError("lost handoff acknowledgement")
+        assert writes == [kw]
+    automation = SimpleNamespace(handoff_reviewed_trial=handoff)
+    args = dict(application_id="app_recipes", track="development", iteration_id=iteration, notice_id=nid,
+                candidate_id=ref["candidate_id"], package_digest=DIGEST_B, expected_revision=4,
+                actor="publisher", automation=automation)
+    with pytest.raises(PlanRevisionConflict):
+        plans.request_trial_changes(**{**args, "expected_revision": 1})
+    with pytest.raises(ValueError, match="no longer awaiting"):
+        plans.request_trial_changes(**{**args, "candidate_id": "another-candidate"})
+    with pytest.raises(TimeoutError):
+        plans.request_trial_changes(**args)
+    saved = plans.board("app_recipes")["tracks"]["development"]
+    assert saved["iterations"][0]["trial_rework"]["status"] == "requested"
+    assert "return_to_draft" not in saved["iterations"][0]["available_actions"]
+    with pytest.raises(ValueError, match="being recorded"):
+        command(plans, "return_to_draft", saved["revision"], {"iteration_id": iteration})
+    recovered = BuilderWorkPlans(plans.state_dir, plans.publisher_ref, public_pointer=plans.public_pointer)
+    receipt = recovered.dispatch_next("app_recipes", "development", automation)
+    assert receipt["status"] == "recorded" and receipt["ticket_ids"] == [ids[0]]
+    assert recovered.request_trial_changes(**args) == receipt
+    assert recovered.board("app_recipes")["tracks"]["development"]["iterations"][0]["state"] == "queued"
+
+
+def test_manual_rework_keeps_autostart_off_and_reports_a_changed_head_after_drain(planning, monkeypatch):
+    from contextlib import nullcontext
+    from adaos.services.builder import work_plans
+    from adaos.services.component_updates import ComponentUpdateService
+
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check recovery"})
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": False})
+    row = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]
+    source = {"application_id": "app_recipes", "change_set_id": "reviewed",
+              "candidate_ref": {"candidate_id": "candidate-17", "package_digest": DIGEST_B, "release_digest": DIGEST_A},
+              "source_component": ["skill", "unrelated"]}
+    monkeypatch.setattr(ComponentUpdateService, "trial_review", lambda *_: source)
+    def stale(**_):
+        raise work_plans.TrialDecisionConflict("The reviewed change was superseded")
+    automation = SimpleNamespace(handoff_reviewed_trial=stale)
+    args = dict(application_id="app_recipes", track="development", iteration_id=iteration, notice_id="cupdate.17",
+                candidate_id="candidate-17", package_digest=DIGEST_B, expected_revision=4, actor="publisher", automation=automation)
+    with pytest.raises(ValueError, match="does not follow"):
+        plans.request_trial_changes(**args)
+    source["source_component"] = row["packages"][0]["target"]
+    with monkeypatch.context() as during_drain:
+        during_drain.setattr(work_plans, "admit_runtime_work", lambda *_: nullcontext(False))
+        assert plans.request_trial_changes(**args)["status"] == "requested"
+    plans.dispatch_pending(automation)
+    saved = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]
+    assert saved["trial_rework"]["status"] == "needs_review"
+    assert not saved.get("autostart")
+    assert "return_to_draft" in saved["available_actions"]
+
+
+def test_only_the_reviewed_rejected_change_releases_its_writer():
+    from adaos.services.builder.automation import BuilderAutomationService
+    calls = []
+    trial = {"candidate_id": "c", "candidate_digest": DIGEST_B, "status": "trial"}
+    session = {"change_set_id": "reviewed", "completion_readiness": {"aprobation": {"trial": trial}}}
+    head = {"change_set_id": "reviewed", "change_set_status": "trial", "workflow_generation": 8}
+    def decide(**kw):
+        assert kw["expected_candidate_id"] == "c" and kw["expected_candidate_digest"] == DIGEST_B
+        trial.update(status="rejected", decision="revise")
+        head.update(change_set_status="changes_requested", workflow_generation=9)
+        calls.append("verdict")
+    def transition(*args, **kw):
+        assert args[2] == "supersede_change" and kw["expected_generation"] == 9
+        assert kw["metadata"]["successor_package_id"] == "next-package"
+        head.update(change_set_status="superseded", workflow_generation=10)
+        calls.append("handoff")
+    automation = SimpleNamespace(get_session=lambda *_: session, current_workflow_head=lambda **_: head,
+        decide_aprobation=decide, _workflow=lambda: SimpleNamespace(transition=transition))
+    args = dict(object_type="skill", object_id="worker", candidate_id="c", package_digest=DIGEST_B,
+                change_id="reviewed", actor="user:test", iteration_id="i", successor_package_id="next-package", reason="approved plan")
+    with pytest.raises(ValueError):
+        BuilderAutomationService.handoff_reviewed_trial(automation, **{**args, "change_id": "unrelated"})
+    for attempt in range(2):
+        BuilderAutomationService.handoff_reviewed_trial(automation, **args)
+    assert calls == ["verdict", "handoff"]
+
+
 def test_queue_reviewed_subset_and_keep_other_cards_in_next_draft(planning):
     plans, ids = planning
     command(plans, "configure", 0, {"max_tokens": 45000, "goal": "Check editions"})

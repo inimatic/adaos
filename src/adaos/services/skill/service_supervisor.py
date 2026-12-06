@@ -145,6 +145,7 @@ class ServiceSpec:
     startup_allowed: bool = False
     activation_mode: str = "eager"
     version: str = ""
+    stop_channel: str | None = None
 
     @property
     def base_url(self) -> str:
@@ -247,6 +248,9 @@ def _resolve_service_spec(skill_name: str, skill_root: Path, manifest: Mapping[s
     service = manifest.get("service") or {}
     if not isinstance(service, Mapping):
         service = {}
+    stop_channel = service.get("stop_channel")
+    if stop_channel not in (None, "stdin-eof-v1"):
+        raise ValueError(f"Unsupported service.stop_channel for {skill_name}")
 
     host = str(service.get("host") or "127.0.0.1")
     port = int(service.get("port") or 0)
@@ -435,6 +439,7 @@ def _resolve_service_spec(skill_name: str, skill_root: Path, manifest: Mapping[s
         skill=skill_name,
         skill_root=skill_root,
         version=str(manifest.get("version") or "").strip(),
+        stop_channel=stop_channel,
         host=host,
         port=port,
         command=command,
@@ -506,6 +511,7 @@ def _spawn_service_process(
             cmd,
             cwd=str(cwd),
             env=dict(env),
+            stdin=subprocess.PIPE if env.get("ADAOS_SERVICE_STOP_CHANNEL") == "stdin-eof-v1" else None,
             stdout=logf,
             stderr=logf,
         )
@@ -630,6 +636,24 @@ def _poll_service_processes(
     return {name: (id(proc), proc.poll()) for name, proc in processes}
 
 
+def _stop_service_cooperatively(proc: subprocess.Popen, timeout_s: float) -> int | None:
+    import psutil
+
+    try:
+        children = psutil.Process(proc.pid).children(recursive=True)
+    except psutil.Error:
+        children = []
+    proc.stdin.close()
+    try:
+        code = proc.wait(timeout=max(0.0, timeout_s))
+    except subprocess.TimeoutExpired:
+        return None
+    # Keep verified process handles across parent exit. A service that forgot a
+    # helper must not leave the next service launch with an orphaned listener.
+    _terminate_service_processes(children, timeout_s)
+    return code
+
+
 def _terminate_process_tree(pid: int, *, timeout_s: float = 3.0) -> bool:
     if int(pid or 0) <= 0 or int(pid) == os.getpid():
         return False
@@ -645,6 +669,12 @@ def _terminate_process_tree(pid: int, *, timeout_s: float = 3.0) -> bool:
     except Exception:
         pass
     targets.append(proc)
+    _terminate_service_processes(targets, timeout_s)
+    return True
+
+
+def _terminate_service_processes(targets, timeout_s):
+    import psutil
     for target in targets:
         try:
             target.terminate()
@@ -659,7 +689,6 @@ def _terminate_process_tree(pid: int, *, timeout_s: float = 3.0) -> bool:
             target.kill()
         except Exception:
             pass
-    return True
 
 
 def _process_tree_pids(pid: int | None) -> set[int]:
@@ -1149,6 +1178,9 @@ class ServiceSkillSupervisor:
         env["ADAOS_SERVICE_ROOT"] = str(spec.skill_root)
         env["ADAOS_SERVICE_WORKDIR"] = str(spec.workdir)
         env["ADAOS_SERVICE_OWNER_PID"] = str(os.getpid())
+        env.pop("ADAOS_SERVICE_STOP_CHANNEL", None)
+        if spec.stop_channel:
+            env["ADAOS_SERVICE_STOP_CHANNEL"] = spec.stop_channel
         env.update(
             service_event_bridge_environment(
                 name, publish_topics=spec.publish_topics
@@ -1395,6 +1427,15 @@ class ServiceSkillSupervisor:
         self._external_ready_at.pop(name, None)
 
         code = await asyncio.to_thread(proc.poll)
+        # A pipe belongs to this Popen and works across OSes, including parent loss.
+        # Existing services keep their original signal/tree shutdown policy.
+        cooperative = getattr(proc, "stdin", None)
+        stop_mode = "process_tree"
+        if cooperative is not None:
+            if code is None:
+                code = await asyncio.to_thread(_stop_service_cooperatively, proc, timeout_s)
+                stop_mode = "cooperative_exit" if code is not None else "cooperative_timeout"
+            cooperative.close()
         if code is None:
             # Service entrypoints may supervise their own child process (for
             # example an MLflow/Uvicorn server).  Terminating only the tracked
@@ -1440,7 +1481,8 @@ class ServiceSkillSupervisor:
             "observed_at": time.time(),
             "source": "stop",
         }
-        emit(self._ctx.bus, "skill.service.stopped", {"skill": name, "pid": proc.pid}, source="skill.service")
+        emit(self._ctx.bus, "skill.service.stopped", {"skill": name, "pid": proc.pid,
+             "stop_mode": stop_mode, "exit_code": proc.poll()}, source="skill.service")
 
     async def restart(self, name: str) -> None:
         if self._shutdown_requested:
@@ -2226,6 +2268,7 @@ print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
             spec.ui_content_security_policy,
             spec.ui_max_request_bytes,
             spec.activation_mode,
+            spec.stop_channel,
             spec.startup_allowed,
             json.dumps(dict(spec.storage_relational or {}), sort_keys=True, default=str),
             json.dumps(dict(spec.storage_blob or {}), sort_keys=True, default=str),

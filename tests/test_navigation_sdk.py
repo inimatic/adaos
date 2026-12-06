@@ -5,6 +5,18 @@ import pytest
 from adaos.sdk import navigation
 
 
+def test_trial_link_has_one_webspace_and_preserves_old_bookmarks():
+    target = navigation.webspace_destination(zone="ru", subnet_id="sn_test", webspace_id="desktop", space_kind="workspace",
+        expected_scenario_id="media_center", trial_review_id="cupdate." + "a" * 26)
+    url = navigation.build_url(target)
+    assert "&webspace=" not in url
+    assert navigation.parse_url(url.replace("webspace_id=", "webspace=")) == target
+    assert navigation.parse_url(url + "&webspace=desktop") == target
+    for query in ("&webspace=dev1", "&webspace_id=desktop", "&webspace=desktop&webspace=dev1"):
+        with pytest.raises(ValueError):
+            navigation.parse_url(url + query)
+
+
 def test_builder_ticket_link_requires_exact_authenticated_builder_destination():
     target = navigation.webspace_destination(zone="ru", subnet_id="A", webspace_id="desktop", space_kind="workspace",
                                              expected_scenario_id="builder", builder_ticket_id="dticket.42")

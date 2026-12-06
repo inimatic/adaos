@@ -199,6 +199,9 @@ def test_implementation_sdk_contract_includes_automation_inventory_closure() -> 
     contract = bundle["response_contracts"]["automation_inventory"]
 
     assert "adaos.sdk.automation.inventory" in names
+    shutdown = bundle["manifest_contracts"]["supervised_service_stop"]
+    assert shutdown["observer"] in names
+    assert shutdown["manifest"]["service"]["stop_channel"] == "stdin-eof-v1"
     assert "adaos.sdk.applications.get_current_builder_application" in names
     assert "adaos.sdk.applications.list_development_projects" in names
     assert "adaos.sdk.applications.get_application" in names

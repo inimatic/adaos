@@ -2388,6 +2388,25 @@ async def _runtime_context(app: FastAPI):
 
     _schedule_startup_tail(_dispatch_work_plans(), name="runtime-builder-work-plans")
 
+    async def _recover_builder_reviews() -> None:
+        from adaos.services.component_updates import ComponentUpdateService
+        await _wait_for_runtime_boot_task()
+        ctx = get_ctx()
+        if ctx.config.role != "hub":
+            return
+        service = ComponentUpdateService(ctx.paths.state_dir())
+        recover = True
+        while True:
+            if not is_draining() and runtime_shared_state_write_authorized():
+                try:
+                    await asyncio.to_thread(service.reconcile_trial_reviews, ctx, recover=recover)
+                    recover = False
+                except Exception:
+                    logging.getLogger("adaos.builder.reviews").exception("Trial review recovery will retry")
+            await asyncio.sleep(30)
+
+    _schedule_startup_tail(_recover_builder_reviews(), name="runtime-builder-review-delivery")
+
     async def _restore_trial_permission_projections() -> None:
         await _wait_for_runtime_boot_task()
         try:

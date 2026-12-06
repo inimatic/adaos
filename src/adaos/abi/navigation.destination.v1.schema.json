@@ -26,9 +26,15 @@
     "user_code": { "type": "string", "minLength": 1, "maxLength": 128 },
     "pair_code": { "type": "string", "minLength": 1, "maxLength": 128 },
     "auto_login": { "type": "boolean" },
+    "trial_review_id": { "type": "string", "pattern": "^cupdate\\.[a-f0-9]{26}$" },
     "try_local_hub": { "type": "boolean" }
   },
   "allOf": [
+    {
+      "if": { "required": ["trial_review_id"] },
+      "then": { "required": ["expected_scenario_id"], "properties": { "intent": { "const": "webspace.open" } },
+        "not": { "anyOf": [{"required":["builder_ticket_id"]},{"required":["preview_stage"]},{"required":["expected_revision"]}] } }
+    },
     {
       "if": { "required": ["expected_ui_digest"] },
       "then": {
