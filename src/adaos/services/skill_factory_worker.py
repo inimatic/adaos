@@ -12556,10 +12556,10 @@ Use public `adaos.sdk` contracts only. Edit only: {allowed_paths}. Preserve othe
 Read exact files/JSON slices, at most {command_output_lines} lines and {command_output_bytes} bytes per response; there is no fixed first-edit line quota for a full implementation. Do not scan the complete SDK, repository, or task tree.
 Search MCP headers and read the selected method. Repeat for independently needed contracts and reuse prior results. On an empty search, narrow it or read the admitted symbol before reporting a blocker.
 Use `ADAOS_PYTHON`, pinned `ADAOS_REPO_ROOT`/`PYTHONPATH`, `skill_data_root()` and ContentRef. Runtime data: `ADAOS_BASE_DIR`/`ADAOS_TASK_RUNTIME_DIR`. Declare imports, tools and data routes.
-Implement and test within {generated_test_timeout_seconds} seconds per focused check. Inspect scoped diffs. Candidate checks are diagnostic. The worker reruns tests and install-strict; independent acceptance checks the browser and deployed runtime.
+Implement and test within {generated_test_timeout_seconds} seconds per focused check. Candidate checks are diagnostic. The worker reruns tests and install-strict; independent acceptance owns browser journeys and deployed runtime checks.
 For application_permissions, Project uses permission_profile/application_roles, never application_permissions. Align capabilities, roles and tests.
 No publish/install/activation or external IO except admitted read-only MCP; the trusted worker owns finalization and rollback evidence.
-Map acceptance to source/tests or blockers. Mark unrun checks and support browser/restart/authorization claims with evidence."""
+Map acceptance to source/tests or blockers. Mark unexecuted checks. Claims are not acceptance. Attach evidence for browser, restart and authorization outcomes."""
             )
         required_result = required_result.format(
             target_id=target_id,
