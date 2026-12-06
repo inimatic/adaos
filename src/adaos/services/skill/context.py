@@ -60,6 +60,7 @@ class SkillContextService:
                     service_log_path=current.service_log_path,
                     runtime_log_path=current.runtime_log_path,
                     ui_diagnostics_log_path=current.ui_diagnostics_log_path,
+                    **({"detachable_log_root": current.detachable_log_root} if getattr(current, "detachable_log_root", None) else {}),
                 )
             )
         except TypeError:

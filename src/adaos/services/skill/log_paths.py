@@ -33,6 +33,8 @@ def bound_skill_log_paths(ctx, name: str, skill_root: Path) -> dict[str, Path | 
     directory = skill_log_directory(paths, name, version, application_id)
     versioned = version and callable(getattr(paths, "versioned_skill_logs_dir", None))
     resolved = {"logs_dir": directory}
+    if scope := getattr(paths, "detachable_log_root", None):
+        resolved["detachable_log_root"] = Path(scope)
     for attr in ("service_log_path", "runtime_log_path", "ui_diagnostics_log_path"):
         fallback = getattr(paths, f"skill_{attr}", None)
         path = Path(fallback(name)) if callable(fallback) else None

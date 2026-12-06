@@ -5,7 +5,7 @@ from typing import Mapping, Any
 from adaos.domain.application import utc_now as _now
 from .candidates import CandidateRecord, CandidateStore, complete_trial
 from .storage import atomic_write_json, mutation_lock, replace_with_retry
-from .trial_activation import TrialActivationStore, trial_workspace_root
+from .trial_activation import TrialActivationStore, trial_rollback_workspace, trial_workspace_root
 
 
 class LocalCandidateDecisionError(RuntimeError):
@@ -69,13 +69,7 @@ class LocalCandidateDecisionService:
                 }
             else:
                 trial_workspace = self._trial_workspace(candidate_id)
-                archive = (
-                    self.state_root
-                    / "trial-rollbacks"
-                    / candidate_id
-                    / running.trial_id
-                    / "workspace"
-                )
+                archive = trial_rollback_workspace(self.workspace_root, self.state_root, candidate_id, running.trial_id)
                 if not trial_workspace.is_dir() and not archive.is_dir():
                     raise LocalCandidateDecisionError(
                         "rejected trial Workspace is missing before rollback"
@@ -155,7 +149,7 @@ class LocalCandidateDecisionService:
             raise LocalCandidateDecisionError("terminal Candidate lacks exact completed Trial evidence")
         receipt = dict(completed.rollback_receipt or {})
         if not accepted:
-            archive = self.state_root / "trial-rollbacks" / candidate.candidate_id / completed.trial_id / "workspace"
+            archive = trial_rollback_workspace(self.workspace_root, self.state_root, candidate.candidate_id, completed.trial_id)
             if (receipt.get("status") != "rolled_back" or receipt.get("archive") != str(archive)
                     or not archive.is_dir() or self._trial_workspace(candidate.candidate_id).exists()):
                 raise LocalCandidateDecisionError("terminal rejection requires its exact retained archive")
