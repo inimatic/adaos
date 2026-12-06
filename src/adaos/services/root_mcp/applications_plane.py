@@ -171,6 +171,22 @@ def _builder_contracts() -> list[RootMcpToolContract]:
                 "prerequisite_reads": ["applications.list_releases"]},
         ),
         RootMcpToolContract(
+            id="applications.development.list_planning_applications", title="List publisher work plan applications",
+            surface=RootMcpSurface.DEVELOPMENT, summary="Page through the publisher's applications and projects available for planning.",
+            input_schema=schema_object(properties={"offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
+            output_schema=result_response(schema_object(properties={
+                "applications": {"type": "array", "items": schema_object(properties={"application": schema_object(
+                    properties={**application_id, "legacy_project_id": {"type": "string"},
+                        "display": schema_object(properties={"title": {"type": "string"}}, required=["title"])},
+                    required=["application_id", "legacy_project_id", "display"])}, required=["application"])},
+                "page": schema_object(properties={"offset": {"type": "integer"}, "limit": {"type": "integer"},
+                    "returned": {"type": "integer"}, "has_more": {"type": "boolean"}},
+                    required=["offset", "limit", "returned", "has_more"]),
+            }, required=["applications", "page"])),
+            required_capability="applications.develop", metadata={**metadata, "handler": "publisher_work_plan_applications"},
+        ),
+        RootMcpToolContract(
             id="applications.development.work_plan", title="Read publisher work plan",
             surface=RootMcpSurface.DEVELOPMENT, summary="Read both release tracks, draft order, approved packages and observed work.",
             input_schema=schema_object(properties=application_id, required=["application_id"]),
@@ -4239,6 +4255,10 @@ def _handle_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, 
     return _builder_sdk().get_work_plan(arguments["application_id"])
 
 
+def _handle_planning_applications(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    return _builder_sdk().list_planning_applications(**_builder_request(arguments))
+
+
 def _handle_compare_editions(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     return _builder_sdk().compare_editions(**_builder_request(arguments))
 
@@ -5044,6 +5064,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.record_prerelease_health": _handle_record_prerelease_health,
         "applications.development.list_operations": _handle_development_list_operations,
         "applications.development.work_plan": _handle_work_plan,
+        "applications.development.list_planning_applications": _handle_planning_applications,
         "applications.development.compare_editions": _handle_compare_editions,
         "applications.development.get_edition_facts": _handle_edition_facts,
         "applications.development.plan_source_alignment": _handle_plan_source_alignment,

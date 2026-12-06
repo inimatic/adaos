@@ -30,6 +30,27 @@ def command(plans, action, revision, data, *, key=None, track="development"):
                          expected_revision=revision, idempotency_key=key or f"{action}.{revision}")
 
 
+def test_planning_application_pages_share_board_ownership_and_only_return_picker_fields(planning):
+    from dataclasses import replace
+    plans, _ = planning
+    original = plans.applications.get_application("app_recipes")
+    for application_id, publisher in (("app_pasta", original.publisher_ref), ("app_foreign", "subnet:other")):
+        plans.applications.save_application(replace(original, application_id=application_id, legacy_project_id=application_id,
+                                                    slug=application_id, publisher_ref=publisher,
+                                                    publisher={**original.publisher, "publisher_ref": publisher}),
+                                            expected_revision=0)
+    contract = next(item for item in contracts() if item.id == "applications.development.list_planning_applications")
+    first = plans.list_applications(limit=1)
+    second = plans.list_applications(offset=1, limit=1)
+    validate(first, contract.output_schema["properties"]["result"])
+    validate(second, contract.output_schema["properties"]["result"])
+    assert first["page"]["has_more"] and not second["page"]["has_more"]
+    items = [page["applications"][0]["application"] for page in (first, second)]
+    assert {item["application_id"] for item in items} == {"app_recipes", "app_pasta"}
+    assert all(set(item) == {"application_id", "legacy_project_id", "display"} for item in items)
+    assert plans.list_applications(offset=2)["applications"] == []
+
+
 def test_publisher_can_bind_draft_revision_and_add_receipt_to_webui(planning):
     plans, ids = planning
     schemas = {contract.id: contract.output_schema["properties"]["result"] for contract in contracts()}
