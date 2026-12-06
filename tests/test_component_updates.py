@@ -474,7 +474,8 @@ def test_local_trial_api_requires_explicit_confirmation(monkeypatch):
     from types import SimpleNamespace
     from adaos.services import personalization_runtime
     calls = []
-    service = SimpleNamespace(accept_local_trial=lambda *args, **kwargs: calls.append((args, kwargs)) or {"ok": True})
+    service = SimpleNamespace(has_owner_review=lambda *_: True,
+        accept_local_trial=lambda *args, **kwargs: calls.append((args, kwargs)) or {"ok": True})
     monkeypatch.setattr(personalization_runtime, "current_user_id", lambda: "owner")
     app = FastAPI()
     app.include_router(updates_api.router, prefix="/api/component-updates")
@@ -484,7 +485,10 @@ def test_local_trial_api_requires_explicit_confirmation(monkeypatch):
     headers = {"X-AdaOS-Token": "dev-local-token"}
     assert client.post('/api/component-updates/test/accept-trial', json=body, headers=headers).status_code == 409
     assert calls == []
-    assert client.post('/api/component-updates/test/accept-trial', json={**body, "confirmed": True}, headers=headers).status_code == 200
+    assert client.post('/api/component-updates/test/accept-trial', json={**body, "confirmed": True}, headers=headers).status_code == 409
+    assert calls == []
+    assert client.post('/api/component-updates/test/accept-trial', json={
+        **body, "confirmed": True, "publish_and_apply": True}, headers=headers).status_code == 200
     assert calls[0][1]["actor"] == "user:owner"
 
 
@@ -494,7 +498,7 @@ def test_local_trial_api_returns_bounded_acceptance_receipt(monkeypatch):
     from adaos.services import personalization_runtime
 
     large_projection = "private-workflow-state" * 100_000
-    service = SimpleNamespace(accept_local_trial=lambda *_args, **_kwargs: {
+    service = SimpleNamespace(has_owner_review=lambda *_: False, accept_local_trial=lambda *_args, **_kwargs: {
         "ok": True,
         "workflow": {
             "generation": 65,
@@ -585,7 +589,7 @@ def test_local_trial_api_returns_bounded_acceptance_receipt(monkeypatch):
 def test_local_trial_api_reports_direct_immutable_publication_as_published(monkeypatch):
     from adaos.services import personalization_runtime
 
-    service = SimpleNamespace(accept_local_trial=lambda *_args, **_kwargs: {
+    service = SimpleNamespace(has_owner_review=lambda *_: False, accept_local_trial=lambda *_args, **_kwargs: {
         "ok": True,
         "workflow": {
             "generation": 338,
@@ -638,6 +642,7 @@ def test_local_trial_api_reports_runtime_conflict_without_server_error(monkeypat
     from adaos.services import personalization_runtime
 
     service = SimpleNamespace(
+        has_owner_review=lambda *_: False,
         accept_local_trial=lambda *_args, **_kwargs: (_ for _ in ()).throw(
             RuntimeChannelConflict("runtime remains fenced")
         )

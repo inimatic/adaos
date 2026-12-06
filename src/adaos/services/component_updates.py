@@ -124,6 +124,8 @@ class ComponentUpdateService:
             stage = "beta"
             notice_status = "active"
             review_state = trial_status
+        elif decision == "accept_result" or trial_status == "reviewed":
+            stage, notice_status, review_state = "beta", "active", "reviewed"
         elif decision == "accept" or trial_status == "accepted":
             stage = "beta"
             notice_status = "active"
@@ -165,6 +167,10 @@ class ComponentUpdateService:
             notices = state["notices"]
             from adaos.services.builder.trial_reviews import record_review_source
             source_changed = record_review_source(state, builder_session, aprobation, linked_ticket_ids)
+            evidence = state.get("review_sources", {}).get(candidate_id, {})
+            if (stage == "beta" and notice_status == "active" and review_state in {"pending", "publishing"}
+                    and evidence.get("verdict") == "accept_result"):
+                review_state = "reviewed"
             previous = notices.get(notice_id)
             created_at = _text((previous or {}).get("created_at")) or _text(trial.get("started_at")) or now
             revision = int((previous or {}).get("revision") or 0) + 1
@@ -308,6 +314,61 @@ class ComponentUpdateService:
             return None
         source = state.get("review_sources", {}).get((notice.get("candidate") or {}).get("id"))
         return current_review(self.root.parent, notice, source) if source else None
+
+    def has_owner_review(self, notice_id: str, candidate_id: str) -> bool:
+        source = self._read().get("review_sources", {}).get(candidate_id, {})
+        target = source.get("target", {})
+        return bool(target.get("scenario_id") and notice_id == _notice_id("scenario", target["scenario_id"], candidate_id))
+
+    def accept_review(self, notice_id: str, *, candidate_id: str, candidate_digest: str,
+                      webspace_id: str, actor: str) -> dict[str, Any]:
+        from adaos.services.builder.automation import BuilderAutomationService
+        from adaos.services.builder.trial_reviews import current_review
+
+        intent = {"notice_id": notice_id, "candidate_id": candidate_id, "candidate_digest": candidate_digest,
+                  "webspace_id": webspace_id, "actor": actor}
+        receipt = {"ok": True, "status": "reviewed", "candidate_id": candidate_id,
+                   "candidate_digest": candidate_digest, "workspace_committed": False}
+        with mutation_lock(self.lock_path, timeout_s=30):
+            state = self._read()
+            notice = state["notices"].get(notice_id, {})
+            source = state.get("review_sources", {}).get(candidate_id, {})
+            target, ref = source.get("target", {}), source.get("candidate_ref", {})
+            if (ref.get("package_digest") != candidate_digest or target.get("webspace_id") != webspace_id
+                    or notice_id != _notice_id("scenario", target.get("scenario_id", ""), candidate_id)
+                    or (notice.get("candidate") or {}).get("id") != candidate_id):
+                raise ValueError("The reviewed Trial changed. Reopen its changes.")
+            if source.get("review_intent") == intent:
+                if source.get("review_receipt") == receipt:
+                    return receipt
+                if source.get("verdict") == "accept_result":
+                    source["review_receipt"] = receipt
+                    self._write(state)
+                    return receipt
+                if source.get("verdict"):
+                    raise ValueError("A different decision has already been recorded")
+            elif source.get("review_intent") or not current_review(self.root.parent, notice, source):
+                raise ValueError("This Trial is no longer available for review")
+            kind, identifier = source.get("source_component") or (None, None)
+            if kind not in {"skill", "scenario", "project"} or not identifier:
+                raise ValueError("The review has no originating Builder change")
+            source["review_intent"] = intent
+            self._write(state)
+
+        result = BuilderAutomationService.from_context().decide_aprobation(
+            object_type=kind, object_id=identifier, decision="accept_result", actor=actor,
+            expected_candidate_id=candidate_id, expected_candidate_digest=candidate_digest,
+        )
+        if any(result.get(key) != value for key, value in receipt.items()):
+            raise RuntimeError("The exact Builder review receipt is unavailable")
+        with mutation_lock(self.lock_path, timeout_s=30):
+            state = self._read()
+            source = state["review_sources"][candidate_id]
+            if source.get("review_intent") != intent:
+                raise ValueError("The originating review changed")
+            source["review_receipt"] = receipt
+            self._write(state)
+        return receipt
 
     def reconcile_trial_reviews(self, ctx, *, recover: bool = False):
         from adaos.services.builder.trial_review_actions import reconcile
@@ -770,6 +831,11 @@ class ComponentUpdateService:
                 and notice.get("webspace_id") == source["target"]["webspace_id"]):
             notice["review_source"] = {key: copy.deepcopy(source[key]) for key in
                                        ("change_set_id", "changes", "ticket_ids", "changed_path_count", "tests")}
+            if (source.get("verdict") == "accept_result" and notice.get("stage") == "beta"
+                    and notice.get("review_state") in {"pending", "publishing", "reviewed"}):
+                notice["review_state"] = "reviewed"
+                notice["transition"] = {**(notice.get("transition") or {}), "state": "reviewed",
+                                        "requires_user_decision": False, "workspace_committed": False}
             notice["ticket_ids"] = list(dict.fromkeys([*notice["ticket_ids"], *source["ticket_ids"]]))
             if source["changes"] and not notice["changes"]:
                 notice["changes"] = list(source["changes"])

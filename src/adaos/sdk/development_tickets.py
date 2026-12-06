@@ -45,6 +45,10 @@ def _publisher_plans(capability: str):
     return BuilderWorkPlans(current_authority_state_dir(), _local_subnet_ref())
 
 
+def list_planning_applications(*, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+    return _publisher_plans("applications.develop").list_applications(offset=offset, limit=limit)
+
+
 def get_work_plan(application_id: str) -> dict[str, Any]:
     return _publisher_plans("applications.develop").board(application_id)
 
@@ -306,6 +310,7 @@ __all__ = [
     "get_artifact",
     "get_ticket",
     "get_work_plan",
+    "list_planning_applications",
     "compare_editions",
     "read_edition_source",
     "change_work_plan",

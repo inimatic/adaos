@@ -83,6 +83,18 @@ class BuilderWorkPlans:
         self.repairs = BuilderRepairService(self.state_dir)
         self.public_pointer = public_pointer
 
+    def list_applications(self, *, offset: int = 0, limit: int = 100) -> dict:
+        """List the publisher's plan targets using only Application definitions."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ValueError("Invalid work plan page")
+        owned = [app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref]
+        owned.sort(key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        rows = [{"application": {"application_id": app.application_id, "legacy_project_id": app.legacy_project_id,
+                                 "display": {"title": app.display.get("title") or app.application_id}}}
+                for app in owned[offset:offset + limit]]
+        return {"applications": rows, "page": {"offset": offset, "limit": limit, "returned": len(rows),
+                                               "has_more": offset + len(rows) < len(owned)}}
+
     def _scope(self, application_id: str, track: str):
         if track not in TRACKS:
             raise ValueError("choose development or maintenance")
@@ -296,7 +308,8 @@ class BuilderWorkPlans:
                 if not _worker_finished_with_failure(item):
                     return True
                 worker = self._package_worker(package, item)
-                if worker and worker.get("model_free_recheck") and automation_work_status(worker) != "failed":
+                if worker and (worker.get("permission_ticket_id") or
+                               worker.get("model_free_recheck") and automation_work_status(worker) != "failed"):
                     return True
         return False
 

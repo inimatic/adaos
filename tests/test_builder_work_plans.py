@@ -30,6 +30,27 @@ def command(plans, action, revision, data, *, key=None, track="development"):
                          expected_revision=revision, idempotency_key=key or f"{action}.{revision}")
 
 
+def test_planning_application_pages_share_board_ownership_and_only_return_picker_fields(planning):
+    from dataclasses import replace
+    plans, _ = planning
+    original = plans.applications.get_application("app_recipes")
+    for application_id, publisher in (("app_pasta", original.publisher_ref), ("app_foreign", "subnet:other")):
+        plans.applications.save_application(replace(original, application_id=application_id, legacy_project_id=application_id,
+                                                    slug=application_id, publisher_ref=publisher,
+                                                    publisher={**original.publisher, "publisher_ref": publisher}),
+                                            expected_revision=0)
+    contract = next(item for item in contracts() if item.id == "applications.development.list_planning_applications")
+    first = plans.list_applications(limit=1)
+    second = plans.list_applications(offset=1, limit=1)
+    validate(first, contract.output_schema["properties"]["result"])
+    validate(second, contract.output_schema["properties"]["result"])
+    assert first["page"]["has_more"] and not second["page"]["has_more"]
+    items = [page["applications"][0]["application"] for page in (first, second)]
+    assert {item["application_id"] for item in items} == {"app_recipes", "app_pasta"}
+    assert all(set(item) == {"application_id", "legacy_project_id", "display"} for item in items)
+    assert plans.list_applications(offset=2)["applications"] == []
+
+
 def test_publisher_can_bind_draft_revision_and_add_receipt_to_webui(planning):
     plans, ids = planning
     schemas = {contract.id: contract.output_schema["properties"]["result"] for contract in contracts()}
@@ -211,6 +232,12 @@ def test_only_new_linked_worker_phases_wake_subscribed_boards(tmp_path, monkeypa
     worker._notify_execution_state_change(session, session.copy())
     worker._notify_execution_state_change({**session, "links": {}}, None)
     assert changes == [tmp_path]
+    ready = {**session, "status": "commit_ready"}
+    checkpoint = {**ready, "progress": {"task_id": "task.1", "stage": "forge_checkpoint"}}
+    trial = {**ready, "progress": {"task_id": "task.1", "stage": "trial_projection"}}
+    worker._notify_execution_state_change(trial, checkpoint)
+    worker._notify_execution_state_change({**trial, "progress": {**trial["progress"], "heartbeat": 9}}, trial)
+    assert changes == [tmp_path, tmp_path]
 
 
 def test_failed_plan_exposes_a_model_free_rerun_only_for_a_pure_packaged_test_timeout(tmp_path):
@@ -248,10 +275,44 @@ def test_board_follows_only_recorded_model_free_descendants_of_the_linked_task(t
     atomic_write_json(path, service._compact_status_payload(session))
     observed = observe_planned_task(tmp_path, ["skill", "a"], "p", link)
     assert observed["task_id"] == "third" and observed["model_free_recheck"] is True
+    session.update(status="commit_ready", progress={"task_id": "third", "stage": "trial_projection"})
+    atomic_write_json(path, service._compact_status_payload(session))
+    assert observe_planned_task(tmp_path, ["skill", "a"], "p", link)["result_stage"] == "trial_projection"
+    session["progress"]["task_id"] = "second"
+    atomic_write_json(path, service._compact_status_payload(session))
+    assert "result_stage" not in observe_planned_task(tmp_path, ["skill", "a"], "p", link)
     assert observe_planned_task(tmp_path, ["skill", "a"], "different", link) is None
     session["continuation_history"][-1]["model_policy"] = "allow"
     atomic_write_json(path, service._compact_status_payload(session))
     assert observe_planned_task(tmp_path, ["skill", "a"], "p", link) is None
+
+
+def test_board_exposes_only_the_owner_decision_for_this_worker_and_preserves_verification(tmp_path, monkeypatch):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.builder.automation import BuilderAutomationService, observe_planned_task
+    from adaos.services.builder.repair import automation_work_status
+    from adaos.services.development_tickets import DevelopmentTicketService
+
+    service = BuilderAutomationService(tmp_path, tmp_path, tmp_path, tmp_path)
+    link = {"session_id": "automation.skill.a", "task_id": "task.1"}
+    session = {"session_id": link["session_id"], "object_type": "skill", "object_id": "a", "webspace_id": "desktop",
+               "current_task_id": link["task_id"], "status": "failed", "links": {"builder_package_id": "p"},
+               "completion_readiness": {"publication_gate_failure": {"requires_user_decision": True, "ticket_id": "dticket.owner"}}}
+    ticket = {"ticket_id": "dticket.owner", "target_scope": {"type": "skill", "id": "a"},
+              "status": "waiting_for_user", "source": "builder_publication_gate", "metadata": {
+                  "requires_user_decision": True, "decision_kind": "trial_permission", "task_id": "task.1",
+                  "package_digest": DIGEST_A, "webspace_id": "desktop", "session_id": link["session_id"]}}
+    monkeypatch.setattr(DevelopmentTicketService, "get_ticket", lambda _, ticket_id: ticket)
+    atomic_write_json(tmp_path / "builder/automation/skill.a.summary.json", service._compact_status_payload(session))
+    observed = observe_planned_task(tmp_path, ["skill", "a"], "p", link)
+    assert (observed["permission_ticket_id"], observed["phase"], automation_work_status(observed)) == (
+        "dticket.owner", "trial_permission", "validating")
+    ticket["metadata"]["task_id"] = "other-task"
+    assert observe_planned_task(tmp_path, ["skill", "a"], "p", link)["status"] == "failed"
+    ticket["metadata"]["task_id"] = "task.1"
+    ticket["metadata"]["publication_permission_decision"] = {
+        "task_id": "task.1", "package_digest": DIGEST_A, "webspace_id": "desktop", "approved": True}
+    assert "permission_ticket_id" not in observe_planned_task(tmp_path, ["skill", "a"], "p", link)
 
 
 def test_active_preserved_validation_keeps_the_approved_lane_until_review(planning, monkeypatch):

@@ -11763,9 +11763,11 @@ def test_aprobation_decision_recovers_canonical_trial_without_dev_ticket(
     assert persisted["completion_readiness"]["aprobation"] == receipt
 
 
+@pytest.mark.parametrize("decision", ["accept", "accept_result"])
 def test_accepting_aprobation_publishes_and_closes_resolved_ticket(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    decision: str,
 ) -> None:
     from adaos.sdk.builder import lifecycle
     from adaos.services.development_tickets import DevelopmentTicketService
@@ -11880,10 +11882,16 @@ def test_accepting_aprobation_publishes_and_closes_resolved_ticket(
     result = service.decide_aprobation(
         object_type="skill",
         object_id="demo_metrics_skill",
-        decision="accept",
+        decision=decision,
         actor="user:owner",
     )
 
+    if decision == "accept_result":
+        assert result["status"] == "reviewed" and not result["workspace_committed"]
+        assert calls == []
+        assert tickets.get_ticket(ticket["ticket_id"])["status"] != "closed"
+        assert service.get_session("skill", "demo_metrics_skill")["completion_readiness"]["aprobation"]["trial"]["status"] == "reviewed"
+        return
     assert result["decision"] == "accept"
     assert calls == ["publish", "project"]
     assert result["tickets"][0]["status"] == "closed"

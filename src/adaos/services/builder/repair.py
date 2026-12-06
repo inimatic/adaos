@@ -96,6 +96,8 @@ def automation_work_status(automation: Mapping[str, Any]) -> str | None:
         return "in_progress"
     if status in {"tests_running", "commit_ready"}:
         return "validating"
+    if status == "awaiting_input" and projection.get("phase") == "trial_permission":
+        return "validating"
     if status == "waiting_for_core":
         return "blocked"
     if status in {"failed", "errored", "cancelled", "expired"}:
