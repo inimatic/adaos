@@ -45,6 +45,9 @@ def record_review_source(state: dict, session: Mapping | None, ready: Mapping, t
         "changed_path_count": summary.get("changed_path_count", previous.get("changed_path_count")),
         "started_at": previous.get("started_at") or trial.get("started_at"),
     }
+    for field in ("review_intent", "review_receipt"):
+        if field in previous:
+            source[field] = previous[field]
     if previous == source:
         return False
     sources[ref["candidate_id"]] = source

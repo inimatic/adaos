@@ -296,7 +296,8 @@ class BuilderWorkPlans:
                 if not _worker_finished_with_failure(item):
                     return True
                 worker = self._package_worker(package, item)
-                if worker and worker.get("model_free_recheck") and automation_work_status(worker) != "failed":
+                if worker and (worker.get("permission_ticket_id") or
+                               worker.get("model_free_recheck") and automation_work_status(worker) != "failed"):
                     return True
         return False
 
