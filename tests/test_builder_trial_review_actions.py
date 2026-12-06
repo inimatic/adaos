@@ -26,6 +26,8 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
     session = {"status": "completed", "change_set_id": "change-1", "last_result_summary": {"changed_path_count": 2, "tests": "passed"}}
     selection = SimpleNamespace(source="local_trial", release_digest=ref["release_digest"], runtime_root_ref="trial:player")
     release = SimpleNamespace(accepted_candidate_id=ref["candidate_id"])
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_application",
+                        lambda *_: SimpleNamespace(publisher_ref="subnet:" + dest["subnet_id"]))
     monkeypatch.setattr(trial_reviews.ApplicationStore, "get_runtime_selection", lambda *_: selection)
     monkeypatch.setattr(trial_reviews.ApplicationStore, "get_release", lambda *_: release)
     monkeypatch.setattr(trial_reviews.CandidateStore, "load", lambda *_: SimpleNamespace(**ref, status="accepted"))

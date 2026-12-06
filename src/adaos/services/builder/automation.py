@@ -2065,6 +2065,35 @@ class BuilderAutomationService:
             "source_message_ids": source_message_ids,
         }
 
+    def handoff_reviewed_trial(self, *, object_type, object_id, change_id, actor, candidate_id,
+                               package_digest, iteration_id, successor_package_id, reason):
+        """Close the reviewed head for the approved successor, recovering either committed step."""
+        from .work_plans import TrialDecisionConflict
+        target = {"object_type": object_type, "object_id": object_id}
+        session = self.get_session(object_type, object_id) or {}
+        trial = ((session.get("completion_readiness") or {}).get("aprobation") or {}).get("trial") or {}
+        head = self.current_workflow_head(**target)
+        if (session.get("change_set_id") != change_id or head.get("change_set_id") != change_id
+                or trial.get("candidate_id") != candidate_id or trial.get("candidate_digest") != package_digest):
+            raise TrialDecisionConflict("The current change no longer matches the reviewed Trial")
+        if trial.get("decision") != "revise":
+            if trial.get("decision") or trial.get("status") != "trial" or head.get("change_set_status") not in {"trial", "changes_requested"}:
+                raise TrialDecisionConflict("This Trial already has another decision")
+            self.decide_aprobation(**target, decision="revise", actor=actor, reason=reason,
+                expected_candidate_id=candidate_id, expected_candidate_digest=package_digest)
+            head = self.current_workflow_head(**target)
+        if head.get("change_set_id") != change_id:
+            raise TrialDecisionConflict("The Builder change moved while recording the Trial decision")
+        if head.get("change_set_status") == "superseded":
+            return
+        if head.get("change_set_status") != "changes_requested" or head.get("workflow_generation") is None:
+            raise ValueError("The reviewed Trial is waiting for its recorded rejection")
+        self._workflow().transition(object_type, object_id, "supersede_change", actor="builder.work_plan",
+            reason="The publisher directed this Trial to the approved rework iteration",
+            metadata={"change_id": change_id, "originating_change_id": change_id, "candidate_id": candidate_id,
+                      "successor_package_id": successor_package_id, "iteration_id": iteration_id, "initiated_by": actor},
+            expected_generation=head["workflow_generation"])
+
     def supersede_failed_planned_package(
         self, *, object_type: str, object_id: str, previous_package_id: str, successor_package_id: str,
         iteration_id: str, failed_task_id: str, change_set_id: str, actor: str,

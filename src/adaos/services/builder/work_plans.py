@@ -32,6 +32,10 @@ class PlanRevisionConflict(ValueError):
     pass
 
 
+class TrialDecisionConflict(ValueError):
+    """The reviewed head or the owner's decision has since changed."""
+
+
 def _digest(value: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
@@ -292,6 +296,8 @@ class BuilderWorkPlans:
     def _return_to_draft(self, iteration, draft, actor):
         if iteration["state"] != "queued":
             raise ValueError("Select an unstarted queued iteration to return to the draft")
+        if (iteration.get("trial_rework") or {}).get("status") == "requested":
+            raise ValueError("The Trial decision is being recorded for this iteration")
         restored = []
         for package in iteration["packages"]:
             dispatch = package.get("dispatch") or {}
@@ -463,9 +469,14 @@ class BuilderWorkPlans:
         with mutation_lock(path.parent / "dispatch.lock", timeout_s=30):
             with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
                 state = self._read(path)
+                pending_rework = next((row for row in state["iterations"]
+                                       if (row.get("trial_rework") or {}).get("status") == "requested"), None)
                 selections = [(iteration, package) for iteration in state["iterations"]
                               if iteration.get("autostart") and iteration["state"] == "queued"
                               for package in iteration["packages"]]
+            if pending_rework:
+                # The owner's persisted decision can outlive either process.
+                return self._finish_trial_rework(path, pending_rework, automation)
             for iteration, package in selections:
                 pid = package["package_id"]
                 item = next(iter(self.repairs.list(package_id=pid)), None)
@@ -562,44 +573,77 @@ class BuilderWorkPlans:
         from adaos.services.component_updates import ComponentUpdateService
         _, path = self._scope(application_id, track)
         with mutation_lock(path.parent / "dispatch.lock", timeout_s=30):
-            state = self._read(path)
-            iteration = next((row for row in state["iterations"] if row["iteration_id"] == iteration_id), None)
-            if not iteration or iteration["state"] != "queued":
-                raise ValueError("This iteration is no longer queued")
             subject = {"notice_id": notice_id, "candidate_id": candidate_id, "package_digest": package_digest}
-            receipt = iteration.get("trial_rework")
-            if receipt and receipt["subject"] == subject:
-                return receipt
-            if state["revision"] != expected_revision:
-                raise PlanRevisionConflict("The plan changed. Review the current iteration")
-            review = ComponentUpdateService(self.state_dir).trial_review(notice_id)
-            if not review or review["application_id"] != application_id or any(
-                review["candidate_ref"][key] != subject[key] for key in ("candidate_id", "package_digest")
-            ):
-                raise ValueError("This Trial is no longer awaiting review")
-            package = next((p for p in iteration["packages"] if
-                p.get("dispatch", {}).get("reason") == "review_current_trial"
-                and p["dispatch"].get("change_id") == review["change_set_id"]
-                and all((p["dispatch"].get("review") or {}).get(k) == v for k, v in review["candidate_ref"].items())), None)
-            if not package:
-                raise ValueError("The chosen iteration does not follow this Trial")
-            kind, identifier = package["target"]
-            result = automation.decide_aprobation(object_type=kind, object_id=identifier, decision="revise",
-                actor=actor, reason=iteration["goal"] + "\n" + "\n".join(
-                    card["ticket_id"] + " · " + card["outcome"] for card in package["cards"]),
-                expected_candidate_id=candidate_id, expected_candidate_digest=package_digest)
-            if not result.get("ok"):
-                raise ValueError("The Trial verdict has not been recorded")
             with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
-                current = self._read(path)
-                row = next(item for item in current["iterations"] if item["iteration_id"] == iteration_id)
-                receipt = {"subject": subject, "status": "recorded", "iteration_id": iteration_id, "actor": actor,
-                           "recorded_at": _now(), "ticket_ids": [card["ticket_id"] for card in package["cards"]]}
-                row["trial_rework"] = receipt
-                current["revision"] += 1
-                atomic_write_json(path, current)
-            notify_work_plan_changed(self.state_dir)
-            return receipt
+                state = self._read(path)
+                iteration = next((row for row in state["iterations"] if row["iteration_id"] == iteration_id), None)
+                if not iteration:
+                    raise ValueError("The reviewed iteration is unavailable")
+                receipt = iteration.get("trial_rework")
+                if receipt:
+                    if receipt["subject"] != subject or receipt["actor"] != actor:
+                        raise ValueError("The iteration already records a different Trial decision")
+                    if receipt["status"] in {"recorded", "needs_review"}:
+                        return receipt
+                else:
+                    if iteration["state"] != "queued" or state["revision"] != expected_revision:
+                        raise PlanRevisionConflict("The plan changed. Review the current iteration")
+                    review = ComponentUpdateService(self.state_dir).trial_review(notice_id)
+                    if not review or review["application_id"] != application_id or any(
+                        review["candidate_ref"][key] != subject[key] for key in ("candidate_id", "package_digest")
+                    ):
+                        raise ValueError("This Trial is no longer awaiting review")
+                    package = next((p for p in iteration["packages"] if
+                        (p.get("dispatch") or {}).get("reason") == "review_current_trial"
+                        and p["dispatch"].get("change_id") == review["change_set_id"]
+                        and all((p["dispatch"].get("review") or {}).get(k) == v for k, v in review["candidate_ref"].items())), None)
+                    if not package:
+                        # Explicitly queued manual iterations have no auto-dispatch observation yet.
+                        origin = review.get("source_component")
+                        package = next((p for p in iteration["packages"] if p["target"] == origin and not p.get("dispatch")), None)
+                        if not package or track != "development":
+                            raise ValueError("The chosen iteration does not follow this Trial")
+                    iteration["trial_rework"] = {
+                        "subject": subject, "iteration_id": iteration_id, "status": "requested", "actor": actor,
+                        "requested_at": _now(), "change_id": review["change_set_id"], "package_id": package["package_id"],
+                        "ticket_ids": [card["ticket_id"] for card in package["cards"]],
+                    }
+                    state["revision"] += 1
+                    atomic_write_json(path, state)
+            return self._finish_trial_rework(path, iteration, automation)
+
+    def _finish_trial_rework(self, path, iteration, automation):
+        receipt = iteration["trial_rework"]
+        with admit_runtime_work("builder.trial_rework", iteration["iteration_id"]) as admitted:
+            if not admitted:
+                notify_work_plan_changed(self.state_dir)
+                return receipt
+            return self._record_trial_handoff(path, iteration, automation)
+
+    def _record_trial_handoff(self, path, iteration, automation):
+        receipt = iteration["trial_rework"]
+        package = next(p for p in iteration["packages"] if p["package_id"] == receipt["package_id"])
+        kind, identifier = package["target"]
+        subject = receipt["subject"]
+        try:
+            automation.handoff_reviewed_trial(
+                object_type=kind, object_id=identifier, change_id=receipt["change_id"], actor=receipt["actor"],
+                candidate_id=subject["candidate_id"], package_digest=subject["package_digest"],
+                iteration_id=iteration["iteration_id"], successor_package_id=package["package_id"],
+                reason=iteration["goal"] + "\n" + "\n".join(card["ticket_id"] + " · " + card["outcome"] for card in package["cards"]),
+            )
+            result = {"status": "recorded", "recorded_at": _now()}
+        except TrialDecisionConflict as exc:
+            result = {"status": "needs_review", "reason": str(exc), "updated_at": _now()}
+        with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+            current = self._read(path)
+            row = next(item for item in current["iterations"] if item["iteration_id"] == iteration["iteration_id"])
+            receipt = row["trial_rework"]
+            receipt.update(result)
+            current["revision"] += 1
+            atomic_write_json(path, current)
+        notify_work_plan_changed(self.state_dir)
+        return receipt
 
     def _dispatch_package(self, app, track, path, iteration, package, item, automation):
         pid = package["package_id"]
@@ -667,7 +711,8 @@ class BuilderWorkPlans:
         root = self.state_dir / "builder" / "work_plans"
         for path in root.glob("*/*.json"):
             state = self._read(path)
-            if state.get("application_id") and any(row.get("autostart") for row in state["iterations"]):
+            if state.get("application_id") and any(row.get("autostart") or
+                    (row.get("trial_rework") or {}).get("status") == "requested" for row in state["iterations"]):
                 self.dispatch_next(state["application_id"], path.stem, automation)
 
     def compare_editions(self, application_id: str, left_digest: str, right_digest: str, check_ids: list[str]) -> dict:
@@ -740,7 +785,7 @@ class BuilderWorkPlans:
                 iteration["available_actions"] = []
                 if iteration["state"] == "withdrawn":
                     continue
-                can_return = True
+                can_return = (iteration.get("trial_rework") or {}).get("status") != "requested"
                 partially_enqueued = False
                 for package in iteration["packages"]:
                     item = items.get(package["package_id"])

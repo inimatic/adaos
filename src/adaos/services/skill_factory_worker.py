@@ -527,6 +527,7 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.access.invocation",
     "adaos.sdk.access.require",
     "adaos.sdk.continuations.defer_current",
+    "adaos.sdk.skills.lifecycle.supervisor_stop_event",
     "adaos.sdk.continuations.is_replay",
     "adaos.sdk.applications.operation_activity_contract",
     "adaos.sdk.workflow.ensure_instance",
@@ -708,6 +709,12 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
         "manifest_contracts": {
             "application_operation_activity": operation_activity_contract(),
             "owned_skill_data_lifecycle": automation_data_contract(),
+            "supervised_service_stop": {
+                "manifest": {"runtime": {"kind": "service"}, "service": {"stop_channel": "stdin-eof-v1"}},
+                "observer": "adaos.sdk.skills.lifecycle.supervisor_stop_event",
+                "contract": "In the service process stop accepting jobs, commit the current checkpoint and exit when the event is set. Core bounds the grace period. On startup read the durable journal, resume the same eligible job, preserve cancellation and reconcile any previous external effect before retry.",
+                "acceptance": "Use two fresh service processes. Test requested shutdown, abrupt loss, stored job and progress schemas, and exactly one terminal result delivered to the original observer.",
+            },
             "skill_stream_data_routes": automation_stream_contract(),
         },
         "development_validation": {

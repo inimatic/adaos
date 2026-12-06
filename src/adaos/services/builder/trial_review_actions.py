@@ -56,6 +56,8 @@ def _copy(review, ru):
         lines.append(("Изменено файлов — " if ru else "Files changed — ") + str(review["changed_path_count"]))
     if review.get("tests"):
         lines.append(("Тесты — " if ru else "Tests — ") + str(review["tests"]))
+    if review.get("commit_hash"):
+        lines.append(("Ревизия — " if ru else "Revision — ") + review["commit_hash"][:12])
     if review["ticket_ids"]:
         lines.append("Dev Tickets · " + ", ".join(review["ticket_ids"][:5]))
     lines.append("Проверьте приложение. Замечания можно включить в план доработки." if ru else

@@ -256,7 +256,7 @@ class ComponentUpdateService:
             self._write(state)
         return copy.deepcopy(notice)
 
-    def reconcile_builder_sessions(self) -> int:
+    def reconcile_builder_sessions(self, *, review_sources_only: bool = False) -> int:
         root = Path(self.state_dir or current_state_dir()) / "builder" / "automation"
         if not root.is_dir():
             return 0
@@ -276,6 +276,18 @@ class ComponentUpdateService:
                 _text(links.get("development_ticket_id")),
                 *[_text(item) for item in links.get("development_ticket_ids") or []],
             ]
+            if review_sources_only:
+                from adaos.services.builder.trial_reviews import record_review_source
+                ready = readiness["aprobation"]
+                if ready.get("mode") != "immutable_candidate_trial_workspace":
+                    continue
+                tickets = [item for item in ticket_ids if item] + list((ready.get("changelog") or {}).get("ticket_ids") or [])
+                with mutation_lock(self.lock_path, timeout_s=30):
+                    state = self._read()
+                    if record_review_source(state, session, ready, tickets):
+                        self._write(state)
+                        reconciled += 1
+                continue
             notice = self.record_aprobation(
                 component_type=_text(session.get("object_type")),
                 component_id=_text(session.get("object_id")),
@@ -300,7 +312,7 @@ class ComponentUpdateService:
     def reconcile_trial_reviews(self, ctx, *, recover: bool = False):
         from adaos.services.builder.trial_review_actions import reconcile
         if recover:
-            self.reconcile_builder_sessions()
+            self.reconcile_builder_sessions(review_sources_only=True)
         state = self._read()
         sources = state.get("review_sources") or {}
         rooms = {source["target"]["webspace_id"] for cid, source in sources.items()

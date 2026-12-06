@@ -294,6 +294,14 @@ def parse_url(url: str) -> dict[str, Any]:
     query = parse_qs(parts.query, keep_blank_values=True)
     if "mode" in query:
         raise ValueError("navigation mode is unsupported; use intent")
+    if query.get("intent") == ["webspace.open"] and "webspace" in query:
+        aliases = query["webspace"]
+        ids = query.get("webspace_id", aliases)
+        if len(aliases) != 1 or len(ids) != 1:
+            raise ValueError("navigation field is repeated: webspace_id")
+        if _text(ids[0]) != _text(aliases[0]):
+            raise ValueError("navigation_webspace_conflict")
+        query["webspace_id"] = ids
     payload: dict[str, Any] = {}
     for key in _QUERY_ORDER:
         values = query.get(key)

@@ -36,7 +36,9 @@ def record_review_source(state: dict, session: Mapping | None, ready: Mapping, t
     changes = [str(line)[:450] for line in (changelog.get("changes") or [changelog.get("summary")]) if line]
     source = {
         "candidate_ref": dict(ref), "target": dict(target), "version": trial["version"],
-        "change_set_id": session["change_set_id"], "verdict": verdict,
+        "change_set_id": previous.get("change_set_id") or session["change_set_id"], "verdict": verdict,
+        "source_component": previous.get("source_component") or [session.get("object_type"), session.get("object_id")],
+        "commit_hash": summary.get("commit_hash") or previous.get("commit_hash"),
         "changes": list(dict.fromkeys([*previous.get("changes", []), *changes]))[:12],
         "ticket_ids": list(dict.fromkeys([*previous.get("ticket_ids", []), *tickets]))[:50],
         "tests": summary.get("tests") or previous.get("tests"),
@@ -66,13 +68,15 @@ def current_review(state_dir: Path, notice: Mapping, source: Mapping) -> dict[st
     store = ApplicationStore(state_dir)
     pipeline = state_dir / "artifact_pipeline"
     try:
+        application = store.get_application(app_id)
         observed = store.get_runtime_selection(target["webspace_id"], app_id)
         release = store.get_release(app_id, ref["release_digest"])
         package = CandidateStore(pipeline / "candidates").load(ref["candidate_id"])
     except FileNotFoundError:
         return None
     active = TrialActivationStore(pipeline / "trial-activations").load(ref["candidate_id"]) or {}
-    if (observed.source != "local_trial" or observed.release_digest != ref["release_digest"]
+    if (application.publisher_ref != "subnet:" + target["subnet_id"]
+            or observed.source != "local_trial" or observed.release_digest != ref["release_digest"]
             or observed.runtime_root_ref != selection.get("runtime_root_ref")
             or release.accepted_candidate_id != ref["candidate_id"] or package.package_digest != ref["package_digest"]
             or package.release_digest != ref["release_digest"] or package.status in {"rejected", "stale", "promoted"}
