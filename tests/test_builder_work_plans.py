@@ -232,6 +232,25 @@ def test_board_follows_only_recorded_model_free_descendants_of_the_linked_task(t
     assert observe_planned_task(tmp_path, ["skill", "a"], "p", link) is None
 
 
+def test_active_preserved_validation_keeps_the_approved_lane_until_review(planning, monkeypatch):
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Verify metrics"})
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration})
+    row = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]
+    package = row["packages"][0]
+    repair = plans.repairs.list(package_id=package["package_id"])[0]
+    plans.repairs.link_automation(repair["repair_id"], actor="builder.work_plan",
+        automation={"session_id": "automation.skill.a", "task_id": "t1", "status": "failed", "terminal": True, "busy": False})
+    assert not plans._active(row)
+    monkeypatch.setattr(plans, "_package_worker", lambda *_: {"status": "tests_running", "model_free_recheck": True})
+    assert plans._active(row)
+    command(plans, "add", 4, {"ticket_id": ids[1], "outcome": "Review the next change"})
+    with pytest.raises(ValueError, match="already has an approved iteration"):
+        command(plans, "approve", 5, {})
+
+
 def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement(planning, monkeypatch):
     plans, ids = planning
     command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})

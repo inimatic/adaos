@@ -288,10 +288,22 @@ class BuilderWorkPlans:
                 # The repair registry committed before the board write. The
                 # same return command can finish restoring the original draft.
                 return True
-            if not items or any(item["work_status"] not in {"completed", "superseded"} and
-                                not _worker_finished_with_failure(item) for item in items):
+            if not items:
                 return True
+            for item in items:
+                if item["work_status"] in {"completed", "superseded"}:
+                    continue
+                if not _worker_finished_with_failure(item):
+                    return True
+                worker = self._package_worker(package, item)
+                if worker and worker.get("model_free_recheck") and automation_work_status(worker) != "failed":
+                    return True
         return False
+
+    def _package_worker(self, package, item):
+        from .automation import observe_planned_task
+        return observe_planned_task(self.state_dir, package["target"], package["package_id"],
+                                    item["context"].get("automation") or {})
 
     def _return_to_draft(self, iteration, draft, actor):
         if iteration["state"] != "queued":
@@ -824,9 +836,7 @@ class BuilderWorkPlans:
                     )
                     observation = {key: item[key] for key in ("work_item_id", "work_status", "updated_at", "acceptance")} if item else None
                     if observation and observation["work_status"] in {"claimed", "in_progress", "validating", "failed"}:
-                        from .automation import observe_planned_task
-                        worker = observe_planned_task(self.state_dir, package["target"], package["package_id"],
-                                                      item["context"].get("automation") or {})
+                        worker = self._package_worker(package, item)
                         if worker:
                             observation["worker"] = worker
                             observation["work_status"] = automation_work_status(worker) or observation["work_status"]
