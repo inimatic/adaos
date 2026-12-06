@@ -12,6 +12,7 @@ class CurrentSkill:
     service_log_path: Path | None = None
     runtime_log_path: Path | None = None
     ui_diagnostics_log_path: Path | None = None
+    detachable_log_root: Path | None = None
 
 
 class SkillContextPort(Protocol):
@@ -26,6 +27,7 @@ class SkillContextPort(Protocol):
         service_log_path: Path | None = None,
         runtime_log_path: Path | None = None,
         ui_diagnostics_log_path: Path | None = None,
+        detachable_log_root: Path | None = None,
     ) -> bool: ...
     def set_loaded(
         self,
@@ -36,6 +38,7 @@ class SkillContextPort(Protocol):
         service_log_path: Path | None = None,
         runtime_log_path: Path | None = None,
         ui_diagnostics_log_path: Path | None = None,
+        detachable_log_root: Path | None = None,
     ) -> bool: ...
     def clear(self) -> None: ...
     def get(self) -> Optional[CurrentSkill]: ...

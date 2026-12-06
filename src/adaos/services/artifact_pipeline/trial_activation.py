@@ -93,10 +93,18 @@ def trial_workspace_root(workspace_root: Path, candidate_id: str) -> Path:
 def trial_rollback_workspace(workspace_root: Path, state_root: Path, candidate_id: str, trial_id: str) -> Path:
     """Keep volume-backed rejection archives on the same filesystem."""
     from adaos.services.applications.private_storage import load_candidate_storage
-    placement = load_candidate_storage(Path(workspace_root).resolve().parent, _safe_candidate_id(candidate_id))
+    candidate_id, trial_id = _safe_candidate_id(candidate_id), _safe_candidate_id(trial_id)
+    legacy = Path(state_root) / 'trial-rollbacks' / candidate_id / trial_id / 'workspace'
+    placement = load_candidate_storage(Path(workspace_root).resolve().parent, candidate_id)
     if placement is not None:
-        return placement.rollback(trial_id)
-    return Path(state_root) / 'trial-rollbacks' / _safe_candidate_id(candidate_id) / _safe_candidate_id(trial_id) / 'workspace'
+        archive = placement.rollback(trial_id)
+        if legacy.exists():
+            # Older decision receipts used node storage, including on placed Trials.
+            if archive.exists() or legacy.resolve() != legacy.absolute():
+                raise TrialActivationError("Conflicting retained Trial rollback archives")
+            return legacy
+        return archive
+    return legacy
 
 
 def legacy_workspace_trial_root(workspace_root: Path, candidate_id: str) -> Path:

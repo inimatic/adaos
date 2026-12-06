@@ -40,7 +40,7 @@ def capture(state_dir, project_id, *, include_development_basis=True):
     return {"ref": "implementation_basis:" + identity[7:], "digest": identity, "basis": payload}
 
 
-def require_current(state_dir, reference):
+def _read_pinned(state_dir, reference):
     import json
     prefix, _, key = str(reference).partition(":")
     if prefix != "implementation_basis" or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
@@ -49,6 +49,46 @@ def require_current(state_dir, reference):
     payload = json.loads(path.read_text(encoding="utf-8"))
     if digest(payload) != "sha256:" + key:
         raise ValueError("Implementation basis integrity mismatch")
+    return payload
+
+
+def reviewed_trial_successor(state_dir, approved_ref, subject):
+    """Prove that the only change to an approved basis is this Trial's rollback to its installed release."""
+    from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+
+    before = _read_pinned(state_dir, approved_ref)
+    candidate = subject["candidate_id"]
+    activation = TrialActivationStore(Path(state_dir) / "artifact_pipeline/trial-activations").load(candidate) or {}
+    ref = activation.get("candidate_ref") or {}
+    if (activation.get("status") != "detached" or (activation.get("rollback") or {}).get("status") != "rolled_back"
+            or ref.get("candidate_id") != candidate or ref.get("package_digest") != subject["package_digest"]
+            or (activation.get("release_ref") or {}).get("project_id") != before["project_id"]):
+        return None
+    observed = capture(state_dir, before["project_id"])
+    after = observed["basis"]
+    if {k: v for k, v in before.items() if k != "selections"} != {k: v for k, v in after.items() if k != "selections"}:
+        return None
+    installed = (before.get("installation") or {}).get("release_digest")
+    if not installed or len(before["selections"]) != len(after["selections"]):
+        return None
+    changed = False
+    for left, right in zip(before["selections"], after["selections"], strict=True):
+        if left.get("runtime_root_ref") != "trial:" + candidate:
+            if left != right:
+                return None
+            continue
+        if left.get("source") != "local_trial" or left.get("release_digest") != ref["release_digest"]:
+            return None
+        expected = {**left, "source": "stable_installation", "runtime_root_ref": "workspace",
+                    "release_digest": installed, "revision": left["revision"] + 1, "updated_at": right["updated_at"]}
+        if right != expected:
+            return None
+        changed = True
+    return {"ref": observed["ref"], "digest": observed["digest"]} if changed else None
+
+
+def require_current(state_dir, reference):
+    payload = _read_pinned(state_dir, reference)
     current = capture(state_dir, payload["project_id"], include_development_basis="development_source_basis" in payload)
     if current["basis"] != payload:
         raise ValueError("Application implementation basis changed; rebase the Change before Trial preparation")

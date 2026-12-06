@@ -19,6 +19,7 @@ class InprocSkillContext(SkillContextPort):
         service_log_path: Path | None = None,
         runtime_log_path: Path | None = None,
         ui_diagnostics_log_path: Path | None = None,
+        detachable_log_root: Path | None = None,
     ) -> bool:
         if not path.exists():
             return False
@@ -28,6 +29,7 @@ class InprocSkillContext(SkillContextPort):
                 from adaos.services.skill.log_paths import bound_skill_log_paths
 
                 resolved = bound_skill_log_paths(get_ctx(), name, path)
+                detachable_log_root = detachable_log_root or resolved.get("detachable_log_root")
                 logs_dir = logs_dir or resolved["logs_dir"]
                 service_log_path = service_log_path or resolved["service_log_path"]
                 runtime_log_path = runtime_log_path or resolved["runtime_log_path"]
@@ -41,6 +43,7 @@ class InprocSkillContext(SkillContextPort):
             service_log_path=service_log_path,
             runtime_log_path=runtime_log_path,
             ui_diagnostics_log_path=ui_diagnostics_log_path,
+            detachable_log_root=detachable_log_root,
         )
 
     def set_loaded(
@@ -52,6 +55,7 @@ class InprocSkillContext(SkillContextPort):
         service_log_path: Path | None = None,
         runtime_log_path: Path | None = None,
         ui_diagnostics_log_path: Path | None = None,
+        detachable_log_root: Path | None = None,
     ) -> bool:
         """Bind an imported skill without filesystem or repository discovery."""
 
@@ -63,6 +67,7 @@ class InprocSkillContext(SkillContextPort):
                 service_log_path=service_log_path,
                 runtime_log_path=runtime_log_path,
                 ui_diagnostics_log_path=ui_diagnostics_log_path,
+                detachable_log_root=detachable_log_root,
             )
         )
         return True

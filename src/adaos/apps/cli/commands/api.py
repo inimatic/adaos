@@ -812,14 +812,14 @@ def _uvicorn_loop_mode() -> str:
             enabled = True
         elif val in {"0", "false", "off", "no"}:
             enabled = False
-    # Selector loop is now an explicit diagnostic mode only. The stable default
-    # on Windows is Uvicorn/asyncio auto, which uses Proactor for socket IO.
+    # Keep the diagnostic selector override. The normal Windows loop preserves
+    # Proactor subprocess support and can continue accepting after a lost peer.
     if enabled:
         # Uvicorn's Windows "asyncio" path hardcodes ProactorEventLoop.
         # `loop="none"` falls back to asyncio.new_event_loop(), which respects
         # the process-wide event loop policy we set in the CLI / API server.
         return "none"
-    return "auto"
+    return "adaos.apps.api.windows_loop:create_api_loop"
 
 
 def _configure_api_serve_startup_env(*, launch_mode: str) -> None:

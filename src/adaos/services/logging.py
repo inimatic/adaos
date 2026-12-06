@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import hashlib
 import logging
 from collections import OrderedDict
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
@@ -141,6 +142,7 @@ class SkillContextCaptureFilter(logging.Filter):
         runtime_log_path = getattr(current, "runtime_log_path", None) if current is not None else None
         record.adaos_skill_name = name
         record.adaos_skill_runtime_log_path = str(runtime_log_path or "")
+        record.adaos_skill_log_root = str(getattr(current, "detachable_log_root", None) or "")
         return True
 
 
@@ -254,6 +256,7 @@ class NonBlockingQueueHandler(QueueHandler):
         prepared.adaos_skill_runtime_log_path = str(
             getattr(record, "adaos_skill_runtime_log_path", "") or ""
         )
+        prepared.adaos_skill_log_root = str(getattr(record, "adaos_skill_log_root", "") or "")
         frozen_exception = getattr(record, "adaos_exception", None)
         prepared.adaos_exception = redact_log_value(
             _safe_log_value(frozen_exception)
@@ -588,6 +591,10 @@ class SkillContextLogRouter(logging.Handler):
             return
         try:
             path = self._resolve_path(record, current, skill_name=skill_name)
+            scope = getattr(record, "adaos_skill_log_root", "") or getattr(current, "detachable_log_root", None)
+            if scope:
+                self._write_scoped(record, path, Path(scope))
+                return
             handler = self._handler_for(path)
             handler.handle(record)
         except Exception:
@@ -613,6 +620,30 @@ class SkillContextLogRouter(logging.Handler):
             return Path(fn(skill_name))
         return Path(self._paths.logs_dir()) / f"service.{skill_name}.runtime.log"
 
+    def _write_scoped(self, record: logging.LogRecord, path: Path, scope: Path) -> None:
+        # A Trial can be retired between capture and delivery by the log listener.
+        # Create descendants one level at a time so delivery cannot recreate the workspace.
+        relative = path.relative_to(scope)
+        directory = scope
+        try:
+            if not path.parent.is_dir():
+                for part in relative.parts[:-1]:
+                    directory = directory / part
+                    directory.mkdir(exist_ok=True)
+            handler = self._new_handler(path)
+        except FileNotFoundError:
+            if scope.is_dir():
+                raise
+            # Keep late diagnostics separate from the retained rollback snapshot.
+            identity = hashlib.sha256(os.fsencode(str(scope))).hexdigest()
+            late_path = Path(self._paths.logs_dir()) / "detached" / identity / relative
+            self._handler_for(late_path).handle(record)
+            return
+        try:
+            handler.handle(record)
+        finally:
+            handler.close()
+
     def _handler_for(self, path: Path) -> RotatingFileHandler:
         resolved = path.resolve()
         handler = self._handlers.get(resolved)
@@ -620,17 +651,21 @@ class SkillContextLogRouter(logging.Handler):
             self._handlers.move_to_end(resolved)
             return handler
         resolved.parent.mkdir(parents=True, exist_ok=True)
+        handler = self._new_handler(resolved)
+        self._handlers[resolved] = handler
+        if len(self._handlers) > _MAX_OPEN_SKILL_LOG_HANDLERS:
+            self._handlers.popitem(last=False)[1].close()
+        return handler
+
+    def _new_handler(self, path: Path) -> RotatingFileHandler:
         handler = TolerantRotatingFileHandler(
-            resolved,
+            path,
             maxBytes=self._max_bytes,
             backupCount=self._backup_count,
             encoding="utf-8",
         )
         handler.setLevel(self.level)
         handler.setFormatter(self.formatter or JsonFormatter())
-        self._handlers[resolved] = handler
-        if len(self._handlers) > _MAX_OPEN_SKILL_LOG_HANDLERS:
-            self._handlers.popitem(last=False)[1].close()
         return handler
 
 

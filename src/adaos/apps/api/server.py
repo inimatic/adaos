@@ -2371,13 +2371,20 @@ async def _runtime_context(app: FastAPI):
         if ctx.config.role != "hub":
             return
         from adaos.services.builder.automation import BuilderAutomationService
+        from adaos.services.builder.work_plan_events import relay_work_plan_change
         from adaos.services.builder.work_plans import BuilderWorkPlans
 
         subnet = str(ctx.config.subnet_id_value).removeprefix("subnet:")
         plans = BuilderWorkPlans(ctx.paths.state_dir(), "subnet:" + subnet)
         automation = None
+        last_notification = None
         while True:
             if not is_draining() and runtime_shared_state_write_authorized() and (plans.state_dir / "builder" / "work_plans").is_dir():
+                try:
+                    last_notification = await asyncio.to_thread(
+                        relay_work_plan_change, plans.state_dir, ctx.bus, last_notification)
+                except Exception:
+                    logging.getLogger("adaos.builder.work_plans").exception("work-plan notification failed")
                 try:
                     if automation is None:
                         automation = await asyncio.to_thread(BuilderAutomationService.from_context)
