@@ -59,6 +59,28 @@ def test_board_signal_follows_durable_change_and_contains_no_ticket_data(plannin
     assert observed == [("builder.work_plan.changed", {}, 1)]
 
 
+def test_hub_relays_detached_worker_updates_and_coalesces_repeated_wakeups(tmp_path, monkeypatch):
+    from adaos.services.builder import work_plan_events as events
+
+    delivered = []
+    worker = SimpleNamespace(bus=SimpleNamespace(publish=lambda _: None))
+    hub = SimpleNamespace(publish=delivered.append)
+    monkeypatch.setattr(events, "get_ctx", lambda: worker)
+    monkeypatch.setattr(events, "current_authority_state_dir", lambda: tmp_path)
+    assert events.relay_work_plan_change(tmp_path, hub, None) is None
+    monkeypatch.setattr(events, "os", SimpleNamespace(getpid=lambda: 101))
+    events.notify_work_plan_changed(tmp_path)
+    events.notify_work_plan_changed(tmp_path)
+    monkeypatch.setattr(events, "os", SimpleNamespace(getpid=lambda: 202))
+    token = events.relay_work_plan_change(tmp_path, hub, None)
+    assert token and events.relay_work_plan_change(tmp_path, hub, token) == token
+    assert [(event.type, event.payload) for event in delivered] == [(events.WORK_PLAN_CHANGED, {})]
+    monkeypatch.setattr(events, "get_ctx", lambda: SimpleNamespace(bus=hub))
+    events.notify_work_plan_changed(tmp_path)
+    assert events.relay_work_plan_change(tmp_path, hub, token) != token
+    assert len(delivered) == 2
+
+
 def test_review_findings_enter_one_draft_atomically_without_approving_work(planning):
     plans, _ = planning
     subject = {"source_webspace_id": "desktop", "preview_webspace_id": "desktop-dev", "scenario_id": "recipes",

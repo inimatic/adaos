@@ -52,6 +52,7 @@ from adaos.services.skill_factory_sources import (
 from adaos.services.skill_factory_worker import (
     LocalSkillFactoryWorker,
     context_packet_prompt_projection,
+    failed_revalidation_suites,
     manifest_scope_blocking_feedback_message,
     preservable_blocking_feedback_message,
     recovered_terminal_outcome_message,
@@ -1814,6 +1815,8 @@ def observe_planned_task(state_dir, target, package_id, link):
         run = Path(state_dir) / "skill_factory/local_runs" / _safe_token(worker["task_id"])
         if seconds := retained_test_timeout_seconds(run):
             observed["validation_timeout_seconds"] = seconds
+        elif sources and (suites := failed_revalidation_suites(run)):
+            observed["failed_validation_suites"] = sorted(suites)
     return observed
 
 
@@ -5999,10 +6002,13 @@ class BuilderAutomationService:
             checkpoint = dict(admission.get("checkpoint") or {})
             wall = preserved_test_wall_limit(session.get("execution_budget"))
             if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
-                prior = retained_test_timeout_seconds(Path(self.runs_root) / _safe_token(checkpoint["source_task_id"]))
+                run = Path(self.runs_root) / _safe_token(checkpoint["source_task_id"])
+                prior = retained_test_timeout_seconds(run)
                 if prior:
                     validation_timeout_seconds = min(max(prior * 2, MAX_PACKAGED_PYTEST_WALL_SECONDS),
                                                      wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
+                elif suites := failed_revalidation_suites(run):
+                    validation_timeout_seconds = min(max(suites.values()), wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
             if validation_timeout_seconds is not None:
                 if not wall or validation_timeout_seconds > wall:
                     raise ValueError("validation timeout exceeds execution authority")
