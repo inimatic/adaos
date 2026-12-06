@@ -245,6 +245,39 @@ def test_trial_rework_freezes_the_owner_plan_and_recovers_lost_ack(planning, mon
     assert recovered.board("app_recipes")["tracks"]["development"]["iterations"][0]["state"] == "queued"
 
 
+def test_manual_rework_keeps_autostart_off_and_reports_a_changed_head_after_drain(planning, monkeypatch):
+    from contextlib import nullcontext
+    from adaos.services.builder import work_plans
+    from adaos.services.component_updates import ComponentUpdateService
+
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check recovery"})
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": False})
+    row = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]
+    source = {"application_id": "app_recipes", "change_set_id": "reviewed",
+              "candidate_ref": {"candidate_id": "candidate-17", "package_digest": DIGEST_B, "release_digest": DIGEST_A},
+              "source_component": ["skill", "unrelated"]}
+    monkeypatch.setattr(ComponentUpdateService, "trial_review", lambda *_: source)
+    def stale(**_):
+        raise work_plans.TrialDecisionConflict("The reviewed change was superseded")
+    automation = SimpleNamespace(handoff_reviewed_trial=stale)
+    args = dict(application_id="app_recipes", track="development", iteration_id=iteration, notice_id="cupdate.17",
+                candidate_id="candidate-17", package_digest=DIGEST_B, expected_revision=4, actor="publisher", automation=automation)
+    with pytest.raises(ValueError, match="does not follow"):
+        plans.request_trial_changes(**args)
+    source["source_component"] = row["packages"][0]["target"]
+    with monkeypatch.context() as during_drain:
+        during_drain.setattr(work_plans, "admit_runtime_work", lambda *_: nullcontext(False))
+        assert plans.request_trial_changes(**args)["status"] == "requested"
+    plans.dispatch_pending(automation)
+    saved = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]
+    assert saved["trial_rework"]["status"] == "needs_review"
+    assert not saved.get("autostart")
+    assert "return_to_draft" in saved["available_actions"]
+
+
 def test_only_the_reviewed_rejected_change_releases_its_writer():
     from adaos.services.builder.automation import BuilderAutomationService
     calls = []
