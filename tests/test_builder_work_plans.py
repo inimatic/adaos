@@ -143,6 +143,95 @@ def test_publisher_and_supported_stable_admission(planning, tmp_path):
     assert plans.board("app_recipes")["tracks"]["maintenance"]["draft"]["cards"] == []
 
 
+@pytest.mark.parametrize("other", [None, "task", "session", "package"])
+def test_board_reads_exact_worker_phase_without_writing_the_repair(planning, other):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Verify metrics"})
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": True})
+    package = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]
+    item = plans.repairs.list(package_id=package["package_id"])[0]
+    link = {"session_id": "automation.skill.metrics", "task_id": "task.01", "status": "queued"}
+    plans.repairs.link_automation(item["repair_id"], automation=link, actor="builder.work_plan")
+    receipt = plans.repairs.list(package_id=package["package_id"])
+    worker = {**link, "links": {"builder_package_id": package["package_id"]}, "status": "tests_running",
+              "phase": "verification", "updated_at": "2026-12-06T11:00:00Z"}
+    if other == "package":
+        worker["links"]["builder_package_id"] = "different.package"
+    elif other:
+        worker[other + "_id"] = "different.id"
+    path = plans.state_dir / "builder/automation" / (".".join(package["target"]) + ".summary.json")
+    atomic_write_json(path, {"automation": worker})
+    track = plans.board("app_recipes")["tracks"]["development"]
+    card = next(row for row in track["cards"] if row["id"] == ids[0])
+    assert card["lane"] == ("queued" if other else "in_verification")
+    if not other:
+        assert card["work"]["worker"] == {key: worker[key] for key in ("task_id", "status", "phase", "updated_at")}
+        assert card["work"]["updated_at"] == worker["updated_at"]
+    else:
+        assert "worker" not in card["work"]
+    assert plans.repairs.list(package_id=package["package_id"]) == receipt
+
+
+def test_only_new_linked_worker_phases_wake_subscribed_boards(tmp_path, monkeypatch):
+    from adaos.services.builder import work_plan_events
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    changes = []
+    monkeypatch.setattr(work_plan_events, "notify_work_plan_changed", changes.append)
+    monkeypatch.setattr(BuilderAutomationService, "_publish_lifecycle_notification", lambda *_a, **_kw: None)
+    worker = BuilderAutomationService(tmp_path, tmp_path, tmp_path, tmp_path)
+    session = {"current_task_id": "task.1", "status": "tests_running", "links": {"builder_package_id": "package.1"}}
+    worker._notify_execution_state_change(session, {**session, "status": "in_progress"})
+    worker._notify_execution_state_change(session, session.copy())
+    worker._notify_execution_state_change({**session, "links": {}}, None)
+    assert changes == [tmp_path]
+
+
+def test_failed_plan_exposes_a_model_free_rerun_only_for_a_pure_packaged_test_timeout(tmp_path):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.builder.automation import observe_planned_task
+
+    link = {"session_id": "automation.skill.a", "task_id": "task.01"}
+    worker = {**link, "links": {"builder_package_id": "p"}, "status": "failed",
+              "failure_stage": "deterministic_validation"}
+    atomic_write_json(tmp_path / "builder/automation/skill.a.summary.json", {"automation": worker})
+    observe = lambda: observe_planned_task(tmp_path, ("skill", "a"), "p", link)
+    assert "validation_timeout_seconds" not in observe()
+    report_path = tmp_path / "skill_factory/local_runs/task.01/output/test_report.json"
+    report = {"ok": False, "checks": [{"ok": False, "path": "tests", "kind": "pytest.packaged",
+               "status": "timeout", "timeout_seconds": 60}], "errors": ["tests: packaged pytest timed out after 60 seconds"]}
+    atomic_write_json(report_path, report)
+    assert observe()["validation_timeout_seconds"] == 60
+    report["errors"].append("an independent schema check failed")
+    atomic_write_json(report_path, report)
+    assert "validation_timeout_seconds" not in observe()
+
+
+def test_board_follows_only_recorded_model_free_descendants_of_the_linked_task(tmp_path):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.builder.automation import BuilderAutomationService, observe_planned_task
+
+    service = BuilderAutomationService(tmp_path, tmp_path, tmp_path, tmp_path)
+    link = {"session_id": "automation.skill.a", "task_id": "first"}
+    row = {"mode": "validate_preserved_candidate", "model_policy": "forbid"}
+    session = {"session_id": link["session_id"], "object_type": "skill", "object_id": "a",
+               "current_task_id": "third", "status": "tests_running", "links": {"builder_package_id": "p"},
+               "continuation_history": [{**row, "source_task_id": "first", "resumed_by_task_id": "second"},
+                                        {**row, "source_task_id": "second", "resumed_by_task_id": "third"}]}
+    path = tmp_path / "builder/automation/skill.a.summary.json"
+    atomic_write_json(path, service._compact_status_payload(session))
+    observed = observe_planned_task(tmp_path, ["skill", "a"], "p", link)
+    assert observed["task_id"] == "third" and observed["model_free_recheck"] is True
+    assert observe_planned_task(tmp_path, ["skill", "a"], "different", link) is None
+    session["continuation_history"][-1]["model_policy"] = "allow"
+    atomic_write_json(path, service._compact_status_payload(session))
+    assert observe_planned_task(tmp_path, ["skill", "a"], "p", link) is None
+
+
 def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement(planning, monkeypatch):
     plans, ids = planning
     command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
@@ -226,15 +315,19 @@ def test_trial_rework_freezes_the_owner_plan_and_recovers_lost_ack(planning, mon
     automation = SimpleNamespace(handoff_reviewed_trial=handoff)
     args = dict(application_id="app_recipes", track="development", iteration_id=iteration, notice_id=nid,
                 candidate_id=ref["candidate_id"], package_digest=DIGEST_B, expected_revision=4,
-                actor="publisher", automation=automation)
+                actor="publisher")
     with pytest.raises(PlanRevisionConflict):
         plans.request_trial_changes(**{**args, "expected_revision": 1})
     with pytest.raises(ValueError, match="no longer awaiting"):
         plans.request_trial_changes(**{**args, "candidate_id": "another-candidate"})
-    with pytest.raises(TimeoutError):
-        plans.request_trial_changes(**args)
+    requested = plans.request_trial_changes(**args)
+    assert requested["status"] == "requested" and not writes
+    assert plans.request_trial_changes(**args) == requested
+    retry = plans.dispatch_next("app_recipes", "development", automation)
+    assert retry["status"] == "requested" and retry["error_type"] == "TimeoutError"
     saved = plans.board("app_recipes")["tracks"]["development"]
     assert saved["iterations"][0]["trial_rework"]["status"] == "requested"
+    assert saved["iterations"][0]["packages"][0]["dispatch"]["reason"] == "trial_handoff_retry"
     assert "return_to_draft" not in saved["iterations"][0]["available_actions"]
     with pytest.raises(ValueError, match="being recorded"):
         command(plans, "return_to_draft", saved["revision"], {"iteration_id": iteration})
@@ -264,7 +357,7 @@ def test_manual_rework_keeps_autostart_off_and_reports_a_changed_head_after_drai
         raise work_plans.TrialDecisionConflict("The reviewed change was superseded")
     automation = SimpleNamespace(handoff_reviewed_trial=stale)
     args = dict(application_id="app_recipes", track="development", iteration_id=iteration, notice_id="cupdate.17",
-                candidate_id="candidate-17", package_digest=DIGEST_B, expected_revision=4, actor="publisher", automation=automation)
+                candidate_id="candidate-17", package_digest=DIGEST_B, expected_revision=4, actor="publisher")
     with pytest.raises(ValueError, match="does not follow"):
         plans.request_trial_changes(**args)
     source["source_component"] = row["packages"][0]["target"]

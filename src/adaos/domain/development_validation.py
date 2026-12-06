@@ -12,6 +12,20 @@ MAX_PRESERVED_PYTEST_WALL_SECONDS = 900
 EXECUTION_TO_PYTEST_BUDGET_DIVISOR = 60
 
 
+def preserved_test_wall_limit(execution_budget: Mapping[str, Any] | None) -> int:
+    """Return the ceiling for a model-free rerun of already qualified source."""
+    budget = execution_budget or {}
+    if "max_wall_seconds" in budget:
+        return int(budget["max_wall_seconds"] or 0)
+    if (budget.get("schema") == "adaos.builder.execution_budget.v1"
+            and budget.get("source") == "publisher_iteration"
+            and type(budget.get("max_tokens")) is int and budget["max_tokens"] > 0):
+        # A publisher plan can authorize tokens alone. Bound its deterministic
+        # rerun by the ordinary platform suite ceiling without granting model time.
+        return MAX_PACKAGED_PYTEST_WALL_SECONDS
+    return 0
+
+
 def derive_validation_budget(
     execution_budget: Mapping[str, Any] | None,
     *,
@@ -77,4 +91,5 @@ __all__ = [
     "MAX_PRESERVED_PYTEST_WALL_SECONDS",
     "derive_validation_budget",
     "normalize_validation_budget",
+    "preserved_test_wall_limit",
 ]

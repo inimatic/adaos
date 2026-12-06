@@ -31,6 +31,7 @@ import yaml
 from adaos.domain.development_validation import (
     derive_validation_budget,
     normalize_validation_budget,
+    preserved_test_wall_limit,
 )
 from adaos.domain.development_escalations import parse_development_escalations
 from adaos.domain.development_feedback import (
@@ -5625,7 +5626,7 @@ def _generated_test_budget(assignment: Mapping[str, Any] | None) -> dict[str, An
         override = normalize_validation_budget(checkpoint["validation_budget"], operator_revalidation=True)
         development = artifacts.get("development_context") or {}
         declared = (development.get("execution_budget") if isinstance(development, Mapping) else None) or artifacts.get("execution_budget") or {}
-        allowed_wall = int(declared.get("max_wall_seconds") or 0)
+        allowed_wall = preserved_test_wall_limit(declared)
         if (override["source"] != "builder.operator_revalidation"
                 or not override["execution_max_wall_seconds"]
                 or not allowed_wall

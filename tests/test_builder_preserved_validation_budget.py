@@ -88,3 +88,29 @@ def test_longer_operator_allowance_does_not_expand_ordinary_development_budget()
     assert normalize_validation_budget(value, operator_revalidation=True)['packaged_pytest_wall_seconds'] == 600
     assert derive_validation_budget({'max_wall_seconds': 100000})['packaged_pytest_wall_seconds'] == 300
     assert _generated_test_budget(assignment())['packaged_pytest_wall_seconds'] == 300
+
+
+def test_token_only_publisher_plan_can_recheck_retained_bytes_within_the_normal_suite_ceiling(monkeypatch):
+    from adaos.domain.development_validation import derive_validation_budget, preserved_test_wall_limit
+    token_plan = {'schema': 'adaos.builder.execution_budget.v1', 'source': 'publisher_iteration', 'max_tokens': 60000}
+    service = object.__new__(BuilderAutomationService)
+    checkpoint = {'mode': 'validate_preserved_candidate', 'model_policy': 'forbid'}
+    monkeypatch.setattr(BuilderAutomationService, 'preflight_preserved_candidate', lambda *_a, **_kw: {
+        'session_id': 'owned', 'iteration': 0, 'preflight': {'eligible': True, 'checkpoint': checkpoint}})
+    monkeypatch.setattr(BuilderAutomationService, 'get_session', lambda *_: {'execution_budget': token_plan})
+    monkeypatch.setattr(BuilderAutomationService, 'submit_turn', lambda _self, **kw: {'sent': kw['_continuation_checkpoint_override']})
+    task = assignment()
+    artifacts = task['realize_request']['artifacts']
+    artifacts['development_context']['execution_budget'] = token_plan
+    result = service.validate_preserved_candidate(object_type='skill', object_id='owned', validation_timeout_seconds=300)
+    artifacts['continuation_checkpoint'] = result['sent']
+    assert result['model_policy'] == 'forbid' and _generated_test_budget(task)['packaged_pytest_wall_seconds'] == 300
+    assert derive_validation_budget(token_plan)['packaged_pytest_wall_seconds'] == 60
+    with pytest.raises(ValueError, match='execution authority'):
+        service.validate_preserved_candidate(object_type='skill', object_id='owned', validation_timeout_seconds=301)
+    artifacts['continuation_checkpoint']['validation_budget']['execution_max_wall_seconds'] = 301
+    with pytest.raises(ValueError, match='execution authority'):
+        _generated_test_budget(task)
+    assert preserved_test_wall_limit({**token_plan, 'max_wall_seconds': 75}) == 75
+    assert preserved_test_wall_limit({**token_plan, 'max_wall_seconds': 0}) == 0
+    assert preserved_test_wall_limit({'max_tokens': 60000}) == 0

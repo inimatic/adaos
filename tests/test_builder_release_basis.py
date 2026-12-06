@@ -72,6 +72,51 @@ def test_legacy_workflow_does_not_acquire_an_invented_basis(tmp_path):
     assert set(tmp_path.iterdir()) == before
 
 
+@pytest.mark.parametrize("drift", [None, "other_desktop", "second_revision", "different_stable",
+                                   "removed_desktop", "changed_channel", "other_candidate", "wrong_package"])
+def test_reviewed_trial_only_carries_its_own_selection_rollback_into_the_successor(tmp_path, installed, monkeypatch, drift):
+    from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+
+    _, channels = installed
+    store = release_basis.get_application_service(tmp_path).store
+    first = {"application_id": "management", "webspace_id": "desktop", "revision": 7, "updated_at": "t1",
+             "source": "local_trial", "release_digest": "beta", "runtime_root_ref": "trial:candidate17"}
+    other = {**first, "webspace_id": "dev1", "source": "stable_installation",
+             "release_digest": "sha256:current", "runtime_root_ref": "workspace"}
+    rows = [first, other]
+    monkeypatch.setattr(store, "list_runtime_selections", lambda: [
+        SimpleNamespace(application_id=r["application_id"], to_dict=r.copy) for r in rows
+    ])
+    before = release_basis.capture(tmp_path, "desktop")
+    subject = {"candidate_id": "candidate17", "package_digest": "pkg"}
+    ref = {**subject, "release_digest": "beta"}
+    monkeypatch.setattr(TrialActivationStore, "load", lambda *_: {"status": "detached", "rollback": {"status": "rolled_back"},
+                        "candidate_ref": ref, "release_ref": {"project_id": "desktop"}})
+    rows[0] = {**first, "source": "stable_installation", "runtime_root_ref": "workspace", "release_digest": "sha256:current",
+               "revision": 8, "updated_at": "t2"}
+    if drift == "other_desktop":
+        rows[1] = {**other, "revision": 8}
+    elif drift == "second_revision":
+        rows[0]["revision"] += 1
+    elif drift == "different_stable":
+        rows[0]["release_digest"] = "elsewhere"
+    elif drift == "removed_desktop":
+        rows.pop()
+    elif drift == "changed_channel":
+        channels["stable"] = "elsewhere"
+    elif drift == "other_candidate":
+        ref["candidate_id"] = "candidate18"
+    elif drift == "wrong_package":
+        ref["package_digest"] = "other"
+    successor = release_basis.reviewed_trial_successor(tmp_path, before["ref"], subject)
+    if drift is None:
+        expected = release_basis.capture(tmp_path, "desktop")
+        assert successor == {"ref": expected["ref"], "digest": expected["digest"]}
+        assert successor["ref"] != before["ref"]
+    else:
+        assert successor is None
+
+
 @pytest.mark.parametrize("has_beta", [False, True])
 def test_registered_application_without_installation_can_pin_its_first_release_basis(
     tmp_path, installed, monkeypatch, has_beta,

@@ -1788,6 +1788,35 @@ def _continuation_allows_large_manifest_rewrite(
     )
 
 
+def _compact_automation_path(state_dir, kind, identifier):
+    return Path(state_dir) / "builder" / "automation" / f"{_safe_token(kind)}.{_safe_token(identifier)}.summary.json"
+
+
+def observe_planned_task(state_dir, target, package_id, link):
+    """Read the saved worker phase only when the package, task and reused session all match."""
+    if not link.get("task_id") or not link.get("session_id"):
+        return None
+    try:
+        result = read_atomic_json(_compact_automation_path(state_dir, *target))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    worker = result.get("automation") or {}
+    if (worker.get("session_id") != link["session_id"]
+            or (worker.get("links") or {}).get("builder_package_id") != package_id):
+        return None
+    sources = worker.get("revalidation_source_tasks") or []
+    if worker.get("task_id") != link["task_id"] and link["task_id"] not in sources:
+        return None
+    observed = {key: worker.get(key) for key in ("task_id", "status", "phase", "updated_at")}
+    if sources:
+        observed["model_free_recheck"] = True
+    if worker.get("status") == "failed" and worker.get("failure_stage") == "deterministic_validation":
+        run = Path(state_dir) / "skill_factory/local_runs" / _safe_token(worker["task_id"])
+        if seconds := retained_test_timeout_seconds(run):
+            observed["validation_timeout_seconds"] = seconds
+    return observed
+
+
 def _publish_automation_changed(projection: Mapping[str, Any]) -> None:
     try:
         from adaos.services.agent_context import get_ctx
@@ -5939,7 +5968,9 @@ class BuilderAutomationService:
     ) -> dict[str, Any]:
         """Validate retained source, optionally applying exact guarded edits."""
 
-        from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
+        from adaos.domain.development_validation import (
+            MAX_PACKAGED_PYTEST_WALL_SECONDS, MAX_PRESERVED_PYTEST_WALL_SECONDS, preserved_test_wall_limit,
+        )
         if validation_timeout_seconds is not None:
             if (type(validation_timeout_seconds) is not int
                     or not 1 <= validation_timeout_seconds <= MAX_PRESERVED_PYTEST_WALL_SECONDS):
@@ -5966,11 +5997,12 @@ class BuilderAutomationService:
             # gates; a no-model successor must not silently lose UI authority.
             session = self.get_session(object_type, object_id) or {}
             checkpoint = dict(admission.get("checkpoint") or {})
-            wall = int((session.get("execution_budget") or {}).get("max_wall_seconds") or 0)
+            wall = preserved_test_wall_limit(session.get("execution_budget"))
             if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
                 prior = retained_test_timeout_seconds(Path(self.runs_root) / _safe_token(checkpoint["source_task_id"]))
                 if prior:
-                    validation_timeout_seconds = min(prior * 2, wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
+                    validation_timeout_seconds = min(max(prior * 2, MAX_PACKAGED_PYTEST_WALL_SECONDS),
+                                                     wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
             if validation_timeout_seconds is not None:
                 if not wall or validation_timeout_seconds > wall:
                     raise ValueError("validation timeout exceeds execution authority")
@@ -17778,9 +17810,7 @@ class BuilderAutomationService:
         return self.root / f"{_safe_token(object_type)}.{_safe_token(object_id)}.json"
 
     def _compact_status_path(self, object_type: str, object_id: str) -> Path:
-        return self.root / (
-            f"{_safe_token(object_type)}.{_safe_token(object_id)}.summary.json"
-        )
+        return _compact_automation_path(self.state_dir, object_type, object_id)
 
     def _read_compact_status(
         self,
@@ -17881,10 +17911,21 @@ class BuilderAutomationService:
         }}
 
     def _compact_status_payload(self, session: Mapping[str, Any]) -> dict[str, Any]:
+        worker = self.project_session(session)
+        task = worker.get("task_id")
+        sources = []
+        for checkpoint in reversed(session.get("continuation_history") or []):
+            if (task and checkpoint.get("resumed_by_task_id") == task
+                    and checkpoint.get("mode") == "validate_preserved_candidate" and checkpoint.get("model_policy") == "forbid"):
+                task = checkpoint.get("source_task_id")
+                if task:
+                    sources.append(task)
+        if sources:
+            worker["revalidation_source_tasks"] = sources
         return {
             "ok": True,
             "session": self.compact_session(session),
-            "automation": self.project_session(session),
+            "automation": worker,
             "detail_available": True,
         }
 
@@ -18248,6 +18289,11 @@ class BuilderAutomationService:
     def _notify_execution_state_change(self, session: Mapping[str, Any], previous: Mapping[str, Any] | None) -> None:
         """Publish actual worker phase changes and failures alongside start/end."""
         status = str(session.get('status') or '')
+        if (session.get('links') or {}).get('builder_package_id') and (
+            previous is None or any(session.get(k) != previous.get(k) for k in ('current_task_id', 'status'))
+        ):
+            from .work_plan_events import notify_work_plan_changed
+            notify_work_plan_changed(self.state_dir)
         labels = {'workspace_preparing': 'подготавливает рабочую копию',
                   'in_progress': 'реализует приложение', 'tests_running': 'выполняет проверки',
                   'commit_ready': 'подготовил проверенный кандидат',

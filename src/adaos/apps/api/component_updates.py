@@ -259,14 +259,12 @@ class TrialReworkRequest(BaseModel):
 def request_trial_changes(notice_id: str, body: TrialReworkRequest, request: Request,
                           service: ComponentUpdateService = Depends(_get_service)):
     from adaos.services.agent_context import get_ctx
-    from adaos.services.builder.automation import BuilderAutomationService
     from adaos.services.builder.work_plans import BuilderWorkPlans
     actor = _review_owner(request)
     from adaos.services.personalization_runtime import current_subnet_id
     plans = BuilderWorkPlans(service.root.parent, "subnet:" + current_subnet_id(get_ctx()))
     try:
-        receipt = plans.request_trial_changes(**body.model_dump(), notice_id=notice_id, actor=actor,
-                                              automation=BuilderAutomationService.from_context())
+        receipt = plans.request_trial_changes(**body.model_dump(), notice_id=notice_id, actor=actor)
     except (ValueError, KeyError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "receipt": receipt}
