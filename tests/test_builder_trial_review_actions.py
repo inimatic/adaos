@@ -1,0 +1,73 @@
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.services import conversation_interactions, conversation_store
+from adaos.services.agent_context import get_ctx
+from adaos.services.builder import trial_reviews, trial_review_actions
+from adaos.services.component_updates import ComponentUpdateService, _notice_id
+from adaos.services.pending_action_projection import project_pending_action_from_store
+from adaos.services.trial_permission_actions import owner_ref
+
+
+def test_review_survives_skill_scenario_projection_restart_and_external_verdict(tmp_path, monkeypatch):
+    ctx = get_ctx()
+    principal = owner_ref(ctx)
+    dest = {"scenario_id": "player", "webspace_id": "desk", "zone": "lo", "subnet_id": trial_review_actions.current_subnet_id(ctx)}
+    ref = {"candidate_id": "candidate-hifi", "package_digest": "sha256:" + "a" * 64, "release_digest": "sha256:" + "b" * 64}
+    expires = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    activation = {"status": "active", "audience": "owner", "candidate_ref": ref, "target": dest, "expires_at": expires}
+    trial = {"status": "trial", "version": "1.1", "candidate_id": ref["candidate_id"],
+             "candidate_digest": ref["package_digest"], "release_digest": ref["release_digest"]}
+    ready = {"ok": True, "mode": "immutable_candidate_trial_workspace", "trial": trial, "activation": activation,
+             "changelog": {"changes": ["Resume a scan from its checkpoint"]}}
+    session = {"status": "completed", "change_set_id": "change-1", "last_result_summary": {"changed_path_count": 2, "tests": "passed"}}
+    selection = SimpleNamespace(source="local_trial", release_digest=ref["release_digest"], runtime_root_ref="trial:player")
+    release = SimpleNamespace(accepted_candidate_id=ref["candidate_id"])
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_runtime_selection", lambda *_: selection)
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_release", lambda *_: release)
+    monkeypatch.setattr(trial_reviews.CandidateStore, "load", lambda *_: SimpleNamespace(**ref, status="accepted"))
+    monkeypatch.setattr(trial_reviews.TrialActivationStore, "load", lambda *_: activation)
+    service = ComponentUpdateService(tmp_path)
+    def write_skill():
+        return service.record_aprobation(component_type="skill", component_id="player_agent", webspace_id="desk",
+            aprobation=ready, ticket_ids=["dticket.review"], builder_session=session)
+    write_skill()
+    service.record_aprobation(component_type="scenario", component_id="player", webspace_id="desk", aprobation={
+        "trial": trial, "source_kind": "builder_local_trial", "runtime_selection": {
+            "application_id": "player", "source": "local_trial", "runtime_root_ref": selection.runtime_root_ref}})
+    nid = _notice_id("scenario", "player", ref["candidate_id"])
+    assert service.trial_review(nid)["ticket_ids"] == ["dticket.review"]
+    first = service.reconcile_trial_reviews(ctx)
+    assert len(first) == 1
+    restarted = ComponentUpdateService(tmp_path)
+    assert restarted.reconcile_trial_reviews(ctx) == first
+    result = trial_review_actions.NotificationService(ctx).store
+    with result.connect(read_only=True) as con:
+        rows = list(con.execute("SELECT * FROM notification_records WHERE source_id=?", (nid,)))
+        assert len(rows) == 1
+        notice = result.record(rows[0])
+    assert notice["principal_ref"] == principal
+    assert "dticket.review" in notice["text"] and "trial_review_id=" + nid in notice["text"]
+    identity, = notice["decision_refs"]
+    participant = {"kind": "user", "actor_id": principal}
+    view = project_pending_action_from_store(identity, principal=participant)
+    assert view["status"] == "awaiting_decision" and all(c["target_ref"]["notice_id"] == nid for c in view["choices"])
+    assert {c["id"] for c in view["choices"]} == {"open_trial", "plan_changes"}
+    with pytest.raises(ValueError, match="Open the reviewed result"):
+        conversation_interactions.submit_response(identity, actor_id=principal, expected_generation=0,
+            idempotency_key="open", action_token=view["choices"][0]["action_token"])
+    assert service.trial_review(nid) and restarted.reconcile_trial_reviews(ctx) == first
+    activation["candidate_ref"] = {**ref, "release_digest": "sha256:" + "c"*64}
+    assert service.trial_review(nid) is None
+    activation["candidate_ref"] = deepcopy(ref)
+    trial.update(status="rejected", decision="revise")
+    write_skill()
+    assert restarted.reconcile_trial_reviews(ctx) == []
+    assert conversation_store.get_interaction(identity)["metadata"]["domain_verdict"] == "revise"
+    assert restarted.trial_review(nid) is None
+    trial.update(status="trial", decision=None)
+    write_skill()
+    assert restarted.reconcile_trial_reviews(ctx) == []

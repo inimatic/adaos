@@ -537,6 +537,10 @@ class BuilderWorkPlans:
             if not target.get(field) or not target[field] == activated.get(field) == trial.get(stamp):
                 return None
         review = {**target, "version": trial["version"], "webspace_id": ready["webspace_id"]}
+        scenario = ((ready.get("activation") or {}).get("target") or {}).get("scenario_id")
+        if scenario:
+            from adaos.services.component_updates import _notice_id
+            review["notice_id"] = _notice_id("scenario", scenario, target["candidate_id"])
         ticket_id = (session.get("links") or {}).get("development_ticket_id")
         if ticket_id:
             ticket = self.tickets.get_ticket(ticket_id)
@@ -551,6 +555,51 @@ class BuilderWorkPlans:
                 if scope["project_id"] in {app.application_id, app.legacy_project_id} or owns_task:
                     review["ticket_id"] = ticket_id
         return review
+
+    def request_trial_changes(self, application_id, track, *, iteration_id, notice_id, candidate_id,
+                              package_digest, expected_revision, actor, automation):
+        """Bind the owner's verdict to the immutable iteration they inspected on the board."""
+        from adaos.services.component_updates import ComponentUpdateService
+        _, path = self._scope(application_id, track)
+        with mutation_lock(path.parent / "dispatch.lock", timeout_s=30):
+            state = self._read(path)
+            iteration = next((row for row in state["iterations"] if row["iteration_id"] == iteration_id), None)
+            if not iteration or iteration["state"] != "queued":
+                raise ValueError("This iteration is no longer queued")
+            subject = {"notice_id": notice_id, "candidate_id": candidate_id, "package_digest": package_digest}
+            receipt = iteration.get("trial_rework")
+            if receipt and receipt["subject"] == subject:
+                return receipt
+            if state["revision"] != expected_revision:
+                raise PlanRevisionConflict("The plan changed. Review the current iteration")
+            review = ComponentUpdateService(self.state_dir).trial_review(notice_id)
+            if not review or review["application_id"] != application_id or any(
+                review["candidate_ref"][key] != subject[key] for key in ("candidate_id", "package_digest")
+            ):
+                raise ValueError("This Trial is no longer awaiting review")
+            package = next((p for p in iteration["packages"] if
+                p.get("dispatch", {}).get("reason") == "review_current_trial"
+                and p["dispatch"].get("change_id") == review["change_set_id"]
+                and all((p["dispatch"].get("review") or {}).get(k) == v for k, v in review["candidate_ref"].items())), None)
+            if not package:
+                raise ValueError("The chosen iteration does not follow this Trial")
+            kind, identifier = package["target"]
+            result = automation.decide_aprobation(object_type=kind, object_id=identifier, decision="revise",
+                actor=actor, reason=iteration["goal"] + "\n" + "\n".join(
+                    card["ticket_id"] + " · " + card["outcome"] for card in package["cards"]),
+                expected_candidate_id=candidate_id, expected_candidate_digest=package_digest)
+            if not result.get("ok"):
+                raise ValueError("The Trial verdict has not been recorded")
+            with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+                current = self._read(path)
+                row = next(item for item in current["iterations"] if item["iteration_id"] == iteration_id)
+                receipt = {"subject": subject, "status": "recorded", "iteration_id": iteration_id, "actor": actor,
+                           "recorded_at": _now(), "ticket_ids": [card["ticket_id"] for card in package["cards"]]}
+                row["trial_rework"] = receipt
+                current["revision"] += 1
+                atomic_write_json(path, current)
+            notify_work_plan_changed(self.state_dir)
+            return receipt
 
     def _dispatch_package(self, app, track, path, iteration, package, item, automation):
         pid = package["package_id"]

@@ -40,6 +40,7 @@ _QUERY_ORDER = (
     "space_kind",
     "expected_scenario_id",
     "builder_ticket_id",
+    "trial_review_id",
     "expected_revision",
     "expected_ui_digest",
     "preview_stage",
@@ -122,6 +123,11 @@ def validate_destination(destination: Mapping[str, Any]) -> dict[str, Any]:
                 not normalized.get("expected_scenario_id") or not normalized.get("expected_revision") or
                 not re.fullmatch(r"sha256:[0-9a-f]{64}", normalized["expected_ui_digest"])):
             raise ValueError("Alpha review requires a scenario, revision, stage and SHA-256 UI digest")
+    if "trial_review_id" in normalized and (
+        intent != WEBSPACE_OPEN or not normalized.get("expected_scenario_id") or stage or normalized.get("builder_ticket_id")
+        or normalized.get("expected_revision") or not re.fullmatch(r"cupdate\.[a-f0-9]{26}", normalized["trial_review_id"])
+    ):
+        raise ValueError("A Trial review requires its scenario and exact result notice")
     if "builder_ticket_id" in normalized and (
         intent != WEBSPACE_OPEN or normalized.get("expected_scenario_id") != "builder"
         or stage or normalized.get("expected_revision") or normalized.get("expected_ui_digest")
@@ -217,6 +223,7 @@ def webspace_destination(
     space_kind: str,
     expected_scenario_id: str | None = None,
     builder_ticket_id: str | None = None,
+    trial_review_id: str | None = None,
     expected_revision: str | None = None,
     expected_ui_digest: str | None = None,
     preview_stage: str | None = None,
@@ -230,6 +237,7 @@ def webspace_destination(
             "space_kind": space_kind,
             "expected_scenario_id": expected_scenario_id,
             "builder_ticket_id": builder_ticket_id,
+            "trial_review_id": trial_review_id,
             "expected_revision": expected_revision,
             "expected_ui_digest": expected_ui_digest,
             "preview_stage": preview_stage,
@@ -407,6 +415,8 @@ def resolve_destination(
         return _resolution("waiting", "wait_for_sync", "state_sync_not_fresh", target, context)
     if target.get("builder_ticket_id") and context.get("target_status") not in {"not_found", "unavailable"}:
         return _resolution("ready", "open", "builder_ticket_workspace_ready", target, context)
+    if target.get("trial_review_id"):
+        return _resolution("ready", "open", "trial_review_workspace_ready", target, context)
     expected_scenario = _text(target.get("expected_scenario_id"))
     current_scenario = _text(context.get("current_scenario_id"))
     expected_revision = _text(target.get("expected_revision"))

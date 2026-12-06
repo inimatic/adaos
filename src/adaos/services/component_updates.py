@@ -89,6 +89,7 @@ class ComponentUpdateService:
         aprobation: Mapping[str, Any],
         webspace_id: str = "desktop",
         ticket_ids: list[str] | tuple[str, ...] = (),
+        builder_session: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         kind = _text(component_type).lower()
         identifier = _text(component_id)
@@ -162,6 +163,8 @@ class ComponentUpdateService:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._read()
             notices = state["notices"]
+            from adaos.services.builder.trial_reviews import record_review_source
+            source_changed = record_review_source(state, builder_session, aprobation, linked_ticket_ids)
             previous = notices.get(notice_id)
             created_at = _text((previous or {}).get("created_at")) or _text(trial.get("started_at")) or now
             revision = int((previous or {}).get("revision") or 0) + 1
@@ -231,6 +234,8 @@ class ComponentUpdateService:
             previous_comparable.pop("updated_at", None)
             previous_comparable.pop("revision", None)
             if comparable == previous_comparable:
+                if source_changed:
+                    self._write(state)
                 return copy.deepcopy(dict(previous))
 
             if notice_status in {"active", "accepted"}:
@@ -277,10 +282,34 @@ class ComponentUpdateService:
                 aprobation=dict(readiness["aprobation"]),
                 webspace_id=_text(session.get("webspace_id")) or "desktop",
                 ticket_ids=tuple(item for item in ticket_ids if item),
+                builder_session=session,
             )
             if notice:
                 reconciled += 1
         return reconciled
+
+    def trial_review(self, notice_id: str) -> dict[str, Any] | None:
+        from adaos.services.builder.trial_reviews import current_review
+        state = self._read()
+        notice = state["notices"].get(notice_id)
+        if not notice:
+            return None
+        source = state.get("review_sources", {}).get((notice.get("candidate") or {}).get("id"))
+        return current_review(self.root.parent, notice, source) if source else None
+
+    def reconcile_trial_reviews(self, ctx, *, recover: bool = False):
+        from adaos.services.builder.trial_review_actions import reconcile
+        if recover:
+            self.reconcile_builder_sessions()
+        state = self._read()
+        sources = state.get("review_sources") or {}
+        rooms = {source["target"]["webspace_id"] for cid, source in sources.items()
+                 if not source.get("verdict") and (state["notices"].get(
+                     _notice_id("scenario", source["target"]["scenario_id"], cid), {}
+                 ).get("source_kind") != "builder_local_trial")}
+        for room in rooms:
+            self.reconcile_local_trials(room)
+        return reconcile(self, ctx) if sources else []
 
     def list_notices(
         self,
@@ -720,6 +749,20 @@ class ComponentUpdateService:
         unread = not bool(_text(notice_view.get("viewed_at")))
         notice["viewer_state"] = notice_view
         notice["unread"] = unread
+        candidate = notice.get("candidate") or {}
+        source = (state.get("review_sources") or {}).get(candidate.get("id"))
+        if (source and notice.get("source_kind") == "builder_local_trial"
+                and candidate.get("digest") == source["candidate_ref"]["package_digest"]
+                and candidate.get("release_digest") == source["candidate_ref"]["release_digest"]
+                and component.get("id") == source["target"]["scenario_id"]
+                and notice.get("webspace_id") == source["target"]["webspace_id"]):
+            notice["review_source"] = {key: copy.deepcopy(source[key]) for key in
+                                       ("change_set_id", "changes", "ticket_ids", "changed_path_count", "tests")}
+            notice["ticket_ids"] = list(dict.fromkeys([*notice["ticket_ids"], *source["ticket_ids"]]))
+            if source["changes"] and not notice["changes"]:
+                notice["changes"] = list(source["changes"])
+                if notice["summary"] == "Release notes have not been provided.":
+                    notice["summary"] = source["changes"][0]
         # A closed batch stays available as unread history without prompting
         # again after reload. Component preferences also cover future notices.
         notice["auto_prompt"] = (
@@ -798,6 +841,7 @@ class ComponentUpdateService:
             "schema": STATE_SCHEMA,
             "notices": dict(notices),
             "viewer_states": dict(viewer_states),
+            "review_sources": dict(value.get("review_sources") or {}),
         }
 
     def _write(self, state: Mapping[str, Any]) -> None:

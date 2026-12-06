@@ -1681,6 +1681,8 @@ def submit_response(
     semantic = _validate(INTERACTION_SCHEMA, interaction)
     if transport_verified is False and _is_frozen_semantic_options(semantic):
         raise ConversationInteractionError("semantic options require a verified conversation transport")
+    if (semantic.get("metadata", {}).get("decision_authority") or {}).get("kind") == "domain_record":
+        raise ConversationInteractionError("Open the reviewed result to record a verdict with its owner")
     timestamp = now or _now()
     request_digest = "sha256:" + hashlib.sha256(
         json.dumps(
@@ -2151,6 +2153,27 @@ def accept_response(
     if stored is None:
         raise ConversationInteractionError("durable conversation store is unavailable")
     return _validate(INTERACTION_SCHEMA, stored)
+
+
+def complete_domain_review(interaction_id: str, *, owner: str, record_id: str, verdict: str) -> dict[str, Any]:
+    """Mirror an already committed domain verdict without dispatching the effect again."""
+    interaction = conversation_store.get_interaction(interaction_id)
+    if not interaction or interaction["owner"] != owner or (interaction.get("metadata") or {}).get("decision_authority") != {
+        "kind": "domain_record", "id": record_id,
+    } or not verdict:
+        raise ConversationInteractionError("domain verdict does not belong to this review")
+    if interaction["status"] == "completed" and interaction["metadata"].get("domain_verdict") == verdict:
+        return interaction
+    if interaction["status"] not in _PENDING_STATUSES:
+        raise ConversationInteractionError("review no longer awaits a domain verdict")
+    now = _now()
+    updated = _validate(INTERACTION_SCHEMA, {**interaction, "generation": interaction["generation"] + 1,
+        "status": "completed", "updated_at": now, "completed_at": now,
+        "metadata": {**interaction["metadata"], "domain_verdict": verdict}})
+    stored = conversation_store.save_interaction(updated, expected_generation=interaction["generation"])
+    if not stored:
+        raise ConversationInteractionError("durable conversation store is unavailable")
+    return stored
 
 
 def transition_interaction(

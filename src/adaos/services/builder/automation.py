@@ -16799,6 +16799,7 @@ class BuilderAutomationService:
                 webspace_id=str(session.get("webspace_id") or "desktop").strip()
                 or "desktop",
                 ticket_ids=tuple(item for item in ticket_ids if item),
+                builder_session=session,
             )
             return dict(notice) if isinstance(notice, Mapping) else None
         except Exception:
