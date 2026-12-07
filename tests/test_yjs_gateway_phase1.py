@@ -302,6 +302,30 @@ def test_room_serve_blocks_malformed_state_update_before_native_apply(monkeypatc
     assert room._diag_native_preflight_last_reason == "malformed_sync_frame"
 
 
+def test_room_releases_client_when_initial_handshake_is_cancelled(monkeypatch) -> None:
+    async def _exercise():
+        room = gateway_module.DiagnosticYRoom(log=_fake_log())
+        room.clients = []
+        client = SimpleNamespace(path="/desktop")
+        started = asyncio.Event()
+
+        async def _sync(_ydoc, _client, _log):
+            assert client in room.clients
+            started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(gateway_module, "_YROOM_SERVER_AUTHORITATIVE_INITIAL_SYNC", False)
+        monkeypatch.setattr(gateway_module, "sync", _sync)
+        task = asyncio.create_task(room.serve(client))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert room.clients == []
+
+    asyncio.run(_exercise())
+
+
 def test_room_serve_processes_state_vector_without_mutating_preflight(monkeypatch) -> None:
     processed: list[bytes] = []
     preflight_types: list[int] = []
@@ -7021,6 +7045,144 @@ def test_acquire_yws_room_leaves_bootstrap_running_after_wait_timeout(monkeypatc
     asyncio.run(_exercise())
 
     assert state == {"completed": True, "cancelled": False}
+
+
+@pytest.fixture
+def isolated_yws_admissions(monkeypatch):
+    monkeypatch.setattr(gateway_module, "_ACTIVE_YWS_CONNECTIONS", {})
+    monkeypatch.setattr(gateway_module, "_ACTIVE_YWS_CLIENTS", {})
+    monkeypatch.setattr(gateway_module, "_YWS_GUARD_DIAG", {})
+    transport = dict(active_connections=0, open_total=0, close_total=0)
+    monkeypatch.setitem(gateway_module._TRANSPORT_STATE, "yws", transport)
+    monkeypatch.setattr(gateway_module, "_IDLE_ROOM_EVICT_SEC", 0)
+    _clear_yws_guard_state()
+    yield transport
+    _clear_yws_guard_state()
+
+
+def test_yws_admission_counts_each_socket_once(isolated_yws_admissions) -> None:
+    first = SimpleNamespace(query_params={})
+    second = SimpleNamespace(query_params={"dev": "same-device"})
+    # The fallback identity must survive cleanup even though it is absent
+    # from the first socket's query parameters.
+    assert gateway_module._track_yws_connection("desktop", first, device_id="same-device")
+    assert gateway_module._track_yws_connection("desktop", second, device_id="same-device")
+    assert not gateway_module._track_yws_connection("desktop", first, device_id="same-device")
+    assert gateway_module._ACTIVE_YWS_CLIENTS["desktop"] == {"same-device": 2}
+    assert gateway_module._untrack_yws_connection("desktop", first)
+    assert not gateway_module._untrack_yws_connection("desktop", first)
+    assert gateway_module._ACTIVE_YWS_CLIENTS["desktop"] == {"same-device": 1}
+    assert isolated_yws_admissions["active_connections"] == 1
+    assert gateway_module._untrack_yws_connection("desktop", second)
+    assert gateway_module._ACTIVE_YWS_CONNECTIONS == {}
+    assert gateway_module._ACTIVE_YWS_CLIENTS == {}
+    assert isolated_yws_admissions["open_total"] == isolated_yws_admissions["close_total"] == 2
+
+
+def test_yws_admission_retires_terminal_sockets_but_preserves_healthy_capacity(
+    monkeypatch, isolated_yws_admissions
+) -> None:
+    from starlette.websockets import WebSocketState
+
+    monkeypatch.setattr(gateway_module, "_YWS_MAX_ACTIVE_PER_WEBSPACE", 2)
+    healthy = SimpleNamespace(
+        query_params={"dev": "healthy"},
+        client_state=WebSocketState.CONNECTED,
+        application_state=WebSocketState.CONNECTED,
+    )
+    departed = SimpleNamespace(
+        query_params={"dev": "departed"},
+        client_state=WebSocketState.DISCONNECTED,
+        application_state=WebSocketState.CONNECTED,
+    )
+    gateway_module._track_yws_connection("desktop", healthy)
+    gateway_module._track_yws_connection("desktop", departed)
+    reason, diag = gateway_module._yws_guard_reject_reason("desktop", "new-device")
+    assert reason == ""
+    assert diag["active_total"] == 1
+    assert gateway_module._ACTIVE_YWS_CONNECTIONS["desktop"] == [healthy]
+    assert gateway_module._YWS_GUARD_DIAG["terminal_pruned_total"] == 1
+    assert not gateway_module._untrack_yws_connection("desktop", departed)
+    other = SimpleNamespace(
+        query_params={"dev": "other"},
+        client_state=WebSocketState.CONNECTED,
+        application_state=WebSocketState.CONNECTED,
+    )
+    gateway_module._track_yws_connection("desktop", other)
+    reason, diag = gateway_module._yws_guard_reject_reason("desktop", "new-device")
+    assert reason == "active_limit"
+    assert diag["active_total"] == 2
+    assert gateway_module._ACTIVE_YWS_CONNECTIONS["desktop"] == [healthy, other]
+    assert isolated_yws_admissions["active_connections"] == 2
+    gateway_module._untrack_yws_connection("desktop", healthy)
+    gateway_module._untrack_yws_connection("desktop", other)
+
+
+@pytest.mark.parametrize("stage", ["presence_cancelled", "access_watch_failed", "repair_replay_failed"])
+def test_yws_admission_releases_capacity_across_setup_and_companion_exit(
+    stage, monkeypatch, isolated_yws_admissions
+) -> None:
+    from adaos.services import access_links, desktop_access
+
+    class _FakeWebSocket:
+        query_params = {"dev": "cleanup-device", "browser_page_id": "cleanup-page"}
+
+        async def accept(self):
+            pass
+
+    async def _exercise():
+        finished_companion = asyncio.Event()
+        entered_room = False
+
+        class _Room:
+            async def serve(self, _adapter):
+                nonlocal entered_room
+                entered_room = True
+                await asyncio.wait_for(finished_companion.wait(), timeout=1)
+
+        async def _start():
+            pass
+
+        async def _acquire(*args, **kwargs):
+            return _Room()
+
+        async def _presence(*args, **kwargs):
+            if stage == "presence_cancelled":
+                raise asyncio.CancelledError()
+
+        async def _watch(*args, **kwargs):
+            if stage == "access_watch_failed":
+                finished_companion.set()
+                raise RuntimeError("access watcher already finished")
+            await asyncio.Future()
+
+        async def _replay(*args, **kwargs):
+            if stage == "repair_replay_failed":
+                finished_companion.set()
+                raise RuntimeError("repair replay already finished")
+            await asyncio.Future()
+
+        monkeypatch.setattr(access_links, "authorize_link", lambda *args: (True, "ok"))
+        monkeypatch.setattr(access_links, "touch_browser_session", lambda *args, **kwargs: {})
+        monkeypatch.setattr(desktop_access, "watch_desktop_access", _watch)
+        monkeypatch.setattr(gateway_module, "start_y_server", _start)
+        monkeypatch.setattr(gateway_module, "_acquire_yws_room", _acquire)
+        monkeypatch.setattr(gateway_module, "_update_device_presence", _presence)
+        monkeypatch.setattr(gateway_module, "_flush_pending_effective_repair_replays", _replay)
+        monkeypatch.setattr(gateway_module, "_publish_runtime_event", lambda *args, **kwargs: None)
+        if stage == "presence_cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await gateway_module._yws_impl(_FakeWebSocket(), "desktop")
+            assert not entered_room
+        else:
+            await gateway_module._yws_impl(_FakeWebSocket(), "desktop")
+            assert entered_room
+        assert gateway_module._ACTIVE_YWS_CONNECTIONS == {}
+        assert gateway_module._ACTIVE_YWS_CLIENTS == {}
+        assert isolated_yws_admissions["active_connections"] == 0
+        assert isolated_yws_admissions["open_total"] == isolated_yws_admissions["close_total"] == 1
+
+    asyncio.run(_exercise())
 
 
 def test_yws_impl_cleans_up_after_first_message_timeout(monkeypatch) -> None:

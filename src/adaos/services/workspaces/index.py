@@ -1257,6 +1257,16 @@ def is_workspace_deleted(workspace_id: str) -> bool:
                            (_normalize_workspace_id(workspace_id),)).fetchone() is not None
 
 
+def deleted_workspace_ids() -> set[str]:
+    """Read the tombstone set once for bulk background reconciliation."""
+    with get_ctx().sql.connect() as con:
+        _ensure_schema(con)
+        return {
+            str(row[0])
+            for row in con.execute("SELECT workspace_id FROM y_workspace_tombstones").fetchall()
+        }
+
+
 def delete_workspace(workspace_id: str) -> None:
     from adaos.services.yjs.sidecar_authority import assert_python_workspace_lifecycle_owner
     with workspace_lifecycle_lock(workspace_id):
