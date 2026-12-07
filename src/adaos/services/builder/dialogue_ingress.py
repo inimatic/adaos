@@ -73,6 +73,13 @@ def intake_frame(workspace, thread, projects, locale, *, ambiguous=(), total=Non
             "locale_context": {"locale": locale}}
 
 
+def turn_portfolio(applications, turn):
+    messages = turn["conversation_context"]["messages"]
+    previous = messages[-2] if len(messages) >= 2 else {}
+    previous_answer = previous.get("text", "") if previous.get("role") in {"assistant", "hub", "agent"} else ""
+    return project_shortlist(applications, turn["text"], previous_answer=previous_answer)
+
+
 @contextmanager
 def bind_messenger_user(skill: str, tool: str, metadata):
     """Lend a verified principal to a bounded SDK read, never to the chat handler."""
@@ -160,12 +167,11 @@ def current_turn() -> dict:
     meta = get_current_meta()
     locale = normalize_builder_locale(meta.get("locale") or meta.get("language_code") or meta.get("language"))
     base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],
-            "webspace_id": workspace, "locale": locale}
+            "webspace_id": workspace, "focus_ref": invocation.get("conversation_focus_ref") or actor, "locale": locale}
+    if actor.startswith(("transport:telegram:", "transport:max:")):
+        base["principal_route"] = {key: meta[key] for key in ("hub_id", "user_id", "chat_id", "bot_id", "binding_id") if key in meta}
     definitions = plans.publisher_applications()
-    messages = turn["conversation_context"]["messages"]
-    previous = messages[-2] if len(messages) >= 2 else {}
-    previous_answer = previous.get("text", "") if previous.get("role") in {"assistant", "hub", "agent"} else ""
-    projects, addressed, ambiguous, total = project_shortlist(definitions, turn["text"], previous_answer=previous_answer)
+    projects, addressed, ambiguous, total = turn_portfolio(definitions, turn)
     if thread == conversation_links.builder_intake_thread(workspace, invocation.get("conversation_focus_ref") or actor):
         return {**base, "scope": "projectless", "application_id": None, "projects": projects,
                 "frame": intake_frame(workspace, thread, projects, locale, ambiguous=ambiguous, total=total)}

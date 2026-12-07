@@ -156,8 +156,7 @@ def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
     """Return one Router reply for this verified Builder message. Never invoke a proposed action.
 
     Ordinary answers keep their message. Choices are checked against the current owner and carry
-    a response_envelope for the originating chat. On confirmed delivery the application reads the
-    consumed action_id and its original input in interaction.metadata.proposal_inputs.
+    a response_envelope for the originating chat. Read a consumed choice using read_confirmed_action.
     """
     from adaos.sdk.io.context import get_current_meta
     from adaos.services.builder import dialogue_choices, dialogue_ingress
@@ -184,6 +183,28 @@ def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
     actor = turn["actor_ref"].split(":", 2)
     transport = actor[1] if len(actor) == 3 and actor[0] == "transport" and actor[1] in {"telegram", "max"} else "web"
     return dialogue_choices.present(turn, result, transport=transport, review_snapshot=review)
+
+
+def read_confirmed_action(response_id: str) -> dict[str, Any]:
+    """Read the exact decision from the current authenticated Builder receiver. Takes no caller-supplied scope.
+
+    ready returns operation, command, target_ref, input_text, actor_ref, focus_ref, project_ref, change_ref,
+    frame_generation, candidate_id, prototype_revision and the original topic. Use response_id for idempotency.
+    handled or in_progress returns the durable outcome. unavailable carries a reason. Only ready admits handling.
+    """
+    from adaos.services.builder import dialogue_decisions
+    return dialogue_decisions.read_confirmed_action(response_id)
+
+
+def handle_confirmed_action(response_id: str, apply) -> dict[str, Any]:
+    """Dispatch one scoped choice to an application-owned callback; repeats return its durable receipt.
+
+    apply(choice) returns status=succeeded with a durable receipt_ref, dispatched with an attempt_id,
+    or input_required/rejected with a reason_code. The callback admits work and returns its receipt promptly.
+    A callback fault yields outcome_unknown. Inspect the receipt before any new action.
+    """
+    from adaos.services.builder import dialogue_decisions
+    return dialogue_decisions.handle_confirmed_action(response_id, apply)
 
 
 def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id):
@@ -368,5 +389,5 @@ def promote_teacher_candidate(
     )
 
 
-__all__ = ["current_turn", "emit_intent_proposal", "interpret_turn", "prepare_reply", "promote_teacher_candidate", "respond",
+__all__ = ["current_turn", "emit_intent_proposal", "handle_confirmed_action", "interpret_turn", "prepare_reply", "read_confirmed_action", "promote_teacher_candidate", "respond",
            "respond_in_application", "semantic_output"]

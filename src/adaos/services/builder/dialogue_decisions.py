@@ -1,0 +1,161 @@
+"""Handle an exact Builder choice in the Router callback that owns it."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timezone
+import logging
+
+from adaos.services import conversation_interactions as interactions
+from adaos.services.conversation_links import BUILDER_CHANNEL_ID, BUILDER_OWNER
+
+
+def _choice_still_offered(decision, action, original):
+    from adaos.sdk import development_tickets
+    from adaos.sdk.developer import compositions
+    from adaos.services.builder.dialogue_ingress import intake_frame, turn_portfolio
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    definitions = development_tickets._publisher_plans("applications.develop").publisher_applications()
+    workspace, thread = decision["source_webspace_id"], decision["thread_id"]
+    target = action["target_ref"]
+    ref = f"{target['kind']}:{target['id']}"
+    if decision.get("scope") == "projectless":
+        projects, _, _, _ = turn_portfolio(definitions, original)
+        frame = intake_frame(workspace, thread, projects, "en")
+    elif decision.get("scope") == "application" and decision.get("project_ref"):
+        component = decision["project_ref"]
+        project = compositions.project_for_component(component)
+        if (not project or project.get("primary_ref") != component
+                or not any(app.legacy_project_id == project["id"] for app in definitions)):
+            return False
+        kind, _, identity = component.partition(":")
+        frame = BuilderWorkflowService.from_context().interaction_frame(kind, identity)
+        if any(frame["context"].get(key) != decision.get(key) for key in ("change_ref", "candidate_id", "prototype_revision")):
+            return False
+        if action["value"] in {"builder.project.create", "builder.project.select"}:
+            _, addressed, _, _ = turn_portfolio(definitions, original)
+            targets = [row for row in addressed if row["project_ref"] != "project:" + project["id"]]
+            portfolio = intake_frame(workspace, thread, targets, "en")
+            frame = {**frame, "actions": portfolio["actions"]}
+    else:
+        return False
+    return (frame["generation"] == decision.get("frame_generation") and
+            any(row["command"] == action["value"] and row["target_ref"] == ref and row["risk"] == action["risk"]
+                for row in frame["actions"]))
+
+
+def read_confirmed_action(response_id):
+    from adaos.sdk import workflow
+    from adaos.services import conversation_store
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.builder.workflow import BuilderWorkflowError
+    from adaos.sdk.developer.compositions import ProjectOwnershipAmbiguous
+    from adaos.services.policy.invocation import current_invocation
+    from adaos.services.workflow_execution import admitted_interaction_action, WorkflowExecutionError
+
+    unavailable = {"status": "unavailable", "reason": "verified_builder_callback_required"}
+    invocation = current_invocation() or {}
+    if (not response_id or invocation.get("interaction_response_id") != response_id
+            or getattr(get_ctx().skill_ctx.get(), "name", None) != BUILDER_OWNER.removeprefix("skill:")):
+        return unavailable
+    response = interactions.get_response(response_id)
+    if not response:
+        return unavailable
+    record = conversation_store.get_interaction(response["interaction_id"]) or {}
+    metadata = record.get("metadata") or {}
+    decision = metadata.get("decision_context") or {}
+    if (record.get("owner") != BUILDER_OWNER or metadata.get("domain") != "builder"
+            or not metadata.get("proposal_digest") or metadata.get("latest_response_id") != response_id
+            or not decision or decision.get("source_webspace_id") != invocation.get("webspace_id")
+            or decision.get("thread_id") != record.get("thread_id")
+            or interactions.interaction_semantic_digest(record) != metadata.get("semantic_digest")):
+        return unavailable
+    consumed = response.get("consumed_command") or {}
+    action_id = consumed.get("action_id")
+    selected = next((row for row in record["actions"] if row["action_id"] == action_id), {})
+    if (selected.get("principal_scope") != [response["actor_id"]]
+            or not (response.get("assurance_receipt") or {}).get("admitted")):
+        return unavailable
+    actor = response["actor_id"]
+    if actor.startswith(("transport:telegram:", "transport:max:")):
+        from adaos.services.notifications.endpoints import EndpointService
+        _, transport, sender = actor.split(":", 2)
+        route = decision.get("principal_route") or {}
+        if (str(route.get("user_id")) != sender or not decision.get("user_ref")
+                or EndpointService().personal_dialog_principal(transport, route) != decision["user_ref"]):
+            return unavailable
+    elif actor != decision.get("user_ref"):
+        return unavailable
+    outcome = workflow.get_interaction_outcome(response_id, actor_id=response["actor_id"])
+    topic = {"actor_ref": response["actor_id"], "webspace_id": decision["source_webspace_id"],
+             "conversation_id": record["conversation_id"], "thread_id": decision["thread_id"],
+             "focus_ref": decision["focus_ref"], "source_message_id": decision["source_message_id"], "response_id": response_id}
+    if outcome["status"] != "pending":
+        status = "handled" if outcome["terminal"] else "in_progress"
+        if outcome["status"] == "dispatching":
+            dispatch = interactions.get_dispatch(response_id=response_id)
+            if (dispatch.get("lease_until") or 0) <= datetime.now(timezone.utc).timestamp():
+                status = "reconciliation_required"
+        return {**topic, "status": status, "outcome": outcome}
+    try:
+        action, _, _ = admitted_interaction_action(record, response)
+        original = conversation_store.owned_user_turn(decision["source_message_id"], webspace_id=topic["webspace_id"],
+                                                       channel_id=BUILDER_CHANNEL_ID, owner=BUILDER_OWNER)
+        if (not original or original["conversation_id"] != topic["conversation_id"] or original["thread_id"] != topic["thread_id"]
+                or not _choice_still_offered(decision, action, original)):
+            return {**topic, "status": "unavailable", "reason": "choice_changed"}
+    except PermissionError:
+        return {**topic, "status": "unavailable", "reason": "development_access_required"}
+    except (WorkflowExecutionError, BuilderWorkflowError, ProjectOwnershipAmbiguous, KeyError):
+        return {**topic, "status": "unavailable", "reason": "choice_changed"}
+    return {**topic, "status": "ready", "action_id": action_id, "operation": action["value"],
+            "command": action["command"], "target_ref": action["target_ref"],
+            "input_text": decision["proposal_inputs"].get(action_id),
+            **{key: decision.get(key) for key in ("scope", "project_ref", "change_ref", "frame_generation",
+                                                  "prototype_revision", "candidate_id")}}
+
+
+def handle_confirmed_action(response_id, apply):
+    """Lease an admitted choice, then retain the executing owner's bounded receipt for repeat delivery."""
+    from adaos.sdk import workflow
+    from adaos.services import conversation_store
+
+    choice = read_confirmed_action(response_id)
+    if choice.get("reason") == "choice_changed":
+        conversation_store.reject_interaction_dispatch_if_pending(response_id, reason_code="choice_changed",
+                                                                   now_iso=datetime.now(timezone.utc).isoformat())
+        return read_confirmed_action(response_id)
+    if choice["status"] != "ready":
+        return choice
+    worker = "builder.dialogue:" + response_id
+    try:
+        dispatch = conversation_store.claim_interaction_dispatch(response_id, lease_owner=worker)
+    except ValueError:
+        observed = read_confirmed_action(response_id)
+        if observed["status"] != "ready":
+            return observed
+        raise
+    if not dispatch or dispatch["status"] != "dispatching":
+        return read_confirmed_action(response_id)
+    try:
+        receipt = apply(choice)
+        status = receipt["status"]
+        if status not in {"succeeded", "dispatched", "input_required", "rejected"}:
+            raise ValueError("A Builder action requires an observed owner result")
+        key = {"succeeded": "receipt_ref", "dispatched": "attempt_id",
+               "input_required": "reason_code", "rejected": "reason_code"}[status]
+        if not isinstance(receipt.get(key), str) or not 1 <= len(receipt[key].strip()) <= 240:
+            raise ValueError("A Builder action requires a bounded owner reference or reason")
+        outcome = {key: receipt[key], "operation": choice["operation"], "target_ref": choice["target_ref"]}
+        if isinstance(receipt.get("effect_assertion"), Mapping):
+            outcome["effect_assertion"] = dict(receipt["effect_assertion"])
+    except Exception as exc:
+        # A domain write may already have committed. A second delivery must inspect its evidence.
+        logging.getLogger("adaos.builder.conversation").warning(
+            "Builder decision needs reconciliation response_id=%s error_type=%s", response_id, type(exc).__name__)
+        status, outcome = "outcome_unknown", {"reason_code": "inspect_builder_owner_receipt",
+                                               "operation": choice["operation"], "target_ref": choice["target_ref"]}
+    conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker,
+                                                      status=status, outcome=outcome)
+    durable = workflow.get_interaction_outcome(response_id, actor_id=choice["actor_ref"])
+    return {**choice, "status": "handled" if durable["terminal"] else "in_progress", "outcome": durable}

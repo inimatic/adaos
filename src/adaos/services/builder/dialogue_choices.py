@@ -132,18 +132,21 @@ def present(turn, result, *, transport, review_snapshot=None):
                         turn["actor_ref"], turn["source_message_id"]])
     signature = _digest([menu["metadata"]["frame_generation"], actions, inputs])
     ws = turn["webspace_id"]
+    decision = {key: menu["metadata"].get(key) for key in
+                ("project_ref", "change_ref", "candidate_id", "prototype_revision", "frame_generation", "workflow_type")}
+    decision.update(source_message_id=turn["source_message_id"], source_webspace_id=ws,
+                    thread_id=turn["thread_id"], scope=turn["scope"], focus_ref=turn.get("focus_ref") or turn["actor_ref"],
+                    user_ref=turn.get("user_ref") or turn["actor_ref"],
+                    principal_route=turn.get("principal_route"), proposal_inputs=inputs)
     record = interactions.create_interaction(
         interaction_id="interaction.builder." + identity[:40], owner=BUILDER_OWNER, conversation_id=turn["conversation_id"],
         thread_id=turn["thread_id"], prompt="\n\n".join(prompts), locale_context=builder_surface_locale_context(locale),
         workflow_ref=menu.get("workflow_ref"), actions=actions, optional_capabilities=("buttons",),
         input_spec={"kind": "choice", "choices": [{"value": a["value"], "label": a["label"], "description": None}
                                                  for a in actions]},
-        metadata={"domain": "builder", "interaction_role": "action_menu", "project_ref": turn.get("project_ref"),
-                  "change_ref": menu["metadata"].get("change_ref"), "frame_generation": menu["metadata"]["frame_generation"],
-                  "prototype_revision": menu["metadata"].get("prototype_revision"), "candidate_id": menu["metadata"].get("candidate_id"),
-                  "source_message_id": turn["source_message_id"], "dialog_channel_id": BUILDER_CHANNEL_ID,
-                  "source_webspace_id": ws, "execution_webspace_id": ws, "reply_webspace_id": ws,
-                  "proposal_inputs": inputs, "proposal_digest": signature})
+        metadata={**decision, "decision_context": decision, "domain": "builder", "interaction_role": "action_menu",
+                  "dialog_channel_id": BUILDER_CHANNEL_ID, "execution_webspace_id": ws, "reply_webspace_id": ws,
+                  "proposal_digest": signature})
     if (record["metadata"].get("proposal_digest") != signature or record["status"] not in {"created", "awaiting_input"}
             or datetime.fromisoformat(record["expires_at"]) <= datetime.now(timezone.utc)):
         return unavailable(locale)

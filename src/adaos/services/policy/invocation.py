@@ -46,6 +46,7 @@ def verified_invocation(
     webspace_id: str | None = None,
     conversation_actor_id: str | None = None,
     conversation_focus_ref: str | None = None,
+    interaction_response_id: str | None = None,
 ) -> Iterator[None]:
     """Bind request identity and addressed webspace at trusted ingress."""
 
@@ -56,6 +57,8 @@ def verified_invocation(
     bound_webspace = str(webspace_id or "").strip()
     if bound_webspace:
         value["webspace_id"] = bound_webspace
+    if interaction_response_id:
+        value["interaction_response_id"] = interaction_response_id
     if conversation_actor_id:
         value["conversation_actor_id"] = conversation_actor_id
         if conversation_focus_ref:

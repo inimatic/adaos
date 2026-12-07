@@ -104,6 +104,7 @@ def authoring_contract():
     return {
         "methods": ["adaos.sdk.builder.conversation.current_turn", "adaos.sdk.builder.conversation.respond",
                     "adaos.sdk.builder.conversation.respond_in_application", "adaos.sdk.builder.conversation.prepare_reply",
+                    "adaos.sdk.builder.conversation.read_confirmed_action", "adaos.sdk.builder.conversation.handle_confirmed_action",
                     "adaos.sdk.developer.prompt_context.get", "adaos.sdk.developer.prompt_context.set_preferences"],
         "owner_methods": ["adaos.sdk.builder.workflow.get_interaction_frame",
                           "adaos.sdk.builder.workflow.invoke_interaction_response",
@@ -126,15 +127,21 @@ def authoring_contract():
                     "Conversation history comes from messages strictly before request_id in the same conversation and thread.",
         "delivery": {"message": "Return prepare_reply(result) from the owning skill chat handler. It prepares the Router's "
                                 "response_envelope for signed choices when applicable. Return it once. The Router delivers it.",
-                     "confirmed_input": "After the shared interaction receiver supplies a consumed_command, recover its "
-                                        "reviewed input from interaction.metadata.proposal_inputs[action_id]. Verify the "
-                                        "project, change, actor and frame_generation before invoking the owner operation.",
-                     "receiver": "The application's existing interaction receiver gets interaction and response. Use the "
-                                 "stored response_id for idempotency, consumed_command.value for the surface operation, "
-                                 "consumed_command.target_ref for its target and response.actor_id for the actor. Preserve "
-                                 "the durable response for workflow.invoke_interaction_response. Workspace create/select "
-                                 "also work in an intake without a selected component. Reuse the application's draft "
-                                 "creation and project selection operations. Never reconstruct decisions from chat text.",
+                     "confirmed_input": "The existing handle_interaction_response receiver gets the Router's rehydrated "
+                                        "interaction and response. For a dialogue proposal (interaction.metadata.proposal_digest) "
+                                        "call conversation.handle_confirmed_action(response['response_id'], apply). Core reads the "
+                                        "stored original input and compares the actor, topic, current owner, revision and generation. "
+                                        "Pass the unchanged event response to workflow.invoke_interaction_response where appropriate.",
+                     "receiver": "Inside apply(choice), use choice.operation (builder.project.create/select or a stage action), "
+                                 "choice.target_ref (kind/id), input_text, actor_ref, focus_ref, webspace_id, conversation_id, "
+                                 "thread_id, source_message_id, project_ref, change_ref, frame_generation, prototype_revision, candidate_id. "
+                                 "Use response_id as the domain idempotency key. For projectless creation call the existing draft owner "
+                                 "with the reviewed idea. For selection restore the exact Project and the actor's topic. "
+                                 "Return {'status':'succeeded','receipt_ref':<persisted owner ID>} after observing success, "
+                                 "{'status':'dispatched','attempt_id':<journaled job ID>} for queued work, or input_required/rejected "
+                                 "with reason_code. Never fabricate a receipt. A duplicate returns the recorded outcome without calling apply. "
+                                 "read_confirmed_action(response_id) is the corresponding read-only check. Only ready allows handling. "
+                                 "handled, in_progress, reconciliation_required and unavailable require no repeated effect.",
                      "preview": "For a prototype or Alpha review use the owner's destination for the reviewed revision. "
                                 "preview.navigation_link(source_webspace_id, review_operation_id=...) resolves a specific "
                                 "Alpha review. A generic link follows the current selection and needs matching target and "

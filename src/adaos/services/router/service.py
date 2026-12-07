@@ -4913,16 +4913,15 @@ class RouterService:
                 "interaction_response_id": str(response.get("response_id") or "").strip(),
             }
             try:
-                await asyncio.to_thread(
-                    _call_runtime_skill_tool,
-                    BUILDER_SKILL_ID,
-                    "handle_interaction_response",
-                    {
-                        "event": dict(payload),
-                        "webspace_id": execution_webspace_id,
-                    },
-                    route_meta,
-                )
+                from adaos.services.policy.invocation import verified_invocation
+
+                with verified_invocation(request_id=str(response["response_id"]),
+                                         idempotency_key=str(response["idempotency_key"]),
+                                         webspace_id=execution_webspace_id, interaction_response_id=str(response["response_id"])):
+                    await asyncio.to_thread(
+                        _call_runtime_skill_tool, BUILDER_SKILL_ID, "handle_interaction_response",
+                        {"event": dict(payload), "webspace_id": execution_webspace_id}, route_meta,
+                    )
             except Exception:
                 logging.getLogger("adaos.router.voice_chat").warning(
                     "Builder interaction response dispatch failed interaction_id=%s response_id=%s webspace=%s",
