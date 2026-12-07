@@ -30,6 +30,8 @@ class RuntimeRecoveryFacts:
     listener_startup_grace_sec: float
     listener_restart_timeout_sec: float
     api_restart_timeout_sec: float
+    boot_readiness_state: str | None = None
+    boot_ready_grace_sec: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,39 @@ class RuntimeRecoveryPolicy:
             return RuntimeRecoveryEvaluation(None, None, None)
         if facts.listener_running and facts.runtime_api_ready:
             return RuntimeRecoveryEvaluation(None, None, None)
+
+        # A verified current-generation boot is not a steady-state hang.
+        # Keep its original absolute deadline across missed probes: busy hosts
+        # may temporarily fail even a health request while progressing startup.
+        # An explicit terminal state or a successful ready probe ends the grace.
+        booting = facts.boot_readiness_state in {"initializing", "starting"} or (
+            facts.unhealthy_kind == "booting" and facts.boot_readiness_state is None
+        )
+        if booting and facts.last_start_at is not None and facts.boot_ready_grace_sec > 0:
+            since = (
+                facts.unhealthy_since
+                if facts.unhealthy_kind == "booting" and facts.unhealthy_since is not None
+                else facts.now
+            )
+            age = max(0.0, facts.now - facts.last_start_at)
+            if age < facts.boot_ready_grace_sec:
+                return RuntimeRecoveryEvaluation("booting", since, None)
+            return RuntimeRecoveryEvaluation(
+                "booting",
+                since,
+                {
+                    "reason": "supervisor.runtime.startup_timeout",
+                    "message": (
+                        f"active runtime did not complete boot within {facts.boot_ready_grace_sec:.0f}s"
+                        f" at {facts.runtime_url}; restarting"
+                    ),
+                    "runtime_port": facts.runtime_port,
+                    "runtime_url": facts.runtime_url,
+                    "listener_running": facts.listener_running,
+                    "runtime_api_ready": False,
+                    "timeout_sec": facts.boot_ready_grace_sec,
+                },
+            )
 
         unhealthy_kind = "api_unready" if facts.listener_running else "listener_lost"
         if facts.unhealthy_kind != unhealthy_kind:

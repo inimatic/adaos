@@ -275,6 +275,8 @@ def test_windows_wrapper_keeps_managed_supervisor_restartable(tmp_path: Path) ->
     assert "$env:ADAOS_AUTOSTART_SELF_RESTART = '1'" in text
     assert "while ($true)" in text
     assert "Start-Sleep -Seconds 2" in text
+    assert "-File $launcher -AdaosLaunchOnce" in text
+    assert text.index("if (-not $AdaosLaunchOnce)") < text.index("$env:ADAOS_AUTOSTART_MANAGED")
 
 
 def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -> None:
@@ -384,6 +386,78 @@ def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
     finally:
         powershell(f"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) "
                    f"{{ Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false }}")
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART") != "1",
+                    reason="opt-in actual Windows launcher refresh")
+def test_windows_wrapper_self_restart_reads_refreshed_source_and_environment(tmp_path) -> None:
+    import json
+    import subprocess
+    import sys
+    import time
+    import psutil
+    from adaos.services import autostart
+
+    root = tmp_path / "launcher's fixture"
+    root.mkdir()
+    wrapper = root / "adaos-autostart.ps1"
+    worker = root / "worker.py"
+    worker.write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "root, generation = Path(sys.argv[1]), sys.argv[2]\n"
+        "receipt = root / (generation + '.json')\n"
+        "stage = receipt.with_suffix('.writing')\n"
+        "stage.write_text(json.dumps({'generation': generation, 'current': os.getenv('ADAOS_TEST_LAUNCH_VALUE'),"
+        " 'retired': os.getenv('ADAOS_TEST_RETIRED_LAUNCH_VALUE')}))\n"
+        "stage.replace(receipt)\n"
+        "while not (root / (generation + '.release')).exists(): time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    for key in ("ADAOS_TEST_LAUNCH_VALUE", "ADAOS_TEST_RETIRED_LAUNCH_VALUE"):
+        env.pop(key, None)
+
+    def write(generation, values):
+        autostart._write_wrapper_windows(
+            wrapper, argv=[sys.executable, str(worker), str(root), generation], env=values,
+        )
+
+    def receipt(generation, timeout=30):
+        path = root / (generation + ".json")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                return json.loads(path.read_text())
+            time.sleep(0.1)
+        raise AssertionError(f"launcher did not start generation {generation}")
+
+    write("first", {"ADAOS_TEST_LAUNCH_VALUE": "old", "ADAOS_TEST_RETIRED_LAUNCH_VALUE": "remove-me"})
+    parent = subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
+        env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert receipt("first") == {"generation": "first", "current": "old", "retired": "remove-me"}
+        write("second", {"ADAOS_TEST_LAUNCH_VALUE": "new"})
+        (root / "first.release").touch()
+        assert receipt("second") == {"generation": "second", "current": "new", "retired": None}
+        assert parent.poll() is None
+    finally:
+        # Only this fixture's verified process family, never the real AdaOS task.
+        children = psutil.Process(parent.pid).children(recursive=True) if parent.poll() is None else []
+        if parent.poll() is None:
+            parent.terminate()
+        (root / "first.release").touch()
+        (root / "second.release").touch()
+        for child in reversed(children):
+            try:
+                child.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        parent.wait(timeout=15)
+        psutil.wait_procs(children, timeout=15)
 
 
 def test_windows_status_distinguishes_running_task_from_enabled_state(monkeypatch, tmp_path: Path) -> None:

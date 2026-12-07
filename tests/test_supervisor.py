@@ -1440,6 +1440,8 @@ def test_runtime_api_ready_honors_explicit_boot_readiness(monkeypatch, payload, 
     monkeypatch.setattr(supervisor.requests, "get", lambda *_args, **_kwargs: _Response())
 
     assert supervisor._runtime_api_ready("http://127.0.0.1:8777", token=None) is expected
+    probe = supervisor._runtime_api_probe("http://127.0.0.1:8777", token=None)
+    assert probe["readiness_state"] == (payload.get("readiness") or {}).get("state")
 
 
 @pytest.mark.parametrize(
@@ -7147,6 +7149,58 @@ def test_runtime_self_heal_decision_restarts_after_api_timeout(monkeypatch, tmp_
     assert payload is not None
     assert payload["reason"] == "supervisor.runtime.api_unready"
     assert payload["runtime_port"] == 8777
+
+
+def test_runtime_self_heal_honors_current_generation_boot_before_steady_timeout(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_SUPERVISOR_RUNTIME_BOOT_READY_GRACE_SEC", "180")
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+
+    class _Proc:
+        pid = 32123
+        args = ["python", "-m", "adaos.apps.autostart_runner"]
+
+        @staticmethod
+        def poll():
+            return None
+
+    manager._proc = _Proc()
+    manager._desired_running = True
+    manager._last_start_at = 100.0
+    manager._managed_runtime_instance_id = "rt-boot"
+    monkeypatch.setattr(supervisor, "active_slot", lambda: "A")
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *args, **kwargs: True)
+    monkeypatch.setattr(supervisor, "_runtime_api_restart_timeout_sec", lambda: 60.0)
+    current = {
+        "ready": False, "readiness_state": "starting", "error_type": None,
+        "runtime": {
+            "slot": "A", "transition_role": "active", "runtime_instance_id": "rt-boot",
+            "runtime_port": 8777, "shared_state_write_authorized": True,
+        },
+    }
+    timeouts = []
+
+    def probe(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return dict(current)
+
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", probe)
+    assert manager._runtime_self_heal_decision(now=150.0) is None
+    assert manager._runtime_unhealthy_kind == "booting"
+    identity = current["runtime"]
+    current.update(readiness_state=None, runtime={}, error_type="ReadTimeout")
+    assert manager._runtime_self_heal_decision(now=215.0) is None
+    assert manager._runtime_unhealthy_kind == "booting"
+    current.update(ready=True, readiness_state="ready", runtime=identity, error_type=None)
+    assert manager._runtime_self_heal_decision(now=235.0) is None
+    assert manager._runtime_unhealthy_kind is None
+    current.update(ready=False, readiness_state=None, runtime={}, error_type="ReadTimeout")
+    assert manager._runtime_self_heal_decision(now=240.0) is None
+    # A previously ready runtime retains the original steady-state 60s budget,
+    # not a fresh cold-boot grace on every failed API probe.
+    decision = manager._runtime_self_heal_decision(now=301.0)
+    assert decision["reason"] == "supervisor.runtime.api_unready"
+    assert timeouts == [3.0] * 5
 
 
 def test_runtime_self_heal_restart_records_compact_evidence(monkeypatch, tmp_path) -> None:

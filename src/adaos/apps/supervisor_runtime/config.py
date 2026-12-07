@@ -368,3 +368,11 @@ class SupervisorRuntimeConfig:
         return self._float(
             "ADAOS_SUPERVISOR_RUNTIME_API_TIMEOUT_SEC", 60.0, minimum=5.0
         )
+
+    def runtime_boot_ready_grace_sec(self) -> float:
+        """Absolute cold-boot budget, separate from steady API failure."""
+        return min(
+            600.0, self._float(
+                "ADAOS_SUPERVISOR_RUNTIME_BOOT_READY_GRACE_SEC", 180.0, minimum=0.0
+            ),
+        )

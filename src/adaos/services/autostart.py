@@ -417,7 +417,21 @@ def _write_wrapper_windows(path: Path, *, argv: Sequence[str], env: Mapping[str,
     def _ps_quote(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
 
-    lines = []
+    # The Task Scheduler owns this persistent outer process. Every child
+    # launch reads the current, atomically refreshed script in a fresh
+    # process, so a managed Supervisor self-restart applies the new source
+    # and environment instead of reusing the old PowerShell variables.
+    lines = [
+        "param([switch]$AdaosLaunchOnce)",
+        "if (-not $AdaosLaunchOnce) {",
+        "  $launcher = $PSCommandPath",
+        "  while ($true) {",
+        "    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $launcher -AdaosLaunchOnce",
+        "    Start-Sleep -Seconds 2",
+        "  }",
+        "  exit",
+        "}",
+    ]
     for k, v in env.items():
         lines.append(f"$env:{k} = {_ps_quote(str(v))}")
     if env.get(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE:
@@ -429,11 +443,10 @@ def _write_wrapper_windows(path: Path, *, argv: Sequence[str], env: Mapping[str,
     for arg in argv[1:]:
         lines.append(f"  {_ps_quote(str(arg))}")
     lines.append(")")
-    lines.append("while ($true) {")
-    lines.append("  & $py @args")
-    lines.append("  Start-Sleep -Seconds 2")
-    lines.append("}")
-    _write_text(path, "\r\n".join(lines) + "\r\n")
+    lines.append("& $py @args")
+    lines.append("exit $LASTEXITCODE")
+    # Windows PowerShell 5.1 needs the BOM for non-ASCII checkout paths.
+    _write_executable_text_atomically(path, "\ufeff" + "\r\n".join(lines) + "\r\n")
 
 
 def _write_wrapper_sh(path: Path, *, argv: Sequence[str], env: Mapping[str, str]) -> None:
