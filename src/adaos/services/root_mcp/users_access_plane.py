@@ -240,6 +240,31 @@ def contracts() -> list[RootMcpToolContract]:
             metadata={**metadata, "handler": "users_access_scope_options"},
         ),
         RootMcpToolContract(
+            id="users_access.builder_conversation_defaults",
+            title="Read Builder conversation model preferences",
+            surface=RootMcpSurface.OPERATIONS,
+            summary="Show the caller's default conversation model and currently advertised funding routes.",
+            input_schema=schema_object(properties={}),
+            output_schema=deepcopy(response),
+            required_capability="profile.read.self",
+            metadata={**metadata, "handler": "users_access_builder_conversation_defaults"},
+        ),
+        RootMcpToolContract(
+            id="users_access.set_builder_conversation_default",
+            title="Set the default Builder conversation model",
+            surface=RootMcpSurface.OPERATIONS,
+            summary="Choose an advertised model and funding route for this user, or use the system default.",
+            input_schema=schema_object(properties={
+                **context,
+                "choice_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                "subscription_output_accepted": {"type": "boolean"},
+            }, required=["choice_id", "idempotency_key"]),
+            output_schema=deepcopy(response),
+            required_capability="profile.write.self",
+            side_effects="write",
+            metadata={**metadata, "handler": "users_access_set_builder_conversation_default"},
+        ),
+        RootMcpToolContract(
             id="users_access.current_profile",
             title="Show current user profile",
             surface=RootMcpSurface.OPERATIONS,
@@ -833,6 +858,20 @@ def _handle_current_profile(
     return {"profile": _profile_projection()}
 
 
+def _handle_conversation_defaults(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from adaos.services.ai.conversation_defaults import settings
+
+    return {"settings": settings(get_ctx(), _actor(arguments))}
+
+
+def _handle_set_conversation_default(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from adaos.services.ai.conversation_defaults import set_default
+
+    return {"settings": set_default(get_ctx(), _actor(arguments), arguments["choice_id"],
+                                    subscription_output_accepted=arguments.get("subscription_output_accepted", False),
+                                    dry_run=dry_run)}
+
+
 def _handle_timezone_options(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
@@ -1128,6 +1167,8 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "users_access.summary": _handle_summary,
         "users_access.scope_options": _handle_scope_options,
         "users_access.current_profile": _handle_current_profile,
+        "users_access.builder_conversation_defaults": _handle_conversation_defaults,
+        "users_access.set_builder_conversation_default": _handle_set_conversation_default,
         "users_access.timezone_options": _handle_timezone_options,
         "users_access.update_current_profile": _handle_update_current_profile,
         "users_access.delete_current_account": _handle_delete_current_account,

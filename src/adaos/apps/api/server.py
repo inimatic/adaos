@@ -4034,6 +4034,8 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "users_access.summary": "users_access.read",
         "users_access.scope_options": "users_access.read",
         "users_access.current_profile": "profile.read.self",
+        "users_access.builder_conversation_defaults": "profile.read.self",
+        "users_access.set_builder_conversation_default": "profile.write.self",
         "users_access.update_current_profile": "profile.write.self",
         "users_access.grant_role": "users_access.manage",
         "users_access.create_invite": "users_access.invite",

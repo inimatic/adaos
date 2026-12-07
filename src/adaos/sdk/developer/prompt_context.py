@@ -195,8 +195,10 @@ def _update(kind, project_id, patch, *, addendum=None, base_file=None):
 def get(kind: str, project_id: str) -> dict[str, Any]:
     """Return render-safe project prompt context and development preferences."""
 
+    from adaos.services.ai.conversation_defaults import project_selection
+
     state = _read(kind, project_id)
-    return {"ok": True, **state}
+    return {"ok": True, **state, **project_selection(state)}
 
 
 def save_base(kind: str, project_id: str, text: str) -> dict[str, Any]:
@@ -248,6 +250,7 @@ def set_preferences(
     llm_model: str | None = None,
     llm_provider: str | None = None,
     llm_profile: Mapping[str, Any] | None = None,
+    inherit_llm_model: bool = False,
     codex_profile: Mapping[str, Any] | None = None,
     workflow_state: str | None = None,
     archived: bool | None = None,
@@ -256,6 +259,11 @@ def set_preferences(
     """Persist the small allowlisted Builder development preference set."""
 
     patch = {}
+    if inherit_llm_model:
+        if any(value is not None for value in (llm_model, llm_provider, llm_profile)):
+            raise projects.DeveloperProjectError("Choose either an inherited or an explicit conversation model")
+        patch.update(llm_profile_id=None, builder_llm_model=None, llm_profile=None,
+                     llm_provider=None, llm_profile_updated_at=_now())
     if prototype_generation_profile is not None:
         from adaos.services.builder.generation_profiles import profile_metadata
 
