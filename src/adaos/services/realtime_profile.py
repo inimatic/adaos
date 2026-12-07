@@ -32,7 +32,11 @@ def validate_realtime_profile(
         raise ValueError("Python sidecar requires the Go Yjs shadow/authority profile to be retired")
 
     state = Path(base_dir).resolve() / "state"
-    if (state / "supervisor/yjs-authority-handoff.json").exists():
+    try:
+        handoff_pending = (state / "supervisor/yjs-authority-handoff.json").exists()
+    except OSError:
+        raise ValueError("Cannot verify persisted Yjs authority handoff") from None
+    if handoff_pending:
         raise ValueError("Complete the pending Yjs authority handoff before changing sidecars")
     # Inspect only the versioned ownership records, never snapshots/journals.
     # Keep an explicitly configured storage root in scope during a handoff.

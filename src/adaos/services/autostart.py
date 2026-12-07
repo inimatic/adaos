@@ -1932,6 +1932,22 @@ def enable(
         raise RuntimeError(f"invalid autostart scope: {scope!r} (expected auto|user|system)")
     scope = scope_norm  # type: ignore[assignment]
 
+    # Reject an invalid service-user/path combination before inspecting any
+    # private state or allocating/preflighting a runtime source.
+    run_as_user = str(run_as or "").strip() or None
+    if (
+        _is_linux()
+        and run_as_user
+        and run_as_user != "root"
+        and _linux_should_prefer_system_scope(scope, run_as=run_as_user)
+        and shutil_which("systemctl")
+        and _linux_is_root()
+        and _linux_has_systemd_pid1()
+    ):
+        ok, hint = _linux_paths_safe_for_run_as(spec, run_as=run_as_user)
+        if not ok:
+            raise RuntimeError(hint)
+
     base_dir = _base_dir_from_spec(ctx, spec)
     from adaos.services.realtime_profile import validate_realtime_profile
     from adaos.services.runtime_dotenv import runtime_dotenv_overrides
@@ -1974,20 +1990,6 @@ def enable(
         source.preflight(base_dir=base_dir)
     else:
         _bootstrap_core_slot(ctx, token=spec.env.get("ADAOS_TOKEN"))
-    if _is_linux():
-        run_as_user = str(run_as or "").strip() or None
-        prefer_system_scope = _linux_should_prefer_system_scope(scope, run_as=run_as_user)
-        if (
-            prefer_system_scope
-            and shutil_which("systemctl")
-            and _linux_is_root()
-            and _linux_has_systemd_pid1()
-            and run_as_user
-            and run_as_user != "root"
-        ):
-            ok, hint = _linux_paths_safe_for_run_as(spec, run_as=run_as_user)
-            if not ok:
-                raise RuntimeError(hint)
     if _is_windows():
         wrapper = _windows_wrapper_path(base_dir)
         _write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)

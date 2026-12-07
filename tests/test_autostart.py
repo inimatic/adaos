@@ -1095,8 +1095,10 @@ def test_linux_enable_root_prefers_system_service_even_with_user_bus(monkeypatch
 
 def test_linux_enable_system_run_as_user_rejects_root_paths(monkeypatch, tmp_path: Path) -> None:
     import adaos.services.autostart as autostart
+    from adaos.services import realtime_profile
 
-    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: pytest.fail("must not allocate a slot"))
+    monkeypatch.setattr(realtime_profile, "validate_realtime_profile", lambda *args, **kwargs: pytest.fail("must not inspect inaccessible state"))
     monkeypatch.setattr(autostart, "_is_windows", lambda: False)
     monkeypatch.setattr(autostart, "_is_macos", lambda: False)
     monkeypatch.setattr(autostart, "_is_linux", lambda: True)

@@ -68,3 +68,17 @@ def test_unreadable_authority_record_does_not_become_python_authority(tmp_path):
     path.write_text("not valid JSON", encoding="utf-8")
     with pytest.raises(ValueError, match="handoff required"):
         validate_realtime_profile("python", base_dir=tmp_path, env={})
+
+
+def test_inaccessible_handoff_record_fails_closed(monkeypatch, tmp_path):
+    from pathlib import Path
+    exists = Path.exists
+
+    def inaccessible(path):
+        if path.name == "yjs-authority-handoff.json":
+            raise PermissionError("fixture")
+        return exists(path)
+
+    monkeypatch.setattr(Path, "exists", inaccessible)
+    with pytest.raises(ValueError, match="Cannot verify persisted Yjs authority handoff"):
+        validate_realtime_profile("python", base_dir=tmp_path, env={})
