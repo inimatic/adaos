@@ -18,6 +18,8 @@ OWNER = "core:builder-review"
 CATEGORY = "builder.trial_review"
 APPLICATION = "adaos.pending-actions"
 _TERMINAL = {"completed", "cancelled", "superseded", "expired"}
+_UNAVAILABLE = "The reviewed Trial is no longer active on its admitted desktop"
+_VERDICTS = {"accept_result", "accept", "accepted", "publishing", "revise", "changes_requested", "rollback", "rolled_back"}
 _MANIFEST = {"schema": "adaos.notifications.manifest.v1", "categories": [{
     "id": CATEGORY, "title_key": "pending_actions.trial_review.title", "purpose_key": "pending_actions.trial_review.purpose",
     "source_event": KIND, "payload_schema": {"type": "object", "additionalProperties": False,
@@ -140,14 +142,27 @@ def reconcile(service, ctx):
                         result.append(_notify(ctx, review, interaction, principal, locale))
                 else:
                     previous = conversation_store.get_interaction(identity)
-                    if previous and previous["status"] not in _TERMINAL:
-                        verdict = source.get("verdict") or notice["review_state"]
-                        if verdict in {"accept_result", "accept", "accepted", "publishing", "revise", "changes_requested", "rollback", "rolled_back"}:
-                            finished = interactions.complete_domain_review(identity, owner=OWNER, record_id=nid, verdict=verdict)
-                        else:
-                            finished = interactions.transition_interaction(identity, "supersede", expected_generation=previous["generation"],
-                                reason="The reviewed Trial is no longer active on its admitted desktop")
-                        interactions.negotiate_presentation(finished, interactions.standard_capability_profile("web", locale=locale))
+                    if not previous:
+                        continue
+                    verdict = source.get("verdict") or notice["review_state"]
+                    if verdict == "reviewed":
+                        verdict = "accept_result"
+                    # The desktop can retire the presentation before the owner
+                    # commits its decision. Reconcile only the very same review.
+                    late_verdict = (previous["status"] == "superseded" and source.get("verdict") in _VERDICTS
+                                    and previous["metadata"].get("last_transition_reason") == _UNAVAILABLE
+                                    and not previous["metadata"].get("superseded_by"))
+                    if previous["status"] in _TERMINAL and not late_verdict:
+                        continue
+                    if verdict in _VERDICTS:
+                        finished = interactions.complete_domain_review(identity, owner=OWNER, record_id=nid,
+                            verdict=verdict, retired_reason=_UNAVAILABLE)
+                    elif source.get("review_intent") and notice["review_state"] == "pending":
+                        continue
+                    else:
+                        finished = interactions.transition_interaction(identity, "supersede",
+                            expected_generation=previous["generation"], reason=_UNAVAILABLE)
+                    interactions.negotiate_presentation(finished, interactions.standard_capability_profile("web", locale=locale))
             except Exception:
                 logging.getLogger(__name__).exception("Trial review reconciliation deferred for %s", nid)
     return result
