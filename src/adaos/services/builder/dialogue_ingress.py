@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from functools import wraps
 import hashlib
 import json
+import re
 
 from adaos.sdk import access, development_tickets
 from adaos.sdk.developer import compositions
@@ -23,25 +24,35 @@ def _words(text):
     return " ".join("".join(c if c.isalnum() else " " for c in text.casefold()).split())
 
 
-def project_shortlist(applications, text):
+def _project_refs(text):
+    # These are identifiers in the publisher's catalogue, including the references shown in a clarification.
+    return [ref.rstrip(".") for ref in re.findall(r"(?<![\w:.-])project:[\w.-]+", text.casefold())]
+
+
+def project_shortlist(applications, text, *, previous_answer=""):
     """Rank publisher-owned names for this utterance. This lookup never interprets a command."""
     query = " " + _words(text) + " "
     terms = set(query.split())
+    requested_refs = set(_project_refs(text))
+    previous_refs = list(dict.fromkeys(_project_refs(previous_answer)))[:32]
+    prior_rank = {ref: len(previous_refs) - i for i, ref in enumerate(previous_refs)}
     ranked = []
     for app in applications:
         ref = "project:" + app.legacy_project_id
         title = (app.display.get("title") or app.application_id)[:180]
         name = _words(title)
-        exact_id = f" {_words(ref)} " in query
+        exact_id = ref.casefold() in requested_refs
         named = bool(name) and f" {name} " in query
-        score = (exact_id, named, len(terms.intersection(name.split())))
+        score = (exact_id, named, prior_rank.get(ref.casefold(), 0), len(terms.intersection(name.split())))
         ranked.append((score, {"project_ref": ref, "name": title}))
     ranked.sort(key=lambda pair: pair[0], reverse=True)
     visible = [row for _, row in ranked[:32]]
-    addressed = [row for (exact_id, named, _), row in ranked if exact_id or named]
+    addressed = [row for (exact_id, named, _, _), row in ranked if exact_id or named]
     duplicates = Counter(_words(row["name"]) for row in addressed)
-    same_name = [row["project_ref"] for (exact_id, named, _), row in ranked[:32]
+    same_name = [row["project_ref"] for (exact_id, named, _, _), row in ranked[:32]
                  if not exact_id and named and duplicates[_words(row["name"])] > 1]
+    if not addressed:
+        addressed = [row for (_, _, prior, _), row in ranked if prior]
     return visible, addressed[:8], same_name, len(ranked)
 
 
@@ -151,7 +162,10 @@ def current_turn() -> dict:
     base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],
             "webspace_id": workspace, "locale": locale}
     definitions = plans.publisher_applications()
-    projects, addressed, ambiguous, total = project_shortlist(definitions, turn["text"])
+    messages = turn["conversation_context"]["messages"]
+    previous = messages[-2] if len(messages) >= 2 else {}
+    previous_answer = previous.get("text", "") if previous.get("role") in {"assistant", "hub", "agent"} else ""
+    projects, addressed, ambiguous, total = project_shortlist(definitions, turn["text"], previous_answer=previous_answer)
     if thread == conversation_links.builder_intake_thread(workspace, invocation.get("conversation_focus_ref") or actor):
         return {**base, "scope": "projectless", "application_id": None, "projects": projects,
                 "frame": intake_frame(workspace, thread, projects, locale, ambiguous=ambiguous, total=total)}

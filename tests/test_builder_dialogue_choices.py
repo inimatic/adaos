@@ -121,6 +121,16 @@ def test_catalogue_search_reaches_older_projects_and_asks_about_duplicate_titles
     reply = conversation.prepare_reply(_proposal(turn, frame, "builder.project.select", target="project:cape"))
     assert reply["disposition"] == "choose_project" and all(ref in reply["message"] for ref in ambiguous)
     assert "response_envelope" not in reply
+    visible, addressed, ambiguous, _ = dialogue_ingress.project_shortlist(portfolio, "Второй, с мыса.",
+                                                                         previous_answer=reply["message"])
+    assert [r["project_ref"] for r in visible[:2]] == ["project:island", "project:cape"]
+    assert addressed == visible[:2] and not ambiguous
+    visible, addressed, _, _ = dialogue_ingress.project_shortlist(portfolio[:-1], "Второй.", previous_answer=reply["message"])
+    assert [r["project_ref"] for r in addressed] == ["project:island"]
+    assert all(r["project_ref"] != "project:cape" for r in visible)
+    _, exact, _, _ = dialogue_ingress.project_shortlist([app("cape", "Берег"), app("cape-two", "Форт")],
+                                                       "Открой (project:cape-two).")
+    assert [r["project_ref"] for r in exact] == ["project:cape-two"]
     visible, addressed, ambiguous, _ = dialogue_ingress.project_shortlist(portfolio, "Открой project:cape")
     assert [p["project_ref"] for p in addressed] == ["project:cape"] and not ambiguous
     visible, addressed, _, _ = dialogue_ingress.project_shortlist(portfolio, "Посмотри «Ледовый дозор» как пример.")
