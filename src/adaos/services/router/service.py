@@ -6520,14 +6520,13 @@ class RouterService:
             ingress_id = None
             ingress_thread = None
             if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
-                from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
+                from adaos.services.policy.invocation import dialog_source_message_id
                 ingress_id = dialog_source_message_id(ws)
                 if ingress_id:
-                    invocation = current_invocation()
-                    focus_ref = invocation.get("conversation_focus_ref") or invocation["conversation_actor_id"]
-                    ingress_thread = _voice_chat_topic_id_from_sources(meta, payload)
-                    if not ingress_thread or ingress_thread == conversation_links.builder_intake_thread(ws):
-                        ingress_thread = conversation_links.builder_intake_thread(ws, focus_ref)
+                    from adaos.services.builder.dialogue_ingress import route_thread
+                    route_context = _voice_message_dialog_context(ws, {"_meta": meta})
+                    ingress_thread = await asyncio.to_thread(route_thread, ws, route_context["conversation_id"],
+                                                              _voice_chat_topic_id_from_sources(meta, payload), meta)
                     meta["thread_id"] = ingress_thread
             msg = {
                 "id": ingress_id or _make_id("m"),

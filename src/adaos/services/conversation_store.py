@@ -14,7 +14,7 @@ from adaos.services.conversation_action_semantics import validate_effect_asserti
 from adaos.services import conversation_interaction_updates as interaction_updates
 
 
-_CONVERSATION_SCHEMA_VERSION = 4
+_CONVERSATION_SCHEMA_VERSION = 5
 
 
 def _publish_interaction_projection_invalidation(kind: str) -> None:
@@ -456,6 +456,8 @@ _SCHEMA = (
     CREATE INDEX IF NOT EXISTS idx_conversation_responses_interaction
     ON conversation_interaction_responses(interaction_id, created_at);
     """,
+    """CREATE INDEX IF NOT EXISTS idx_conversation_responses_actor_recent
+       ON conversation_interaction_responses(actor_id, created_at DESC);""",
     """
     CREATE TABLE IF NOT EXISTS conversation_interaction_dispatches (
         dispatch_id TEXT PRIMARY KEY,
@@ -5048,6 +5050,72 @@ def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner
     messages.append({"id": message_id, "role": "user"})
     return {**topic, "source_message_id": message_id, "text": row["text"],
             "conversation_context": {**topic, "messages": messages}}
+
+
+def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_id: str,
+                             webspace_id: str, channel_id: str, owner: str, actor_id: str,
+                             user_ref: str, focus_ref: str) -> list[dict[str, Any]]:
+    """Observe three earlier, admitted choices for the participant in this exact topic."""
+    if not ensure_schema():
+        return []
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            """SELECT d.status, json_extract(r.payload_json, '$.consumed_command.value') AS operation,
+                      json_extract(d.payload_json, '$.outcome.receipt_ref') AS receipt_ref,
+                      json_extract(d.payload_json, '$.outcome.attempt_id') AS attempt_id,
+                      json_extract(d.payload_json, '$.outcome.reason_code') AS reason_code
+                 FROM conversation_messages m
+                 JOIN conversation_interactions i ON i.conversation_id=m.conversation_id AND i.owner=m.owner
+                 JOIN conversation_interaction_responses r ON r.interaction_id=i.interaction_id AND r.actor_id=?
+                 JOIN conversation_interaction_dispatches d ON d.response_id=r.response_id
+                 JOIN conversation_messages origin ON origin.message_id=json_extract(i.payload_json, '$.metadata.decision_context.source_message_id')
+                WHERE m.message_id=? AND m.conversation_id=? AND m.thread_id=? AND m.webspace_id=?
+                  AND m.channel_id=? AND m.owner=? AND m.role='user' AND m.redaction_state='active'
+                  AND origin.conversation_id=m.conversation_id AND origin.webspace_id=m.webspace_id
+                  AND origin.thread_id=i.thread_id AND origin.channel_id=m.channel_id AND origin.owner=m.owner
+                  AND origin.redaction_state='active' AND origin.seq<m.seq
+                  AND (i.thread_id=m.thread_id OR (d.status='succeeded' AND
+                       json_extract(d.payload_json, '$.outcome.destination_thread_id')=m.thread_id))
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.user_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.focus_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.latest_response_id')=r.response_id
+                  AND json_extract(i.payload_json, '$.metadata.proposal_digest') IS NOT NULL
+                  AND json_extract(r.payload_json, '$.assurance_receipt.admitted')=1
+                  AND julianday(r.created_at)<=julianday(m.created_at, 'unixepoch')
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 3""",
+            (actor_id, message_id, conversation_id, thread_id, webspace_id, channel_id, owner, user_ref, focus_ref),
+        ).fetchall()
+    return [{key: value for key, value in dict(row).items() if isinstance(value, str) and 0 < len(value) <= 240}
+            for row in rows if isinstance(row["operation"], str)]
+
+
+def last_confirmed_topic(*, conversation_id: str, webspace_id: str, owner: str,
+                         actor_id: str, user_ref: str, focus_ref: str) -> dict[str, str] | None:
+    """Restore the latest admitted selection for this exact participant, even after restart."""
+    if not ensure_schema():
+        return None
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            """SELECT i.thread_id AS source_thread_id,
+                      json_extract(d.payload_json, '$.outcome.destination_thread_id') AS thread_id,
+                      json_extract(d.payload_json, '$.outcome.selected_project_ref') AS project_ref
+                 FROM conversation_interaction_responses r
+                 JOIN conversation_interactions i USING(interaction_id)
+                 JOIN conversation_interaction_dispatches d USING(response_id)
+                WHERE r.actor_id=? AND i.owner=? AND i.conversation_id=? AND d.status='succeeded'
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.source_webspace_id')=?
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.user_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.focus_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.latest_response_id')=r.response_id
+                  AND json_extract(r.payload_json, '$.assurance_receipt.admitted')=1
+                  AND json_extract(i.payload_json, '$.metadata.proposal_digest') IS NOT NULL
+                  AND json_type(d.payload_json, '$.outcome.destination_thread_id')='text'
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1""",
+            (actor_id, owner, conversation_id, webspace_id, user_ref, focus_ref),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def confirm_message(message_id: str, *, conversation_id: str, thread_id: str,

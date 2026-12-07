@@ -90,6 +90,14 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
     assert conversation.prepare_reply(result)["disposition"] == "context_changed"
     rid = delivered["response_id"]
     assert conversation.read_confirmed_action(rid)["status"] == "unavailable"
+    address = {"conversation_id": turn["conversation_id"], "webspace_id": ws, "owner": "skill:builder_skill"}
+    def followup(topic, user="user:owner", participant=actor):
+        source = "followup:" + uuid4().hex
+        conversation_store.append_message(**address, thread_id=topic, channel_id="builder", role="user",
+                                          text="Что произошло после нажатия?", payload={"id": source})
+        return conversation_store.read_topic_action_outcomes(
+            source, **address, channel_id="builder", thread_id=topic, actor_id=participant, user_ref=user, focus_ref=actor)
+    assert followup(thread) == [{"operation": "builder.project.create", "status": "pending"}]
     calls = []
     def create(choice):
         assert dialogue_ingress.access.current_user()["id"] == "owner"
@@ -116,6 +124,24 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
             assert outcome["status"] == "succeeded" and outcome["outcome"]["receipt_ref"] == "project:test-draft"
         assert calls == [ready]
         assert dialogue_ingress.access.current_user() is None
+    expected = [{"operation": "builder.project.create", "status": "succeeded", "receipt_ref": "project:test-draft"}]
+    assert followup(thread) == expected
+    assert followup(thread, user="user:other") == []
+    assert followup(thread, participant="user:other") == []
+    assert followup(thread + "-different") == []
+    from adaos.services.policy.invocation import dialog_source_message_id
+    from adaos.services.policy.caller import verified_caller
+    from adaos.domain.personalization_access import SubjectRef
+    with verified_caller(SubjectRef("user", "owner")), verified_invocation(
+            request_id="later-question", idempotency_key="later-question", webspace_id=ws, conversation_actor_id=actor):
+        source = dialog_source_message_id(ws)
+        conversation_store.append_message(**address, thread_id=thread, channel_id="builder", role="user",
+                                          text="Черновик готов?", payload={"id": source})
+        assert dialogue_ingress.recent_actions(source, address["conversation_id"], thread) == expected
+        assert not dialogue_ingress.recent_actions(source, address["conversation_id"], "other")
+        observed = turn_view(frame, run={"recent_actions": expected})
+        tools = dialogue.DialogueTools(observed, {"available": False, "messages": []})
+        assert tools.execute("read_builder_context", {"sections": ["process"]})["process"]["recent_actions"] == expected
 
 
 def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start_implementation(workflow_project, monkeypatch):
@@ -266,6 +292,64 @@ def test_catalogue_search_reaches_older_projects_and_asks_about_duplicate_titles
     assert [p["project_ref"] for p in addressed] == ["project:cape"] and not ambiguous
     visible, addressed, _, _ = dialogue_ingress.project_shortlist(portfolio, "Посмотри «Ледовый дозор» как пример.")
     assert visible[0] == addressed[0] and visible[0]["project_ref"] == "project:old"
+
+
+@pytest.mark.parametrize("channel", ["web", "telegram", "max"])
+def test_confirmed_selection_restores_only_that_participants_topic(monkeypatch, channel):
+    from adaos.services import conversation_links as links
+    from adaos.services.dialog_runtime import transport_focus_scope
+    from adaos.services.notifications import endpoints
+    from adaos.services.policy.invocation import dialog_source_message_id
+    ws, cid = "focus-" + uuid4().hex, "conv-" + uuid4().hex
+    meta = {"io_type": channel, "hub_id": "hub", "bot_id": "bot", "user_id": "owner", "chat_id": "private",
+            "transport_thread_id": "topic-a", "webspace_id": ws}
+    actor = "user:owner" if channel == "web" else f"transport:{channel}:owner"
+    focus = transport_focus_scope(ws, meta) or actor
+    intake = links.builder_intake_thread(ws, focus)
+    thread = "prompt-project:scenario:boats"
+    endpoint = SimpleNamespace(personal_dialog_principal=lambda transport, route: "user:owner")
+    monkeypatch.setattr(endpoints, "EndpointService", lambda: endpoint)
+    projects = [{"project_ref": "project:pier", "name": "Причал"}]
+    frame = dialogue_ingress.intake_frame(ws, intake, projects, "ru")
+    turn = {"status": "ready", "scope": "projectless", "actor_ref": actor, "focus_ref": focus, "user_ref": "user:owner",
+            "principal_route": meta, "webspace_id": ws, "projects": projects, "thread_id": intake, "conversation_id": cid,
+            "source_message_id": "source:" + ws, "locale": "ru", "frame": frame}
+    _receiver(monkeypatch, turn, projects)
+    monkeypatch.setattr(dialogue_ingress.compositions, "get", lambda project: {
+        "components": {"owned": [{"role": "primary", "ref": "scenario:boats"}]}})
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component", lambda ref: {"id": "pier", "primary_ref": ref})
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    choice = _proposal(turn, frame, "builder.project.select", target="project:pier")
+    envelope = conversation.prepare_reply(choice)["response_envelope"]
+    action, = envelope["actions"]
+    response = interactions.submit_response(envelope["interaction"]["interaction_id"], actor_id=actor,
+        action_token=action["token"], expected_generation=0, idempotency_key="my-selection")["response"]
+    def ordinary(event="next", sender=actor, route=meta, explicit=None):
+        bound = transport_focus_scope(ws, route) or sender
+        with verified_invocation(request_id=event, idempotency_key=event, webspace_id=ws, conversation_actor_id=sender,
+                                 conversation_focus_ref=bound):
+            return dialogue_ingress.route_thread(ws, cid, explicit, route), dialog_source_message_id(ws)
+    assert ordinary()[0] == intake
+    with _callback(turn, response["response_id"]):
+        completed = conversation.select_confirmed_project(response["response_id"])
+        assert completed["outcome"]["status"] == "succeeded"
+        assert completed["outcome"]["outcome"]["destination_thread_id"] == thread
+        assert conversation.select_confirmed_project(response["response_id"])["outcome"] == completed["outcome"]
+    actual, source = ordinary()
+    assert actual == thread
+    assert ordinary(explicit="prompt-project:scenario:other")[0] == "prompt-project:scenario:other"
+    assert ordinary(sender="user:another", route={"io_type": "web"})[0] != thread
+    if channel != "web":
+        assert ordinary(route={**meta, "transport_thread_id": "another-room"})[0] != thread
+        endpoint.personal_dialog_principal = lambda transport, route: "user:replacement"
+        assert ordinary()[0] != thread
+        endpoint.personal_dialog_principal = lambda transport, route: "user:owner"
+    account = {"conversation_id": cid, "webspace_id": ws, "owner": links.BUILDER_OWNER, "channel_id": "builder"}
+    conversation_store.append_message(**account, thread_id=thread, role="user", text="Где мы?", payload={"id": source})
+    assert ordinary(explicit=intake)[0] == thread
+    observations = conversation_store.read_topic_action_outcomes(source, thread_id=thread, actor_id=actor,
+        user_ref="user:owner", focus_ref=focus, **account)
+    assert observations == [{"status": "succeeded", "operation": "builder.project.select", "receipt_ref": "project:pier"}]
 
 
 def test_switch_from_an_active_project_preserves_the_original_change_until_the_owner_receives_a_choice(workflow_project, monkeypatch):

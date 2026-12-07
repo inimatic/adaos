@@ -49,7 +49,7 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     is usable on its own. Optional proposals are bound to owner actions at this generation.
     Only the owning application may present/execute them. This call cannot change the project.
     """
-    from adaos.services.builder import dialogue
+    from adaos.services.builder import dialogue, dialogue_ingress
     from adaos.services.builder.conversation_turn import turn_view
     from adaos.services.builder.surface import builder_turn_decision
     from adaos.services.ai.chatgpt import AccountError
@@ -59,7 +59,8 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
 
     if not isinstance(text, str) or not text.strip() or len(text) > 8000 or not isinstance(request_id, str) or not 1 <= len(request_id) <= 180:
         raise ValueError("A bounded user turn and stable source message ID are required")
-    view = turn_view(frame, projects=projects, reviews=reviews, run=run, route=route,
+    observed = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
+    view = turn_view(frame, projects=projects, reviews=reviews, run={**(run or {}), "recent_actions": observed}, route=route,
                      reply_to=reply_to, project_matches=project_matches)
     history = dialogue.previous_exchange(conversation_context, conversation_id=conversation_id,
                                          thread_id=thread_id, source_id=request_id)
@@ -222,6 +223,17 @@ def handle_confirmed_action(response_id: str, apply) -> dict[str, Any]:
     """
     from adaos.services.builder import dialogue_decisions
     return dialogue_decisions.handle_confirmed_action(response_id, apply)
+
+
+def select_confirmed_project(response_id: str) -> dict[str, Any]:
+    """Restore the selected project topic for this person after a signed builder.project.select choice.
+
+    Supply the response_id delivered to the verified Builder receiver. On success the outcome
+    contains receipt_ref, selected_project_ref and destination_thread_id. A later turn from this
+    participant continues there, including after restart. Preview and other participants have their own selection.
+    """
+    from adaos.services.builder import dialogue_decisions
+    return dialogue_decisions.select_confirmed_project(response_id)
 
 
 def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id):
@@ -406,5 +418,5 @@ def promote_teacher_candidate(
     )
 
 
-__all__ = ["current_turn", "emit_intent_proposal", "handle_confirmed_action", "interpret_turn", "prepare_reply", "read_confirmed_action", "promote_teacher_candidate", "respond",
+__all__ = ["current_turn", "emit_intent_proposal", "handle_confirmed_action", "interpret_turn", "prepare_reply", "read_confirmed_action", "select_confirmed_project", "promote_teacher_candidate", "respond",
            "respond_in_application", "semantic_output"]

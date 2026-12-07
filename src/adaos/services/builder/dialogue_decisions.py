@@ -130,7 +130,35 @@ def read_confirmed_action(response_id):
                                                   "prototype_revision", "candidate_id")}}
 
 
-def handle_confirmed_action(response_id, apply):
+def _project_topic(project_ref):
+    from adaos.sdk import development_tickets
+    from adaos.sdk.developer import compositions
+
+    kind, _, identity = project_ref.partition(":")
+    if kind != "project" or not identity:
+        raise ValueError("A canonical Builder project reference is required")
+    owned = development_tickets._publisher_plans("applications.develop").publisher_applications()
+    if sum(app.legacy_project_id == identity for app in owned) != 1:
+        raise ValueError("The publisher no longer owns this project")
+    project = compositions.get(identity)
+    primary = [entry["ref"] for entry in project["components"]["owned"] if entry["role"] == "primary"]
+    if len(primary) != 1 or not primary[0].startswith(("scenario:", "skill:")):
+        raise ValueError("The project has no addressable primary component")
+    owner = compositions.project_for_component(primary[0])
+    if not owner or owner.get("id") != identity or owner.get("primary_ref") != primary[0]:
+        raise ValueError("The project topic no longer has the selected owner")
+    return "prompt-project:" + primary[0]
+
+
+def select_confirmed_project(response_id):
+    """A chat project switch changes only this participant's topic; the receipt is its durable projection."""
+    def select(choice):
+        project_ref = "project:" + choice["target_ref"]["id"]
+        return {"status": "succeeded", "receipt_ref": project_ref, "selected_project_ref": project_ref}
+    return handle_confirmed_action(response_id, select, expected_operation="builder.project.select")
+
+
+def handle_confirmed_action(response_id, apply, *, expected_operation=None):
     """Lease an admitted choice, then retain the executing owner's bounded receipt for repeat delivery."""
     from adaos.sdk import workflow
     from adaos.services import conversation_store
@@ -142,6 +170,8 @@ def handle_confirmed_action(response_id, apply):
         return read_confirmed_action(response_id)
     if choice["status"] != "ready":
         return choice
+    if expected_operation and choice["operation"] != expected_operation:
+        return {"status": "unavailable", "reason": "another_confirmed_operation"}
     worker = "builder.dialogue:" + response_id
     try:
         dispatch = conversation_store.claim_interaction_dispatch(response_id, lease_owner=worker)
@@ -163,6 +193,14 @@ def handle_confirmed_action(response_id, apply):
         if not isinstance(receipt.get(key), str) or not 1 <= len(receipt[key].strip()) <= 240:
             raise ValueError("A Builder action requires a bounded owner reference or reason")
         outcome = {key: receipt[key], "operation": choice["operation"], "target_ref": choice["target_ref"]}
+        selected = receipt.get("selected_project_ref")
+        if status == "succeeded" and selected is not None:
+            if (choice["operation"] not in {"builder.project.create", "builder.project.select"}
+                    or not isinstance(selected, str) or len(selected) > 180
+                    or (choice["operation"] == "builder.project.select" and selected != "project:" + choice["target_ref"]["id"])):
+                raise ValueError("The destination must match the admitted project decision")
+            with _owner_caller(choice["user_ref"]):
+                outcome.update(selected_project_ref=selected, destination_thread_id=_project_topic(selected))
         if isinstance(receipt.get("effect_assertion"), Mapping):
             outcome["effect_assertion"] = dict(receipt["effect_assertion"])
     except Exception as exc:

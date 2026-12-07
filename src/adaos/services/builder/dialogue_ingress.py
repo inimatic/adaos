@@ -142,6 +142,70 @@ def with_dialogue_reader(function):
     return invoke
 
 
+def recent_actions(source, conversation_id, thread_id):
+    """Read owner outcomes only for the authenticated turn being answered."""
+    invocation = current_invocation() or {}
+    workspace = invocation.get("webspace_id")
+    actor = invocation.get("conversation_actor_id")
+    if (not actor or not conversation_id or not thread_id or dialog_source_message_id(workspace) != source
+            or getattr(get_ctx().skill_ctx.get(), "name", None) != conversation_links.BUILDER_SKILL):
+        return []
+    user = access.current_user()
+    if not user or (actor.startswith("user:") and actor != "user:" + user["id"]):
+        return []
+    try:
+        access.require("workspace.read")
+        access.require("applications.develop")
+    except PermissionError:
+        return []
+    return conversation_store.read_topic_action_outcomes(
+        source, conversation_id=conversation_id, thread_id=thread_id, webspace_id=workspace,
+        channel_id=conversation_links.BUILDER_CHANNEL_ID, owner=conversation_links.BUILDER_OWNER,
+        actor_id=actor, user_ref="user:" + user["id"], focus_ref=invocation.get("conversation_focus_ref") or actor)
+
+
+def route_thread(workspace, conversation_id, requested_thread, metadata):
+    """Resolve an ordinary Builder turn to a participant's last confirmed project topic."""
+    invocation = current_invocation() or {}
+    source = dialog_source_message_id(workspace)
+    if not source:
+        return requested_thread
+    actor = invocation["conversation_actor_id"]
+    focus = invocation.get("conversation_focus_ref") or actor
+    intake = conversation_links.builder_intake_thread(workspace, focus)
+    requested = requested_thread or intake
+    if requested == conversation_links.builder_intake_thread(workspace):
+        requested = intake
+    if actor.startswith("user:"):
+        user = actor
+    elif actor.startswith(("transport:telegram:", "transport:max:")):
+        from adaos.services.dialog_runtime import transport_focus_scope
+        from adaos.services.notifications.endpoints import EndpointService
+        _, transport, sender = actor.split(":", 2)
+        if metadata.get("io_type") != transport or str(metadata.get("user_id")) != sender:
+            return intake
+        try:
+            if transport_focus_scope(workspace, metadata) != focus:
+                return intake
+        except ValueError:
+            return intake
+        user = EndpointService().personal_dialog_principal(transport, metadata)
+    else:
+        return intake
+    if not user:
+        return intake
+    previous = conversation_store.owned_user_turn(source, webspace_id=workspace, channel_id=conversation_links.BUILDER_CHANNEL_ID,
+                                                  owner=conversation_links.BUILDER_OWNER)
+    if previous and previous["conversation_id"] == conversation_id:
+        return previous["thread_id"]
+    saved = conversation_store.last_confirmed_topic(
+        conversation_id=conversation_id, webspace_id=workspace, owner=conversation_links.BUILDER_OWNER,
+        actor_id=actor, user_ref=user, focus_ref=focus)
+    if saved and requested in {intake, saved["source_thread_id"]}:
+        return saved["thread_id"]
+    return requested
+
+
 def current_turn() -> dict:
     from adaos.sdk.io.context import get_current_meta
     invocation = current_invocation() or {}
@@ -169,7 +233,7 @@ def current_turn() -> dict:
     base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],
             "webspace_id": workspace, "focus_ref": invocation.get("conversation_focus_ref") or actor, "locale": locale}
     if actor.startswith(("transport:telegram:", "transport:max:")):
-        base["principal_route"] = {key: meta[key] for key in ("hub_id", "user_id", "chat_id", "bot_id", "binding_id") if key in meta}
+        base["principal_route"] = {key: meta[key] for key in ("hub_id", "user_id", "chat_id", "bot_id", "binding_id", "transport_thread_id") if key in meta}
     definitions = plans.publisher_applications()
     projects, addressed, ambiguous, total = turn_portfolio(definitions, turn)
     if thread == conversation_links.builder_intake_thread(workspace, invocation.get("conversation_focus_ref") or actor):

@@ -110,6 +110,9 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                              "last_published_version"))
     if "requirements" in status:
         state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
+    if (run or {}).get("recent_actions"):
+        state["recent_actions"] = _rows(run["recent_actions"], (
+            "operation", "status", "receipt_ref", "attempt_id", "reason_code"), 3)
     browser = (run or {}).get("browser_verification")
     if browser is not None:
         state["browser_verification"] = _fields(browser, ("status", "attribution"))

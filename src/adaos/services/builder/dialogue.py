@@ -26,7 +26,13 @@ is available, describe your suggestion as a design assumption. If a necessary fa
 say what is missing. A linked Core ticket is a dependency. Give its recorded summary and status when
 explaining a wait. Read the selected project's evidence if you need more detail. A recorded dependency
 or an empty review list does not establish that someone is currently working or no other decisions exist.
-Do not invent progress.
+Do not invent progress. For a follow-up after the user pressed a button read process.recent_actions.
+Each entry is the owner's record for a confirmed choice in this conversation. pending means consent
+was received and execution is awaiting the handler. dispatching means the handler claimed the choice.
+dispatched with an attempt_id means work was submitted. Only succeeded with a receipt proves that
+specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
+When no receipt is available, state exactly what remains unverified. Read the current stage for
+what can happen next. A prior invitation to confirm is not a recorded confirmation.
 The user develops the application in this conversation and opens the application itself for
 inspection. Start with their actual question. Use the recorded development_route and gate:
 some changes need a prototype, others go directly to implementation. During discovery discuss
@@ -74,7 +80,7 @@ READ = {
     "type": "function", "name": "read_builder_context", "strict": True,
     "description": ("Read the current authorized Builder workspace. project: selected project, revision and route; "
                     "projects: accessible project names and references; process: current phase, last check, "
-                    "result and recovery checkpoint; actions: presently offered operations and generations; "
+                    "result, recovery checkpoint and observed results of earlier choices in this topic; actions: presently offered operations and generations; "
                     "reviews: actual pending decisions; history: previous messages in this same topic. "
                     "Request multiple sections together, or follow up after inspecting them."),
     "parameters": _object({"sections": {"type": "array", "minItems": 1, "maxItems": 6,
@@ -109,6 +115,7 @@ def authoring_contract():
         "methods": ["adaos.sdk.builder.conversation.current_turn", "adaos.sdk.builder.conversation.respond",
                     "adaos.sdk.builder.conversation.respond_in_application", "adaos.sdk.builder.conversation.prepare_reply",
                     "adaos.sdk.builder.conversation.read_confirmed_action", "adaos.sdk.builder.conversation.handle_confirmed_action",
+                    "adaos.sdk.builder.conversation.select_confirmed_project",
                     "adaos.sdk.developer.prompt_context.get", "adaos.sdk.developer.prompt_context.set_preferences"],
         "owner_methods": ["adaos.sdk.builder.workflow.get_interaction_frame",
                           "adaos.sdk.builder.workflow.invoke_interaction_response",
@@ -140,7 +147,11 @@ def authoring_contract():
                                  "choice.target_ref (kind/id), input_text, actor_ref, focus_ref, webspace_id, conversation_id, "
                                  "thread_id, source_message_id, project_ref, change_ref, frame_generation, prototype_revision, candidate_id. "
                                  "Use response_id as the domain idempotency key. For projectless creation call the existing draft owner "
-                                 "with the reviewed idea. For selection restore the exact Project and the actor's topic. "
+                                 "with the reviewed idea. On observed creation add selected_project_ref='project:<owned ID>' "
+                                 "to the succeeded receipt to continue in that Project. For builder.project.select, call "
+                                 "conversation.select_confirmed_project(response_id) directly from the verified receiver. "
+                                 "Core reads the exact target and durably restores this participant's topic for their next message. "
+                                 "Selection does not require opening the Builder UI or selecting a desktop Preview. "
                                  "Return {'status':'succeeded','receipt_ref':<persisted owner ID>} after observing success, "
                                  "{'status':'dispatched','attempt_id':<journaled job ID>} for queued work, or input_required/rejected "
                                  "with reason_code. Never fabricate a receipt. A duplicate returns the recorded outcome without calling apply. "
