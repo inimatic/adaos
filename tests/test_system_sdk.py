@@ -85,6 +85,11 @@ def test_operational_snapshot_summary_does_not_load_heavy_sections(monkeypatch) 
 
 def test_operational_snapshot_composes_requested_sections(monkeypatch) -> None:
     from adaos.sdk import system
+    from adaos.services.agent_context import get_ctx
+
+    # "all" includes the operation registry in addition to diagnostics. The
+    # isolated test context needs the node/subnet identity of that registry.
+    monkeypatch.setattr(get_ctx(), "config", SimpleNamespace(node_id="hub", subnet_id="test-subnet"))
 
     monkeypatch.setattr(system.control_plane, "get_self_object", lambda: _object("node:hub", "node"))
     monkeypatch.setattr(
@@ -559,7 +564,8 @@ def test_operational_snapshot_exposes_core_autoupdate_control(monkeypatch) -> No
     monkeypatch.setattr(system.control_plane, "get_local_capacity_object", lambda: _object("capacity:hub", "capacity"))
     monkeypatch.setattr(system, "current_update_status", lambda: {"state": "idle"})
     monkeypatch.setattr(system, '_get_local_admin', lambda path, **kwargs: {
-        'ok': True, 'active': {'version': '0.1.1210+boot', 'mode': 'checkout'}})
+        'ok': True, 'available': True, 'freshness': 'current',
+        'version': '0.1.1210', 'mode': 'checkout'})
     monkeypatch.setattr(operator_controls, "read_controls", lambda: {"core_auto_update": False})
 
     result = system.get_operational_snapshot(sections={"summary", "update"})
@@ -585,11 +591,54 @@ def test_runtime_cards_read_the_serving_owner_instead_of_worker_checkout(monkeyp
     calls = []
     def owner(path, **kwargs):
         calls.append((path, kwargs))
-        return {'ok': True, 'active': {'version': '0.1.1210+9042.owner', 'mode': 'checkout'}}
+        return {'ok': True, 'available': True, 'freshness': 'current',
+                'version': '0.1.1210', 'build_version': '0.1.1210+9042.owner', 'mode': 'checkout'}
     monkeypatch.setattr(system, '_get_local_admin', owner)
     assert system._runtime_release_metadata() == {
         'runtime_channel': 'dev', 'runtime_version': '0.1.1210', 'development': True}
-    assert calls == [('/api/node/source-policy', {'timeout_seconds': 2.0})]
+    assert calls == [('/api/node/runtime-status', {'timeout_seconds': 2.0})]
+
+
+def test_runtime_release_metadata_can_read_pre_contract_core(monkeypatch):
+    from adaos.sdk import system
+    import requests
+
+    def owner(path, **kwargs):
+        if path == '/api/node/runtime-status':
+            response = requests.Response()
+            response.status_code = 404
+            raise requests.HTTPError(response=response)
+        assert path == '/api/node/source-policy'
+        return {'ok': True, 'active': {'version': '0.1.1289+old', 'mode': 'managed_slot'}}
+
+    monkeypatch.setattr(system, '_get_local_admin', owner)
+    assert system._runtime_release_metadata() == {
+        'runtime_channel': 'stable', 'runtime_version': '0.1.1289', 'development': False}
+
+
+def test_runtime_status_sdk_reads_authority_context_and_never_substitutes_a_target(monkeypatch):
+    from adaos.sdk import system
+    from adaos.services.agent_context import get_ctx, use_ctx
+    owner_ctx = get_ctx()
+    contexts = []
+    required = []
+
+    def read(path, **kwargs):
+        contexts.append(get_ctx())
+        assert path == '/api/node/runtime-status?target_node_id=member%3Aone'
+        return {'ok': True, 'schema': 'adaos.node.runtime_status.v1',
+                'node_id': 'one', 'version': '0.1.1289', 'freshness': 'current'}
+
+    monkeypatch.setattr(system.access, 'require', required.append)
+    monkeypatch.setattr(system, '_get_local_admin', read)
+    with use_ctx(replace(owner_ctx, authority_context=owner_ctx)):
+        assert system.get_runtime_status('member:one')['version'] == '0.1.1289'
+    assert contexts == [owner_ctx]
+    assert required == ['workspace.read']
+    monkeypatch.setattr(system, '_get_local_admin', lambda *a, **kw: {
+        'ok': True, 'schema': 'adaos.node.runtime_status.v1', 'node_id': 'hub', 'version': '0.1.1356'})
+    missing = system.get_runtime_status('member:one')
+    assert missing['freshness'] == 'unavailable' and 'version' not in missing
 
 
 @pytest.mark.parametrize('response', [{'ok':False}, {'ok':True,'active':{}}])
