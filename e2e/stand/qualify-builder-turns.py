@@ -60,6 +60,28 @@ def cases():
     }, {"kind": "explain", "mentions": "STORE-74"}
 
 
+def journey():
+    """Successive observations from one journal and its current review."""
+    paused = {"run_id": "run:prepare-beacon", "status": "paused", "checkpoint": "cp:3",
+              "last_result": "VERIFY-43 waiting for check data"}
+    completed = {"run_id": paused["run_id"], "status": "completed", "last_result": "VERIFY-43 passed"}
+    trial = {**FRAME, "generation": 8, "actions": [],
+             "status": {"phase": "trial", "workflow_state": "awaiting_review"}}
+    yield "paused", "Что остановило проверку Маяка? Пока ничего не меняй.", {"run": paused}, {
+        "kind": "explain", "mentions": "VERIFY-43"}
+    yield "resume", "Тогда продолжи эту проверку с сохранённого места. Публикацию пока не начинай.", {
+        "run": paused}, {"kind": "command", "target_ref": BEACON, "command": "builder.check.resume",
+                         "disposition": "confirmation_required"}
+    yield "trial", "Согласен", {
+        "frame": trial, "run": completed,
+        "reviews": [REVIEW, {**REVIEW, "review_id": "trial:next", "prompt": "Открыть следующую проверку?"}],
+        "reply_to": {"reply_review_id": REVIEW["review_id"], "reply_review_generation": REVIEW["generation"]},
+    }, {"kind": "review", "review_id": REVIEW["review_id"], "disposition": "present_review"}
+    yield "settled", "Чем закончилась эта проверка? Заново не запускай.", {
+        "frame": {**trial, "generation": 9, "status": {"phase": "trial", "workflow_state": "trial_ready"}},
+        "run": completed}, {"kind": "explain", "mentions": "VERIFY-43"}
+
+
 def matches(result, expected):
     acts = result["acts"]
     matching = [r for r in acts if r["act"]["kind"] == expected["kind"]]
@@ -77,18 +99,20 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True, help="Explicit development API model for this qualification process")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--case", action="append", default=[])
+    parser.add_argument("--journey", action="store_true", help="Follow one release check through four journal observations")
     args = parser.parse_args()
     init_ctx()
     os.environ["ADAOS_BUILDER_LLM_MODEL"] = args.model
     results = []
-    for label, utterance, overrides, expected in cases():
+    trace = "builder-turn-qual-" + uuid4().hex
+    for label, utterance, overrides, expected in journey() if args.journey else cases():
         if args.case and label not in args.case:
             continue
         start = time.monotonic()
         try:
             observed = []
             locale = "ru" if any("А" <= char <= "я" for char in utterance) else "en"
-            proposal = interpret_turn(utterance, request_id="builder-turn-qual-" + uuid4().hex,
+            proposal = interpret_turn(utterance, request_id=trace + "." + label,
                                       locale=locale, observe_proposal=observed.append,
                                       **{"frame": FRAME, "projects": PROJECTS, **overrides})
             evidence = {"ok": matches(proposal, expected), "proposal": proposal, "provider_acts": observed[0]["acts"]}

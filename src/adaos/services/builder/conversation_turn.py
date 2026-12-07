@@ -25,6 +25,12 @@ the new title is not an existing target. Questions about creating are informatio
 Read process for phase, last check, run status and checkpoint; read project for delivery route;
 read actions for available commands. For a terminal run report its recorded outcome. For a
 paused run propose its exact available command only when there is a checkpoint.
+When reporting a recorded check, include its check identifier so the user can locate it.
+An instruction to continue the current work requests that command. Deferring a
+different operation does not turn the first one into a plan. The owner will
+report execution separately. Use the conditional or future tense for proposals.
+Keep target_ref as the observed project reference. Run, change and review
+identifiers belong to the process or decision within that project.
 For a short reply inspect reviews. If there is exactly one matching awaiting_input review,
 use a review act to show that specific decision. With multiple current reviews and no bound
 reply, ask which decision the user means. A superseded or absent review needs clarification.
@@ -32,7 +38,10 @@ An offered workflow command by itself is not a pending question. A protected cho
 its trusted confirmation. You cannot execute it. Use one act per user intention and put
 explanations in its message. A request to explain a quoted command is complete once explained.
 Use the user's words for a requested new title;
-otherwise use exact observed references. Use null for absent fields. Explain the next step."""
+otherwise use exact observed references. Use null for absent fields. Explain the next step.
+A clarify act asks a question whose answer is necessary. A status explanation
+can include the next step in the same act. If addressed_review is present,
+use that specific current decision for a reply to it."""
 
 
 def _object(props):
@@ -132,7 +141,16 @@ class TurnTools:
         # Always include the small focus and journal summary. A model asking
         # for reviews alone must not infer that an unrequested check never ran.
         sections = dict.fromkeys(["project", "process", *arguments["sections"]])
-        return {"context_digest": self.digest, **{key: self.view[key] for key in sections}}
+        result = {"context_digest": self.digest, **{key: self.view[key] for key in sections}}
+        if "reviews" in sections:
+            focus = self.view["project"]
+            addressed = [r for r in self.view["reviews"] if r.get("status") == "awaiting_input"
+                         and r.get("review_id") and r.get("generation") is not None
+                         and (r["review_id"], r["generation"]) ==
+                         (focus.get("reply_review_id"), focus.get("reply_review_generation"))]
+            if len(addressed) == 1:
+                result["addressed_review"] = addressed[0]
+        return result
 
 
 def inspect_proposal(text, tools, *, locale=None):
@@ -149,6 +167,14 @@ def inspect_proposal(text, tools, *, locale=None):
         target = act["target_ref"]
         binding = None
         choices = []
+        if target and target not in known:
+            if act["kind"] == "explain" and target in (focus.get("change_ref"), tools.view["process"].get("run_id")):
+                target = focus.get("project_ref")
+            elif act["kind"] == "review" and target == act["review_id"]:
+                owners = [r.get("project_ref") for r in reviews if r.get("review_id") == target]
+                if len(owners) == 1 and owners[0] in known:
+                    target = owners[0]
+            act = {**act, "target_ref": target}
         if (target and target not in known) or any(ref not in known for ref in act["reference_refs"]):
             disposition = "clarification_required"
         elif act["kind"] == "command":
@@ -199,8 +225,19 @@ def inspect_proposal(text, tools, *, locale=None):
                 choices = [_fields(r, ("review_id", "generation", "prompt")) for r in reviews]
             act = {**act, "kind": "clarify", "command": None, "target_ref": None, "review_id": None,
                    "reference_refs": [], "new_title": None}
+        draft = None
+        if disposition == "planning_proposal" and act["kind"] in {"plan", "create", "select"}:
+            # Keep authored content under an explicit proposal. Execution status
+            # comes from an owner receipt, even if a model uses the past tense.
+            draft = {"text": act["message"]}
+            message = {"plan": "draft_plan", "create": "draft_project", "select": "draft_selection"}[act["kind"]]
+        elif disposition == "workflow_proposal":
+            message = "draft_action"
         if message:
             act = {**act, "message": builder_turn_decision(message, locale)}
         result.append({"act": act, "disposition": disposition, "binding": binding,
+                       **({"proposal": draft} if draft else {}),
                        **({"choices": choices} if choices else {})})
-    return {"context_digest": tools.digest, "acts": result, "effects": []}
+    journal = _fields(tools.view["process"], ("run_id", "status", "last_result", "checkpoint"))
+    return {"context_digest": tools.digest, "acts": result, "effects": [],
+            **({"observed_run": journal} if journal else {})}

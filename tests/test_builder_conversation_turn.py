@@ -64,6 +64,21 @@ def test_identically_named_commands_cannot_select_an_arbitrary_operation():
     assert result["act"]["message"] == "Read the current process status and available actions."
 
 
+def test_current_work_and_an_addressed_review_keep_their_own_references():
+    current = {"review_id": "trial:a", "project_ref": "project:p", "generation": 2, "status": "awaiting_input"}
+    run = {"run_id": "run:p", "status": "paused", "checkpoint": "cp:7", "last_result": "CHECK-20"}
+    tools = TurnTools(turn_view(FRAME, run=run, reviews=[current, {**current, "review_id": "trial:b"}],
+                                reply_to={"reply_review_id": "trial:a", "reply_review_generation": 2}))
+    assert tools.execute(READ["name"], {"sections": ["reviews"]})["addressed_review"] == current
+    result = inspect_proposal(act("explain", target_ref="run:p"), tools)
+    assert result["observed_run"] == run and result["acts"][0]["act"]["target_ref"] == "project:p"
+    review, = inspect_proposal(act("review", target_ref="trial:a", review_id="trial:a"), tools)["acts"]
+    assert review["disposition"] == "present_review" and review["binding"]["generation"] == 2
+    plan, = inspect_proposal(act("plan", message="I started the work."), tools)["acts"]
+    assert plan["act"]["message"] == "The proposed plan is ready to review."
+    assert plan["proposal"] == {"text": "I started the work."} and plan["binding"] is None
+
+
 def test_model_cannot_pick_between_two_owner_matches():
     rows = [{"project_ref": "project:p", "name": "Beacon East"}, {"project_ref": "project:q", "name": "Beacon West"}]
     selection = act("select")

@@ -72,6 +72,10 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "draft_plan": {"en": "The proposed plan is ready to review.", "ru": "Предложенный план готов к просмотру."},
+    "draft_project": {"en": "Review the proposed project.", "ru": "Проверьте предложение о создании проекта."},
+    "draft_selection": {"en": "Review the project selection.", "ru": "Проверьте выбор проекта."},
+    "draft_action": {"en": "The action is ready to submit.", "ru": "Действие подготовлено к отправке."},
     "choose_review": {"en": "Choose the question you are answering.", "ru": "Выберите вопрос, на который отвечаете."},
     "no_review": {"en": "There is no current decision for this reply. Open the project status.",
                   "ru": "Для этого ответа нет текущего решения. Откройте состояние проекта."},
