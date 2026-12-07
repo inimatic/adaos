@@ -4088,6 +4088,10 @@ def test_bounded_repair_prompt_requires_targeted_reads(
     assert "Never use `rg -A`, `rg -B`, or `rg -C`" in prompt
     assert "at most 400 source lines before the first edit" in prompt
     assert "trusted worker reruns" in prompt
+    if repair_profile == "project_batch":
+        assert "Implement all approved package issues through their normal entry points" in prompt
+        assert "pending independent checks" in prompt
+        assert "Implement only the scoped resource/data change" not in prompt
     webui_rule = next(item for item in packet["prompt_rule_capsules"]
                       if item["id"] == "adaos.skill.webui_tool_contract.v2")
     # Bounded prompts keep an accent and an exact digest-bound rule reference;

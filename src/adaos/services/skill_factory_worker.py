@@ -12558,6 +12558,13 @@ placeholder files or invented enum values. Exact repair feedback field mask:
 5. Inspect the scoped diff and run only the named focused hermetic check. The trusted worker reruns package validation and records authoritative evidence.
 6. Do not edit manifest version/updated_at, publish, activate, or access external services.
 7. Stop immediately after the requested diff and focused check succeed."""
+        elif is_dev_ticket_repair and repair_profile == "project_batch":
+            required_result = """1. This is source work inside an existing AdaOS project, not Codex skill authoring. Do not load generic skill-creator instructions.
+2. Read the ordered issues and acceptance checks once. Use the qualified source slices first. For each missing edit or verification point use `rg -n --max-count 12` on an exact symbol in an admitted file; read at most {command_output_lines} lines and {command_output_bytes} bytes per result, and at most {discovery_lines} source lines before the first edit. Never use `rg -A`, `rg -B`, or `rg -C` across a manifest. Continue bounded inspection where another acceptance path needs it.
+3. Implement all approved package issues through their normal entry points. Follow each requested behavior across its caller, receiver and durable outcome in the authorized source. Reuse existing operations and public SDK contracts. Preserve working behavior and the accepted UI.
+4. Add and run focused hermetic regressions for each changed behavior. A passing test for one entry point leaves the other approved issues open. Keep working inside the admitted scope until every source-owned acceptance point has an implementation and a check.
+5. The trusted worker reruns package validation. Browser delivery, provider enrollment, installation and Trial decisions belong to their independent owners. Report these as pending independent checks. Their absence in the source workspace alone does not block a candidate ready for validation.
+6. Report the evidence per issue and the exact missing contract or user decision for any actual blocker. Keep the current manifest versions and leave publication to the trusted release workflow."""
         elif bounded_repair:
             if bool(repair_coverage.get("complete")):
                 required_result = """1. This is source work inside an existing AdaOS skill, not Codex skill authoring. Do not load generic skill-creator instructions.
