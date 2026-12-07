@@ -509,6 +509,12 @@ def _write_compact_json(path: Path, payload: Any) -> None:
 
 
 _IMPLEMENTATION_SDK_SYMBOLS = {
+    "adaos.sdk.ai.status",
+    "adaos.sdk.ai.connect",
+    "adaos.sdk.ai.cancel_sign_in",
+    "adaos.sdk.ai.verify",
+    "adaos.sdk.ai.disconnect",
+    "adaos.sdk.ai.adopt_context_chat_connection",
     "adaos.sdk.builder.automation.get_state",
     "adaos.sdk.builder.automation.get_diagnostics",
     "adaos.sdk.builder.prototype.history",
@@ -649,6 +655,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
 
     from adaos.sdk.core.exporter import export as sdk_export
     from adaos.sdk.applications import operation_activity_contract
+    from adaos.services.ai.contracts import connection_status_contract
     from adaos.services.applications.data_lifecycle import automation_data_contract
     from adaos.services.skill.data_route_contract import automation_stream_contract
     from adaos.services.conversational_communication_contract import automation_contract
@@ -789,6 +796,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
             ),
         },
         "response_contracts": {
+            "personal_ai_connection": connection_status_contract(),
             "development_preview_data": {
                 "methods": (
                     "adaos.sdk.data.preview_binding.preview_data_binding "
