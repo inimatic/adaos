@@ -2167,7 +2167,8 @@ def accept_response(
     return _validate(INTERACTION_SCHEMA, stored)
 
 
-def complete_domain_review(interaction_id: str, *, owner: str, record_id: str, verdict: str) -> dict[str, Any]:
+def complete_domain_review(interaction_id: str, *, owner: str, record_id: str, verdict: str,
+                           retired_reason: str | None = None) -> dict[str, Any]:
     """Mirror an already committed domain verdict without dispatching the effect again."""
     interaction = conversation_store.get_interaction(interaction_id)
     if not interaction or interaction["owner"] != owner or (interaction.get("metadata") or {}).get("decision_authority") != {
@@ -2176,12 +2177,16 @@ def complete_domain_review(interaction_id: str, *, owner: str, record_id: str, v
         raise ConversationInteractionError("domain verdict does not belong to this review")
     if interaction["status"] == "completed" and interaction["metadata"].get("domain_verdict") == verdict:
         return interaction
-    if interaction["status"] not in _PENDING_STATUSES:
+    metadata = interaction["metadata"]
+    retired = (interaction["status"] == "superseded" and retired_reason
+               and metadata.get("last_transition_reason") == retired_reason and not metadata.get("superseded_by"))
+    if interaction["status"] not in _PENDING_STATUSES and not retired:
         raise ConversationInteractionError("review no longer awaits a domain verdict")
     now = _now()
     updated = _validate(INTERACTION_SCHEMA, {**interaction, "generation": interaction["generation"] + 1,
         "status": "completed", "updated_at": now, "completed_at": now,
-        "metadata": {**interaction["metadata"], "domain_verdict": verdict}})
+        "metadata": {**metadata, "domain_verdict": verdict, "last_transition": "complete",
+                     "last_transition_reason": "domain_verdict_recorded"}})
     stored = conversation_store.save_interaction(updated, expected_generation=interaction["generation"])
     if not stored:
         raise ConversationInteractionError("durable conversation store is unavailable")

@@ -12,8 +12,8 @@ from adaos.services.pending_action_projection import project_pending_action_from
 from adaos.services.trial_permission_actions import owner_ref
 
 
-@pytest.mark.parametrize("verdict", ["revise", "accept_result"])
-def test_review_survives_skill_scenario_projection_restart_and_external_verdict(tmp_path, monkeypatch, verdict):
+@pytest.mark.parametrize(("verdict", "retired"), [("revise", True), ("accept_result", False), ("accept_result", True)])
+def test_review_survives_skill_scenario_projection_restart_and_external_verdict(tmp_path, monkeypatch, verdict, retired):
     ctx = get_ctx()
     principal = owner_ref(ctx)
     dest = {"scenario_id": "player", "webspace_id": "desk", "zone": "lo", "subnet_id": trial_review_actions.current_subnet_id(ctx)}
@@ -66,6 +66,9 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
     assert service.trial_review(nid) and restarted.reconcile_trial_reviews(ctx) == first
     activation["candidate_ref"] = {**ref, "release_digest": "sha256:" + "c"*64}
     assert service.trial_review(nid) is None
+    if retired:
+        assert restarted.reconcile_trial_reviews(ctx) == []
+        assert conversation_store.get_interaction(identity)["status"] == "superseded"
     activation["candidate_ref"] = deepcopy(ref)
     if verdict == "accept_result":
         from adaos.services.builder.automation import BuilderAutomationService
@@ -80,6 +83,11 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
             assert command == dict(object_type="skill", object_id="player_agent", decision="accept_result",
                                    actor=principal, expected_candidate_id=ref["candidate_id"],
                                    expected_candidate_digest=ref["package_digest"])
+            if not retired:
+                activation["status"] = "inactive"
+                assert restarted.reconcile_trial_reviews(ctx) == []
+                assert conversation_store.get_interaction(identity)["status"] == "awaiting_input"
+                activation["status"] = "active"
             trial.update(status="reviewed", decision="accept_result")
             write_skill()
             raise RuntimeError("response lost after persisting review")
@@ -90,7 +98,11 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
         assert receipt["status"] == "reviewed" and not receipt["workspace_committed"]
         assert restarted.accept_review(nid, **args) == receipt and len(calls) == 1
         assert restarted.reconcile_trial_reviews(ctx) == []
-        assert conversation_store.get_interaction(identity)["metadata"]["domain_verdict"] == "accept_result"
+        resolved = conversation_store.get_interaction(identity)
+        assert resolved["status"] == "completed" and resolved["metadata"]["domain_verdict"] == "accept_result"
+        assert restarted.reconcile_trial_reviews(ctx) == []
+        assert conversation_store.get_interaction(identity)["generation"] == resolved["generation"]
+        assert conversation_store.list_interaction_responses(identity) == []
         assert restarted.trial_review(nid) is None
         return
     trial.update(status="rejected", decision="revise")
