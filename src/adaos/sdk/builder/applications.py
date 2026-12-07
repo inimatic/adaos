@@ -94,7 +94,8 @@ def get_conversation_context(application_id: str, locale: str = "en") -> dict[st
     if kind not in {"skill", "scenario"} or not identity:
         raise ValueError("Unsupported primary Builder component")
     frame = workflow.get_interaction_frame(kind, identity, locale=locale)
-    tools = TurnTools(turn_view(frame))
+    current_project = {"project_ref": primary[0], "name": app.display["title"]}
+    tools = TurnTools(turn_view(frame, projects=[current_project]))
     return {"application_id": app.application_id, "project_id": app.legacy_project_id,
             "context_digest": tools.digest, "view": tools.view}
 
