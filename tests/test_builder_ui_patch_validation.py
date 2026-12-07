@@ -54,6 +54,24 @@ def test_unsupported_tool_keyword_is_reported_before_any_call():
     assert 'unsupported_argument' in result['findings'][0]['message']
 
 
+def test_toolbar_diagnostic_identifies_invalid_button_and_preserves_lazy_menu():
+    source = document()
+    buttons = source['ui']['application']['desktop']['pageSchema']['widgets'][0]['inputs']['buttons']
+    buttons.append({
+        'id': 'processes', 'label': 'Processes',
+        'optionsDataSource': {'kind': 'skill', 'name': 'builder.list_processes'},
+        'loadOptionsOnOpen': True, 'emptyOptionsLabel': 'No processes',
+        'emptyOptionsLabel_i18n': 'builder.processes.empty',
+    })
+    op = {**operation('warning'), 'property_path': ['kind']}
+    result = validate_patch(source, [op], expected_digest=digest(source), write_refs=[op['target_ref']])
+    finding, = (row for row in result['findings'] if row['code'] == 'webui.schema.invalid')
+    assert finding['path'][-3:] == ['buttons', 0, 'kind']
+    assert 'warning' in finding['message'] and 'processes' not in finding['message']
+    valid = validate_patch(source, [operation()], expected_digest=digest(source), write_refs=[op['target_ref']])
+    assert valid['ok'], valid['findings']
+
+
 def list_document():
     source=document()
     source['ui']['application']['desktop']['pageSchema']['widgets']=[

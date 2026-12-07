@@ -6089,7 +6089,18 @@ def _candidate_check_report(events: str, *, attempt: int) -> dict[str, Any]:
     }
 
 
-def _deterministic_repair_prompt(prompt: str, errors: list[str]) -> str:
+def _deterministic_repair_prompt(
+    prompt: str, errors: list[str], exact_changed_paths: Sequence[str] = (),
+) -> str:
+    scope = ""
+    if exact_changed_paths:
+        scope = (
+            "The reviewed repair authorizes edits to these exact files:\n"
+            + "\n".join(f"- {path}" for path in exact_changed_paths)
+            + "\nIf a reported failure requires another file, preserve the current candidate and return "
+            "needs_input with that file, the failing check and the required plan amendment. "
+            "Package directories and the changed-file count cannot authorize additional files.\n\n"
+        )
     return (
         "# Deterministic validation repair\n\n"
         "Current phase: repair the reported failures in the existing isolated candidate, not repeat initial implementation. "
@@ -6104,6 +6115,7 @@ def _deterministic_repair_prompt(prompt: str, errors: list[str]) -> str:
         "fixtures without removing behavioral coverage; clarify unresolved intent. Skill tests run in that skill package alone, "
         "without sibling scenarios. Cross-component UI tests belong under the scenario's tests. Preserve ordered command steps "
         "in tests; a dictionary keyed by a shared command ID loses steps.\n\n"
+        + scope
         + "\n".join(f"- {item}" for item in errors[:40])
         + "\n\n# Admitted task reference\n\n"
         + prompt
@@ -8263,7 +8275,9 @@ class LocalSkillFactoryWorker:
             raise ValueError("preserved repair budget is exhausted")
 
         prompt = (input_dir / "task.md").read_text(encoding="utf-8")
-        repair_prompt = _deterministic_repair_prompt(prompt, errors)
+        repair_prompt = _deterministic_repair_prompt(
+            prompt, errors, (assignment.get("constraints") or {}).get("exact_changed_paths") or (),
+        )
         attempt = len(previous_repairs) + 1
         result = self._execute_codex(
             task_id=task_id, assignment=assignment,
@@ -8791,7 +8805,7 @@ class LocalSkillFactoryWorker:
                     stage="model_repair",
                 )
                 repair_prompt = _deterministic_repair_prompt(
-                    prompt, test_report["errors"]
+                    prompt, test_report["errors"], (assignment.get("constraints") or {}).get("exact_changed_paths") or (),
                 )
                 repair_root_mcp = root_mcp
                 if root_mcp_evidence:
@@ -14548,6 +14562,7 @@ Summarize behavior and checks. The worker records results, provenance and commit
         if webui_schema_path.exists():
             try:
                 from jsonschema import Draft202012Validator
+                from jsonschema.exceptions import best_match
                 from adaos.services.ui_capabilities import validate_webui_capabilities
 
                 validator = Draft202012Validator(_read_json(webui_schema_path))
@@ -14559,7 +14574,8 @@ Summarize behavior and checks. The worker records results, provenance and commit
                         validator.iter_errors(payload), key=lambda item: list(item.path)
                     )
                     if validation_errors:
-                        for item in validation_errors[:20]:
+                        for error in validation_errors[:20]:
+                            item = best_match([error])
                             pointer = (
                                 "/".join(str(part) for part in item.absolute_path)
                                 or "<root>"
