@@ -650,18 +650,38 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, **_text_subprocess_kwargs())
 
 
-def _configure_windows_task_reliability(task_name: str) -> dict[str, object]:
-    """Keep the managed runtime alive across battery and process failures."""
-    task_name_literal = "'" + str(task_name).replace("'", "''") + "'"
+def _register_windows_task(
+    task_name: str, *, wrapper: Path, working_directory: Path, force: bool,
+) -> dict[str, object]:
+    """Register one interactive, least-privilege task with its reliability policy.
+
+    The Task Scheduler registration API supports a current-user logon task
+    without requiring the administrator-only schtasks /Create path.
+    """
+    def quote(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    task_name_literal = quote(str(task_name))
+    action_arguments = quote(f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"')
+    directory_literal = quote(str(working_directory))
+    replace = " -Force" if force else ""
     script = (
         "$ErrorActionPreference = 'Stop'; "
+        "$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+        "$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
+        f"-Argument {action_arguments} -WorkingDirectory {directory_literal}; "
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; "
+        "$principal = New-ScheduledTaskPrincipal -UserId $user "
+        "-LogonType Interactive -RunLevel Limited; "
         "$settings = New-ScheduledTaskSettingsSet "
         "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd "
         "-StartWhenAvailable "
+        "-MultipleInstances IgnoreNew "
         "-ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 "
         "-RestartInterval (New-TimeSpan -Minutes 1); "
-        f"Set-ScheduledTask -TaskName {task_name_literal} -Settings $settings | Out-Null; "
-        f"Enable-ScheduledTask -TaskName {task_name_literal} | Out-Null"
+        f"Register-ScheduledTask -TaskName {task_name_literal} -TaskPath '\\' "
+        "-Action $action -Trigger $trigger -Principal $principal -Settings $settings "
+        f"-Description 'AdaOS Supervisor for the current user'{replace} | Out-Null"
     )
     proc = _run(
         [
@@ -677,7 +697,7 @@ def _configure_windows_task_reliability(task_name: str) -> dict[str, object]:
             (
                 proc.stderr
                 or proc.stdout
-                or "failed to configure scheduled task reliability settings"
+                or "failed to register the current-user AdaOS scheduled task"
             ).strip()
         )
     return {
@@ -688,6 +708,9 @@ def _configure_windows_task_reliability(task_name: str) -> dict[str, object]:
         "execution_time_limit": "PT0S",
         "restart_count": 999,
         "restart_interval": "PT1M",
+        "logon_type": "interactive_current_user",
+        "run_level": "limited",
+        "multiple_instances": "IgnoreNew",
         "enabled": True,
     }
 
@@ -1994,15 +2017,11 @@ def enable(
         wrapper = _windows_wrapper_path(base_dir)
         _write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
         name = _windows_task_name()
-        task_cmd = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"'
-        args = ["schtasks", "/Create"]
-        if force:
-            args.append("/F")
-        args += ["/TN", name, "/TR", task_cmd, "/SC", "ONLOGON"]
-        proc = _run(args)
-        if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout or "failed to create scheduled task").strip())
-        reliability = _configure_windows_task_reliability(name)
+        reliability = _register_windows_task(
+            name, wrapper=wrapper,
+            working_directory=Path(spec.env.get("ADAOS_ROOT_REPO_ROOT") or wrapper.parent),
+            force=force,
+        )
         return {
             "ok": True,
             "platform": "windows",

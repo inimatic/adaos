@@ -167,7 +167,6 @@ def test_checkout_autostart_has_no_slot_bootstrap_or_fallback(monkeypatch, tmp_p
     monkeypatch.setattr(CheckoutRuntimeSource, "resolve", classmethod(lambda cls, *args: source))
     preflights = []
     monkeypatch.setattr(CheckoutRuntimeSource, "preflight", lambda self, *, base_dir: preflights.append(base_dir))
-    monkeypatch.setattr(autostart, "_configure_windows_task_reliability", lambda name: {})
     calls = []
     monkeypatch.setattr(autostart, "_run", lambda argv: calls.append(argv) or SimpleNamespace(returncode=0))
     result = autostart.enable(ctx, spec)
@@ -175,7 +174,7 @@ def test_checkout_autostart_has_no_slot_bootstrap_or_fallback(monkeypatch, tmp_p
     text = wrapper.read_text()
     assert "--checkout" in text and "Set-Location -LiteralPath" in text and "while ($true)" in text
     assert preflights == [(tmp_path / "node").resolve()]
-    assert len(calls) == 1 and "/Create" in calls[0]
+    assert len(calls) == 1 and "Register-ScheduledTask" in calls[0][-1]
 
     # Root/control refresh is not permission to replace the selected source.
     monkeypatch.setattr(autostart, "status", lambda _ctx: {"enabled": True, "wrapper": str(wrapper)})
@@ -285,7 +284,6 @@ def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -
     monkeypatch.setattr(autostart, "_is_windows", lambda: True)
     monkeypatch.setattr(autostart, "_is_linux", lambda: False)
     monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: None)
-    monkeypatch.setattr(autostart, "_configure_windows_task_reliability", lambda name: {})
     monkeypatch.setattr(autostart, "_run", lambda cmd: calls.append(cmd) or SimpleNamespace(returncode=0))
     ctx = _FakeCtx(tmp_path)
 
@@ -294,14 +292,15 @@ def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -
     wrapper = tmp_path / "runtime" / "autostart" / "adaos-autostart.ps1"
     assert wrapper.is_file()
     assert result["wrapper"] == str(wrapper)
-    assert f'-File "{wrapper}"' in calls[0][calls[0].index("/TR") + 1]
+    assert f'-File "{wrapper}"' in calls[0][-1]
+    assert "Register-ScheduledTask" in calls[0][-1]
     assert not (tmp_path / "bin").exists()
     process = _FakeProc(100, cmdline=["powershell.exe", "-File", str(wrapper)])
     legacy_wrapper = tmp_path / "bin" / "adaos-autostart.ps1"
     assert autostart._autostart_process_match_reason(process, base_dir=tmp_path, wrapper=legacy_wrapper) == "wrapper"
 
 
-def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeypatch) -> None:
+def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp_path) -> None:
     import adaos.services.autostart as autostart
 
     captured: dict[str, list[str]] = {}
@@ -312,7 +311,8 @@ def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeyp
 
     monkeypatch.setattr(autostart, "_run", _run)
 
-    result = autostart._configure_windows_task_reliability("AdaOS")
+    wrapper = tmp_path / "AdaOS supervisor.ps1"
+    result = autostart._register_windows_task("AdaOS", wrapper=wrapper, working_directory=tmp_path, force=True)
 
     argv = captured["argv"]
     assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
@@ -322,11 +322,68 @@ def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeyp
     assert "-DontStopOnIdleEnd" in argv[4]
     assert "-ExecutionTimeLimit ([TimeSpan]::Zero)" in argv[4]
     assert "-RestartCount 999" in argv[4]
-    assert "Set-ScheduledTask -TaskName 'AdaOS'" in argv[4]
-    assert "Enable-ScheduledTask -TaskName 'AdaOS'" in argv[4]
+    assert "[Security.Principal.WindowsIdentity]::GetCurrent().Name" in argv[4]
+    assert "-AtLogOn -User $user" in argv[4]
+    assert "-LogonType Interactive -RunLevel Limited" in argv[4]
+    assert "-MultipleInstances IgnoreNew" in argv[4]
+    assert "Register-ScheduledTask -TaskName 'AdaOS'" in argv[4]
+    assert "-Force" in argv[4]
+    assert "Set-ScheduledTask" not in argv[4]
+    assert f'-File "{wrapper}"' in argv[4]
     assert result["execution_time_limit"] == "PT0S"
     assert result["restart_count"] == 999
+    assert result["run_level"] == "limited"
+    assert result["multiple_instances"] == "IgnoreNew"
     assert result["enabled"] is True
+
+    autostart._register_windows_task("AdaOS", wrapper=wrapper, working_directory=tmp_path, force=False)
+    assert "-Force" not in captured["argv"][4]
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART") != "1",
+                    reason="opt-in real current-user Task Scheduler registration")
+def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
+    import json
+    import subprocess
+    import uuid
+    from adaos.services import autostart
+
+    name = "AdaOS-RC1-Registration-Fixture-" + uuid.uuid4().hex[:12]
+    wrapper = tmp_path / "supervisor's fixture.ps1"
+    wrapper.write_text("exit 0\n", encoding="utf-8")
+
+    def powershell(command):
+        return subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+
+    try:
+        before = powershell(f"(Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue).TaskName")
+        assert not before.stdout.strip()
+        autostart._register_windows_task(name, wrapper=wrapper, working_directory=tmp_path, force=False)
+        autostart._register_windows_task(name, wrapper=wrapper, working_directory=tmp_path, force=True)
+        probe = powershell(
+            f"$t=Get-ScheduledTask -TaskName '{name}' -ErrorAction Stop; "
+            "[pscustomobject]@{state=$t.State.ToString();logon=$t.Principal.LogonType.ToString();"
+            "run_level=$t.Principal.RunLevel.ToString();arguments=$t.Actions[0].Arguments;"
+            "working_directory=$t.Actions[0].WorkingDirectory;execution_limit=$t.Settings.ExecutionTimeLimit;"
+            "restart_count=$t.Settings.RestartCount;multiple_instances=$t.Settings.MultipleInstances.ToString()}"
+            "|ConvertTo-Json -Compress"
+        )
+        assert probe.returncode == 0, probe.stderr
+        observed = json.loads(probe.stdout)
+        assert observed["state"] == "Ready" and observed["logon"] == "Interactive"
+        assert observed["run_level"] == "Limited" and observed["execution_limit"] == "PT0S"
+        assert observed["restart_count"] == 999 and observed["multiple_instances"] == "IgnoreNew"
+        assert f'-File "{wrapper}"' in observed["arguments"]
+        assert Path(observed["working_directory"]).resolve() == tmp_path.resolve()
+        removed = subprocess.run(["schtasks.exe", "/Delete", "/F", "/TN", name],
+                                 capture_output=True, timeout=30)
+        assert removed.returncode == 0, "The current-user task must also support normal disable"
+    finally:
+        powershell(f"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) "
+                   f"{{ Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false }}")
 
 
 def test_windows_status_distinguishes_running_task_from_enabled_state(monkeypatch, tmp_path: Path) -> None:
