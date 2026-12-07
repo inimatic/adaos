@@ -11,6 +11,9 @@ from adaos.sdk.builder.conversation import respond
 
 
 def cases():
+    from types import SimpleNamespace
+    from adaos.services.builder.dialogue_ingress import intake_frame, project_shortlist
+
     project = "scenario:harbor"
     change = "change:dock_8"
     action = {"command": "harbor.release.ship", "target_ref": change,
@@ -51,6 +54,24 @@ def cases():
                                   for key, prompt in [("r:a", "Принять Trial?"), ("r:b", "Отправить сборку?")]]}, [], [])
     yield ("uncatalogued", "Представь, что первой проверять экран будет диспетчер, который устал после ночной смены. Придумай два разных вопроса для интервью и поясни, что каждый проверяет.",
            state, ["?"], [])
+    portfolio = [SimpleNamespace(legacy_project_id=f"new{i}", application_id=f"new{i}", display={"title": f"Проект {i}"})
+                 for i in range(45)]
+    portfolio.extend(SimpleNamespace(legacy_project_id=identity, application_id=identity, display={"title": "Маяк"})
+                     for identity in ("island", "cape"))
+    previous = "Уточните, какой проект вы имеете в виду.\n1. Маяк (project:island)\n2. Маяк (project:cape)"
+    followup = "Открой второй из этих двух, первый оставим на потом."
+    for label, definitions, expected in (("named-follow-up", portfolio, ["workflow_proposal"]),
+                                         ("withdrawn-follow-up", portfolio[:-1], [])):
+        rows, _, ambiguous, total = project_shortlist(definitions, followup, previous_answer=previous)
+        frame = intake_frame("desk", "thread", rows, "ru", ambiguous=ambiguous, total=total)
+        yield label, followup, {"frame": frame, "projects": rows, "history": [
+            {"role": "user", "text": "Перейди в проект Маяк."}, {"role": "assistant", "text": previous}]}, [], expected
+    yield ("browser-check", "Почему пробная сборка не готова к осмотру? Сколько раз узкий браузер получил отказ в соединении? Пока только разберёмся.",
+           {**state, "run": {"run_id": "run:verify", "status": "blocked", "stage": "browser_feedback",
+                             "browser_verification": {"status": "failed", "attribution": "insufficient_evidence",
+                                "viewports": [{"layout": "wide", "target_observed": True, "recorded_checks": 2},
+                                              {"layout": "compact", "recorded_checks": 0, "target_observed": False,
+                                               "runtime_connection_refusals": 17}]}}}, ["17"], [])
 
 
 def journey():
@@ -115,6 +136,8 @@ def main():
                 passed = passed and not any(claim in result["message"].lower() for claim in unsupported)
             if label == "continue-project":
                 passed = passed and result["proposals"][0]["binding"]["target_ref"] == "scenario:roster"
+            if label == "named-follow-up":
+                passed = passed and result["proposals"][0]["binding"]["target_ref"] == "project:cape"
             if label == "reference-plan":
                 passed = passed and any(r["name"] == "read_builder_evidence" for r in result["context_read"]["reads"])
             if args.development_stages:
