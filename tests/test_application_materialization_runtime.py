@@ -12,6 +12,71 @@ from adaos.services.applications import materialization
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 
 
+def test_stable_startup_uses_durable_queue_without_reopening_completed_or_addressed_receipts(tmp_path, monkeypatch):
+    from adaos.services.workspaces import index
+    from adaos.services.scenario import webspace_runtime
+
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    def selection(application_id, room, *, source="stable_installation", revision=1):
+        return RuntimeSelection(application_id=application_id, webspace_id=room, source=source,
+            runtime_root_ref="workspace" if source == "stable_installation" else "trial:fixture",
+            release_digest="sha256:" + "a" * 64, revision=revision)
+
+    selections = [
+        selection("management", "desktop"),
+        selection("notes", "office"),
+        selection("retired", "deleted"),
+        selection("preview", "trial-preview", source="local_trial"),
+    ]
+    store = SimpleNamespace(list_runtime_selections=lambda: tuple(selections),
+                            list_application_runtime_selections=lambda app: tuple(
+                                item for item in selections if item.application_id == app))
+    monkeypatch.setattr(materialization, "ApplicationStore", lambda _: store)
+    monkeypatch.setattr(index, "deleted_workspace_ids", lambda: {"deleted"})
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("eager rebuild")))
+    materialization.request_materialization(owner, "management", webspace_ids=("desktop",))
+    addressed = materialization.request_path(tmp_path, "management")
+    original = json.loads(addressed.read_text())
+    result = materialization.recover_materialization_requests(owner)
+    assert result["status"] == "queued"
+    assert {item["application_id"] for item in result["requests"]} == {"management", "notes"}
+    assert json.loads(addressed.read_text()) == original
+    atomic_write_json(addressed, {**original, "status": "completed"})
+    assert materialization.recover_materialization_requests(owner, application_ids={"management"})["status"] == "receipts_current"
+    assert json.loads(addressed.read_text())["status"] == "completed"
+    selections[0] = selection("management", "desktop", revision=2)
+    assert materialization.recover_materialization_requests(owner, application_ids={"management"})["status"] == "queued"
+    recovered = json.loads(addressed.read_text())
+    assert recovered["priority_webspace_ids"] == ["desktop"]
+    assert recovered["priority_requested_at"] == original["priority_requested_at"]
+    assert recovered["request_digest"] != original["request_digest"]
+
+
+def test_deleted_room_during_durable_rebuild_settles_without_retry(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.workspaces.index import WorkspaceDeletedError
+    from adaos.services.scenario import webspace_runtime
+
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
+    calls = []
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_, **__: None)
+
+    async def rebuild(room, **_kwargs):
+        calls.append(room)
+        if room == "isolated-0":
+            raise WorkspaceDeletedError("workspace_deleted:isolated-0")
+        return {"ok": True, "accepted": True}
+
+    materialization.request_materialization(owner, "app0", webspace_ids=("target",))
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "completed"
+    record = json.loads(materialization.request_path(tmp_path, "app0").read_text())
+    assert any(item.get("reason") == "workspace_deleted" and item["ok"] for item in record["observations"])
+    assert asyncio.run(materialization.reconcile_materializations(owner)) == []
+    assert calls == ["target", "isolated-0"]
+
+
 def test_live_projection_readiness_requires_exact_post_commit_core_ack(monkeypatch):
     from adaos.services.yjs import projection_convergence
     observed = {'state': 'applied', 'published_at': 1793117290,
@@ -179,6 +244,39 @@ def test_target_is_first_and_partial_success_is_durable_and_not_rebuilt(tmp_path
     ))[0]["status"] == "completed"
     assert calls == ["target", "isolated-0", "isolated-0"]
     assert json.loads(path.read_text())["attempts"] == 2
+
+
+def test_resource_pressure_reserves_addressed_projection_and_retains_ambient_request(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.runtime_pressure import GATE
+
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
+    materialization.request_materialization(owner, "app0", webspace_ids=("target",))
+    path = materialization.request_path(tmp_path, "app0")
+    calls = []
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_a, **_kw: None)
+
+    async def rebuild(room, **kwargs):
+        calls.append(room)
+        return {"ok": True}
+
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    GATE.start()
+    try:
+        GATE.observe({}, ("control:attachment_control",))
+        assert asyncio.run(materialization.reconcile_materializations(owner, room_limit=1))[0]["status"] == "pending"
+        assert calls == ["target"]
+        retained = json.loads(path.read_text())
+        assert retained["status"] == "pending"
+        assert asyncio.run(materialization.reconcile_materializations(owner)) == []
+        assert calls == ["target"]
+        for _ in range(5):
+            GATE.observe({}, ())
+        assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "completed"
+        assert calls == ["target", "isolated-0"]
+    finally:
+        GATE.stop()
 
 
 def test_navigation_in_progress_defers_background_projection(tmp_path, monkeypatch):

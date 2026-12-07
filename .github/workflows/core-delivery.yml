@@ -25,7 +25,8 @@ jobs:
         script: |
           const run = context.payload.workflow_run;
           const required = ['Fast SDK checks (Ubuntu)', 'Skills tests (Ubuntu)',
-            'Builder context, delivery and usability contracts', 'Retain full source and environment qualification'];
+            'Builder context, delivery and usability contracts', 'Integrated realtime continuity (Go)',
+            'Retain full source and environment qualification'];
           let missing = required;
           for (let attempt = 0; attempt < 20; attempt++) {
             const {data: ref} = await github.rest.git.getRef({...context.repo, ref: 'heads/' + run.head_branch});

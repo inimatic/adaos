@@ -62,8 +62,8 @@ def say(
     tts.say(text)
 
 
-@app.command("start", help=_("cli.native.start.help"))
-def start(
+@app.command("listen", help=_("cli.native.start.help"))
+def listen(
     lang: str = typer.Option("en", "--lang", help=_("cli.native.lang_help")),
     samplerate: int = typer.Option(16000, "--samplerate", help=_("cli.native.samplerate_help")),
     device: Optional[str] = typer.Option(None, "--device", help=_("cli.native.device_help")),

@@ -92,6 +92,7 @@ def test_linux_handoff_unit_migration_adds_process_kill_mode(monkeypatch, tmp_pa
 
 
 def test_default_spec_exports_shared_dotenv(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("ADAOS_SHARED_DOTENV_PATH", raising=False)
     repo_root = tmp_path / "repo"
     package_dir = repo_root / "src" / "adaos"
     package_dir.mkdir(parents=True)

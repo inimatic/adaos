@@ -167,3 +167,32 @@ def test_browser_control_pending_capacity_tracks_native_completion_and_cancellat
         asyncio.run(_run())
     finally:
         runtime_executor._reset_runtime_default_executor_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_busy_admitted_and_attachment_lanes_cannot_starve_revocation_or_system(monkeypatch):
+    monkeypatch.setenv("ADAOS_RUNTIME_BROWSER_CONTROL_WORKERS", "2")
+    monkeypatch.setenv("ADAOS_RUNTIME_ATTACHMENT_CONTROL_WORKERS", "2")
+    runtime_executor._reset_runtime_default_executor_for_tests()
+    release = threading.Event()
+    entered = [threading.Event() for _ in range(4)]
+
+    def blocked(index):
+        entered[index].set()
+        assert release.wait(5)
+
+    tasks = []
+    try:
+        await runtime_executor.install_runtime_browser_control_executor()
+        tasks = [asyncio.create_task(runtime_executor.run_runtime_browser_control(blocked, i)) for i in range(2)]
+        tasks += [asyncio.create_task(runtime_executor.run_runtime_attachment_control(blocked, i)) for i in range(2, 4)]
+        for signal in entered:
+            assert await asyncio.to_thread(signal.wait, 2)
+        result = await asyncio.wait_for(runtime_executor.run_runtime_revocation_control(lambda: "current"), 0.5)
+        assert result == "current"
+        assert await asyncio.wait_for(runtime_executor.run_runtime_system_control(lambda: "health"), 0.5) == "health"
+        assert all(not task.done() for task in tasks)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        runtime_executor._reset_runtime_default_executor_for_tests()

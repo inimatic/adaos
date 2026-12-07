@@ -21,9 +21,15 @@ def main():
                         help='Real Chrome/Go/aiortc loopback continuity profile (synthetic Root/Core business endpoints).')
     parser.add_argument('--go-sidecar-binary', type=Path,
                         help='Exact isolated adaosd binary built from the candidate revision.')
+    parser.add_argument('--pressure-seconds', type=int, default=20,
+                        help='Bounded CPU/IO + real protocol sample duration; use 7200 on a dedicated RC1 stand.')
+    parser.add_argument('--idle-seconds', type=int, default=0,
+                        help='Idle continuity soak; use 28800 on a dedicated RC1 stand.')
     args = parser.parse_args()
     if args.sidecar_continuity and (args.go_sidecar_binary is None or not args.go_sidecar_binary.is_file()):
         parser.error('--sidecar-continuity requires --go-sidecar-binary')
+    if not 0 <= args.pressure_seconds <= 7200 or not 0 <= args.idle_seconds <= 28800:
+        parser.error('pressure/idle duration outside bounded qualification profile')
     task, output = ((root / value).resolve() for value in (args.task, args.output))
     if not task.is_relative_to((root / '.tmp').resolve()) or not output.is_relative_to((root / 'e2e/artifacts').resolve()):
         parser.error('scratch must be under .tmp/ and output under e2e/artifacts/')
@@ -33,6 +39,8 @@ def main():
     if args.sidecar_continuity:
         env['ADAOS_E2E_GO_SIDECAR_BINARY'] = str(args.go_sidecar_binary.resolve())
         env['PYTHONPATH'] = str(root / 'src') + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+        env['ADAOS_E2E_PRESSURE_SECONDS'] = str(args.pressure_seconds)
+        env['ADAOS_E2E_IDLE_SECONDS'] = str(args.idle_seconds)
         if os.name == 'nt':
             env.setdefault('ADAOS_E2E_BROWSER_EXECUTABLE', 'C:/Program Files/Google/Chrome/Application/chrome.exe')
     try:
@@ -41,10 +49,12 @@ def main():
              managed_storage_run(output, owner='e2e.channel-reliability', retention_class='e2e_run',
                                  success_retain_seconds=14*86400, failure_retain_seconds=14*86400):
             command = ([sys.executable, '-m', 'pytest', '-vv', '--basetemp='+str(task/'pytest'),
+                        '--junitxml='+str(output/'junit.xml'),
                         str(root/'tests/test_realtime_continuity_integrated.py')]
                        if args.sidecar_continuity else
                        ['node', str(root/'e2e/stand/browser/channel-reliability-regression.mjs')])
-            result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=180)
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True,
+                                    timeout=240 + args.pressure_seconds + args.idle_seconds)
             (output/'runner.stdout.log').write_bytes(result.stdout)
             (output/'runner.stderr.log').write_bytes(result.stderr)
             print(result.stdout.decode('utf-8', errors='replace').strip())

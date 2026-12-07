@@ -215,6 +215,7 @@ def _rebuild_workspace_index(cwd: Optional[StrOrPath], details: str) -> bool:
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            bind_repository=True,
         )
     except subprocess.TimeoutExpired as exc:
         _log.warning("git index rebuild timed out repo=%s timeout_s=%.1f", str(Path(cwd)), timeout_s)
@@ -241,6 +242,7 @@ def _run_git(args: list[str], cwd: Optional[StrOrPath] = None) -> str:
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout_s,
+                bind_repository=cwd is not None,
             )
         except subprocess.TimeoutExpired as exc:
             raise GitError(f"git {' '.join(args)} timed out after {timeout_s:.1f}s cwd={cwd or '-'}") from exc
@@ -260,6 +262,7 @@ def _run_git(args: list[str], cwd: Optional[StrOrPath] = None) -> str:
                         encoding="utf-8",
                         errors="replace",
                         timeout=timeout_s,
+                        bind_repository=cwd is not None,
                     )
                 except subprocess.TimeoutExpired as exc:
                     raise GitError(f"git {' '.join(args)} timed out after {timeout_s:.1f}s cwd={cwd or '-'}") from exc
@@ -279,6 +282,7 @@ def _run_git(args: list[str], cwd: Optional[StrOrPath] = None) -> str:
                             encoding="utf-8",
                             errors="replace",
                             timeout=timeout_s,
+                            bind_repository=cwd is not None,
                         )
                     except subprocess.TimeoutExpired as exc:
                         raise GitError(f"git {' '.join(args)} timed out after {timeout_s:.1f}s cwd={cwd or '-'}") from exc

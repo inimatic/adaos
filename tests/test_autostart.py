@@ -62,6 +62,45 @@ class _FakeCtx:
         self.settings = _FakeSettings()
 
 
+def test_checkout_autostart_persists_realtime_implementation(monkeypatch, tmp_path):
+    from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+    from adaos.services import autostart
+
+    checkout = CheckoutRuntimeSource(tmp_path / "repo", tmp_path / "python")
+    dotenv = tmp_path / ".env"
+    for key in ("ADAOS_REALTIME_IMPLEMENTATION", "ADAOS_REALTIME_GO_BINARY", "ADAOS_REALTIME_RTC_OWNER"):
+        monkeypatch.delenv(key, raising=False)
+    dotenv.write_text(
+        "ADAOS_REALTIME_IMPLEMENTATION=go\nADAOS_REALTIME_GO_BINARY=qualified-adaosd\n"
+        "ADAOS_REALTIME_RTC_OWNER=sidecar\nADAOS_SUPERVISOR_ENABLED=0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(autostart, "_shared_dotenv_path", lambda ctx: dotenv)
+    spec = autostart.default_spec(_FakeCtx(tmp_path / "base"), checkout=checkout)
+    assert spec.env["ADAOS_SUPERVISOR_ENABLED"] == "1"
+    assert spec.env["ADAOS_REALTIME_IMPLEMENTATION"] == "go"
+    assert spec.env["ADAOS_REALTIME_GO_BINARY"] == "qualified-adaosd"
+    assert spec.env["ADAOS_REALTIME_RTC_OWNER"] == "sidecar"
+    assert "--checkout" in spec.argv
+    wrapper = tmp_path / "autostart.ps1"
+    autostart._write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
+    assert autostart._parse_wrapper_env(wrapper)["ADAOS_REALTIME_IMPLEMENTATION"] == "go"
+
+
+def test_autostart_rejects_unretired_go_authority_before_service_work(monkeypatch, tmp_path):
+    from adaos.services import autostart
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES=desktop\n", encoding="utf-8")
+    spec = autostart.AutostartSpec("adaos", ("python",), {
+        "ADAOS_BASE_DIR": str(tmp_path / "base"), "ADAOS_REALTIME_IMPLEMENTATION": "python",
+        "ADAOS_SHARED_DOTENV_PATH": str(dotenv),
+    })
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: pytest.fail("must not allocate a slot"))
+    monkeypatch.setattr(autostart, "_run", lambda *args, **kwargs: pytest.fail("must not change service"))
+    with pytest.raises(RuntimeError, match="Yjs shadow/authority"):
+        autostart.enable(_FakeCtx(tmp_path), spec)
+
+
 class _FakeProc:
     def __init__(
         self,
@@ -95,6 +134,82 @@ def test_default_autostart_spec_uses_runner(tmp_path: Path) -> None:
     assert spec.env["ADAOS_PROFILE"] == "default"
     assert spec.env["ADAOS_AUTOSTART_MANAGED"] == "1"
     assert spec.env["ADAOS_TOKEN"] == "t1"
+
+
+def test_checkout_autostart_has_no_slot_bootstrap_or_fallback(monkeypatch, tmp_path):
+    from adaos.services import autostart
+    from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    source = CheckoutRuntimeSource(root, tmp_path / "selected-python")
+    ctx = _FakeCtx(tmp_path / "node")
+    monkeypatch.setattr(autostart, "_shared_dotenv_path", lambda _: None)
+    spec = autostart.default_spec(ctx, checkout=source, token="fixture")
+    assert spec.argv[-4:] == ("--checkout", str(root), "--checkout-python", str(source.python))
+    assert spec.argv[0] == str(source.python)
+    assert spec.env["ADAOS_SUPERVISOR_SOURCE_MODE"] == "checkout"
+    assert spec.env["PYTHONPATH"] == str(root / "src")
+    assert spec.env["ADAOS_DISABLE_ACTIVE_SLOT_ENV_APPLY"] == "1"
+    assert spec.env["ADAOS_REALTIME_CODE_UPGRADE_POLICY"] == "maintenance"
+
+    sh = tmp_path / "checkout-autostart.sh"
+    autostart._write_wrapper_sh(sh, argv=spec.argv, env=spec.env)
+    script = sh.read_text()
+    assert "--checkout-python" in script
+    assert "core_slots" not in script and "root_import_preflight_failed" not in script
+    assert autostart._wrapper_control_plane_payload(sh, base_dir=tmp_path / "node")["supervisor_source_mode"] == "checkout"
+
+    monkeypatch.setattr(autostart, "_is_windows", lambda: True)
+    monkeypatch.setattr(autostart, "_is_linux", lambda: False)
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *_, **__: pytest.fail("checkout must not bootstrap a slot"))
+    monkeypatch.setattr(autostart, "status", lambda _ctx: {"enabled": False, "listening": False})
+    monkeypatch.setattr(CheckoutRuntimeSource, "resolve", classmethod(lambda cls, *args: source))
+    preflights = []
+    monkeypatch.setattr(CheckoutRuntimeSource, "preflight", lambda self, *, base_dir: preflights.append(base_dir))
+    monkeypatch.setattr(autostart, "_configure_windows_task_reliability", lambda name: {})
+    calls = []
+    monkeypatch.setattr(autostart, "_run", lambda argv: calls.append(argv) or SimpleNamespace(returncode=0))
+    result = autostart.enable(ctx, spec)
+    wrapper = Path(result["wrapper"])
+    text = wrapper.read_text()
+    assert "--checkout" in text and "Set-Location -LiteralPath" in text and "while ($true)" in text
+    assert preflights == [(tmp_path / "node").resolve()]
+    assert len(calls) == 1 and "/Create" in calls[0]
+
+    # Root/control refresh is not permission to replace the selected source.
+    monkeypatch.setattr(autostart, "status", lambda _ctx: {"enabled": True, "wrapper": str(wrapper)})
+    with pytest.raises(RuntimeError, match="cannot replace explicit checkout"):
+        autostart.refresh_wrapper(ctx, default_spec(ctx, token="fixture"))
+    assert wrapper.read_text() == text
+
+    other = tmp_path / "other-node" / "adaos-autostart.ps1"
+    monkeypatch.setattr(autostart, "status", lambda _ctx: {"enabled": True, "wrapper": str(other)})
+    with pytest.raises(RuntimeError, match="another source profile"):
+        autostart.enable(ctx, spec)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("options, expected", [([], True), (["--managed-slot"], False), (["--checkout"], True)])
+def test_autostart_cli_selects_the_same_checkout_profile(monkeypatch, tmp_path, options, expected):
+    from typer.testing import CliRunner
+    from adaos.apps.cli.commands import setup
+    from adaos.apps.cli import supervised_node
+    from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+
+    source = CheckoutRuntimeSource(tmp_path / "source", tmp_path / "python")
+    ctx = SimpleNamespace(settings=SimpleNamespace(env_type="dev"))
+    monkeypatch.setattr(setup, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(supervised_node, "checkout_source", lambda: source)
+    specs = []
+    def make_spec(_owner, **kwargs):
+        specs.append(kwargs["checkout"])
+        return SimpleNamespace(env={})
+    monkeypatch.setattr(setup, "default_autostart_spec", make_spec)
+    monkeypatch.setattr(setup, "autostart_enable", lambda *_args, **_kwargs: {"ok": True})
+    result = CliRunner().invoke(setup.autostart_app, ["enable", "--json", *options])
+    assert result.exit_code == 0, result.output
+    assert specs == [source if expected else None]
 
 
 def test_refresh_runtime_wrapper_uses_path_only_context(monkeypatch, tmp_path: Path) -> None:
@@ -980,8 +1095,10 @@ def test_linux_enable_root_prefers_system_service_even_with_user_bus(monkeypatch
 
 def test_linux_enable_system_run_as_user_rejects_root_paths(monkeypatch, tmp_path: Path) -> None:
     import adaos.services.autostart as autostart
+    from adaos.services import realtime_profile
 
-    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: pytest.fail("must not allocate a slot"))
+    monkeypatch.setattr(realtime_profile, "validate_realtime_profile", lambda *args, **kwargs: pytest.fail("must not inspect inaccessible state"))
     monkeypatch.setattr(autostart, "_is_windows", lambda: False)
     monkeypatch.setattr(autostart, "_is_macos", lambda: False)
     monkeypatch.setattr(autostart, "_is_linux", lambda: True)

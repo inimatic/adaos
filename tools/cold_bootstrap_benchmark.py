@@ -1,6 +1,6 @@
 """Measure process-cold AdaOS API bootstrap stages across repeated runs.
 
-Each iteration starts an isolated foreground ``adaos dev serve`` process on a
+Each iteration starts an isolated foreground checkout test runtime on a
 dedicated port, waits for Uvicorn readiness, records the structured startup
 stage timings, and terminates the complete child process tree.  The report is
 intended for release evidence rather than as a micro-benchmark.
@@ -73,12 +73,14 @@ def _run_once(
     env = os.environ.copy()
     env["ADAOS_STARTUP_STAGE_LOGS"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    env["ADAOS_BASE_DIR"] = str(log_path.with_suffix(".state").resolve())
+    env["PYTHONPATH"] = str(repo_root / "src")
+    env.pop("ADAOS_SUPERVISOR_ENABLED", None)
     command = [
         str(python),
         "-m",
-        "adaos",
-        "dev",
-        "serve",
+        "adaos.apps.checkout_runner",
+        "--isolated",
         "--host",
         "127.0.0.1",
         "--port",

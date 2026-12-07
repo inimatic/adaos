@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +22,18 @@ def _allow_core_update_reactions(monkeypatch: pytest.MonkeyPatch) -> None:
     # a workstation dotenv must not decide which contract this suite exercises.
     monkeypatch.setenv("ENV_TYPE", "dev")
     monkeypatch.setenv("ADAOS_DEV_ALLOW_CORE_UPDATE", "1")
+
+    # These fixtures deliberately use symbolic PIDs and the normal node
+    # ports. No unmocked Supervisor HTTP may reach an actual running node on
+    # a developer workstation. TestClient is in-process; actual protocol
+    # integration uses separate ephemeral ports in its own test suite.
+    def unexpected_http(self, method, *args, **kwargs):
+        if method.upper() in {"GET", "HEAD"}:
+            raise supervisor.requests.ConnectionError("unit fixture has no remote listener")
+        pytest.fail("unit Supervisor mutation HTTP must be mocked")
+    monkeypatch.setattr(supervisor.requests.sessions.Session, "request", unexpected_http)
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_args: False)
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_args: None)
 
 
 def test_reconcile_update_status_marks_stale_attempt_failed(monkeypatch, tmp_path) -> None:
@@ -6767,6 +6780,8 @@ def test_supervisor_adopted_sidecar_keeps_persisted_code_generation(monkeypatch,
         return True
 
     monkeypatch.setattr(supervisor, "_AdoptedProcess", _ExistingProc)
+    monkeypatch.setattr(supervisor, "realtime_sidecar_enabled", lambda **kwargs: True)
+    monkeypatch.setattr(manager, "_persisted_sidecar_owner", lambda pid: pid)
     monkeypatch.setattr(supervisor, "probe_realtime_sidecar_ready", _ready)
     monkeypatch.setattr(
         supervisor,
@@ -9322,6 +9337,8 @@ def test_retired_runtime_stop_uses_runtime_lifecycle_scope(monkeypatch, tmp_path
 def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(monkeypatch, tmp_path, retained_identity) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
 
     class _ExistingProc:
         def __init__(self, pid: int) -> None:
@@ -9347,6 +9364,7 @@ def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(mon
         supervisor,
         "_read_json",
         lambda _path: {
+            "source_profile": profile,
             "managed_pid": 4242,
             "runtime_instance_id": "rt-b-c-existing" if retained_identity else None,
             "transition_role": "active",
@@ -9377,6 +9395,11 @@ def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(mon
 def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch, tmp_path, launch_id) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: {
+        "source_profile": profile, "managed_pid": 4242, "runtime_instance_id": "rt-a-a-existing",
+    })
 
     class _ExistingProc:
         def __init__(self, pid: int) -> None:
@@ -9445,6 +9468,9 @@ def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch
 def test_supervisor_refuses_pre_ready_listener_from_wrong_slot(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: {"source_profile": profile})
 
     class _WrongSlotProc:
         def __init__(self, pid: int) -> None:
@@ -9626,8 +9652,7 @@ def test_supervisor_self_restart_preserves_ready_children(monkeypatch, tmp_path)
     manager._proc = _Proc(9191)
     manager._sidecar_proc = _Proc(9292)
     manager._service_restart_pending = True
-    monkeypatch.setattr(manager, "stop", _stop)
-    monkeypatch.setattr(manager, "stop_sidecar", _stop_sidecar)
+    monkeypatch.setattr(manager, "stop_node", _stop)
     monkeypatch.setattr(manager, "_persist_runtime_state", lambda: None)
     monkeypatch.setattr(manager, "_schedule_managed_handoff_reaper", lambda: {"ok": True, "scheduled": True})
 
@@ -9654,18 +9679,23 @@ def test_managed_systemd_shutdown_stops_children_without_internal_restart_flag(m
         def poll():
             return None
 
-    async def _stop(*, reason: str):
+    async def _stop(*, reason: str, **kwargs):
+        assert kwargs["lifecycle_scope"] == "subnet"
         stopped.append(reason)
+        manager._process_supervisor.track_active(None)
 
-    async def _stop_sidecar(*, reason: str):
-        stopped.append(reason)
+    async def _stop_sidecar(proc):
+        assert proc is manager._sidecar_proc
+        stopped.append("supervisor.shutdown.sidecar")
+        proc.poll = lambda: 0
         return {"ok": True}
 
     manager._proc = _Proc(9391)
     manager._sidecar_proc = _Proc(9392)
     manager._service_restart_pending = False
-    monkeypatch.setattr(manager, "stop", _stop)
-    monkeypatch.setattr(manager, "stop_sidecar", _stop_sidecar)
+    monkeypatch.setattr(manager, "_terminate_proc_locked", _stop)
+    monkeypatch.setattr(manager, "_terminate_candidate_proc_locked", AsyncMock())
+    monkeypatch.setattr(supervisor, "stop_realtime_sidecar_subprocess", _stop_sidecar)
     monkeypatch.setattr(manager, "_persist_runtime_state", lambda: None)
     monkeypatch.setattr(
         manager,
@@ -9677,8 +9707,8 @@ def test_managed_systemd_shutdown_stops_children_without_internal_restart_flag(m
 
     assert stopped == ["supervisor.shutdown", "supervisor.shutdown.sidecar"]
     assert reaper_calls == []
-    assert manager._proc is not None
-    assert manager._sidecar_proc is not None
+    assert manager._proc is None
+    assert manager._sidecar_proc is None
 
 
 def test_runtime_state_payload_surfaces_candidate_runtime_state(monkeypatch, tmp_path) -> None:

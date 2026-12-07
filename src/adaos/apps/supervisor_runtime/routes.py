@@ -65,6 +65,8 @@ def memory_routes(handlers: Mapping[str, Callable[..., Any]]) -> tuple[Superviso
 def runtime_routes(handlers: Mapping[str, Callable[..., Any]]) -> tuple[SupervisorRoute, ...]:
     return (
         SupervisorRoute("/api/supervisor/sidecar/status", _handler(handlers, "supervisor_sidecar_status")),
+        SupervisorRoute("/api/supervisor/node/start", _handler(handlers, "supervisor_node_start"), method="POST"),
+        SupervisorRoute("/api/supervisor/node/stop", _handler(handlers, "supervisor_node_stop"), method="POST"),
         SupervisorRoute(
             "/api/supervisor/service/restart",
             _handler(handlers, "supervisor_service_restart"),

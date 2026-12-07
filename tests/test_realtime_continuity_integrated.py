@@ -12,6 +12,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -487,6 +488,11 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
     checks = []
     timings_ms = {}
     epochs = {}
+    pressure_seconds = max(0, min(7200, int(os.getenv("ADAOS_E2E_PRESSURE_SECONDS", "20"))))
+    idle_seconds = max(0, min(28800, int(os.getenv("ADAOS_E2E_IDLE_SECONDS", "0"))))
+    pressure_evidence = {"requested_seconds": pressure_seconds, "passed": pressure_seconds == 0}
+    idle_evidence = {"requested_seconds": idle_seconds, "passed": idle_seconds == 0}
+    pressure_proc = None
     started = time.monotonic()
     errors = []
     output = os.getenv("ADAOS_E2E_OUTPUT")
@@ -612,6 +618,63 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                     )
                     await wait(f"window.ack({json.dumps(ident)},{str(ok).lower()})")
 
+                async def qualify_pressure():
+                    nonlocal pressure_proc
+                    if not pressure_seconds:
+                        return
+                    samples = {name: [] for name in ("rtc_ack", "root_ack", "authority_to_browser", "browser_to_authority")}
+                    pressure_evidence["samples_ms"] = samples
+                    scratch = base / "pressure-scratch.bin"
+                    with (base / "pressure-worker.log").open("ab") as log:
+                        pressure_proc = await asyncio.create_subprocess_exec(
+                            sys.executable, "-B", str(REPO / "e2e/stand/fixtures/realtime-pressure.py"),
+                            "--seconds", str(max(20, pressure_seconds) + 12), "--scratch", str(scratch),
+                            cwd=base, env=sidecar.env, stdout=log, stderr=log,
+                        )
+                    await until(lambda: scratch.is_file() and scratch.stat().st_size > 0, "pressure worker")
+                    qualification_started = time.monotonic()
+                    index = 0
+                    while time.monotonic() - qualification_started < pressure_seconds or index < 20:
+                        assert pressure_proc.returncode is None, "pressure workload stopped before samples"
+                        index += 1
+                        tick = time.monotonic()
+                        for carrier in ("rtc", "root"):
+                            started_at = time.monotonic()
+                            await command(carrier, f"pressure-{carrier}-{index}")
+                            samples[carrier + "_ack"].append(round((time.monotonic() - started_at) * 1000, 3))
+                        started_at = time.monotonic()
+                        async with async_get_ydoc("canary", governed=True) as data:
+                            with data.begin_transaction() as txn:
+                                data.get_map("data").set(txn, "pressure-authority", index)
+                            txn = None
+                            data = None
+                        await wait(f"window.value('pressure-authority')==={index}")
+                        samples["authority_to_browser"].append(round((time.monotonic() - started_at) * 1000, 3))
+                        started_at = time.monotonic()
+                        await page.evaluate(f"window.setValue('pressure-browser',{index})")
+
+                        async def persisted():
+                            async with async_get_ydoc("canary", read_only=True) as data:
+                                return data.get_map("data").get("pressure-browser") == index
+
+                        await until(persisted, "durable pressure mutation", timeout=8)
+                        samples["browser_to_authority"].append(round((time.monotonic() - started_at) * 1000, 3))
+                        assert await page.evaluate("window.provider.synced && window.eventsReady()")
+                        await asyncio.sleep(max(0.0, .25 - (time.monotonic() - tick)))
+                    pressure_evidence["observed_seconds"] = round(time.monotonic() - qualification_started, 3)
+                    p95 = {name: sorted(values)[math.ceil(.95 * len(values)) - 1] for name, values in samples.items()}
+                    pressure_evidence["p95_ms"] = p95
+                    pressure_evidence["sample_count"] = index
+                    pressure_evidence["budgets_ms"] = {
+                        "rtc_ack": 250, "authority_to_browser": 4000, "browser_to_authority": 4000,
+                    }
+                    await asyncio.wait_for(pressure_proc.wait(), timeout=40)
+                    assert pressure_proc.returncode == 0
+                    pressure_evidence["workload"] = json.loads((base / "pressure-worker.log").read_text().splitlines()[-1])
+                    pressure_proc = None
+                    pressure_evidence["passed"] = all(p95[k] <= v for k, v in pressure_evidence["budgets_ms"].items())
+                    assert pressure_evidence["passed"], p95
+
                 await wait("typeof window.startSync === 'function'")
                 phase_started = time.monotonic()
                 await page.evaluate("window.startSync()")
@@ -635,6 +698,7 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                 timings_ms["rtc_promotion_to_command_ack"] = round(
                     (time.monotonic() - phase_started) * 1000
                 )
+                await qualify_pressure()
                 await page.evaluate(
                     "window.originalPeer=window.pc; window.root.close()"
                 )
@@ -687,8 +751,11 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                 )
                 phase_started = time.monotonic()
                 core = await start_core("core-B")
+                ready_started = time.monotonic()
                 await wait("window.eventsReady()")
                 await command("rtc", "rtc-after-core")
+                timings_ms["core_ready_to_rtc_ack"] = round((time.monotonic() - ready_started) * 1000)
+                assert timings_ms["core_ready_to_rtc_ack"] <= 5000
                 timings_ms["core_restart_to_rtc_ack"] = round(
                     (time.monotonic() - phase_started) * 1000
                 )
@@ -747,6 +814,7 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                 timings_ms["root_return_to_yws_sync"] = round(
                     (time.monotonic() - phase_started) * 1000
                 )
+                assert timings_ms["root_return_to_yws_sync"] <= 10000
                 assert await page.evaluate("window.returnPeer===window.pc")
                 checks.append(
                     "Root epoch replacement: independently admitted RTC still executes, YWS bounded reconnect"
@@ -761,6 +829,7 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                 )
                 phase_started = time.monotonic()
                 replacement = await sidecar.start()
+                usable_started = time.monotonic()
                 assert replacement["ingress_epoch"] != initial_binding["ingress_epoch"]
                 epochs["replacement_ingress"] = replacement["ingress_epoch"]
                 await wait(
@@ -770,6 +839,8 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                     "window.returnPeer===window.pc && window.beforeSidecarYws!==window.provider.ws"
                 )
                 await command("rtc", "rtc-after-sidecar")
+                timings_ms["sidecar_usable_to_yws_sync_and_rtc_ack"] = round((time.monotonic() - usable_started) * 1000)
+                assert timings_ms["sidecar_usable_to_yws_sync_and_rtc_ack"] <= 10000
                 timings_ms["sidecar_restart_to_yws_sync_and_rtc_ack"] = round(
                     (time.monotonic() - phase_started) * 1000
                 )
@@ -778,6 +849,16 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                 checks.append(
                     "Go process crash/recovery: new ingress epoch, restored durable room, RTC worker unchanged"
                 )
+                if idle_seconds:
+                    idle_started = time.monotonic()
+                    sampled = 0
+                    while time.monotonic() - idle_started < idle_seconds:
+                        await asyncio.sleep(min(5.0, max(0, idle_seconds - (time.monotonic() - idle_started))))
+                        assert await page.evaluate("window.provider.synced && window.eventsReady()")
+                        sampled += 1
+                    await command("rtc", "idle-soak-proof")
+                    idle_evidence.update(passed=True, observed_seconds=round(time.monotonic() - idle_started, 3),
+                                         observations=sampled)
                 executed = [
                     json.loads(line)["id"] for line in receipts.read_text().splitlines()
                 ]
@@ -824,6 +905,7 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                 "real Go control/authority rollback: exact prepared snapshot readback, newer generation"
             )
         finally:
+            await stop_process(pressure_proc)
             if browser is not None:
                 with contextlib.suppress(Exception):
                     await browser.close()
@@ -849,9 +931,11 @@ async def test_real_browser_sidecar_continuity(tmp_path, monkeypatch):
                             "process_start_s": 12,
                         },
                         "timings_ms": timings_ms,
+                        "pressure": pressure_evidence,
+                        "idle_soak": idle_evidence,
                         "epochs": epochs,
                         "passed_checks": checks,
                         "browser_errors": errors,
-                        "all_checks_passed": len(checks) == 7 and not errors,
+                        "all_checks_passed": len(checks) == 7 and not errors and pressure_evidence["passed"] and idle_evidence["passed"],
                     },
                 )

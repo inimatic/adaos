@@ -34,7 +34,9 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 from adaos.services.webrtc.yjs_adapter import DataChannelYjsAdapter
-from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control, run_runtime_interactive
+from adaos.services.runtime_executor import (
+    BrowserControlBusy, run_runtime_browser_control, run_runtime_attachment_control, run_runtime_interactive,
+)
 from adaos.services.media_library import (
     ROOT_MEDIA_RELAY_MAX_UPLOAD_BYTES,
     guess_media_type,
@@ -1329,7 +1331,7 @@ class HubPeer:
         async def attach():
             nonlocal pending_active
             try:
-                await run_runtime_browser_control(lambda: DesktopAccessService().require_attachment(principal, target))
+                await run_runtime_attachment_control(lambda: DesktopAccessService().require_attachment(principal, target))
                 if self._closed or str(getattr(channel, "readyState", "")) == "closed":
                     return
                 if len(self._desktop_channels) >= 8 or label in self._desktop_channels:
@@ -1994,7 +1996,7 @@ async def handle_rtc_offer(
     from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
     if desktop_principal is None and isinstance(verified_owner, SubjectRef):
         desktop_principal = DesktopPrincipal(verified_owner)
-    await run_runtime_browser_control(lambda: DesktopAccessService().require(desktop_principal, webspace_id))
+    await run_runtime_attachment_control(lambda: DesktopAccessService().require(desktop_principal, webspace_id))
     incoming_generation = _clean_generation_id(generation_id)
     mode = _clean_negotiation_mode(negotiation_mode)
     peer_key = str(peer_id or device_id or "unknown").strip()[:160] or "unknown"

@@ -13,7 +13,7 @@ from adaos.domain.application import RuntimeSelection
 from adaos.domain.artifact_release import canonical_payload_digest
 from .lifecycle import observe_runtime_admission
 from .lifecycle_events import LifecycleEvents
-from .materialization import reconcile_materializations, request_path
+from .materialization import reconcile_materializations, recover_materialization_requests, request_path
 from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
 
@@ -103,10 +103,14 @@ async def _reconcile(owner):
     from .finalization_runtime import reconcile_finalizations
     from .promotion_reconciliation import reconcile_completed_workspace_promotions
 
+    recovered_requests = False
     while True:
         try:
             await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
             await asyncio.to_thread(reconcile_finalizations, owner)
+            if not recovered_requests:
+                await asyncio.to_thread(recover_materialization_requests, owner)
+                recovered_requests = True
             await reconcile_materializations(owner)
         except Exception:
             _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)
