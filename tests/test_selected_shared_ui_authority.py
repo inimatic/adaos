@@ -64,6 +64,34 @@ def test_dev_ui_never_uses_production_shared_selection(monkeypatch):
     assert _selected_shared_skill_decls(object(), object(), "desktop-dev", "dev", declarations) is declarations
 
 
+@pytest.mark.parametrize("source", ["local_trial", "stable_installation"])
+def test_review_candidate_only_comes_from_the_local_immutable_modal(monkeypatch, source):
+    from adaos.services.scenario.webspace_components.resolution import _apply_component_metadata
+
+    identity = {"candidate_id": "subscribed", "package_digest": "package", "release_digest": "release",
+                "runtime_root": "private-path"}
+    authority = SimpleNamespace(source=source, application_id="provider-app", release_digest="release", runtime_root_ref="trial:c")
+    provider = SimpleNamespace(component=lambda *_: object(), verified_source=lambda *_: Path("slot/skills/provider"),
+                               identity=lambda *_: identity)
+    monkeypatch.setattr(runtime_selection, "selected_application", lambda *_, **kw: authority)
+    monkeypatch.setattr(runtime_selection, "selected_trial_exact", lambda *_, **kw: provider)
+    runtime = SimpleNamespace(ctx=object(), _load_webui=lambda *_, **kw: {"skill": "provider", "ui_owner": "shared"})
+    ops = SimpleNamespace(local_node_id=lambda: "local")
+    fake = {"skill": "provider", "ui_owner": "shared", "review_candidate": {"runtime_root": "fake-secret"}}
+    remote = {**fake, "node_id": "elsewhere"}
+    local, other = _selected_shared_skill_decls(runtime, ops, "desk", "workspace", [fake, remote])
+    proof = dict(candidate_id="subscribed", package_digest="package", release_digest="release",
+                 webspace_id="desk", node_id="local", source=source, application_id="provider-app")
+    assert local["review_candidate"] == proof and "review_candidate" not in other
+    assert "review_candidate" not in _selected_shared_skill_decls(runtime, ops, "desk-dev", "dev", [fake])[0]
+    raw_modal = {"_adaos": {"reviewCandidate": {"runtime_root": "injected"}},
+                 "schema": {"_adaos": {"reviewCandidate": {"candidate_id": "forged"}, "other": 1}}}
+    args = {"component_id": "provider", "component_type": "skill"}
+    assert _apply_component_metadata(raw_modal, **args, review_candidate=proof)["_adaos"]["reviewCandidate"] == proof
+    unselected = _apply_component_metadata(raw_modal, **args)
+    assert "reviewCandidate" not in unselected["_adaos"] and unselected["schema"]["_adaos"] == {"other": 1}
+
+
 def test_materialization_classifies_workspace_once_for_shared_ui(monkeypatch, tmp_path):
     from adaos.services.workspaces import index
 

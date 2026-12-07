@@ -8,9 +8,10 @@ from typing import Any, Mapping
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+from .trial_presentation import review_component, review_notice_id, review_target, sealed_skill_modal
 
 
-def record_review_source(state: dict, session: Mapping | None, ready: Mapping, tickets: list[str]) -> bool:
+def record_review_source(state: dict, session: Mapping | None, ready: Mapping, tickets: list[str], *, state_dir: Path) -> bool:
     if not session or not ready.get("ok") or ready.get("mode") != "immutable_candidate_trial_workspace":
         return False
     activation = ready.get("activation") or {}
@@ -29,6 +30,11 @@ def record_review_source(state: dict, session: Mapping | None, ready: Mapping, t
     verdict = trial.get("decision") or previous.get("verdict")
     if not previous and (trial.get("status") != "trial" or activation.get("status") != "active" or verdict):
         return False
+    presentation = previous.get("presentation")
+    if not presentation and (activation.get("project_ref") or {}).get("kind") == "skill":
+        presentation = sealed_skill_modal(state_dir, activation)
+        if not presentation:
+            return False
     summary = session.get("last_result_summary")
     if not isinstance(summary, Mapping):
         summary = {}
@@ -48,6 +54,8 @@ def record_review_source(state: dict, session: Mapping | None, ready: Mapping, t
     for field in ("review_intent", "review_receipt"):
         if field in previous:
             source[field] = previous[field]
+    if presentation:
+        source["presentation"] = presentation
     if previous == source:
         return False
     sources[ref["candidate_id"]] = source
@@ -63,7 +71,7 @@ def current_review(state_dir: Path, notice: Mapping, source: Mapping) -> dict[st
             or notice.get("review_state") != "pending" or notice.get("status") != "active"
             or candidate.get("id") != ref["candidate_id"] or candidate.get("digest") != ref["package_digest"]
             or candidate.get("release_digest") != ref["release_digest"]
-            or (notice["component"]["type"], notice["component"]["id"]) != ("scenario", target["scenario_id"])
+            or (notice["component"]["type"], notice["component"]["id"]) != review_component(source)
             or notice["webspace_id"] != target["webspace_id"] or selection.get("source") != "local_trial"
             or not selection.get("application_id")):
         return None
@@ -78,6 +86,12 @@ def current_review(state_dir: Path, notice: Mapping, source: Mapping) -> dict[st
     except FileNotFoundError:
         return None
     active = TrialActivationStore(pipeline / "trial-activations").load(ref["candidate_id"]) or {}
+    if (active.get("project_ref") or {}).get("kind") == "skill" and not source.get("presentation"):
+        return None
+    if source.get("presentation"):
+        entrypoints = getattr(application, "entrypoints", ())
+        if sum(item.get("presentation_ref") == ":".join(review_component(source)) for item in entrypoints) != 1:
+            return None
     if (application.publisher_ref != "subnet:" + target["subnet_id"]
             or observed.source != "local_trial" or observed.release_digest != ref["release_digest"]
             or observed.runtime_root_ref != selection.get("runtime_root_ref")
@@ -89,17 +103,16 @@ def current_review(state_dir: Path, notice: Mapping, source: Mapping) -> dict[st
     expires = active.get("expires_at")
     if expires and datetime.fromisoformat(expires.replace("Z", "+00:00")) <= datetime.now(timezone.utc):
         return None
-    return {**source, "notice_id": notice["notice_id"], "title": notice["title"],
+    return {**source, "target": review_target(source), "notice_id": notice["notice_id"], "title": notice["title"],
             "application_id": app_id, "expires_at": expires}
 
 
 def review_outcome(state_dir: Path, notice: Mapping, source: Mapping, *, subnet_id: str) -> dict | None:
     """Resolve the recorded decision and any currently reachable Stable for this exact review."""
     from adaos.sdk import navigation
-    from adaos.services.component_updates import _notice_id
 
     ref = source.get("candidate_ref") or {}
-    target = source.get("target") or {}
+    target = review_target(source)
     candidate = notice.get("candidate") or {}
     component = notice.get("component") or {}
     app_id = (notice.get("runtime_selection") or {}).get("application_id")
@@ -108,8 +121,8 @@ def review_outcome(state_dir: Path, notice: Mapping, source: Mapping, *, subnet_
     if (not cid or not app_id or not scenario or not target.get("zone") or not target.get("webspace_id") or not source.get("version")
             or not subnet_id or target.get("subnet_id") != subnet_id
             or notice.get("source_kind") != "builder_local_trial"
-            or notice.get("notice_id") != _notice_id("scenario", scenario, cid)
-            or (component.get("type"), component.get("id"), notice.get("webspace_id")) != ("scenario", scenario, target["webspace_id"])
+            or notice.get("notice_id") != review_notice_id(source)
+            or (component.get("type"), component.get("id")) != review_component(source) or notice.get("webspace_id") != target["webspace_id"]
             or candidate.get("id") != cid or not ref.get("package_digest") or not ref.get("release_digest")
             or candidate.get("digest") != ref["package_digest"] or candidate.get("release_digest") != ref["release_digest"]):
         return None
@@ -157,6 +170,8 @@ def review_outcome(state_dir: Path, notice: Mapping, source: Mapping, *, subnet_
               "candidate_ref": {key: ref[key] for key in ("candidate_id", "package_digest", "release_digest")},
               "target": {key: target[key] for key in ("zone", "subnet_id", "webspace_id", "scenario_id")},
               "version": source["version"], "title": notice["title"]}
+    if source.get("presentation"):
+        result["presentation"] = dict(source["presentation"])
     if release and outcome in {"reviewed", "publishing", "publication_failed", "publication_unknown"}:
         try:
             selected = store.get_runtime_selection(target["webspace_id"], app_id)
@@ -168,5 +183,6 @@ def review_outcome(state_dir: Path, notice: Mapping, source: Mapping, *, subnet_
                 and release["version"] == source["version"]):
             result["state"] = "stable"
             result["stable_destination"] = navigation.webspace_destination(zone=target["zone"], subnet_id=subnet_id,
-                webspace_id=target["webspace_id"], expected_scenario_id=scenario, space_kind="workspace")
+                webspace_id=target["webspace_id"], expected_scenario_id=scenario, space_kind="workspace",
+                **({"trial_review_id": notice["notice_id"]} if source.get("presentation") else {}))
     return result

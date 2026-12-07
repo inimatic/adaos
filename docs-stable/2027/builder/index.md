@@ -257,9 +257,11 @@ external users:
 
 When Builder has a runnable Trial ready for your decision, Pending Actions shows its application, version, desktop, recorded changes, test result and linked Dev Tickets. **Open Trial** opens **Recent Changes** for that version on its desktop. You can close the panel to try the application and return to it to record your decision. Personal notification settings control delivery to Telegram and MAX.
 
+For an application that runs in a desktop dialog, **Recent Changes** shows the requested version while the desktop loads it. Acceptance becomes available when the matching dialog opens. Close **Recent Changes** to try the application before recording your decision. Reloading the review link returns to the same Trial.
+
 After you accept a Trial or request changes, Builder updates the original review message in each messenger that delivered it. Opening the original review link shows the recorded outcome for that version. A link to open Stable appears once that exact release is installed and selected on the review desktop.
 
-When you choose **Allow for this Trial** or decline in Telegram or MAX, the messenger acknowledges your tap. Once AdaOS records your choice, the buttons disappear and the card shows that the decision is being processed. The same card then shows whether the permission was granted or declined. You can leave the chat while this runs. Builder sends the review request when the Trial is ready to try.
+When you choose **Allow for this Trial** or decline in Telegram or MAX, the messenger acknowledges your tap. Once AdaOS records your choice, the buttons disappear and the card shows that the decision is being processed. The same card then shows whether the permission was granted or declined. If another channel is still waiting to deliver the invitation, your decision closes it there too. You can leave the chat while this runs. Builder sends the review request when the Trial is ready to try.
 
 Choose **Needs changes** in Recent Changes, or **Plan changes** in the Pending Action, to open the application's work plan. Record a finding against the Trial and add it to the development draft. Review the outcomes and budget before queuing the iteration. For a queued successor, **Request Trial changes** shows its tickets and whether Builder will start automatically. Confirming records the verdict for the displayed candidate and links the work to that iteration. **Return to draft** edits the scope of unstarted queued work. The Trial stays available for review while you edit the plan.
 

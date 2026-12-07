@@ -5,6 +5,7 @@ import asyncio
 from functools import wraps
 import re
 import secrets
+from time import perf_counter
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -201,10 +202,14 @@ class RelayCheck(StrictBody):
 
 @relay_router.post("/authorize")
 @_errors
-def authorize_relay(body: RelayCheck, response: Response):
+def authorize_relay(body: RelayCheck, request: Request, response: Response):
+    from adaos.apps.api.notification_relay_http import record_relay_check
     from adaos.services.notifications.relay import authorize
     _private(response)
-    return authorize(body.intent_id, body.token)
+    started = perf_counter()
+    proof = authorize(body.intent_id, body.token)
+    record_relay_check(request.scope, proof, started)
+    return proof
 
 
 @router.get("")

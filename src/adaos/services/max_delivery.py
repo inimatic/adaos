@@ -85,10 +85,13 @@ def queue(*, operation_key: str, target: Mapping[str, Any], messages: list[dict]
 
 
 def complete(receipt: Mapping[str, Any]) -> None:
+    from adaos.services.notifications.delivery_receipts import guarded_card_status
+
     path = Path(__file__).resolve().parents[1] / 'abi/max.delivery_receipt.v1.schema.json'
     Draft202012Validator(json.loads(path.read_text(encoding='utf8'))).validate(dict(receipt))
     with get_ctx().sql.connect() as con:
         con.row_factory = sqlite3.Row
+        con.execute('BEGIN IMMEDIATE')
         row = con.execute('SELECT * FROM max_outbound_attempts WHERE attempt_id=?', (receipt['delivery_attempt_id'],)).fetchone()
         if not row or row['operation_key'] != receipt['operation_key']:
             raise ValueError('MAX receipt identity mismatch')
@@ -96,36 +99,44 @@ def complete(receipt: Mapping[str, Any]) -> None:
             from adaos.services.conversation_interaction_updates import validate_provider_receipt
             validate_provider_receipt(receipt)
         request = json.loads(row['request_json'])
-        if receipt['delivered'] and (len(receipt['external_message_ids']) != len(request['messages'])
-                                     or not all(receipt['external_message_ids'])):
+        message_ids = receipt['external_message_ids']
+        if receipt['delivered'] and (not all(message_ids) or not len(message_ids) == len(set(message_ids)) == len(request['messages'])):
             raise ValueError('MAX delivery needs exact message proof')
         edit = (request.get('options') or {}).get('edit_message_id')
         if edit and request.get('notification_guard') and receipt['delivered'] and receipt['external_message_ids'] != [edit]:
             raise ValueError('MAX edit receipt does not match the delivered copy')
-        if row['status'] == 'delivered':
-            receipt = json.loads(row['receipt_json'])  # late failure cannot undo positive proof
-        status = 'delivered' if receipt['delivered'] else ('needs_review' if receipt['error'] == 'max_outcome_unknown' else 'failed')
+        previous = json.loads(row['receipt_json']) if row['receipt_json'] else None
+        if previous and (row['status'] == 'delivered' or not receipt['delivered']
+                         and (row['status'] == 'failed' or previous['external_message_ids'])):
+            receipt = previous
+        refusal = guarded_card_status(con, receipt, transport='max', durable_attempt_id=row['durable_attempt_id'],
+                                     message_count=len(request['messages']), sent_guard=request.get('notification_guard'))
+        if receipt['delivered']:
+            status, intent_status = 'delivered', 'delivered'
+        elif refusal == 'needs_review' or receipt['external_message_ids'] or receipt['error'] == 'max_outcome_unknown':
+            status, intent_status = 'needs_review', 'needs_review'
+        else:
+            status, intent_status = 'failed', refusal or 'dead_letter'
         con.execute('UPDATE max_outbound_attempts SET status=?,receipt_json=?,last_error=? WHERE attempt_id=?',
                     (status, _dump(receipt), receipt['error'], row['attempt_id']))
+        wake = False
+        if row['durable_attempt_id']:
+            from adaos.services import durable_delivery
+            from adaos.services.notifications.message_updates import original_or_edit_settled
+            if status != 'needs_review':
+                durable_delivery.complete_delivery(row['durable_attempt_id'], delivered=receipt['delivered'],
+                                                  receipt=dict(receipt), error=receipt['error'],
+                                                  connection=con, verified_transport_receipt=True)
+            change = con.execute('UPDATE conversation_output_intents SET status=?,last_error=?,updated_at=? WHERE attempt_id=? AND status!=?',
+                                 (intent_status, receipt['error'], time.time(), row['durable_attempt_id'], intent_status))
+            wake = change.rowcount and status in {'delivered', 'failed'} and original_or_edit_settled(con, row['durable_attempt_id'])
         con.commit()
     if row['operation_key'].startswith('ia-edit:'):
         from adaos.services.conversation_interaction_updates import provider_receipt_committed
         provider_receipt_committed(receipt)
-    if row['durable_attempt_id']:
-        from adaos.services import durable_delivery
-        if status != 'needs_review':
-            durable_delivery.complete_delivery(row['durable_attempt_id'], delivered=receipt['delivered'],
-                                              receipt=dict(receipt), error=receipt['error'])
-        with get_ctx().sql.connect() as con:
-            intent_status = 'delivered' if receipt['delivered'] else 'needs_review' if status == 'needs_review' else 'dead_letter'
-            change = con.execute('UPDATE conversation_output_intents SET status=?,last_error=?,updated_at=? WHERE attempt_id=? AND status!=?',
-                                 (intent_status, receipt['error'], time.time(), row['durable_attempt_id'], intent_status))
-            from adaos.services.notifications.message_updates import original_or_edit_settled
-            wake = change.rowcount and status in {'delivered', 'failed'} and original_or_edit_settled(con, row['durable_attempt_id'])
-            con.commit()
-        if wake:
-            from adaos.services.conversation_delivery import notify_delivery_ready
-            notify_delivery_ready()
+    if wake:
+        from adaos.services.conversation_delivery import notify_delivery_ready
+        notify_delivery_ready()
 
 
 def root_client():
@@ -198,7 +209,10 @@ def dispatch_once(client: Any) -> bool:
             if response.get('schema') != 'adaos.max.receipt_status.v1' or response.get('ok') is not True:
                 raise ValueError('MAX invalid receipt query response')
             if response.get('found') is True:
-                complete(response['receipt'])
+                receipt = response['receipt']
+                if receipt.get('operation_key') != row['operation_key'] or receipt.get('delivery_attempt_id') != row['attempt_id']:
+                    raise ValueError('receipt does not match the queried MAX operation')
+                complete(receipt)
             elif (response.get('found') is False and response.get('receipt') is None
                   and request.get('notification_guard') and (request.get('options') or {}).get('edit_message_id')):
                 # The exact edit can be admitted again if Root lost its queue.
@@ -233,6 +247,13 @@ def reconcile_local() -> None:
             rows = con.execute("""SELECT t.receipt_json FROM max_outbound_attempts t
                 JOIN conversation_output_intents i ON i.attempt_id=t.durable_attempt_id
                 WHERE t.receipt_json IS NOT NULL AND i.status IN ('leased','queued_for_relay','accepted_by_root','reconciling') LIMIT 10""").fetchall()
+            if not rows:
+                # Older workers retained the exact pre-provider refusal as a delivery failure.
+                rows = con.execute("""SELECT t.receipt_json FROM max_outbound_attempts t
+                    JOIN conversation_output_intents i ON i.attempt_id=t.durable_attempt_id
+                    WHERE i.status='dead_letter' AND t.status='failed' AND t.receipt_json IS NOT NULL
+                        AND t.last_error IN ('notification_suppressed:decision_changed','notification_suppressed:permission_denied')
+                    LIMIT 10""").fetchall()
         except sqlite3.OperationalError:
             return  # publication tables may not exist during bootstrap
     for row in rows:

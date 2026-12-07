@@ -672,6 +672,7 @@ def complete_delivery(
     error: str | None = None,
     now: str | None = None,
     connection: sqlite3.Connection | None = None,
+    verified_transport_receipt: bool = False,
 ) -> dict[str, Any]:
     if connection is None:
         ensure_schema()
@@ -688,7 +689,15 @@ def complete_delivery(
             raise DurableDeliveryError(f"delivery attempt not found: {attempt_id}")
         attempt = _validate(DELIVERY_ATTEMPT_SCHEMA, _load(row["payload_json"]))
         if attempt["status"] in {"delivered", "failed", "expired", "cancelled"}:
-            return attempt
+            previous = attempt.get("receipt") or {}
+            # Only a transport owner which verified positive proof for the very
+            # same external attempt can correct an earlier negative receipt.
+            if not (attempt["status"] == "failed" and verified_transport_receipt and delivered
+                    and receipt and receipt.get("delivered") is True and receipt.get("external_message_ids")
+                    and previous.get("delivered") is False
+                    and all(receipt.get(k) and receipt[k] == previous.get(k) for k in
+                            ("schema", "transport", "delivery_attempt_id", "operation_key"))):
+                return attempt
         attempt["status"] = "delivered" if delivered else "failed"
         root_accepted = (attempt.get("receipt") or {}).get("root_accepted") is True
         attempt["receipt"] = copy.deepcopy(dict(receipt)) if receipt is not None else None

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -56,26 +57,49 @@ def _materialization_identity(application_id: str, selections, rooms, priority) 
     return canonical_payload_digest(payload)
 
 
-def _record_materialization_request(state: Path, application_id: str, selections, webspace_ids, *, retained_webspace_ids=()) -> dict:
+def _record_materialization_request(state: Path, application_id: str, selections, webspace_ids, *,
+                                    retained_webspace_ids=(), expected_request_digest: str | None = None) -> dict:
     priority = sorted(set(webspace_ids))
     rooms = sorted(set(priority) | set(retained_webspace_ids) | {s.webspace_id for s in selections})
     identity = _materialization_identity(application_id, selections, rooms, priority)
     path = request_path(state, application_id)
     with mutation_lock(path.with_suffix(".lock")):
         prior = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if expected_request_digest is not None and prior.get("request_digest") != expected_request_digest:
+            return {"status": "superseded"}
         if prior.get("request_digest") == identity and prior.get("status") in {"pending", "completed"}:
             return {"ok": prior["status"] == "completed", "pending": prior["status"] != "completed",
                     "status": "refreshed" if prior["status"] == "completed" else "refresh_pending",
                     "request_digest": identity, "webspace_ids": rooms}
+        requested_at = utc_now()
+        # A background catalog reconciliation preserves the time a user or
+        # lifecycle operation actually requested this priority room.
+        priority_at = requested_at
+        if expected_request_digest is not None:
+            priority_at = prior.get("priority_requested_at") or prior["requested_at"]
         atomic_write_json(path, {"schema": "adaos.application.materialization_request.v1",
             "application_id": application_id, "request_digest": identity, "webspace_ids": rooms,
             "priority_webspace_ids": priority,
-            "status": "pending", "requested_at": utc_now(), "attempts": 0})
+            **({"priority_requested_at": priority_at} if priority else {}),
+            "last_dispatch": int(prior.get("last_dispatch") or 0),
+            "priority_streak": int(prior.get("priority_streak") or 0),
+            "status": "pending", "requested_at": requested_at, "attempts": 0})
     return {"ok": False, "pending": True, "status": "refresh_pending",
             "request_digest": identity, "webspace_ids": rooms}
 
 
-def _prepare_materialization_work(state: Path, limit: int, now: datetime | None = None) -> list[tuple[Path, dict]]:
+@dataclass(slots=True)
+class _ProjectionRequest:
+    path: Path
+    record: dict
+    priority: set[str]
+    observations: dict[str, dict]
+    priority_requested_at: float
+    last_served_at: float
+    last_dispatch: int
+
+
+def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now: datetime):
     """One metadata snapshot per tick; no filesystem work on the Yjs owner."""
     paths = sorted((state / "applications/materialization_requests").glob("*.json"))
     if not paths:
@@ -83,34 +107,96 @@ def _prepare_materialization_work(state: Path, limit: int, now: datetime | None 
     grouped = {}
     for selection in ApplicationStore(state).list_runtime_selections():
         grouped.setdefault(selection.application_id, []).append(selection)
-    work = []
+    due = []
+    now_ts = now.timestamp()
+    sequence = 0
+    priority_streak = 0
+    revised = 0
     for path in paths:
-        if len(work) >= max(1, min(limit, 32)):
-            break
         request = json.loads(path.read_text(encoding="utf-8"))
+        if int(request.get("last_dispatch") or 0) > sequence:
+            sequence = request["last_dispatch"]
+            priority_streak = int(request.get("priority_streak") or 0)
         selections = grouped.get(request["application_id"], [])
         rooms = sorted(set(request["webspace_ids"]) | {s.webspace_id for s in selections})
         expected = _materialization_identity(request["application_id"], selections, rooms, request.get("priority_webspace_ids", []))
         if request.get("request_digest") != expected:
-            _record_materialization_request(state, request["application_id"], selections,
-                request.get("priority_webspace_ids", []), retained_webspace_ids=rooms)
+            if revised >= limit:
+                continue
+            saved = _record_materialization_request(state, request["application_id"], selections,
+                request.get("priority_webspace_ids", []), retained_webspace_ids=rooms,
+                expected_request_digest=request["request_digest"])
+            if saved["status"] == "superseded":
+                continue
             request = json.loads(path.read_text(encoding="utf-8"))
-        observed = now or datetime.now(timezone.utc)
-        previous = {item['webspace_id']: item for item in request.get('observations', [])}
-        due = any(not previous.get(room, {}).get('ok') and (
-            not previous.get(room, {}).get('next_retry_at')
-            or datetime.fromisoformat(previous[room]['next_retry_at']) <= observed) for room in rooms)
-        if request.get("status") != "completed" and (due or all(previous.get(room, {}).get('ok') for room in rooms)):
-            work.append((path, request))
+            revised += 1
+        if request.get("status") == "completed":
+            continue
+        priority = set(request.get("priority_webspace_ids", []))
+        previous = {item["webspace_id"]: item for item in request.get("observations", [])}
+        observations = {room: previous.get(room, {"webspace_id": room, "ok": False, "reason": "queued"})
+                        for room in sorted(rooms, key=lambda room: (room not in priority, room))}
+        requested = datetime.fromisoformat(request.get("priority_requested_at") or request["requested_at"]).timestamp()
+        observed = datetime.fromisoformat(request.get("observed_at") or request["requested_at"]).timestamp()
+        entry = _ProjectionRequest(path, request, priority, observations, requested, observed,
+                                   int(request.get("last_dispatch") or 0))
+        for room, observation in observations.items():
+            retry = observation.get("next_retry_at")
+            ready_at = datetime.fromisoformat(retry).timestamp() if retry else requested
+            if not observation["ok"] and (not retry or ready_at <= now_ts):
+                due.append((entry, room, ready_at))
+        if all(item["ok"] for item in observations.values()):
+            due.append((entry, None, requested))
+
+    # The checkpoint lives with each request and survives replacement and
+    # process restarts. After three addressed dispatches the oldest eligible
+    # work gets a turn, including when a tick has capacity for a single room.
+    work = []
+    chosen_apps = set()
+
+    def priority_order(item):
+        entry, room, ready_at = item
+        is_retry = bool(entry.observations[room].get("failure_count"))
+        return (entry.path in chosen_apps, is_retry, -entry.priority_requested_at,
+                entry.last_dispatch, ready_at, entry.path, room)
+
+    def fair_order(item):
+        entry, room, ready_at = item
+        return entry.last_served_at, entry.last_dispatch, ready_at, entry.path, room or ""
+
+    for _ in range(room_limit):
+        if not due:
+            break
+        sequence += 1
+        priority_rooms = [item for item in due if item[1] in item[0].priority]
+        if priority_rooms and priority_streak < 3:
+            # A new addressed selection gets a slot before retrying previously
+            # attempted rooms. Give other addressed applications a turn too.
+            chosen = min(priority_rooms, key=priority_order)
+            priority_streak += 1
+        else:
+            chosen = min(due, key=fair_order)
+            priority_streak = 0
+        entry, room, _ready_at = chosen
+        if entry.path not in chosen_apps and len(chosen_apps) >= limit:
+            break
+        due.remove(chosen)
+        work.append((entry, room, sequence, priority_streak))
+        chosen_apps.add(entry.path)
+        entry.last_served_at = now_ts
+        entry.last_dispatch = sequence
     return work
 
 
-def _record_materialization_observations(path: Path, request_digest: str, observations: list[dict], *, advance_attempt: bool = True) -> str | None:
+def _record_materialization_observations(path: Path, request_digest: str, observations: list[dict], *,
+                                        dispatch: int, priority_streak: int, advance_attempt: bool) -> str | None:
     with mutation_lock(path.with_suffix(".lock")):
         current = json.loads(path.read_text(encoding="utf-8"))
         if current.get("request_digest") != request_digest:
             return None
         done = all(item["ok"] for item in observations)
+        if dispatch > int(current.get("last_dispatch") or 0):
+            current.update(last_dispatch=dispatch, priority_streak=priority_streak)
         current.update(status="completed" if done else "pending", observed_at=utc_now(),
                        attempts=int(current.get("attempts") or 0) + int(advance_attempt), observations=observations)
         atomic_write_json(path, current)
@@ -126,62 +212,44 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
 
     owner = getattr(owner, "authority_context", None) or owner
     state = Path(owner.paths.state_dir())
-    results = []
+    results = {}
     observed = now or datetime.now(timezone.utc)
-    work = await asyncio.to_thread(_prepare_materialization_work, state, limit, observed)
-    remaining = max(1, min(room_limit, 32))
-    for path, request in work:
-        if not remaining:
-            break
+    work = await asyncio.to_thread(_prepare_materialization_work, state, max(1, min(limit, 32)),
+                                   max(1, min(room_limit, 32)), observed)
+    obsolete = set()
+    for entry, room, sequence, streak in work:
+        if entry.path in obsolete:
+            continue
+        request = entry.record
         application_id = request["application_id"]
-        priority = set(request.get("priority_webspace_ids", []))
-        rooms = sorted(request["webspace_ids"], key=lambda room: (room not in priority, room))
-        previous = {item["webspace_id"]: item for item in request.get("observations", [])}
-        observations = [previous.get(room, {"webspace_id": room, "ok": False, "reason": "queued"}) for room in rooms]
-        status = request.get("status")
-        attempted = False
-        for index, room in enumerate(rooms):
-            if observations[index].get("ok"):
-                continue
-            retry_at = observations[index].get('next_retry_at')
-            if retry_at and datetime.fromisoformat(retry_at) > observed:
-                continue
-            if not remaining:
-                break
-            remaining -= 1
+        if room is not None:
+            failures = int(entry.observations[room].get("failure_count") or 0)
             try:
                 navigation = current_navigation_projection(room)
-                if not navigation["ready"]:
-                    observations[index] = {
-                        "webspace_id": room,
-                        "ok": False,
-                        "reason": navigation["reason"],
-                    }
-                    raise RuntimeError(navigation["reason"])
-                await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
-                    room, application_id=application_id))
-                result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
-                    source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
-                    scenario_id=navigation["scenario_id"],
-                    scenario_resolution="active_projection" if navigation["scenario_id"] else None,
-                    request_id=navigation["request_id"])
-                observations[index] = {"webspace_id": room, "ok": bool(result.get("ok"))}
+                if navigation["ready"]:
+                    await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
+                        room, application_id=application_id))
+                    result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
+                        source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
+                        scenario_id=navigation["scenario_id"],
+                        scenario_resolution="active_projection" if navigation["scenario_id"] else None,
+                        request_id=navigation["request_id"])
+                    observation = {"webspace_id": room, "ok": bool(result.get("ok"))}
+                else:
+                    observation = {"webspace_id": room, "ok": False, "reason": navigation["reason"]}
             except Exception as exc:
-                if observations[index].get("reason") != "navigation_in_progress":
-                    observations[index] = {"webspace_id": room, "ok": False, "reason": type(exc).__name__}
-            if not observations[index]['ok']:
-                failures = int(previous.get(room, {}).get('failure_count', 0)) + 1
-                delay = min((5 if room in priority else 30) * 2 ** min(failures - 1, 6), 300)
-                observations[index].update(failure_count=failures,
+                observation = {"webspace_id": room, "ok": False, "reason": type(exc).__name__}
+            if not observation['ok']:
+                delay = min((5 if room in entry.priority else 30) * 2 ** min(failures, 6), 300)
+                observation.update(failure_count=failures + 1,
                     next_retry_at=(observed + timedelta(seconds=delay)).isoformat())
-            status = await asyncio.to_thread(_record_materialization_observations, path, request["request_digest"],
-                observations, advance_attempt=not attempted)
-            attempted = True
-            if status is None:
-                break
-        if not attempted:
-            status = await asyncio.to_thread(_record_materialization_observations, path, request["request_digest"],
-                observations, advance_attempt=False)
-        if status is not None:
-            results.append({"application_id": application_id, "status": status})
-    return results
+            entry.observations[room] = observation
+        status = await asyncio.to_thread(_record_materialization_observations, entry.path, request["request_digest"],
+            list(entry.observations.values()), dispatch=sequence, priority_streak=streak,
+            advance_attempt=room is not None and application_id not in results)
+        if status is None:
+            obsolete.add(entry.path)
+            results.pop(application_id, None)
+        else:
+            results[application_id] = {"application_id": application_id, "status": status}
+    return list(results.values())

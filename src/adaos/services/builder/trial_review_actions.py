@@ -205,7 +205,7 @@ def _notify(ctx, review, interaction, principal, locale):
 def reconcile(service, ctx):
     from adaos.services.artifact_pipeline.storage import mutation_lock
     from adaos.services.builder.trial_reviews import current_review
-    from adaos.services.component_updates import _notice_id
+    from adaos.services.builder.trial_presentation import review_notice_id
     from adaos.services.personalization_runtime import current_user_profile_service
 
     principal = owner_ref(ctx)
@@ -214,10 +214,10 @@ def reconcile(service, ctx):
     result = []
     with mutation_lock(service.root / ".review-delivery.lock", timeout_s=30):
         state = service._read()
-        for cid, source in state.get("review_sources", {}).items():
+        for source in state.get("review_sources", {}).values():
             if source["target"].get("subnet_id") != current_subnet_id(ctx):
                 continue
-            nid = _notice_id("scenario", source["target"]["scenario_id"], cid)
+            nid = review_notice_id(source)
             identity = "trial-review." + hashlib.sha256(f"{principal}|{nid}".encode()).hexdigest()[:36]
             try:
                 notice = state["notices"].get(nid)

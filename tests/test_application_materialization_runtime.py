@@ -4,7 +4,7 @@ import asyncio
 import json
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from adaos.domain.application import RuntimeSelection
@@ -216,3 +216,84 @@ def test_navigation_in_progress_defers_background_projection(tmp_path, monkeypat
     assert rebuilds == []
     request = json.loads(materialization.request_path(tmp_path, "app0").read_text())
     assert request["observations"][0]["reason"] == "navigation_in_progress"
+
+
+def test_new_addressed_application_runs_ahead_of_full_legacy_backlog(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=20)
+    paths = sorted((tmp_path / "applications/materialization_requests").glob("*.json"))
+    application = json.loads(paths[-1].read_text())["application_id"]
+    stale = json.loads(paths[0].read_text())["application_id"]
+    materialization.request_materialization(owner, stale, webspace_ids=("legacy-desk",))
+    for path in paths[:-1]:
+        record = json.loads(path.read_text())
+        record.update(requested_at="2026-01-01T00:00:00+00:00", attempts=6500)
+        if record["application_id"] == stale:
+            # A change in the catalog triggers an internal regeneration on this
+            # tick, without a new user request for the old priority desk.
+            record.update(priority_requested_at=record["requested_at"], request_digest="old")
+        atomic_write_json(path, record)
+    materialization.request_materialization(owner, application, webspace_ids=("review-desktop",))
+    calls = []
+
+    async def rebuild(room, **_kwargs):
+        calls.append(room)
+        return {"ok": True}
+
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_, **__: None)
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    result = asyncio.run(materialization.reconcile_materializations(owner, limit=2, room_limit=3))
+    assert calls[0] == "review-desktop"
+    assert 1 < len(calls) <= 3 and len(result) <= 2
+    record = json.loads(paths[-1].read_text())
+    assert record["observations"][0] == {"webspace_id": "review-desktop", "ok": True}
+
+    # A second click and a new process tick pick up the same receipt.
+    materialization.request_materialization(owner, application, webspace_ids=("review-desktop",))
+    assert json.loads(paths[-1].read_text()) == record
+    asyncio.run(materialization.reconcile_materializations(owner, limit=2, room_limit=3))
+    assert calls.count("review-desktop") == 1
+
+
+def test_one_room_ticks_serve_due_retry_amid_continuous_addressed_arrivals(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+
+    observed = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(materialization, "utc_now", lambda: observed.isoformat())
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
+    old = materialization.request_path(tmp_path, "app0")
+    record = json.loads(old.read_text())
+    record["observations"] = [{"webspace_id": "isolated-0", "ok": False, "failure_count": 8,
+                              "next_retry_at": (observed + timedelta(minutes=5)).isoformat()}]
+    atomic_write_json(old, record)
+    calls = []
+
+    async def rebuild(room, **_kwargs):
+        calls.append(room)
+        return {"ok": True}
+
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_, **__: None)
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    for index in range(5):
+        observed += timedelta(minutes=1)
+        if index == 3:
+            observed += timedelta(minutes=2)
+        app, room = f"incoming-{index}", f"review-{index}"
+        materialization.request_materialization(owner, app, webspace_ids=(room,))
+        materialization.request_materialization(owner, app, webspace_ids=(room,))
+        asyncio.run(materialization.reconcile_materializations(owner, limit=1, room_limit=1, now=observed))
+        assert len(calls) == index + 1
+    assert calls == ["review-0", "review-1", "review-2", "isolated-0", "review-4"]
+    assert json.loads(old.read_text())["status"] == "completed"
+    # An obsolete digest may be replaced; process scheduling survives the replacement.
+    dispatch = json.loads(old.read_text())["last_dispatch"]
+    materialization.request_materialization(owner, "app0", webspace_ids=("new-desk",))
+    replacement = json.loads(old.read_text())
+    assert replacement["last_dispatch"] == dispatch
+    stale_repair = materialization._record_materialization_request(
+        tmp_path, "app0", [], (), expected_request_digest=record["request_digest"])
+    assert stale_repair["status"] == "superseded"
+    assert json.loads(old.read_text()) == replacement

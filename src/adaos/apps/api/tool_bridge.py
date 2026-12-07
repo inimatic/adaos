@@ -3288,6 +3288,50 @@ async def _authorize_scoped_tool_call(
         raise HTTPException(status_code=403, detail={"error": "caller_access_denied", "reason": decision.reason_code})
 
 
+def _shared_skill_trial_address(ctx, manager, webspace, host_id, host_digest, skill):
+    """Find a separately selected Trial behind a real host's shared skill."""
+    from adaos.services.applications.access import ApplicationAccessError
+    from adaos.services.applications.access_management import ApplicationAccessManagementService
+    from adaos.services.applications.runtime import get_application_service
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    if _declared_skill_webui_owner(manager, skill_name=skill, dev=False) != "shared":
+        return None
+    state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
+    management = ApplicationAccessManagementService(get_application_service(state))
+    store = management.store
+    try:
+        active_release = store.get_runtime_selection(webspace, host_id).release_digest
+    except FileNotFoundError:
+        try:
+            installed = store.get_installation(host_id)
+        except FileNotFoundError:
+            return None
+        if installed.status != "active":
+            return None
+        active_release = installed.installed_release_digest
+    if active_release != host_digest:
+        raise TrialRuntimeUnavailable("Application release is not active in this Webspace")
+    if ("skill", skill) in store.release_component_keys(host_id, host_digest):
+        return None
+    try:
+        provider = management.resolve_runtime_context(skill_name=skill, webspace_id=webspace)
+    except ApplicationAccessError as exc:
+        raise TrialRuntimeUnavailable("Shared skill provider is ambiguous or unavailable") from exc
+    selection = _mapping(_mapping(provider).get("runtime_selection"))
+    if not str(selection.get("runtime_root_ref") or "").startswith("trial:"):
+        return None
+    if (provider["application_id"] == host_id or selection.get("webspace_id") != webspace
+            or selection.get("application_id") != provider["application_id"]
+            or selection.get("release_digest") != provider["release_digest"]):
+        raise TrialRuntimeUnavailable("Shared skill provider selection changed")
+    package = next((item for item in provider["release"].project_release.components
+                    if item.kind == "skill" and item.artifact_id == skill), None)
+    if not package or not package.digest:
+        raise TrialRuntimeUnavailable("Selected shared skill package is unavailable")
+    return provider["application_id"], provider["release_digest"], package.digest
+
+
 async def _selected_trial_exact_singleflight(
     ctx: AgentContext,
     webspace: str,
@@ -3516,18 +3560,30 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
         # A DEV webspace is authoritative for its preview rail. Selecting a
         # production Trial first can otherwise bind one declarative read to an
         # older beta runtime while the rest of the page uses DEV.
+        shared_address = None
         if body.dev or implicit_dev_webspace:
             trial_runtime = None
         elif has_exact_application_authority:
+            skill = body.tool.partition(":")[0]
+            host_id = _first_text(request_context.get("application_id"))
+            host_digest = _first_text(request_context.get("application_release_digest"))
             trial_runtime = await _selected_trial_exact_singleflight(
-                ctx,
-                webspace,
-                _first_text(request_context.get("application_id")),
-                _first_text(request_context.get("application_release_digest")),
-                "skill",
-                body.tool.partition(":")[0],
-                True,
+                ctx, webspace, host_id, host_digest, "skill", skill, True,
             )
+            # The page can embed a skill from another Application. Select it
+            # before comparing the requested effect or scoped grant against a
+            # Workspace manifest belonging to an older version.
+            if trial_runtime is None and (getattr(ctx, "authority_state_dir", None)
+                    or callable(getattr(getattr(ctx, "paths", None), "state_dir", None))):
+                workspace_manager = await _skill_manager_for_context(ctx)
+                shared_address = await asyncio.to_thread(_shared_skill_trial_address,
+                    ctx, workspace_manager, webspace, host_id, host_digest, skill)
+                if shared_address:
+                    provider_id, provider_digest, package_digest = shared_address
+                    trial_runtime = await _selected_trial_exact_singleflight(
+                        ctx, webspace, provider_id, provider_digest, "skill", skill, True)
+                    if trial_runtime is None or trial_runtime.identity(skill).get("package_digest") != package_digest:
+                        raise TrialRuntimeUnavailable("Selected shared skill package changed")
         else:
             trial_runtime = await asyncio.to_thread(
                 selected_trial,
@@ -3544,6 +3600,10 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
                 trial_runtime,
                 body.tool.partition(":")[0],
             )
+            if shared_address and await asyncio.to_thread(
+                _declared_skill_webui_owner, resolved_manager, skill_name=skill, dev=False
+            ) != "shared":
+                raise TrialRuntimeUnavailable("Selected provider does not expose a shared skill")
             context = dict(body.context or {})
             context["runtime_selection"] = trial_runtime.identity(body.tool.partition(":")[0])
             body = body.model_copy(update={"context": context})
@@ -3609,6 +3669,8 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
         }
         if resolved_manager is not None:
             impl_options["resolved_manager"] = resolved_manager
+        if shared_address:
+            impl_options["shared_provider_address"] = shared_address
         return await _call_tool_impl(body, request, response, ctx, **impl_options)
     try:
         response.headers["X-AdaOS-Idempotency-Key"] = key
@@ -3622,6 +3684,8 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
         }
         if resolved_manager is not None:
             impl_options["resolved_manager"] = resolved_manager
+        if shared_address:
+            impl_options["shared_provider_address"] = shared_address
         result = await _call_tool_impl(body, request, response, ctx, **impl_options)
     except HTTPException as exc:
         try:
@@ -3783,6 +3847,7 @@ async def _call_tool_impl(
     *,
     trial_runtime=None,
     resolved_manager=None,
+    shared_provider_address: tuple[str, str, str] | None = None,
     outer_timings: Mapping[str, float] | None = None,
     implicit_dev_webspace: bool | None = None,
 ):
@@ -4028,6 +4093,14 @@ async def _call_tool_impl(
         if current_application() is None:
             raise HTTPException(status_code=403, detail="desktop_application_authority_required")
     verified_runtime = _mapping(_mapping(application_access).get("context"))
+    if shared_provider_address and (
+        tuple(verified_runtime.get(key) for key in ("application_id", "release_digest", "package_digest"))
+        != shared_provider_address
+        or verified_runtime.get("webspace_id") != _resolve_tool_webspace_id(payload, context=body.context)
+        or not str(verified_runtime.get("runtime_root_ref") or "").startswith("trial:")
+    ):
+        raise HTTPException(status_code=409, detail={"error": "trial_runtime_unavailable",
+                            "message": "Shared provider changed during Application admission"})
     if (
         not body.dev
         and trial_runtime is None
