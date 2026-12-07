@@ -254,11 +254,20 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
 
     def evidence(value):
         binding = sidecar_binding(value)
+        admission = None
+        if ready(value):
+            def resource_observation():
+                return json.loads((base / "state/runtime-admission/observation.json").read_text(encoding="utf-8"))
+            admission = wait_until(resource_observation,
+                lambda item: item.get("runtime_instance_id") == value["runtime_instance_id"]
+                    and item.get("supervised") is True,
+                seconds=15, label="current Core shared resource admission")
         return {"core_pid": core_listener_pid(), "core_managed_pid": value.get("managed_pid"),
                 "runtime_instance_id": value.get("runtime_instance_id"),
                 "sidecar_pid": binding[0] if binding else None,
                 "sidecar_epoch": binding[1] if binding else None, "source_profile": value.get("source_profile"),
-                "runtime_state": value.get("runtime_state"), "managed_matches_source": value.get("managed_matches_source")}
+                "runtime_state": value.get("runtime_state"), "managed_matches_source": value.get("managed_matches_source"),
+                "resource_admission": admission}
 
     receipt = {"profile": "supervised_checkout", "sidecar_implementation": implementation, "steps": []}
     with (tmp_path / "supervisor.log").open("ab") as log:

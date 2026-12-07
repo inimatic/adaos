@@ -7,6 +7,7 @@ application payloads or authorization decisions are cached here.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -16,7 +17,8 @@ from adaos.services.runtime_executor import runtime_default_executor_snapshot
 
 DEFERRABLE_OWNERS = frozenset({
     "builder.work_plan", "builder.trial_rework",
-    "applications.auto_update", "applications.publication",
+    "builder.detached_execution",
+    "applications.registry_sync", "applications.auto_update", "applications.publication",
     "applications.materialization_background",
 })
 
@@ -36,9 +38,13 @@ class RuntimePressureGate:
         self._observed_at: float | None = None
         self._reasons: tuple[str, ...] = ()
         self._sample: dict[str, Any] = {}
+        self._shared_state_dir: Path | None = None
+        self._shared_closed = False
+        self._shared_publication = "not_configured"
+        self._publish_lock = threading.Lock()
         self._high = self._healthy = self._deferrals = 0
 
-    def start(self) -> None:
+    def start(self, *, shared_state_dir: Path | None = None) -> None:
         with self._lock:
             self._running = True
             self._state = "warming"
@@ -46,11 +52,16 @@ class RuntimePressureGate:
             self._high = self._healthy = self._deferrals = 0
             self._reasons = ()
             self._sample = {}
+            self._shared_state_dir = shared_state_dir
+            self._shared_closed = False
+            self._shared_publication = "warming" if shared_state_dir else "not_configured"
 
     def stop(self) -> None:
+        self.close_shared_admission()
         with self._lock:
             self._running = False
             self._state = "not_observed"
+            self._shared_state_dir = None
 
     def observe(self, sample: dict[str, Any], reasons: tuple[str, ...], *, now: float | None = None) -> None:
         with self._lock:
@@ -78,7 +89,7 @@ class RuntimePressureGate:
                 return True  # Offline CLI/test fixtures are not serving a node.
             current = time.monotonic() if now is None else now
             fresh = self._observed_at is not None and current - self._observed_at <= 4.0
-            allowed = self._state == "normal" and fresh and active_deferrable < _work_budget()
+            allowed = self._state == "normal" and fresh and not self._shared_closed and active_deferrable < _work_budget()
             if not allowed:
                 self._deferrals += 1
             return allowed
@@ -89,22 +100,68 @@ class RuntimePressureGate:
             state = "observation_stale" if self._running and age is not None and age > 4.0 else self._state
             return {"schema": "adaos.runtime_resource_admission.v1", "state": state,
                     "observed_age_s": age, "reasons": list(self._reasons), "sample": dict(self._sample),
-                    "deferrable_active_limit": _work_budget(), "deferred_total": self._deferrals}
+                    "deferrable_active_limit": _work_budget(), "deferred_total": self._deferrals,
+                    "shared_observation": self._shared_publication}
+
+    def shared_state_dir(self) -> Path | None:
+        with self._lock:
+            return self._shared_state_dir
+
+    def record_shared_deferral(self) -> None:
+        with self._lock:
+            self._deferrals += 1
+
+    def publish_shared_observation(self) -> None:
+        from adaos.services.runtime_identity import runtime_instance_id, runtime_shared_state_write_authorized
+        from adaos.services.runtime_work_budget import publish_observation
+        import psutil
+
+        if not self._publish_lock.acquire(blocking=False):
+            return
+        try:
+            with self._lock:
+                directory = self._shared_state_dir
+                state = "draining" if self._shared_closed else self._state
+                if self._observed_at is None or time.monotonic() - self._observed_at > 4.0:
+                    state = "draining" if self._shared_closed else "observation_stale"
+            if directory is None or not runtime_shared_state_write_authorized():
+                return
+            try:
+                published = publish_observation(directory, state=state, limit=_work_budget(),
+                    runtime_instance_id=runtime_instance_id(), creation_time=psutil.Process().create_time(),
+                    supervised=str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").lower() in {"1", "true", "yes"})
+                publication = "published" if published else "authority_unavailable"
+            except (OSError, TimeoutError, psutil.Error):
+                # A missing/stale receipt closes new cross-process admission.
+                # The active Core must not depend on a successful disk write.
+                publication = "unavailable"
+            with self._lock:
+                self._shared_publication = publication
+        finally:
+            self._publish_lock.release()
+
+    def close_shared_admission(self) -> None:
+        with self._lock:
+            if self._shared_state_dir is None or self._shared_closed:
+                return
+            self._shared_closed = True
+        self.publish_shared_observation()
 
 
 GATE = RuntimePressureGate()
 
 
 class RuntimePressureMonitor:
-    def __init__(self, *, observe_event_loop: bool = True) -> None:
+    def __init__(self, *, observe_event_loop: bool = True, shared_state_dir: Path | None = None) -> None:
         self._observe_event_loop = observe_event_loop
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="adaos-resource-pressure", daemon=True)
         self._previous_rejected: dict[str, int] = {}
         self._previous_disk: tuple[float, int, int, int | None, int, int] | None = None
+        self._shared_state_dir = shared_state_dir
 
     def start(self) -> None:
-        GATE.start()
+        GATE.start(shared_state_dir=self._shared_state_dir)
         self._thread.start()
 
     def stop(self) -> None:
@@ -181,4 +238,5 @@ class RuntimePressureMonitor:
             except Exception:
                 sample, reasons = {}, ("host_sample_unavailable",)
             GATE.observe(sample, reasons)
+            GATE.publish_shared_observation()
             self._stop.wait(1.0)

@@ -13,6 +13,7 @@ from adaos.apps.bootstrap import init_ctx
 from adaos.services.agent_context import get_ctx
 from adaos.services.builder.automation import BuilderAutomationService, _now_iso
 from adaos.services.builder.worker_identity import worker_core_identity, worker_runtime_identity
+from adaos.services.runtime_lifecycle import admit_runtime_work
 from adaos.services.settings import Settings
 
 
@@ -100,7 +101,19 @@ def _run_until_settled(
         if status in _TERMINAL_STATUSES:
             return _settled_result(service, dict(session or {}))
         if status in _QUEUE_STATUSES:
-            service._run_worker(str(session_id))
+            # The actual detached worker, not its launcher, owns the shared
+            # slot through task execution and Builder's finalization. A
+            # replacement Core observes the same kernel-held slot.
+            state_dir = getattr(service, "state_dir", None)
+            require_shared = str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").lower() in {"1", "true", "yes"}
+            with admit_runtime_work("builder.detached_execution", str(session_id),
+                                    state_dir=Path(state_dir) if state_dir is not None else None,
+                                    require_shared=require_shared) as admitted:
+                if admitted:
+                    service._run_worker(str(session_id))
+            if not admitted:
+                sleep(max(0.05, float(poll_interval_seconds)))
+                continue
             session = service._find_session_by_id(str(session_id))
             status = str((session or {}).get("status") or "").strip().lower()
             if status in _TERMINAL_STATUSES:

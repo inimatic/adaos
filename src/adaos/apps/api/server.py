@@ -2196,7 +2196,8 @@ async def _runtime_context(app: FastAPI):
         event_loop_watchdog.start()
     app.state.runtime_event_loop_watchdog = event_loop_watchdog
     from adaos.services.runtime_pressure import RuntimePressureMonitor
-    pressure_monitor = RuntimePressureMonitor(observe_event_loop=_runtime_event_loop_lag_monitor_enabled())
+    pressure_monitor = RuntimePressureMonitor(observe_event_loop=_runtime_event_loop_lag_monitor_enabled(),
+                                              shared_state_dir=Path(get_ctx().paths.state_dir()))
     pressure_monitor.start()
     app.state.runtime_pressure_monitor = pressure_monitor
     if runtime_shared_state_write_authorized():
