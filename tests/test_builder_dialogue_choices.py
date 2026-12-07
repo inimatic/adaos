@@ -383,7 +383,7 @@ def test_confirmed_selection_restores_only_that_participants_topic(monkeypatch, 
     turn = {"status": "ready", "scope": "projectless", "actor_ref": actor, "focus_ref": focus, "user_ref": "user:owner",
             "principal_route": meta, "webspace_id": ws, "projects": projects, "thread_id": intake, "conversation_id": cid,
             "source_message_id": "source:" + ws, "locale": "ru", "frame": frame}
-    _receiver(monkeypatch, turn, projects)
+    _, portfolio = _receiver(monkeypatch, turn, projects)
     monkeypatch.setattr(dialogue_ingress.compositions, "get", lambda project: {
         "components": {"owned": [{"role": "primary", "ref": "scenario:boats"}]}})
     monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component", lambda ref: {"id": "pier", "primary_ref": ref})
@@ -419,6 +419,9 @@ def test_confirmed_selection_restores_only_that_participants_topic(monkeypatch, 
     observations = conversation_store.read_topic_action_outcomes(source, thread_id=thread, actor_id=actor,
         user_ref="user:owner", focus_ref=focus, **account)
     assert observations == [{"status": "succeeded", "operation": "builder.project.select", "receipt_ref": "project:pier"}]
+    portfolio.clear()
+    assert ordinary(event="after-withdrawal")[0] == intake
+    assert ordinary(event="stale-link", explicit=thread)[0] == intake
 
 
 def test_switch_from_an_active_project_preserves_the_original_change_until_the_owner_receives_a_choice(workflow_project, monkeypatch):

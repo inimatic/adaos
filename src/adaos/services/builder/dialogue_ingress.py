@@ -201,8 +201,13 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
     saved = conversation_store.last_confirmed_topic(
         conversation_id=conversation_id, webspace_id=workspace, owner=conversation_links.BUILDER_OWNER,
         actor_id=actor, user_ref=user, focus_ref=focus)
-    if saved and requested in {intake, saved["source_thread_id"]}:
-        return saved["thread_id"]
+    if saved and requested in {intake, saved["source_thread_id"], saved["thread_id"]}:
+        from .dialogue_decisions import owned_project_topic
+        try:
+            current = owned_project_topic(saved["project_ref"], user)
+        except (ValueError, PermissionError, FileNotFoundError, compositions.ProjectCompositionError):
+            return intake
+        return current if current == saved["thread_id"] else intake
     return requested
 
 
