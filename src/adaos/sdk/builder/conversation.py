@@ -88,7 +88,8 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
         return unavailable("dialogue_provider_unavailable")
     except (ValueError, ValidationError):
         return unavailable("dialogue_invalid_response")
-    return {**result, "transport": transport, "model": model, "selection_source": source, "context_read": receipt}
+    return {**result, "source_message_id": request_id, "transport": transport, "model": model,
+            "selection_source": source, "context_read": receipt}
 
 
 def respond_in_application(text: str, *, application_id: str, request_id: str, locale: str = "en",

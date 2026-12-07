@@ -625,35 +625,66 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
 }
 
 
-def _implementation_sdk_contract_bundle() -> dict[str, Any]:
-    # These are contracts of the loaded Core build, not live node state. Avoid
-    # re-reflecting the entire SDK for every packet/repair while keeping callers
-    # from mutating the process-local canonical projection.
-    return copy.deepcopy(_cached_implementation_sdk_contract_bundle())
+def _implementation_sdk_contract_bundle(checks=()) -> dict[str, Any]:
+    """Include public functions explicitly named by this task, with their related contracts."""
+    bundle = copy.deepcopy(_cached_implementation_sdk_contract_bundle())
+    catalog = _exported_implementation_functions()
+    selected = set(_named_sdk_functions(catalog, checks))
+    from adaos.services.builder.dialogue import authoring_contract
+    dialogue = authoring_contract()
+    if selected.intersection(dialogue["methods"]):
+        selected.update(dialogue["methods"])
+        bundle["response_contracts"]["builder_dialogue"] = dialogue
+    included = {entry["name"] for entry in bundle["contracts"]}
+    bundle["contracts"].extend(copy.deepcopy(catalog[name]) for name in sorted(selected - included))
+    bundle["authority"]["content_digest"] = "sha256:" + hashlib.sha256(
+        json.dumps({"contracts": bundle["contracts"], "responses": bundle["response_contracts"]},
+                   ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return bundle
 
 
-def _named_sdk_signatures(bundle, checks):
-    """Resolve explicit SDK references from accepted checks against this Core's exports."""
-    contracts = {entry["name"]: entry["signature"] for entry in bundle["contracts"]}
+def _named_sdk_functions(catalog, checks):
     selected = []
     for check in checks:
         for token in re.findall(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", check):
             name = token if token.startswith("adaos.sdk.") else "adaos.sdk." + token
-            if name in contracts and contracts[name] not in selected:
-                selected.append(contracts[name])
+            if name not in catalog and not token.startswith("adaos.sdk."):
+                matches = [key for key in catalog if key.endswith("." + token)]
+                if len(matches) == 1:
+                    name = matches[0]
+            if name in catalog and name not in selected:
+                selected.append(name)
                 if len(selected) == 12:
                     return selected
     return selected
 
 
 @lru_cache(maxsize=1)
-def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
-    """Return the bounded public SDK closure needed by application realization."""
-
+def _exported_implementation_functions():
     import importlib
     import inspect
 
     from adaos.sdk.core.exporter import export as sdk_export
+    functions = {}
+    for item in sdk_export(level="std")["tools"]:
+        name, module = item["name"], item.get("module", "")
+        if item.get("kind") != "sdk_function" or not module.startswith("adaos.sdk."):
+            continue
+        fn = getattr(importlib.import_module(module), name.rsplit(".", 1)[-1])
+        functions[name] = {"name": name, "module": module, "signature": f"{name}{inspect.signature(fn)}",
+                           "summary": item.get("summary") or ""}
+    return functions
+
+
+def _named_sdk_signatures(bundle, checks):
+    contracts = {entry["name"]: entry["signature"] for entry in bundle["contracts"]}
+    return [contracts[name] for name in _named_sdk_functions(contracts, checks)]
+
+
+@lru_cache(maxsize=1)
+def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
+    """Return the bounded baseline shared by isolated implementation workers."""
     from adaos.sdk.applications import operation_activity_contract
     from adaos.services.ai.contracts import connection_status_contract
     from adaos.services.applications.data_lifecycle import automation_data_contract
@@ -661,50 +692,13 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
     from adaos.services.conversational_communication_contract import automation_contract
     from adaos.services.builder.ui_patch_validation import patch_contract
 
-    exported = sdk_export(
-        level="std",
-        query=(
-            "llm content images resources access caller invocation request id require automation inventory "
-            "external provider fleet skill data root lifecycle ensure database "
-            "generate operate query applications development current builder preview system operational snapshot resource member application "
-            "rename subnet node core update autoupdate runtime controls rasa log level conversation published agents"
-            " subscription codex usage quota rolling 7d 30d"
-        ),
-        limit=64,
-    )
-    exported_tools = list(exported.get("tools") or [])
-    exported_names = {str(item.get("name") or "") for item in exported_tools}
-    for symbol in sorted(_IMPLEMENTATION_SDK_SYMBOLS - exported_names):
-        targeted = sdk_export(
-            level="std",
-            query=" ".join(symbol.rsplit(".", 2)[-2:]),
-            limit=64,
-        )
-        exported_tools.extend(targeted.get("tools") or [])
-    contracts = []
-    seen_contracts: set[str] = set()
-    for item in exported_tools:
-        name = str(item.get("name") or "")
-        if name not in _IMPLEMENTATION_SDK_SYMBOLS or name in seen_contracts:
-            continue
-        seen_contracts.add(name)
-        module_name = str(item.get("module") or "")
-        function = getattr(importlib.import_module(module_name), name.rsplit(".", 1)[-1])
-        contracts.append(
-            {
-                "name": name,
-                "module": module_name,
-                "signature": f"{name}{inspect.signature(function)}",
-                "summary": str(item.get("summary") or ""),
-            }
-        )
-    present = {str(item.get("name") or "") for item in contracts}
-    missing = sorted(_IMPLEMENTATION_SDK_SYMBOLS - present)
+    functions = _exported_implementation_functions()
+    missing = sorted(_IMPLEMENTATION_SDK_SYMBOLS - functions.keys())
     if missing:
         raise RuntimeError(
             "public implementation SDK export is incomplete: " + ", ".join(missing)
         )
-    contracts.sort(key=lambda item: str(item["name"]))
+    contracts = [functions[name] for name in sorted(_IMPLEMENTATION_SDK_SYMBOLS)]
     return {
         "schema": "adaos.builder.public_sdk_contracts.v1",
         "authority": {
@@ -5214,11 +5208,7 @@ def _model_root_mcp_profile(
 ) -> dict[str, Any] | None:
     """Project the smallest task MCP catalog still useful to the model.
 
-    Descriptor prefetch normally removes Root MCP from the model turn because
-    the trusted worker has already materialized the requested descriptors.
-    Dev Tickets are different: they are live, addressable work records.  Keep
-    their read-only tools available while hiding the already-prefetched
-    descriptor/runtime catalog.
+    Keep exact ticket reads and scoped discovery for requirements missing from the prefetch.
     """
 
     profile = dict(root_mcp or {})
@@ -5236,12 +5226,18 @@ def _model_root_mcp_profile(
         for item in [*(mcp.get("scope") or []), *(mcp.get("requested_scope") or [])]
         if str(item).strip()
     }
-    if "read_development_tickets" not in scopes:
-        return None
-    ticket_tools = task_scope_enabled_tools(["read_development_tickets"])
-    admitted_tools = effective_mcp_tool_scope(profile).tools
+    useful = task_scope_enabled_tools(["read_development_tickets"]) if "read_development_tickets" in scopes else []
+    if "read_requirements" in scopes:
+        hints = ((assignment.get("realize_request") or {}).get("artifacts") or {}).get("repair_hints") or {}
+        checks = _string_list(hints.get("acceptance_checks")) if isinstance(hints, Mapping) else []
+        if checks:
+            required = _named_sdk_functions(_exported_implementation_functions(), checks)
+            prefetched = {row.get("item_id") for row in descriptor_working_set.get("details", ()) if isinstance(row, Mapping)}
+            if any(name not in prefetched for name in required):
+                useful.extend(("search_descriptors", "get_descriptor_item"))
+    admitted = effective_mcp_tool_scope(profile)
     profile["enabled_tools"] = [
-        tool for tool in ticket_tools if admitted_tools is None or tool in admitted_tools
+        tool for tool in useful if tool not in admitted.disabled_tools and (admitted.tools is None or tool in admitted.tools)
     ]
     return profile if profile["enabled_tools"] else None
 
@@ -12293,13 +12289,13 @@ class LocalSkillFactoryWorker:
             # revision, invalidation and unavailable-state contracts required to
             # repair an existing integration without inventing runtime semantics.
             public_sdk_contracts_path = input_dir / "public-sdk-contracts.json"
-            sdk_contracts = _implementation_sdk_contract_bundle()
-            _write_compact_json(public_sdk_contracts_path, sdk_contracts)
             hints = artifacts.get("repair_hints") or {}
-            if isinstance(hints, Mapping):
-                signatures = _named_sdk_signatures(sdk_contracts, _string_list(hints.get("acceptance_checks")))
-                if signatures:
-                    packet["required_sdk_signatures"] = signatures
+            checks = _string_list(hints.get("acceptance_checks")) if isinstance(hints, Mapping) else []
+            sdk_contracts = _implementation_sdk_contract_bundle(checks)
+            _write_compact_json(public_sdk_contracts_path, sdk_contracts)
+            signatures = _named_sdk_signatures(sdk_contracts, checks)
+            if signatures:
+                packet["required_sdk_signatures"] = signatures
             packet["public_sdk_contracts_ref"] = (
                 public_sdk_contracts_path.resolve().as_posix()
             )
@@ -12859,10 +12855,10 @@ The trusted worker already performed the task-scoped MCP search and exact
 drill-downs above. Treat this bounded projection as authoritative evidence.
 The complete receipt is available at
 `{(input_dir / 'descriptor-working-set.json').resolve().as_posix()}`; inspect only
-specific missing fields and never print the whole file. Do not repeat descriptor
-discovery. When the task-scoped Root route is present, its read-only Dev Ticket
-tools remain available for an exact ticket or artifact drill-down; use them only
-when the compact approved brief is insufficient.
+specific missing fields and never print the whole file. Reuse descriptors already present.
+For a missing SDK method or result field, first use the indexed public SDK contracts.
+If the task route lists search_descriptors and get_descriptor_item, look up the missing
+method in sdk_metadata. Use the admitted Dev Ticket tools for an exact ticket or artifact.
 """
         elif root_mcp:
             root_mcp_section = f"""## Task-scoped Root MCP route
@@ -12881,7 +12877,7 @@ After an observed failure, search admitted logs narrowly and page only when need
 never infer host paths, dump logs, or treat diagnostics as acceptance evidence.
 Do not list MCP resources or resource templates, and do not invoke this route
 through a shell, HTTP client, or bearer-token environment expansion.
-For a missing capability, call narrow `search_descriptors`, then
+When these two tools are listed for this task, look up a missing capability using `search_descriptors`, then
 `get_descriptor_item`; use `descriptor_ids:["sdk_metadata"]` for SDK-only search.
 Reuse results. Report observed call failures and blockers; a hidden tool is not a
 Root outage. Never inspect bearer-token environment values.

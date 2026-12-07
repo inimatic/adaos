@@ -22,6 +22,33 @@ FACT = {"project_ref": "project:q", "revision": "ui1", "source_ref": "check:rota
 PROJECTS = [{"project_ref": "project:q", "name": "Reference"}]
 
 
+def test_isolated_worker_receives_named_sdk_contracts_and_only_missing_scoped_discovery():
+    from adaos.services import skill_factory_worker as worker
+
+    checks = ["Call adaos.sdk.builder.conversation.respond_in_application and prompt_context.set_preferences.",
+              "Use adaos.sdk.continuations.get for this checkpoint."]
+    bundle = worker._implementation_sdk_contract_bundle(checks)
+    names = {row["name"]: row["signature"] for row in bundle["contracts"]}
+    assert set(bundle["response_contracts"]["builder_dialogue"]["methods"]) <= names.keys()
+    assert "inherit_llm_model" in names["adaos.sdk.developer.prompt_context.set_preferences"]
+    assert "request_id" in names["adaos.sdk.builder.conversation.respond"]
+    assert "key" in names["adaos.sdk.continuations.get"]
+    assert "builder_dialogue" not in worker._implementation_sdk_contract_bundle()["response_contracts"]
+    assert bundle["authority"]["content_digest"] == worker._implementation_sdk_contract_bundle(checks)["authority"]["content_digest"]
+    assignment = {"mcp": {"scope": ["read_requirements", "read_development_tickets"]},
+                  "realize_request": {"artifacts": {"repair_hints": {"acceptance_checks": checks}}}}
+    route = {"enabled": True, "url": "http://localhost/mcp",
+             "enabled_tools": ["get_dev_ticket", "search_descriptors", "get_descriptor_item", "runtime_log"]}
+    prefetched = {"details": [{"item_id": "unrelated"}]}
+    selected = worker._model_root_mcp_profile(assignment, route, descriptor_working_set=prefetched)
+    assert set(selected["enabled_tools"]) == {"get_dev_ticket", "search_descriptors", "get_descriptor_item"}
+    denied = worker._model_root_mcp_profile(assignment, {**route, "disabled_tools": ["search_descriptors"]},
+                                            descriptor_working_set=prefetched)
+    assert "search_descriptors" not in denied["enabled_tools"]
+    complete = {"details": [{"item_id": name} for name in names]}
+    assert worker._model_root_mcp_profile(assignment, route, descriptor_working_set=complete)["enabled_tools"] == ["get_dev_ticket"]
+
+
 def test_history_is_limited_to_predecessors_in_one_verified_thread():
     rows = [{"id": str(i), "role": "user", "text": str(i)} for i in range(10)]
     rows += [{"id": "m.builder.accepted.1", "role": "hub", "text": "ack"},

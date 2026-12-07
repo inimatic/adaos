@@ -2063,6 +2063,29 @@ class BuilderAutomationService:
             },
         )
 
+    def prepare_installed_iteration(self, *, object_type, object_id, application_id, basis_ref, package_id,
+                                    goal, cards, actor, expected_generation, predecessor) -> bool:
+        """Bind an approved implementation package to its installed Application and predecessor."""
+        from .release_basis import require_current
+
+        workflow = self._workflow()
+        basis = require_current(workflow.state_dir, basis_ref)["basis"]
+        installation = basis.get("installation") or {}
+        if (basis["application_id"] != application_id or installation.get("status") not in {"active", "degraded"}
+                or not installation.get("release_digest")):
+            return False
+        issues = [{"issue_id": card["ticket_id"], "title": card["outcome"][:240], "lane": "automation",
+                   "status": "open", "acceptance_criteria": card["checks"], "source_message_ids": [card["ticket_id"]]}
+                  for card in cards]
+        workflow.transition(object_type, object_id, "plan_change_set", actor=actor,
+                            reason="Start the approved iteration on the installed Application",
+                            expected_generation=expected_generation, metadata={
+                                "change_set_id": f"CH-{package_id}", "supersedes_change_set_id": predecessor,
+                                "request": goal, "issues": issues, "input_refs": [basis_ref],
+                                "source_message_ids": [package_id], "idempotency_key": f"work-plan-change:{package_id}",
+                            })
+        return True
+
     def current_workflow_head(
         self,
         *,
@@ -2132,6 +2155,7 @@ class BuilderAutomationService:
             "prototype_accepted": bool(
                 prototype_acceptance.get("decision") == "accepted"
             ),
+            "prototype_acceptance_required": bool(prototype.get("acceptance_required")),
             "source_message_ids": source_message_ids,
         }
 

@@ -67,6 +67,38 @@ RESPONSE = _object({
 FORMAT = {"format": {"type": "json_schema", "name": "builder_dialogue", "strict": True, "schema": RESPONSE}}
 
 
+def authoring_contract():
+    """Public call and delivery semantics for a Builder implementation worker without Core sources."""
+    return {
+        "methods": ["adaos.sdk.builder.conversation.respond", "adaos.sdk.builder.conversation.respond_in_application",
+                    "adaos.sdk.developer.prompt_context.get", "adaos.sdk.developer.prompt_context.set_preferences"],
+        "project_turn": "Call respond_in_application(text, application_id=verified_application_id, request_id=source_id, "
+                        "conversation_context=router_packet, conversation_id=conversation_id, thread_id=thread_id, locale=locale). "
+                        "Resolve application_id from the authenticated topic owner. The SDK reads the publisher's primary "
+                        "component, model, phase, run and offered actions and rechecks the context before returning proposals.",
+        "intake_turn": "For a topic without a project, call respond(text, frame=owner_frame, request_id=source_id, "
+                       "projects=visible_projects, conversation_context=router_packet, conversation_id=conversation_id, "
+                       "thread_id=thread_id, locale=locale). With no observed actions use frame={} and projects=(). "
+                       "For a workspace action supply the actual owner's generation and offered actions in the frame.",
+        "evidence": "respond accepts up to 16 authorized records of project_ref, revision, source_ref and summary. "
+                    "Conversation history comes from messages strictly before request_id in the same conversation and thread.",
+        "delivery": {"message": "Publish this localized answer into the original topic once, correlated by source_message_id.",
+                     "proposals": "Each has disposition and binding from the owner. confirmation_required presents a signed "
+                                  "owner decision; present_review shows that exact pending review; workflow_proposal offers the "
+                                  "bound action. A text reply, including yes, is never a signature or receipt.",
+                     "effects": "Always an empty list. A successful answer can contain zero proposals.",
+                     "disposition": "Optional. model_unavailable carries ok=false, reason and a retry/reconnect message. "
+                                    "context_changed, choose_project and choose_review have no executable proposals.",
+                     "transport": "root or personal after model selection. Keep the selected funding profile.",
+                     "source_message_id": "Use the original trusted message ID as request_id, including on retries."},
+        "preference": {"read": "prompt_context.get(kind, project_id) returns effective selection. "
+                               "builder_llm_selection_source is project, user or system.",
+                       "inherit": "Call prompt_context.set_preferences(kind, project_id, inherit_llm_model=True) in a "
+                                  "confirmed settings action. This clears only the conversation override. Read get again "
+                                  "for the effective inherited selection. Never choose the first catalog entry as a default."},
+    }
+
+
 def previous_exchange(packet, *, conversation_id, thread_id, source_id):
     """Only take predecessors of this exact message from a topic-filtered ledger packet."""
     missing = {"available": False, "messages": []}

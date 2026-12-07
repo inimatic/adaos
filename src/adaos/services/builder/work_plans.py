@@ -720,7 +720,11 @@ class BuilderWorkPlans:
             return dispatch
         head = automation.current_workflow_head(**target)
         predecessor = None
-        if head.get("change_set_id") and head.get("change_set_status") not in {"published", "rejected", "superseded"}:
+        planned_id = f"CH-{pid}"
+        owns_plan = (head.get("change_set_id") == planned_id and head.get("state") == "automation_ready"
+                     and pid in (head.get("source_message_ids") or ()))
+        terminal = head.get("change_set_status") in {"published", "rejected", "superseded"}
+        if head.get("change_set_id") and not terminal and not owns_plan:
             predecessor = self._failed_predecessor(item, session, head)
             if not predecessor:
                 if review := self._current_trial_review(app, head, session):
@@ -742,6 +746,23 @@ class BuilderWorkPlans:
             )
             reason = "previous_attempt_superseded" if retired else "current_builder_change"
             return self._dispatch_status(path, pid, "waiting", reason=reason, change_id=head["change_set_id"])
+        hints = (context.get("package") or {}).get("repair_hints") or {}
+        if (terminal and track == "development" and hints.get("execution_route") == "bounded_patch_agent"
+                and head.get("prototype_revision") and not head.get("prototype_accepted")):
+            if head.get("prototype_acceptance_required") is not False:
+                return self._dispatch_status(path, pid, "waiting", reason="review_current_prototype",
+                                             revision=head["prototype_revision"], next_action="open_builder")
+            # A completed Change can leave a working UI revision in history. Bind
+            # the new writer to its own approved release before Automation checks its gates.
+            basis = approved_basis or iteration["basis"]
+            prepared = automation.prepare_installed_iteration(
+                **target, application_id=app.application_id, basis_ref=basis["ref"], package_id=pid,
+                goal=iteration["goal"], cards=package["cards"], actor=iteration["enqueued_by"],
+                expected_generation=head["workflow_generation"], predecessor=head["change_set_id"],
+            )
+            if not prepared:
+                return self._dispatch_status(path, pid, "waiting", reason="installed_release_required",
+                                             next_action="review_application")
         self._dispatch_status(path, pid, "starting")
         try:
             result = self.tickets.start_autonomous_package(
