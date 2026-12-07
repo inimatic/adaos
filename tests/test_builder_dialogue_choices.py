@@ -28,6 +28,7 @@ def _proposal(turn, frame, command, argument=None, target=None):
 def _receiver(monkeypatch, turn, projects=(), text="Продолжай"):
     skill = SimpleNamespace(name="builder_skill")
     monkeypatch.setattr(get_ctx().skill_ctx, "get", lambda: skill)
+    monkeypatch.setattr(dialogue_ingress.access, "require", lambda capability: True)
     apps = [SimpleNamespace(application_id=p["project_ref"], legacy_project_id=p["project_ref"][8:],
                              display={"title": p["name"]}) for p in projects]
     monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans",
@@ -88,6 +89,7 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
     assert conversation.read_confirmed_action(rid)["status"] == "unavailable"
     calls = []
     def create(choice):
+        assert dialogue_ingress.access.current_user()["id"] == "owner"
         calls.append(choice)
         return {"status": "succeeded", "receipt_ref": "project:test-draft"}
     with _callback(turn, rid):
@@ -110,6 +112,7 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
             outcome = conversation.handle_confirmed_action(rid, create)["outcome"]
             assert outcome["status"] == "succeeded" and outcome["outcome"]["receipt_ref"] == "project:test-draft"
         assert calls == [ready]
+        assert dialogue_ingress.access.current_user() is None
 
 
 def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start_implementation(workflow_project, monkeypatch):

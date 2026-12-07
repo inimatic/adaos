@@ -9,6 +9,12 @@ from adaos.services import conversation_interactions as interactions
 from adaos.services.conversation_links import BUILDER_CHANNEL_ID, BUILDER_OWNER
 
 
+def _owner_caller(user_ref):
+    from adaos.domain.personalization_access import ScopeRef, SubjectRef
+    from adaos.services.policy.caller import verified_caller
+    return verified_caller(SubjectRef("user", user_ref.removeprefix("user:")), ScopeRef("skill", "builder_skill"))
+
+
 def _choice_still_offered(decision, action, original):
     from adaos.sdk import development_tickets
     from adaos.sdk.developer import compositions
@@ -45,7 +51,7 @@ def _choice_still_offered(decision, action, original):
 
 
 def read_confirmed_action(response_id):
-    from adaos.sdk import workflow
+    from adaos.sdk import access, workflow
     from adaos.services import conversation_store
     from adaos.services.agent_context import get_ctx
     from adaos.services.builder.workflow import BuilderWorkflowError
@@ -86,8 +92,17 @@ def read_confirmed_action(response_id):
             return unavailable
     elif actor != decision.get("user_ref"):
         return unavailable
+    user = decision["user_ref"]
+    if not user.startswith("user:") or not user[5:]:
+        return unavailable
+    try:
+        with _owner_caller(user):
+            access.require("workspace.read")
+            access.require("applications.develop")
+    except PermissionError:
+        return {"status": "unavailable", "reason": "development_access_required"}
     outcome = workflow.get_interaction_outcome(response_id, actor_id=response["actor_id"])
-    topic = {"actor_ref": response["actor_id"], "webspace_id": decision["source_webspace_id"],
+    topic = {"actor_ref": response["actor_id"], "user_ref": user, "webspace_id": decision["source_webspace_id"],
              "conversation_id": record["conversation_id"], "thread_id": decision["thread_id"],
              "focus_ref": decision["focus_ref"], "source_message_id": decision["source_message_id"], "response_id": response_id}
     if outcome["status"] != "pending":
@@ -138,7 +153,8 @@ def handle_confirmed_action(response_id, apply):
     if not dispatch or dispatch["status"] != "dispatching":
         return read_confirmed_action(response_id)
     try:
-        receipt = apply(choice)
+        with _owner_caller(choice["user_ref"]):
+            receipt = apply(choice)
         status = receipt["status"]
         if status not in {"succeeded", "dispatched", "input_required", "rejected"}:
             raise ValueError("A Builder action requires an observed owner result")
