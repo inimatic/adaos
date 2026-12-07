@@ -28,6 +28,7 @@ from adaos.services.builder.activity_executors import (
 )
 from adaos.services.builder.governed import (
     admit_legacy_transition,
+    canonical_command,
     compiled_builder_change_definition,
     governed_instance,
     legacy_action_for_command,
@@ -5389,6 +5390,7 @@ class BuilderWorkflowService:
         metadata: Mapping[str, Any] | None = None,
         locale: str | None = None,
         persist: bool = True,
+        reviewed_requirements: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """Project the same canonical commands into the shared interaction protocol."""
 
@@ -5414,6 +5416,8 @@ class BuilderWorkflowService:
             "builder.prototype.edit",
             "builder.implementation.iterate",
         }
+        if reviewed_requirements is not None:
+            input_only.difference_update({"builder.change.plan", "builder.change.extend"})
 
         def target_ref(value: Any) -> dict[str, Any] | None:
             token = str(value or "").strip()
@@ -5431,6 +5435,13 @@ class BuilderWorkflowService:
             item = _mapping(raw)
             surface_command = str(item.get("command") or "").strip()
             workflow_command = str(item.get("workflow_command") or "").strip()
+            if reviewed_requirements and surface_command in reviewed_requirements:
+                action = "plan_change_set" if surface_command == "builder.change.plan" else "change_issues_added"
+                desired = canonical_command(action, projection, {"issues": reviewed_requirements[surface_command]})
+                allowed = {row["command"] for row in projection["workflow_description"]["allowed_commands"]}
+                if desired not in allowed:
+                    continue
+                workflow_command = desired
             command = (
                 workflow_command
                 if workflow_command and surface_command not in input_only
@@ -5602,6 +5613,13 @@ class BuilderWorkflowService:
                 f"Builder interaction invocation is invalid: {exc}"
             ) from exc
         command = invocation["command"]
+        if command["command_id"] in {"plan_prototype_change", "plan_automation_change",
+                                      "extend_with_prototype_issues", "extend_with_automation_issues"}:
+            from adaos.services.builder.dialogue_decisions import reviewed_change_input
+
+            authored = reviewed_change_input(invocation, object_type, object_id)
+            if authored:
+                command["input"].update(authored)
         if command["command_id"] in {"accept_trial", "reject_trial", "begin_publication"}:
             target = invocation["target_ref"] or {}
             candidate, separator, digest = str(target.get("id") or "").rpartition("@")
@@ -6074,6 +6092,7 @@ class BuilderWorkflowService:
             action,
             actor=actor,
             metadata=details,
+            expected_generation=int(current.get("generation") or 0),
         )
         result["invocation"] = copy.deepcopy(dict(invocation))
         return result

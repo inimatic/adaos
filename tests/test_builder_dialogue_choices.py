@@ -16,10 +16,11 @@ from adaos.services.policy.invocation import verified_invocation
 from test_builder_workflow import workflow_project
 
 
-def _proposal(turn, frame, command, argument=None, target=None, *, title=None):
+def _proposal(turn, frame, command, argument=None, target=None, *, title=None, requirements=None):
     row = next(r for r in frame["actions"] if r["command"] == command and (not target or target == r["target_ref"]))
     data = {"reply": "Готово", "proposals": [{"operation": command, "target_ref": row["target_ref"],
-            "generation": frame["generation"], "review_id": None, "input_text": argument, "project_title": title}]}
+            "generation": frame["generation"], "review_id": None, "input_text": argument, "project_title": title,
+            "requirements": requirements}]}
     tools = dialogue.DialogueTools(turn_view(frame, projects=turn.get("projects", [])),
                                    {"available": False, "messages": []})
     return {**dialogue.inspect_reply(json.dumps(data), tools, locale="ru"), "source_message_id": turn["source_message_id"]}
@@ -199,6 +200,41 @@ def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start
     after = owner.interaction_frame("scenario", "recipes", locale="ru")
     assert any(row["command"] == "builder.implementation.start" for row in after["actions"])
     assert after["generation"] == frame["generation"] + 1
+
+
+@pytest.mark.parametrize("lane", ["prototype", "automation"])
+def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(workflow_project, monkeypatch, lane):
+    owner, _ = workflow_project
+    component = "scenario:recipes"
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component", lambda ref: {"id": "p", "primary_ref": component})
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": component,
+            "actor_ref": "user:owner", "webspace_id": "desktop", "thread_id": "prompt-project:" + component,
+            "conversation_id": "chat:" + uuid4().hex, "locale": "ru"}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    for index, operation in enumerate(("builder.change.plan", "builder.change.extend")):
+        note = f"В карточке виден номер PIER-73{index}"
+        turn["source_message_id"] = "note:" + uuid4().hex
+        _receiver(monkeypatch, turn, [{"project_ref": "project:p", "name": "Recipes"}], text=note)
+        frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+        requirement = {"title": "Добавить номер", "lane": lane, "acceptance_criteria": [note, "Сохраняется после открытия"]}
+        reply = conversation.prepare_reply(_proposal(turn, frame, operation, note, requirements=[requirement]))
+        envelope = reply["response_envelope"]
+        action, = envelope["actions"]
+        assert note in envelope["content"][0]["text"] and "Сохраняется после открытия" in envelope["content"][0]["text"]
+        assert action["command"] == (("plan_" + lane + "_change") if index == 0 else ("extend_with_" + lane + "_issues"))
+        confirmed = interactions.submit_action_token(action["token"], actor_id=turn["actor_ref"],
+                    idempotency_key="apply-" + str(index), metadata={"io_type": "web"})
+        rid = confirmed["response"]["response_id"]
+        with _callback(turn, rid):
+            receipt = conversation.invoke_confirmed_workflow(rid)
+            assert receipt["outcome"]["status"] == "succeeded", receipt
+            assert conversation.invoke_confirmed_workflow(rid)["outcome"] == receipt["outcome"]
+        current = owner.describe("scenario", "recipes")
+        assert len(current["change"]["issues"]) == index + 1 and not (current.get("automation") or {}).get("current_task_id")
+        actual = current["change"]["issues"][-1]
+        assert actual["lane"] == lane and actual["acceptance_criteria"] == requirement["acceptance_criteria"]
+        assert turn["source_message_id"] in actual["source_message_ids"]
 
 
 def test_trial_return_preserves_the_authors_observation_and_exact_candidate(workflow_project, monkeypatch):

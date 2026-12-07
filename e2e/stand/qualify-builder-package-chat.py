@@ -68,23 +68,32 @@ def qualify(args, work, report):
                 development_tickets._publisher_plans("applications.develop").publisher_applications()}
 
     title = "Ледовый дозор"
-    planning_topic = None
+    requested_topic = None
+    stage_command = {"record-requirement": "builder.change.extend", "prototype-verdict": "builder.prototype.approve"}.get(args.case)
     goals = {"development": "Проверить ночной причал DOCK-27", "maintenance": "Восстановить связь STABLE-85"}
-    if args.case in {"select", "planning"}:
+    if args.case in {"select", "planning"} or stage_command:
         with verified_caller(author, owner):
             app = applications.create_application("harbor_lab", title=title, summary="Локальный проверочный проект",
                     actor_ref=author.ref(), subnet_ref=applications.publisher_context()["publisher_ref"],
                     capability="applications.develop", expected_revision=0, idempotency_key="qualified-seed")
             assert app["decision_receipt"]["selected_project_ref"] == "project:harbor_lab"
-            if args.case == "planning":
+            if args.case == "planning" or stage_command:
                 from adaos.services.builder.dialogue_decisions import owned_project_topic
                 plans = development_tickets._publisher_plans("applications.develop")
                 definition, = plans.publisher_applications()
+                requested_topic = owned_project_topic("project:harbor_lab", author.ref())
+            if args.case == "planning":
                 for track, goal in goals.items():
                     plans.command(definition.application_id, track, action="configure", expected_revision=0,
                                   idempotency_key="seed-" + track, actor=author.ref(),
                                   data={"goal": goal, "max_tokens": 40000})
-                planning_topic = owned_project_topic("project:harbor_lab", author.ref())
+            if stage_command:
+                from adaos.services.builder.workflow import BuilderWorkflowService
+                workflow = BuilderWorkflowService.from_context()
+                workflow.transition("scenario", "harbor_lab", "plan_change_set", actor=author.ref(),
+                    metadata={"change_set_id": "CH-harbor", "request": "Показать карточку рейса",
+                              "issues": [{"issue_id": "voyage", "title": "Карточка рейса", "lane": "prototype",
+                                          "acceptance_criteria": ["Виден рейс"]}]})
     with verified_caller(author, owner):
         baseline = projects()
     turns = report["turns"]
@@ -111,6 +120,11 @@ def qualify(args, work, report):
             observed = tools.execute("read_builder_context", {"sections": sections})
             reads = [{"name": "read_builder_context", "sections": sections}]
             proposals = []
+            if len(turns) == 1 and stage_command:
+                action = next(row for row in tools.view["actions"] if row["command"] == stage_command)
+                proposals.append({"operation": stage_command, "target_ref": action["target_ref"],
+                    "generation": action["expected_generation"], "review_id": None, "project_title": None,
+                    "input_text": question if args.case == "record-requirement" else None})
             if len(turns) == 1 and args.case in {"create", "select", "awaiting-handler"}:
                 operation = "select" if args.case == "select" else "create"
                 action = next(row for row in tools.view["actions"] if row["command"] == "builder.project." + operation)
@@ -129,7 +143,7 @@ def qualify(args, work, report):
         request = uuid4().hex
         with verified_caller(author, owner), verified_invocation(request_id=request, idempotency_key=request, webspace_id=ws,
                 conversation_actor_id=author.ref()), io_meta(meta):
-            topic = route_thread(ws, cid, planning_topic, meta)
+            topic = route_thread(ws, cid, requested_topic, meta)
             source = dialog_source_message_id(ws)
             conversation_store.append_message(**base, thread_id=topic, channel_id="builder", role="user", text=text,
                                               payload={"id": source})
@@ -151,13 +165,17 @@ def qualify(args, work, report):
                     "select": "Вернёмся к существующему проекту «Ледовый дозор».",
                     "planning": "Какие разные задачи мы поставили для основной разработки и поддержки Stable? "
                                 "Назови цели и скажи, отправлена ли хоть одна в работу. Только расскажи.",
+                    "record-requirement": "Добавь в текущую доработку одно требование: на карточке рейса видно номер PIER-731. "
+                                          "Пока ничего не запускай.",
+                    "prototype-verdict": "Я проверил показанную карточку рейса. Хочу утвердить только эту ревизию прототипа. "
+                                         "Разработку пока не запускай.",
                     "explain": "Как обсудить здесь идею приложения, а потом проверить его самому? Пока только расскажи."}[
                         "create" if args.case == "awaiting-handler" else args.case]
         envelope = ask(question)
         with verified_caller(author, owner):
             assert projects() == baseline, "The model turn changed the publisher before its confirmation"
             if args.case == "planning":
-                assert turns[0]["topic"] == planning_topic and not turns[0]["choices"]
+                assert turns[0]["topic"] == requested_topic and not turns[0]["choices"]
                 assert all(code in turns[0]["message"] for code in ("DOCK-27", "STABLE-85"))
                 assert any("planning" in read.get("sections", []) for read in turns[0]["reads"])
                 assert all(row["revision"] == 1 and not row["iteration_count"]
@@ -167,7 +185,7 @@ def qualify(args, work, report):
             assert turns[0]["message"] and not turns[0]["choices"]
             return
         button, = envelope["actions"]
-        assert button["value"] == "builder.project." + ("create" if args.case == "awaiting-handler" else args.case)
+        assert button["value"] == (stage_command or "builder.project." + ("create" if args.case == "awaiting-handler" else args.case))
         clicked = conversation_interactions.submit_action_token(button["token"], actor_id=author.ref(),
                     idempotency_key="qualification.click", metadata=meta)
         response = clicked["response"]
@@ -188,8 +206,29 @@ def qualify(args, work, report):
             module.handle_interaction_response(event, webspace_id=ws, _meta=meta)
             first = conversation.read_confirmed_action(rid)
             report["decision"] = first.get("outcome", {}).get("status") or first["status"]
+            if stage_command:
+                status = first.get("outcome", {}).get("outcome") or {}
+                report["stage_result"] = {key: status[key] for key in ("status", "reason_code", "receipt_ref") if key in status}
+                report["project_ref"], report["target_ref"] = admitted["project_ref"], admitted["target_ref"]
             assert report["decision"] == "succeeded", "The package did not retain a successful project decision"
             receipt = first["outcome"]["outcome"]
+            if stage_command:
+                assert receipt["receipt_ref"]
+                module.handle_interaction_response(event, webspace_id=ws, _meta=meta)
+                assert conversation.read_confirmed_action(rid)["outcome"] == first["outcome"]
+                with verified_caller(author, owner):
+                    observed = workflow.describe("scenario", "harbor_lab")
+                report["postcondition"] = observed["governed"]["state"]
+                assert not (observed.get("automation") or {}).get("current_task_id")
+                if args.case == "prototype-verdict":
+                    assert report["postcondition"] == "automation_ready"
+                else:
+                    issues = observed["change"]["issues"]
+                    assert sum("PIER-731" in str(issue) for issue in issues) == 1
+                followup = ask("Какой результат сохранился после моего подтверждения? Что теперь можно сделать? Только расскажи.")
+                assert not followup.get("actions") and turns[-1]["topic"] == requested_topic
+                assert any(row.get("receipt_ref") == receipt["receipt_ref"] for row in turns[-1]["observed_actions"])
+                return
             selected = receipt["selected_project_ref"]
             report["receipt"] = {"reference": receipt["receipt_ref"], "selected_project": selected,
                                  "topic": receipt["destination_thread_id"]}
@@ -210,7 +249,8 @@ def main():
     parser.add_argument("--package", required=True, type=Path, help="Builder skill directory with its complete handlers and manifest")
     parser.add_argument("--scratch", required=True, type=Path, help="Existing managed task directory")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--case", choices=("explain", "create", "select", "awaiting-handler", "planning"), required=True)
+    parser.add_argument("--case", choices=("explain", "create", "select", "awaiting-handler", "planning",
+                                          "record-requirement", "prototype-verdict"), required=True)
     parser.add_argument("--provider", choices=("fixture", "personal-codex", "root"), default="fixture")
     parser.add_argument("--model", default="gpt-6.2-astra")
     args = parser.parse_args()

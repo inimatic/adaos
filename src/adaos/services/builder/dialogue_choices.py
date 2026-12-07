@@ -34,7 +34,7 @@ def _intake_menu(turn, frame):
     return {"metadata": {"frame_generation": frame["generation"]}, "actions": actions, "workflow_ref": None}
 
 
-def _current_menu(turn):
+def _current_menu(turn, requirements):
     if turn["scope"] == "projectless":
         return _intake_menu(turn, turn["frame"])
     from adaos.services.builder.workflow import BuilderWorkflowService
@@ -42,7 +42,7 @@ def _current_menu(turn):
     kind, _, identity = turn["project_ref"].partition(":")
     menu = BuilderWorkflowService.from_context().conversation_interaction(
         kind, identity, conversation_id=turn["conversation_id"], principal_id=BUILDER_OWNER,
-        command_context_id=turn["thread_id"], locale=turn["locale"], persist=False)
+        command_context_id=turn["thread_id"], locale=turn["locale"], persist=False, reviewed_requirements=requirements)
     if turn.get("portfolio_frame"):
         menu["actions"].extend(_intake_menu(turn, turn["portfolio_frame"])["actions"])
     return menu
@@ -106,13 +106,27 @@ def present(turn, result, *, transport, review_snapshot=None):
         if len(matches) != 1 or not url:
             return unavailable(locale, "changed_review")
         return {"ok": True, "message": f"{matches[0]['prompt']}\n{url}", "effects": []}
-    menu = _current_menu(turn)
+    from jsonschema import Draft202012Validator
+    from .dialogue import RESPONSE
+
+    requirements = {}
+    schema = RESPONSE["properties"]["proposals"]["items"]["properties"]["requirements"]
+    for proposal in proposals:
+        command = proposal["binding"].get("command")
+        items = proposal.get("requirements")
+        if items is not None:
+            if (command not in {"builder.change.plan", "builder.change.extend"} or command in requirements
+                    or not Draft202012Validator(schema).is_valid(items) or not (proposal.get("input_text") or "").strip()):
+                return unavailable(locale)
+            requirements[command] = items
+    menu = _current_menu(turn, requirements)
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
     titles = {action["action_id"]: proposal["project_title"] for action, proposal in zip(actions, proposals)
               if action["value"] == "builder.project.create" and isinstance(proposal.get("project_title"), str)
               and 1 <= len(proposal["project_title"].strip()) <= 180}
+    signed_requirements = {a["action_id"]: requirements[a["value"]] for a in actions if a["value"] in requirements}
     for action in actions:
         if action["value"] == "builder.project.create" and action["action_id"] not in titles:
             return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
@@ -121,11 +135,21 @@ def present(turn, result, *, transport, review_snapshot=None):
                 and action["action_id"] not in inputs):
             return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
                     "proposals": [], "effects": []}
+    if any(a["value"] in {"builder.change.plan", "builder.change.extend"} and a["action_id"] not in signed_requirements
+           and len(inputs.get(a["action_id"], "")) > 500 for a in actions):
+        return {"ok": True, "disposition": "input_required", "effects": [], "proposals": [],
+                "message": ("Уточните проверяемые условия приёмки для этой доработки."
+                            if locale == "ru" else "Which observable conditions should this change satisfy?")}
     prompts = []
     for action in actions:
         label = action["label"]
         value = inputs.get(action["action_id"])
         details = [label]
+        if action["value"] in {"builder.change.plan", "builder.change.extend"}:
+            if action["command"] in {"plan_prototype_change", "extend_with_prototype_issues"}:
+                details.append("Этап · Прототип" if locale == "ru" else "Stage · Prototype")
+            elif action["command"] in {"plan_automation_change", "extend_with_automation_issues"}:
+                details.append("Этап · Реализация" if locale == "ru" else "Stage · Implementation")
         if action["action_id"] in titles:
             details.append(f"{'Название' if locale == 'ru' else 'Title'} · {titles[action['action_id']]}")
         if action["confirmation_required"]:
@@ -140,17 +164,28 @@ def present(turn, result, *, transport, review_snapshot=None):
                 details.append(f"{'Ревизия прототипа' if locale == 'ru' else 'Prototype revision'} · {menu['metadata']['prototype_revision']}")
         if value is not None:
             details.append(value)
+        for issue in signed_requirements.get(action["action_id"], ()):
+            lane = {("prototype", "ru"): "Прототип", ("automation", "ru"): "Реализация"}.get(
+                (issue["lane"], locale), "Prototype" if issue["lane"] == "prototype" else "Implementation")
+            details.append(f"{lane} · {issue['title']}")
+            details.extend("• " + criterion for criterion in issue["acceptance_criteria"])
         prompts.append("\n".join(details))
+    if len("\n\n".join(prompts)) > 8000:
+        return {"ok": True, "disposition": "input_required", "effects": [], "proposals": [],
+                "message": ("Разделите доработку на несколько решений, чтобы можно было проверить все условия."
+                            if locale == "ru" else "Split this change into smaller decisions to review every condition.")}
     identity = _digest([BUILDER_OWNER, turn["webspace_id"], turn["conversation_id"], turn["thread_id"],
                         turn["actor_ref"], turn["source_message_id"]])
-    signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else [])])
+    signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else []),
+                         *([signed_requirements] if signed_requirements else [])])
     ws = turn["webspace_id"]
     decision = {key: menu["metadata"].get(key) for key in
                 ("project_ref", "change_ref", "candidate_id", "prototype_revision", "frame_generation", "workflow_type")}
     decision.update(source_message_id=turn["source_message_id"], source_webspace_id=ws,
                     thread_id=turn["thread_id"], scope=turn["scope"], focus_ref=turn.get("focus_ref") or turn["actor_ref"],
                     user_ref=turn.get("user_ref") or turn["actor_ref"],
-                    principal_route=turn.get("principal_route"), proposal_inputs=inputs, proposal_titles=titles)
+                    principal_route=turn.get("principal_route"), proposal_inputs=inputs, proposal_titles=titles,
+                    proposal_requirements=signed_requirements)
     record = interactions.create_interaction(
         interaction_id="interaction.builder." + identity[:40], owner=BUILDER_OWNER, conversation_id=turn["conversation_id"],
         thread_id=turn["thread_id"], prompt="\n\n".join(prompts), locale_context=builder_surface_locale_context(locale),

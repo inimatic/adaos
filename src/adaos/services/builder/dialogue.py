@@ -82,6 +82,10 @@ has not supplied a detail required to perform a change, ask for that detail in t
 For builder.project.create put the display name to review in project_title, preserving the
 author's spelling and punctuation. If the user invites you to name it, propose a name for
 review. Keep the rest of the idea in input_text. Use null for project_title on other actions.
+For builder.change.plan and builder.change.extend, put the agreed work in requirements. Give
+each item its observable acceptance checks and its lane: prototype for behavior to inspect in
+the app preview, automation for implementation work. Preserve the author's conditions, corrections
+and exclusions. Ask about an ambiguous route when it changes the work. Use null for other actions.
 Keep earlier constraints when the author amends one part of a plan. Creating a draft and
 approving later stages are separate decisions. Suggest a concrete
 next step when execution is unavailable. Only propose actions or show reviews with an exact owner
@@ -119,6 +123,11 @@ RESPONSE = _object({
         "review_id": _optional,
         "input_text": {"type": ["string", "null"], "description": "Optional proposed user input. The owner validates it."},
         "project_title": {"type": ["string", "null"], "description": "The reviewed display name for builder.project.create only."},
+        "requirements": {"type": ["array", "null"], "minItems": 1, "maxItems": 4,
+                         "items": _object({"title": {"type": "string", "minLength": 1, "maxLength": 240},
+                                           "lane": {"type": "string", "enum": ["prototype", "automation"]},
+                                           "acceptance_criteria": {"type": "array", "minItems": 1, "maxItems": 4,
+                                               "items": {"type": "string", "minLength": 1, "maxLength": 500}}})},
     })},
 })
 FORMAT = {"format": {"type": "json_schema", "name": "builder_dialogue", "strict": True, "schema": RESPONSE}}
@@ -130,7 +139,7 @@ def authoring_contract():
         "methods": ["adaos.sdk.builder.conversation.current_turn", "adaos.sdk.builder.conversation.respond",
                     "adaos.sdk.builder.conversation.respond_in_application", "adaos.sdk.builder.conversation.prepare_reply",
                     "adaos.sdk.builder.conversation.read_confirmed_action", "adaos.sdk.builder.conversation.handle_confirmed_action",
-                    "adaos.sdk.builder.conversation.select_confirmed_project",
+                    "adaos.sdk.builder.conversation.select_confirmed_project", "adaos.sdk.builder.conversation.invoke_confirmed_workflow",
                     "adaos.sdk.developer.prompt_context.get", "adaos.sdk.developer.prompt_context.set_preferences"],
         "owner_methods": ["adaos.sdk.builder.workflow.get_interaction_frame",
                           "adaos.sdk.builder.workflow.invoke_interaction_response",
@@ -170,8 +179,11 @@ def authoring_contract():
                                  "conversation.select_confirmed_project(response_id) directly from the verified receiver. "
                                  "Core reads the exact target and durably restores this participant's topic for their next message. "
                                  "Selection does not require opening the Builder UI or selecting a desktop Preview. "
-                                 "For a governed workflow action return workflow.invoke_interaction_response(..., response, "
-                                 "actor=choice['actor_ref'])['decision_receipt']; its owner observes the persisted transition, "
+                                 "For a ready application decision with command != operation call "
+                                 "conversation.invoke_confirmed_workflow(response_id) directly. Do not wrap it in another dispatch. "
+                                 "For example project_ref='scenario:harbor' identifies the owning workflow, while "
+                                 "target_ref={'kind':'change','id':'CH-8'} or a candidate identifies the object being reviewed. "
+                                 "The SDK resolves both and observes the persisted transition, "
                                  "activity task or exact candidate. Core binds a signed Trial return's reviewed input automatically. "
                                  "For retry_automation resume the original attempt/checkpoint. "
                                  "Return {'status':'succeeded','receipt_ref':<persisted owner ID>} after observing success, "
@@ -304,6 +316,7 @@ def inspect_reply(output, tools, *, locale=None):
         for item in data["proposals"]:
             if isinstance(item, dict):
                 item.setdefault("project_title", None)  # Responses retained before a separate reviewed title existed.
+                item.setdefault("requirements", None)
     Draft202012Validator(RESPONSE).validate(data)
     if not data["reply"].strip():
         raise ValueError("Builder returned an empty reply")
@@ -314,6 +327,11 @@ def inspect_reply(output, tools, *, locale=None):
     for proposal in data["proposals"]:
         target, generation = proposal["target_ref"], proposal["generation"]
         title = proposal["project_title"]
+        requirements = proposal["requirements"]
+        if requirements is not None and (proposal["operation"] not in {"builder.change.plan", "builder.change.extend"}
+                or not (proposal["input_text"] or "").strip()
+                or any(not item["title"].strip() or not all(c.strip() for c in item["acceptance_criteria"]) for item in requirements)):
+            return _unavailable(tools, locale, "unavailable")
         if title is not None and (proposal["operation"] != "builder.project.create" or not 1 <= len(title.strip()) <= 180):
             return _unavailable(tools, locale, "unavailable")
         identity = (proposal["operation"], target, generation, proposal["review_id"])
@@ -349,7 +367,8 @@ def inspect_reply(output, tools, *, locale=None):
         proposals.append({"disposition": "confirmation_required" if policy["confirmation_required"] else "workflow_proposal",
                           "binding": {**action, "project_ref": focus.get("project_ref"), "change_ref": focus.get("change_ref"),
                                       **{key: focus[key] for key in ("prototype_revision", "candidate_id") if key in focus}},
-                          "input_text": proposal["input_text"], **({"project_title": title.strip()} if title else {})})
+                          "input_text": proposal["input_text"], **({"project_title": title.strip()} if title else {}),
+                          **({"requirements": requirements} if requirements else {})})
     result = {"message": data["reply"].strip(), "proposals": proposals, "effects": [], "context_digest": tools.digest}
     if proposals:
         # A generated sentence cannot serve as execution or approval feedback.

@@ -240,6 +240,18 @@ def select_confirmed_project(response_id: str) -> dict[str, Any]:
     return dialogue_decisions.select_confirmed_project(response_id)
 
 
+def invoke_confirmed_workflow(response_id: str) -> dict[str, Any]:
+    """Deliver a signed stage command once, in its owning project, and return the durable outcome.
+
+    Use for a ready application choice whose command differs from its surface operation. The SDK
+    loads the exact response, actor, project, reviewed inputs and target. target_ref is a mapping
+    describing the Change, Candidate or other object acted on; project_ref selects the workflow.
+    """
+    from adaos.services.builder import dialogue_decisions
+
+    return dialogue_decisions.invoke_confirmed_workflow(response_id)
+
+
 def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id):
     import json
     from adaos.sdk.llm.llm_client import send_response
@@ -422,5 +434,5 @@ def promote_teacher_candidate(
     )
 
 
-__all__ = ["current_turn", "emit_intent_proposal", "handle_confirmed_action", "interpret_turn", "prepare_reply", "read_confirmed_action", "select_confirmed_project", "promote_teacher_candidate", "respond",
+__all__ = ["current_turn", "emit_intent_proposal", "handle_confirmed_action", "interpret_turn", "invoke_confirmed_workflow", "prepare_reply", "read_confirmed_action", "select_confirmed_project", "promote_teacher_candidate", "respond",
            "respond_in_application", "semantic_output"]

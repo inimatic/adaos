@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import hashlib
 import logging
 
 from adaos.services import conversation_interactions as interactions
@@ -159,6 +160,72 @@ def select_confirmed_project(response_id):
         project_ref = "project:" + choice["target_ref"]["id"]
         return {"status": "succeeded", "receipt_ref": project_ref, "selected_project_ref": project_ref}
     return handle_confirmed_action(response_id, select, expected_operation="builder.project.select")
+
+
+def reviewed_change_input(invocation, object_type, object_id):
+    """Unpack the author's signed brief and checks from their original interaction."""
+    from adaos.services import conversation_store
+
+    record = conversation_store.get_interaction(invocation["interaction_ref"]["id"]) or {}
+    metadata = record.get("metadata") or {}
+    if record.get("owner") != BUILDER_OWNER or not metadata.get("proposal_digest"):
+        return {}
+    decision = metadata["decision_context"]
+    if decision.get("project_ref") != f"{object_type}:{object_id}":
+        raise ValueError("The reviewed change belongs to another project")
+    response_id = invocation["response_ref"]["id"]
+    stored = conversation_store.get_interaction_response(response_id)
+    action_id = stored["consumed_command"]["action_id"]
+    text = decision["proposal_inputs"][action_id]
+    command = invocation["command"]["command_id"]
+    source = decision["source_message_id"]
+    token = hashlib.sha256(response_id.encode()).hexdigest()[:20]
+    target = invocation["target_ref"]
+    planned = command.startswith("plan_")
+    if not planned and (target["kind"] != "change" or decision.get("change_ref") != "change:" + target["id"]):
+        raise ValueError("The reviewed requirement belongs to another change")
+    issues = (decision.get("proposal_requirements") or {}).get(action_id)
+    if not issues:
+        # A previous package may submit a single reviewed sentence. The whole
+        # sentence must fit the owner's acceptance contract.
+        if not text.strip() or len(text) > 500:
+            raise ValueError("Observable acceptance checks are required for this change")
+        lane = "prototype" if "prototype" in command else "automation"
+        issues = [{"title": text[:240], "lane": lane, "acceptance_criteria": [text]}]
+    change_id = "CH-" + token
+    result = {"request": text, "change_id": change_id, "change_set_id": change_id if planned else target["id"],
+              "source_message_ids": [source], "issues": [
+                  {**issue, "issue_id": f"I-{token}-{index}", "source_message_ids": [source]}
+                  for index, issue in enumerate(issues, 1)]}
+    if command == "plan_automation_change":
+        from adaos.sdk.developer import compositions
+        from adaos.services.builder.release_basis import capture
+        from adaos.services.runtime_paths import current_authority_state_dir
+        project = compositions.project_for_component(decision["project_ref"])
+        if not project or project.get("primary_ref") != decision["project_ref"]:
+            raise ValueError("A direct implementation change requires an owned project")
+        result["input_refs"] = [capture(current_authority_state_dir(), project["id"])["ref"]]
+    return result
+
+
+def invoke_confirmed_workflow(response_id):
+    from adaos.sdk.builder import workflow
+    from adaos.services import conversation_store
+
+    choice = read_confirmed_action(response_id)
+    if choice.get("status") != "ready":
+        return choice
+    if choice["scope"] != "application" or choice["command"] == choice["operation"]:
+        return {"status": "unavailable", "reason": "application_handler_required"}
+
+    def invoke(verified):
+        kind, _, identity = verified["project_ref"].partition(":")
+        response = conversation_store.get_interaction_response(response_id)
+        result = workflow.invoke_interaction_response(kind, identity, response, actor=verified["actor_ref"],
+                                                      metadata={"webspace_id": verified["webspace_id"]})
+        return result["decision_receipt"]
+
+    return handle_confirmed_action(response_id, invoke, expected_operation=choice["operation"])
 
 
 def handle_confirmed_action(response_id, apply, *, expected_operation=None):
