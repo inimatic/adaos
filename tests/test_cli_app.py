@@ -388,6 +388,7 @@ def test_apply_active_slot_manifest_environment_when_python_already_slot_bound(m
     monkeypatch.setenv("ADAOS_ACTIVE_CORE_SLOT_DIR", "")
     monkeypatch.setenv("ADAOS_SLOT_REPO_ROOT", "")
     monkeypatch.setenv("ADAOS_CLI_SLOT_BOUND", "")
+    monkeypatch.delenv("ADAOS_DISABLE_ACTIVE_SLOT_ENV_APPLY", raising=False)
     monkeypatch.setattr(cli_app.sys, "executable", str(python_bin))
 
     assert cli_app._apply_active_slot_manifest_environment_if_current() is True

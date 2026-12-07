@@ -16,9 +16,7 @@ from typing import Any, List
 import nats as _nats
 
 from adaos.domain import Event
-from adaos.services.bootstrap_runtime.hub_route_proxy import (
-    _dev_api_serve_core_update_sync_disabled,
-)
+from adaos.services.core_update_policy import core_update_reactions_disabled_reason
 from adaos.services.bootstrap_runtime.nats_credentials import NatsCredentialService
 from adaos.services.bootstrap_runtime.route_tunnel_runtime import NatsRouteTunnelRuntime
 from adaos.services.bootstrap_runtime.status_policy import (
@@ -2549,7 +2547,7 @@ async def _run_nats_root_transport(
                                 getattr(conf_local, "role", None) == "hub"
                                 and bool(getattr(conf_local, "core_update_enabled", True))
                                 and not candidate_passive_mode
-                                and not _dev_api_serve_core_update_sync_disabled()
+                                and core_update_reactions_disabled_reason() is None
                             ):
                                 async def _reconcile_core_release_after_connect() -> None:
                                     try:

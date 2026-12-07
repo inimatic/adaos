@@ -2379,6 +2379,7 @@ def _realtime_sidecar_listener_snapshot(
         "diag_path": str(realtime_sidecar_diag_path()),
         "managed_pid": managed_pid,
         "managed_alive": managed_alive,
+        "managed_created_at": getattr(proc, "_adaos_created_at", None) if proc is not None else None,
         "managed_exit_code": managed_exit_code,
         "listener_pid": int(listener_pid) if isinstance(listener_pid, int) and listener_pid > 0 else None,
         "listener_running": listener_running,

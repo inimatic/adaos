@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from adaos.apps.supervisor_runtime.source import RuntimeOwnershipConflict, same_node_source_profile
+
 
 @dataclass(frozen=True, slots=True)
 class ProcessSupervisorOperations:
@@ -53,6 +55,13 @@ class ProcessSupervisor:
         return process
 
     def track_sidecar(self, process: Any | None) -> Any | None:
+        if process is not None and self.psutil is not None:
+            try:
+                process._adaos_created_at = float(
+                    getattr(process, "_created_at", None) or self.psutil.Process(process.pid).create_time()
+                )
+            except Exception:
+                pass
         self.sidecar = process
         return process
 
@@ -131,9 +140,14 @@ class ProcessSupervisor:
 
     @staticmethod
     def listener_running(host: str, port: int, *, timeout: float = 0.35) -> bool:
+        probe_host = str(host or "127.0.0.1")
+        if probe_host == "0.0.0.0":
+            probe_host = "127.0.0.1"
+        elif probe_host == "::":
+            probe_host = "::1"
         try:
             with socket.create_connection(
-                (str(host or "127.0.0.1"), int(port)),
+                (probe_host, int(port)),
                 timeout=max(0.05, float(timeout)),
             ):
                 return True
@@ -339,6 +353,9 @@ class ProcessSupervisor:
         listener_pid = operations.listener_owner_pid(manager.runtime_host, runtime_port)
         if not listener_pid:
             return False
+        persisted = operations.read_json(operations.supervisor_runtime_state_path()) or {}
+        if not same_node_source_profile(manager.source_profile(), persisted.get("source_profile")):
+            raise RuntimeOwnershipConflict("runtime_listener_owner_receipt_mismatch")
         adopted = operations.adopted_process_type(listener_pid)
         identity: dict[str, Any] = {}
         api_ready = operations.runtime_api_ready(runtime_url, token=manager.token, timeout=1.5)
@@ -366,7 +383,6 @@ class ProcessSupervisor:
         if checkout is not None:
             # Checkout adoption is recovery of this supervisor's previous
             # admitted owner, not a way to take over an arbitrary live API.
-            persisted = operations.read_json(operations.supervisor_runtime_state_path()) or {}
             profile = persisted.get("source_profile") or {}
             receipt = profile.get("running_checkout") or {}
             source = identity.get("source") or {}
@@ -417,7 +433,6 @@ class ProcessSupervisor:
                     managed.get("managed_cwd"),
                 )
                 return False
-            persisted = operations.read_json(operations.supervisor_runtime_state_path())
             try:
                 persisted_pid = int(persisted.get("managed_pid") or 0)
             except Exception:
@@ -446,6 +461,11 @@ class ProcessSupervisor:
                 f"runtime listener on {runtime_url} reports transition role {reported_role or 'unknown'}"
             )
         launch_instance_id = getattr(adopted, "launch_instance_id", None)
+        retained_instance_id = str(persisted.get("runtime_instance_id") or "").strip()
+        if reported_instance_id and retained_instance_id and reported_instance_id != retained_instance_id:
+            raise RuntimeOwnershipConflict("runtime_listener_instance_mismatch")
+        if reported_instance_id and not retained_instance_id and not launch_instance_id:
+            raise RuntimeOwnershipConflict("runtime_listener_launch_identity_unavailable")
         if reported_instance_id and launch_instance_id and reported_instance_id != launch_instance_id:
             raise RuntimeError(f"runtime listener on {runtime_url} differs from its launched instance")
         manager._process_supervisor.track_active(adopted)

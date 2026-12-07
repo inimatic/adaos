@@ -64,6 +64,9 @@ def fixture_environment(base: Path, ports: list[int], dotenv: Path) -> dict[str,
         "ADAOS_BASE_DIR": str(base),
         "ADAOS_SHARED_DOTENV_PATH": str(dotenv),
         "ADAOS_TOKEN": TOKEN,
+        "ADAOS_API_BASE": f"http://127.0.0.1:{root}",
+        "ADAOS_APP_BASE": f"http://127.0.0.1:{root}",
+        "GIT_ALLOW_PROTOCOL": "file",
         "ADAOS_TESTING": "1",
         "ENV_TYPE": "dev",
         "ADAOS_SUPERVISOR_SOURCE_MODE": "checkout",
@@ -117,6 +120,8 @@ save_config(NodeConfig(node_id='hub:isolated-supervised-checkout', subnet_id='sn
 
 def _stop_test_family(process):
     # Only this test's own child tree is eligible for cleanup.
+    if process.poll() is not None:
+        return
     try:
         parent = psutil.Process(process.pid)
         children = parent.children(recursive=True)
@@ -139,19 +144,48 @@ def _stop_test_family(process):
             pass
 
 
-def test_real_supervised_checkout_process_continuity(tmp_path):
-    ports = free_ports(8)
+@pytest.mark.parametrize("implementation", [
+    "python",
+    pytest.param("go", marks=pytest.mark.skipif(not os.getenv("ADAOS_E2E_GO_SIDECAR_BINARY"),
+                                               reason="requires the exact private Go sidecar build")),
+])
+def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
+    ports = free_ports(9)
+    rtc_port = ports.pop()
     sup, core, nats, control, ws, yws, media, root = ports
     base = tmp_path / "node"
     base.mkdir()
     dotenv = tmp_path / "isolated.env"
     dotenv.write_text("", encoding="utf-8")
     env = fixture_environment(base, ports, dotenv)
+    env["ADAOS_REALTIME_IMPLEMENTATION"] = implementation
+    if implementation == "go":
+        env.update({"ADAOS_REALTIME_GO_BINARY": str(Path(os.environ["ADAOS_E2E_GO_SIDECAR_BINARY"]).resolve()),
+                    # The companion launcher is real; the authenticated Root
+                    # route has its own protocol-level fixture. This disposable
+                    # node intentionally has no real hub identity/certificate.
+                    "ADAOS_REALTIME_RTC_OWNER": "sidecar", "ADAOS_REALTIME_ROOT_ROUTE_V1": "0",
+                    "ADAOS_REALTIME_RTC_CONTROL_PORT": str(rtc_port)})
     _prepare_node(env, core, root)
     url = f"http://127.0.0.1:{sup}/api/supervisor"
     http = requests.Session()
     http.trust_env = False
     http.headers.update({"X-AdaOS-Token": TOKEN})
+    retained_processes: list[psutil.Process] = []
+
+    def fixture_owns(pid):
+        parents = list(retained_processes)
+        if process.poll() is None:
+            parents.append(psutil.Process(process.pid))
+        for parent in parents:
+            try:
+                if parent.is_running() and (parent.pid == pid or pid in {
+                    child.pid for child in parent.children(recursive=True)
+                }):
+                    return True
+            except psutil.Error:
+                continue
+        return False
 
     def status():
         result = http.get(url + "/status", timeout=3)
@@ -171,8 +205,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
             diagnostic = json.loads(rows[-1])
             pid = int(diagnostic["pid"])
             epoch = diagnostic["transport_epoch"]
-            children = psutil.Process(process.pid).children(recursive=True)
-            if epoch and pid in {child.pid for child in children}:
+            if epoch and fixture_owns(pid):
                 return (pid, epoch)
         except (OSError, ValueError, IndexError, KeyError, psutil.Error):
             pass
@@ -186,29 +219,51 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
         return (value.get("runtime_state") == "ready" and value.get("managed_matches_source") is True
                 and value.get("runtime_instance_id") and sidecar_pid(value))
 
+    def core_listener_pid():
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr.port == core and conn.pid and fixture_owns(conn.pid):
+                return conn.pid
+        return None
+
     def evidence(value):
         binding = sidecar_binding(value)
-        return {"core_pid": value.get("managed_pid"), "runtime_instance_id": value.get("runtime_instance_id"),
+        return {"core_pid": core_listener_pid(), "core_managed_pid": value.get("managed_pid"),
+                "runtime_instance_id": value.get("runtime_instance_id"),
                 "sidecar_pid": binding[0] if binding else None,
                 "sidecar_epoch": binding[1] if binding else None, "source_profile": value.get("source_profile"),
                 "runtime_state": value.get("runtime_state"), "managed_matches_source": value.get("managed_matches_source")}
 
-    receipt = {"profile": "supervised_checkout", "steps": []}
+    receipt = {"profile": "supervised_checkout", "sidecar_implementation": implementation, "steps": []}
     with (tmp_path / "supervisor.log").open("ab") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-B", "-m", "adaos.apps.supervisor", "--host", "127.0.0.1", "--port", str(core),
-             "--checkout", str(ROOT), "--checkout-python", sys.executable],
-            cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=os.name != "nt",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-        )
+        def launch_supervisor():
+            return subprocess.Popen(
+                [sys.executable, "-B", "-m", "adaos.apps.supervisor", "--host", "127.0.0.1", "--port", str(core),
+                 "--checkout", str(ROOT), "--checkout-python", sys.executable],
+                cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=os.name != "nt",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            )
+        process = launch_supervisor()
         try:
             initial = wait_until(status, ready, label="initial checkout readiness")
             receipt["steps"].append(evidence(initial))
             assert initial["active_slot"] is None
             binding = sidecar_binding(initial)
             sidecar, epoch = binding
+            # Different control ports cannot create a second owner of this
+            # base, even when both invocations select the same checkout.
+            duplicate_env = dict(env, ADAOS_SUPERVISOR_PORT=str(free_ports(1)[0]))
+            duplicate_env["ADAOS_SUPERVISOR_URL"] = f"http://127.0.0.1:{duplicate_env['ADAOS_SUPERVISOR_PORT']}"
+            duplicate = subprocess.run(
+                [sys.executable, "-B", "-m", "adaos.apps.supervisor", "--host", "127.0.0.1", "--port", str(core),
+                 "--checkout", str(ROOT), "--checkout-python", sys.executable],
+                cwd=ROOT, env=duplicate_env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                timeout=35,
+            )
+            assert duplicate.returncode != 0
+            assert sidecar_binding(status()) == binding
             previous = initial
+            previous_core = core_listener_pid()
             for _ in range(2):
                 started = time.monotonic()
                 post("/runtime/restart")
@@ -216,19 +271,38 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
                                      value["runtime_instance_id"] != previous["runtime_instance_id"],
                                      label="new Core identity")
                 assert sidecar_binding(current) == binding
+                assert core_listener_pid() not in (None, previous_core)
                 receipt["steps"].append({**evidence(current), "restart_seconds": time.monotonic() - started})
                 previous = current
+                previous_core = core_listener_pid()
+
+            # A replacement control owner recovers the exact persisted node
+            # without replacing the already admitted Core/sidecar processes.
+            retained_processes.extend(psutil.Process(process.pid).children(recursive=True))
+            supervisor_pid = previous["supervisor_pid"]
+            assert fixture_owns(supervisor_pid)
+            victim = psutil.Process(supervisor_pid)
+            victim.kill()
+            victim.wait(timeout=10)
+            process.wait(timeout=10)
+            process = launch_supervisor()
+            inherited = wait_until(status, ready, label="Supervisor crash recovery")
+            assert inherited["runtime_instance_id"] == previous["runtime_instance_id"]
+            assert sidecar_binding(inherited) == binding
+            assert core_listener_pid() == previous_core
+            receipt["steps"].append({**evidence(inherited), "supervisor_recovered": True})
+            previous = inherited
 
             # Kill only the actual fixture-owned child listener. The common
             # monitor must heal that transport independently of Core.
             child = psutil.Process(sidecar)
-            parent = psutil.Process(process.pid)
-            assert child.pid in {value.pid for value in parent.children(recursive=True)}
+            assert fixture_owns(child.pid)
             child.terminate()
             child.wait(timeout=10)
             recovered = wait_until(status, lambda value: ready(value) and sidecar_pid(value) != sidecar,
                                    seconds=90, label="isolated sidecar self-heal")
             assert recovered["runtime_instance_id"] == previous["runtime_instance_id"]
+            assert core_listener_pid() == previous_core
             assert sidecar_binding(recovered)[1] != epoch
             receipt["steps"].append(evidence(recovered))
             post("/node/stop")
@@ -245,3 +319,23 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
         finally:
             (tmp_path / "supervised-qualification.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
             _stop_test_family(process)
+            remaining = list(retained_processes)
+            for parent in retained_processes:
+                try:
+                    if parent.is_running():
+                        remaining.extend(parent.children(recursive=True))
+                except psutil.Error:
+                    pass
+            for child in reversed(remaining):
+                try:
+                    if child.is_running():
+                        child.terminate()
+                except psutil.Error:
+                    pass
+            _, alive = psutil.wait_procs(remaining, timeout=5.0)
+            for child in alive:
+                try:
+                    if child.is_running():
+                        child.kill()
+                except psutil.Error:
+                    pass

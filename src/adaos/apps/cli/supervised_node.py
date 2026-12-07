@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import socket
 import subprocess
@@ -14,7 +15,7 @@ from urllib.parse import urlparse
 import requests
 
 from adaos.apps.cli.active_control import resolve_control_token
-from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource, same_node_source_profile
 from adaos.services.node_config import load_config
 from adaos.services.runtime_paths import current_base_dir, current_logs_dir
 from adaos.services.runtime_topology import (
@@ -97,6 +98,16 @@ class LocalSupervisor:
             if endpoint.port != port or endpoint.hostname != expected_host:
                 raise RuntimeError("Supervisor checkout endpoint differs")
 
+    def _has_recovery_receipt(self, source: CheckoutRuntimeSource | None) -> bool:
+        try:
+            receipt = json.loads((self.base / "state/supervisor/runtime.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        expected = {"mode": "checkout" if source else "managed_slot", "base_dir": str(self.base),
+                    **self.identity, "checkout": source.identity() if source else None}
+        return bool(receipt.get("desired_running") and receipt.get("runtime_instance_id")
+                    and same_node_source_profile(expected, receipt.get("source_profile")))
+
     def _post(self, path: str, reason: str) -> None:
         try:
             response = self.session.post(
@@ -141,7 +152,7 @@ class LocalSupervisor:
 
         # No automatic takeover, alternate-port discovery, or killing by a
         # command-line substring. Migration of an old owner is explicit.
-        if not _bind_free(host, port):
+        if not _bind_free(host, port) and not self._has_recovery_receipt(source):
             from adaos.apps.cli.commands.api import _api_bind_diagnostic_snapshot, _write_api_bind_diagnostic
             diagnostic = _write_api_bind_diagnostic(_api_bind_diagnostic_snapshot(host, port))
             raise RuntimeError(f"Runtime endpoint is unavailable without a verified Supervisor; diagnostic={diagnostic}")

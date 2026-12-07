@@ -99,7 +99,7 @@ class _ProjectionRequest:
     last_dispatch: int
 
 
-def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now: datetime):
+def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now: datetime, *, allow_ambient: bool = True):
     """One metadata snapshot per tick; no filesystem work on the Yjs owner."""
     paths = sorted((state / "applications/materialization_requests").glob("*.json"))
     if not paths:
@@ -143,7 +143,8 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
         for room, observation in observations.items():
             retry = observation.get("next_retry_at")
             ready_at = datetime.fromisoformat(retry).timestamp() if retry else requested
-            if not observation["ok"] and (not retry or ready_at <= now_ts):
+            if (not observation["ok"] and (not retry or ready_at <= now_ts)
+                    and (allow_ambient or room in priority)):
                 due.append((entry, room, ready_at))
         if all(item["ok"] for item in observations.values()):
             due.append((entry, None, requested))
@@ -207,6 +208,8 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
                                     now: datetime | None = None) -> list[dict]:
     """Refresh current selected authority; never replay migrations or publications."""
     from adaos.services.component_updates import ComponentUpdateService
+    from adaos.services.runtime_lifecycle import admit_runtime_work, runtime_lifecycle_snapshot
+    from adaos.services.runtime_pressure import DEFERRABLE_OWNERS
     from adaos.services.scenario.webspace_runtime import rebuild_webspace_from_sources
     from adaos.services.yjs.projection_convergence import current_navigation_projection
 
@@ -214,42 +217,59 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
     state = Path(owner.paths.state_dir())
     results = {}
     observed = now or datetime.now(timezone.utc)
+    lifecycle = runtime_lifecycle_snapshot()
+    admission = lifecycle["resource_admission"]
+    active_deferrable = sum(item["owner"] in DEFERRABLE_OWNERS for item in lifecycle["active_work"])
+    allow_ambient = admission["state"] == "not_observed" or (
+        admission["state"] == "normal" and active_deferrable < admission["deferrable_active_limit"]
+    )
     work = await asyncio.to_thread(_prepare_materialization_work, state, max(1, min(limit, 32)),
-                                   max(1, min(room_limit, 32)), observed)
+                                   max(1, min(room_limit, 32)), observed, allow_ambient=allow_ambient)
     obsolete = set()
     for entry, room, sequence, streak in work:
         if entry.path in obsolete:
             continue
         request = entry.record
         application_id = request["application_id"]
-        if room is not None:
-            failures = int(entry.observations[room].get("failure_count") or 0)
-            try:
-                navigation = current_navigation_projection(room)
-                if navigation["ready"]:
-                    await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
-                        room, application_id=application_id))
-                    result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
-                        source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
-                        scenario_id=navigation["scenario_id"],
-                        scenario_resolution="active_projection" if navigation["scenario_id"] else None,
-                        request_id=navigation["request_id"])
-                    observation = {"webspace_id": room, "ok": bool(result.get("ok"))}
-                else:
-                    observation = {"webspace_id": room, "ok": False, "reason": navigation["reason"]}
-            except Exception as exc:
-                observation = {"webspace_id": room, "ok": False, "reason": type(exc).__name__}
-            if not observation['ok']:
-                delay = min((5 if room in entry.priority else 30) * 2 ** min(failures, 6), 300)
-                observation.update(failure_count=failures + 1,
-                    next_retry_at=(observed + timedelta(seconds=delay)).isoformat())
-            entry.observations[room] = observation
-        status = await asyncio.to_thread(_record_materialization_observations, entry.path, request["request_digest"],
-            list(entry.observations.values()), dispatch=sequence, priority_streak=streak,
-            advance_attempt=room is not None and application_id not in results)
-        if status is None:
-            obsolete.add(entry.path)
-            results.pop(application_id, None)
-        else:
-            results[application_id] = {"application_id": application_id, "status": status}
+        # Addressed rooms remain on the admitted realtime path. Ambient
+        # projection/replay leaves its durable request untouched while the
+        # resource admission gate is protecting that path.
+        work_class = (
+            "applications.materialization_settlement" if room is None
+            else "applications.materialization_addressed" if room in entry.priority
+            else "applications.materialization_background"
+        )
+        with admit_runtime_work(work_class, request["request_digest"] + ":" + str(room or "")) as admitted:
+            if not admitted:
+                continue
+            if room is not None:
+                failures = int(entry.observations[room].get("failure_count") or 0)
+                try:
+                    navigation = current_navigation_projection(room)
+                    if navigation["ready"]:
+                        await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
+                            room, application_id=application_id))
+                        result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
+                            source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
+                            scenario_id=navigation["scenario_id"],
+                            scenario_resolution="active_projection" if navigation["scenario_id"] else None,
+                            request_id=navigation["request_id"])
+                        observation = {"webspace_id": room, "ok": bool(result.get("ok"))}
+                    else:
+                        observation = {"webspace_id": room, "ok": False, "reason": navigation["reason"]}
+                except Exception as exc:
+                    observation = {"webspace_id": room, "ok": False, "reason": type(exc).__name__}
+                if not observation['ok']:
+                    delay = min((5 if room in entry.priority else 30) * 2 ** min(failures, 6), 300)
+                    observation.update(failure_count=failures + 1,
+                        next_retry_at=(observed + timedelta(seconds=delay)).isoformat())
+                entry.observations[room] = observation
+            status = await asyncio.to_thread(_record_materialization_observations, entry.path, request["request_digest"],
+                list(entry.observations.values()), dispatch=sequence, priority_streak=streak,
+                advance_attempt=room is not None and application_id not in results)
+            if status is None:
+                obsolete.add(entry.path)
+                results.pop(application_id, None)
+            else:
+                results[application_id] = {"application_id": application_id, "status": status}
     return list(results.values())

@@ -132,6 +132,7 @@ class SupervisorStatusService:
                 "local_url",
                 "managed_pid",
                 "managed_alive",
+                "managed_created_at",
                 "managed_exit_code",
                 "listener_pid",
                 "listener_running",

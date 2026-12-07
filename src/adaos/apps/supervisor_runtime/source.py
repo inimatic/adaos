@@ -20,6 +20,17 @@ CHECKOUT_SOURCE_MODE = "checkout"
 MANAGED_SLOT_SOURCE_MODE = "managed_slot"
 SOURCE_MODE_ENV = "ADAOS_SUPERVISOR_SOURCE_MODE"
 
+
+class RuntimeOwnershipConflict(RuntimeError):
+    """An endpoint/process exists but does not prove this node's authority."""
+
+
+def same_node_source_profile(expected: Mapping[str, Any], observed: Any) -> bool:
+    return bool(isinstance(observed, dict) and expected.get("node_id") and all(
+        observed.get(key) == expected.get(key)
+        for key in ("mode", "base_dir", "node_id", "subnet_id", "checkout")
+    ))
+
 _PREPARED_SOURCE_MARKER = "ADAOS_CHECKOUT_PREFLIGHT "
 _PREPARED_SOURCE_CODE = r"""
 import json, sys
@@ -55,7 +66,15 @@ class CheckoutRuntimeSource:
         interpreter = Path(python).expanduser().absolute()
         if not root.is_dir() or not interpreter.is_file():
             raise ValueError("checkout_root_or_python_unavailable")
-        for name in ("pyproject.toml", "src/adaos/apps/api/server.py", "src/adaos/apps/checkout_runner.py"):
+        required = (
+            "pyproject.toml", "src/adaos/apps/api/server.py", "src/adaos/apps/checkout_runner.py",
+            "src/adaos/services/bootstrap.py", "src/adaos/services/skills_loader_importlib.py",
+            "src/adaos/services/endpoint_router.py", "src/adaos/services/endpoint_audio.py",
+            "src/adaos/services/redevice_versions.py", "src/adaos/sdk/redevice.py",
+            "src/adaos/sdk/data/device_access.py", "src/adaos/sdk/data/devices.py",
+            "src/adaos/sdk/io/endpoint_audio.py", "tools/install_patched_y_py.py",
+        )
+        for name in required:
             if not (root / name).is_file():
                 raise ValueError("checkout_runtime_source_incomplete")
         try:

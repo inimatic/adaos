@@ -204,8 +204,8 @@ def test_core_update_branch_ignores_detached_checkout_identity(monkeypatch) -> N
 
 
 def test_core_update_reconcile_skips_dev_api_serve(monkeypatch) -> None:
-    monkeypatch.setenv("ADAOS_RUNTIME_LAUNCH_MODE", "api_serve")
-    monkeypatch.delenv("ADAOS_API_SERVE_ALLOW_CORE_UPDATE", raising=False)
+    monkeypatch.setenv("ADAOS_SUPERVISOR_SOURCE_MODE", "checkout")
+    monkeypatch.setenv("ADAOS_DEV_ALLOW_CORE_UPDATE", "1")
     monkeypatch.setattr(
         core_update_sync,
         "_root_client",
@@ -219,7 +219,7 @@ def test_core_update_reconcile_skips_dev_api_serve(monkeypatch) -> None:
     assert result == {
         "ok": True,
         "skipped": True,
-        "reason": "dev_api_serve_core_update_sync_disabled",
+        "reason": "supervised_checkout_core_update_disabled",
     }
 
 

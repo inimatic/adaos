@@ -167,6 +167,24 @@ def test_runtime_shutdown_checks_owned_listener_and_instance(monkeypatch, checko
     assert not manager._runtime_shutdown_owner_matches(proc, "http://127.0.0.1:8877", "expected")
 
 
+def test_sidecar_recovery_retains_the_original_companion_launcher(monkeypatch, checkout):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
+    record = {"source_profile": profile, "sidecar": {"process": {
+        "managed_pid": 100, "managed_created_at": 123.0, "listener_pid": 101,
+    }}}
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: record)
+    process = SimpleNamespace(create_time=lambda: 123.0, children=lambda **kwargs: [SimpleNamespace(pid=102)])
+    monkeypatch.setattr(supervisor, "psutil", SimpleNamespace(Process=lambda pid: process))
+    # The primary may have independently restarted while the launcher lived.
+    assert manager._persisted_sidecar_owner(102) == 100
+    assert manager._persisted_sidecar_owner(999) is None
+    process.create_time = lambda: 124.0
+    assert manager._persisted_sidecar_owner(102) is None
+
+
 @pytest.mark.asyncio
 async def test_shutdown_body_cannot_retire_replacement_instance(monkeypatch):
     from adaos.apps.api import server

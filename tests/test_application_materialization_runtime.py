@@ -181,6 +181,39 @@ def test_target_is_first_and_partial_success_is_durable_and_not_rebuilt(tmp_path
     assert json.loads(path.read_text())["attempts"] == 2
 
 
+def test_resource_pressure_reserves_addressed_projection_and_retains_ambient_request(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.runtime_pressure import GATE
+
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
+    materialization.request_materialization(owner, "app0", webspace_ids=("target",))
+    path = materialization.request_path(tmp_path, "app0")
+    calls = []
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_a, **_kw: None)
+
+    async def rebuild(room, **kwargs):
+        calls.append(room)
+        return {"ok": True}
+
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    GATE.start()
+    try:
+        GATE.observe({}, ("control:attachment_control",))
+        assert asyncio.run(materialization.reconcile_materializations(owner, room_limit=1))[0]["status"] == "pending"
+        assert calls == ["target"]
+        retained = json.loads(path.read_text())
+        assert retained["status"] == "pending"
+        assert asyncio.run(materialization.reconcile_materializations(owner)) == []
+        assert calls == ["target"]
+        for _ in range(5):
+            GATE.observe({}, ())
+        assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "completed"
+        assert calls == ["target", "isolated-0"]
+    finally:
+        GATE.stop()
+
+
 def test_navigation_in_progress_defers_background_projection(tmp_path, monkeypatch):
     from adaos.services import component_updates
     from adaos.services.scenario import webspace_runtime
