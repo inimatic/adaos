@@ -287,6 +287,52 @@ def test_board_follows_only_recorded_model_free_descendants_of_the_linked_task(t
     assert observe_planned_task(tmp_path, ["skill", "a"], "p", link) is None
 
 
+def test_board_identifies_the_replaced_job_of_a_package_revalidated_from_another_source(tmp_path):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.builder.automation import BuilderAutomationService, observe_planned_task
+
+    service = BuilderAutomationService(tmp_path, tmp_path, tmp_path, tmp_path)
+    link = {"session_id": "automation.skill.a", "task_id": "first"}
+    links = {"builder_repair_id": "repair.a", "builder_package_id": "p"}
+    point = {"mode": "validate_preserved_candidate", "model_policy": "forbid", "source_task_id": "retained",
+             "resumed_by_task_id": "next", "replaced_task_id": "first", "builder_package_id": "p"}
+    session = {"session_id": link["session_id"], "object_type": "skill", "object_id": "a",
+               "current_task_id": "next", "task_history": ["retained", "first", "next"],
+               "links": links, "status": "tests_running", "continuation_history": [point]}
+    path = tmp_path / "builder/automation/skill.a.summary.json"
+
+    def observe():
+        atomic_write_json(path, service._compact_status_payload(session))
+        return observe_planned_task(tmp_path, ("skill", "a"), "p", link)
+
+    assert observe()["task_id"] == "next"
+    point["builder_package_id"] = "previous.package"
+    assert observe() is None
+    del point["builder_package_id"], point["replaced_task_id"]
+    assert observe() is None
+
+    def assignment(task_id, **changes):
+        data = {"task_id": task_id, "target": {"type": "skill", "id": "a"},
+                "realize_request": {"links": {**links, "automation_session_id": link["session_id"]}}}
+        atomic_write_json(tmp_path / "skill_factory/local_runs" / task_id / "input/assignment.json", {**data, **changes})
+
+    assignment("first")
+    assignment("next")
+    assert observe()["model_free_recheck"] is True
+    for different in ({"builder_repair_id": "repair.other"}, {"automation_session_id": "other"}, {"builder_package_id": "q"}):
+        assignment("first", realize_request={"links": {**links, "automation_session_id": link["session_id"], **different}})
+        assert observe() is None
+    assignment("first")
+    assignment("next", target={"type": "scenario", "id": "a"})
+    assert observe() is None
+    assignment("next")
+    session["task_history"] = ["retained", "next"]
+    assert observe() is None
+    session["task_history"].insert(1, "first")
+    point["model_policy"] = "allow"
+    assert observe() is None
+
+
 def test_board_exposes_only_the_owner_decision_for_this_worker_and_preserves_verification(tmp_path, monkeypatch):
     from adaos.services.artifact_pipeline.storage import atomic_write_json
     from adaos.services.builder.automation import BuilderAutomationService, observe_planned_task

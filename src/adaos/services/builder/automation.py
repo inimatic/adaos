@@ -1869,6 +1869,37 @@ def _pending_trial_permission_ticket(state_dir, session):
     return None
 
 
+def _same_revalidated_package(state_dir, target, worker, link, history):
+    """Verify legacy task handoffs against both immutable assignments when the source came from another iteration."""
+    task_ids = (link["task_id"], worker.get("task_id"))
+    if not history or history[-1] != task_ids[1] or task_ids[0] not in history[:-1]:
+        return False
+    expected = worker["links"]
+    if not expected.get("builder_repair_id"):
+        return False
+    for task_id in task_ids:
+        if not isinstance(task_id, str) or task_id in {"", ".", ".."} or _safe_token(task_id) != task_id:
+            return False
+        path = Path(state_dir) / "skill_factory" / "local_runs" / task_id / "input" / "assignment.json"
+        try:
+            assignment = read_atomic_json(path)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(assignment, Mapping):
+            return False
+        request, owner = assignment.get("realize_request"), assignment.get("target")
+        if not isinstance(request, Mapping) or not isinstance(owner, Mapping):
+            return False
+        links = request.get("links")
+        if not isinstance(links, Mapping):
+            return False
+        if (assignment.get("task_id") != task_id or (owner.get("type"), owner.get("id")) != tuple(target)
+                or links.get("automation_session_id") != link["session_id"]
+                or any(links.get(k) != expected.get(k) for k in ("builder_repair_id", "builder_package_id"))):
+            return False
+    return True
+
+
 def observe_planned_task(state_dir, target, package_id, link):
     """Read the saved worker phase only when the package, task and reused session all match."""
     if not link.get("task_id") or not link.get("session_id"):
@@ -1883,7 +1914,9 @@ def observe_planned_task(state_dir, target, package_id, link):
         return None
     sources = worker.get("revalidation_source_tasks") or []
     if worker.get("task_id") != link["task_id"] and link["task_id"] not in sources:
-        return None
+        history = ((result.get("session") or {}).get("task_history") or {}).get("latest")
+        if not sources or not _same_revalidated_package(state_dir, target, worker, link, history):
+            return None
     observed = {key: worker.get(key) for key in ("task_id", "status", "phase", "updated_at")}
     if stage := _planned_result_stage(worker, worker.get("task_id")):
         observed["result_stage"] = stage
@@ -6879,6 +6912,8 @@ class BuilderAutomationService:
                 history.append(
                     {
                         **continuation_checkpoint,
+                        "replaced_task_id": session.get("current_task_id"),
+                        "builder_package_id": (session.get("links") or {}).get("builder_package_id"),
                         "resumed_by_task_id": submitted["task"]["task_id"],
                     }
                 )
@@ -17992,6 +18027,10 @@ class BuilderAutomationService:
             if (task and checkpoint.get("resumed_by_task_id") == task
                     and checkpoint.get("mode") == "validate_preserved_candidate" and checkpoint.get("model_policy") == "forbid"):
                 task = checkpoint.get("source_task_id")
+                replaced = checkpoint.get("replaced_task_id")
+                if (replaced and replaced != task and checkpoint.get("builder_package_id")
+                        and checkpoint["builder_package_id"] == (worker.get("links") or {}).get("builder_package_id")):
+                    sources.append(replaced)
                 if task:
                     sources.append(task)
         if sources:
