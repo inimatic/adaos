@@ -5,8 +5,22 @@ from itertools import chain, islice
 from adaos.services.builder.conversation_turn import TurnTools, turn_view
 
 
-def _recorded_run(session, task_id):
+def _recorded_run(session, task_id, *, runs_root=None):
     run = {"run_id": task_id, "status": session["status"]}
+    progress = session.get("progress") or {}
+    if progress.get("task_id") == task_id:
+        run.update(stage=progress.get("stage"), observed_at=progress.get("updated_at"))
+    failure = session.get("last_failure") or {}
+    if run["status"] in {"failed", "blocked", "expired"} and failure.get("task_id") == task_id:
+        run.update(failure_stage=failure.get("stage"), failure_class=failure.get("failure_class"),
+                   retryable=failure.get("retryable"))
+        if failure.get("stage") == "deterministic_validation" and runs_root is not None:
+            from pathlib import Path
+            from adaos.services.skill_factory_worker import retained_test_timeout_seconds
+            if Path(task_id).name == task_id and task_id not in {".", ".."}:
+                timeout = retained_test_timeout_seconds(Path(runs_root) / task_id)
+                if timeout:
+                    run["validation_timeout_seconds"] = timeout
     ready = session.get("completion_readiness") or {}
     if ready.get("task_id") != task_id:
         return run
@@ -66,11 +80,12 @@ def observe(plans, app, frame, kind, identity):
             evidence.append({"project_ref": ref, "revision": str(definition.revision),
                              "source_ref": "application:" + definition.application_id, "summary": summary.strip()[:768]})
     focus = frame.get("context") or {}
-    session = BuilderAutomationService.from_context().get_session(kind, identity) if focus.get("change_ref") else None
+    automation = BuilderAutomationService.from_context() if focus.get("change_ref") else None
+    session = automation.get_session(kind, identity) if automation else None
     run, reviews = {}, []
     if (session and session.get("change_set_id") and focus["change_ref"] == "change:" + session["change_set_id"]
             and focus.get("project_ref") == project_ref and (task_id := session.get("current_task_id"))):
-        run = _recorded_run(session, task_id)
+        run = _recorded_run(session, task_id, runs_root=getattr(automation, "runs_root", None))
         ready = session.get("completion_readiness") or {}
         if ready.get("task_id") == task_id:
             trial = (ready.get("aprobation") or {}).get("trial") or {}
@@ -88,4 +103,5 @@ def observe(plans, app, frame, kind, identity):
             frame = {**frame, "status": {**frame["status"], "reason": run.get("last_result")}}
     tools = TurnTools(turn_view(frame, projects=projects, run=run, reviews=reviews))
     return {"application_id": app.application_id, "project_id": app.legacy_project_id,
-            "context_digest": tools.digest, "view": tools.view, "evidence": evidence[:16]}
+            "context_digest": tools.digest, "decision_digest": tools.decision_digest,
+            "view": tools.view, "evidence": evidence[:16]}

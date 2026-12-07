@@ -759,6 +759,11 @@ def test_interaction_frame_projects_risk_actions_and_independent_context(
     assert frame["context"]["conversation_focus"] == "change:CH-recipes-layout"
     assert frame["context"]["inspected_ref"] == "run:RUN-layout"
     assert frame["context"]["preview_target"] == "prototype:recipes:001"
+    assert frame["context"]["prototype_revision"] == "001"
+    assert frame["status"]["development_route"] == "prototype_first"
+    assert frame["status"]["requirements"] == [{
+        "issue_id": "heading-label", "lane": "prototype", "status": "open", "title": "Rename the recipe heading",
+        "acceptance": "The heading uses the approved label."}]
     assert all(
         item["expected_generation"] == frame["generation"] for item in frame["actions"]
     )

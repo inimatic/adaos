@@ -91,7 +91,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     links and source files never form part of this view.
     """
     focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus",
-                                                "track", "revision", "edition", "candidate_id"))
+                                                "track", "revision", "prototype_revision", "edition", "candidate_id"))
     generation = frame.get("generation")
     if generation is not None and (type(generation) is not int or generation < 0):
         raise ValueError("Invalid Builder frame generation")
@@ -102,11 +102,17 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                 or any(not isinstance(ref, str) or ref not in refs for ref in project_matches)):
             raise ValueError("Project resolution must refer to the visible shortlist")
         focus["project_matches"] = list(dict.fromkeys(project_matches))
-    state = _fields(frame.get("status", {}), ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation"))
+    status = frame.get("status", {})
+    state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation",
+                             "development_route", "requirement_count"))
+    if "requirements" in status:
+        state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
     return {"project": {**focus, "generation": generation, **_fields({"route": route}, ("route",)),
                         **_fields(reply_to or {}, ("reply_review_id", "reply_review_generation"))},
             "projects": visible,
-            "process": {**state, **_fields(run or {}, ("run_id", "status", "last_result", "checkpoint"))},
+            "process": {**state, **_fields(run or {}, ("run_id", "status", "stage", "observed_at", "last_result",
+                                                       "checkpoint", "failure_stage", "failure_class", "retryable",
+                                                       "validation_timeout_seconds"))},
             "actions": _rows(frame.get("actions", []), ("command", "label", "risk", "workflow_command",
                               "expected_generation", "workflow_generation", "target_ref"), 64),
             "reviews": _rows(reviews, ("review_id", "project_ref", "generation", "status", "prompt"), 16)}
@@ -135,6 +141,12 @@ class TurnTools:
         if len(raw) > 48 * 1024:
             raise ValueError("Narrow the Builder turn before interpretation")
         self.digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        # A heartbeat can arrive while the user is composing or the model is
+        # reading. Keep it visible without invalidating the very same decision.
+        decision = {**self.view, "process": {key: value for key, value in self.view["process"].items()
+                                             if key != "observed_at"}}
+        self.decision_digest = "sha256:" + hashlib.sha256(
+            json.dumps(decision, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def execute(self, name, arguments):
         if name != READ["name"]:

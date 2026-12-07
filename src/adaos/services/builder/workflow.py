@@ -5311,6 +5311,14 @@ class BuilderWorkflowService:
             {"kind": "artifacts", "presentation": "panel", "fallback": "deep_link"},
             {"kind": "preview", "presentation": "adjacent", "fallback": "deep_link"},
         ]
+        # Describe the work a reviewer can check in the application. Scope comes
+        # from this Change, including its route, independently of chat history.
+        issues = [issue for issue in (change or {}).get("issues", ())
+                  if issue.get("status") != "deferred" and issue.get("structural_status") == "active"]
+        requirements = [{"issue_id": issue["issue_id"], "lane": issue["lane"], "status": issue["status"],
+                         "title": issue["title"][:180],
+                         "acceptance": " · ".join(issue.get("acceptance_criteria", ())[:3])[:480]}
+                        for issue in issues[:8]]
         return {
             "schema": BUILDER_INTERACTION_FRAME_SCHEMA,
             "message": localize_builder_explanation(
@@ -5323,9 +5331,14 @@ class BuilderWorkflowService:
                 "conversation_focus": interaction.get("conversation_focus"),
                 "inspected_ref": interaction.get("inspected_ref"),
                 "preview_target": interaction.get("preview_target"),
+                "prototype_revision": _mapping(projection.get("prototype")).get("head_revision"),
+                "candidate_id": candidate_id or None,
             },
             "status": {
                 "phase": active_phase,
+                "development_route": (change or {}).get("route"),
+                "requirements": requirements,
+                "requirement_count": len(issues),
                 "change": change.get("status") if change else None,
                 "gate": change.get("gate") if change else None,
                 "implementation": automation_status,

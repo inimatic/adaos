@@ -70,9 +70,18 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--journey", action="store_true", help="Run three consecutive turns with actual model replies in the same topic")
+    parser.add_argument("--development-stages", type=Path, metavar="SCRATCH",
+                        help="Use a disposable workflow and carry the conversation from idea to Trial")
     args = parser.parse_args()
     if args.journey and args.case:
         parser.error("The journey needs all three turns in order")
+    if args.development_stages:
+        if args.journey:
+            parser.error("Choose one journey")
+        from builder_dialogue_development import development_cases, right_stage_action
+        inputs = development_cases(args.development_stages)
+    else:
+        inputs = journey() if args.journey else cases()
     if args.transport == "root":
         init_ctx()
         os.environ["ADAOS_BUILDER_LLM_MODEL"] = args.model
@@ -83,12 +92,12 @@ def main():
         answer = partial(respond_personal, model=args.model, scope=args.output.resolve().parent)
     results = []
     conversation = []
-    for label, text, state, fragments, dispositions in (journey() if args.journey else cases()):
+    for label, text, state, fragments, dispositions in inputs:
         if args.case and label not in args.case:
             continue
         start = time.monotonic()
         source = "dialogue-qual." + uuid4().hex
-        prior = conversation if args.journey else state.pop("history", [])
+        prior = conversation if args.journey or args.development_stages else state.pop("history", [])
         packet = {"conversation_id": "qualification", "thread_id": "thread", "messages":
                   [*prior, {"id": source, "role": "user", "text": text}]}
         try:
@@ -108,7 +117,9 @@ def main():
                 passed = passed and result["proposals"][0]["binding"]["target_ref"] == "scenario:roster"
             if label == "reference-plan":
                 passed = passed and any(r["name"] == "read_builder_evidence" for r in result["context_read"]["reads"])
-            if args.journey:
+            if args.development_stages:
+                passed = passed and right_stage_action(label, result)
+            if args.journey or args.development_stages:
                 conversation.extend([packet["messages"][-1],
                                      {"id": "reply." + source, "role": "assistant", "text": result["message"]}])
             evidence = {"ok": bool(passed), "result": result}

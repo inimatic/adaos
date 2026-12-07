@@ -134,7 +134,7 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
     result["owner_context_digest"] = snapshot["context_digest"]
     if result["proposals"]:
         current = get_conversation_context(application_id, locale)
-        if current["context_digest"] != snapshot["context_digest"]:
+        if current.get("decision_digest", current["context_digest"]) != snapshot.get("decision_digest", snapshot["context_digest"]):
             result.pop("proposal_text", None)
             result.update(message=builder_turn_decision("unavailable", locale), proposals=[], disposition="context_changed")
     return result

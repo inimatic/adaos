@@ -22,6 +22,28 @@ FACT = {"project_ref": "project:q", "revision": "ui1", "source_ref": "check:rota
 PROJECTS = [{"project_ref": "project:q", "name": "Reference"}]
 
 
+def test_current_worker_observation_survives_a_heartbeat_without_reusing_an_old_failure():
+    from adaos.services.builder.dialogue_observation import _recorded_run
+    from adaos.services.builder.conversation_turn import TurnTools
+
+    session = {"status": "tests_running", "progress": {"task_id": "task.2", "stage": "packaged_tests",
+               "updated_at": "2026-12-07T12:00:00Z"},
+               "last_failure": {"task_id": "task.1", "stage": "draft", "failure_class": "application_failure"}}
+    def observed():
+        return TurnTools(turn_view(FRAME, run=_recorded_run(session, "task.2")))
+    first = observed()
+    session["progress"]["updated_at"] = "2026-12-07T12:00:10Z"
+    second = observed()
+    assert first.view["process"]["stage"] == "packaged_tests"
+    assert second.digest != first.digest and second.decision_digest == first.decision_digest
+    session["status"] = "failed"
+    assert observed().decision_digest != second.decision_digest
+    assert "failure_stage" not in observed().view["process"]
+    session["last_failure"].update(task_id="task.2", stage="package", retryable=True)
+    assert observed().view["process"]["failure_stage"] == "package"
+    assert observed().view["process"]["retryable"] is True
+
+
 def test_isolated_worker_receives_named_sdk_contracts_and_only_missing_scoped_discovery():
     from adaos.services import skill_factory_worker as worker
 
