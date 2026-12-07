@@ -8,6 +8,7 @@ from urllib.parse import unquote
 
 REDACTED = "[redacted]"
 _CREDENTIAL_KEYS = frozenset({
+    "xadaostoken",
     "token", "accesstoken", "refreshtoken", "idtoken", "authtoken", "apitoken",
     "sessiontoken", "sessionjwt", "jwt", "auth", "authorization", "proxyauthorization",
     "password", "passwd", "secret", "clientsecret", "claimsecret", "apikey", "xapikey",
@@ -19,7 +20,7 @@ _AUTH = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9_~+/.=-]+", re.I)
 _USERINFO = re.compile(r"(\b(?:https?|wss?)://)[^/\s@]+@", re.I)
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 _ASSIGNMENT = re.compile(
-    r"(?<![\w-])(?P<prefix>[\"']?(?:desktop[_-]?(?:token|credential)|x-adaos-desktop-credential|access[_-]?token|refresh[_-]?token|api[_-]?key|token|"
+    r"(?<![\w-])(?P<prefix>[\"']?(?:desktop[_-]?(?:token|credential)|x-adaos-(?:desktop-credential|token)|access[_-]?token|refresh[_-]?token|api[_-]?key|token|"
     r"password|passwd|client[_-]?secret|claim[_-]?secret|secret|authorization|cookie)[\"']?\s*[:=]\s*)"
     r"(?P<value>\"[^\"]*\"|'[^']*'|\[redacted\]|[^\s,;&}\]]+)", re.I
 )
