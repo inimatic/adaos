@@ -1065,6 +1065,31 @@ def public_app_base() -> str:
         return DEFAULT_PUBLIC_APP_BASE_URL
 
 
+def request_prototype_review(scenario_id: str, revision: str, *, source_webspace_id: str) -> dict[str, Any]:
+    """Request the reviewed prototype in this desktop's paired Preview through the Hub owner.
+
+    An admitted operation has a durable operation_id. Only ready includes an attested application URL.
+    """
+    import requests
+    from adaos.apps.cli.active_control import resolve_control_base_url, resolve_control_token
+
+    if not scenario_id or not revision or not source_webspace_id:
+        raise ValueError("The exact scenario, revision and source desktop are required")
+    base = resolve_control_base_url(prefer_local=True)
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.post(base.rstrip("/") + "/api/builder/workbench/ensure",
+            headers={"X-AdaOS-Token": resolve_control_token(base_url=base)},
+            json={"webspace_id": source_webspace_id, "runtime_scenario_id": scenario_id,
+                  "prototype_review_revision": revision}, timeout=30)
+        response.raise_for_status()
+        result = response.json()
+    review = result.get("review") or {}
+    if result.get("ok") is not True or not review.get("operation_id"):
+        raise RuntimeError("The Hub could not confirm the requested prototype Preview")
+    return review
+
+
 def ensure_selected_target(source_webspace_id: str | None = None) -> dict[str, Any]:
     """Open the current follow-active target or retain an explicitly pinned one."""
 
@@ -1639,6 +1664,7 @@ __all__ = [
     "navigation_link",
     "open_workspace",
     "public_app_base",
+    "request_prototype_review",
     "open_dev_webspace",
     "reload",
     "reload_async",

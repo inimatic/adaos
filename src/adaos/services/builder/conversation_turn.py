@@ -84,6 +84,12 @@ def _rows(rows, keys, limit):
     return [_fields(row, keys) for row in rows]
 
 
+def chat_action_available(operation, prototype_review):
+    if operation == "builder.prototype.approve":
+        return prototype_review not in {"no_revision", "browser_evidence_required"}
+    return operation != "builder.preview.prototype" or prototype_review != "no_revision"
+
+
 def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=None, project_matches=None):
     """Project the channel's already authorized frame, search results and review references.
 
@@ -105,7 +111,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
             raise ValueError("Project resolution must refer to the visible shortlist")
         focus["project_matches"] = list(dict.fromkeys(project_matches))
     status = frame.get("status", {})
-    state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation",
+    state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation", "prototype_review",
                              "development_route", "requirement_count", "review_feedback", "publication_status",
                              "last_published_version"))
     if "requirements" in status:
@@ -135,7 +141,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
             "process": {**state, **_fields(run or {}, ("run_id", "status", "stage", "observed_at", "last_result",
                                                        "checkpoint", "failure_stage", "failure_class", "retryable",
                                                        "validation_timeout_seconds"))},
-            "actions": _rows(frame.get("actions", []), ("command", "label", "risk", "workflow_command",
+            "actions": _rows([row for row in frame.get("actions", []) if chat_action_available(
+                                row.get("command"), status.get("prototype_review"))], ("command", "label", "risk", "workflow_command",
                               "expected_generation", "workflow_generation", "target_ref"), 64),
             "reviews": _rows(reviews, ("review_id", "project_ref", "generation", "status", "prompt"), 16)}
 

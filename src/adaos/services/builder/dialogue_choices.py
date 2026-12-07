@@ -58,10 +58,13 @@ def unavailable(locale, reason="unavailable"):
 
 
 def _selected_actions(menu, proposals, actor):
+    from .conversation_turn import chat_action_available
     actions, inputs = [], {}
     metadata = menu["metadata"]
     for proposal in proposals:
         binding = proposal["binding"]
+        if not chat_action_available(binding.get("command"), metadata.get("prototype_review")):
+            return [], {}
         if (binding.get("expected_generation") != metadata["frame_generation"]
                 or binding.get("project_ref") != metadata.get("project_ref")
                 or binding.get("change_ref") != metadata.get("change_ref")
@@ -107,27 +110,51 @@ def present(turn, result, *, transport, review_snapshot=None):
             return unavailable(locale, "changed_review")
         return {"ok": True, "message": f"{matches[0]['prompt']}\n{url}", "effects": []}
     from jsonschema import Draft202012Validator
-    from .dialogue import RESPONSE
+    from .dialogue import REQUIREMENTS
 
     requirements = {}
-    schema = RESPONSE["properties"]["proposals"]["items"]["properties"]["requirements"]
+    proposals = [dict(p) for p in proposals]
     for proposal in proposals:
         command = proposal["binding"].get("command")
         items = proposal.get("requirements")
         if items is not None:
+            if len(proposals) == 1 and proposal.get("input_text") is None:
+                # The author already supplied the brief in this authenticated turn.
+                # Show it alongside the generated checks before asking them to confirm.
+                proposal["input_text"] = turn.get("text")
             if (command not in {"builder.change.plan", "builder.change.extend"} or command in requirements
-                    or not Draft202012Validator(schema).is_valid(items) or not (proposal.get("input_text") or "").strip()):
+                    or not isinstance(proposal.get("input_text"), str) or not proposal["input_text"].strip()
+                    or not Draft202012Validator(REQUIREMENTS).is_valid(items)
+                    or any(not item["title"].strip() or not all(c.strip() for c in item["acceptance_criteria"]) for item in items)):
                 return unavailable(locale)
             requirements[command] = items
     menu = _current_menu(turn, requirements)
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
+    if len(actions) == 1 and actions[0]["value"] == "builder.preview.prototype":
+        from .workbench import BuilderWorkbenchService
+
+        kind, _, identity = turn["project_ref"].partition(":")
+        revision = menu["metadata"].get("prototype_revision")
+        if kind == "scenario" and revision:
+            observed = BuilderWorkbenchService().observed_prototype_preview(turn["webspace_id"], identity, revision)
+            if observed["status"] == "ready":
+                label = "Открыть прототип" if locale == "ru" else "Open prototype"
+                return {"ok": True, "message": f"{label} · {identity} · {revision}\n{observed['url']}", "effects": []}
+            if observed["status"] in {"requested", "running", "accepted", "reconciling"}:
+                message = (f"Готовится прототип {identity}, ревизия {revision}. Можно спросить о готовности здесь."
+                           if locale == "ru" else f"Preparing {identity} prototype revision {revision}. Ask here when it is ready.")
+                return {"ok": True, "message": message, "effects": []}
     titles = {action["action_id"]: proposal["project_title"] for action, proposal in zip(actions, proposals)
               if action["value"] == "builder.project.create" and isinstance(proposal.get("project_title"), str)
               and 1 <= len(proposal["project_title"].strip()) <= 180}
     signed_requirements = {a["action_id"]: requirements[a["value"]] for a in actions if a["value"] in requirements}
     for action in actions:
+        if action["command"] == "retry_automation" and action["action_id"] in inputs:
+            return {"ok": True, "disposition": "input_required", "effects": [], "proposals": [],
+                    "message": ("При повторе сохранится исходное задание. Новое требование можно сначала внести в план."
+                                if locale == "ru" else "A retry keeps the original task. Add the new requirement to the plan first.")}
         if action["value"] == "builder.project.create" and action["action_id"] not in titles:
             return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
                     "proposals": [], "effects": []}
@@ -141,6 +168,8 @@ def present(turn, result, *, transport, review_snapshot=None):
                 "message": ("Уточните проверяемые условия приёмки для этой доработки."
                             if locale == "ru" else "Which observable conditions should this change satisfy?")}
     prompts = []
+    lanes = {"prototype": "Прототип", "automation": "Реализация"} if locale == "ru" else {
+        "prototype": "Prototype", "automation": "Implementation"}
     for action in actions:
         label = action["label"]
         value = inputs.get(action["action_id"])
@@ -165,9 +194,7 @@ def present(turn, result, *, transport, review_snapshot=None):
         if value is not None:
             details.append(value)
         for issue in signed_requirements.get(action["action_id"], ()):
-            lane = {("prototype", "ru"): "Прототип", ("automation", "ru"): "Реализация"}.get(
-                (issue["lane"], locale), "Prototype" if issue["lane"] == "prototype" else "Implementation")
-            details.append(f"{lane} · {issue['title']}")
+            details.append(f"{lanes[issue['lane']]} · {issue['title']}")
             details.extend("• " + criterion for criterion in issue["acceptance_criteria"])
         prompts.append("\n".join(details))
     if len("\n\n".join(prompts)) > 8000:

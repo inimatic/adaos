@@ -37,6 +37,9 @@ def _choice_still_offered(decision, action, original):
             return False
         kind, _, identity = component.partition(":")
         frame = BuilderWorkflowService.from_context().interaction_frame(kind, identity)
+        from .conversation_turn import chat_action_available
+        if not chat_action_available(action["value"], frame["status"].get("prototype_review")):
+            return False
         if any(frame["context"].get(key) != decision.get(key) for key in ("change_ref", "candidate_id", "prototype_revision")):
             return False
         if action["value"] in {"builder.project.create", "builder.project.select"}:
@@ -162,20 +165,9 @@ def select_confirmed_project(response_id):
     return handle_confirmed_action(response_id, select, expected_operation="builder.project.select")
 
 
-def reviewed_change_input(invocation, object_type, object_id):
+def reviewed_change_input(invocation, decision, action_id):
     """Unpack the author's signed brief and checks from their original interaction."""
-    from adaos.services import conversation_store
-
-    record = conversation_store.get_interaction(invocation["interaction_ref"]["id"]) or {}
-    metadata = record.get("metadata") or {}
-    if record.get("owner") != BUILDER_OWNER or not metadata.get("proposal_digest"):
-        return {}
-    decision = metadata["decision_context"]
-    if decision.get("project_ref") != f"{object_type}:{object_id}":
-        raise ValueError("The reviewed change belongs to another project")
     response_id = invocation["response_ref"]["id"]
-    stored = conversation_store.get_interaction_response(response_id)
-    action_id = stored["consumed_command"]["action_id"]
     text = decision["proposal_inputs"][action_id]
     command = invocation["command"]["command_id"]
     source = decision["source_message_id"]

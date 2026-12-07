@@ -868,11 +868,11 @@ def invoke_activity_command(
             or None,
         )
     if token == "retry_automation":
+        if not str(details.get("implementation_brief") or "").strip():
+            return automation.retry_failed(object_type=object_type, object_id=object_id,
+                webspace_id=webspace_id, conversation_id=conversation_id)
         return automation.submit(
-            str(
-                details.get("implementation_brief")
-                or "Continue the active Builder Change and resolve the remaining acceptance criteria."
-            ),
+            str(details["implementation_brief"]),
             object_type=object_type,
             object_id=object_id,
             webspace_id=webspace_id,

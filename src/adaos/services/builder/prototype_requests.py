@@ -37,6 +37,7 @@ def submit_request(
     interface_context: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
     source_kind: Literal["chat", "api", "e2e", "unknown"] = "api",
+    expected_ui_revision: str | None = None,
     auto_apply: bool = True,
     timeout_seconds: float = 300.0,
 ) -> dict[str, Any]:
@@ -87,11 +88,16 @@ def submit_request(
             "prototype_request_source": source_kind,
         },
     }
+    if expected_ui_revision is not None:
+        if not isinstance(expected_ui_revision, str) or not 1 <= len(expected_ui_revision.strip()) <= 180:
+            raise ValueError("A retained prototype revision is required")
+        payload["expected_ui_revision"] = expected_ui_revision.strip()
     from .semantic_request_scope import request_target
     target_ref = None
     selected = meta.get('builder_selected_target') or {}
     from .semantic_edit_requests import parse_request
-    semantic_request = (selected.get('object_type') == 'scenario' and parse_request(text) is not None)
+    semantic_request = (selected.get('object_type') == 'scenario'
+                        and (source_kind == 'chat' or parse_request(text) is not None))
     if meta.get('builder_semantic_edit_mode') in {'bounded_ops', 'full_document', 'option_set'} or semantic_request:
         if selected.get('object_type') != 'scenario' or not selected.get('object_id'):
             raise ValueError('A bounded SDK edit requires an explicit scenario target')

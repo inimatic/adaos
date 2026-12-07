@@ -22,6 +22,19 @@ FACT = {"project_ref": "project:q", "revision": "ui1", "source_ref": "check:rota
 PROJECTS = [{"project_ref": "project:q", "name": "Reference"}]
 
 
+def test_model_can_copy_a_project_offer_without_reconstructing_the_review_target():
+    tools = dialogue.DialogueTools(turn_view(FRAME), HISTORY)
+    offered, = tools.execute(dialogue.READ["name"], {"sections": ["actions"]})["actions"]
+    proposal = {"operation": offered["command"], "target_ref": offered["offer_ref"], "generation": 0,
+                "review_id": None, "input_text": None}
+    encoded = json.dumps({"reply": "Review this decision", "proposals": [proposal]})
+    row, = dialogue.inspect_reply(encoded, tools)["proposals"]
+    assert row["binding"]["target_ref"] == "change:c" and row["binding"]["expected_generation"] == 5
+    for different in ({**FRAME, "context": {"project_ref": "project:q"}},
+                      {**FRAME, "generation": 6, "actions": [{**FRAME["actions"][0], "expected_generation": 6}]}):
+        assert not dialogue.inspect_reply(encoded, dialogue.DialogueTools(turn_view(different), HISTORY))["proposals"]
+
+
 def test_current_worker_observation_survives_a_heartbeat_without_reusing_an_old_failure():
     from adaos.services.builder.dialogue_observation import _recorded_run
     from adaos.services.builder.conversation_turn import TurnTools

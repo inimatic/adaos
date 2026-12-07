@@ -44,6 +44,8 @@ inspection. Start with their actual question. Use the recorded development_route
 some changes need a prototype, others go directly to implementation. During discovery discuss
 the people, outcome and observable behavior. Ask only for a decision that would change the work.
 For a prototype review identify its recorded revision and relevant visible acceptance criteria.
+An offered retry_automation resumes the original request or retained checkpoint. Use null
+input_text for that choice. Put a proposed change of scope in the plan for review first.
 Separate opening a preview, recording feedback, editing the prototype, approving it and starting
 implementation. When asked to record a requirement, carry the user's actual wording into the
 offered action. For work in progress report the recorded stage and the most recent observation;
@@ -54,7 +56,11 @@ If the runtime refused a connection, explain which check remains open. Attribute
 or ask for a new build only when the verifier has evidence for it.
 Reviewing a Trial, accepting it locally and distributing a release are different decisions.
 Show the requested artifact through its offered preview or current review. Use recorded review
-links only. Never construct an application URL. If asked how to continue, say what can be done
+links only. Read process.prototype_review before offering approval. no_revision means the
+first prototype must still be produced. browser_evidence_required means its behavior and
+compact/wide rendering need independent verification. Describe the missing evidence and what
+the author can inspect in the application. Opening a Preview does not establish those checks.
+Never construct an application URL. If asked how to continue, say what can be done
 here in chat or what to check in the application, using the current owner's facts. A question
 about progress, waiting or decisions is answered completely in reply using process and reviews.
 Return proposals=[] for that question. Only offer builder.process.inspect when the user explicitly
@@ -86,6 +92,12 @@ For builder.change.plan and builder.change.extend, put the agreed work in requir
 each item its observable acceptance checks and its lane: prototype for behavior to inspect in
 the app preview, automation for implementation work. Preserve the author's conditions, corrections
 and exclusions. Ask about an ambiguous route when it changes the work. Use null for other actions.
+Before proposing work, read the actions section. Copy the offered surface command and put its
+offer_ref in target_ref. With an offer_ref use generation 0: the owner resolves its exact target
+and generation. workflow_generation is internal executor state.
+The owner's change target can be different from the revision or release the author is inspecting.
+Use builder.change.plan when there is no active Change. A Kanban iteration and its project Change
+are separate records. Read process for the Change and planning for the two iteration queues.
 Keep earlier constraints when the author amends one part of a plan. Creating a draft and
 approving later stages are separate decisions. Suggest a concrete
 next step when execution is unavailable. Only propose actions or show reviews with an exact owner
@@ -114,20 +126,25 @@ EVIDENCE = {
 
 # Only proposals have a wire format. A normal reply has no intent or command label.
 _optional = {"type": ["string", "null"]}
+REQUIREMENTS = {
+    "type": ["array", "null"], "minItems": 1, "maxItems": 4,
+    "items": _object({
+        "title": {"type": "string", "minLength": 1, "maxLength": 240},
+        "lane": {"type": "string", "enum": ["prototype", "automation"]},
+        "acceptance_criteria": {"type": "array", "minItems": 1, "maxItems": 4,
+                                "items": {"type": "string", "minLength": 1, "maxLength": 500}},
+    }),
+}
 RESPONSE = _object({
     "reply": {"type": "string", "minLength": 1, "maxLength": 6500},
     "proposals": {"type": "array", "maxItems": 4, "items": _object({
         "operation": {"type": "string", "description": "Exact offered command, or show_review to present a current decision."},
-        "target_ref": _optional,
+        "target_ref": {"type": ["string", "null"], "description": "Copy offer_ref from an offered action. For show_review copy project_ref."},
         "generation": {"type": "integer", "minimum": 0},
         "review_id": _optional,
         "input_text": {"type": ["string", "null"], "description": "Optional proposed user input. The owner validates it."},
         "project_title": {"type": ["string", "null"], "description": "The reviewed display name for builder.project.create only."},
-        "requirements": {"type": ["array", "null"], "minItems": 1, "maxItems": 4,
-                         "items": _object({"title": {"type": "string", "minLength": 1, "maxLength": 240},
-                                           "lane": {"type": "string", "enum": ["prototype", "automation"]},
-                                           "acceptance_criteria": {"type": "array", "minItems": 1, "maxItems": 4,
-                                               "items": {"type": "string", "minLength": 1, "maxLength": 500}}})},
+        "requirements": REQUIREMENTS,
     })},
 })
 FORMAT = {"format": {"type": "json_schema", "name": "builder_dialogue", "strict": True, "schema": RESPONSE}}
@@ -144,7 +161,9 @@ def authoring_contract():
         "owner_methods": ["adaos.sdk.builder.workflow.get_interaction_frame",
                           "adaos.sdk.builder.workflow.invoke_interaction_response",
                           "adaos.sdk.builder.applications.create_application",
-                          "adaos.sdk.builder.preview.select_project", "adaos.sdk.builder.preview.navigation_link"],
+                          "adaos.sdk.builder.preview.select_project", "adaos.sdk.builder.preview.navigation_link",
+                          "adaos.sdk.builder.preview.request_prototype_review", "adaos.sdk.builder.prototype.submit_request",
+                          "adaos.sdk.builder.prototype.history"],
         "ingress": "At the owning builder_skill chat entry point call current_turn() with no arguments. "
                    "For status=ready use its text, source_message_id, actor_ref, conversation_id, thread_id and "
                    "conversation_context. scope=application includes the authorized application_id. scope=projectless "
@@ -191,7 +210,21 @@ def authoring_contract():
                                  "with reason_code. Never fabricate a receipt. A duplicate returns the recorded outcome without calling apply. "
                                  "read_confirmed_action(response_id) is the corresponding read-only check. Only ready allows handling. "
                                  "handled, in_progress, reconciliation_required and unavailable require no repeated effect.",
-                     "preview": "For a prototype or Alpha review use the owner's destination for the reviewed revision. "
+                     "prototype_edit": "For builder.prototype.edit inside handle_confirmed_action use the component in "
+                                "choice.project_ref, the signed input_text and source webspace. Use prototype.submit_request "
+                                "with source_kind='chat', expected_ui_revision=choice.prototype_revision, the reviewed "
+                                "change, original conversation/thread and response_id as message_id. Read the owner's "
+                                "model selection via prompt_context.get. Carry a personal profile's resource_ref, "
+                                "binding_ref, subscription_output_policy and model; incomplete selection needs input. "
+                                "Dispatch explicit prototype work through the package's named prototype_execute "
+                                "entry (personal uses prototype_chatgpt_edit). The normal chat handler interprets "
+                                "author messages. Report queued work only with its owner's persisted job ID, a changed "
+                                "revision only with its retained identity. A clarification is not an edit.",
+                     "preview": "For builder.preview.prototype inside handle_confirmed_action call "
+                                "preview.request_prototype_review(scenario_id, choice.prototype_revision, "
+                                "source_webspace_id=choice.webspace_id). Map its persisted operation_id to attempt_id "
+                                "while preparing; when ready the presenter resolves the exact destination. "
+                                "For a prototype or Alpha review use the owner's destination for the reviewed revision. "
                                 "preview.navigation_link(source_webspace_id, review_operation_id=...) resolves a specific "
                                 "Alpha review. A generic link follows the current selection and needs matching target and "
                                 "revision. A Trial uses the current review destination returned by prepare_reply.",
@@ -261,6 +294,13 @@ class DialogueTools:
                 raise ValueError("Invalid Builder history message")
         self.history = history
         self.view = self.context.view
+        focus = self.view["project"]
+        self.offers = {}
+        for action in self.view["actions"]:
+            material = json.dumps([focus.get("project_ref"), focus.get("change_ref"), focus.get("candidate_id"),
+                                   focus.get("prototype_revision"), focus.get("generation"), action],
+                                  sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            self.offers["offer." + hashlib.sha256(material).hexdigest()[:16]] = action
         authorized = {row.get("project_ref") for row in self.view["projects"]} | {self.view["project"].get("project_ref")}
         if not isinstance(evidence, (list, tuple)) or len(evidence) > 16:
             raise ValueError("Narrow the Builder evidence selection")
@@ -295,6 +335,8 @@ class DialogueTools:
             result["operations_read"] = False
             result["next_read"] = ("For a requested action, read the actions section before proposing it. "
                                    "For an explanation, answer from the observed facts with an empty proposals list.")
+        else:
+            result["actions"] = [{**action, "offer_ref": reference} for reference, action in self.offers.items()]
         if "history" in arguments["sections"]:
             result["history"] = self.history
         result["project_list_scope"] = "visible_shortlist"
@@ -326,10 +368,17 @@ def inspect_reply(output, tools, *, locale=None):
     seen = set()
     for proposal in data["proposals"]:
         target, generation = proposal["target_ref"], proposal["generation"]
+        if isinstance(target, str) and target.startswith("offer."):
+            offered = tools.offers.get(target)
+            if (not offered or offered.get("command") != proposal["operation"]
+                    or generation not in {0, offered.get("expected_generation")}):
+                return _unavailable(tools, locale, "unavailable")
+            target = offered.get("target_ref") or focus.get("project_ref")
+            generation = offered.get("expected_generation")
         title = proposal["project_title"]
         requirements = proposal["requirements"]
         if requirements is not None and (proposal["operation"] not in {"builder.change.plan", "builder.change.extend"}
-                or not (proposal["input_text"] or "").strip()
+                or (proposal["input_text"] is not None and not proposal["input_text"].strip())
                 or any(not item["title"].strip() or not all(c.strip() for c in item["acceptance_criteria"]) for item in requirements)):
             return _unavailable(tools, locale, "unavailable")
         if title is not None and (proposal["operation"] != "builder.project.create" or not 1 <= len(title.strip()) <= 180):

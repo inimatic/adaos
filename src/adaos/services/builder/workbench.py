@@ -1075,6 +1075,7 @@ class BuilderWorkbenchService:
         wait_for_rebuild: bool = True,
         force_runtime_reload: bool = False,
         prepare_runtime: bool = True,
+        prototype_review_revision: str | None = None,
     ) -> dict[str, Any]:
         # Relationship and binding persistence use the process-wide SQLite
         # write gate. Keep those synchronous calls off the API event loop so a
@@ -1091,6 +1092,15 @@ class BuilderWorkbenchService:
             or (str(legacy_binding.get("runtime_scenario_id") or "").strip() if not explicit_target else "")
             or BUILDER_RUNTIME_FALLBACK_SCENARIO_ID
         )
+        if prototype_review_revision is not None:
+            from adaos.services.builder.workflow import BuilderWorkflowService
+
+            if not runtime_scenario_id or active_draft_id or not prepare_runtime or not prototype_review_revision:
+                raise ValueError("An exact prototype review requires its scenario and revision")
+            current = await asyncio.to_thread(BuilderWorkflowService.from_context().current_prototype_revision,
+                                              "scenario", runtime_scenario)
+            if current != prototype_review_revision:
+                raise ValueError("The prototype revision changed. Review the current revision in chat")
         legacy_target = str(
             legacy_binding.get("preview_webspace_id") or legacy_binding.get("dev_webspace_id") or ""
         ).strip() or None
@@ -1101,6 +1111,11 @@ class BuilderWorkbenchService:
             legacy_target_webspace_id=legacy_target,
         )
         dev_id = relation.target_webspace_id
+        if prototype_review_revision is not None:
+            target = {"schema": "adaos.builder.preview_target.v1", "object_type": "scenario",
+                      "object_id": runtime_scenario, "scenario_id": runtime_scenario, "stage": "prototype",
+                      "revision": prototype_review_revision, "follow_active": False}
+            legacy_binding = await asyncio.to_thread(self.set_preview_target, source_webspace_id=source_id, target=target)
         created = False
         info_payload: dict[str, Any] = {}
         runtime_payload: dict[str, Any] = {}
@@ -1130,7 +1145,7 @@ class BuilderWorkbenchService:
             )
             if preserve_preview_intent:
                 runtime_payload = {"ok": True, "skipped": "existing_preview_intent_preserved", "webspace_id": dev_id}
-            elif prepare_runtime and runtime_scenario and self.webspace_service is None:
+            elif prepare_runtime and runtime_scenario and (self.webspace_service is None or prototype_review_revision is not None):
                 try:
                     from adaos.services.scenario.webspace_runtime import (
                         apply_builder_revision_materialization,
@@ -1270,7 +1285,9 @@ class BuilderWorkbenchService:
         except Exception as exc:
             info_payload = {"ok": False, "error": "dev_webspace_unavailable", "detail": f"{type(exc).__name__}: {exc}"}
 
-        if not explicit_target and (legacy_binding.get("runtime_scenario_id") or legacy_binding.get("active_draft_id")):
+        if prototype_review_revision is not None or (
+            not explicit_target and (legacy_binding.get("runtime_scenario_id") or legacy_binding.get("active_draft_id"))
+        ):
             # Bootstrap is not a selection command. Re-read the latest owner
             # binding after awaited preparation instead of writing a captured
             # target over a newer selection (or the web_desktop fallback over
@@ -1808,6 +1825,26 @@ class BuilderWorkbenchService:
                 "url": navigation.build_url(destination, base_url=base_url or public_app_base()),
                 "source_webspace_id": source, "preview_webspace_id": preview, "target": selected,
                 "label": selected.get("label") or scenario, "evidence": dict(evidence)}
+
+    def observed_prototype_preview(self, source_webspace_id: str, scenario_id: str, revision: str) -> dict[str, Any]:
+        """Read the exact review destination without changing which project occupies a shared Preview."""
+        source = safe_source_webspace_id(source_webspace_id)
+        current = self.reconciler.describe(source)
+        target = current.get("exact_target") or {}
+        if (not revision or current.get("desired_scenario") != scenario_id or target.get("stage") != "prototype"
+                or target.get("revision") != revision or not current.get("operation_id")):
+            return {"status": "not_selected"}
+        operation = current["operation_id"]
+        if current.get("status") != "ready":
+            return {"status": current["status"], "operation_id": operation}
+        try:
+            resolved = self.review_preview_destination(source, operation)
+        except ValueError:
+            return {"status": "not_selected"}
+        proof = resolved["evidence"]
+        if proof["scenario_id"] != scenario_id or proof["stage"] != "prototype" or proof["revision"] != revision:
+            return {"status": "not_selected"}
+        return {"status": "ready", "operation_id": operation, "url": resolved["url"], "evidence": proof}
 
     def feedback_preview_ref(self, webspace_id: str, destination: Mapping[str, Any]) -> dict[str, Any]:
         """Bind a finding to the Alpha that the reviewer opened in this desktop."""

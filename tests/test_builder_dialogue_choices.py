@@ -205,6 +205,14 @@ def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start
 @pytest.mark.parametrize("lane", ["prototype", "automation"])
 def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(workflow_project, monkeypatch, lane):
     owner, _ = workflow_project
+    inputs = []
+    invoke = BuilderWorkflowService._invoke_prepared_command
+
+    def observe(service, kind, identity, invocation, **kwargs):
+        inputs.append(invocation["command"]["input"])
+        return invoke(service, kind, identity, invocation, **kwargs)
+
+    monkeypatch.setattr(BuilderWorkflowService, "_invoke_prepared_command", observe)
     component = "scenario:recipes"
     monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
     monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component", lambda ref: {"id": "p", "primary_ref": component})
@@ -224,13 +232,15 @@ def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(wor
         assert note in envelope["content"][0]["text"] and "Сохраняется после открытия" in envelope["content"][0]["text"]
         assert action["command"] == (("plan_" + lane + "_change") if index == 0 else ("extend_with_" + lane + "_issues"))
         confirmed = interactions.submit_action_token(action["token"], actor_id=turn["actor_ref"],
-                    idempotency_key="apply-" + str(index), metadata={"io_type": "web"})
+                    idempotency_key="apply-" + str(index), metadata={"io_type": "web"},
+                    values={"command_input": {"supersedes_change_set_id": "unrelated", "parallel": True}})
         rid = confirmed["response"]["response_id"]
         with _callback(turn, rid):
             receipt = conversation.invoke_confirmed_workflow(rid)
             assert receipt["outcome"]["status"] == "succeeded", receipt
             assert conversation.invoke_confirmed_workflow(rid)["outcome"] == receipt["outcome"]
         current = owner.describe("scenario", "recipes")
+        assert len(inputs) == index + 1 and not ({"parallel", "supersedes_change_set_id"} & inputs[-1].keys())
         assert len(current["change"]["issues"]) == index + 1 and not (current.get("automation") or {}).get("current_task_id")
         actual = current["change"]["issues"][-1]
         assert actual["lane"] == lane and actual["acceptance_criteria"] == requirement["acceptance_criteria"]

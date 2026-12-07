@@ -569,6 +569,11 @@ async def test_review_observer_requires_the_current_materializer_receipt(monkeyp
     assert link["destination"]["expected_ui_digest"] == ready["review_evidence"]["ui_digest"]
     assert link["destination"]["webspace_id"] == preview
     assert service.reconciler.describe("desktop") == ready
+    observed = service.observed_prototype_preview("desktop", "recipes", "002")
+    assert observed["url"].partition("?")[2] == link["url"].partition("?")[2]
+    assert observed["evidence"] == link["evidence"]
+    assert service.observed_prototype_preview("desktop", "recipes", "003") == {"status": "not_selected"}
+    assert service.observed_prototype_preview("desktop", "another-project", "002") == {"status": "not_selected"}
     ref = service.feedback_preview_ref(preview, link["destination"])
     assert ref["id"] == operation_id and ref["revision"] == "002" and ref["ui_digest"] == ready["review_evidence"]["ui_digest"]
     with pytest.raises(ValueError, match="different desktop|before attaching"):
@@ -578,6 +583,49 @@ async def test_review_observer_requires_the_current_materializer_receipt(monkeyp
     service.set_preview_target(source_webspace_id="desktop", target={**target, "revision": "003"})
     with pytest.raises(ValueError, match="selection changed"):
         service.review_preview_destination("desktop", operation_id)
+
+
+@pytest.mark.asyncio
+async def test_chat_can_request_a_specific_prototype_without_switching_the_workbench_project(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from adaos.apps.api.builder import BuilderWorkbenchEnsureRequest, ensure_workbench
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.scenario import webspace_runtime
+
+    registry = WebspaceRelationshipRegistry(_Sql(tmp_path / "relations.db"))
+    registry.sql.workspace("desktop")
+    relation, _ = registry.ensure("desktop", purpose=BUILDER_PROJECT_PREVIEW, scenario_id="recipes")
+    preview = relation.target_webspace_id
+    service = BuilderWorkbenchService(state_dir=tmp_path, relationship_registry=registry,
+        webspace_service=_Webspaces(_webspace(preview, current="recipes", kind="dev")))
+    monkeypatch.setattr(BuilderWorkflowService, "from_context",
+                        lambda: SimpleNamespace(current_prototype_revision=lambda kind, identity: "002"))
+    applied = asyncio.Event()
+
+    async def accept_request(webspace_id, **kwargs):
+        assert webspace_id == preview and kwargs["scenario_id"] == "recipes" and kwargs["revision"] == "002"
+        assert kwargs["event_payload"]["operation_id"]
+        applied.set()
+        return {"ok": True, "accepted": True, "scheduled": True}
+
+    monkeypatch.setattr(webspace_runtime, "apply_builder_revision_materialization", accept_request)
+    service.set_active_draft(source_webspace_id="desktop", active_draft_id="gmail", dev_webspace_id=preview,
+                             scenario_id="builder", runtime_scenario_id="gmail", persist_projection=False)
+    before = service.get_workspace_binding("desktop")
+    body = BuilderWorkbenchEnsureRequest(webspace_id="desktop", runtime_scenario_id="recipes", prototype_review_revision="002")
+    first = await ensure_workbench(body, service)
+    assert first["ok"] and first["review"]["status"] in {"requested", "running", "applying", "accepted"}
+    assert "url" not in first["review"]
+    await asyncio.wait_for(applied.wait(), timeout=3)
+    second = await ensure_workbench(body, service)
+    assert second["review"]["operation_id"] == first["review"]["operation_id"]
+    after = service.get_workspace_binding("desktop")
+    assert after["active_draft_id"] == before["active_draft_id"] == "gmail"
+    assert after["runtime_scenario_id"] == before["runtime_scenario_id"]
+    assert service.existing_preview_target(preview)["revision"] == "002"
+    with pytest.raises(ValueError, match="revision changed"):
+        await service.ensure_dev_webspace("desktop", runtime_scenario_id="recipes", prototype_review_revision="001")
+    assert service.existing_preview_target(preview)["revision"] == "002"
 
 
 def test_preview_reconciler_serializes_materialization_across_event_loops(tmp_path: Path) -> None:

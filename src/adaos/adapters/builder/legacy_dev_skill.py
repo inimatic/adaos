@@ -7,6 +7,9 @@ from threading import RLock
 from typing import Any
 
 
+_PROTOTYPE_ENTRIES = ("prototype_execute", "chat")
+
+
 class LegacyDevSkillPrototypeExecution:
     adapter_id = "legacy_dev_skill.v1"
 
@@ -48,7 +51,7 @@ class LegacyDevSkillPrototypeExecution:
     ) -> Mapping[str, Any]:
         return self._manager().run_dev_tool(
             "builder_skill",
-            "chat",
+            _PROTOTYPE_ENTRIES,
             dict(payload),
             timeout=timeout_seconds,
         )
@@ -77,7 +80,7 @@ class WorkspaceSkillPrototypeExecution(LegacyDevSkillPrototypeExecution):
     adapter_id = "workspace_skill.v1"
 
     def submit_turn(self, payload: Mapping[str, Any], *, timeout_seconds: float) -> Mapping[str, Any]:
-        return self._manager().run_tool("builder_skill", "chat", dict(payload), timeout=timeout_seconds)
+        return self._manager().run_tool("builder_skill", _PROTOTYPE_ENTRIES, dict(payload), timeout=timeout_seconds)
 
     def get_session(self, session_id: str, *, webspace_id: str, timeout_seconds: float) -> Mapping[str, Any]:
         return self._manager().run_tool("builder_skill", "get_session",

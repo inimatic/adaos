@@ -208,6 +208,7 @@ def submit_request(
     interface_context: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
     source_kind: Literal["chat", "api", "e2e", "unknown"] = "api",
+    expected_ui_revision: str | None = None,
     auto_apply: bool = True,
     timeout_seconds: float = 300.0,
 ) -> dict[str, Any]:
@@ -228,7 +229,7 @@ def submit_request(
     selected = (metadata or {}).get('builder_selected_target') or {}
     from adaos.sdk.builder.semantic_ui import recognizes_request
     managed_edit = (isinstance(selected, Mapping) and selected.get('object_type') in {'scenario', 'project'}
-                    and recognizes_request(statement))
+                    and (source_kind == 'chat' or recognizes_request(statement)))
     if (metadata or {}).get('builder_ai_resource_ref'):
         from adaos.adapters.builder.legacy_dev_skill import PersonalChatGPTPrototypeExecution
         if _PERSONAL_PORT is None:
@@ -250,6 +251,7 @@ def submit_request(
         interface_context=interface_context,
         metadata=metadata,
         source_kind=source_kind,
+        expected_ui_revision=expected_ui_revision,
         auto_apply=auto_apply,
         timeout_seconds=timeout_seconds,
     )
