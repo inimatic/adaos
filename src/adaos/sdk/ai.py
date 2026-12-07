@@ -74,7 +74,7 @@ def models(*, refresh: bool = False) -> list[dict]:
 
 
 def connect() -> dict:
-    """Start explicit owner sign-in. Requires ai.connections.manage."""
+    """Open or resume the owner's current sign-in. Requires ai.connections.manage."""
     return _invoke('connect')
 
 

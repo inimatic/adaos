@@ -193,6 +193,35 @@ def test_workspace_navigation_contract_is_selected_only_for_related_requests() -
     )
 
 
+def test_repair_packet_exposes_owner_connection_status_and_proof_contract(tmp_path: Path) -> None:
+    from adaos.sdk import ai
+    from adaos.services.ai.service import AIService
+
+    packet = worker_module._implementation_sdk_contract_bundle()
+    status = packet["response_contracts"]["personal_ai_connection"]
+    assert status == ai.describe_capability()["connection_status"]
+    methods = {item["name"] for item in packet["contracts"]}
+    assert status["method"] == "adaos.sdk.ai.status"
+    assert {status["method"], *status["actions"]} <= methods
+    assert worker_module._named_sdk_signatures(packet, ["Read adaos.sdk.ai.status in the current owner scope"])
+
+    service = AIService(tmp_path, "user:owner")
+    observation = service.status("user:owner")
+    fields = status["fields"]
+    for path in fields:
+        value = observation
+        for key in path.split("."):
+            value = value[key]
+        if isinstance(fields[path], list):
+            assert value in fields[path]
+    assert {"inference_verified", "plan_enabled", "verified_model", "verified_at", "probe.status"} <= fields.keys()
+    assert {"credential_owner", "email", "binding_ref", "error", "probe.error", "usage_url"}.isdisjoint(fields)
+    assert status["invalidation"]["topic"] == "ai.connection.changed"
+    assert status["invalidation"]["payload"] == {}
+    with pytest.raises(PermissionError):
+        service.status("user:visitor")
+
+
 def test_implementation_sdk_contract_includes_automation_inventory_closure() -> None:
     bundle = worker_module._implementation_sdk_contract_bundle()
     names = {item["name"] for item in bundle["contracts"]}

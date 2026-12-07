@@ -105,10 +105,47 @@ def install_contracts(state_dir):
         for record in (inference_contract(version), chatgpt_binding(version))))
 
 
+def connection_status_contract():
+    """Public management read, independent of the inference-provider contract."""
+    return {
+        'method': 'adaos.sdk.ai.status', 'arguments': {},
+        'authorization': 'Verified resource owner and declaring ai.inference skill. Other users receive PermissionError.',
+        'effects': 'Reads local connection and saved proof. No provider request, token refresh or model inference.',
+        'fields': {
+            'connected': 'bool: a local session exists',
+            'plan_enabled': 'bool: the session permits plan inference',
+            'pending': 'bool: browser sign-in is currently pending',
+            'needs_reauth': 'bool: the session requires renewed sign-in',
+            'legacy_migration_available': 'bool: a legacy connection can be adopted',
+            'connection_state': ['connected', 'connecting', 'disconnected', 'reconnect_required',
+                                 'permission_required', 'session_key_missing', 'session_unreadable', 'storage_unavailable'],
+            'probe.status': ['idle', 'running', 'completed', 'failed'],
+            'inference_verified': 'bool: saved proof matches the current enabled registration',
+            'verified_model': 'string: model of the last matching proof',
+            'verified_at': 'string: time of the last matching proof',
+        },
+        'proof': 'Show verified_model and verified_at only with plan_enabled and inference_verified. '
+                 'The most recent probe can fail after an earlier success. A verified model and the model selected by the user are separate.',
+        'presentation': 'Allowlist connection and proof fields. On older Core, connection_state may be absent. '
+                        'Handle unknown states as unavailable. Never publish raw status, error, probe.error, email, binding_ref or authentication URLs.',
+        'actions': {
+            'adaos.sdk.ai.connect': 'Explicit user action. The official sign-in URL may be opened in the browser. During pending sign-in, continue the same attempt.',
+            'adaos.sdk.ai.cancel_sign_in': 'Cancel the current pending sign-in.',
+            'adaos.sdk.ai.verify': 'Explicit user action when plan_enabled. Starts one asynchronous model check using plan resources.',
+            'adaos.sdk.ai.disconnect': 'Confirm the owner intends to disconnect the session for all consumers.',
+            'adaos.sdk.ai.adopt_context_chat_connection': 'Legacy adoption requires explicit confirmation.',
+        },
+        'action_authorization': 'Verified resource owner and declaring ai.connections.manage skill.',
+        'invalidation': {'topic': 'ai.connection.changed', 'payload': {}, 'resource_tag': 'ai.connection.status',
+                         'on_change': 'Read status again in the current owner scope.'},
+    }
+
+
 def describe_capability():
     return {'contract': inference_contract().to_dict(), 'binding': chatgpt_binding().to_dict(),
         'implementation': 'core_builtin', 'sdk_module': 'adaos.sdk.ai',
         'management_application': 'subscription_status', 'consumer_depends_on_management_app': False,
+        'connection_status': connection_status_contract(),
         'required_skill_capabilities': ['ai.inference'],
         'project_requirement': 'capability:ai.inference@^1.0.0',
         'execution_snapshot_requirement': 'capability:ai.inference@^1.3.0',

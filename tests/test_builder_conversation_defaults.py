@@ -55,6 +55,7 @@ def test_desktop_contract_user_isolation_and_funding(context):
     args = {"_mcp_context": {"actor": "user:one", "scope": {"subnet_id": "test"}}}
     settings = read(args, dry_run=True)["settings"]
     assert settings["choice_id"] == "system"
+    assert settings["subscription_output_accepted"] is False
     assert settings["chatgpt"]["state"] == "connected" and settings["chatgpt"]["can_manage"]
     assert settings["options"][0]["label"] == "Системная модель"
     assert {r["id"] for r in settings["options"] if r["available"]} == {"system", "root::shared", "personal::shared"}
@@ -65,17 +66,22 @@ def test_desktop_contract_user_isolation_and_funding(context):
     args.update(choice_id="personal::shared", subscription_output_accepted=True)
     assert write(args, dry_run=True)["settings"]["choice_id"] == "personal::shared"
     assert not profiles.values
-    write(args, dry_run=False)
+    assert write(args, dry_run=False)["settings"]["subscription_output_accepted"] is True
+    assert read(args, dry_run=True)["settings"]["subscription_output_accepted"] is True
     other = defaults.settings(ctx, SubjectRef("user", "two"))
     assert other["choice_id"] == "system" and all(r["id"] != "personal::shared" for r in other["options"])
     assert other["chatgpt"]["state"] == "owner_only" and not other["chatgpt"]["can_manage"]
+    assert other["subscription_output_accepted"] is False
     assert "account-a" not in repr(other)
     connection["binding_ref"] = "another-account"
     assert read(args, dry_run=True)["settings"]["available"] is False
+    assert read(args, dry_run=True)["settings"]["subscription_output_accepted"] is False
     connection["plan_enabled"] = False
     stale = read(args, dry_run=True)["settings"]
     assert stale["choice_id"] == "personal::shared" and not stale["options"][-1]["available"]
     assert "недоступна" in stale["options"][-1]["label"]
+    assert stale["subscription_output_accepted"] is False
+    assert write({**args, "choice_id": "root::shared"}, dry_run=False)["settings"]["subscription_output_accepted"] is False
     assert write({**args, "choice_id": "system"}, dry_run=False)["settings"]["choice_id"] == "system"
 
 

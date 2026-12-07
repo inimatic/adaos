@@ -31,8 +31,8 @@ _CHATGPT_MESSAGES = {
                            "Your ChatGPT session expired or was revoked. Reconnect your account in Subscriptions."),
     "permission_required": ("ChatGPT подключён. Откройте «Подписки» и разрешите AdaOS использовать ваш план.",
                             "ChatGPT is connected. Open Subscriptions and authorize AdaOS to use your plan."),
-    "connecting": ("Завершите вход в ChatGPT в браузере, затем обновите список моделей.",
-                   "Finish signing in to ChatGPT in your browser, then refresh the model list."),
+    "connecting": ("Завершите вход в ChatGPT в браузере. Если окно закрыто, снова нажмите Continue with ChatGPT в «Подписках».",
+                   "ChatGPT sign-in is waiting for you in the browser. If you closed the window, select Continue with ChatGPT again in Subscriptions."),
     "catalog_unavailable": ("Список моделей ChatGPT временно недоступен. Обновите список или проверьте подключение в «Подписках».",
                             "The ChatGPT model list is temporarily unavailable. Refresh it or check the connection in Subscriptions."),
     "no_models": ("ChatGPT подключён, но аккаунт пока не предлагает доступных разговорных моделей. Проверьте план в «Подписках».",
@@ -127,11 +127,15 @@ def _settings(saved, options, providers, personal_state, *, russian):
     system_label = "Системная модель" if russian else "System default"
     items = [{"id": SYSTEM, "value": SYSTEM, "label": system_label, "available": True}]
     available = selected == SYSTEM
+    subscription_output_accepted = False
     for option in options:
         enabled = option["available"]
         if option["id"] == selected:
             available = enabled and (option["transport"] != "personal"
                                       or option["binding_ref"] == saved.get("binding_ref"))
+            subscription_output_accepted = (option["transport"] == "personal"
+                                            and option["binding_ref"] == saved.get("binding_ref")
+                                            and saved.get("subscription_output_policy") == "provider_default")
         label = option["label"]
         if not enabled:
             label += f" ({unavailable})"
@@ -145,6 +149,7 @@ def _settings(saved, options, providers, personal_state, *, russian):
                       "available": False})
     message = _CHATGPT_MESSAGES.get(personal_state, _CHATGPT_MESSAGES["unavailable"])[0 if russian else 1]
     return {"choice_id": selected, "available": available, "options": items, "providers": providers,
+            "subscription_output_accepted": subscription_output_accepted,
             "chatgpt": {"state": personal_state, "message": message, "can_manage": personal_state != "owner_only"}}
 
 
