@@ -119,21 +119,33 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
     """
     from adaos.sdk.builder.applications import get_conversation_context
     from adaos.services.builder.surface import builder_turn_decision
+    from adaos.services.policy.invocation import current_invocation
 
-    snapshot = get_conversation_context(application_id, locale)
+    turn = current_turn() if (current_invocation() or {}).get("conversation_actor_id") else {}
+    scoped = (turn.get("scope") == "application" and turn.get("application_id") == application_id
+              and turn.get("source_message_id") == request_id)
+    references = [row["project_ref"] for row in turn.get("addressed_projects", ())] if scoped else []
+    selection = {"reference_projects": references} if references else {}
+    snapshot = get_conversation_context(application_id, locale, **selection)
     view = snapshot["view"]
     focus = view["project"]
     kind, _, identity = focus["project_ref"].partition(":")
     frame = {"context": focus, "generation": focus["generation"], "status": view["process"], "actions": view["actions"]}
-    result = respond(text, frame=frame, project=(kind, identity), projects=view["projects"], run=view["process"],
+    projects = view["projects"]
+    if scoped and turn.get("project_ref") == focus["project_ref"]:
+        navigation = turn["portfolio_frame"]
+        frame["context"] = {**focus, **navigation["context"]}
+        frame["actions"] = [*frame["actions"], *({**row, "expected_generation": focus["generation"]}
+                                                 for row in navigation["actions"])]
+    result = respond(text, frame=frame, project=(kind, identity), projects=projects, run=view["process"],
                      reviews=view["reviews"], route=focus.get("route"), reply_to=focus, locale=locale,
                      evidence=snapshot.get("evidence", ()),
-                     project_matches=focus.get("project_matches"), request_id=request_id,
+                     project_matches=frame["context"].get("project_matches"), request_id=request_id,
                      conversation_context=conversation_context, conversation_id=conversation_id, thread_id=thread_id,
                      cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
     result["owner_context_digest"] = snapshot["context_digest"]
     if result["proposals"]:
-        current = get_conversation_context(application_id, locale)
+        current = get_conversation_context(application_id, locale, **selection)
         if current.get("decision_digest", current["context_digest"]) != snapshot.get("decision_digest", snapshot["context_digest"]):
             result.pop("proposal_text", None)
             result.update(message=builder_turn_decision("unavailable", locale), proposals=[], disposition="context_changed")
@@ -154,7 +166,12 @@ def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(result.get("message"), str) or not result["message"].strip():
             raise ValueError("A Builder dialogue reply needs a message")
         # A provider or scope error is still a valid answer to deliver in the user's topic.
-        return {**result, "ok": True}
+        message = result["message"]
+        if result.get("disposition") == "choose_project":
+            message += "".join(f"\n{i}. {r['name']} ({r['project_ref']})" for i, r in enumerate(result["choices"], 1))
+        elif result.get("disposition") == "choose_review":
+            message += "".join(f"\n{i}. {r['prompt']}" for i, r in enumerate(result["choices"], 1))
+        return {**result, "message": message, "ok": True}
     turn = current_turn()
     if turn.get("status") != "ready" or result.get("source_message_id") != turn.get("source_message_id"):
         return dialogue_choices.unavailable(turn.get("locale"))

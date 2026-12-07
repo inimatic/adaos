@@ -67,12 +67,15 @@ def _trial_reviews(app, project_ref, session, candidate_id):
             for item in page["items"] if item.get("status") == "awaiting_input"]
 
 
-def observe(plans, app, frame, kind, identity):
+def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     from adaos.services.builder.automation import BuilderAutomationService
 
     project_ref = f"{kind}:{identity}"
     projects, evidence = [], []
-    others = (item for item in plans.publisher_applications() if item.application_id != app.application_id)
+    others = [item for item in plans.publisher_applications() if item.application_id != app.application_id]
+    if reference_projects:
+        selected = set(reference_projects)
+        others.sort(key=lambda item: "project:" + item.legacy_project_id not in selected)
     for definition in islice(chain([app], others), 32):
         ref = project_ref if definition.application_id == app.application_id else "project:" + definition.legacy_project_id
         projects.append({"project_ref": ref, "name": definition.display.get("title") or definition.application_id})

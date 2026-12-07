@@ -91,11 +91,13 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     links and source files never form part of this view.
     """
     focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus",
-                                                "track", "revision", "prototype_revision", "edition", "candidate_id"))
+                                                "track", "revision", "prototype_revision", "edition", "candidate_id", "portfolio_total"))
     generation = frame.get("generation")
     if generation is not None and (type(generation) is not int or generation < 0):
         raise ValueError("Invalid Builder frame generation")
     visible = _rows(projects, ("project_ref", "name"), 32)
+    if project_matches is None:
+        project_matches = frame.get("context", {}).get("project_matches")
     if project_matches is not None:
         refs = {r.get("project_ref") for r in visible}
         if (not isinstance(project_matches, (list, tuple)) or len(project_matches) > 32

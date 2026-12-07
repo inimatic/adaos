@@ -1,5 +1,6 @@
 import json
 from uuid import uuid4
+from types import SimpleNamespace
 
 import pytest
 
@@ -99,3 +100,42 @@ def test_only_the_owner_review_link_is_delivered_and_model_failure_is_visible():
              "message": "Повторите сообщение позже.", "proposals": [], "effects": []}
     reply = conversation.prepare_reply(error)
     assert reply["reason"] == error["reason"] and _tool_result_response(reply)
+
+
+def test_catalogue_search_reaches_older_projects_and_asks_about_duplicate_titles():
+    def app(n, name):
+        return SimpleNamespace(legacy_project_id=n, application_id="app-" + n, display={"title": name})
+    portfolio = [app(f"a{i}", f"Редактор {i}") for i in range(50)] + [
+        app("old", "Ледовый дозор"), app("island", "Маяк"), app("cape", "Маяк")]
+    visible, addressed, ambiguous, total = dialogue_ingress.project_shortlist(portfolio, "Продолжай работу над «Маяк».")
+    assert total == 53 and len(visible) == 32
+    assert [row["project_ref"] for row in addressed] == ambiguous == ["project:island", "project:cape"]
+    frame = dialogue_ingress.intake_frame("desk", "topic", visible, "ru", ambiguous=ambiguous, total=total)
+    turn = {"projects": visible, "source_message_id": "msg"}
+    reply = conversation.prepare_reply(_proposal(turn, frame, "builder.project.select", target="project:cape"))
+    assert reply["disposition"] == "choose_project" and all(ref in reply["message"] for ref in ambiguous)
+    assert "response_envelope" not in reply
+    visible, addressed, ambiguous, _ = dialogue_ingress.project_shortlist(portfolio, "Открой project:cape")
+    assert [p["project_ref"] for p in addressed] == ["project:cape"] and not ambiguous
+    visible, addressed, _, _ = dialogue_ingress.project_shortlist(portfolio, "Посмотри «Ледовый дозор» как пример.")
+    assert visible[0] == addressed[0] and visible[0]["project_ref"] == "project:old"
+
+
+def test_switch_from_an_active_project_preserves_the_original_change_until_the_owner_receives_a_choice(workflow_project, monkeypatch):
+    owner, _ = workflow_project
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
+    frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+    ws, thread = "home", "prompt-project:scenario:recipes"
+    targets = [{"project_ref": "project:pier", "name": "Причал"}]
+    port = dialogue_ingress.intake_frame(ws, thread, targets, "ru", total=41)
+    frame["actions"] += [{**row, "expected_generation": frame["generation"]} for row in port["actions"]]
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": "scenario:recipes",
+            "actor_ref": "user:owner", "webspace_id": ws, "thread_id": thread, "projects": targets, "portfolio_frame": port,
+            "conversation_id": "chat:" + uuid4().hex, "source_message_id": "message:switch", "locale": "ru"}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    result = _proposal(turn, frame, "builder.project.select", target="project:pier")
+    action, = conversation.prepare_reply(result)["response_envelope"]["actions"]
+    assert action["command"] == "builder.project.select" and action["target_ref"]["id"] == "pier"
+    assert owner.interaction_frame("scenario", "recipes")["generation"] == frame["generation"]
+    turn["portfolio_frame"] = dialogue_ingress.intake_frame(ws, thread, [], "ru", total=40)
+    assert conversation.prepare_reply(result)["disposition"] == "context_changed"

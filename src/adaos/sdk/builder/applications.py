@@ -77,7 +77,7 @@ def get_work_plan(application_id: str) -> dict[str, Any]:
     return development_tickets.get_work_plan(application_id)
 
 
-def get_conversation_context(application_id: str, locale: str = "en") -> dict[str, Any]:
+def get_conversation_context(application_id: str, locale: str = "en", *, reference_projects=()) -> dict[str, Any]:
     """Publisher-scoped process observation for interpreting a turn in the active Builder project."""
     from adaos.sdk import development_tickets
     from adaos.sdk.builder import workflow
@@ -95,7 +95,9 @@ def get_conversation_context(application_id: str, locale: str = "en") -> dict[st
     if kind not in {"skill", "scenario"} or not identity:
         raise ValueError("Unsupported primary Builder component")
     frame = workflow.get_interaction_frame(kind, identity, locale=locale)
-    return observe(plans, app, frame, kind, identity)
+    if not isinstance(reference_projects, (list, tuple)) or len(reference_projects) > 8:
+        raise ValueError("Select up to eight reference projects for the current conversation")
+    return observe(plans, app, frame, kind, identity, reference_projects=reference_projects)
 
 
 def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,

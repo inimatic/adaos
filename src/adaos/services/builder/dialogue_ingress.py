@@ -1,10 +1,10 @@
 """Resolve the source of a Builder turn from transport, ledger and publisher authorities."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from functools import wraps
 import hashlib
-from itertools import islice
 import json
 
 from adaos.sdk import access, development_tickets
@@ -19,7 +19,33 @@ def _unavailable(reason: str, next_action: str) -> dict:
     return {"status": "unavailable", "reason": reason, "next_action": next_action}
 
 
-def intake_frame(workspace, thread, projects, locale):
+def _words(text):
+    return " ".join("".join(c if c.isalnum() else " " for c in text.casefold()).split())
+
+
+def project_shortlist(applications, text):
+    """Rank publisher-owned names for this utterance. This lookup never interprets a command."""
+    query = " " + _words(text) + " "
+    terms = set(query.split())
+    ranked = []
+    for app in applications:
+        ref = "project:" + app.legacy_project_id
+        title = (app.display.get("title") or app.application_id)[:180]
+        name = _words(title)
+        exact_id = f" {_words(ref)} " in query
+        named = bool(name) and f" {name} " in query
+        score = (exact_id, named, len(terms.intersection(name.split())))
+        ranked.append((score, {"project_ref": ref, "name": title}))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    visible = [row for _, row in ranked[:32]]
+    addressed = [row for (exact_id, named, _), row in ranked if exact_id or named]
+    duplicates = Counter(_words(row["name"]) for row in addressed)
+    same_name = [row["project_ref"] for (exact_id, named, _), row in ranked[:32]
+                 if not exact_id and named and duplicates[_words(row["name"])] > 1]
+    return visible, addressed[:8], same_name, len(ranked)
+
+
+def intake_frame(workspace, thread, projects, locale, *, ambiguous=(), total=None):
     """Describe the owner's draft creation and project selection in this exact intake."""
     digest = hashlib.sha256(json.dumps([workspace, thread, projects], ensure_ascii=False, sort_keys=True).encode())
     generation = int(digest.hexdigest()[:12], 16)
@@ -30,7 +56,9 @@ def intake_frame(workspace, thread, projects, locale):
         actions.append({"command": "builder.project.select", "target_ref": row["project_ref"], "risk": "local_reversible",
                         "expected_generation": generation,
                         "label": f"{builder_action_label('builder.project.select', locale=locale)} · {row['name']}"})
-    return {"generation": generation, "context": {}, "status": {"phase": "intake"}, "actions": actions,
+    return {"generation": generation, "context": {"project_matches": list(ambiguous),
+            "portfolio_total": len(projects) if total is None else total},
+            "status": {"phase": "intake"}, "actions": actions,
             "locale_context": {"locale": locale}}
 
 
@@ -122,11 +150,11 @@ def current_turn() -> dict:
     locale = normalize_builder_locale(meta.get("locale") or meta.get("language_code") or meta.get("language"))
     base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],
             "webspace_id": workspace, "locale": locale}
+    definitions = plans.publisher_applications()
+    projects, addressed, ambiguous, total = project_shortlist(definitions, turn["text"])
     if thread == conversation_links.builder_intake_thread(workspace, invocation.get("conversation_focus_ref") or actor):
-        projects = [{"project_ref": "project:" + app.legacy_project_id, "name": (app.display.get("title") or app.application_id)[:180]}
-                    for app in islice(plans.publisher_applications(), 32)]
         return {**base, "scope": "projectless", "application_id": None, "projects": projects,
-                "frame": intake_frame(workspace, thread, projects, locale)}
+                "frame": intake_frame(workspace, thread, projects, locale, ambiguous=ambiguous, total=total)}
     prefix = "prompt-project:"
     if thread.startswith(prefix):
         component = thread[len(prefix):]
@@ -137,8 +165,11 @@ def current_turn() -> dict:
             except compositions.ProjectOwnershipAmbiguous:
                 project = None
             if project and project.get("primary_ref") == component:
-                apps = [app for app in plans.publisher_applications() if app.legacy_project_id == project["id"]]
+                apps = [app for app in definitions if app.legacy_project_id == project["id"]]
                 if len(apps) == 1:
+                    others = [row for row in addressed if row["project_ref"] != "project:" + project["id"]]
                     return {**base, "scope": "application", "application_id": apps[0].application_id,
-                            "project_ref": component}
+                            "project_ref": component, "addressed_projects": others,
+                            "portfolio_frame": intake_frame(workspace, thread, others, locale,
+                                ambiguous=[p for p in ambiguous if any(r["project_ref"] == p for r in others)], total=total)}
     return _unavailable("project_topic_unresolved", "open_project_in_builder")

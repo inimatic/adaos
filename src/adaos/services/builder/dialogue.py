@@ -216,7 +216,11 @@ class DialogueTools:
         if "history" in arguments["sections"]:
             result["history"] = self.history
         result["project_list_scope"] = "visible_shortlist"
-        if not self.view["projects"]:
+        total = self.view["project"].get("portfolio_total")
+        if total is not None:
+            result["portfolio_observation"] = {"owned_count": total, "visible_count": len(self.view["projects"]),
+                                               "lookup": "Name a project to search the publisher's full portfolio."}
+        elif not self.view["projects"]:
             result["portfolio_observation"] = "No portfolio inventory was supplied. The number of existing projects is unknown."
         result["evidence_projects"] = sorted({row["project_ref"] for row in self.evidence})
         if "projects" not in sections:

@@ -23,8 +23,7 @@ def _reference(token):
     return {"schema": "adaos.workflow.ref.v1", "kind": kind, "id": identifier}
 
 
-def _intake_menu(turn):
-    frame = turn["frame"]
+def _intake_menu(turn, frame):
     actions = []
     for index, row in enumerate(frame["actions"]):
         command = row["command"]
@@ -37,13 +36,16 @@ def _intake_menu(turn):
 
 def _current_menu(turn):
     if turn["scope"] == "projectless":
-        return _intake_menu(turn)
+        return _intake_menu(turn, turn["frame"])
     from adaos.services.builder.workflow import BuilderWorkflowService
 
     kind, _, identity = turn["project_ref"].partition(":")
-    return BuilderWorkflowService.from_context().conversation_interaction(
+    menu = BuilderWorkflowService.from_context().conversation_interaction(
         kind, identity, conversation_id=turn["conversation_id"], principal_id=BUILDER_OWNER,
         command_context_id=turn["thread_id"], locale=turn["locale"], persist=False)
+    if turn.get("portfolio_frame"):
+        menu["actions"].extend(_intake_menu(turn, turn["portfolio_frame"])["actions"])
+    return menu
 
 
 def _digest(value):
