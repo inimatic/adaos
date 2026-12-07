@@ -5021,6 +5021,35 @@ def get_message(message_id: str) -> dict[str, Any] | None:
     return _row_to_message(row) if row is not None else None
 
 
+def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner: str) -> dict[str, Any] | None:
+    """Read one committed turn and at most six same-topic predecessors from ledger columns."""
+    if not ensure_schema():
+        return None
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            """SELECT m.message_id AS source_message_id, m.conversation_id, m.thread_id, m.text, m.seq
+               FROM conversation_messages m JOIN conversation_conversations c USING (conversation_id)
+               WHERE m.message_id=? AND m.webspace_id=? AND m.channel_id=? AND m.owner=?
+                 AND c.owner=m.owner AND m.role='user' AND m.redaction_state='active'""",
+            (message_id, webspace_id, channel_id, owner),
+        ).fetchone()
+        if row is None or not row["thread_id"]:
+            return None
+        history = con.execute(
+            """SELECT message_id AS id, role, substr(text, 1, 768) AS text FROM conversation_messages
+               WHERE conversation_id=? AND thread_id=? AND webspace_id=? AND owner=? AND channel_id=?
+                 AND seq<? AND redaction_state='active' AND role IN ('user','hub','agent','assistant')
+                 AND message_id NOT LIKE 'm.builder.accepted.%' ORDER BY seq DESC LIMIT 6""",
+            (row["conversation_id"], row["thread_id"], webspace_id, owner, channel_id, row["seq"]),
+        ).fetchall()
+    topic = {"conversation_id": row["conversation_id"], "thread_id": row["thread_id"]}
+    messages = [dict(item) for item in reversed(history)]
+    messages.append({"id": message_id, "role": "user"})
+    return {**topic, "source_message_id": message_id, "text": row["text"],
+            "conversation_context": {**topic, "messages": messages}}
+
+
 def confirm_message(message_id: str, *, conversation_id: str, thread_id: str,
                     webspace_id: str, channel_id: str, owner: str, role: str,
                     text: str) -> bool:

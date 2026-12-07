@@ -22,8 +22,9 @@ Resolve existing names among visible projects. A request to return to a named pr
 a select act when exactly one matches. project_matches, when present, is the owner's resolved
 shortlist for that mention. If it contains two or more refs, ask which one. A request naming a new project is a create proposal;
 the new title is not an existing target. Questions about creating are informational.
-Read process for phase, last check, run status and checkpoint; read project for delivery route;
-read actions for available commands. For a terminal run report its recorded outcome. For a
+Use the observed project name when available. If only a reference is known, label it as an identifier.
+Read process for phase, last check, run status and checkpoint. Read project for focus, name
+and delivery route. Read actions for available commands. For a terminal run report its recorded outcome. For a
 paused run propose its exact available command only when there is a checkpoint.
 When reporting a recorded check, include its check identifier so the user can locate it.
 An instruction to continue the current work requests that command. Deferring a
@@ -89,7 +90,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     An empty frame supports project intake. Action tokens, prompts, arbitrary metadata,
     links and source files never form part of this view.
     """
-    focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus"))
+    focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus",
+                                                "track", "revision", "edition", "candidate_id"))
     generation = frame.get("generation")
     if generation is not None and (type(generation) is not int or generation < 0):
         raise ValueError("Invalid Builder frame generation")
@@ -142,8 +144,16 @@ class TurnTools:
         # for reviews alone must not infer that an unrequested check never ran.
         sections = dict.fromkeys(["project", "process", *arguments["sections"]])
         result = {"context_digest": self.digest, **{key: self.view[key] for key in sections}}
+        focus = self.view["project"]
+        if focus.get("project_ref"):
+            names = {
+                row["name"] for row in self.view["projects"]
+                if row.get("project_ref") == focus["project_ref"]
+                and isinstance(row.get("name"), str) and row["name"].strip()
+            }
+            if len(names) == 1:
+                result["project"] = {**focus, "name": next(iter(names))}
         if "reviews" in sections:
-            focus = self.view["project"]
             addressed = [r for r in self.view["reviews"] if r.get("status") == "awaiting_input"
                          and r.get("review_id") and r.get("generation") is not None
                          and (r["review_id"], r["generation"]) ==

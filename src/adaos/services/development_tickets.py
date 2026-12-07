@@ -6864,7 +6864,20 @@ class DevelopmentTicketService:
             if not continuation or self._core_repair_continuation(ticket) != continuation:
                 return
             if continuation.get("package_id"):
-                return self.start_autonomous_package(continuation["package_id"], actor=responder["actor"], webspace_id=ref["webspace_id"])
+                package_id = continuation["package_id"]
+                repairs = BuilderRepairService(state_dir=self.state_dir).list(package_id=package_id)
+                if len(repairs) != 1:
+                    raise ValueError("The original Builder package is unavailable")
+                plan = repairs[0]["context"]["package"].get("work_plan")
+                if plan:
+                    from adaos.services.builder.automation import BuilderAutomationService
+                    from adaos.services.builder.work_plans import BuilderWorkPlans
+                    from adaos.services.applications.store import ApplicationStore
+                    app = ApplicationStore(self.state_dir).get_application(plan["application_id"])
+                    return BuilderWorkPlans(self.state_dir, app.publisher_ref).resume_core_package(
+                        plan, package_id, task_id=continuation["task_id"], actor=responder["actor"],
+                        webspace_id=ref["webspace_id"], automation=BuilderAutomationService.from_context())
+                return self.start_autonomous_package(package_id, actor=responder["actor"], webspace_id=ref["webspace_id"])
             return self.start_autonomous_repair(ticket_id, actor=responder["actor"], webspace_id=ref["webspace_id"])
 
     def record_sdk_understanding_signal(

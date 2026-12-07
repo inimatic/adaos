@@ -8,25 +8,20 @@ import os
 import time
 import hashlib
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from adaos.domain import Event
 from adaos.domain.application import utc_now
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
+from adaos.services.applications.materialization import recover_materialization_requests
+from adaos.services.runtime_lifecycle import is_accepting_new_work
 from adaos.services.workspace_sync import sync_workspace_sparse_to_registry
 
 
 _LOG = logging.getLogger("adaos.applications.auto_update")
 _TASK: asyncio.Task[Any] | None = None
 _PENDING_TRIGGER: tuple[str, dict | None] | None = None
-
-
-def _runtime_selections_for_context(ctx: Any) -> tuple[Any, ...]:
-    from adaos.services.applications.store import ApplicationStore
-
-    return ApplicationStore(Path(ctx.paths.state_dir())).list_runtime_selections()
 
 
 def _updated_application_ids(result: Mapping[str, Any] | None) -> set[str]:
@@ -49,152 +44,6 @@ def _updated_application_ids(result: Mapping[str, Any] | None) -> set[str]:
             if application_id:
                 application_ids.add(application_id)
     return application_ids
-
-
-def _materialization_refresh_webspaces(
-    ctx: Any,
-    result: Mapping[str, Any] | None,
-    *,
-    recover_all_stable: bool,
-) -> list[str]:
-    """Return stable Webspaces whose persisted Application identity may be stale."""
-
-    affected_applications = _updated_application_ids(result)
-    if not recover_all_stable and not affected_applications:
-        return []
-    try:
-        selections = _runtime_selections_for_context(ctx)
-    except Exception:
-        _LOG.warning("failed to inspect Application channels for materialization refresh", exc_info=True)
-        return []
-    candidates = {
-        str(selection.webspace_id).strip()
-        for selection in selections
-        if str(getattr(selection, "webspace_id", "") or "").strip()
-        and str(getattr(selection, "source", "") or "").strip()
-        == "stable_installation"
-        and str(getattr(selection, "runtime_root_ref", "") or "").strip()
-        == "workspace"
-        and (
-            recover_all_stable
-            or str(getattr(selection, "application_id", "") or "").strip()
-            in affected_applications
-        )
-    }
-    if not candidates:
-        return []
-    # Application selection records are durable and may survive desktop
-    # deletion. Replaying those historical selections at every Core boot
-    # wastes the interactive projection executor and cannot restore a
-    # tombstoned desktop. Take one authoritative tombstone snapshot instead.
-    from adaos.services.workspaces.index import deleted_workspace_ids
-    from adaos.services.yjs.webspace import default_webspace_id
-
-    retired = deleted_workspace_ids()
-    primary = default_webspace_id()
-    return sorted(candidates - retired, key=lambda webspace_id: (webspace_id != primary, webspace_id))
-
-
-async def _refresh_webspace_materialization(webspace_id: str) -> dict[str, Any]:
-    from adaos.services.scenario.webspace_runtime import rebuild_webspace_from_sources
-    from adaos.services.yjs.projection_convergence import current_navigation_projection
-
-    navigation = current_navigation_projection(webspace_id)
-    if not navigation["ready"]:
-        return {
-            "ok": False,
-            "accepted": False,
-            "webspace_id": webspace_id,
-            "error": navigation["reason"],
-        }
-
-    return await rebuild_webspace_from_sources(
-        webspace_id,
-        action="runtime_selection_refresh",
-        source_of_truth="application_auto_update",
-        reseed_from_scenario=False,
-        scenario_id=navigation["scenario_id"],
-        scenario_resolution="active_projection" if navigation["scenario_id"] else None,
-        request_id=navigation["request_id"],
-    )
-
-
-async def _reconcile_application_materializations(
-    ctx: Any,
-    result: Mapping[str, Any] | None,
-    *,
-    trigger: str,
-) -> dict[str, Any]:
-    """Make Yjs page authority follow committed stable Application channels.
-
-    A core restart can happen after a runtime-channel cutover but before the
-    affected Yjs document is rematerialized. On startup, reconcile every
-    selected stable Webspace; for later registry events, limit the work to
-    Applications advanced by that update run.
-    """
-
-    webspace_ids = await asyncio.to_thread(
-        _materialization_refresh_webspaces,
-        ctx,
-        result,
-        recover_all_stable=trigger == "sys.ready",
-    )
-    from adaos.services.workspaces.index import WorkspaceDeletedError
-
-    items: list[dict[str, Any]] = []
-    for webspace_id in webspace_ids:
-        try:
-            refreshed = await _refresh_webspace_materialization(webspace_id)
-            items.append(
-                {
-                    "webspace_id": webspace_id,
-                    "ok": bool(refreshed.get("ok")),
-                    "accepted": bool(refreshed.get("accepted")),
-                    "scenario_id": str(refreshed.get("scenario_id") or "").strip()
-                    or None,
-                    "error": str(refreshed.get("error") or "").strip() or None,
-                }
-            )
-        except asyncio.CancelledError:
-            raise
-        except WorkspaceDeletedError:
-            # A deletion after the selection snapshot wins the race. Do not
-            # retry a retired workspace or report it as a refresh failure.
-            items.append({
-                "webspace_id": webspace_id,
-                "ok": True,
-                "accepted": False,
-                "skipped": True,
-                "scenario_id": None,
-                "error": None,
-                "reason": "workspace_deleted",
-            })
-        except Exception as exc:
-            _LOG.warning(
-                "Application materialization refresh failed webspace=%s",
-                webspace_id,
-                exc_info=True,
-            )
-            items.append(
-                {
-                    "webspace_id": webspace_id,
-                    "ok": False,
-                    "accepted": False,
-                    "scenario_id": None,
-                    "error": f"{type(exc).__name__}: {exc}"[:500],
-                }
-            )
-    skipped = sum(1 for item in items if item.get("skipped"))
-    failed = sum(1 for item in items if not item.get("skipped") and (not item["ok"] or not item["accepted"]))
-    return {
-        "status": "failed" if failed else "completed" if items else "not_required",
-        "trigger": trigger,
-        "webspace_count": len(items),
-        "refreshed_count": len(items) - failed - skipped,
-        "skipped_count": skipped,
-        "failed_count": failed,
-        "webspaces": items,
-    }
 
 
 def _publish_contribution_notification(result: dict[str, Any]) -> None:
@@ -273,51 +122,19 @@ def _startup_delay_s() -> float:
     return max(0.0, min(value, 300.0))
 
 
-def _development_workspace_preflight(ctx: Any) -> dict[str, Any] | None:
-    """Keep automatic registry pulls away from active dev authoring trees."""
-
-    environment = str(
-        os.getenv("ENV_TYPE") or os.getenv("ADAOS_ENV_TYPE") or "prod"
-    ).strip().lower()
-    if environment != "dev":
-        return None
-    try:
-        workspace_root = str(ctx.paths.workspace_dir())
-        changed = sorted(
-            {
-                str(path).replace("\\", "/")
-                for path in ctx.git.changed_files(workspace_root)
-                if str(path).strip()
-            }
-        )
-    except Exception:
-        _LOG.debug("failed to inspect development workspace", exc_info=True)
-        return None
-    if not changed:
-        return None
-    return {
-        "ok": True,
-        "skipped": True,
-        "reason": "dirty_development_workspace",
-        "workspace_root": workspace_root,
-        "changed_count": len(changed),
-        "application_auto_update": {
-            "schema": "adaos.application.auto_update_run.v1",
-            "status": "skipped",
-            "reason": "dirty_development_workspace",
-            "changed_count": len(changed),
-        },
-    }
-
-
-async def _sync_once(trigger: str, notice: dict | None) -> None:
+async def _sync_once(trigger: str, notice: dict | None) -> bool:
     ctx = get_ctx()
-    result = await asyncio.to_thread(_development_workspace_preflight, ctx)
-    if result is None:
-        result = await asyncio.to_thread(sync_workspace_sparse_to_registry, ctx, trigger=trigger, registry_notice=notice)
+    result = await asyncio.to_thread(sync_workspace_sparse_to_registry, ctx, trigger=trigger,
+                                     registry_notice=notice, preserve_dirty_development=True)
     auto_update = result.get("application_auto_update") if isinstance(result, dict) else None
+    if (isinstance(result, dict) and result.get("deferred")
+            or isinstance(auto_update, dict) and auto_update.get("status") == "deferred"):
+        # Preserve the coalesced verified notice. No source scan or completion
+        # notification is required while resource admission is closed.
+        return False
     if isinstance(auto_update, dict):
-        reconciled = await _reconcile_application_materializations(ctx, auto_update, trigger=trigger)
+        reconciled = await asyncio.to_thread(recover_materialization_requests, ctx,
+                                             application_ids=_updated_application_ids(auto_update))
         auto_update["materialization_reconcile"] = reconciled
         result["post_application_materialization"] = reconciled
         _publish_contribution_notification(auto_update)
@@ -326,6 +143,11 @@ async def _sync_once(trigger: str, notice: dict | None) -> None:
         "result": auto_update if isinstance(auto_update, dict) else {},
         **({"registry_notice": notice} if notice else {}),
     }, source="applications.auto_update_runtime", ts=time.time()))
+    return True
+
+
+async def _wait_for_admission() -> None:
+    await asyncio.sleep(2.0)
 
 
 async def _run_updates(trigger: str, notice: dict | None = None) -> None:
@@ -333,17 +155,30 @@ async def _run_updates(trigger: str, notice: dict | None = None) -> None:
     try:
         if trigger == "sys.ready":
             await asyncio.sleep(_startup_delay_s())
-        while True:
+        while is_accepting_new_work():
+            completed = True
             try:
-                await _sync_once(trigger, notice)
+                completed = await _sync_once(trigger, notice)
             except Exception:
                 _LOG.warning("Application registry synchronization failed trigger=%s", trigger, exc_info=True)
+            if not completed:
+                if not is_accepting_new_work():
+                    break
+                await _wait_for_admission()
+                pending, _PENDING_TRIGGER = _PENDING_TRIGGER, None
+                # A generic wakeup cannot erase a verified, deferred revision;
+                # a newer verified notice replaces the previous work.
+                if pending is not None and (pending[1] is not None or notice is None):
+                    trigger, notice = pending
+                continue
             if _PENDING_TRIGGER is None:
                 break
             trigger, notice = _PENDING_TRIGGER
             _PENDING_TRIGGER = None
     finally:
         _TASK = None
+        if not is_accepting_new_work():
+            _PENDING_TRIGGER = None
 
 
 def request_application_registry_sync(trigger: str, *, registry_notice: dict | None = None) -> bool:

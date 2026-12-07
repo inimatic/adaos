@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from adaos.apps.supervisor_runtime.source import RuntimeOwnershipConflict, same_node_source_profile
+
 
 @dataclass(frozen=True, slots=True)
 class ProcessSupervisorOperations:
@@ -53,6 +55,13 @@ class ProcessSupervisor:
         return process
 
     def track_sidecar(self, process: Any | None) -> Any | None:
+        if process is not None and self.psutil is not None:
+            try:
+                process._adaos_created_at = float(
+                    getattr(process, "_created_at", None) or self.psutil.Process(process.pid).create_time()
+                )
+            except Exception:
+                pass
         self.sidecar = process
         return process
 
@@ -131,9 +140,14 @@ class ProcessSupervisor:
 
     @staticmethod
     def listener_running(host: str, port: int, *, timeout: float = 0.35) -> bool:
+        probe_host = str(host or "127.0.0.1")
+        if probe_host == "0.0.0.0":
+            probe_host = "127.0.0.1"
+        elif probe_host == "::":
+            probe_host = "::1"
         try:
             with socket.create_connection(
-                (str(host or "127.0.0.1"), int(port)),
+                (probe_host, int(port)),
                 timeout=max(0.05, float(timeout)),
             ):
                 return True
@@ -233,7 +247,10 @@ class ProcessSupervisor:
         profile_trigger: str | None = None,
         skip_pending_update: bool = False,
     ) -> tuple[list[str] | None, str | None, dict[str, str], str | None, str, str]:
-        resolved_slot = str(slot or operations.active_slot() or "").strip().upper() or None
+        checkout = getattr(manager, "checkout_source", None)
+        if checkout is not None and (slot is not None or transition_role != "active"):
+            raise ValueError("checkout_has_no_candidate_slot")
+        resolved_slot = None if checkout is not None else (str(slot or operations.active_slot() or "").strip().upper() or None)
         manifest = operations.read_slot_manifest(resolved_slot) if slot else operations.active_slot_manifest()
         if isinstance(manifest, dict):
             from adaos.services.core_source_integrity import verify_slot_source_integrity
@@ -265,6 +282,15 @@ class ProcessSupervisor:
             profile_trigger=resolved_profile_trigger,
             skip_pending_update=skip_pending_update,
         )
+        if checkout is not None:
+            env = checkout.environment(env)
+            env["ADAOS_BASE_DIR"] = str(operations.current_base_dir())
+            env["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] = "1"
+            return (
+                [str(checkout.python), "-m", "adaos.apps.checkout_runner", "--host",
+                 manager.runtime_host, "--port", str(slot_port)],
+                None, env, str(checkout.repo_root), resolved_runtime_instance_id, "active",
+            )
         if isinstance(manifest, dict):
             manifest_env = manifest.get("env")
             if isinstance(manifest_env, dict):
@@ -327,6 +353,9 @@ class ProcessSupervisor:
         listener_pid = operations.listener_owner_pid(manager.runtime_host, runtime_port)
         if not listener_pid:
             return False
+        persisted = operations.read_json(operations.supervisor_runtime_state_path()) or {}
+        if not same_node_source_profile(manager.source_profile(), persisted.get("source_profile")):
+            raise RuntimeOwnershipConflict("runtime_listener_owner_receipt_mismatch")
         adopted = operations.adopted_process_type(listener_pid)
         identity: dict[str, Any] = {}
         api_ready = operations.runtime_api_ready(runtime_url, token=manager.token, timeout=1.5)
@@ -350,6 +379,40 @@ class ProcessSupervisor:
                 except Exception:
                     continue
         reported_instance_id = str(identity.get("runtime_instance_id") or "").strip()
+        checkout = getattr(manager, "checkout_source", None)
+        if checkout is not None:
+            # Checkout adoption is recovery of this supervisor's previous
+            # admitted owner, not a way to take over an arbitrary live API.
+            profile = persisted.get("source_profile") or {}
+            receipt = profile.get("running_checkout") or {}
+            source = identity.get("source") or {}
+            expected_profile = manager.source_profile()
+            observed_node: dict[str, Any] = {}
+            if api_ready and manager.token:
+                try:
+                    with operations.requests_module.get(
+                        runtime_url + "/api/node/status?profile=probe",
+                        headers={"Accept": "application/json", "X-AdaOS-Token": manager.token}, timeout=2.0,
+                    ) as response:
+                        response.raise_for_status()
+                        observed_node = response.json()
+                except Exception:
+                    pass
+            if (not api_ready or not reported_instance_id
+                    or profile.get("checkout") != checkout.identity()
+                    or profile.get("base_dir") != expected_profile.get("base_dir")
+                    or profile.get("node_id") != expected_profile.get("node_id")
+                    or profile.get("subnet_id") != expected_profile.get("subnet_id")
+                    or not expected_profile.get("node_id")
+                    or observed_node.get("node_id") != expected_profile.get("node_id")
+                    or observed_node.get("subnet_id") != expected_profile.get("subnet_id")
+                    or reported_instance_id != persisted.get("runtime_instance_id")
+                    or not receipt.get("commit") or source.get("commit") != receipt.get("commit")
+                    or source.get("mode") != "checkout" or identity.get("slot") is not None
+                    or identity.get("transition_role") != "active"
+                    or identity.get("shared_state_write_authorized") is not True):
+                raise RuntimeError("checkout_runtime_listener_not_owned; retire the previous owner explicitly")
+            manager._managed_checkout_receipt = dict(receipt)
         if not reported_instance_id:
             managed = operations.proc_details(adopted, cwd_hint=str(adopted.cwd or "").strip() or None)
             expected_executable, expected_cwd, matches_active_slot = manager._managed_runtime_slot_expectations(
@@ -370,7 +433,6 @@ class ProcessSupervisor:
                     managed.get("managed_cwd"),
                 )
                 return False
-            persisted = operations.read_json(operations.supervisor_runtime_state_path())
             try:
                 persisted_pid = int(persisted.get("managed_pid") or 0)
             except Exception:
@@ -399,19 +461,25 @@ class ProcessSupervisor:
                 f"runtime listener on {runtime_url} reports transition role {reported_role or 'unknown'}"
             )
         launch_instance_id = getattr(adopted, "launch_instance_id", None)
+        retained_instance_id = str(persisted.get("runtime_instance_id") or "").strip()
+        if reported_instance_id and retained_instance_id and reported_instance_id != retained_instance_id:
+            raise RuntimeOwnershipConflict("runtime_listener_instance_mismatch")
+        if reported_instance_id and not retained_instance_id and not launch_instance_id:
+            raise RuntimeOwnershipConflict("runtime_listener_launch_identity_unavailable")
         if reported_instance_id and launch_instance_id and reported_instance_id != launch_instance_id:
             raise RuntimeError(f"runtime listener on {runtime_url} differs from its launched instance")
         manager._process_supervisor.track_active(adopted)
         manager._managed_runtime_instance_id = (
             launch_instance_id or str(identity.get("runtime_instance_id") or "").strip() or None
         )
+        adopted._adaos_runtime_instance_id = manager._managed_runtime_instance_id
         manager._managed_transition_role = "active"
         manager._managed_slot = current_slot
         manager._managed_runtime_port = runtime_port
         manager._managed_runtime_base_url = runtime_url
         manager._managed_runtime_cwd = str(adopted.cwd or "").strip() or None
         manager._managed_start_reason = str(reason or "supervisor.adopt.active_listener")
-        manager._managed_runtime_api_identity_verified = bool(
+        manager._managed_runtime_api_identity_verified = checkout is not None or bool(
             api_ready
             and reported_slot
             and current_slot

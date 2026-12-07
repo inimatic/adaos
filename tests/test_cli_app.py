@@ -157,7 +157,7 @@ def test_should_reexec_active_slot_venv_when_current_python_differs(monkeypatch,
     assert cli_app._should_reexec_active_slot_venv() is True
 
 
-def test_api_commands_from_repo_venv_preserve_selected_runtime(monkeypatch, tmp_path: Path) -> None:
+def test_node_commands_from_repo_venv_preserve_selected_runtime(monkeypatch, tmp_path: Path) -> None:
     repo_python = tmp_path / ".venv" / "Scripts" / "python.exe"
     slot_python = tmp_path / "slot" / "venv" / "Scripts" / "python.exe"
     repo_python.parent.mkdir(parents=True)
@@ -172,11 +172,15 @@ def test_api_commands_from_repo_venv_preserve_selected_runtime(monkeypatch, tmp_
     monkeypatch.setattr(cli_app, "_active_slot_manifest_payload", lambda: (str(slot_python), {}, None))
     monkeypatch.setattr(cli_app.sys, "executable", str(repo_python))
 
-    assert cli_app._should_preserve_repo_runtime_for_api_command(["api", "restart"])
-    assert cli_app._should_preserve_repo_runtime_for_api_command(["api", "serve"])
-    assert not cli_app._should_reexec_active_slot_venv(["api", "restart"])
-    assert not cli_app._should_reexec_active_slot_venv(["api", "serve"])
-    assert cli_app._should_reexec_active_slot_venv(["api", "stop"])
+    for command in (
+        ["api", "restart"], ["api", "serve"], ["api", "stop"], ["dev", "serve"],
+        ["start"], ["restart"], ["stop"], ["autostart", "enable", "--checkout"],
+        ["autostart", "status"],
+    ):
+        assert cli_app._should_preserve_selected_node_runtime(command)
+        assert not cli_app._should_reexec_active_slot_venv(command)
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    assert not cli_app._should_reexec_active_slot_venv(["install", "--autostart"])
 
 
 def test_windows_wrapper_reexec_does_not_block_active_slot_reexec(monkeypatch, tmp_path: Path) -> None:
@@ -387,6 +391,7 @@ def test_apply_active_slot_manifest_environment_when_python_already_slot_bound(m
     monkeypatch.setenv("ADAOS_ACTIVE_CORE_SLOT_DIR", "")
     monkeypatch.setenv("ADAOS_SLOT_REPO_ROOT", "")
     monkeypatch.setenv("ADAOS_CLI_SLOT_BOUND", "")
+    monkeypatch.delenv("ADAOS_DISABLE_ACTIVE_SLOT_ENV_APPLY", raising=False)
     monkeypatch.setattr(cli_app.sys, "executable", str(python_bin))
 
     assert cli_app._apply_active_slot_manifest_environment_if_current() is True

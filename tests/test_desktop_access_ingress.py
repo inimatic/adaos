@@ -92,7 +92,7 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     async def busy(*args, **kwargs):
         raise runtime_executor.BrowserControlBusy("browser_control_busy")
 
-    monkeypatch.setattr(runtime_executor, "run_runtime_browser_control", busy)
+    monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", busy)
     closed = []
 
     async def denied():
@@ -182,6 +182,47 @@ def test_raw_ws_p2p_commands_cannot_wrap_system_events_or_spoof_target(authority
     from adaos.services.desktop_access import filter_desktop_topics
     assert filter_desktop_topics(visitor, ['webio.stream.a.private', 'webio.yjs.b.shared']) == ['webio.yjs.b.shared']
     assert not desktop_event_allowed(visitor, {'kind': 'webio.stream.a.private', 'payload': {'webspace_id': 'b'}})
+
+
+def test_one_command_checks_aliases_in_one_fresh_access_transaction(authority, monkeypatch):
+    owner = DesktopPrincipal(authority.access.owner)
+    visitor = DesktopPrincipal(SubjectRef('user', 'batched-visitor'))
+    grant = authority.share(owner, 'b', visitor.actor)
+    store = authority.access.store
+    original_load = store._committed_facts
+    loads = []
+
+    def load():
+        loads.append(True)
+        return original_load()
+
+    monkeypatch.setattr(store, '_committed_facts', load)
+    payload = {'webspace_id': 'b', 'workspace_id': 'b', '_meta': {'webspace_id': 'b'}}
+    require_desktop_command('desktop.navigation.set', payload, 'b', visitor)
+    assert len(loads) == 1
+
+    # A later command is not entitled to reuse this snapshot or its decision.
+    authority.revoke(owner, 'b', grant['grant_id'])
+    loads.clear()
+    with pytest.raises(CallerAccessDenied):
+        require_desktop_command('desktop.navigation.set', payload, 'b', visitor)
+    assert len(loads) == 1
+
+
+def test_registration_workspace_lookup_does_not_hold_access_transaction(authority, monkeypatch):
+    from adaos.services.workspaces import index
+
+    owner = DesktopPrincipal(authority.access.owner)
+    visited = []
+
+    def get_workspace(target):
+        assert authority.access.store._batch_depth == 0
+        visited.append(target)
+        return SimpleNamespace(workspace_id=target)
+
+    monkeypatch.setattr(index, 'get_workspace', get_workspace)
+    require_desktop_command('device.register', {'webspace_id': 'b'}, 'b', owner)
+    assert visited == ['b']
 
 
 def test_sdk_catalog_and_system_methods_require_verified_scope(authority, monkeypatch):

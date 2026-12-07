@@ -1133,7 +1133,34 @@ def _workspace_sync_mutation_timeout_s() -> float:
     return max(60.0, min(value, 3600.0))
 
 
-def sync_workspace_sparse_to_registry(ctx, *, trigger: str = "registry_sync", registry_notice: dict | None = None) -> dict[str, Any]:
+def _development_workspace_preflight(ctx: Any) -> dict[str, Any] | None:
+    """Automatic synchronization must not replace a developer's authoring tree."""
+    if _environment_type() != "dev":
+        return None
+    try:
+        workspace_root = str(ctx.paths.workspace_dir())
+        changed = sorted({
+            str(path).replace("\\", "/")
+            for path in ctx.git.changed_files(workspace_root) if str(path).strip()
+        })
+    except Exception:
+        _LOG.debug("failed to inspect development workspace", exc_info=True)
+        return None
+    if not changed:
+        return None
+    return {
+        "ok": True, "skipped": True, "reason": "dirty_development_workspace",
+        "workspace_root": workspace_root, "changed_count": len(changed),
+        "application_auto_update": {
+            "schema": "adaos.application.auto_update_run.v1",
+            "status": "skipped", "reason": "dirty_development_workspace",
+            "changed_count": len(changed),
+        },
+    }
+
+
+def sync_workspace_sparse_to_registry(ctx, *, trigger: str = "registry_sync", registry_notice: dict | None = None,
+                                      preserve_dirty_development: bool = False) -> dict[str, Any]:
     """Synchronize registry source without racing project materialization.
 
     Sparse Git alignment mutates the same canonical component paths that a
@@ -1144,12 +1171,21 @@ def sync_workspace_sparse_to_registry(ctx, *, trigger: str = "registry_sync", re
     the same lock there.
     """
 
-    lock_path = _project_deployment_mutation_lock_path(ctx)
-    with mutation_lock(
-        lock_path,
-        timeout_s=_workspace_sync_mutation_timeout_s(),
-    ):
-        result = _sync_workspace_sparse_to_registry_unlocked(ctx)
+    from adaos.services.runtime_lifecycle import admit_runtime_work
+
+    # Admission precedes Git status, source/materialization scans and waiting
+    # for the deployment lock. The synchronous worker retains its reservation
+    # until actual completion, even if its asynchronous caller is cancelled.
+    with admit_runtime_work("applications.registry_sync", "workspace") as admitted:
+        if not admitted:
+            return {"ok": False, "deferred": True, "reason": "runtime_unavailable"}
+        if preserve_dirty_development:
+            skipped = _development_workspace_preflight(ctx)
+            if skipped is not None:
+                return skipped
+        lock_path = _project_deployment_mutation_lock_path(ctx)
+        with mutation_lock(lock_path, timeout_s=_workspace_sync_mutation_timeout_s()):
+            result = _sync_workspace_sparse_to_registry_unlocked(ctx)
 
     if not bool(result.get("ok")):
         return result

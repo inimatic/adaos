@@ -82,9 +82,10 @@ def get_conversation_context(application_id: str, locale: str = "en") -> dict[st
     from adaos.sdk import development_tickets
     from adaos.sdk.builder import workflow
     from adaos.sdk.developer import compositions
-    from adaos.services.builder.conversation_turn import TurnTools, turn_view
+    from adaos.services.builder.dialogue_observation import observe
 
-    app = development_tickets._publisher_plans("applications.develop").publisher_application(application_id)
+    plans = development_tickets._publisher_plans("applications.develop")
+    app = plans.publisher_application(application_id)
     project = compositions.get(app.legacy_project_id)
     primary = [r["ref"] for r in project.get("components", {}).get("owned", ())
                if r.get("role") == "primary" and r.get("ref")]
@@ -94,9 +95,7 @@ def get_conversation_context(application_id: str, locale: str = "en") -> dict[st
     if kind not in {"skill", "scenario"} or not identity:
         raise ValueError("Unsupported primary Builder component")
     frame = workflow.get_interaction_frame(kind, identity, locale=locale)
-    tools = TurnTools(turn_view(frame))
-    return {"application_id": app.application_id, "project_id": app.legacy_project_id,
-            "context_digest": tools.digest, "view": tools.view}
+    return observe(plans, app, frame, kind, identity)
 
 
 def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,

@@ -334,6 +334,90 @@ def test_active_preserved_validation_keeps_the_approved_lane_until_review(planni
         command(plans, "approve", 5, {})
 
 
+def test_verified_core_action_resumes_only_the_same_task_and_approved_iteration(planning, monkeypatch):
+    from adaos.services import agent_context, trial_permission_actions
+    from adaos.services.builder.automation import BuilderAutomationService
+    from adaos.services.development_tickets import CORE_CAPABILITY_PENDING_ACTION_KIND, DevelopmentTicketService
+    plans, ids = planning
+    command(plans, "add", 0, {"ticket_id": ids[0], "outcome": "Keep metric history"})
+    command(plans, "configure", 1, {"goal": "Update metrics", "max_tokens": 50000})
+    row = command(plans, "approve", 2, {})
+    command(plans, "enqueue", 3, {"iteration_id": row["iteration_id"], "autostart": True})
+    item = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]
+    package_id = item["package_id"]
+    continuation = {"package_id": package_id, "task_id": "original"}
+    session = {"links": {"builder_package_id": package_id}, "status": "waiting_for_core", "current_task_id": "original"}
+    automation = SimpleNamespace(get_session=lambda *_: session)
+    monkeypatch.setattr(BuilderAutomationService, "from_context", lambda: automation)
+    scoped_ticket = plans.tickets.get_ticket(ids[0])
+    notice = {"id": "pa.core", "kind": CORE_CAPABILITY_PENDING_ACTION_KIND, "core_ticket_id": "core",
+              "webspace_id": "desktop", "continuation": continuation, "verified_at": "revision"}
+    ticket = {**scoped_ticket, "pending_action_refs": [notice], "status": "ready_for_builder",
+              "metadata": {**scoped_ticket["metadata"], "core_capability": {
+                  "core_ticket_id": "core", "stage": "verified", "updated_at": "revision"}}}
+    get_ticket = DevelopmentTicketService.get_ticket
+    monkeypatch.setattr(DevelopmentTicketService, "get_ticket",
+                        lambda service, key: ticket if service is plans.tickets else get_ticket(service, key))
+    monkeypatch.setattr(DevelopmentTicketService, "_core_repair_continuation", staticmethod(lambda _: continuation))
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: None)
+    monkeypatch.setattr(trial_permission_actions, "owner_ref", lambda _: "user:owner")
+    calls = []
+    def start(self, pid, **kwargs):
+        assert kwargs["_queued_iteration"] == row["iteration_id"] and kwargs["automation_service"] is automation
+        calls.append(pid)
+        session.update(status="queued", current_task_id="successor")
+        return {"ok": True, "started": True}
+    monkeypatch.setattr(DevelopmentTicketService, "start_autonomous_package", start)
+    def reply():
+        return plans.tickets.handle_core_capability_response(ids[0], "core", "pa.core", "start_autonomous_repair",
+                                                            {"verified": True, "actor": "user:owner"})
+    assert reply()["started"]
+    assert reply()["status"] == "continuation_no_longer_current" and calls == [package_id]
+
+
+def test_approved_repair_retains_previous_prototype_and_recovers_its_own_plan(planning, monkeypatch):
+    from adaos.domain.application import ApplicationInstallation
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    plans, ids = planning
+    app = "app_recipes"
+    plans.applications.save_installation(ApplicationInstallation(
+        installation_id="install.recipes", application_id=app, installed_release_digest=DIGEST_A,
+        component_refs=({"component_ref": "skill:demo_metrics_skill", "lifecycle": "bound", "package_digest": DIGEST_B},),
+        data_policy="retain", status="active", revision=1), expected_revision=0)
+    command(plans, "add", 0, {"ticket_id": ids[0], "outcome": "Keep metric history"})
+    command(plans, "configure", 1, {"goal": "Update the metric reader", "max_tokens": 50000})
+    row = command(plans, "approve", 2, {})
+    command(plans, "enqueue", 3, {"iteration_id": row["iteration_id"], "autostart": True})
+    package = plans.board(app)["tracks"]["development"]["iterations"][0]["packages"][0]
+    head = {"change_set_id": "previous", "change_set_status": "superseded", "workflow_generation": 30,
+            "prototype_revision": "012", "prototype_accepted": False, "prototype_acceptance_required": True}
+    automation = _FakeBuilderAutomation()
+    automation.current_workflow_head = lambda **_: dict(head)
+    assert plans.dispatch_next(app, "development", automation)["reason"] == "review_current_prototype"
+    assert not automation.calls
+    head["prototype_acceptance_required"] = False
+
+    def transition(kind, identity, action, *, actor, reason, expected_generation, metadata):
+        assert (kind, identity, action, expected_generation) == ("skill", "demo_metrics_skill", "plan_change_set", 30)
+        assert metadata["source_message_ids"] == [package["package_id"]]
+        assert metadata["issues"][0]["issue_id"] == ids[0]
+        assert metadata["input_refs"][0].startswith("implementation_basis:")
+        assert metadata["supersedes_change_set_id"] == "previous"
+        head.update(change_set_id=metadata["change_set_id"], state="automation_ready", change_set_status="planned",
+                    source_message_ids=metadata["source_message_ids"])
+        raise TimeoutError("Core restarted after saving the approved Change")
+
+    positive = SimpleNamespace(_workflow=lambda: SimpleNamespace(state_dir=plans.state_dir, transition=transition))
+    automation.prepare_installed_iteration = lambda **kw: BuilderAutomationService.prepare_installed_iteration(positive, **kw)
+    with pytest.raises(TimeoutError, match="restarted"):
+        plans.dispatch_next(app, "development", automation)
+    assert not automation.calls
+    assert plans.dispatch_next(app, "development", automation)["status"] == "acknowledged"
+    assert plans.dispatch_next(app, "development", automation)["status"] == "acknowledged"
+    assert len(automation.calls) == 1
+
+
 def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement(planning, monkeypatch):
     plans, ids = planning
     command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})

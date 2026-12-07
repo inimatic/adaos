@@ -237,10 +237,12 @@ def test_new_snapshot_contract_preserves_all_published_legacy_contract_digests()
         assert inference_contract(version).digest == "sha256:" + contract
         assert chatgpt_binding(version).digest == "sha256:" + binding
         assert "execution_snapshot" not in operation_schemas(version)
+    assert inference_contract("1.3.0").digest == "sha256:8da93e778e599ed0136429ffcc15c1c15ff0b07a565ff660a2c0f02a16bffb03"
+    assert chatgpt_binding("1.3.0").digest == "sha256:cc99a23872159559463f68a696582760219d9776e694fbba54eb14e7b4d59687"
     assert (
         inference_contract().version
         == chatgpt_binding().to_dict()["version"]
-        == "1.3.0"
+        == "1.4.0"
     )
 
 

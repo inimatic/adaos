@@ -36,7 +36,7 @@ jobs:
       id: regression
       uses: inimatic/.github/.github/actions/nightly-gate@4f3c32c67fae5621c5dd1b83241e09c163c31bc9
       with:
-        environment: python3.11-node22-uvlocked-v1
+        environment: python3.11-node22-go1.23-uvlocked-realtime-v2
   quick_tests:
     name: Fast SDK checks (Ubuntu)
     runs-on: ubuntu-latest
@@ -79,6 +79,11 @@ jobs:
       run: 'uv sync --locked --extra dev
 
         '
+    - name: Verify Builder dialogue and scoped decisions
+      run: >-
+        uv run python -m pytest -q
+        tests/test_builder_dialogue.py tests/test_builder_dialogue_ingress.py tests/test_builder_conversation_turn.py
+        tests/test_dialog_verified_ingress.py tests/test_chat_io_dialog_bridge.py
     - name: Run fast SDK checks
       run: "uv run python -m pytest \\\n  -q \\\n  --strict-markers \\\n  -o importmode=importlib \\\n  --junitxml=reports/sdk-fast-junit.xml \\\n  tests/sdk \\\n  tests/smoke \\\n  tests/test_ci_core_version_bump.py \\\n  tests/test_tests_cli.py \\\n  tests/test_realtime_sidecar.py \\\n  tests/test_yjs_gateway_access_io.py \\\n  tests/test_yjs_guard_retry_contract.py \\\n  tests/test_root_mcp_output_profile.py \\\n  tests/test_supervisor.py \\\n  tests/test_conversation_publication.py \\\n  tests/test_conversation_receipt_recovery.py \\\n  tests/test_bootstrap_delivery_policy.py \\\n  tests/test_bootstrap_source_revision.py \\\n  tests/test_root_prepared_enrollment.py \\\n  tests/test_zone_directory.py \\\n  tests/test_native_data_adoption.py \\\n  tests/test_activation_rollback_reconciliation.py \\\n  tests/test_publication_rollback_reconciliation.py \\\n  tests/test_ai.py \\\n  tests/test_ai_chatgpt.py \\\n  tests/test_builder_personal_ai.py \\\n  tests/test_yjs_gateway_phase1.py::test_gateway_transport_snapshot_does_not_retain_live_ydoc_on_worker \\\n  tests/test_yjs_gateway_phase1.py::test_gateway_transport_snapshot_hands_room_introspection_to_owner_thread\n"
     - name: Verify YWS admission cleanup and room attachment lifetime
@@ -123,7 +128,14 @@ jobs:
         tests/test_ui_resource_queries.py
         tests/test_public_site_publication.py
     - name: Verify managed bootstrap integrity and durable diagnostic replay
-      run: uv run python -m pytest -q tests/test_bootstrap_distribution.py tests/test_bootstrap_release_metadata.py tests/test_infrastructure_distribution.py
+      run: >-
+        uv run python -m pytest -q
+        tests/test_bootstrap_distribution.py
+        tests/test_bootstrap_release_metadata.py
+        tests/test_infrastructure_distribution.py
+        tests/test_adaosd_bootstrap_adapter.py
+        tests/test_adaosd_installation.py
+        tests/test_autostart_linux_service.py
 
     - name: Verify Core promotion rollback and committed backup retention
       run: >-
@@ -160,6 +172,7 @@ jobs:
         uv run python -m pytest -q
         tests/test_realtime_ingress.py
         tests/test_realtime_rtc_sidecar.py
+        tests/test_sidecar_restart_api.py
         tests/test_realtime_root_route.py
         tests/test_yjs_sidecar_shadow.py
         tests/test_yjs_sidecar_authority.py
@@ -169,6 +182,19 @@ jobs:
       run: >-
         uv run python -m pytest -q
         tests/test_runtime_executor.py
+        tests/test_runtime_pressure.py
+        tests/test_runtime_work_budget.py
+        tests/test_runtime_lifecycle.py
+        tests/test_application_materialization_runtime.py
+        tests/test_personalization_access_transactions.py
+        tests/test_desktop_access_ingress.py
+        tests/test_supervisor_checkout.py
+        tests/test_supervisor_recovery_component.py
+        tests/test_autostart.py
+        tests/test_cli_app.py
+        tests/test_realtime_profile.py
+        tests/test_runtime_dotenv.py
+        tests/test_builder_worker_bootstrap.py
         tests/test_runtime_status.py
         tests/test_subnet_link_manager.py::test_runtime_observation_refreshes_only_on_runtime_reports_and_survives_version_skew
         tests/test_system_sdk.py::test_runtime_status_sdk_reads_authority_context_and_never_substitutes_a_target
@@ -176,6 +202,15 @@ jobs:
         tests/test_yjs_gateway_phase1.py::test_yws_admission_releases_capacity_across_setup_and_companion_exit
         tests/test_yjs_gateway_phase1.py::test_events_ws_registration_ack_is_not_blocked_by_snapshot_worker
         --junitxml=reports/browser-control-runtime-status-junit.xml
+    - name: Verify common Supervisor with a real isolated checkout and sidecar
+      timeout-minutes: 8
+      env:
+        ADAOS_E2E_SUPERVISED_CHECKOUT: '1'
+      run: >-
+        uv run python -m pytest -q
+        tests/test_supervised_checkout_integration.py
+        --basetemp=.tmp/ci-supervised-checkout
+        --junitxml=reports/supervised-checkout-junit.xml
     - name: Verify native Yjs cutover and checkpoint retention
       run: >-
         uv run python -m pytest -q
@@ -534,9 +569,122 @@ jobs:
           '
         retention-days: 7
     needs: changes
+  realtime_contracts:
+    name: Integrated realtime continuity (Go)
+    if: needs.changes.outputs.run == 'true'
+    environment: private-contract-consumers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      ADAOS_TESTING: '1'
+    steps:
+    - uses: actions/checkout@v4
+    - name: Resolve exact Go sidecar contract pin
+      id: sidecar-pin
+      run: |
+        revision="$(git ls-tree HEAD src/adaos/integrations/adaosd | awk '{print $3}')"
+        test -n "$revision"
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+        echo "client=$(git ls-tree HEAD src/adaos/integrations/adaos-client | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+    - name: Require scoped Go sidecar CI access
+      env:
+        SIDECAR_CHECKOUT_KEY: ${{ secrets.ADAOS_SIDECAR_READONLY_DEPLOY_KEY }}
+      run: |
+        if [[ -z "$SIDECAR_CHECKOUT_KEY" ]]; then
+          echo "::error::Required read-only sidecar contract consumer key is not configured"
+          exit 1
+        fi
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Install locked runtime and integration test dependencies
+      run: uv sync --locked --extra dev --extra e2e
+    - name: Check isolated qualification storage admission
+      run: uv run --locked --extra dev --extra e2e adaos maintenance workspace-check --reserve-gib 2 --json
+    - name: Checkout exact Client for integrated realtime qualification
+      uses: actions/checkout@v4
+      with:
+        repository: inimatic/adaos-client
+        ref: ${{ steps.sidecar-pin.outputs.client }}
+        path: src/adaos/integrations/adaos-client
+        ssh-key: ${{ secrets.ADAOS_CLIENT_READONLY_DEPLOY_KEY }}
+        persist-credentials: false
+    - name: Cache locked integration browser dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/.npm
+        key: npm-${{ runner.os }}-${{ hashFiles('src/adaos/integrations/adaos-client/package-lock.json', 'e2e/stand/browser/package-lock.json') }}
+    - name: Install exact Client dependencies
+      run: uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label realtime-client-install --cwd src/adaos/integrations/adaos-client -- npm ci
+    - name: Install locked integration browser
+      working-directory: e2e/stand/browser
+      run: |
+        npm ci
+        npx playwright install --with-deps chromium
+    - name: Checkout exact Go sidecar contract consumer
+      uses: actions/checkout@v4
+      with:
+        repository: inimatic/adaosd
+        ref: ${{ steps.sidecar-pin.outputs.revision }}
+        path: .tmp/ci-go-contract-source
+        ssh-key: ${{ secrets.ADAOS_SIDECAR_READONLY_DEPLOY_KEY }}
+        persist-credentials: false
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: .tmp/ci-go-contract-source/go.mod
+        cache-dependency-path: .tmp/ci-go-contract-source/go.sum
+    - name: Build exact sidecar for isolated continuity qualification
+      run: |
+        test "$(git -C .tmp/ci-go-contract-source rev-parse HEAD)" = "${{ steps.sidecar-pin.outputs.revision }}"
+        test -z "$(git -C .tmp/ci-go-contract-source status --porcelain)"
+        mkdir -p .tmp/private-contract-checks
+        uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label go-sidecar-build --cwd .tmp/ci-go-contract-source -- go build -mod=readonly -trimpath -buildvcs=true -o "$GITHUB_WORKSPACE/.tmp/private-contract-checks/adaosd" ./cmd/adaosd
+        go version -m .tmp/private-contract-checks/adaosd > .tmp/private-contract-checks/go-build-info.txt
+        grep -Fq "vcs.revision=${{ steps.sidecar-pin.outputs.revision }}" .tmp/private-contract-checks/go-build-info.txt
+        grep -Fq "vcs.modified=false" .tmp/private-contract-checks/go-build-info.txt
+    - name: Qualify common Supervisor with real Go sidecar and companion
+      env:
+        ADAOS_E2E_SUPERVISED_CHECKOUT: '1'
+        ADAOS_E2E_GO_SIDECAR_BINARY: ${{ github.workspace }}/.tmp/private-contract-checks/adaosd
+      run: |
+        uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label go-supervisor --require-complete \
+          --junit .tmp/private-contract-checks/go-supervisor.xml --public-junit reports/go-supervisor.xml -- \
+          python -m pytest -q tests/test_supervised_checkout_integration.py -k go \
+          --basetemp=.tmp/ci-go-supervised-checkout --junitxml=.tmp/private-contract-checks/go-supervisor.xml
+    - name: Qualify integrated Go Yjs authority, RTC, Root route and protected pressure
+      run: |
+        export ADAOS_E2E_BROWSER_EXECUTABLE="$(cd e2e/stand/browser && node -e "process.stdout.write(require('playwright').chromium.executablePath())")"
+        test -x "$ADAOS_E2E_BROWSER_EXECUTABLE"
+        uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label go-realtime-continuity --require-complete \
+          --junit e2e/artifacts/rc1-go-continuity-ci/junit.xml --public-junit reports/go-realtime-continuity.xml -- \
+          python e2e/stand/qualify-channel-reliability.py --sidecar-continuity \
+          --go-sidecar-binary "$GITHUB_WORKSPACE/.tmp/private-contract-checks/adaosd" \
+          --pressure-seconds 20 --idle-seconds 30 --output e2e/artifacts/rc1-go-continuity-ci
+    - name: Retain source-bound realtime test evidence
+      if: always()
+      run: python tools/write_ci_test_summary.py
+    - name: Upload sanitized integrated test receipts
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: integrated-realtime-continuity
+        path: |
+          reports/go-supervisor.xml
+          reports/go-realtime-continuity.xml
+        retention-days: 7
+    needs: changes
   record-qualification:
     name: Retain full source and environment qualification
-    needs: [changes, quick_tests, skills_tests, builder_contracts]
+    needs: [changes, quick_tests, skills_tests, builder_contracts, realtime_contracts]
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -544,5 +692,5 @@ jobs:
     - uses: actions/checkout@v4
     - uses: inimatic/.github/.github/actions/nightly-gate@4f3c32c67fae5621c5dd1b83241e09c163c31bc9
       with:
-        environment: python3.11-node22-uvlocked-v1
+        environment: python3.11-node22-go1.23-uvlocked-realtime-v2
         mode: record

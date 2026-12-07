@@ -3,6 +3,9 @@ param(
   [string]$JoinCode = "",
   [string]$Role = "",
   [switch]$Dev,
+  [ValidateSet("", "python", "go")]
+  [string]$SidecarImplementation = "",
+  [string]$AdaosdBinary = "",
   [switch]$BuildVendoredYPy,
   [switch]$WithoutUv,
   [switch]$RuntimeOnly,
@@ -185,7 +188,10 @@ function Wait-ForAutostartActivation {
         $active = $asObj.active
         $listening = $asObj.listening
         if (($active -eq $true) -and ($listening -ne $false)) {
-          return $true
+          if ($env:ENV_TYPE -ne "dev" -or
+              ($asObj.enabled -eq $true -and $listening -eq $true -and $asObj.supervisor_source_mode -eq "checkout" -and $asObj.server_owner.source -eq "supervisor")) {
+            return $true
+          }
         }
       }
     } catch { }
@@ -395,7 +401,6 @@ if (-not [string]::IsNullOrWhiteSpace($ZoneId)) {
 }
 if ($Dev) {
   Write-EnvVar -Key "ENV_TYPE" -Value "dev" -EnvFile ".env"
-  Write-EnvVar -Key "ADAOS_SUPERVISOR_ENABLED" -Value "0" -EnvFile ".env"
 }
 if (-not [string]::IsNullOrWhiteSpace($WorkspaceRegistryRepo)) {
   Write-EnvVar -Key "ADAOS_WORKSPACE_REGISTRY_REPO" -Value $WorkspaceRegistryRepo -EnvFile ".env"
@@ -464,6 +469,15 @@ if ([string]::IsNullOrWhiteSpace($envType) -and (Test-Path ".env")) {
 if ($Dev) { $envType = "dev" }
 if ([string]::IsNullOrWhiteSpace($envType)) { $envType = "prod" }
 $env:ENV_TYPE = $envType
+$autostartSourceArg = "--managed-slot"
+if ($envType -eq "dev") {
+  Write-EnvVar -Key "ADAOS_SUPERVISOR_ENABLED" -Value "1" -EnvFile ".env"
+  Write-EnvVar -Key "ADAOS_SUPERVISOR_IMPLEMENTATION" -Value "python" -EnvFile ".env"
+  $env:ADAOS_SUPERVISOR_ENABLED = "1"
+  $env:ADAOS_SUPERVISOR_IMPLEMENTATION = "python"
+  $autostartSourceArg = "--checkout"
+  if ($InstallService -eq "auto") { $InstallService = "always" }
+}
 
 if ([string]::IsNullOrWhiteSpace($env:ADAOS_BASE_DIR)) {
   if ($envType -eq "dev") {
@@ -471,6 +485,27 @@ if ([string]::IsNullOrWhiteSpace($env:ADAOS_BASE_DIR)) {
   } else {
     $env:ADAOS_BASE_DIR = (Join-Path $HOME ".adaos")
   }
+}
+$profileArgs = @("--base-dir", $env:ADAOS_BASE_DIR, "--dotenv", (Join-Path $PWD ".env"))
+if ($SidecarImplementation) { $profileArgs += @("--implementation", $SidecarImplementation.ToLowerInvariant()) }
+& .\.venv\Scripts\python.exe -B -m adaos.services.realtime_profile @profileArgs
+if ($LASTEXITCODE -ne 0) { throw "Realtime profile rejected; existing Yjs authority was not changed" }
+if ($AdaosdBinary -and $SidecarImplementation -ne "go") { throw "-AdaosdBinary requires -SidecarImplementation go" }
+if ($SidecarImplementation) {
+  $SidecarImplementation = $SidecarImplementation.ToLowerInvariant()
+  if ($SidecarImplementation -eq "go") {
+    $binary = if ($AdaosdBinary) { $AdaosdBinary } else { $env:ADAOS_REALTIME_GO_BINARY }
+    if ($binary) {
+      $binary = (Resolve-Path -LiteralPath $binary).Path
+      if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "AdaosdBinary must be a regular file" }
+      Write-EnvVar -Key "ADAOS_REALTIME_GO_BINARY" -Value $binary -EnvFile ".env"
+      $env:ADAOS_REALTIME_GO_BINARY = $binary
+    }
+  }
+  Write-EnvVar -Key "ADAOS_SIDECAR_IMPLEMENTATION" -Value $SidecarImplementation -EnvFile ".env"
+  Write-EnvVar -Key "ADAOS_REALTIME_IMPLEMENTATION" -Value $SidecarImplementation -EnvFile ".env"
+  $env:ADAOS_SIDECAR_IMPLEMENTATION = $SidecarImplementation
+  $env:ADAOS_REALTIME_IMPLEMENTATION = $SidecarImplementation
 }
 New-Item -ItemType Directory -Force -Path $env:ADAOS_BASE_DIR | Out-Null
 Show-BootstrapConfig
@@ -666,14 +701,14 @@ Write-Host ("Starting AdaOS API ({0}:{1}) ..." -f $ServeHost, $ServePort)
 $serviceInstalled = $false
 if ($InstallService -ne "never") {
   try {
-    $autostartEnableResult = Invoke-AdaosForBootstrap autostart enable --host $ServeHost --port $ServePort
+    $autostartEnableResult = Invoke-AdaosForBootstrap autostart enable $autostartSourceArg --host $ServeHost --port $ServePort
     $autostartEnableOutput = $autostartEnableResult.Output
     if ($autostartEnableResult.ExitCode -eq 0) {
       $serviceInstalled = $true
       Write-Host "Autostart installed (adaos autostart enable)."
     }
     else {
-      Write-Warning "autostart enable failed; will fallback to detached process."
+      Write-Warning "autostart enable failed."
       if (-not [string]::IsNullOrWhiteSpace($autostartEnableOutput)) {
         Write-Host $autostartEnableOutput.Trim()
       }
@@ -689,13 +724,18 @@ if ($InstallService -ne "never") {
 }
 if ($serviceInstalled) {
   try { schtasks /Run /TN "AdaOS" | Out-Null } catch { }
-  if (-not (Wait-ForAutostartActivation -TimeoutSec 45)) {
-    Write-Warning "Autostart did not become active within startup grace period; falling back to detached process."
+  $activationGrace = if ($envType -eq "dev") { 120 } else { 45 }
+  if (-not (Wait-ForAutostartActivation -TimeoutSec $activationGrace)) {
+    Write-Warning "Autostart did not become active within startup grace period."
     Show-AutostartDiagnostics
     $serviceInstalled = $false
   }
 }
+if (-not $serviceInstalled -and $InstallService -eq "always") {
+  throw "Required Supervisor autostart is not active; refusing detached fallback."
+}
 if (-not $serviceInstalled -or $InstallService -eq "never") {
+  if ($InstallService -ne "never") { Write-Warning "Falling back to detached Supervisor." }
   try {
     Start-AdaosApiDetached -BindHost $ServeHost -BindPort $ServePort
     Write-Host "AdaOS API started as a detached process."
@@ -706,6 +746,10 @@ if (-not $serviceInstalled -or $InstallService -eq "never") {
 }
 
 $st = Wait-AdaosReady -TimeoutSec 120
+if (-not $st -and ($envType -eq "dev" -or $InstallService -eq "always")) {
+  Show-AutostartDiagnostics
+  throw "Node did not become ready; inspect Supervisor status (use adaos start to resume an intentional stop)."
+}
 $deepLink = $null
 $tgPairCode = $null
 $ownerAuth = $null
@@ -766,7 +810,7 @@ if ($ownerAuth -and $ownerAuth.verification_uri_complete) {
   Write-Host "     Then open https://inimatic.com/?mode=registration and enter the code."
 }
 Write-Host "  3) Start/stop/restart AdaOS API:"
-Write-Host ("     Start (foreground): .\\.venv\\Scripts\\python.exe -m adaos api serve --host {0} --port {1}" -f $ServeHost, $ServePort)
+Write-Host ("     Start (foreground): .\\.venv\\Scripts\\python.exe -m adaos start --foreground --host {0} --port {1}" -f $ServeHost, $ServePort)
 Write-Host "     Stop:              .\\.venv\\Scripts\\python.exe -m adaos api stop"
 Write-Host "     Restart:           .\\.venv\\Scripts\\python.exe -m adaos api restart"
 Write-Host "  4) Web UI:"

@@ -6139,6 +6139,19 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
     assert result["resumed_core_unblocked_dev_ticket"] is True
 
 
+def test_publisher_continuation_inherits_actual_wall_time_and_preserves_its_token_limit():
+    from adaos.services.builder.automation import _continuation_execution_budget
+    from adaos.services.skill_factory import DEFAULT_TASK_TIMEOUT_SECONDS
+    budget = {"source": "publisher_iteration", "max_tokens": 300000}
+    session = {"execution_budget": budget, "current_task_id": "t1", "task": {"task_id": "t1", "timeout_seconds": 900}}
+    continued = _continuation_execution_budget(budget, session)
+    assert continued["max_wall_seconds"] == 900 and continued["max_model_tokens"] == 300000
+    assert _continuation_execution_budget(budget, {})["max_wall_seconds"] == DEFAULT_TASK_TIMEOUT_SECONDS
+    assert _continuation_execution_budget({**budget, "max_wall_seconds": 600}, session)["max_wall_seconds"] == 600
+    with pytest.raises(ValueError, match="between 60 and 86400"):
+        _continuation_execution_budget({**budget, "max_wall_seconds": 0}, session)
+
+
 def test_terminal_codex_usage_reports_live_budget_estimate(tmp_path: Path) -> None:
     service = _service(tmp_path)
     calls: list[dict] = []

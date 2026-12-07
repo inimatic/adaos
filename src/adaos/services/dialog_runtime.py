@@ -569,8 +569,9 @@ def resolve_followup_action(
     route = _clean(route_id or (meta or {}).get("route_id") or (meta or {}).get("route"))
     if route and state.route_id and route != state.route_id:
         return None
-    repair_state = repair_state_for_input(text, meta)
-    if is_exit_text(text):
+    builder_turn = state.channel_id == "builder" and state.owner == conversation_links.BUILDER_OWNER
+    repair_state = "none" if builder_turn else repair_state_for_input(text, meta)
+    if not builder_turn and is_exit_text(text):
         return {
             "kind": "exit",
             "channel": state.as_dict(),

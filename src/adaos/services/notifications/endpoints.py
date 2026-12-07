@@ -29,6 +29,43 @@ class EndpointService:
                 "capabilities": json.loads(row["capabilities_json"]), "observed_at": row["observed_at"],
                 "expires_at": row["expires_at"], "health": {"state": "unknown", "reason": "inspect_delivery_evidence"}}
 
+    def personal_dialog_principal(self, transport: str, metadata) -> str | None:
+        """Resolve a verified private sender on a currently admitted personal binding."""
+        hub = str(self.ctx.config.subnet_id or "")
+        sender, chat, bot = (str(metadata.get(k) or "") for k in ("user_id", "chat_id", "bot_id"))
+        if not hub or metadata.get("hub_id") != hub or not all((sender, chat, bot)):
+            return None
+        if transport not in {"telegram", "max"} or (transport == "telegram" and sender != chat):
+            return None
+        with self.store.connect(read_only=True) as con:
+            rows = con.execute(
+                """SELECT e.principal_ref, e.binding_digest, r.payload_json FROM notification_endpoints e
+                   JOIN conversation_reply_routes r ON r.route_id=e.route_id
+                   WHERE e.subnet_ref=? AND e.transport=? AND e.status='active' AND r.status='active'
+                     AND (e.expires_at IS NULL OR e.expires_at>?)
+                     AND json_extract(e.capabilities_json,'$.source_audience')='personal'
+                     AND CAST(json_extract(r.payload_json,'$.destination_ref.bot_id') AS TEXT)=?
+                     AND CAST(json_extract(r.payload_json,'$.destination_ref.chat_id') AS TEXT)=?""",
+                ("subnet:" + hub, transport, self.clock(), bot, chat),
+            ).fetchall()
+        principals = set()
+        for row in rows:
+            route = json.loads(row["payload_json"])
+            principal = row["principal_ref"]
+            if (not principal.startswith("user:") or route["principal_scope"] != [principal]
+                    or route["transport"] != transport or route["destination_ref"].get("hub_id") != hub
+                    or durable_delivery._expired(route.get("expires_at"), now=durable_delivery._now())):
+                continue
+            dest = route["destination_ref"]
+            if transport == "max" and (route.get("channel_context", {}).get("chat_type") not in {"dialog", "private"}
+                                       or str(dest.get("user_id") or "") != sender or not dest.get("binding_id")
+                                       or dest["binding_id"] != metadata.get("binding_id")):
+                continue
+            if digest({key: route[key] for key in ("route_id", "conversation_id", "transport", "destination_ref",
+                                                   "principal_scope")}) == row["binding_digest"]:
+                principals.add(principal)
+        return principals.pop() if len(principals) == 1 else None
+
     def admit_route(self, principal_ref: str, subnet_ref: str, route_id: str, *, label: str,
                     capabilities: dict[str, Any] | None = None, expires_at: float | None = None,
                     refresh_label: bool = False) -> dict:

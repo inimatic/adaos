@@ -20,7 +20,6 @@ import nats as _nats
 
 from adaos.domain import Event
 from adaos.services.bootstrap_runtime.hub_route_proxy import (
-    _dev_api_serve_core_update_sync_disabled,
     _dev_without_supervisor,
     _hub_route_node_status_supervisor_runtime,
 )

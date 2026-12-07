@@ -41,7 +41,7 @@ from adaos.services.context_control import ContextControlService
 from adaos.services.builder_context import automation_core_projection, context_strategy
 from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.runtime_paths import current_repo_root, current_state_dir
-from adaos.services.skill_factory import SkillFactoryService, task_execution_stages
+from adaos.services.skill_factory import DEFAULT_TASK_TIMEOUT_SECONDS, SkillFactoryService, task_execution_stages
 from adaos.services.skill_factory_sources import (
     is_ephemeral_workfile,
     SourceSnapshotError,
@@ -228,6 +228,51 @@ def _admitted_execution_budget(
     # billable guard still caps aggregate provider usage.
     budget.setdefault("token_budget_metric", "fresh_plus_output")
     return with_effective_billable_token_limit(budget)
+
+
+def _continuation_execution_budget(execution_budget, session):
+    """Use the admitted wall time when a publisher iteration specifies only a token budget."""
+    previous = session.get("execution_budget") or {}
+    task = session.get("task") or {}
+    timeout = task.get("timeout_seconds") if task.get("task_id") == session.get("current_task_id") else None
+    inherited_wall = previous.get("max_wall_seconds", timeout or DEFAULT_TASK_TIMEOUT_SECONDS)
+    next_budget = _admitted_execution_budget(execution_budget) or {}
+    try:
+        max_model_tokens = int(
+            next_budget.get("max_model_tokens")
+            or next_budget.get("max_tokens")
+            or 0
+        )
+        max_wall_seconds = int(next_budget.get("max_wall_seconds", inherited_wall))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "execution budget limits must be integers"
+        ) from exc
+    if max_model_tokens and max_model_tokens < 1024:
+        raise ValueError(
+            "execution budget max_model_tokens must be at least 1024"
+        )
+    if not 60 <= max_wall_seconds <= 86_400:
+        raise ValueError(
+            "execution budget max_wall_seconds must be between 60 and 86400"
+        )
+    next_budget.update(
+        {
+            "schema": "adaos.builder.execution_budget.v1",
+            "source": str(
+                next_budget.get("source") or "builder.continuation"
+            ).strip()
+            or "builder.continuation",
+            "max_wall_seconds": max_wall_seconds,
+        }
+    )
+    if max_model_tokens:
+        next_budget["max_model_tokens"] = max_model_tokens
+    else:
+        next_budget.pop("max_model_tokens", None)
+        next_budget.pop("max_tokens", None)
+        next_budget.pop("max_billable_tokens", None)
+    return next_budget
 
 
 def _prototype_execution_budget(
@@ -1562,7 +1607,7 @@ def _automation_worker_resource_policy(
             {
                 "mode": "background",
                 "cpu_priority": "below_normal" if flag else "inherited_unavailable",
-                "io_priority": "inherited",
+                "io_priority": "low_requested_in_worker",
                 "inherited_by_children": True,
             },
         )
@@ -2063,6 +2108,29 @@ class BuilderAutomationService:
             },
         )
 
+    def prepare_installed_iteration(self, *, object_type, object_id, application_id, basis_ref, package_id,
+                                    goal, cards, actor, expected_generation, predecessor) -> bool:
+        """Bind an approved implementation package to its installed Application and predecessor."""
+        from .release_basis import require_current
+
+        workflow = self._workflow()
+        basis = require_current(workflow.state_dir, basis_ref)["basis"]
+        installation = basis.get("installation") or {}
+        if (basis["application_id"] != application_id or installation.get("status") not in {"active", "degraded"}
+                or not installation.get("release_digest")):
+            return False
+        issues = [{"issue_id": card["ticket_id"], "title": card["outcome"][:240], "lane": "automation",
+                   "status": "open", "acceptance_criteria": card["checks"], "source_message_ids": [card["ticket_id"]]}
+                  for card in cards]
+        workflow.transition(object_type, object_id, "plan_change_set", actor=actor,
+                            reason="Start the approved iteration on the installed Application",
+                            expected_generation=expected_generation, metadata={
+                                "change_set_id": f"CH-{package_id}", "supersedes_change_set_id": predecessor,
+                                "request": goal, "issues": issues, "input_refs": [basis_ref],
+                                "source_message_ids": [package_id], "idempotency_key": f"work-plan-change:{package_id}",
+                            })
+        return True
+
     def current_workflow_head(
         self,
         *,
@@ -2132,6 +2200,7 @@ class BuilderAutomationService:
             "prototype_accepted": bool(
                 prototype_acceptance.get("decision") == "accepted"
             ),
+            "prototype_acceptance_required": bool(prototype.get("acceptance_required")),
             "source_message_ids": source_message_ids,
         }
 
@@ -4161,6 +4230,8 @@ class BuilderAutomationService:
                 raise ValueError(
                     "Core-blocked Automation session belongs to another Dev Ticket"
                 )
+            if execution_budget is not None:
+                execution_budget = _continuation_execution_budget(execution_budget, session)
             session["implementation_brief"] = brief
             session["links"] = {**current_links, **dict(links)}
             session["webspace_id"] = str(
@@ -6485,42 +6556,7 @@ class BuilderAutomationService:
                     if isinstance(session.get("execution_budget"), Mapping)
                     else {}
                 )
-                next_budget = _admitted_execution_budget(execution_budget) or {}
-                try:
-                    max_model_tokens = int(
-                        next_budget.get("max_model_tokens")
-                        or next_budget.get("max_tokens")
-                        or 0
-                    )
-                    max_wall_seconds = int(next_budget.get("max_wall_seconds") or 0)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "execution budget limits must be integers"
-                    ) from exc
-                if max_model_tokens and max_model_tokens < 1024:
-                    raise ValueError(
-                        "execution budget max_model_tokens must be at least 1024"
-                    )
-                if not 60 <= max_wall_seconds <= 86_400:
-                    raise ValueError(
-                        "execution budget max_wall_seconds must be between 60 and 86400"
-                    )
-                next_budget.update(
-                    {
-                        "schema": "adaos.builder.execution_budget.v1",
-                        "source": str(
-                            next_budget.get("source") or "builder.continuation"
-                        ).strip()
-                        or "builder.continuation",
-                        "max_wall_seconds": max_wall_seconds,
-                    }
-                )
-                if max_model_tokens:
-                    next_budget["max_model_tokens"] = max_model_tokens
-                else:
-                    next_budget.pop("max_model_tokens", None)
-                    next_budget.pop("max_tokens", None)
-                    next_budget.pop("max_billable_tokens", None)
+                next_budget = _continuation_execution_budget(execution_budget, session)
                 history = [
                     dict(item)
                     for item in session.get("execution_budget_history") or []
@@ -13063,6 +13099,10 @@ class BuilderAutomationService:
         )
         env = os.environ.copy()
         env["ADAOS_BASE_DIR"] = str(self.state_dir.parent.resolve())
+        if os.name == "nt" and resource_policy.get("mode") == "background":
+            env["ADAOS_BUILDER_WORKER_LOW_IO"] = "1"
+        else:
+            env.pop("ADAOS_BUILDER_WORKER_LOW_IO", None)
         env["ADAOS_DISABLE_ACTIVE_SLOT_PYTHON_REEXEC"] = "1"
         env["ADAOS_DISABLE_PREFERRED_PYTHON_REEXEC"] = "1"
         # repo_root is the mutable authoring/control checkout. After an A/B
