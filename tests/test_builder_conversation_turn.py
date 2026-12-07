@@ -70,6 +70,14 @@ def test_clock_generations_and_unknown_references_cannot_be_promoted():
     assert question["choices"] == row["choices"]
 
 
+def test_read_only_plan_edits_do_not_expire_an_unrelated_workflow_choice():
+    track = {"track": "maintenance", "revision": 0, "draft_cards": [], "iterations": []}
+    old = TurnTools(turn_view(FRAME, run={"planning": [track]}))
+    revised = TurnTools(turn_view(FRAME, run={"planning": [{**track, "revision": 1, "draft_goal": "Verify the fix"}]}))
+    assert old.digest != revised.digest
+    assert old.decision_digest == revised.decision_digest
+
+
 def test_identically_named_commands_cannot_select_an_arbitrary_operation():
     action = FRAME["actions"][0]
     tools = TurnTools(turn_view({**FRAME, "actions": [
@@ -115,7 +123,8 @@ def test_publisher_mcp_read_uses_primary_component_and_filtered_frame(monkeypatc
         return SimpleNamespace(application_id=app_id, legacy_project_id="owner-source", revision=7,
                                display={"title": "Atlas", "summary": "Summarises maps.", "private_note": "excluded"})
     monkeypatch.setattr(development_tickets, "_publisher_plans",
-                        lambda capability: SimpleNamespace(publisher_application=lookup, publisher_applications=lambda: [lookup("owned")]))
+                        lambda capability: SimpleNamespace(publisher_application=lookup, publisher_applications=lambda: [lookup("owned")],
+                                                           conversation_tracks=lambda _: []))
     monkeypatch.setattr(compositions, "get", lambda project: {"components": {"owned": [
         {"role": "dependency", "ref": "skill:unrelated"}, {"role": "primary", "ref": "scenario:primary"}]}})
     def frame(kind, identity, locale):
@@ -145,7 +154,8 @@ def test_publisher_read_correlates_task_checkpoint_dependency_and_visible_trial(
     other = SimpleNamespace(application_id="maps", legacy_project_id="maps-src",
                             display={"title": "Maps", "summary": "A reference map."}, revision=3)
     ticket = {"owner_area": "core", "revision": 2, "summary": "Export the missing contract", "status": "accepted"}
-    plans = SimpleNamespace(publisher_applications=lambda: [other, app], tickets=SimpleNamespace(get_ticket=lambda key: ticket))
+    plans = SimpleNamespace(publisher_applications=lambda: [other, app], tickets=SimpleNamespace(get_ticket=lambda key: ticket),
+                            conversation_tracks=lambda _: [])
     frame = {"generation": 4, "context": {"project_ref": "scenario:atlas", "change_ref": "change:one"},
              "status": {"workflow_state": "automation_waiting", "reason": "generic source message"}}
     ready = {"task_id": "t1", "outcome": "waiting_for_core", "core_ticket_ids": ["dt.core"],

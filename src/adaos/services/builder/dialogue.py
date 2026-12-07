@@ -33,6 +33,12 @@ dispatched with an attempt_id means work was submitted. Only succeeded with a re
 specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
 When no receipt is available, state exactly what remains unverified. Read the current stage for
 what can happen next. A prior invitation to confirm is not a recorded confirmation.
+For questions about an iteration, a work queue, the next batch or a Stable fix, read planning.
+Development and Stable maintenance have their own drafts, approved iterations and dispatch records.
+Read the goal and next tickets in their recorded order. Drafts are editable; approval records a plan;
+queueing makes it eligible for dispatch. Only an observed task or workflow identifies a running job.
+If a Trial verdict has already been recorded, describe the handoff without asking for it again.
+Explain the observed wait in ordinary language and identify actions available in this chat.
 The user develops the application in this conversation and opens the application itself for
 inspection. Start with their actual question. Use the recorded development_route and gate:
 some changes need a prototype, others go directly to implementation. During discovery discuss
@@ -88,10 +94,11 @@ READ = {
     "description": ("Read the current authorized Builder workspace. project: selected project, revision and route; "
                     "projects: accessible project names and references; process: current phase, last check, "
                     "result, recovery checkpoint and observed results of earlier choices in this topic; actions: presently offered operations and generations; "
-                    "reviews: actual pending decisions; history: previous messages in this same topic. "
+                    "reviews: actual pending decisions; planning: ticket drafts, iterations, dispatch and waits on both tracks; "
+                    "history: previous messages in this same topic. "
                     "Request multiple sections together, or follow up after inspecting them."),
-    "parameters": _object({"sections": {"type": "array", "minItems": 1, "maxItems": 6,
-                                         "items": {"type": "string", "enum": [*SECTIONS, "history"]}}}),
+    "parameters": _object({"sections": {"type": "array", "minItems": 1, "maxItems": 7,
+                                         "items": {"type": "string", "enum": [*SECTIONS, "history", "planning"]}}}),
 }
 EVIDENCE = {
     "type": "function", "name": "read_builder_evidence", "strict": True,
@@ -265,8 +272,13 @@ class DialogueTools:
         if name != READ["name"]:
             raise ValueError("Unknown Builder context tool")
         Draft202012Validator(READ["parameters"]).validate(arguments)
-        sections = [key for key in arguments["sections"] if key != "history"]
+        sections = [key for key in arguments["sections"] if key in SECTIONS]
         result = self.context.execute("read_builder_turn", {"sections": sections or ["project"]})
+        result["process"] = dict(result["process"])
+        planning = result["process"].pop("planning", None)
+        if "planning" in arguments["sections"]:
+            result["planning"] = {"available": planning is not None, "tracks": planning or [],
+                                  "scope": "first three draft cards, latest two iterations and first three packages per iteration"}
         if "actions" not in sections:
             result["operations_read"] = False
             result["next_read"] = ("For a requested action, read the actions section before proposing it. "

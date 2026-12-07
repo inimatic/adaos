@@ -48,6 +48,17 @@ def _draft() -> dict:
     return {"goal": "", "max_tokens": 0, "cards": []}
 
 
+def _observed_dispatch(iteration, package):
+    dispatch = package.get("dispatch") or {}
+    receipt = iteration.get("trial_rework") or {}
+    if (dispatch.get("reason") == "review_current_trial" and receipt.get("package_id") == package["package_id"]
+            and receipt.get("status") in {"requested", "recorded"}):
+        return {"status": "waiting", "reason": receipt.get("retry_reason") or
+                ("trial_handoff_pending" if receipt["status"] == "requested" else "trial_handoff_complete"),
+                "updated_at": receipt.get("recorded_at") or receipt["requested_at"]}
+    return dispatch
+
+
 def _worker_finished_with_failure(item: Mapping[str, Any]) -> bool:
     worker = (item.get("context") or {}).get("automation") or {}
     return bool(item.get("work_status") == "failed" and worker.get("status") == "failed"
@@ -833,6 +844,32 @@ class BuilderWorkPlans:
         sync = RootDeveloperService(ctx=get_ctx()).project_source_sync()
         return read_edition_source(self.applications, app, release_digest, component_ref, entry_name, start_line, line_count, sync=sync)
 
+    def conversation_tracks(self, application_id: str) -> list[dict]:
+        """Read the selected publisher's two plan journals without enumerating tickets or contacting the registry."""
+        tracks = []
+        for track in TRACKS:
+            _, path = self._scope(application_id, track)
+            state = self._read(path)
+            draft = state["draft"]
+            iterations = []
+            for item in reversed(state["iterations"][-2:]):
+                packages = []
+                for package in item["packages"][:3]:
+                    dispatch = _observed_dispatch(item, package)
+                    review = dispatch.get("review") or {}
+                    packages.append({"package_id": package.get("package_id"), "dispatch": dispatch.get("status"),
+                                     "reason": dispatch.get("reason"), "waiting_for_change": dispatch.get("change_id"),
+                                     "trial_version": review.get("version"), "task_id": dispatch.get("task_id")})
+                iterations.append({"iteration_id": item["iteration_id"], "state": item["state"], "goal": item["goal"][:240],
+                                   "autostart": bool(item.get("autostart")), "package_count": len(item["packages"]),
+                                   "packages": packages})
+            tracks.append({"track": track, "revision": state["revision"], "draft_goal": draft["goal"][:240],
+                           "draft_count": len(draft["cards"]), "iteration_count": len(state["iterations"]),
+                           "draft_cards": [{"ticket_id": card["ticket_id"], "outcome": card["outcome"][:240]}
+                                           for card in draft["cards"][:3]],
+                           "iterations": iterations})
+        return tracks
+
     def edition_tracks(self, application_id: str) -> tuple[dict, dict]:
         """Relate exact worker Changes to their approved iteration on either publisher track."""
         tracks, packages = {}, {}
@@ -894,14 +931,8 @@ class BuilderWorkPlans:
                     item = items.get(package["package_id"])
                     partially_enqueued |= bool(package["package_id"])
                     dispatch = package.get("dispatch") or {}
-                    receipt = iteration.get("trial_rework") or {}
-                    if (dispatch.get("reason") == "review_current_trial" and receipt.get("package_id") == package["package_id"]
-                            and receipt.get("status") in {"requested", "recorded"}):
-                        # The observed predecessor still exists while the worker is finishing the handoff.
-                        # Surface the saved verdict instead of prompting for it again.
-                        package["dispatch"] = {"status": "waiting", "reason": receipt.get("retry_reason") or
-                                               ("trial_handoff_pending" if receipt["status"] == "requested" else "trial_handoff_complete"),
-                                               "updated_at": receipt.get("recorded_at") or receipt["requested_at"]}
+                    if dispatch:
+                        package["dispatch"] = _observed_dispatch(iteration, package)
                     can_return &= (not item or item["work_status"] == "planned") and (
                         dispatch.get("status") in {None, "waiting"} or
                         dispatch.get("status") == "input_required" and dispatch.get("reason") == "review_changed_iteration_inputs"

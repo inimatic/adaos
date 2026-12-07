@@ -8,10 +8,24 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 from tempfile import mkdtemp
 from unittest.mock import patch
 from uuid import uuid4
+
+
+def infer_root_file(source: Path, destination: Path):
+    from adaos.apps.bootstrap import init_ctx
+    from adaos.sdk.builder.conversation import _root_dialogue
+    from adaos.services.builder.dialogue import DialogueTools
+
+    packet = json.loads(source.read_text(encoding="utf-8"))
+    init_ctx()
+    answer, observation = _root_dialogue([{"role": "user", "content": packet["text"]}], model=packet["model"],
+        tools=DialogueTools(packet["view"], packet["history"], packet["evidence"]), request_id=packet["request_id"],
+        cancelled=None, spend_scope=None, spend_run_id=None)
+    destination.write_text(json.dumps({"answer": answer, "reads": observation["reads"]}), encoding="utf-8")
 
 
 def qualify(args, work, report):
@@ -54,33 +68,59 @@ def qualify(args, work, report):
                 development_tickets._publisher_plans("applications.develop").publisher_applications()}
 
     title = "Ледовый дозор"
-    if args.case == "select":
+    planning_topic = None
+    goals = {"development": "Проверить ночной причал DOCK-27", "maintenance": "Восстановить связь STABLE-85"}
+    if args.case in {"select", "planning"}:
         with verified_caller(author, owner):
             app = applications.create_application("harbor_lab", title=title, summary="Локальный проверочный проект",
                     actor_ref=author.ref(), subnet_ref=applications.publisher_context()["publisher_ref"],
                     capability="applications.develop", expected_revision=0, idempotency_key="qualified-seed")
             assert app["decision_receipt"]["selected_project_ref"] == "project:harbor_lab"
+            if args.case == "planning":
+                from adaos.services.builder.dialogue_decisions import owned_project_topic
+                plans = development_tickets._publisher_plans("applications.develop")
+                definition, = plans.publisher_applications()
+                for track, goal in goals.items():
+                    plans.command(definition.application_id, track, action="configure", expected_revision=0,
+                                  idempotency_key="seed-" + track, actor=author.ref(),
+                                  data={"goal": goal, "max_tokens": 40000})
+                planning_topic = owned_project_topic("project:harbor_lab", author.ref())
     with verified_caller(author, owner):
         baseline = projects()
     turns = report["turns"]
 
     def infer(messages, *, tools, **kwargs):
         question = messages[0]["content"]
-        if args.provider == "personal-codex":
+        if args.provider == "root":
+            # Only synthetic MCP facts cross into the authenticated model transport. Its
+            # Windows process retains its normal profile while the package stays isolated.
+            source, response = work / "root-turn.json", work / "root-answer.json"
+            source.write_text(json.dumps({"text": question, "model": args.model, "view": tools.view,
+                "evidence": tools.evidence, "history": tools.history, "request_id": kwargs["request_id"]}), encoding="utf-8")
+            subprocess.run([sys.executable, "-B", "-X", "utf8", __file__, "--root-infer", str(source), str(response)],
+                           env=args.transport_environment, capture_output=True, check=True, timeout=220)
+            inferred = json.loads(response.read_text(encoding="utf-8"))
+            output, reads = inferred["answer"], inferred["reads"]
+        elif args.provider == "personal-codex":
             from builder_dialogue_personal_probe import infer_personal
             output, reads = infer_personal(question, tools=tools, model=args.model, scope=work)
         else:
             sections = ["project", "process", "actions", "history"]
-            tools.execute("read_builder_context", {"sections": sections})
+            if args.case == "planning":
+                sections.append("planning")
+            observed = tools.execute("read_builder_context", {"sections": sections})
             reads = [{"name": "read_builder_context", "sections": sections}]
             proposals = []
-            if len(turns) == 1 and args.case in {"create", "select"}:
-                action = next(row for row in tools.view["actions"] if row["command"] == "builder.project." + args.case)
+            if len(turns) == 1 and args.case in {"create", "select", "awaiting-handler"}:
+                operation = "select" if args.case == "select" else "create"
+                action = next(row for row in tools.view["actions"] if row["command"] == "builder.project." + operation)
                 proposals.append({"operation": action["command"], "target_ref": action["target_ref"],
                                   "generation": action["expected_generation"], "review_id": None,
-                                  "input_text": question if args.case == "create" else None,
-                                  "project_title": title if args.case == "create" else None})
-            output = json.dumps({"reply": "Мы можем обсудить проект здесь.", "proposals": proposals}, ensure_ascii=False)
+                                  "input_text": question if operation == "create" else None,
+                                  "project_title": title if operation == "create" else None})
+            reply = (" · ".join(t["draft_goal"] for t in observed["planning"]["tracks"])
+                     if args.case == "planning" else "Мы можем обсудить проект здесь.")
+            output = json.dumps({"reply": reply, "proposals": proposals}, ensure_ascii=False)
         turns[-1].update(reads=reads, observed_project=tools.view["project"].get("project_ref"),
                          observed_actions=tools.view["process"].get("recent_actions", []))
         return output, {"reads": reads}
@@ -89,36 +129,56 @@ def qualify(args, work, report):
         request = uuid4().hex
         with verified_caller(author, owner), verified_invocation(request_id=request, idempotency_key=request, webspace_id=ws,
                 conversation_actor_id=author.ref()), io_meta(meta):
-            topic = route_thread(ws, cid, None, meta)
+            topic = route_thread(ws, cid, planning_topic, meta)
             source = dialog_source_message_id(ws)
             conversation_store.append_message(**base, thread_id=topic, channel_id="builder", role="user", text=text,
                                               payload={"id": source})
             turns.append({"topic": topic, "source_message_id": source, "question": text})
             result = module.chat(text=text, webspace_id=ws)
             envelope = _tool_result_response(result) or {}
-            turns[-1].update(message=str(result.get("message") or "")[:900],
+            visible = result.get("message") or "\n".join(str(part.get("text") or "") for part in envelope.get("content") or [])
+            turns[-1].update(message=visible[:1000],
                              choices=[a["value"] for a in envelope.get("actions") or []])
             assert "reads" in turns[-1], "The ordinary package entry bypassed the selected model"
+            if visible:
+                conversation_store.append_message(**base, thread_id=topic, channel_id="builder", role="assistant",
+                                                  text=visible, payload={"id": "reply." + source})
             return envelope
 
     with patch.object(conversation, "_root_dialogue", infer), patch.object(
             conversation, "_dialog_model", lambda project: (args.model, {}, "qualification_transport")):
         question = {"create": "Создай только черновик «Ледовый дозор». Для диспетчера нужен номер BERTH-92; экспорт CSV отложим.",
                     "select": "Вернёмся к существующему проекту «Ледовый дозор».",
-                    "explain": "Как обсудить здесь идею приложения, а потом проверить его самому? Пока только расскажи."}[args.case]
+                    "planning": "Какие разные задачи мы поставили для основной разработки и поддержки Stable? "
+                                "Назови цели и скажи, отправлена ли хоть одна в работу. Только расскажи.",
+                    "explain": "Как обсудить здесь идею приложения, а потом проверить его самому? Пока только расскажи."}[
+                        "create" if args.case == "awaiting-handler" else args.case]
         envelope = ask(question)
         with verified_caller(author, owner):
             assert projects() == baseline, "The model turn changed the publisher before its confirmation"
+            if args.case == "planning":
+                assert turns[0]["topic"] == planning_topic and not turns[0]["choices"]
+                assert all(code in turns[0]["message"] for code in ("DOCK-27", "STABLE-85"))
+                assert any("planning" in read.get("sections", []) for read in turns[0]["reads"])
+                assert all(row["revision"] == 1 and not row["iteration_count"]
+                           for row in plans.conversation_tracks(definition.application_id))
+                return
         if args.case == "explain":
             assert turns[0]["message"] and not turns[0]["choices"]
             return
         button, = envelope["actions"]
-        assert button["value"] == "builder.project." + args.case
+        assert button["value"] == "builder.project." + ("create" if args.case == "awaiting-handler" else args.case)
         clicked = conversation_interactions.submit_action_token(button["token"], actor_id=author.ref(),
                     idempotency_key="qualification.click", metadata=meta)
         response = clicked["response"]
         event = _rehydrate_durable_interaction_event(clicked)
         rid = response["response_id"]
+        if args.case == "awaiting-handler":
+            followup = ask("Я уже нажал кнопку. Черновик точно создан? Нужно подтверждать второй раз? Только поясни состояние.")
+            assert not followup.get("actions") and turns[-1]["observed_actions"] == [
+                {"status": "pending", "operation": "builder.project.create"}]
+            assert turns[-1]["topic"] == turns[0]["topic"]
+            return
         with verified_invocation(request_id=rid, idempotency_key=response["idempotency_key"], webspace_id=ws,
                                  interaction_response_id=rid):
             admitted = conversation.read_confirmed_action(rid)
@@ -141,7 +201,7 @@ def qualify(args, work, report):
         followup = ask("Я вернулся после нажатия. Какой сейчас проект и какой результат записан? Только расскажи.")
         assert not followup.get("actions") and turns[-1]["topic"] == receipt["destination_thread_id"]
         assert any(r.get("receipt_ref") == receipt["receipt_ref"] for r in turns[-1]["observed_actions"])
-        if args.provider == "personal-codex":
+        if args.provider != "fixture":
             assert title.casefold() in turns[-1]["message"].casefold(), "The follow-up did not identify the selected project"
 
 
@@ -150,10 +210,11 @@ def main():
     parser.add_argument("--package", required=True, type=Path, help="Builder skill directory with its complete handlers and manifest")
     parser.add_argument("--scratch", required=True, type=Path, help="Existing managed task directory")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--case", choices=("explain", "create", "select"), required=True)
-    parser.add_argument("--provider", choices=("fixture", "personal-codex"), default="fixture")
+    parser.add_argument("--case", choices=("explain", "create", "select", "awaiting-handler", "planning"), required=True)
+    parser.add_argument("--provider", choices=("fixture", "personal-codex", "root"), default="fixture")
     parser.add_argument("--model", default="gpt-6.2-astra")
     args = parser.parse_args()
+    args.transport_environment = os.environ.copy()
     if not (args.package / "handlers/main.py").is_file() or not (args.package / "skill.yaml").is_file():
         parser.error("Provide the complete Builder package")
     work = Path(mkdtemp(prefix="package-chat-", dir=args.scratch)).resolve()
@@ -184,4 +245,7 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:2] == ["--root-infer"]:
+        infer_root_file(Path(sys.argv[2]), Path(sys.argv[3]))
+    else:
+        raise SystemExit(main())

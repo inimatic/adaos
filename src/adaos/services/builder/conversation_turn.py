@@ -113,6 +113,16 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     if (run or {}).get("recent_actions"):
         state["recent_actions"] = _rows(run["recent_actions"], (
             "operation", "status", "receipt_ref", "attempt_id", "reason_code"), 3)
+    planning = (run or {}).get("planning")
+    if planning is not None:
+        rows = _rows(planning, ("track", "revision", "draft_goal", "draft_count", "iteration_count"), 2)
+        for track, row in zip(planning, rows):
+            row["draft_cards"] = _rows(track["draft_cards"], ("ticket_id", "outcome"), 3)
+            row["iterations"] = _rows(track["iterations"], ("iteration_id", "state", "goal", "autostart", "package_count"), 2)
+            for source, item in zip(track["iterations"], row["iterations"]):
+                item["packages"] = _rows(source["packages"], ("package_id", "dispatch", "reason", "waiting_for_change",
+                                                              "trial_version", "task_id"), 3)
+        state["planning"] = rows
     browser = (run or {}).get("browser_verification")
     if browser is not None:
         state["browser_verification"] = _fields(browser, ("status", "attribution"))
@@ -153,10 +163,10 @@ class TurnTools:
         if len(raw) > 48 * 1024:
             raise ValueError("Narrow the Builder turn before interpretation")
         self.digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-        # A heartbeat can arrive while the user is composing or the model is
-        # reading. Keep it visible without invalidating the very same decision.
+        # Heartbeats and read-only plans on either track can change independently
+        # of the project, workflow or review decision that was offered.
         decision = {**self.view, "process": {key: value for key, value in self.view["process"].items()
-                                             if key != "observed_at"}}
+                                             if key not in {"observed_at", "planning"}}}
         self.decision_digest = "sha256:" + hashlib.sha256(
             json.dumps(decision, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 

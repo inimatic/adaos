@@ -148,6 +148,7 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
                         run["last_result"] = f"{run['last_result']} · {fact}"[:768]
         if (frame.get("status") or {}).get("workflow_state") == "automation_waiting":
             frame = {**frame, "status": {**frame["status"], "reason": run.get("last_result")}}
+    run["planning"] = plans.conversation_tracks(app.application_id)
     tools = TurnTools(turn_view(frame, projects=projects, run=run, reviews=reviews))
     return {"application_id": app.application_id, "project_id": app.legacy_project_id,
             "context_digest": tools.digest, "decision_digest": tools.decision_digest,

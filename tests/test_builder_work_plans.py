@@ -186,6 +186,36 @@ def test_publisher_and_supported_stable_admission(planning, tmp_path):
     assert plans.board("app_recipes")["tracks"]["maintenance"]["draft"]["cards"] == []
 
 
+def test_conversation_reads_draft_and_queued_work_from_the_owner_without_dispatching(planning, monkeypatch):
+    from adaos.services.builder.conversation_turn import turn_view
+    from adaos.services.builder.dialogue import DialogueTools, READ
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 40000, "goal": "Check BERTH-72"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check PIER-930"})
+    assert plans.conversation_tracks("app_recipes")[0]["draft_cards"] == [
+        {"ticket_id": ids[0], "outcome": "Check PIER-930"}]
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration})
+    command(plans, "add", 4, {"ticket_id": ids[1], "outcome": "Check PIER-931"})
+    before = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]
+    _, path = plans._scope("app_recipes", "development")
+    plans._dispatch_status(path, before["packages"][0]["package_id"], "waiting", reason="review_current_trial",
+                           change_id="CH-original", review={"version": "0.12.3"})
+    monkeypatch.setattr(plans, "public_pointer", lambda *_: pytest.fail("Conversation should not contact the registry"))
+    monkeypatch.setattr(type(plans.repairs), "list", lambda *_, **kw: pytest.fail("Conversation should not enumerate workers"))
+    journals = plans.conversation_tracks("app_recipes")
+    tools = DialogueTools(turn_view({}, run={"planning": journals}), {"available": True, "messages": []})
+    assert "planning" not in tools.execute(READ["name"], {"sections": ["project"]})["process"]
+    observed = tools.execute(READ["name"], {"sections": ["planning"]})["planning"]
+    dev, stable = observed["tracks"]
+    assert observed["available"] and stable["track"] == "maintenance" and stable["iteration_count"] == 0
+    assert dev["draft_cards"][0]["ticket_id"] == ids[1]
+    queued, = dev["iterations"]
+    assert queued["iteration_id"] == iteration and queued["state"] == "queued" and not queued["autostart"]
+    assert queued["packages"][0]["trial_version"] == "0.12.3" and queued["packages"][0]["reason"] == "review_current_trial"
+    assert "task_id" not in queued["packages"][0]
+
+
 @pytest.mark.parametrize("other", [None, "task", "session", "package"])
 def test_board_reads_exact_worker_phase_without_writing_the_repair(planning, other):
     from adaos.services.artifact_pipeline.storage import atomic_write_json
