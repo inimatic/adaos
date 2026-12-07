@@ -257,7 +257,7 @@ external users:
 
 When Builder has a runnable Trial ready for your decision, Pending Actions shows its application, version, desktop, recorded changes, test result and linked Dev Tickets. **Open Trial** opens **Recent Changes** for that version on its desktop. You can close the panel to try the application and return to it to record your decision. Personal notification settings control delivery to Telegram and MAX.
 
-For an application that runs in a desktop dialog, closing **Recent Changes** reveals the dialog for the version under review. You can use its controls before deciding whether to accept the Trial.
+For an application that runs in a desktop dialog, **Recent Changes** shows the requested version while the desktop loads it. Acceptance becomes available when the matching dialog opens. Close **Recent Changes** to try the application before recording your decision. Reloading the review link returns to the same Trial.
 
 After you accept a Trial or request changes, Builder updates the original review message in each messenger that delivered it. Opening the original review link shows the recorded outcome for that version. A link to open Stable appears once that exact release is installed and selected on the review desktop.
 
