@@ -161,7 +161,7 @@ class LocalSupervisor:
         env = os.environ.copy()
         env.update({"ADAOS_BASE_DIR": str(self.base), "ADAOS_TOKEN": self.token,
                     "ADAOS_SUPERVISOR_ENABLED": "1", "ADAOS_SUPERVISOR_URL": self.url})
-        argv = [sys.executable, "-m", "adaos.apps.supervisor", "--host", host, "--port", str(port)]
+        argv = [sys.executable, "-m", "adaos.apps.supervisor", "--host", host, "--port", str(port), "--start-node"]
         cwd = Path.cwd()
         if source:
             env = source.environment(env)

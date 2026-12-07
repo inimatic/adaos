@@ -89,6 +89,8 @@ async def test_operator_stop_intent_survives_control_owner_recreation(monkeypatc
         assert replacement._last_error.startswith("operator_stop_unconfirmed")
         snapshot.assert_called_once_with(reason="operator_stop_requires_reconciliation", persist=False)
         replacement._persist_runtime_state.assert_not_called()
+    await replacement.start(explicit_start=True)
+    start_node.assert_awaited_once_with(reason="supervisor.start")
 
 
 @pytest.mark.asyncio

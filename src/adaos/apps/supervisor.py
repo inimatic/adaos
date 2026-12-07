@@ -241,6 +241,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--token", default=None)
     parser.add_argument("--checkout", default=None, help="Explicit developer checkout instead of an A/B slot")
     parser.add_argument("--checkout-python", default=None, help="Interpreter for the selected checkout")
+    parser.add_argument("--start-node", action="store_true", help="Explicit local operator start, including a held node")
     return parser.parse_known_args()[0]
 
 
@@ -8778,12 +8779,12 @@ class SupervisorManager:
                     self._monitor_last_failure = "RuntimeError: monitor loop returned unexpectedly"
                     await asyncio.sleep(1.0)
 
-    async def start(self) -> None:
+    async def start(self, *, explicit_start: bool = False) -> None:
         self._runtime_event_publisher.start()
         _register_core_update_status_sink(self._publish_core_update_status)
         try:
             operator_hold = self._operator_stop_intent()
-            if operator_hold is not None:
+            if operator_hold is not None and not explicit_start:
                 # An API node-stop intent is not a Core retirement or an
                 # OS-service shutdown. Even an interrupted stop cannot turn
                 # into an automatic start or an unconfirmed ownership claim.
@@ -10065,7 +10066,7 @@ async def _startup() -> None:
         init_ctx()
         manager = SupervisorManager(runtime_host=args.host, runtime_port=args.port, token=_resolved_token(args.token), checkout_source=checkout)
         app.state.manager = manager
-        await manager.start()
+        await manager.start(explicit_start=bool(args.start_node))
     except BaseException:
         owner.__exit__(*sys.exc_info())
         app.state.supervisor_owner = None

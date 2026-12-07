@@ -271,10 +271,11 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
 
     receipt = {"profile": "supervised_checkout", "sidecar_implementation": implementation, "steps": []}
     with (tmp_path / "supervisor.log").open("ab") as log:
-        def launch_supervisor():
+        def launch_supervisor(*, explicit_start=False):
             return subprocess.Popen(
                 [sys.executable, "-B", "-m", "adaos.apps.supervisor", "--host", "127.0.0.1", "--port", str(core),
-                 "--checkout", str(ROOT), "--checkout-python", sys.executable],
+                 "--checkout", str(ROOT), "--checkout-python", sys.executable,
+                 *(["--start-node"] if explicit_start else [])],
                 cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=os.name != "nt",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
@@ -364,11 +365,23 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert not held.get("managed_alive") and not core_listener_pid()
             assert not ((held.get("sidecar") or {}).get("process") or {}).get("listener_running")
             receipt["steps"].append({**evidence(held), "operator_stop_recovered": True})
-            post("/node/start")
+            if implementation == "go":
+                # The CLI explicitly starting a node also works when its
+                # previous stopped Supervisor no longer exists. The OS
+                # autostart/recovery invocation never sets this flag.
+                held_pid = held["supervisor_pid"]
+                assert fixture_owns(held_pid)
+                victim = psutil.Process(held_pid)
+                victim.kill()
+                victim.wait(timeout=10)
+                process.wait(timeout=10)
+                process = launch_supervisor(explicit_start=True)
+            else:
+                post("/node/start")
             again = wait_until(status, ready, label="same Supervisor node restart")
             assert again["runtime_instance_id"] != recovered["runtime_instance_id"]
             assert again["operator_stop"] is None
-            receipt["steps"].append(evidence(again))
+            receipt["steps"].append({**evidence(again), "explicit_cli_launch": implementation == "go"})
             post("/node/stop")
             receipt["ok"] = True
         finally:
