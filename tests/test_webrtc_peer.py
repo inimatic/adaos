@@ -924,6 +924,77 @@ def test_events_webspace_change_preserves_existing_yjs_binding(monkeypatch) -> N
     asyncio.run(_run())
 
 
+def test_webrtc_command_progresses_while_subscription_snapshot_is_blocked(monkeypatch):
+    import threading
+
+    peer_mod = _load_peer_module(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+
+    def snapshot(_topics):
+        entered.set()
+        assert release.wait(5)
+        return []
+
+    monkeypatch.setattr(peer_mod, "_iter_initial_event_channel_messages", snapshot)
+    monkeypatch.setattr(peer_mod, "_register_event_channel_subscriptions", lambda *a, **kw: {"node.status"})
+    gateway = ModuleType("adaos.services.yjs.gateway_ws")
+    acknowledged = None
+
+    async def process(**kwargs):
+        await kwargs["send_response"]({"t": "ack", "id": kwargs["cmd_id"], "ok": True})
+        acknowledged.set()
+
+    gateway.process_events_command = process
+    monkeypatch.setitem(sys.modules, "adaos.services.yjs.gateway_ws", gateway)
+
+    class Channel:
+        readyState = "open"
+        label = "events"
+
+        def __init__(self):
+            self.handlers = {}
+            self.sent = []
+
+        def on(self, name):
+            def register(fn):
+                self.handlers[name] = fn
+                return fn
+            return register
+
+        def send(self, value):
+            self.sent.append(value)
+
+        def close(self):
+            self.readyState = "closed"
+            if handler := self.handlers.get("close"):
+                handler()
+
+    async def run():
+        nonlocal acknowledged
+        acknowledged = asyncio.Event()
+
+        async def send_ice(_):
+            pass
+
+        peer = peer_mod.HubPeer("browser", "desktop", send_ice)
+        channel = Channel()
+        peer._setup_events_channel(channel)
+        try:
+            channel.handlers["message"](json.dumps({"type": "subscribe", "topics": ["node.status"]}))
+            assert await asyncio.to_thread(entered.wait, 2)
+            channel.handlers["message"](json.dumps({
+                "ch": "events", "t": "cmd", "id": "register", "kind": "device.register", "payload": {},
+            }))
+            await asyncio.wait_for(acknowledged.wait(), 1)
+            assert json.loads(channel.sent[-1])["id"] == "register"
+            assert not release.is_set()
+        finally:
+            release.set()
+            await peer.close()
+
+    asyncio.run(run())
+
+
 def test_request_webio_stream_snapshots_extracts_node_qualified_receiver(monkeypatch) -> None:
     clear_snapshot_demand_for_tests()
     peer_mod = _load_peer_module(monkeypatch)

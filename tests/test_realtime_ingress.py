@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import asyncio
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -183,3 +186,51 @@ async def test_discovery_requests_are_loopback_only(monkeypatch) -> None:
         "ok": True
     }
     assert calls[0]["runtime_port"] == 8777
+
+
+@pytest.mark.anyio
+async def test_ingress_uses_fresh_cached_binding_without_default_executor(monkeypatch) -> None:
+    from adaos.services import realtime_sidecar as sidecar
+
+    args = _inputs()
+    record = {**args["record"], "ts": time.time(), "local_client_pid": os.getpid(), "pid": os.getpid() + 1}
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("discovery must not wait on the default executor")
+
+    def cached(*, max_age_s, allow_sync_refresh):
+        assert max_age_s == 1.0
+        assert allow_sync_refresh is False
+        return {"record": record}
+
+    monkeypatch.setattr(asyncio, "to_thread", forbidden)
+    monkeypatch.setattr(sidecar, "realtime_sidecar_enabled", lambda **_: True)
+    monkeypatch.setattr(sidecar, "realtime_sidecar_diag_cache_snapshot", cached)
+    monkeypatch.setattr(sidecar, "_route_tunnel_listener_port", lambda kind: args["expected_ports"][kind])
+    request = SimpleNamespace(scope={"client": ("127.0.0.1", 123), "server": ("127.0.0.1", 8777)})
+    value = await ingress.discover_local_realtime_ingress(
+        request=request, identity={"node_id": "node-1", "subnet_id": "sn_1", "role": "hub"},
+        runtime=args["runtime"],
+    )
+    assert value and value["routes"]["ws"]["port"] == 7423
+    assert value["routes"]["yws"]["port"] == 7424
+
+
+def test_cold_ingress_cache_schedules_refresh_without_synchronous_disk_read(monkeypatch) -> None:
+    from adaos.services import realtime_sidecar as sidecar
+
+    sidecar._reset_realtime_sidecar_diag_cache()
+    scheduled = []
+    monkeypatch.setattr(sidecar, "_schedule_realtime_sidecar_diag_refresh", lambda: scheduled.append(True))
+    monkeypatch.setattr(sidecar, "_refresh_realtime_sidecar_diag_cache_sync", lambda: pytest.fail("synchronous discovery refresh"))
+    monkeypatch.setattr(sidecar, "realtime_sidecar_enabled", lambda **_: True)
+    try:
+        value = ingress.current_local_realtime_ingress(
+            identity={"node_id": "node-1", "subnet_id": "sn_1", "role": "hub"},
+            runtime=_inputs()["runtime"], runtime_port=8777,
+        )
+        assert scheduled == [True]
+        assert value and value["routes"]["ws"]["state"] == "fallback"
+        assert value["sidecar_epoch"] is None
+    finally:
+        sidecar._reset_realtime_sidecar_diag_cache()

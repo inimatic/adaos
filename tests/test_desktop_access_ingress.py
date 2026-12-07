@@ -36,8 +36,11 @@ def credential(policy, actor):
 @pytest.fixture
 def client(authority):
     app = FastAPI()
-    from adaos.apps.api.node_api import node_yjs_authority_attachment
+    from adaos.apps.api.node_api import node_yjs_authority_attachment, node_runtime_status
+    from adaos.apps.api.auth import require_token
     app.add_api_route("/api/node/yjs/authority-attachment",node_yjs_authority_attachment,methods=["GET"])
+    app.add_api_route("/api/node/runtime-status", node_runtime_status, methods=["GET"],
+                      dependencies=[Depends(require_token)])
     # Use the production dependency at the production path shape. Handlers
     # have no effect, making failures attributable to admission itself.
     async def accepted(): return {'ok': True}
@@ -55,6 +58,51 @@ def client(authority):
         app.add_api_route('/api/node/yjs/webspaces/{webspace_id}' + suffix, accepted,
                           methods=[method], dependencies=[Depends(require_desktop_caller)])
     return TestClient(app)
+
+
+def test_runtime_status_stays_workspace_bound_and_roster_requires_admin(authority, client, monkeypatch):
+    from adaos.services.system_model import runtime_status
+
+    async def read(target, *, include_members):
+        return {"ok": True, "node_id": target, "members_requested": include_members}
+
+    monkeypatch.setattr(runtime_status, "read_runtime_status", read)
+    owner = authority.access.owner
+    guest = SubjectRef("user", "runtime-card-guest")
+    authority.share(DesktopPrincipal(owner), "b", guest)
+    guest_headers = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    owner_headers = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
+    path = "/api/node/runtime-status"
+    assert client.get(path, headers=guest_headers).status_code == 403
+    assert client.get(path + "?webspace_id=a", headers=guest_headers).status_code == 403
+    allowed = client.get(path + "?webspace_id=b&target_node_id=member-1", headers=guest_headers)
+    assert allowed.status_code == 200 and allowed.json()["node_id"] == "member-1"
+    roster = path + "?webspace_id=b&include_members=true"
+    assert client.get(roster, headers=guest_headers).status_code == 403
+    assert client.get(roster, headers=owner_headers).status_code == 200
+    assert client.get(path, headers={"X-AdaOS-Token": "owner-node-secret"}).status_code == 200
+    assert client.get(path + "?webspace_id=b&node_id=member-1&target_node_id=hub", headers=owner_headers).status_code == 400
+    assert client.get(path).status_code == 401
+
+
+def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeypatch):
+    from adaos.services import runtime_executor
+    from adaos.services.desktop_access import watch_desktop_access
+
+    async def busy(*args, **kwargs):
+        raise runtime_executor.BrowserControlBusy("browser_control_busy")
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_browser_control", busy)
+    closed = []
+
+    async def denied():
+        closed.append("denied")
+
+    async def retryable():
+        closed.append("busy")
+
+    asyncio.run(watch_desktop_access(DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=retryable))
+    assert closed == ["busy"]
 
 
 def test_sidecar_owner_attachment_is_short_lived_and_never_upgrades_a_guest(authority,client,monkeypatch):

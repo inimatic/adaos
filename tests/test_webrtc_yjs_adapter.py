@@ -128,6 +128,22 @@ async def _expect_recv_closed(adapter) -> None:
         await adapter.recv()
 
 
+def test_webrtc_admission_overload_closes_as_retryable_transport_not_denied(monkeypatch):
+    module, called = _load_yjs_adapter(monkeypatch)
+    dc = _DummyDataChannel()
+    adapter = module.DataChannelYjsAdapter(dc, "desktop")
+
+    async def busy(*args, **kwargs):
+        raise module.BrowserControlBusy("browser_control_busy")
+
+    monkeypatch.setattr(module, "run_runtime_browser_control", busy)
+    asyncio.run(adapter.serve())
+    assert adapter.close_code == 1013
+    assert adapter.close_reason == "browser_control_busy"
+    assert called["acquire"] == 0
+    assert dc.close_called == 1
+
+
 def _chunk_frames(payload: bytes, *, chunk_size: int = 4, chunk_id: int = 123) -> list[bytes]:
     chunks = [payload[index : index + chunk_size] for index in range(0, len(payload), chunk_size)]
     total = len(chunks)

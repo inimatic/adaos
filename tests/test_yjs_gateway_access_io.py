@@ -1,11 +1,14 @@
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from adaos.services import desktop_access
+from adaos.services import runtime_executor
 from adaos.services.yjs import gateway_ws
+from fastapi import HTTPException
 
 
 @pytest.mark.asyncio
@@ -61,6 +64,26 @@ def test_explicit_root_development_admission_does_not_read_workspace_catalog(mon
     monkeypatch.setattr(gateway_ws, 'get_workspace', lambda _: pytest.fail('unnecessary filesystem read'))
     assert gateway_ws._development_webspace_access_denied('dev2', routed=True, development_access=True) is False
     assert gateway_ws._development_webspace_access_denied('dev2', routed=False, development_access=False) is False
+
+
+@pytest.mark.asyncio
+async def test_browser_control_overload_is_retriable_not_access_denied_or_allowed(monkeypatch):
+    async def busy(*args, **kwargs):
+        raise runtime_executor.BrowserControlBusy("browser_control_busy")
+
+    monkeypatch.setattr(gateway_ws, "run_runtime_browser_control", busy)
+    with pytest.raises(HTTPException) as error:
+        await gateway_ws.browser_session_authorize(
+            request=None, dev="browser", ws="desktop",
+            x_adaos_route_authenticated=None, x_adaos_development_access=None,
+        )
+    assert error.value.status_code == 503
+    assert error.value.detail == "browser_control_busy"
+    websocket = SimpleNamespace(query_params={}, close=AsyncMock())
+    monkeypatch.setattr(gateway_ws, "_accept_websocket", AsyncMock(return_value=True))
+    monkeypatch.setattr(gateway_ws, "_acquire_yws_room", AsyncMock(side_effect=AssertionError("must not admit")))
+    await gateway_ws._yws_impl(websocket, "desktop")
+    websocket.close.assert_awaited_once_with(code=1013, reason="browser_control_busy")
 
 
 @pytest.mark.asyncio

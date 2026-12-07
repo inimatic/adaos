@@ -158,6 +158,10 @@ def _snapshot_fingerprint(snapshot: dict[str, Any]) -> str:
         "connected_to_hub": snapshot.get("connected_to_hub"),
         "node_names": snapshot.get("node_names") if isinstance(snapshot.get("node_names"), list) else [],
         "build": snapshot.get("build") if isinstance(snapshot.get("build"), dict) else {},
+        "runtime_status": _normalize_snapshot_material({
+            key: value for key, value in snapshot["runtime_status"].items()
+            if key not in {"observed_at", "received_at"}
+        }) if isinstance(snapshot.get("runtime_status"), dict) else {},
         "update_status": {
             "state": str(update_status.get("state") or "").strip(),
             "phase": str(update_status.get("phase") or "").strip(),
@@ -599,6 +603,7 @@ class HubMemberLink:
     last_control_result_at: float | None = None
     last_control_result: dict[str, Any] = field(default_factory=dict)
     last_snapshot_at: float | None = None
+    last_runtime_status_at: float | None = None
     last_snapshot_fingerprint: str | None = None
     node_snapshot: dict[str, Any] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1137,6 +1142,10 @@ class HubLinkManager:
             previous = dict(self._member_snapshots.get(node_id) or {})
         snap = dict(previous)
         snap.update(incoming)
+        # A reconnect to an older Core must not refresh a newer Core's
+        # retained identity. Only an actual runtime report advances its clock.
+        if "build" in incoming and "runtime_status" not in incoming:
+            snap.pop("runtime_status", None)
         if "capacity" not in incoming and isinstance(previous.get("capacity"), dict):
             snap["capacity"] = dict(previous.get("capacity") or {})
         if "desktop_catalog" in incoming:
@@ -1164,6 +1173,8 @@ class HubLinkManager:
         elif not previous_fingerprint:
             self._member_snapshot_fingerprints[node_id] = snapshot_fingerprint
         link.last_snapshot_at = time.time()
+        if "runtime_status" in incoming or "build" in incoming:
+            link.last_runtime_status_at = link.last_snapshot_at
         link.last_message_at = link.last_snapshot_at
         update_status = snap.get("update_status")
         if isinstance(update_status, dict):
@@ -1844,3 +1855,27 @@ def peek_hub_link_manager_snapshot() -> dict[str, Any]:
     """Observe the existing owner without constructing a network runtime."""
     manager = _HUB_MANAGER
     return manager.snapshot() if manager is not None else {}
+
+
+def peek_member_runtime_reports() -> dict[str, Any]:
+    """Read existing member observations without diagnostics or network I/O.
+
+    Keep the last report across a disconnect, but a new physical link does
+    not acquire its freshness until that link reports its serving runtime.
+    """
+    manager = _HUB_MANAGER
+    if manager is None:
+        return {}
+    links = dict(manager._links)
+    reports = dict(manager._member_snapshots)
+    return {
+        node_id: {
+            "connected": node_id in links,
+            "received_at": links[node_id].last_runtime_status_at if node_id in links else None,
+            "snapshot": (
+                links[node_id].node_snapshot or reports.get(node_id) or {}
+                if node_id in links else reports.get(node_id) or {}
+            ),
+        }
+        for node_id in set(links) | set(reports)
+    }
