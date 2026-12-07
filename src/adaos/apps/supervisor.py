@@ -2024,8 +2024,10 @@ def _runtime_api_probe(base_url: str, *, token: str | None, timeout: float = 0.7
             "error_type": "invalid_response",
         }
     readiness = payload.get("readiness")
+    readiness_state = None
     if isinstance(readiness, dict):
-        ready = readiness.get("ready") is True and str(readiness.get("state") or "").strip().lower() == "ready"
+        readiness_state = str(readiness.get("state") or "").strip().lower() or None
+        ready = readiness.get("ready") is True and readiness_state == "ready"
     else:
         # Compatibility with a runtime from the generation immediately before
         # the explicit boot-readiness contract was introduced.
@@ -2033,6 +2035,7 @@ def _runtime_api_probe(base_url: str, *, token: str | None, timeout: float = 0.7
     runtime = payload.get("runtime")
     return {
         "ready": bool(ready),
+        "readiness_state": readiness_state,
         "runtime": dict(runtime) if isinstance(runtime, dict) else {},
         "error_type": None,
     }
@@ -7260,7 +7263,10 @@ class SupervisorManager:
         runtime_url = self.slot_runtime_base_url(current_slot)
         listener_running = _listener_running(self.runtime_host, runtime_port)
         api_probe = (
-            _runtime_api_probe(runtime_url, token=self.token)
+            # Health monitoring runs off the control event loop. Give the
+            # current process a bounded observation budget even under host
+            # paging/IO pressure; the shorter discovery probe is independent.
+            _runtime_api_probe(runtime_url, token=self.token, timeout=3.0)
             if listener_running
             else {"ready": False, "runtime": {}, "error_type": "listener_unavailable"}
         )
@@ -7313,6 +7319,8 @@ class SupervisorManager:
                 listener_startup_grace_sec=_runtime_listener_startup_grace_sec(),
                 listener_restart_timeout_sec=_runtime_listener_restart_timeout_sec(),
                 api_restart_timeout_sec=_runtime_api_restart_timeout_sec(),
+                boot_readiness_state=api_probe.get("readiness_state") if api_identity_matches is True else None,
+                boot_ready_grace_sec=_RUNTIME_CONFIG.runtime_boot_ready_grace_sec(),
             )
         )
         decision = self._recovery_policy.record_evaluation(evaluation)
