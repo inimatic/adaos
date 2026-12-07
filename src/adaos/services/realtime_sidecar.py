@@ -1313,8 +1313,15 @@ def _reset_realtime_sidecar_diag_cache() -> None:
         future.cancel()
 
 
-def realtime_sidecar_diag_cache_snapshot(*, max_age_s: float = 1.0) -> dict[str, Any]:
-    """Return cached diagnostics without filesystem I/O on an asyncio owner loop."""
+def realtime_sidecar_diag_cache_snapshot(
+    *, max_age_s: float = 1.0, allow_sync_refresh: bool = True,
+) -> dict[str, Any]:
+    """Return cached diagnostics, with an explicitly nonblocking read option.
+
+    Attachment/discovery consumers must not synchronously refresh a record,
+    even when called by a synchronous HTTP dependency. They use the same
+    single-flight dedicated refresh worker as the asyncio owner loop.
+    """
 
     try:
         asyncio.get_running_loop()
@@ -1334,9 +1341,9 @@ def realtime_sidecar_diag_cache_snapshot(*, max_age_s: float = 1.0) -> dict[str,
         counter = "cache_miss_total" if stale else "cache_hit_total"
         _REALTIME_SIDECAR_DIAG_CACHE[counter] = int(_REALTIME_SIDECAR_DIAG_CACHE.get(counter) or 0) + 1
 
-    if running_loop and stale:
+    if (running_loop or not allow_sync_refresh) and stale:
         _schedule_realtime_sidecar_diag_refresh()
-    elif not running_loop and stale:
+    elif stale:
         _refresh_realtime_sidecar_diag_cache_sync()
 
     now_mono = time.monotonic()

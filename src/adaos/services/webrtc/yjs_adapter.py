@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from aiortc import RTCDataChannel
 
 from adaos.services.yjs import gateway_ws as yjs_gateway
+from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control, run_runtime_interactive
 
 _log = logging.getLogger("adaos.webrtc.yjs")
 
@@ -101,6 +102,9 @@ class DataChannelYjsAdapter:
         self.close_reason = ""
         self.close_initiator = "unknown"
         self._outbound_drain_task: asyncio.Task[bool] | None = None
+        self._outbound_send_lock = asyncio.Lock()
+        self._outbound_pending_messages = 0
+        self._outbound_pending_bytes = 0
         self._next_chunk_id = 1
         self._inbound_chunks: dict[int, dict[str, object]] = {}
 
@@ -137,10 +141,28 @@ class DataChannelYjsAdapter:
     async def send(self, message: bytes) -> None:
         # One refused/slow/closed channel must not terminate the shared room's
         # fan-out task group and disconnect its other participants.
+        if self._closed:
+            return
+        size = len(message or b"")
+        if (
+            self._outbound_pending_messages >= _MAX_QUEUE_MESSAGES
+            or (self._outbound_pending_messages and self._outbound_pending_bytes + size > _MAX_MESSAGE_BYTES)
+        ):
+            self._close_for_pressure("outbound_send_queue_full")
+            return
+        self._outbound_pending_messages += 1
+        self._outbound_pending_bytes += size
         try:
-            await self._send_checked(message)
+            # Authorization and compression may complete on different
+            # executor threads. Keep protocol messages/chunks in room order.
+            async with self._outbound_send_lock:
+                if not self._closed:
+                    await self._send_checked(message)
         except RuntimeError:
             self._close_for_pressure("outbound_failed")
+        finally:
+            self._outbound_pending_messages -= 1
+            self._outbound_pending_bytes -= size
 
     async def _send_checked(self, message: bytes) -> None:
         if not await self._admitted():
@@ -164,7 +186,7 @@ class DataChannelYjsAdapter:
         # per message, before existing bounded chunking, and never blocks the
         # room's asyncio owner while zlib works on a large projection.
         if getattr(self._dc, "protocol", "") == _DEFLATE_PROTOCOL and len(payload) >= _DEFLATE_MIN_BYTES:
-            compressed = await asyncio.to_thread(zlib.compress, payload, 6)
+            compressed = await run_runtime_interactive(zlib.compress, payload, 6)
             if len(compressed) + _DEFLATE_HEADER.size < len(payload) * 0.9:
                 raw_bytes = len(payload)
                 payload = _DEFLATE_HEADER.pack(_CHUNK_MAGIC, _DEFLATE_FRAME_TYPE, raw_bytes) + compressed
@@ -265,8 +287,11 @@ class DataChannelYjsAdapter:
     async def _admitted(self) -> bool:
         from adaos.services.desktop_access import DesktopAccessService
         try:
-            await asyncio.to_thread(DesktopAccessService().require, self.desktop_principal, self._path)
+            await run_runtime_browser_control(lambda: DesktopAccessService().require(self.desktop_principal, self._path))
             return True
+        except BrowserControlBusy:
+            await self.aclose(1013, "browser_control_busy")
+            return False
         except (PermissionError, ValueError, RuntimeError):
             self._close_for_pressure("desktop_access_denied")
             return False
@@ -503,7 +528,10 @@ class DataChannelYjsAdapter:
         from adaos.services.desktop_access import watch_desktop_access
         async def close_denied():
             self._close_for_pressure("desktop_access_denied")
-        access_watch = asyncio.create_task(watch_desktop_access(self.desktop_principal, self._path, close_denied))
+        access_watch = asyncio.create_task(watch_desktop_access(
+            self.desktop_principal, self._path, close_denied,
+            close_busy=lambda: self.aclose(1013, "browser_control_busy"),
+        ))
         try:
             acquire_room = getattr(yjs_gateway, "_acquire_yws_room", None)
             if callable(acquire_room):

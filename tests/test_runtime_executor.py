@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
+import pytest
 
 from adaos.services import runtime_executor
 
@@ -10,6 +11,7 @@ from adaos.services import runtime_executor
 def test_runtime_default_executor_is_fully_started_before_use(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_DEFAULT_EXECUTOR_WORKERS", "4")
     monkeypatch.setenv("ADAOS_RUNTIME_INTERACTIVE_EXECUTOR_WORKERS", "2")
+    monkeypatch.setenv("ADAOS_RUNTIME_BROWSER_CONTROL_WORKERS", "2")
     runtime_executor._reset_runtime_default_executor_for_tests()
 
     async def _run() -> None:
@@ -20,6 +22,8 @@ def test_runtime_default_executor_is_fully_started_before_use(monkeypatch) -> No
         assert snapshot["live_threads"] == 4
         assert snapshot["interactive_configured_workers"] == 2
         assert snapshot["interactive_live_threads"] == 2
+        assert snapshot["browser_control_configured_workers"] == 2
+        assert snapshot["browser_control_live_threads"] == 2
 
         def _unexpected_thread_start(_self) -> None:
             raise AssertionError("to_thread must use a prestarted runtime worker")
@@ -32,9 +36,11 @@ def test_runtime_default_executor_is_fully_started_before_use(monkeypatch) -> No
             marker = contextvars.ContextVar("interactive_marker", default="missing")
             marker.set("preserved")
             interactive = await runtime_executor.run_runtime_interactive(marker.get)
+            browser = await runtime_executor.run_runtime_browser_control(marker.get)
 
         assert results == list(range(8))
         assert interactive == "preserved"
+        assert browser == "preserved"
 
     asyncio.run(_run())
 
@@ -68,6 +74,94 @@ def test_runtime_interactive_executor_reports_queue_pressure(monkeypatch) -> Non
         assert snapshot["interactive_inflight"] == 0
         assert snapshot["interactive_max_queue_wait_ms"] >= 40.0
         assert snapshot["interactive_max_execution_ms"] >= 40.0
+
+    try:
+        asyncio.run(_run())
+    finally:
+        runtime_executor._reset_runtime_default_executor_for_tests()
+
+
+def test_browser_control_is_independent_of_background_and_interactive_queues(monkeypatch) -> None:
+    monkeypatch.setenv("ADAOS_RUNTIME_DEFAULT_EXECUTOR_WORKERS", "2")
+    monkeypatch.setenv("ADAOS_RUNTIME_INTERACTIVE_EXECUTOR_WORKERS", "2")
+    monkeypatch.setenv("ADAOS_RUNTIME_BROWSER_CONTROL_WORKERS", "2")
+    runtime_executor._reset_runtime_default_executor_for_tests()
+
+    async def _run() -> None:
+        await runtime_executor.install_runtime_default_executor()
+        entered = [threading.Event() for _ in range(4)]
+        release = threading.Event()
+
+        def blocked(index):
+            entered[index].set()
+            assert release.wait(5)
+
+        tasks = [asyncio.create_task(asyncio.to_thread(blocked, i)) for i in range(2)]
+        tasks += [asyncio.create_task(runtime_executor.run_runtime_interactive(blocked, i)) for i in range(2, 4)]
+        try:
+            async def wait_entered():
+                while not all(item.is_set() for item in entered):
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(wait_entered(), 2)
+            marker = contextvars.ContextVar("browser_marker", default="missing")
+            marker.set("verified-context")
+            assert await asyncio.wait_for(runtime_executor.run_runtime_browser_control(marker.get), 1) == "verified-context"
+            assert not any(task.done() for task in tasks)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        runtime_executor._reset_runtime_default_executor_for_tests()
+
+
+def test_browser_control_pending_capacity_tracks_native_completion_and_cancellation(monkeypatch) -> None:
+    monkeypatch.setenv("ADAOS_RUNTIME_BROWSER_CONTROL_WORKERS", "2")
+    monkeypatch.setenv("ADAOS_RUNTIME_BROWSER_CONTROL_PENDING_LIMIT", "3")
+    runtime_executor._reset_runtime_default_executor_for_tests()
+
+    async def _run() -> None:
+        await runtime_executor.install_runtime_browser_control_executor()
+        entered = [threading.Event(), threading.Event()]
+        release = threading.Event()
+
+        def blocked(index):
+            entered[index].set()
+            assert release.wait(5)
+
+        workers = [asyncio.create_task(runtime_executor.run_runtime_browser_control(blocked, i)) for i in range(2)]
+
+        async def until(predicate):
+            while not predicate():
+                await asyncio.sleep(0.001)
+
+        queued = None
+        try:
+            await asyncio.wait_for(until(lambda: all(item.is_set() for item in entered)), 2)
+            queued = asyncio.create_task(runtime_executor.run_runtime_browser_control(lambda: 1))
+            await asyncio.wait_for(until(lambda: runtime_executor.runtime_default_executor_snapshot()["browser_control_pending"] == 3), 1)
+            with pytest.raises(runtime_executor.BrowserControlBusy):
+                await runtime_executor.run_runtime_browser_control(lambda: 2)
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+            await asyncio.wait_for(until(lambda: runtime_executor.runtime_default_executor_snapshot()["browser_control_pending"] == 2), 1)
+            # A running call cancelled by an HTTP waiter still owns its slot.
+            workers[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await workers[0]
+            assert runtime_executor.runtime_default_executor_snapshot()["browser_control_pending"] == 2
+        finally:
+            release.set()
+            await asyncio.gather(*workers, return_exceptions=True)
+        await asyncio.wait_for(until(lambda: runtime_executor.runtime_default_executor_snapshot()["browser_control_pending"] == 0), 2)
+        snapshot = runtime_executor.runtime_default_executor_snapshot()
+        assert snapshot["browser_control_rejected_total"] == 1
+        assert snapshot["browser_control_cancelled_total"] == 1
+        assert snapshot["browser_control_completed_total"] == 2
 
     try:
         asyncio.run(_run())

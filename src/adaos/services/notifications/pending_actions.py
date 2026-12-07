@@ -66,8 +66,8 @@ class PendingActionChannels:
             JOIN notification_outputs o ON o.intent_id=member.intent_id
             JOIN conversation_output_intents i ON i.intent_id=o.intent_id
             JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
-            LEFT JOIN notification_message_updates u ON u.update_intent_id=i.intent_id
-            WHERE u.update_intent_id IS NULL AND member.notification_id IN (""" + marks + ") ORDER BY i.updated_at DESC, i.intent_id LIMIT ?",
+            WHERE json_type(e.payload_json,'$.payload.data.message_update') IS NULL
+              AND member.notification_id IN (""" + marks + ") ORDER BY i.updated_at DESC, i.intent_id LIMIT ?",
             (*[record["notification_id"] for record in records], _OUTPUT_LIMIT + 1),
         ).fetchall()
 

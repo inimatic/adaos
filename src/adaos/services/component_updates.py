@@ -315,6 +315,37 @@ class ComponentUpdateService:
         source = state.get("review_sources", {}).get((notice.get("candidate") or {}).get("id"))
         return current_review(self.root.parent, notice, source) if source else None
 
+    def trial_review_page(self, notice_id: str, *, actor: str, subnet_id: str, include_outcome: bool = False) -> dict | None:
+        """Read the addressed owner's review and the same notice from one retained snapshot."""
+        from adaos.services.builder.trial_reviews import current_review, review_outcome
+
+        state = self._read()
+        notice = state["notices"].get(notice_id)
+        if not notice:
+            return None
+        source = (state.get("review_sources") or {}).get((notice.get("candidate") or {}).get("id"))
+        if not source or source["target"].get("subnet_id") != subnet_id:
+            return None
+        target = source["target"]
+        if notice_id != _notice_id("scenario", target["scenario_id"], source["candidate_ref"]["candidate_id"]):
+            return None
+        review = current_review(self.root.parent, notice, source)
+        outcome = None
+        if not review:
+            if not include_outcome:
+                return None
+            outcome = review_outcome(self.root.parent, notice, source, subnet_id=subnet_id)
+            if not outcome:
+                return None
+        projected = self._project_notice(dict(notice), state=state, actor=actor, webspace_id=target["webspace_id"],
+                                         include_core_transition=False)
+        result = {"review": review, "notice": projected}
+        if outcome:
+            projected["auto_prompt"] = False
+            projected["transition"] = {**(projected.get("transition") or {}), "requires_user_decision": False}
+            result["outcome"] = outcome
+        return result
+
     def has_owner_review(self, notice_id: str, candidate_id: str) -> bool:
         source = self._read().get("review_sources", {}).get(candidate_id, {})
         target = source.get("target", {})

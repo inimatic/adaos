@@ -26,12 +26,16 @@ def _dump(value: Any) -> str:
 
 def ensure_schema() -> None:
     with get_ctx().sql.connect() as con:
-        con.executescript('''CREATE TABLE IF NOT EXISTS max_outbound_attempts (
+        if (con.execute("SELECT 1 FROM sqlite_master WHERE name='idx_max_outputs_due'").fetchone()
+                and 'source_message_id' in {r[1] for r in con.execute('PRAGMA table_info(max_outbound_attempts)')}):
+            return
+        con.execute('BEGIN IMMEDIATE')
+        con.execute('''CREATE TABLE IF NOT EXISTS max_outbound_attempts (
             attempt_id TEXT PRIMARY KEY, operation_key TEXT NOT NULL UNIQUE,
             request_json TEXT NOT NULL, request_digest TEXT NOT NULL,
             status TEXT NOT NULL, next_attempt_at REAL NOT NULL, claimed_at REAL NOT NULL,
-            receipt_json TEXT, durable_attempt_id TEXT, last_error TEXT, source_message_id TEXT);
-            CREATE INDEX IF NOT EXISTS idx_max_outputs_due ON max_outbound_attempts(status,next_attempt_at);''')
+            receipt_json TEXT, durable_attempt_id TEXT, last_error TEXT, source_message_id TEXT)''')
+        con.execute('CREATE INDEX IF NOT EXISTS idx_max_outputs_due ON max_outbound_attempts(status,next_attempt_at)')
         if 'source_message_id' not in {r[1] for r in con.execute('PRAGMA table_info(max_outbound_attempts)')}:
             con.execute('ALTER TABLE max_outbound_attempts ADD COLUMN source_message_id TEXT')
         con.commit()
@@ -73,7 +77,11 @@ def queue(*, operation_key: str, target: Mapping[str, Any], messages: list[dict]
                      durable_attempt_id, None, source_message_id))
         if connection is None:
             con.commit()
-        return dict(con.execute('SELECT * FROM max_outbound_attempts WHERE attempt_id=?', (attempt_id,)).fetchone())
+        queued = dict(con.execute('SELECT * FROM max_outbound_attempts WHERE attempt_id=?', (attempt_id,)).fetchone())
+    if connection is None and not durable_attempt_id:
+        from adaos.services.conversation_delivery import notify_delivery_ready
+        notify_delivery_ready()
+    return queued
 
 
 def complete(receipt: Mapping[str, Any]) -> None:
@@ -84,6 +92,9 @@ def complete(receipt: Mapping[str, Any]) -> None:
         row = con.execute('SELECT * FROM max_outbound_attempts WHERE attempt_id=?', (receipt['delivery_attempt_id'],)).fetchone()
         if not row or row['operation_key'] != receipt['operation_key']:
             raise ValueError('MAX receipt identity mismatch')
+        if row['operation_key'].startswith('ia-edit:'):
+            from adaos.services.conversation_interaction_updates import validate_provider_receipt
+            validate_provider_receipt(receipt)
         request = json.loads(row['request_json'])
         if receipt['delivered'] and (len(receipt['external_message_ids']) != len(request['messages'])
                                      or not all(receipt['external_message_ids'])):
@@ -97,16 +108,24 @@ def complete(receipt: Mapping[str, Any]) -> None:
         con.execute('UPDATE max_outbound_attempts SET status=?,receipt_json=?,last_error=? WHERE attempt_id=?',
                     (status, _dump(receipt), receipt['error'], row['attempt_id']))
         con.commit()
+    if row['operation_key'].startswith('ia-edit:'):
+        from adaos.services.conversation_interaction_updates import provider_receipt_committed
+        provider_receipt_committed(receipt)
     if row['durable_attempt_id']:
         from adaos.services import durable_delivery
         if status != 'needs_review':
             durable_delivery.complete_delivery(row['durable_attempt_id'], delivered=receipt['delivered'],
                                               receipt=dict(receipt), error=receipt['error'])
         with get_ctx().sql.connect() as con:
-            con.execute('UPDATE conversation_output_intents SET status=?,last_error=?,updated_at=? WHERE attempt_id=?',
-                        ('delivered' if receipt['delivered'] else 'needs_review' if status == 'needs_review' else 'dead_letter',
-                         receipt['error'], time.time(), row['durable_attempt_id']))
+            intent_status = 'delivered' if receipt['delivered'] else 'needs_review' if status == 'needs_review' else 'dead_letter'
+            change = con.execute('UPDATE conversation_output_intents SET status=?,last_error=?,updated_at=? WHERE attempt_id=? AND status!=?',
+                                 (intent_status, receipt['error'], time.time(), row['durable_attempt_id'], intent_status))
+            from adaos.services.notifications.message_updates import original_or_edit_settled
+            wake = change.rowcount and status in {'delivered', 'failed'} and original_or_edit_settled(con, row['durable_attempt_id'])
             con.commit()
+        if wake:
+            from adaos.services.conversation_delivery import notify_delivery_ready
+            notify_delivery_ready()
 
 
 def root_client():
@@ -127,6 +146,9 @@ def dispatch_once(client: Any) -> bool:
     ensure_schema()
     with get_ctx().sql.connect() as con:
         con.row_factory = sqlite3.Row
+        if not con.execute("SELECT 1 FROM max_outbound_attempts WHERE status IN ('pending','accepted') AND next_attempt_at<=? LIMIT 1",
+                           (time.time(),)).fetchone():
+            return False
         con.execute('BEGIN IMMEDIATE')
         row = con.execute("SELECT * FROM max_outbound_attempts WHERE status IN ('pending','accepted') AND next_attempt_at<=? ORDER BY next_attempt_at LIMIT 1",
                           (time.time(),)).fetchone()
@@ -269,6 +291,8 @@ class MaxAdapter:
                 raise ValueError('MAX output dispatch lease lost')
             con.execute("UPDATE max_outbound_attempts SET status='pending' WHERE attempt_id=? AND status='held'", (item['attempt_id'],))
             con.commit()
+        from adaos.services.conversation_delivery import notify_delivery_ready
+        notify_delivery_ready()
         return {'accepted': True, 'accepted_state': 'queued_for_relay'}
 
 
@@ -277,31 +301,47 @@ class MaxWorker:
         self.ctx, self.bus = get_ctx(), bus
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
+        self.sender: threading.Thread | None = None
 
     def start(self) -> None:
-        def run():
+        from adaos.services.conversation_delivery import delivery_generation, wait_for_delivery_change
+
+        def run(send):
             set_ctx(self.ctx)
             ensure_schema()
             client = None
             while not self.stop_event.is_set():
+                generation = delivery_generation()
                 delay = 2
                 try:
                     flag = self.ctx.paths.state_dir() / 'max-channel.json'
                     if flag.is_file() and json.loads(flag.read_text(encoding='utf8')).get('enabled') is True:
                         client = client or root_client()
-                        try:
-                            poll_inputs(client, self.bus)
-                        except Exception:
-                            LOG.debug('MAX input mailbox awaiting recovery', exc_info=True)
-                        dispatch_once(client)
-                        reconcile_local()
+                        if send:
+                            if dispatch_once(client):
+                                continue
+                        else:
+                            try:
+                                poll_inputs(client, self.bus)
+                            finally:
+                                reconcile_local()
                 except Exception:
                     LOG.debug('MAX mailbox unavailable', exc_info=True)
                     client = None
                     delay = 10
-                self.stop_event.wait(delay)
-        self.thread = threading.Thread(target=run, name='max-communication', daemon=True)
+                if send:
+                    wait_for_delivery_change(generation, delay, self.stop_event)
+                else:
+                    self.stop_event.wait(delay)
+        self.thread = threading.Thread(target=run, args=(False,), name='max-communication', daemon=True)
+        self.sender = threading.Thread(target=run, args=(True,), name='max-outbound', daemon=True)
         self.thread.start()
+        self.sender.start()
 
     def stop(self) -> None:
+        from adaos.services.conversation_delivery import notify_delivery_ready
         self.stop_event.set()
+        notify_delivery_ready()
+        for thread in (self.thread, self.sender):
+            if thread and thread is not threading.current_thread():
+                thread.join(timeout=0.1)

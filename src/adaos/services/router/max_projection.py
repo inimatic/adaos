@@ -55,18 +55,3 @@ def project(payload: Mapping[str, Any], meta: Mapping[str, Any], *, connection=N
     max_delivery.queue(operation_key=operation_key or key, target=target, messages=messages, connection=connection,
                        source_message_id=source_message_id)
     return True
-
-
-def consumed(interaction: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
-    meta = response.get('metadata') if isinstance(response.get('metadata'), Mapping) else {}
-    if meta.get('io_type') != 'max' or not meta.get('max_source_message_id') or not meta.get('max_callback_id'):
-        return False
-    command = response.get('consumed_command')
-    if response.get('status', 'answered') != 'answered' or not isinstance(command, Mapping) or not command:
-        return False
-    label = str(command.get('label') or command.get('command') or 'действие')[:128]
-    text = str(interaction.get('prompt') or '')[:2800] + '\n\n✓ Выбрано: ' + label
-    key = 'max-consumed:' + str(meta.get('binding_id')) + ':' + str(response.get('response_id') or interaction.get('interaction_id'))
-    max_delivery.queue(operation_key=key, target=meta, messages=[{'type': 'text', 'text': text}],
-                       options={'edit_message_id': str(meta['max_source_message_id']), 'callback_id': str(meta['max_callback_id'])})
-    return True

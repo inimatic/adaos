@@ -16,6 +16,26 @@ from adaos.services.agent_context import get_ctx, set_ctx
 
 _LOG = logging.getLogger("adaos.conversation.delivery")
 _UNSUPPORTED_ROOTS: dict[str, float] = {}
+_DELIVERY_CONDITION = threading.Condition()
+_delivery_generation = 0
+
+
+def notify_delivery_ready() -> None:
+    """Wake existing provider lanes after a durable write, without sending on the caller's thread."""
+    global _delivery_generation
+    with _DELIVERY_CONDITION:
+        _delivery_generation += 1
+        _DELIVERY_CONDITION.notify_all()
+
+
+def wait_for_delivery_change(generation: int, timeout: float, stopped: threading.Event) -> None:
+    with _DELIVERY_CONDITION:
+        _DELIVERY_CONDITION.wait_for(lambda: stopped.is_set() or generation != _delivery_generation, timeout=timeout)
+
+
+def delivery_generation() -> int:
+    with _DELIVERY_CONDITION:
+        return _delivery_generation
 
 
 def claim_next(*, now: float | None = None, transport: str | None = None) -> dict[str, Any] | None:
@@ -78,12 +98,24 @@ def apply_receipt(payload: dict[str, Any]) -> bool:
     attempt = telegram_delivery.get_attempt(value["delivery_attempt_id"])
     if not attempt or attempt["operation_key"] != value["operation_key"]:
         raise ValueError("delivery receipt identity mismatch")
-    if not attempt.get("durable_attempt_id"):
-        if value["delivered"] and value["external_message_ids"]:
-            telegram_delivery.complete_outbound(attempt["attempt_id"], delivered=True, receipt=value)
-        return True  # Unproven legacy sends remain queryable, never guessed from content.
     error = str(value.get("error") or "")
     permanent_rejection = bool(re.search(r"telegram_http_non_ok status=(?:400|401|403|404|405|406|410|413|415|422)\b", error))
+    if not attempt.get("durable_attempt_id"):
+        action_edit = value["operation_key"].startswith("ia-edit:")
+        if action_edit:
+            from adaos.services.conversation_interaction_updates import validate_provider_receipt
+            validate_provider_receipt(value)
+        if (value["delivered"] and value["external_message_ids"]) or (action_edit and not value["delivered"] and permanent_rejection):
+            telegram_delivery.complete_outbound(attempt["attempt_id"], delivered=value["delivered"], receipt=value, error=error)
+            if action_edit:
+                from adaos.services.conversation_interaction_updates import provider_receipt_committed
+                provider_receipt_committed(value)
+        return True  # Unproven legacy sends remain queryable, never guessed from content.
+    if value["delivered"] and attempt.get("response_envelope_id"):
+        envelope = durable_delivery.get_envelope(attempt["response_envelope_id"]) or {}
+        edit = (envelope.get("payload", {}).get("data") or {}).get("message_update")
+        if edit and value["external_message_ids"] != [edit["external_message_id"]]:
+            raise ValueError("Telegram edit receipt does not match the delivered copy")
     if error.startswith(("telegram_rate_limited", "notification_authority_unavailable", "notification_deferred",
                          "notification_message_update_retry")):
         # Root retains this exact queued operation and owns the safe retry.
@@ -98,10 +130,14 @@ def apply_receipt(payload: dict[str, Any]) -> bool:
             delivered=completed["status"] == "delivered", receipt=value, error=value.get("error"))
         status = "delivered" if value["delivered"] else "dead_letter"
     with get_ctx().sql.connect() as con:
-        con.execute("""UPDATE conversation_output_intents SET status=?,last_error=?,updated_at=?
+        change = con.execute("""UPDATE conversation_output_intents SET status=?,last_error=?,updated_at=?
             WHERE attempt_id=? AND status!='delivered'""",
             (status, value.get("error"), time.time(), attempt["durable_attempt_id"]))
+        from adaos.services.notifications.message_updates import original_or_edit_settled
+        wake = change.rowcount and status in {"delivered", "dead_letter"} and original_or_edit_settled(con, attempt["durable_attempt_id"])
         con.commit()
+    if wake:
+        notify_delivery_ready()
     return True
 
 
@@ -426,7 +462,6 @@ class DeliveryWorker:
         self.ctx = get_ctx()
         self.bus = bus
         self.stop_event = threading.Event()
-        self.wake = threading.Event()
         self.thread: threading.Thread | None = None
         self.lanes: list[threading.Thread] = []
 
@@ -440,13 +475,14 @@ class DeliveryWorker:
         def provider_lane(transport):
             set_ctx(self.ctx)
             while not self.stop_event.is_set():
+                generation = delivery_generation()
                 try:
                     worked = dispatch_once(transport=transport)
                 except Exception:
                     _LOG.exception("delivery lane failed transport=%s", transport)
                     worked = False
                 if not worked:
-                    self.stop_event.wait(2)
+                    wait_for_delivery_change(generation, 2, self.stop_event)
         for transport in ("telegram", "max", "web"):
             lane = threading.Thread(target=provider_lane, args=(transport,),
                                     name="conversation-delivery-" + transport, daemon=True)
@@ -456,9 +492,16 @@ class DeliveryWorker:
             set_ctx(self.ctx)
             publication.ensure_schema()
             while not self.stop_event.is_set():
+                generation = delivery_generation()
+                try:
+                    from adaos.services.conversation_interaction_updates import reconcile_once as reconcile_interaction_cards
+                    worked = reconcile_interaction_cards(self.bus)
+                except Exception:
+                    _LOG.exception("conversation action card reconciliation failed")
+                    worked = False
                 try:
                     from adaos.services.notifications.delivery import tick
-                    worked = tick()
+                    worked = tick() or worked
                     worked = dispatch_once(transport="__unsupported__") or worked
                     if not worked:
                         reconcile_once()
@@ -466,8 +509,7 @@ class DeliveryWorker:
                     _LOG.exception("delivery worker iteration failed")
                     worked = False
                 if not worked:
-                    self.wake.wait(2)
-                    self.wake.clear()
+                    wait_for_delivery_change(generation, 2, self.stop_event)
         self.thread = threading.Thread(target=run, name="conversation-delivery", daemon=True)
         self.thread.start()
 
@@ -475,7 +517,7 @@ class DeliveryWorker:
         if hasattr(self, 'max_worker'):
             self.max_worker.stop()
         self.stop_event.set()
-        self.wake.set()
+        notify_delivery_ready()
         if self.thread:
             self.thread.join(timeout=0.1)
         for lane in self.lanes:

@@ -149,10 +149,6 @@ def _telegram_output_projection(*args: Any, **kwargs: Any) -> Any:
     return _call_telegram_helper("_telegram_output_projection", *args, **kwargs)
 
 
-def _telegram_interaction_consumed_projection(*args: Any, **kwargs: Any) -> Any:
-    return _call_telegram_helper("_telegram_interaction_consumed_projection", *args, **kwargs)
-
-
 def _is_builder_interaction_response(interaction: Mapping[str, Any]) -> bool:
     metadata = interaction.get("metadata")
     metadata = metadata if isinstance(metadata, Mapping) else {}
@@ -4841,26 +4837,6 @@ class RouterService:
             except Exception:
                 logging.getLogger("adaos.router.voice_chat").warning(
                     "voice chat interaction consumption failed interaction_id=%s response_id=%s",
-                    interaction.get("interaction_id"),
-                    response.get("response_id"),
-                    exc_info=True,
-                )
-            try:
-                max_projection.consumed(interaction, response)
-                consumed_projection = _telegram_interaction_consumed_projection(interaction, response)
-                if consumed_projection is not None:
-                    subject, out_payload = consumed_projection
-                    self.bus.publish(
-                        Event(
-                            type=subject,
-                            source="router.interaction.presentation",
-                            ts=time.time(),
-                            payload=out_payload,
-                        )
-                    )
-            except Exception:
-                logging.getLogger("adaos.router.voice_chat").warning(
-                    "interaction presentation consumption projection failed interaction_id=%s response_id=%s",
                     interaction.get("interaction_id"),
                     response.get("response_id"),
                     exc_info=True,

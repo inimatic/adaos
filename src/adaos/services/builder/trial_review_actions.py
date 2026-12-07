@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import logging
+import re
 
 from adaos.domain.notifications import ProducerBinding
 from adaos.sdk import navigation
@@ -48,6 +49,93 @@ def notice_is_current(record, ctx):
         return False
     review = ComponentUpdateService().trial_review(source["notice_id"])
     return bool(review and review["candidate_ref"] == source["candidate_ref"] and review["application_id"] == source["application_id"])
+
+
+def read_result_sources():
+    from adaos.services.component_updates import ComponentUpdateService
+
+    service = ComponentUpdateService()
+    return service.root.parent, service._read()
+
+
+def _file_revision(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def checked_result_sources(record):
+    """Capture the inputs to this exact review once for the final provider check."""
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.component_updates import ComponentUpdateService
+
+    authority = notice_authority(record)
+    if not authority:
+        return None, {}
+    service = ComponentUpdateService()
+    revisions = {service.state_path: _file_revision(service.state_path)}
+    root, state = service.root.parent, service._read()
+    ref = authority["candidate_ref"]
+    source = state.get("review_sources", {}).get(ref.get("candidate_id")) or {}
+    desk = (source.get("target") or {}).get("webspace_id")
+    release = ref.get("release_digest") or ""
+    app_id = authority["application_id"]
+    if desk and isinstance(release, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", release):
+        store = ApplicationStore(root)
+        channel = ApplicationRuntimeChannel(root, app_id).path
+        paths = (store._current_path("definitions", app_id), store._current_path("installations", app_id),
+                 store._release_path(app_id, release), channel, channel.with_name(channel.name + "-wal"),
+                 store._current_path("runtime_selections", store._selection_identity(desk, app_id)))
+        revisions.update((path, _file_revision(path)) for path in paths)
+    return (root, state), revisions
+
+
+def result_sources_changed(revisions):
+    return any(_file_revision(path) != revision for path, revision in revisions.items())
+
+
+def result_message(record, ctx, *, sources=None):
+    """Render the current outcome of the exact Trial originally sent to this owner."""
+    from adaos.services.builder.trial_reviews import review_outcome
+
+    authority = notice_authority(record)
+    subnet = current_subnet_id(ctx)
+    if not authority or record["principal_ref"] != owner_ref(ctx) or record["subnet_ref"] != "subnet:" + subnet:
+        return None
+    state_dir, state = sources if sources is not None else read_result_sources()
+    notice = state["notices"].get(authority["notice_id"])
+    ref = authority.get("candidate_ref") or {}
+    source = state.get("review_sources", {}).get(ref.get("candidate_id"))
+    if not notice or not source or source.get("candidate_ref") != ref:
+        return None
+    outcome = review_outcome(state_dir, notice, source, subnet_id=subnet)
+    if not outcome or outcome["application_id"] != authority["application_id"]:
+        return None
+    states = {
+        "reviewed": ("Вы приняли результат Trial.", "You accepted the Trial result."),
+        "publishing": ("Идёт публикация рабочей версии.", "Publication of the working version is in progress."),
+        "stable": ("Версия Stable доступна на рабочем столе.", "The Stable version is available on the desktop."),
+        "changes_requested": ("Trial возвращён на доработку.", "The Trial was returned for changes."),
+        "rolled_back": ("Trial отозван. Выполнен откат.", "The Trial was rolled back."),
+        "superseded": ("Этот Trial снят с приёмки.", "This Trial is closed for review."),
+        "publication_failed": ("Публикация рабочей версии завершилась ошибкой.", "Publication of the working version failed."),
+        "publication_unknown": ("Результат публикации ещё уточняется.", "The publication outcome is still being checked."),
+    }
+    # Older review records carry their localized title in the original message.
+    russian = authority.get("locale") == "ru" if authority.get("locale") else record["text"].startswith("Проверить ")
+    text = f"{outcome['title']} {outcome['version']}\n{states[outcome['state']][0 if russian else 1]}"
+    if destination := outcome.get("stable_destination"):
+        label = "Открыть Stable" if russian else "Open Stable"
+    else:
+        target = outcome["target"]
+        destination = navigation.webspace_destination(zone=target["zone"], subnet_id=target["subnet_id"],
+            webspace_id=target["webspace_id"], space_kind="workspace", expected_scenario_id=target["scenario_id"],
+            trial_review_id=outcome["notice_id"])
+        label = "Посмотреть решение" if russian else "View decision"
+    return f"{text}\n{label}\n{navigation.build_url(destination)}"
 
 
 def _copy(review, ru):
@@ -97,7 +185,7 @@ def _notify(ctx, review, interaction, principal, locale):
         trial_review_id=review["notice_id"]))
     authority = {key: review[key] for key in ("application_id", "notice_id", "candidate_ref")}
     binding = ProducerBinding(APPLICATION, "builder-trial-reviews:" + target["subnet_id"], "trial-reviews",
-        KIND, principal, "subnet:" + target["subnet_id"], OWNER, "Builder", authority={**authority, "origin": KIND})
+        KIND, principal, "subnet:" + target["subnet_id"], OWNER, "Builder", authority={**authority, "origin": KIND, "locale": locale})
     service = NotificationService(ctx)
     service.admit_catalog(binding, _MANIFEST)
     with service.store.connect() as con:

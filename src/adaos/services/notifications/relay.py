@@ -10,6 +10,7 @@ import hmac
 import json
 import time
 from contextlib import nullcontext
+from datetime import datetime, timezone
 
 from adaos.domain.notifications import digest
 from adaos.services.notifications.runtime import NotificationService
@@ -24,11 +25,62 @@ def _proof(intent_id, record, current, reason=None, due=None, *, update_digest=N
             **({"message_update_digest": update_digest} if update_digest else {})}
 
 
+def _edit_proof(con, ctx, record, endpoint, route, envelope, token, *, current, clock):
+    from adaos.services.builder.trial_review_actions import checked_result_sources, result_sources_changed
+    from adaos.services.notifications.message_updates import authorize_edit
+
+    intent_id = envelope["envelope_id"]
+    sources, revisions = checked_result_sources(record)
+    proof = authorize_edit(con, record, endpoint, route, envelope, ctx, now=current, review_sources=sources)
+    if not proof:
+        issued = clock()
+        if result_sources_changed(revisions):
+            return _proof(intent_id, record, issued, "trial_review_changed", issued + 1)
+        return _proof(intent_id, record, issued, "message_update_target_unavailable")
+    # The domain check can involve disk I/O. Recheck the mutable delivery binding
+    # and its absolute deadlines before issuing one second of provider authority.
+    edit = envelope["payload"]["data"]["message_update"]
+    bound = con.execute("""SELECT n.expires_at AS notice_expiry, p.expires_at AS endpoint_expiry, r.payload_json AS route
+        FROM notification_outputs o
+        JOIN notification_records n ON n.notification_id=o.notification_id
+        JOIN notification_endpoints p ON p.endpoint_id=o.endpoint_id
+        JOIN conversation_output_intents i ON i.intent_id=o.intent_id
+        JOIN conversation_reply_routes r ON r.route_id=i.route_id
+        JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
+        WHERE o.intent_id=? AND o.relay_grant_digest=? AND n.source_state='active' AND n.content_revision=o.content_revision
+          AND p.status='active' AND p.revision=o.endpoint_revision AND p.binding_digest=?
+          AND p.principal_ref=n.principal_ref AND p.subnet_ref=n.subnet_ref AND p.route_id=i.route_id
+          AND i.status NOT IN ('suppressed','dead_letter','needs_review','delivered')
+          AND json_extract(e.payload_json,'$.status') NOT IN ('cancelled','superseded')
+          AND json_extract(e.payload_json,'$.payload.text')=?
+          AND (EXISTS(SELECT 1 FROM notification_message_copy_edits c WHERE c.original_intent_id=?
+                AND c.message_id_digest=? AND c.update_intent_id=o.intent_id)
+            OR EXISTS(SELECT 1 FROM notification_message_updates u WHERE u.original_intent_id=? AND u.update_intent_id=o.intent_id))""",
+        (intent_id, digest(token), endpoint["binding_digest"], envelope["payload"]["text"],
+         edit["original_intent_id"], digest(edit["external_message_id"]), edit["original_intent_id"])).fetchone()
+    changed = result_sources_changed(revisions)
+    issued = clock()
+    if changed:
+        return _proof(intent_id, record, issued, "trial_review_changed", issued + 1)
+    if not bound or json.loads(bound["route"]) != route:
+        return _proof(intent_id, record, issued, "message_update_target_unavailable")
+    deadlines = [bound["notice_expiry"], envelope["payload"]["data"]["expires_at"]]
+    if bound["endpoint_expiry"] is not None:
+        deadlines.append(bound["endpoint_expiry"])
+    if route.get("expires_at"):
+        deadlines.append(datetime.fromisoformat(route["expires_at"].replace("Z", "+00:00")).timestamp())
+    deadline = min(deadlines)
+    if deadline <= issued:
+        return _proof(intent_id, record, issued, "message_update_target_unavailable")
+    return _proof(intent_id, {"expires_at": deadline}, issued, update_digest=proof)
+
+
 def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
     from adaos.services.notifications.delivery import _row_record, live_application_authority
-    current = time.time() if now is None else now
+    clock = time.time if now is None else lambda: now
+    current = clock()
     service = NotificationService()
-    with (nullcontext(connection) if connection is not None else service.store.connect()) as con:
+    with (nullcontext(connection) if connection is not None else service.store.connect(read_only=True)) as con:
         link = con.execute("SELECT * FROM notification_outputs WHERE intent_id=?", (intent_id,)).fetchone()
         if link is None:
             return _authorize_conversation(con, service.ctx, intent_id, token, current)
@@ -58,13 +110,9 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
                 reason = "binding_or_envelope_changed"
             else:
                 from adaos.services import durable_delivery
-                from datetime import datetime, timezone
                 data = envelope["payload"]["data"]
                 if data.get("message_update"):
-                    from adaos.services.notifications.message_updates import authorize_edit
-                    proof = authorize_edit(con, record, endpoint, route, envelope, service.ctx, now=current)
-                    return _proof(intent_id, record, current, None if proof else "message_update_target_unavailable",
-                                  update_digest=proof)
+                    return _edit_proof(con, service.ctx, record, endpoint, route, envelope, token, current=current, clock=clock)
                 if not live_application_authority(record, service.ctx):
                     return _proof(intent_id, record, current, "permission_denied")
                 if durable_delivery._expired(route.get("expires_at"), now=datetime.fromtimestamp(current, timezone.utc).isoformat()):

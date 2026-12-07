@@ -19,7 +19,8 @@ from test_pending_actions import pending_action_docs
 
 
 @pytest.mark.parametrize(("outcome", "label"), [
-    (("responded", "refuse"), "✓ Selected: Refuse"),
+    (("processing", "refuse"), "Accepted for processing."),
+    (("responded", "refuse"), "Permission for this Trial was denied."),
     (("expired", None), "Request expired"),
     (("superseded", None), "Request superseded"),
 ])
@@ -403,8 +404,10 @@ async def test_trial_response_updates_delivered_surfaces_and_late_receipts(trial
         "binding_id": "binding:max", "idempotency_key": "decision-fanout",
     }, source="max.root.mailbox")
 
-    clock[0] += 11
-    assert reconcile_message_updates(service) == 1
+    # The committed click queued the edit to the receipted MAX original
+    # before the permission consumer or any periodic reconciliation ran.
+    with service.store.connect(read_only=True) as con:
+        assert con.execute("SELECT COUNT(*) FROM notification_message_copy_edits").fetchone()[0] == 1
     assert reconcile_message_updates(service) == 0
     # Telegram's provider confirmation may arrive after the decision.
     tg_attempt = telegram_delivery.get_attempt(original_tg["transport_attempt_id"])
@@ -418,11 +421,11 @@ async def test_trial_response_updates_delivered_surfaces_and_late_receipts(trial
     assert reconcile_message_updates(service) == 0
     with service.store.connect(read_only=True) as con:
         edits = {row["original_intent_id"]: row["update_intent_id"] for row in con.execute(
-            "SELECT original_intent_id,update_intent_id FROM notification_message_updates"
+            "SELECT original_intent_id,update_intent_id FROM notification_message_copy_edits"
         )}
     heading = original_envelope["payload"]["text"].splitlines()[0]
     assert "Trial" in heading
-    expected = f"{heading}\n✓ Выбрано: Разрешить для Trial"
+    expected = f"{heading}\nПринято в работу."
     for original, mid in ((original_max, "mid.original"), (original_tg, "412")):
         envelope = durable_delivery.get_envelope(edits[original["intent_id"]])
         assert envelope["payload"]["text"] == expected
@@ -432,6 +435,17 @@ async def test_trial_response_updates_delivered_surfaces_and_late_receipts(trial
         guard = data["relay_guard"]
         assert authorize(guard["intent_id"], guard["token"])["message_update_digest"]
 
+    meta = ticket["metadata"]
+    applied = DevelopmentTicketService().handle_publication_permission_response(
+        ticket_id=ticket["ticket_id"], object_type="scenario", object_id="infra_ops", response_action_id="approve",
+        task_id=meta["task_id"], package_digest=meta["package_digest"], pending_action_id=action["id"],
+        responder={"actor": owner_ref(ctx)}, resume=False,
+    )
+    assert applied["ok"] and applied["decision"]["approved"]
+    # The result is durable while both acknowledgement edits still await provider proof.
+    assert reconcile_message_updates(service) == 0
+
+    clock[0] = time.time()
     assert conversation_delivery.dispatch_once(transport="max", now=clock[0])
     assert conversation_delivery.dispatch_once(transport="telegram", now=clock[0])
     assert len(accepted) == 1
@@ -487,3 +501,28 @@ async def test_trial_response_updates_delivered_surfaces_and_late_receipts(trial
     with pytest.raises(ValueError, match="does not match the delivered copy"):
         max_delivery.complete({**edit_receipt, "external_message_ids": ["mid.other"]})
     max_delivery.complete(edit_receipt)
+    assert reconcile_message_updates(service) == 1
+    with service.store.connect(read_only=True) as con:
+        tg_attempt_id = con.execute("SELECT transport_attempt_id FROM conversation_output_intents WHERE intent_id=?",
+                                    (tg_edit_id,)).fetchone()[0]
+    tg_receipt = {
+        "schema": "adaos.telegram.delivery_receipt.v1", "receipt_id": "edited-tg",
+        "delivery_attempt_id": tg_attempt_id, "operation_key": telegram_delivery.get_attempt(tg_attempt_id)["operation_key"],
+        "transport": "telegram", "delivered": True, "external_message_ids": ["412"], "duplicate_suppressed": 0,
+        "error": None, "completed_at": durable_delivery._now(),
+    }
+    with pytest.raises(ValueError, match="does not match the delivered copy"):
+        conversation_delivery.apply_receipt({**tg_receipt, "external_message_ids": ["413"]})
+    assert reconcile_message_updates(service) == 0
+    conversation_delivery.apply_receipt(tg_receipt)
+    assert reconcile_message_updates(service) == 1
+    with service.store.connect(read_only=True) as con:
+        final_edits = dict(con.execute("SELECT original_intent_id,update_intent_id FROM notification_message_copy_edits"))
+    assert set(final_edits) == set(edits)
+    for original, mid in ((original_max, "mid.original"), (original_tg, "412")):
+        output = durable_delivery.get_envelope(final_edits[original["intent_id"]])
+        assert output["payload"]["text"] == f"{heading}\nРазрешение для Trial выдано."
+        update = output["payload"]["data"]["message_update"]
+        assert update["external_message_id"] == mid and update["previous_intent_id"] == edits[original["intent_id"]]
+        assert not messenger_buttons(output)
+    assert reconcile_message_updates(service) == 0

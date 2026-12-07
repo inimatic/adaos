@@ -4926,22 +4926,6 @@ async def test_notification_delivery_uses_owner_root_after_skill_context_changes
     assert sent[0][1]["json"]["hub_id"] == "sn-owner"
 
 
-def test_text_fallback_does_not_edit_the_user_message() -> None:
-    assert router_service_module._telegram_interaction_consumed_projection(
-        {"interaction_id": "interaction.text", "prompt": "Choose"},
-        {
-            "response_id": "response.text",
-            "consumed_command": {"command": "builder.project.select", "label": "Choose recipes"},
-            "metadata": {
-                "io_type": "telegram",
-                "chat_id": "42",
-                "reply_to": 901,
-                "text_fallback": True,
-            },
-        },
-    ) is None
-
-
 def test_interaction_dispatch_rehydrates_the_digest_protected_records(monkeypatch) -> None:
     durable_interaction = {
         "interaction_id": "interaction.builder",
@@ -5170,19 +5154,9 @@ async def test_builder_interaction_response_dispatches_to_authoritative_dev_runt
     assert calls[0][0:2] == ("builder_skill", "handle_interaction_response")
     assert calls[0][2]["webspace_id"] == "dev1-dev"
     assert calls[0][2]["_meta"]["source_webspace_id"] == "dev1"
-    assert len(outputs) == 1
-    assert outputs[0].type == "tg.output.main-bot.chat.42"
-    assert outputs[0].payload["messages"] == [
-        {
-            "type": "text",
-            "text": "Конструктор: проекты в разработке:\n- Recipes (recipes)\n\n✓ Выбрано: Recipes (recipes)",
-        }
-    ]
-    assert outputs[0].payload["options"] == {
-        "edit_message_id": 900,
-        "callback_query_id": "callback-3230",
-    }
-    assert outputs[0].payload["_protocol"]["presentation_state"] == "consumed"
+    # An event cannot authorize a provider edit. The persisted native callback
+    # owns delivery separately from this Builder execution.
+    assert outputs == []
 
     bus.publish(
         Event(

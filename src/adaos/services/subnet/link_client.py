@@ -1021,6 +1021,9 @@ class MemberLinkClient:
             snapshot["capacity"] = get_local_capacity()
         if desktop_catalog is not None:
             snapshot["desktop_catalog"] = desktop_catalog
+        from adaos.services.system_model.runtime_status import current_runtime_status
+
+        snapshot["runtime_status"] = current_runtime_status(identity=snapshot, now=now)
         return snapshot
 
     def _local_node_snapshot(self) -> dict[str, Any]:

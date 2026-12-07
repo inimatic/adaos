@@ -8,7 +8,6 @@ document authority. Older/unverified profiles retain explicit Core fallback.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 from typing import Any
@@ -156,16 +155,20 @@ def build_local_realtime_ingress(
 def current_local_realtime_ingress(
     *, identity: dict[str, Any], runtime: dict[str, Any], runtime_port: int | None
 ) -> dict[str, Any] | None:
-    """Read the existing bounded sidecar diagnostic cache; call off owner loop."""
+    """Project only cached sidecar evidence; never wait on a filesystem worker."""
     from adaos.services.realtime_sidecar import (
         _route_tunnel_listener_port,
         realtime_sidecar_diag_cache_snapshot,
         realtime_sidecar_enabled,
     )
 
-    enabled = realtime_sidecar_enabled(role=identity.get("role"))
+    # The caller has already resolved the node identity. Do not enter a
+    # configuration/AgentContext lookup merely to guess an absent role.
+    enabled = realtime_sidecar_enabled(role=str(identity.get("role") or "unknown"))
     record = (
-        realtime_sidecar_diag_cache_snapshot(max_age_s=1.0).get("record")
+        realtime_sidecar_diag_cache_snapshot(
+            max_age_s=1.0, allow_sync_refresh=False,
+        ).get("record")
         if enabled
         else None
     )
@@ -188,7 +191,9 @@ async def discover_local_realtime_ingress(
     *, request: Any, identity: dict[str, Any], runtime: dict[str, Any]
 ) -> dict[str, Any] | None:
     # Discovery is explicitly requested by the loopback client, not every
-    # liveness probe. Never let disk/diagnostic I/O delay a readiness response.
+    # liveness probe. The cache owns its dedicated single-flight refresh.
+    # Scheduling this read on the default executor used to lose perfectly
+    # valid bindings whenever unrelated skill/Builder work occupied that pool.
     scope = getattr(request, "scope", {}) or {}
     client = scope.get("client")
     server = scope.get("server")
@@ -198,14 +203,10 @@ async def discover_local_realtime_ingress(
         _port(server[1]) if server and len(server) > 1 else None
     )
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(
-                current_local_realtime_ingress,
-                identity=identity,
-                runtime=runtime,
-                runtime_port=port,
-            ),
-            timeout=0.3,
+        return current_local_realtime_ingress(
+            identity=identity,
+            runtime=runtime,
+            runtime_port=port,
         )
-    except (TimeoutError, OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None

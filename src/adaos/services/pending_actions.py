@@ -955,6 +955,17 @@ def _respond_in_doc(
 
 
 def _finish_response(ctx, action, snapshot, response, duplicate):
+    if (not duplicate and action.get("kind") == "development_ticket.publication_permission.review"
+            and action.get("status") == "responded" and response and (response.get("responder") or {}).get("verified") is True):
+        from adaos.services.notifications.message_updates import permission_response_committed
+
+        try:
+            permission_response_committed(ctx, action_id=action["id"], principal=response["responder"].get("actor"),
+                                          domain=action.get("domain_ref") or {}, choice=response.get("response_action_id"))
+        except Exception:
+            # The verified choice is already stored. Its consumer and the periodic
+            # delivery reconciler must keep running if a messenger is unavailable.
+            _log.warning("Could not queue the Trial decision acknowledgement id=%s", action.get("id"), exc_info=True)
     for topic, payload in _event_sequence_for_response(action, snapshot, response=response, duplicate=duplicate):
         _emit(ctx, topic, payload)
     if not duplicate:

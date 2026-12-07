@@ -25,6 +25,7 @@ from adaos.sdk.status import current_update_status
 
 __all__ = [
     "get_operational_snapshot",
+    "get_runtime_status",
     "get_runtime_controls",
     "request_core_update",
     "rename_current_node",
@@ -74,12 +75,58 @@ _DEVELOPMENT_DELIVERY_CACHE: tuple[float, int, dict[str, Any]] | None = None
 _DEVELOPMENT_DELIVERY_CACHE_LOCK = threading.Lock()
 
 
+def _runtime_owner_status(target_node_id: str | None = None) -> dict[str, Any]:
+    from urllib.parse import urlencode
+
+    params: dict[str, str] = {}
+    if target_node_id:
+        params["target_node_id"] = target_node_id
+    return _get_local_admin(
+        "/api/node/runtime-status" + ("?" + urlencode(params) if params else ""),
+        timeout_seconds=3.5 if target_node_id else 2.0,
+    )
+
+
+def get_runtime_status(target_node_id: str | None = None) -> dict[str, Any]:
+    """Read the serving Core's bounded node-specific runtime observation.
+
+    A Trial can import newer Python sources than its serving owner. Missing
+    owner evidence stays unavailable instead of using the Trial's version.
+    """
+    access.require("workspace.read")
+    from adaos.domain.node_identity import node_identities_match
+    from adaos.services.agent_context import get_ctx, use_ctx
+
+    active_ctx = get_ctx()
+    authority_ctx = getattr(active_ctx, "authority_context", None)
+    try:
+        with use_ctx(authority_ctx or active_ctx):
+            result = _runtime_owner_status(target_node_id)
+        if result.get("ok") is not True or result.get("schema") != "adaos.node.runtime_status.v1":
+            raise ValueError("runtime_owner_status_invalid")
+        if target_node_id and not node_identities_match(target_node_id, result.get("node_id")):
+            raise ValueError("runtime_owner_status_target_mismatch")
+        return result
+    except (OSError, RuntimeError, ValueError):
+        return {"ok": False, "node_id": target_node_id, "available": False, "freshness": "unavailable",
+                "reason": "runtime_owner_status_unavailable"}
+
+
 def _runtime_release_metadata() -> dict[str, Any]:
     # A Trial/skill worker can import a newer checkout than the serving Core.
     # Neither its pyproject nor its inherited slot environment names that owner.
     try:
-        observation = _get_local_admin('/api/node/source-policy', timeout_seconds=2.0)
-        active = observation.get('active') or {}
+        import requests
+
+        try:
+            observation = _runtime_owner_status()
+            active = observation if observation.get("available") is True and observation.get("freshness") == "current" else {}
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            # Rolling compatibility with a Core that predates runtime-status.
+            observation = _get_local_admin('/api/node/source-policy', timeout_seconds=2.0)
+            active = observation.get('active') or {}
         if observation.get('ok') is not True or not active.get('version'):
             raise ValueError('runtime_owner_identity_unavailable')
     except (OSError, RuntimeError, ValueError):

@@ -89,6 +89,32 @@ def test_http_scheduler_uses_idle_lane_even_for_colliding_keys():
     assert scheduler.pending == {}
 
 
+def test_root_proxy_short_control_has_reserved_lanes_under_tool_pressure():
+    import json
+
+    scheduler = _route_tunnel_runtime._RouteHttpLaneScheduler(4, browser_control_workers=2)
+    for index in range(40):
+        assert scheduler.acquire(f"tool-{index}") in range(4)
+    assert scheduler.loads[:4] == [10] * 4
+    status = scheduler.acquire("runtime-status", browser_control=True)
+    admission = scheduler.acquire("browser-authorize", browser_control=True)
+    assert {status, admission} == {4, 5}
+    # A queued fragment for an existing key cannot change its ordering lane.
+    assert scheduler.acquire("runtime-status") == status
+    for path in ("/api/node/runtime-status", "/api/node/status", "/api/browser/session/authorize", "/healthz"):
+        assert _route_tunnel_runtime._short_browser_http_frame(
+            json.dumps({"t": "http", "method": "GET", "path": path}).encode()
+        )
+    for envelope in (
+        {"t": "http", "method": "POST", "path": "/api/node/runtime-status"},
+        {"t": "http", "method": "GET", "path": "/api/tools/call"},
+        {"t": "http", "method": "GET", "path": "/api/node/status", "body_b64": "body"},
+        {"t": "http_req_chunk", "path": "/api/node/status"},
+    ):
+        assert not _route_tunnel_runtime._short_browser_http_frame(json.dumps(envelope).encode())
+    assert not _route_tunnel_runtime._short_browser_http_frame(b"x" * 20000)
+
+
 def test_loop_hang_watchdog_uses_single_explicit_opt_in(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_LOOP_HANG_WATCHDOG", "1")
     monkeypatch.delenv("ADAOS_LOOP_HANG_WATCHDOG_UNSAFE", raising=False)
@@ -953,6 +979,7 @@ def test_hub_route_local_http_timeout_allows_tools_call_to_finish() -> None:
         {"X-AdaOS-Timeout-Ms": "180000"},
     ) == (1.5, 185.0)
     assert _hub_route_proxy._hub_route_local_http_timeout("/api/ping") == (0.5, 1.2)
+    assert _hub_route_proxy._hub_route_local_http_timeout("/api/node/runtime-status") == (0.5, 4.5)
 
 
 def test_navigation_admission_budget_preserves_at_most_once_mutation():
@@ -1059,6 +1086,7 @@ def test_hub_route_parse_resend_delays_filters_and_clamps_values() -> None:
 
 def test_hub_route_should_resend_http_resp_only_for_critical_control_paths() -> None:
     assert _hub_route_proxy._hub_route_should_resend_http_resp("/api/node/status") is True
+    assert _hub_route_proxy._hub_route_should_resend_http_resp("/api/node/runtime-status") is True
     assert _hub_route_proxy._hub_route_should_resend_http_resp("/api/node/ui/diagnostics") is True
     assert (
         _hub_route_proxy._hub_route_should_resend_http_resp(

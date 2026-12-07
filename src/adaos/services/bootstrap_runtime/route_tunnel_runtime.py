@@ -102,6 +102,25 @@ def _route_http_lane_index(key: str, workers: int) -> int:
     return int.from_bytes(digest, "big") % worker_total
 
 
+def _short_browser_http_frame(raw: bytes) -> bool:
+    """Classify only small, known read/control envelopes; never grant access."""
+    if not raw or len(raw) > 16 * 1024:
+        return False
+    try:
+        data = _json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(data, dict) or data.get("t") != "http":
+        return False
+    if str(data.get("method") or "GET").upper() not in {"GET", "HEAD"} or data.get("body_b64"):
+        return False
+    path = str(data.get("path") or "").split("?", 1)[0].rstrip("/")
+    return path in {
+        "/api/ping", "/healthz", "/api/node/status", "/api/node/runtime-status",
+        "/api/browser/session/authorize", "/api/node/yjs/authority-attachment",
+    }
+
+
 class _RouteHttpLaneScheduler:
     """Use idle lanes without reordering frames of an in-flight request.
 
@@ -112,17 +131,21 @@ class _RouteHttpLaneScheduler:
     Called only from the route event loop.
     """
 
-    def __init__(self, workers: int) -> None:
-        self.loads = [0] * max(1, workers)
+    def __init__(self, workers: int, *, browser_control_workers: int = 0) -> None:
+        self.general_workers = max(1, workers)
+        self.loads = [0] * (self.general_workers + max(0, browser_control_workers))
         self.pending: dict[str, tuple[int, int]] = {}
 
-    def acquire(self, key: str) -> int:
+    def acquire(self, key: str, *, browser_control: bool = False) -> int:
         current = self.pending.get(key)
         if current is None:
-            start = _route_http_lane_index(key, len(self.loads))
+            eligible = range(self.general_workers)
+            if browser_control and len(self.loads) > self.general_workers:
+                eligible = range(self.general_workers, len(self.loads))
+            start = _route_http_lane_index(key, len(eligible))
             lane = min(
-                range(len(self.loads)),
-                key=lambda index: (self.loads[index], (index - start) % len(self.loads)),
+                eligible,
+                key=lambda index: (self.loads[index], (index - eligible.start - start) % len(eligible)),
             )
             count = 0
         else:
@@ -282,11 +305,15 @@ class NatsRouteTunnelRuntime:
             except Exception:
                 route_http_worker_count = 4
             route_http_worker_count = max(1, min(route_http_worker_count, 16))
+            # Ordinary HTTP tools can occupy every general lane for their
+            # full execution deadline. Reserve control workers for attachment
+            # probes/authorization and compact node status, not for tools.
+            route_browser_http_worker_count = 2
             previous_http_executor = self._http_executor
             if previous_http_executor is not None:
                 previous_http_executor.shutdown(wait=False, cancel_futures=True)
             route_http_executor = ThreadPoolExecutor(
-                max_workers=route_http_worker_count,
+                max_workers=route_http_worker_count + route_browser_http_worker_count,
                 thread_name_prefix="adaos-route-http",
             )
             self._http_executor = route_http_executor
@@ -5134,10 +5161,16 @@ class NatsRouteTunnelRuntime:
                 asyncio.Queue(maxsize=route_http_lane_queue_max)
                 for _index in range(route_http_worker_count)
             ]
-            route_http_scheduler = _RouteHttpLaneScheduler(route_http_worker_count)
+            route_http_queues.extend(
+                asyncio.Queue(maxsize=32) for _ in range(route_browser_http_worker_count)
+            )
+            route_http_scheduler = _RouteHttpLaneScheduler(
+                route_http_worker_count, browser_control_workers=route_browser_http_worker_count,
+            )
             route_diag_state["dispatch_queue_max"] = int(route_handler_queue_max)
             route_diag_state["dispatch_control_queue_max"] = int(route_handler_queue_max)
-            route_diag_state["dispatch_http_worker_count"] = int(route_http_worker_count)
+            route_diag_state["dispatch_http_worker_count"] = len(route_http_queues)
+            route_diag_state["dispatch_browser_http_worker_count"] = route_browser_http_worker_count
             route_diag_state["dispatch_http_lane_queue_max"] = int(route_http_lane_queue_max)
 
             def _route_key_from_subject(subject: str) -> str:
@@ -5160,6 +5193,9 @@ class NatsRouteTunnelRuntime:
                 control_size, http_size, total_size = _route_dispatch_queue_sizes()
                 route_diag_state["dispatch_control_queue_size"] = control_size
                 route_diag_state["dispatch_http_queue_size"] = http_size
+                route_diag_state["dispatch_browser_http_queue_size"] = sum(
+                    queue.qsize() for queue in route_http_queues[route_http_worker_count:]
+                )
                 route_diag_state["dispatch_queue_size"] = total_size
 
             async def _route_handler_worker(
@@ -5228,7 +5264,7 @@ class NatsRouteTunnelRuntime:
                 key0 = _route_key_from_subject(subject)
                 is_http = bool(key0 and ("--http--" in key0 or "--media--" in key0))
                 if is_http:
-                    lane_index = route_http_scheduler.acquire(key0)
+                    lane_index = route_http_scheduler.acquire(key0, browser_control=_short_browser_http_frame(raw))
                     target_queue = route_http_queues[lane_index]
                     lane = f"http_{lane_index}"
                 else:

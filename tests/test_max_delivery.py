@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import json
+import threading
 from types import SimpleNamespace
 import pytest
 from adaos.services import max_delivery, conversation_store
@@ -51,6 +52,47 @@ def test_queue_survives_restart_and_rejects_destination_drift():
         max_delivery.queue(operation_key='max:test:queue', target={**target(), 'chat_id': '99'}, messages=[{'type': 'text', 'text': 'Ответ'}])
     with pytest.raises(PermissionError):
         max_delivery.queue(operation_key='wrong-hub', target={**target(), 'hub_id': 'other'}, messages=[{'type': 'text', 'text': 'Ответ'}])
+
+
+def test_outbound_edit_wakes_while_inbound_mailbox_is_still_waiting(monkeypatch):
+    from adaos.services import conversation_delivery
+
+    polling, outbound_idle, release, sent = (threading.Event() for _ in range(4))
+    (get_ctx().paths.state_dir() / 'max-channel.json').write_text('{"enabled":true}', encoding='utf8')
+    requests = []
+    class Root:
+        def request(self, method, path, **kwargs):
+            if path.endswith('/input/poll'):
+                polling.set()
+                release.wait(10)
+                return {'events': []}
+            assert path.endswith('/send')
+            requests.append(kwargs['json'])
+            sent.set()
+            return {'ok': True, 'accepted': True}
+
+    # Keep the outbound lane asleep past our assertion deadline unless the
+    # durable queue commit wakes it, including a commit just before the wait.
+    wait = conversation_delivery.wait_for_delivery_change
+    def wait_for_queue(generation, timeout, stopped):
+        outbound_idle.set()
+        wait(generation, 10, stopped)
+
+    monkeypatch.setattr(max_delivery, 'root_client', Root)
+    monkeypatch.setattr(conversation_delivery, 'wait_for_delivery_change', wait_for_queue)
+    worker = max_delivery.MaxWorker(LocalEventBus())
+    worker.start()
+    try:
+        assert polling.wait(5) and outbound_idle.wait(5)
+        max_delivery.queue(operation_key='max:edit:slow-inbound', target=target(),
+                           messages=[{'type': 'text', 'text': 'Принято в работу.'}],
+                           options={'edit_message_id': 'mid.original'})
+        assert sent.wait(5)
+        assert requests[0]['options'] == {'edit_message_id': 'mid.original'}
+        assert not release.is_set()
+    finally:
+        release.set()
+        worker.stop()
 
 
 def test_projection_chunks_text_and_retains_action_authority():

@@ -34,6 +34,7 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 from adaos.services.webrtc.yjs_adapter import DataChannelYjsAdapter
+from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control, run_runtime_interactive
 from adaos.services.media_library import (
     ROOT_MEDIA_RELAY_MAX_UPLOAD_BYTES,
     guess_media_type,
@@ -342,9 +343,12 @@ def _register_event_channel_subscriptions(
     peer: "HubPeer",
     loop: asyncio.AbstractEventLoop,
     raw_topics: Any,
+    *,
+    topics_admitted: bool = False,
 ) -> set[str]:
     from adaos.services.desktop_access import filter_desktop_topics
-    raw_topics = filter_desktop_topics(getattr(peer, "_desktop_principal", None), raw_topics)
+    if not topics_admitted:
+        raw_topics = filter_desktop_topics(getattr(peer, "_desktop_principal", None), raw_topics)
     topics = _normalize_event_channel_topics(raw_topics)
     aliases = _webio_stream_node_aliases(raw_topics)
     if not topics:
@@ -1166,41 +1170,70 @@ class HubPeer:
             self._close_data_channel(previous_channel)
         state = {"webspace_id": self.webspace_id}
         self._emit_state_event(reason="events_channel:open")
+        subscription_queue: list[tuple[str, Any]] = []
+        subscription_worker: asyncio.Task | None = None
+
+        async def _drain_subscriptions() -> None:
+            from adaos.services.desktop_access import filter_desktop_topics
+
+            loop = asyncio.get_running_loop()
+            while subscription_queue and self._events_channel is channel and not self._closed:
+                action, raw_topics = subscription_queue.pop(0)
+                if action == "unsubscribe":
+                    _unregister_event_channel_subscription_topics(self, raw_topics)
+                    continue
+                try:
+                    admitted = await run_runtime_browser_control(
+                        filter_desktop_topics, getattr(self, "_desktop_principal", None), raw_topics,
+                    )
+                except BrowserControlBusy:
+                    _log.info("WebRTC subscription control busy device=%s", self.device_id)
+                    self._close_data_channel(channel)
+                    return
+                except Exception:
+                    _log.warning("WebRTC subscription admission unavailable device=%s", self.device_id, exc_info=True)
+                    self._close_data_channel(channel)
+                    return
+                if self._events_channel is not channel or self._closed:
+                    return
+                added = _register_event_channel_subscriptions(self, loop, admitted, topics_admitted=True)
+                if not added:
+                    continue
+                _request_webio_stream_snapshots(added, transport="webrtc_data:events")
+                _request_webio_yjs_projection_snapshots(added, transport="webrtc_data:events", connection_id=str(id(self)))
+                # Retained node diagnostics are not part of DataChannel
+                # admission. A slow initial subscription must not stall DCEP,
+                # commands, ICE, or the first Yjs messages on the same peer.
+                initial = await asyncio.to_thread(_iter_initial_event_channel_messages, added)
+                for item in initial:
+                    if self._events_channel is not channel or self._closed:
+                        return
+                    await self._send_event_channel_message(item)
 
         async def _send(msg: dict[str, Any]) -> None:
             await self._send_event_channel_message(msg)
 
         @channel.on("message")
         def on_message(data: str | bytes) -> None:
+            nonlocal subscription_worker
             self._touch()
             text = data if isinstance(data, str) else data.decode("utf-8", errors="replace")
             try:
                 msg = json.loads(text)
             except Exception:
                 return
-            if msg.get("type") == "subscribe":
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    loop = None
-                if loop is None:
+            if msg.get("type") in {"subscribe", "unsubscribe"}:
+                work = (msg["type"], msg.get("topics"))
+                if subscription_queue and subscription_queue[-1] == work:
                     return
-                added = _register_event_channel_subscriptions(self, loop, msg.get("topics"))
-                if added:
-                    async def _send_initial() -> None:
-                        for item in _iter_initial_event_channel_messages(added):
-                            await self._send_event_channel_message(item)
-
-                    asyncio.ensure_future(_send_initial())
-                    _request_webio_stream_snapshots(added, transport="webrtc_data:events")
-                    _request_webio_yjs_projection_snapshots(
-                        added,
-                        transport="webrtc_data:events",
-                        connection_id=str(id(self)),
-                    )
-                return
-            if msg.get("type") == "unsubscribe":
-                _unregister_event_channel_subscription_topics(self, msg.get("topics"))
+                if len(subscription_queue) >= 16:
+                    self._close_data_channel(channel)
+                    return
+                subscription_queue.append(work)
+                if subscription_worker is None or subscription_worker.done():
+                    subscription_worker = asyncio.create_task(_drain_subscriptions())
+                    self._command_tasks.add(subscription_worker)
+                    subscription_worker.add_done_callback(self._command_tasks.discard)
                 return
             ch = msg.get("ch")
             t = msg.get("t")
@@ -1236,6 +1269,13 @@ class HubPeer:
 
         @channel.on("close")
         def on_close() -> None:  # type: ignore[no-untyped-def]
+            subscription_queue.clear()
+            try:
+                closing_task = asyncio.current_task()
+            except RuntimeError:
+                closing_task = None
+            if subscription_worker is not None and subscription_worker is not closing_task:
+                subscription_worker.cancel()
             if self._events_channel is not channel:
                 return
             self._touch()
@@ -1289,7 +1329,7 @@ class HubPeer:
         async def attach():
             nonlocal pending_active
             try:
-                await asyncio.to_thread(DesktopAccessService().require_attachment, principal, target)
+                await run_runtime_browser_control(lambda: DesktopAccessService().require_attachment(principal, target))
                 if self._closed or str(getattr(channel, "readyState", "")) == "closed":
                     return
                 if len(self._desktop_channels) >= 8 or label in self._desktop_channels:
@@ -1321,6 +1361,11 @@ class HubPeer:
                 def on_close():
                     release()
                     self._cancel_task(task, label=f"desktop-channel:{label}")
+            except BrowserControlBusy:
+                pending_active = False
+                pending.clear()
+                _log.info("WebRTC Yjs attachment control busy device=%s webspace=%s", self.device_id, target)
+                self._close_data_channel(channel)
             except (PermissionError, ValueError, RuntimeError):
                 pending_active = False
                 pending.clear()
@@ -1949,7 +1994,7 @@ async def handle_rtc_offer(
     from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
     if desktop_principal is None and isinstance(verified_owner, SubjectRef):
         desktop_principal = DesktopPrincipal(verified_owner)
-    await asyncio.to_thread(DesktopAccessService().require, desktop_principal, webspace_id)
+    await run_runtime_browser_control(lambda: DesktopAccessService().require(desktop_principal, webspace_id))
     incoming_generation = _clean_generation_id(generation_id)
     mode = _clean_negotiation_mode(negotiation_mode)
     peer_key = str(peer_id or device_id or "unknown").strip()[:160] or "unknown"
@@ -2028,7 +2073,7 @@ async def handle_rtc_offer(
     from adaos.services.webrtc.ice import native_configuration
     managed_ice = await native_configuration(peer_key, incoming_generation or "")
     peer_options = {"ice_configuration": managed_ice} if managed_ice is not None else {}
-    peer = await asyncio.to_thread(
+    peer = await run_runtime_interactive(
         HubPeer,
         device_id,
         webspace_id,

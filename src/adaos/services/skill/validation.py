@@ -760,7 +760,7 @@ def validate_data_route_contract(manifest: Dict[str, Any]) -> List[Issue]:
         if not budget:
             issues.append(Issue("warning", "data_routes.budget_missing", "browser data route must declare a bounded budget", f"{where}.budget"))
 
-        if kind in {"yjs", "stream", *tool_routes} and not budget.get("max_payload_bytes"):
+        if kind in {"yjs", "stream", "api", *tool_routes} and not budget.get("max_payload_bytes"):
             issues.append(Issue("warning", "data_routes.payload_budget_missing", f"{kind} route must declare budget.max_payload_bytes", f"{where}.budget.max_payload_bytes"))
         if kind == "stream" and not route.get("receiver"):
             issues.append(Issue("error", "data_routes.receiver_missing", "stream route must reference an exact receiver", f"{where}.receiver"))
@@ -770,6 +770,13 @@ def validate_data_route_contract(manifest: Dict[str, Any]) -> List[Issue]:
                 issues.append(Issue("error", "data_routes.projection_missing", "Yjs route must reference an exact projection_slot", f"{where}.projection_slot"))
             elif slot not in projections:
                 issues.append(Issue("error", "data_routes.projection_unknown", f"projection_slot '{slot}' is not declared in data_projections", f"{where}.projection_slot"))
+
+        if kind == "api":
+            owner = str(route.get("owner") or "").strip()
+            if not (owner == "core" or owner.startswith("core:")) or not str(route.get("path") or "").startswith("/api/"):
+                issues.append(Issue("error", "data_routes.core_api_required", "api route must declare a Core-owned read endpoint", where))
+            if not read_policy or read_policy.get("mode") == "live":
+                issues.append(Issue("error", "data_routes.api_read_policy_required", "api route must declare a bounded request read policy", f"{where}.read_policy"))
 
         if kind in tool_routes:
             tool_name = str(route.get("tool") or "").strip()

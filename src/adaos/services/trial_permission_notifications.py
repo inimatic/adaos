@@ -78,34 +78,41 @@ def notice_is_current(record: Mapping[str, Any], ctx: Any) -> bool:
 
 
 def message_outcome(record: Mapping[str, Any], ctx: Any) -> tuple[str, str | None] | None:
-    """Resolve the exact published Trial decision without replaying its consumer."""
+    """Distinguish a recorded owner response from its applied permission decision."""
     from adaos.services.development_tickets import DevelopmentTicketService, PUBLICATION_PERMISSION_PENDING_ACTION_KIND
     from adaos.services.pending_actions import list_pending_actions
+    from adaos.services.personalization_runtime import current_subnet_id
 
     authority = notice_authority(record)
-    if not authority or record["principal_ref"] != owner_ref(ctx):
+    if (not authority or record["principal_ref"] != owner_ref(ctx)
+        or record.get("subnet_ref") != "subnet:" + current_subnet_id(ctx)
+        or record.get("source_id") != authority.get("action_id")
+        or record["producer_binding"].get("principal_ref") != record["principal_ref"]):
         return None
     ticket = DevelopmentTicketService().get_ticket(authority["ticket_id"])
-    if not ticket:
+    if not ticket or ticket.get("ticket_id") != authority["ticket_id"]:
         return None
     meta = ticket.get("metadata") or {}
     action_id = authority["action_id"]
     decision = meta.get("publication_permission_decision") or {}
-    if (
-        decision.get("approval_id") == f"pending-action:{action_id}"
-        and decision.get("actor") == record["principal_ref"]
-        and type(decision.get("approved")) is bool
-        and all(decision.get(key) == authority.get(key) for key in ("task_id", "package_digest"))
-    ):
-        return "responded", "approve" if decision["approved"] else "refuse"
+    def applied(entry):
+        return (entry.get("actor") == record["principal_ref"] and type(entry.get("approved")) is bool
+                and all(entry.get(key) == authority[key] for key in ("task_id", "package_digest")))
 
-    # PA may have committed the answer just before the ticket consumer stopped.
-    # Read that exact card without starting its business operation again.
+    if decision.get("approval_id") == f"pending-action:{action_id}" and applied(decision):
+        return "responded", "approve" if decision["approved"] else "refuse"
+    # A later package may reuse this ticket and replace its current decision.
+    for event in reversed(ticket.get("history") or []):
+        if (event.get("kind") == "publication_permission_decided" and event.get("pending_action_id") == action_id
+            and applied(event)):
+            return "responded", "approve" if event["approved"] else "refuse"
+
+    # The PA journals the answer before the ticket consumer applies it.
     webspace = authority.get("webspace_id") or meta.get("webspace_id")
     if not webspace:
         return None
     action = list_pending_actions(webspace_id=webspace)["by_id"].get(action_id)
-    if not action or action.get("kind") != PUBLICATION_PERMISSION_PENDING_ACTION_KIND:
+    if not action or action.get("id") != action_id or action.get("kind") != PUBLICATION_PERMISSION_PENDING_ACTION_KIND:
         return None
     domain = action.get("domain_ref") or {}
     if any(domain.get(key) != authority.get(key) for key in ("ticket_id", "task_id", "package_digest")):
@@ -121,7 +128,7 @@ def message_outcome(record: Mapping[str, Any], ctx: Any) -> tuple[str, str | Non
     choice = response.get("response_action_id")
     if (status == "responded" and responder.get("verified") is True
         and responder.get("actor") == record["principal_ref"] and choice in _CHOICES.values()):
-        return status, choice
+        return "processing", choice
     return None
 
 
@@ -222,6 +229,7 @@ def trusted_callback(transport: str, source: str) -> bool:
 def _authorized_button(ctx: Any, token: str, metadata: Mapping[str, Any]) -> tuple[dict[str, Any], str, str]:
     from adaos.services import durable_delivery
     from adaos.services.notifications.delivery import _row_record
+    from adaos.services.notifications.message_updates import _delivered_copy
     from adaos.services.notifications.policy import effective_choice
 
     if not _CALLBACK.fullmatch(token):
@@ -251,6 +259,13 @@ def _authorized_button(ctx: Any, token: str, metadata: Mapping[str, Any]) -> tup
             or json.loads(endpoint["capabilities_json"]).get("source_audience") != "personal"
         ):
             raise PermissionError("Trial decision destination is no longer active")
+        # A provider can deliver a real click before its outbound receipt reaches Core.
+        # Once the original keyboard is receipted, reject buttons forwarded to a different message.
+        clicked_id = metadata.get(f"{metadata.get('io_type')}_source_message_id")
+        if clicked_id is not None and item["status"] == "delivered":
+            proven_copy = _delivered_copy(con, intent_id)
+            if proven_copy and str(clicked_id) not in proven_copy[2]:
+                raise PermissionError("Trial decision belongs to another messenger message")
         preferences = service.preferences.read(record["principal_ref"], record["subnet_ref"], connection=con)
     envelope = durable_delivery.get_envelope(intent_id)
     route = durable_delivery.get_reply_route(endpoint["route_id"])

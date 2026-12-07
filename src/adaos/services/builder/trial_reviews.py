@@ -91,3 +91,82 @@ def current_review(state_dir: Path, notice: Mapping, source: Mapping) -> dict[st
         return None
     return {**source, "notice_id": notice["notice_id"], "title": notice["title"],
             "application_id": app_id, "expires_at": expires}
+
+
+def review_outcome(state_dir: Path, notice: Mapping, source: Mapping, *, subnet_id: str) -> dict | None:
+    """Resolve the recorded decision and any currently reachable Stable for this exact review."""
+    from adaos.sdk import navigation
+    from adaos.services.component_updates import _notice_id
+
+    ref = source.get("candidate_ref") or {}
+    target = source.get("target") or {}
+    candidate = notice.get("candidate") or {}
+    component = notice.get("component") or {}
+    app_id = (notice.get("runtime_selection") or {}).get("application_id")
+    cid = ref.get("candidate_id")
+    scenario = target.get("scenario_id")
+    if (not cid or not app_id or not scenario or not target.get("zone") or not target.get("webspace_id") or not source.get("version")
+            or not subnet_id or target.get("subnet_id") != subnet_id
+            or notice.get("source_kind") != "builder_local_trial"
+            or notice.get("notice_id") != _notice_id("scenario", scenario, cid)
+            or (component.get("type"), component.get("id"), notice.get("webspace_id")) != ("scenario", scenario, target["webspace_id"])
+            or candidate.get("id") != cid or not ref.get("package_digest") or not ref.get("release_digest")
+            or candidate.get("digest") != ref["package_digest"] or candidate.get("release_digest") != ref["release_digest"]):
+        return None
+
+    verdict = source.get("verdict")
+    status = notice.get("review_state")
+    if verdict in {"revise", "changes_requested"} or status == "changes_requested":
+        outcome = "changes_requested"
+    elif verdict in {"rollback", "rolled_back"} or status == "rolled_back":
+        outcome = "rolled_back"
+    elif status in {"publication_failed", "publication_unknown"}:
+        outcome = status
+    elif verdict == "accept_result" or status in {"accepted", "reviewed"}:
+        outcome = "reviewed"
+    elif status == "publishing" or verdict in {"accept", "accepted", "publishing"}:
+        outcome = "publishing"
+    elif notice.get("status") in {"superseded", "withdrawn"}:
+        outcome = "superseded"
+    else:
+        return None
+    store = ApplicationStore(state_dir)
+    try:
+        app = store.get_application(app_id)
+    except FileNotFoundError:
+        return None
+    if app.publisher_ref != "subnet:" + subnet_id:
+        return None
+    try:
+        release = store.get_verified_release_projection(app_id, ref["release_digest"])
+    except FileNotFoundError:
+        # The owner's signed-in review can outlive the locally retained release.
+        receipt = source.get("review_receipt") or {}
+        intent = source.get("review_intent") or {}
+        if (
+            receipt.get("status") != "reviewed" or receipt.get("ok") is not True
+            or receipt.get("candidate_id") != cid or receipt.get("candidate_digest") != ref["package_digest"]
+            or intent.get("candidate_id") != cid or intent.get("candidate_digest") != ref["package_digest"]
+            or intent.get("notice_id") != notice["notice_id"] or intent.get("webspace_id") != target["webspace_id"]
+        ):
+            return None
+        release = None
+    if release and release["accepted_candidate_id"] != cid:
+        return None
+    result = {"state": outcome, "notice_id": notice["notice_id"], "application_id": app_id,
+              "candidate_ref": {key: ref[key] for key in ("candidate_id", "package_digest", "release_digest")},
+              "target": {key: target[key] for key in ("zone", "subnet_id", "webspace_id", "scenario_id")},
+              "version": source["version"], "title": notice["title"]}
+    if release and outcome in {"reviewed", "publishing", "publication_failed", "publication_unknown"}:
+        try:
+            selected = store.get_runtime_selection(target["webspace_id"], app_id)
+            installed = store.get_installation(app_id)
+        except FileNotFoundError:
+            return result
+        if (selected.source == "stable_installation" and installed.status == "active"
+                and selected.release_digest == installed.installed_release_digest == ref["release_digest"]
+                and release["version"] == source["version"]):
+            result["state"] = "stable"
+            result["stable_destination"] = navigation.webspace_destination(zone=target["zone"], subnet_id=subnet_id,
+                webspace_id=target["webspace_id"], expected_scenario_id=scenario, space_kind="workspace")
+    return result
