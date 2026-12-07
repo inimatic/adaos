@@ -1,0 +1,99 @@
+from copy import deepcopy
+from dataclasses import replace
+import time
+
+import pytest
+
+from adaos.services import conversation_delivery, durable_delivery, max_delivery, pending_actions
+from adaos.services.development_tickets import DevelopmentTicketService
+from adaos.services.trial_permission_actions import owner_ref
+from adaos.services.trial_permission_notifications import (
+    _authorized_button, message_outcome, messenger_buttons, publish_notice, respond_from_messenger,
+)
+from test_notification_delivery import configure
+from test_notification_runtime import notification_runtime
+from test_pending_actions import pending_action_docs
+from test_trial_permission_delivery import trial_request
+from test_trial_review_message_updates import confirmed
+
+
+@pytest.mark.parametrize("choice", ["approve", "refuse"])
+def test_durable_response_and_permission_effect_have_distinct_states(
+    choice, trial_request, notification_runtime, monkeypatch,
+):
+    ctx, ticket, action = trial_request
+    service, binding, _, clock = notification_runtime
+    clock[0] = time.time()
+    principal = owner_ref(ctx)
+    configure(service, replace(binding, principal_ref=principal))
+    notice = publish_notice(ctx, ticket, action, locale="ru")
+    record = service.get(principal, notice["notification_id"])
+    assert message_outcome(record, ctx) is None
+    responder = {"type": "transport", "transport": "telegram", "actor": principal, "verified": True}
+    pending_actions.respond_pending_action(action["id"], choice, ctx=ctx, webspace_id=action["webspace_id"],
+        responder=responder, idempotency_key="owner-permission-choice")
+    assert message_outcome(record, ctx) == ("processing", choice)
+    request = record["producer_binding"]["authority"]
+
+    def assert_scoped():
+        changed = deepcopy(record)
+        changed["producer_binding"]["authority"]["task_id"] = "other-task"
+        assert message_outcome(changed, ctx) is None
+        assert message_outcome({**record, "subnet_ref": "subnet:other"}, ctx) is None
+
+    assert_scoped()
+    result = DevelopmentTicketService().handle_publication_permission_response(
+        ticket_id=ticket["ticket_id"], object_type="scenario", object_id="infra_ops", response_action_id=choice,
+        task_id=request["task_id"], package_digest=request["package_digest"], pending_action_id=action["id"],
+        responder=responder, resume=False,
+    )
+    assert result["ok"] and result["recovery"] is None
+    assert message_outcome(record, ctx) == ("responded", choice)
+    assert_scoped()
+    later = deepcopy(result["ticket"])
+    later["metadata"]["publication_permission_decision"]["package_digest"] = "later-package"
+    monkeypatch.setattr(DevelopmentTicketService, "get_ticket", lambda self, key: later)
+    assert message_outcome(record, ctx) == ("responded", choice)
+    event = next(e for e in later["history"] if e["kind"] == "publication_permission_decided")
+    event["actor"] = "user:other"
+    assert message_outcome(record, ctx) == ("processing", choice)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("channel", "source", "message_id"), [
+    ("max", "max.root.mailbox", "mid.approval"), ("telegram", "io.nats", "793"),
+])
+async def test_callback_matches_the_receipted_original_keyboard(
+    channel, source, message_id, trial_request, notification_runtime, monkeypatch,
+):
+    ctx, ticket, action = trial_request
+    service, binding, _, clock = notification_runtime
+    clock[0] = time.time()
+    configure(service, replace(binding, principal_ref=owner_ref(ctx)))
+
+    class Root:
+        def request(self, method, path, **kwargs):
+            if path.endswith("/capabilities"):
+                return {"schema": "adaos.notifications.relay_capabilities.v1", "guard_version": 1,
+                        "online_source_check": True, "personal_destinations_only": True, "authority_routing_version": 1,
+                        "trial_permission_buttons": True}
+            return {"accepted": True, "guard_version": 1}
+
+    monkeypatch.setattr(max_delivery, "root_client", Root)
+    publish_notice(ctx, ticket, action, locale="ru")
+    assert conversation_delivery.dispatch_once(transport=channel)
+    with service.store.connect(read_only=True) as con:
+        (intent_id,) = con.execute("SELECT intent_id FROM conversation_output_intents WHERE route_id=?",
+                                   ("route:" + channel,)).fetchone()
+    token = messenger_buttons(durable_delivery.get_envelope(intent_id))[0]["token"]
+    metadata = {"io_type": channel, "hub_id": "A", "bot_id": "test", "idempotency_key": "owner-click",
+                "chat_id": "202" if channel == "max" else "101", "user_id": "alice" if channel == "max" else "101",
+                "binding_id": "binding:max", f"{channel}_source_message_id": message_id}
+    # A click can win the race with a genuine receipt. Inspecting it never chooses for the owner.
+    assert _authorized_button(ctx, token, metadata)[1] == "approve"
+    confirmed(service, intent_id, channel, [message_id])
+    with pytest.raises(PermissionError, match="another messenger message"):
+        await respond_from_messenger(ctx, token, {**metadata, f"{channel}_source_message_id": "828"}, source=source)
+    assert pending_actions.list_pending_actions(webspace_id=action["webspace_id"])["by_id"][action["id"]]["status"] == "pending"
+    result = await respond_from_messenger(ctx, token, metadata, source=source)
+    assert result["response"]["response_action_id"] == "approve"
