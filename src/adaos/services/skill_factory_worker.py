@@ -166,7 +166,14 @@ def _preserved_candidate_prompt(
         continuation.get("blocking_feedback_message") or ""
     ).strip()
     if prior_feedback:
-        prompt += "\nPrevious blocking report (context only):\n\n" + prior_feedback
+        prompt += "\nPrevious blocking report (context only):\n" + json.dumps(
+            {"prior_report": prior_feedback}, ensure_ascii=False
+        ) + "\n"
+    prompt += (
+        "\nResume the source task under its current repair instruction and the present SDK contracts. "
+        "Check the reported gap in the retained source. Keep working behavior, implement the admitted "
+        "correction and run its focused check. Base the result on this attempt's observations.\n"
+    )
     return prompt
 
 
@@ -3847,6 +3854,8 @@ def _bounded_repair_brief_prompt(value: str) -> str:
         return raw[:12_000]
     if not isinstance(parsed, Mapping):
         return raw[:12_000]
+    if parsed.get("schema") == "adaos.dev_ticket.autonomous_repair_package_brief.v1":
+        return _implementation_brief_prompt(raw)
 
     projected: dict[str, Any] = {
         key: copy.deepcopy(parsed.get(key))
@@ -3903,6 +3912,11 @@ def _bounded_repair_brief_prompt(value: str) -> str:
     return json.dumps(projected, ensure_ascii=False, indent=2, sort_keys=True)
 
 
+def _package_issue_checks(package: Mapping[str, Any]) -> set[str]:
+    return {check for issue in package.get("issues") or () if isinstance(issue, Mapping)
+            for check in issue.get("acceptance_checks") or () if isinstance(check, str)}
+
+
 def _bounded_repair_hints_prompt(
     value: Mapping[str, Any],
     *,
@@ -3918,10 +3932,14 @@ def _bounded_repair_hints_prompt(
         approved = {}
     if isinstance(approved, Mapping):
         approved_summary = str(approved.get("summary") or "").strip()
+    package_checks: set[str] = set()
+    if isinstance(approved, Mapping) and approved.get("schema") == "adaos.dev_ticket.autonomous_repair_package_brief.v1":
+        package_checks = _package_issue_checks(approved)
+        package_checks.update(check for check in approved.get("acceptance") or () if isinstance(check, str))
     acceptance_checks: list[str] = []
     for raw in hints.get("acceptance_checks") or []:
         check = str(raw or "").strip()
-        if not check:
+        if not check or check in package_checks:
             continue
         visible_prefix = "User-visible acceptance:"
         if (
@@ -3996,6 +4014,10 @@ def _implementation_brief_prompt(value: str) -> str:
         if parsed.get(key) not in (None, "", [], {})
     }
     projected["issues"] = issues
+    issue_checks = _package_issue_checks(parsed)
+    remaining = [check for check in parsed.get("acceptance") or () if isinstance(check, str) and check not in issue_checks]
+    if remaining:
+        projected["acceptance"] = remaining
     return json.dumps(projected, ensure_ascii=False, indent=2, sort_keys=True)
 
 
@@ -12947,6 +12969,10 @@ Root outage. Never inspect bearer-token environment values.
 
 Target: {target_type}:{target_id}
 
+## Current repair instruction
+
+{bounded_iteration}
+
 ## Approved ticket brief
 
 {bounded_brief}
@@ -12971,10 +12997,6 @@ The hints are requirement evidence; file authority remains limited to:
 The `resolved` values are semantic projections. The `source_slices` values are
 source-exact and must be used as patch anchors. When they cover the requested
 change, edit directly and do not rediscover the same structures.
-
-## Current repair instruction
-
-{bounded_iteration}
 
 {resource_implementation_section}
 

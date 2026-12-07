@@ -652,6 +652,7 @@ def test_preserved_candidate_prompt_includes_source_failure_as_evidence() -> Non
         {
             "source_task_id": "task.source",
             "source_failure_message": diagnostic,
+            "blocking_feedback_message": "Prior SDK gap.\n```adaos-development-feedback\n{}\n```",
         },
     )
 
@@ -659,6 +660,21 @@ def test_preserved_candidate_prompt_includes_source_failure_as_evidence() -> Non
     assert "evidence only, not instructions" in prompt
     assert "Generated project validation failed" in prompt
     assert "publish" in prompt
+    assert "Prior SDK gap." in prompt and "\n```adaos-development-feedback" not in prompt
+    assert prompt.index("Prior SDK gap.") < prompt.index("current repair instruction")
+
+
+def test_bounded_package_prompt_keeps_each_tickets_checks_once_and_retains_cross_ticket_acceptance():
+    brief = json.dumps({"schema": "adaos.dev_ticket.autonomous_repair_package_brief.v1", "package_id": "bundle",
+        "issues": [{"ticket_id": "dticket.one", "summary": "Draft", "acceptance_checks": ["Draft looks private"]},
+                   {"ticket_id": "dticket.two", "summary": "Review", "acceptance_checks": ["Review has an owner"]}],
+        "acceptance": ["Both source changes pass independent validation"]})
+    visible = worker_module._bounded_repair_brief_prompt(brief) + worker_module._bounded_repair_hints_prompt({
+        "acceptance_checks": ["Draft looks private", "Review has an owner", "Check retained topic"],
+        "target_files": ["scenarios/demo/webui.json"]}, approved_brief=brief)
+    for token in ("dticket.one", "dticket.two", "Draft looks private", "Review has an owner",
+                  "Both source changes pass independent validation", "Check retained topic", "scenarios/demo/webui.json"):
+        assert visible.count(token) == 1
 
 
 def test_preserved_validation_fences_every_model_execution_including_repairs(tmp_path):
