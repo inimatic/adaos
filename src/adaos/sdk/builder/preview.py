@@ -1087,6 +1087,8 @@ def request_prototype_review(scenario_id: str, revision: str, *, source_webspace
     review = result.get("review") or {}
     if result.get("ok") is not True or not review.get("operation_id"):
         raise RuntimeError("The Hub could not confirm the requested prototype Preview")
+    if review.get("status") in {"requested", "running", "applying", "accepted", "reconciling"}:
+        return {**review, "status": "preparing", "phase": review["status"]}
     return review
 
 
@@ -1640,7 +1642,7 @@ def invalidate_scenario_caches(scenario_id: str, *, reason: str = "sdk.builder.p
         invalidate(scenario_id=scenario_id, reason=reason)
 
 
-__sdk_exports__ = ("select_project", "navigation_link")
+__sdk_exports__ = ("select_project", "navigation_link", "request_prototype_review")
 
 __all__ = [
     "context_inspector",

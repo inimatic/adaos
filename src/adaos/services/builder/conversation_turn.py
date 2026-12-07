@@ -86,7 +86,7 @@ def _rows(rows, keys, limit):
 
 def chat_action_available(operation, prototype_review):
     if operation == "builder.prototype.approve":
-        return prototype_review not in {"no_revision", "browser_evidence_required"}
+        return prototype_review not in {"no_revision", "scaffold_only", "browser_evidence_required"}
     return operation != "builder.preview.prototype" or prototype_review != "no_revision"
 
 
@@ -97,7 +97,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     links and source files never form part of this view.
     """
     focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus",
-                                                "track", "revision", "prototype_revision", "edition", "candidate_id", "portfolio_total"))
+                                                "track", "revision", "prototype_revision", "prototype_review_ref", "edition", "candidate_id", "portfolio_total"))
     generation = frame.get("generation")
     if generation is not None and (type(generation) is not int or generation < 0):
         raise ValueError("Invalid Builder frame generation")
@@ -113,7 +113,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     status = frame.get("status", {})
     state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation", "prototype_review",
                              "development_route", "requirement_count", "review_feedback", "publication_status",
-                             "last_published_version"))
+                             "last_published_version", "prototype_behavior_checks", "prototype_visual_checks"))
     if "requirements" in status:
         state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
     if (run or {}).get("recent_actions"):

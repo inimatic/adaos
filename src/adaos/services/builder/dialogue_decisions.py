@@ -40,7 +40,8 @@ def _choice_still_offered(decision, action, original):
         from .conversation_turn import chat_action_available
         if not chat_action_available(action["value"], frame["status"].get("prototype_review")):
             return False
-        if any(frame["context"].get(key) != decision.get(key) for key in ("change_ref", "candidate_id", "prototype_revision")):
+        if any(frame["context"].get(key) != decision.get(key) for key in
+               ("change_ref", "candidate_id", "prototype_revision", "prototype_review_ref")):
             return False
         if action["value"] in {"builder.project.create", "builder.project.select"}:
             _, addressed, _, _ = turn_portfolio(definitions, original)

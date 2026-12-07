@@ -102,21 +102,9 @@ class WebspaceBuilderPublicationService:
 
     @staticmethod
     def empty_canvas_widget() -> dict[str, Any]:
-        return {
-            "id": "builder-empty-canvas",
-            "type": "ui.form",
-            "area": "main",
-            "inputs": {
-                "fields": [
-                    {
-                        "id": "builder-empty-canvas-message",
-                        "type": "staticContent",
-                        "title": "Empty prototype canvas",
-                        "content": "Describe the interface in Builder to create the first prototype revision.",
-                    }
-                ]
-            },
-        }
+        from adaos.services.builder.prototype_stage import empty_canvas_widget
+
+        return empty_canvas_widget()
 
     def ensure_empty_canvas_widget(self, page: dict[str, Any], scenario_id: str) -> None:
         meta = page.get("meta") if isinstance(page.get("meta"), Mapping) else {}

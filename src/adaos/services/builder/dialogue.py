@@ -57,7 +57,8 @@ or ask for a new build only when the verifier has evidence for it.
 Reviewing a Trial, accepting it locally and distributing a release are different decisions.
 Show the requested artifact through its offered preview or current review. Use recorded review
 links only. Read process.prototype_review before offering approval. no_revision means the
-first prototype must still be produced. browser_evidence_required means its behavior and
+first prototype must still be produced. scaffold_only means the retained page is the initial
+empty canvas. The author can ask in this chat for a specific first prototype. browser_evidence_required means its behavior and
 compact/wide rendering need independent verification. Describe the missing evidence and what
 the author can inspect in the application. Opening a Preview does not establish those checks.
 Never construct an application URL. If asked how to continue, say what can be done
@@ -81,8 +82,7 @@ the plan until their prerequisites are observed and a new decision is available.
 A recorded local acceptance alone gives no evidence of
 public distribution. For an explicitly requested activity, include actions in the context read, even if no project
 is selected. An empty project shortlist does not prevent an offered workspace-level operation.
-Copy the offered command, target_ref and expected_generation exactly into operation, target_ref
-and generation. The receiving application reads input_text as the reviewed brief. Carry the
+The receiving application reads input_text as the reviewed brief. Carry the
 requested title, purpose, acceptance details and explicit exclusions into it. If the user
 has not supplied a detail required to perform a change, ask for that detail in the chat.
 For builder.project.create put the display name to review in project_title, preserving the
@@ -93,10 +93,11 @@ each item its observable acceptance checks and its lane: prototype for behavior 
 the app preview, automation for implementation work. Preserve the author's conditions, corrections
 and exclusions. Ask about an ambiguous route when it changes the work. Use null for other actions.
 Before proposing work, read the actions section. Copy the offered surface command and put its
-offer_ref in target_ref. With an offer_ref use generation 0: the owner resolves its exact target
-and generation. workflow_generation is internal executor state.
+offer_ref in target_ref and set generation to 0. The subject identifies the affected object for
+the author's review. The offer_ref binds that subject and its generation for this turn.
 The owner's change target can be different from the revision or release the author is inspecting.
-Use builder.change.plan when there is no active Change. A Kanban iteration and its project Change
+Use builder.change.plan when there is no active Change. When creation already started a Change,
+record further requirements on that Change with builder.change.extend. A Kanban iteration and its project Change
 are separate records. Read process for the Change and planning for the two iteration queues.
 Keep earlier constraints when the author amends one part of a plan. Creating a draft and
 approving later stages are separate decisions. Suggest a concrete
@@ -298,7 +299,7 @@ class DialogueTools:
         self.offers = {}
         for action in self.view["actions"]:
             material = json.dumps([focus.get("project_ref"), focus.get("change_ref"), focus.get("candidate_id"),
-                                   focus.get("prototype_revision"), focus.get("generation"), action],
+                                   focus.get("prototype_revision"), focus.get("prototype_review_ref"), focus.get("generation"), action],
                                   sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
             self.offers["offer." + hashlib.sha256(material).hexdigest()[:16]] = action
         authorized = {row.get("project_ref") for row in self.view["projects"]} | {self.view["project"].get("project_ref")}
@@ -336,7 +337,10 @@ class DialogueTools:
             result["next_read"] = ("For a requested action, read the actions section before proposing it. "
                                    "For an explanation, answer from the observed facts with an empty proposals list.")
         else:
-            result["actions"] = [{**action, "offer_ref": reference} for reference, action in self.offers.items()]
+            result["actions"] = [
+                {"command": action["command"], "label": action.get("label"), "subject": action.get("target_ref"), "risk": action.get("risk"),
+                 "offer_ref": reference} for reference, action in self.offers.items()
+            ]
         if "history" in arguments["sections"]:
             result["history"] = self.history
         result["project_list_scope"] = "visible_shortlist"
@@ -415,7 +419,7 @@ def inspect_reply(output, tools, *, locale=None):
         policy = builder_action_risk_policy(action.get("risk"))
         proposals.append({"disposition": "confirmation_required" if policy["confirmation_required"] else "workflow_proposal",
                           "binding": {**action, "project_ref": focus.get("project_ref"), "change_ref": focus.get("change_ref"),
-                                      **{key: focus[key] for key in ("prototype_revision", "candidate_id") if key in focus}},
+                                      **{key: focus[key] for key in ("prototype_revision", "prototype_review_ref", "candidate_id") if key in focus}},
                           "input_text": proposal["input_text"], **({"project_title": title.strip()} if title else {}),
                           **({"requirements": requirements} if requirements else {})})
     result = {"message": data["reply"].strip(), "proposals": proposals, "effects": [], "context_digest": tools.digest}

@@ -68,7 +68,7 @@ def _selected_actions(menu, proposals, actor):
         if (binding.get("expected_generation") != metadata["frame_generation"]
                 or binding.get("project_ref") != metadata.get("project_ref")
                 or binding.get("change_ref") != metadata.get("change_ref")
-                or any(binding[k] != metadata.get(k) for k in ("prototype_revision", "candidate_id") if k in binding)):
+                or any(binding[k] != metadata.get(k) for k in ("prototype_revision", "prototype_review_ref", "candidate_id") if k in binding)):
             return [], {}
         target = binding.get("target_ref") or binding.get("project_ref")
         for action in menu["actions"]:
@@ -142,7 +142,7 @@ def present(turn, result, *, transport, review_snapshot=None):
             if observed["status"] == "ready":
                 label = "Открыть прототип" if locale == "ru" else "Open prototype"
                 return {"ok": True, "message": f"{label} · {identity} · {revision}\n{observed['url']}", "effects": []}
-            if observed["status"] in {"requested", "running", "accepted", "reconciling"}:
+            if observed["status"] in {"requested", "running", "applying", "accepted", "reconciling"}:
                 message = (f"Готовится прототип {identity}, ревизия {revision}. Можно спросить о готовности здесь."
                            if locale == "ru" else f"Preparing {identity} prototype revision {revision}. Ask here when it is ready.")
                 return {"ok": True, "message": message, "effects": []}
@@ -207,7 +207,7 @@ def present(turn, result, *, transport, review_snapshot=None):
                          *([signed_requirements] if signed_requirements else [])])
     ws = turn["webspace_id"]
     decision = {key: menu["metadata"].get(key) for key in
-                ("project_ref", "change_ref", "candidate_id", "prototype_revision", "frame_generation", "workflow_type")}
+                ("project_ref", "change_ref", "candidate_id", "prototype_revision", "prototype_review_ref", "frame_generation", "workflow_type")}
     decision.update(source_message_id=turn["source_message_id"], source_webspace_id=ws,
                     thread_id=turn["thread_id"], scope=turn["scope"], focus_ref=turn.get("focus_ref") or turn["actor_ref"],
                     user_ref=turn.get("user_ref") or turn["actor_ref"],

@@ -319,6 +319,22 @@ def transition(
     )
 
 
+def stage_prototype_review_evidence(object_type: str, object_id: str, *, expected_change_id: str,
+                                    expected_generation: int, expected_revision: str, expected_webui_digest: str,
+                                    behavior_checks: list[Mapping[str, Any]], visual_checks: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Retain this verifier's observations of an exact Prototype for a later author decision."""
+    from adaos.sdk import access
+
+    access.require("applications.develop")
+    actor = access.caller()
+    if not actor:
+        raise PermissionError("An authenticated prototype verifier is required")
+    reviewer = {"kind": "human" if actor["kind"] == "user" else "agent", "id": actor["kind"] + ":" + actor["id"]}
+    return _service().stage_prototype_review_evidence(object_type, object_id, reviewer=reviewer,
+        expected_change_id=expected_change_id, expected_generation=expected_generation, expected_revision=expected_revision,
+        expected_webui_digest=expected_webui_digest, behavior_checks=behavior_checks, visual_checks=visual_checks)
+
+
 def accept_prototype(
     object_type: str,
     object_id: str,
@@ -421,6 +437,7 @@ __all__ = [
     "get_prototype_intake_context",
     "save_specification_delta",
     "accept_prototype",
+    "stage_prototype_review_evidence",
     "build_context_packet",
     "create_conversation_interaction",
     "create_conversation_input_interaction",

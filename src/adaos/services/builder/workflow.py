@@ -3201,26 +3201,29 @@ class BuilderWorkflowService:
             ).get('meaning_evidence'),
         )
 
-    def accept_prototype(
+    def _initial_prototype_canvas(self, object_type, object_id):
+        from .prototype_stage import is_initial_canvas
+
+        if object_type != "scenario":
+            return False
+        try:
+            webui, _, _ = self._prototype_webui_snapshot(object_type, object_id)
+        except BuilderWorkflowError:
+            return False
+        return is_initial_canvas(webui)
+
+    def _assess_prototype(
         self,
         object_type: str,
         object_id: str,
+        current: Mapping[str, Any],
         *,
         reviewer: Mapping[str, Any],
         behavior_checks: Sequence[Mapping[str, Any]],
         visual_checks: Sequence[Mapping[str, Any]],
-        acceptance_id: str | None = None,
-        actor: str = "builder.prototype.reviewer",
-        expected_generation: int | None = None,
         domain_packs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Accept the exact executable prototype and advance its Change gate."""
-
-        from adaos.services.builder.prototype_acceptance import (
-            build_prototype_acceptance,
-        )
-
-        current = self.describe(object_type, object_id)
+        from .prototype_acceptance import assess_prototype
         change = _normalize_change(current.get("change") or current.get("change_set"))
         if change is None:
             raise BuilderWorkflowError("prototype acceptance requires an active Change")
@@ -3248,13 +3251,9 @@ class BuilderWorkflowService:
             for record in snapshot.get("records") or []
             if isinstance(record, Mapping)
         ]
-        identifier = str(acceptance_id or "").strip() or (
-            f"acceptance:{change['change_id']}:{revision}:{webui_digest.removeprefix('sha256:')[:16]}"
-        )
         meaning = self._prototype_acceptance_meaning(
             object_type, object_id, revision=revision, webui_digest=webui_digest, change_id=str(change['change_id']))
-        acceptance = build_prototype_acceptance(
-            acceptance_id=identifier,
+        return assess_prototype(
             project_ref=f"{_kind(object_type)}:{_project_id(object_id)}",
             change_id=str(change["change_id"]),
             revision=revision,
@@ -3274,6 +3273,76 @@ class BuilderWorkflowService:
             ),
             **meaning,
         )
+
+    def stage_prototype_review_evidence(self, object_type, object_id, *, reviewer, behavior_checks, visual_checks,
+                                        expected_generation, expected_change_id, expected_revision, expected_webui_digest):
+        """Retain checked browser observations. Only a separate owner decision advances the prototype."""
+        from adaos.services.context_control import ContextControlService
+
+        with _LOCK:
+            current = self.describe(object_type, object_id)
+            prototype = current.get("prototype") or {}
+            if (not prototype.get("acceptance_required") or prototype.get("stable")
+                    or current["generation"] != expected_generation
+                    or (current.get("change") or {}).get("change_id") != expected_change_id
+                    or prototype.get("head_revision") != expected_revision):
+                raise BuilderWorkflowError("The reviewed prototype or Change is no longer waiting for these checks")
+            assessment = self._assess_prototype(object_type, object_id, current, reviewer=reviewer,
+                behavior_checks=behavior_checks, visual_checks=visual_checks)
+            if assessment["webui_digest"] != expected_webui_digest or assessment["revision"] != expected_revision:
+                raise BuilderWorkflowError("The browser observations belong to another prototype content or revision")
+            reference = ContextControlService(state_dir=self.state_dir).put_artifact(assessment)["ref"]
+            summary = {"ref": reference, "generation": expected_generation, "revision": expected_revision,
+                       "change_id": expected_change_id, "webui_digest": expected_webui_digest,
+                       "behavior_checks": len(assessment["behavior_checks"]), "visual_checks": len(assessment["visual_checks"])}
+            state = self._read_state(object_type, object_id)
+            stored = state["workflow"]["prototype"]
+            if stored.get("review_evidence") != summary:
+                stored["review_evidence"] = summary
+                self._write_state(object_type, object_id, state)
+        if callable(self.event_sink):
+            self.event_sink(self.describe(object_type, object_id))
+        return summary
+
+    def _current_prototype_review(self, object_type, object_id, current):
+        prototype = current.get("prototype") or {}
+        summary = prototype.get("review_evidence") or {}
+        if (not summary.get("ref") or summary.get("generation") != current.get("generation")
+                or summary.get("change_id") != (current.get("change") or {}).get("change_id")
+                or summary.get("revision") != prototype.get("head_revision")):
+            return {}
+        try:
+            _, revision, digest = self._prototype_webui_snapshot(object_type, object_id)
+        except BuilderWorkflowError:
+            return {}
+        return summary if (revision, digest) == (summary["revision"], summary.get("webui_digest")) else {}
+
+    def accept_prototype(
+        self, object_type: str, object_id: str, *, reviewer: Mapping[str, Any],
+        behavior_checks: Sequence[Mapping[str, Any]], visual_checks: Sequence[Mapping[str, Any]],
+        acceptance_id: str | None = None, actor: str = "builder.prototype.reviewer",
+        expected_generation: int | None = None, domain_packs: Sequence[str] | None = None,
+        review_evidence_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Accept the exact executable prototype and advance its Change gate."""
+        from .prototype_acceptance import acceptance_from_assessment
+
+        current = self.describe(object_type, object_id)
+        assessment = self._assess_prototype(object_type, object_id, current, reviewer=reviewer,
+            behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs)
+        if review_evidence_ref:
+            from adaos.services.context_control import ContextControlService
+
+            if self._current_prototype_review(object_type, object_id, current).get("ref") != review_evidence_ref:
+                raise BuilderWorkflowError("The prototype browser evidence changed before confirmation")
+            retained = ContextControlService(state_dir=self.state_dir).get_artifact(review_evidence_ref)
+            if {**retained, "reviewer": assessment["reviewer"]} != assessment:
+                raise BuilderWorkflowError("The prototype source, requirements or checks changed after browser verification")
+        revision = assessment["revision"]
+        identifier = str(acceptance_id or "").strip() or (
+            f"acceptance:{assessment['change_id']}:{revision}:{assessment['webui_digest'].removeprefix('sha256:')[:16]}"
+        )
+        acceptance = acceptance_from_assessment(assessment, acceptance_id=identifier)
         governed_state = str(
             _mapping(current.get("governed")).get("state") or ""
         ).strip()
@@ -3301,6 +3370,7 @@ class BuilderWorkflowService:
                 "revision": revision,
                 "acceptance": acceptance,
                 "acceptance_digest": acceptance["digest"],
+                **({"review_evidence_ref": review_evidence_ref} if review_evidence_ref else {}),
             },
             expected_generation=expected_generation,
         )
@@ -5340,13 +5410,18 @@ class BuilderWorkflowService:
                          "acceptance": " · ".join(issue.get("acceptance_criteria", ())[:3])[:480]}
                         for issue in issues[:8]]
         prototype = _mapping(projection.get("prototype"))
+        review_basis = {}
         prototype_review = "awaiting_decision"
         if not prototype.get("head_revision"):
             prototype_review = "no_revision"
         elif prototype.get("stable"):
             prototype_review = "accepted"
+        elif self._initial_prototype_canvas(projection["object_type"], projection["object_id"]):
+            prototype_review = "scaffold_only"
         elif prototype.get("acceptance_required"):
-            prototype_review = "browser_evidence_required"
+            review_basis = self._current_prototype_review(projection["object_type"], projection["object_id"], projection)
+            if not review_basis:
+                prototype_review = "browser_evidence_required"
         return {
             "schema": BUILDER_INTERACTION_FRAME_SCHEMA,
             "message": localize_builder_explanation(
@@ -5360,11 +5435,14 @@ class BuilderWorkflowService:
                 "inspected_ref": interaction.get("inspected_ref"),
                 "preview_target": interaction.get("preview_target"),
                 "prototype_revision": _mapping(projection.get("prototype")).get("head_revision"),
+                **({"prototype_review_ref": review_basis["ref"]} if review_basis else {}),
                 "candidate_id": candidate_id or None,
             },
             "status": {
                 "phase": active_phase,
                 "prototype_review": prototype_review,
+                **({"prototype_behavior_checks": review_basis["behavior_checks"],
+                    "prototype_visual_checks": review_basis["visual_checks"]} if review_basis else {}),
                 "development_route": (change or {}).get("route"),
                 "requirements": requirements,
                 "requirement_count": len(issues),
@@ -5508,6 +5586,7 @@ class BuilderWorkflowService:
                 "frame_generation": frame["generation"],
                 "prototype_revision": frame["context"].get("prototype_revision"),
                 "prototype_review": frame["status"].get("prototype_review"),
+                "prototype_review_ref": frame["context"].get("prototype_review_ref"),
                 "candidate_id": frame["context"].get("candidate_id"),
                 "process_generation": _mapping(projection.get("process")).get(
                     "generation"
@@ -5639,6 +5718,17 @@ class BuilderWorkflowService:
                 from adaos.services.builder.dialogue_decisions import reviewed_change_input
                 action_id = response["consumed_command"]["action_id"]
                 command["input"].update(reviewed_change_input(invocation, decision, action_id))
+            if command["command_id"] == "accept_prototype" and decision.get("prototype_review_ref"):
+                from adaos.services.context_control import ContextControlService
+
+                current = self.describe(object_type, object_id)
+                reference = decision["prototype_review_ref"]
+                if self._current_prototype_review(object_type, object_id, current).get("ref") != reference:
+                    raise BuilderWorkflowError("The reviewed browser observations changed")
+                assessment = ContextControlService(state_dir=self.state_dir).get_artifact(reference)
+                command["input"].update(reviewer={"kind": "human", "id": decision["user_ref"]},
+                    behavior_checks=assessment["behavior_checks"], visual_checks=assessment["visual_checks"],
+                    review_evidence_ref=reference)
         if command["command_id"] in {"accept_trial", "reject_trial", "begin_publication"}:
             target = invocation["target_ref"] or {}
             candidate, separator, digest = str(target.get("id") or "").rpartition("@")
@@ -6065,6 +6155,7 @@ class BuilderWorkflowService:
                 object_type,
                 object_id,
                 reviewer=reviewer,
+                review_evidence_ref=command_input.get("review_evidence_ref"),
                 behavior_checks=[
                     dict(item) for item in behavior_checks if isinstance(item, Mapping)
                 ],
@@ -6358,9 +6449,14 @@ class BuilderWorkflowService:
                     )
                 if bool(_mapping(workflow.get("prototype")).get("acceptance_required")):
                     self.require_current_prototype_acceptance(kind, project_id)
+            if action_token == "stabilize_prototype" and self._initial_prototype_canvas(kind, project_id):
+                raise BuilderWorkflowError("Create the first working prototype before reviewing the initial canvas")
             if action_token == "stabilize_prototype" and bool(
                 _mapping(workflow.get("prototype")).get("acceptance_required")
             ):
+                if details.get("review_evidence_ref") and details["review_evidence_ref"] != (
+                        _mapping(workflow.get("prototype")).get("review_evidence") or {}).get("ref"):
+                    raise BuilderWorkflowError("New prototype checks arrived before the verdict was committed")
                 details["acceptance"] = self._admit_current_prototype_acceptance(
                     kind,
                     project_id,

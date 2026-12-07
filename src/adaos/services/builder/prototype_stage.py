@@ -65,6 +65,25 @@ def prototype_builder_metadata(webui: Mapping[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(dict(value)) if isinstance(value, Mapping) else {}
 
 
+def empty_canvas_widget() -> dict[str, Any]:
+    return {
+        "id": "builder-empty-canvas", "type": "ui.form", "area": "main",
+        "inputs": {"fields": [{
+            "id": "builder-empty-canvas-message", "type": "staticContent", "title": "Empty prototype canvas",
+            "content": "Describe the interface in Builder to create the first prototype revision.",
+        }]},
+    }
+
+
+def is_initial_canvas(webui: Mapping[str, Any]) -> bool:
+    """Recognize the shipped empty-canvas template, including retained pre-marker versions."""
+    page = (((webui.get("ui") or {}).get("application") or {}).get("desktop") or {}).get("pageSchema") or {}
+    widgets = page.get("widgets") or []
+    if not widgets:
+        return prototype_builder_metadata(webui).get("empty_canvas") is True
+    return widgets == [empty_canvas_widget()]
+
+
 def prototype_automation_requirements(webui: Mapping[str, Any]) -> list[dict[str, Any]]:
     builder = prototype_builder_metadata(webui)
     return copy.deepcopy(builder.get("automation_requirements") or [])
