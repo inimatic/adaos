@@ -6,6 +6,59 @@ import subprocess
 import pytest
 
 from adaos.adapters.git import cli_git
+from adaos.adapters.git.workspace import SparseWorkspace
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_workspace_git_is_bound_to_its_own_checkout(tmp_path, monkeypatch, incomplete):
+    parent = tmp_path / "source"
+    parent.mkdir()
+
+    def git(*args, cwd=parent):
+        return subprocess.check_output(
+            ["git", *map(str, args)], cwd=cwd, text=True, stderr=subprocess.STDOUT
+        ).strip()
+
+    git("init", "-b", "main")
+    source = parent / "src" / "core.py"
+    source.parent.mkdir()
+    source.write_text("original Core source", encoding="utf-8")
+    git("add", "src/core.py")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.local", "commit", "-m", "fixture")
+    original = git("rev-parse", "HEAD")
+    workspace = parent / ".adaos" / "workspace"
+    workspace.mkdir(parents=True)
+    if incomplete:
+        (workspace / ".git" / "info").mkdir(parents=True)
+
+    client = cli_git.CliGitClient()
+    # An absent/partial runtime checkout must never discover Core as its
+    # repository, even with context inherited from a Git invocation.
+    monkeypatch.setenv("GIT_DIR", str(parent / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(parent))
+    for operation in (
+        lambda: client.current_commit(workspace),
+        lambda: SparseWorkspace(client, workspace).update(add=["registry.json"]),
+    ):
+        with pytest.raises(cli_git.GitError):
+            operation()
+
+    assert source.read_text(encoding="utf-8") == "original Core source"
+    assert not (parent / ".git" / "info" / "sparse-checkout").exists()
+    assert git("rev-parse", "HEAD") == original
+
+    # A real, separately initialized nested checkout is still supported.
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.delenv("GIT_WORK_TREE")
+    git("init", "-b", "main", cwd=workspace)
+    (workspace / "registry.json").write_text("{}", encoding="utf-8")
+    git("add", "registry.json", cwd=workspace)
+    git("-c", "user.name=Test", "-c", "user.email=test@example.local", "commit", "-m", "registry", cwd=workspace)
+    monkeypatch.setenv("GIT_DIR", str(parent / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(parent))
+    assert client.current_commit(workspace) != original
+    SparseWorkspace(client, workspace).update(add=["registry.json"])
+    assert source.is_file()
 
 
 @pytest.mark.parametrize("actual_url", ["expected", "foreign"])

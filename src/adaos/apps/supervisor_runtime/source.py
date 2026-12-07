@@ -46,7 +46,14 @@ try:
         raise RuntimeError('unexpected_runtime_source')
     print('ADAOS_CHECKOUT_PREFLIGHT ' + json.dumps({'ok': True, 'source': source}, sort_keys=True))
 except Exception as exc:
-    print('ADAOS_CHECKOUT_PREFLIGHT ' + json.dumps({'ok': False, 'error_type': type(exc).__name__}))
+    import re, traceback
+    name = getattr(exc, 'name', None)
+    module = name if isinstance(name, str) and re.fullmatch(r'[a-zA-Z0-9_.]{1,160}', name) else None
+    frame = traceback.extract_tb(exc.__traceback__)[-1]
+    print('ADAOS_CHECKOUT_PREFLIGHT ' + json.dumps({
+        'ok': False, 'error_type': type(exc).__name__, 'error_module': module,
+        'error_location': f'{Path(frame.filename).name}:{frame.lineno}',
+    }))
     raise SystemExit(1)
 """
 
@@ -162,6 +169,10 @@ class CheckoutRuntimeSource:
             if (completed.returncode != 0 or payload.get("ok") is not True
                     or source.get("mode") != CHECKOUT_SOURCE_MODE or not source.get("commit")
                     or source.get("slot") is not None):
-                raise RuntimeError("checkout_preflight_failed:" + str(payload.get("error_type") or "source_identity"))
+                # Report import provenance without publishing exception text
+                # or any environment/credential values from the child.
+                detail = ":".join(str(payload[key]) for key in ("error_type", "error_module", "error_location")
+                                  if payload.get(key))
+                raise RuntimeError("checkout_preflight_failed:" + (detail or "source_identity"))
             return {**resolved.identity(), "commit": source["commit"],
                     "version": source.get("version"), "source_dirty": source.get("source_dirty")}

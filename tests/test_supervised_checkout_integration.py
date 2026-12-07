@@ -22,6 +22,24 @@ ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "isolated-supervisor-fixture-token"
 
 
+def checkout_snapshot() -> dict:
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(ROOT), *args],
+                                       text=True, encoding="utf-8", timeout=15).splitlines()
+    # A sparse Git operation can hide absent files from git status. Include
+    # skip-worktree flags and the presence of critical tracked source files.
+    return {
+        "head": git("rev-parse", "HEAD"),
+        "tracked_changes": git("diff", "--name-only", "--ignore-submodules=all", "HEAD"),
+        "sparse_files": [line for line in git("ls-files", "-v") if line.startswith("S ")],
+        "entrypoints": {name: (ROOT / name).is_file() for name in (
+            "pyproject.toml", "src/adaos/apps/api/server.py", "src/adaos/apps/checkout_runner.py",
+            "tests/test_supervised_checkout_integration.py", "tools/install_patched_y_py.py",
+            "tools/write_ci_test_summary.py",
+        )},
+    }
+
+
 def free_ports(count: int) -> list[int]:
     sockets = []
     try:
@@ -150,6 +168,12 @@ def _stop_test_family(process):
                                                reason="requires the exact private Go sidecar build")),
 ])
 def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
+    source_before = checkout_snapshot()
+    assert all(source_before["entrypoints"].values())
+
+    def assert_source_intact():
+        assert checkout_snapshot() == source_before, "runtime setup changed its selected Core checkout"
+
     ports = free_ports(9)
     rtc_port = ports.pop()
     sup, core, nats, control, ws, yws, media, root = ports
@@ -167,6 +191,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                     "ADAOS_REALTIME_RTC_OWNER": "sidecar", "ADAOS_REALTIME_ROOT_ROUTE_V1": "0",
                     "ADAOS_REALTIME_RTC_CONTROL_PORT": str(rtc_port)})
     _prepare_node(env, core, root)
+    assert_source_intact()
     url = f"http://127.0.0.1:{sup}/api/supervisor"
     http = requests.Session()
     http.trust_env = False
@@ -193,7 +218,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
         return result.json()
 
     def post(path):
+        assert_source_intact()
         response = http.post(url + path, json={"reason": "fixture.lifecycle"}, timeout=180)
+        assert_source_intact()
         assert response.status_code == 200, response.text[:1000]
 
     def sidecar_binding(value):
@@ -246,6 +273,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
         process = launch_supervisor()
         try:
             initial = wait_until(status, ready, label="initial checkout readiness")
+            assert_source_intact()
             receipt["steps"].append(evidence(initial))
             assert initial["active_slot"] is None
             binding = sidecar_binding(initial)
@@ -261,6 +289,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                 timeout=35,
             )
             assert duplicate.returncode != 0
+            assert_source_intact()
             assert sidecar_binding(status()) == binding
             previous = initial
             previous_core = core_listener_pid()
@@ -339,3 +368,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                         child.kill()
                 except psutil.Error:
                     pass
+            if not receipt.get("ok"):
+                # Fixture has exclusively synthetic identities and endpoints.
+                # Keep a bounded tail available even when a checkout failure
+                # prevents pytest from rendering the source lines.
+                print((tmp_path / "supervisor.log").read_bytes()[-18000:].decode("utf-8", errors="replace"))
+            assert_source_intact()
