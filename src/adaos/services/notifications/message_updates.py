@@ -102,11 +102,11 @@ def authorize_edit(con, record, endpoint, route, envelope, ctx, *, now):
     edit = data["message_update"]
     from adaos.services.builder import trial_review_actions
     review = bool(trial_review_actions.notice_authority(record))
-    if review:
-        registered = con.execute("""SELECT 1 FROM notification_message_copy_edits
-            WHERE original_intent_id=? AND message_id_digest=? AND update_intent_id=?""",
-            (edit["original_intent_id"], digest(edit["external_message_id"]), envelope["envelope_id"])).fetchone()
-    else:
+    registered = con.execute("""SELECT 1 FROM notification_message_copy_edits
+        WHERE original_intent_id=? AND message_id_digest=? AND update_intent_id=?""",
+        (edit["original_intent_id"], digest(edit["external_message_id"]), envelope["envelope_id"])).fetchone()
+    if not registered and not review:
+        # A previous Core can have an acknowledged decision edit still in flight.
         registered = con.execute("""SELECT 1 FROM notification_message_updates
             WHERE original_intent_id=? AND update_intent_id=?""",
             (edit["original_intent_id"], envelope["envelope_id"])).fetchone()
@@ -140,19 +140,22 @@ def _result_text(payload, outcome):
     status, choice = outcome
     # Older Trial messages used a Russian status line even with English labels.
     russian = str(data.get("presentation_locale") or "ru").lower().startswith("ru")
-    if status == "responded":
-        label = data["trial_permission_buttons"].get(choice)
-        if not label:
+    if status in {"processing", "responded"}:
+        if choice not in {"approve", "refuse"} or not data["trial_permission_buttons"].get(choice):
             return None
-        prefix = "Выбрано" if russian else "Selected"
-        result = f"✓ {prefix}: {label}"
+        if status == "processing":
+            result = "Принято в работу." if russian else "Accepted for processing."
+        elif choice == "approve":
+            result = "Разрешение для Trial выдано." if russian else "Permission for this Trial was granted."
+        else:
+            result = "В разрешении для Trial отказано." if russian else "Permission for this Trial was denied."
     else:
         result = _CLOSED[status][0 if russian else 1]
     heading = (payload.get("text") or "").partition("\n")[0].strip()
     return f"{heading}\n{result}" if heading else result
 
 
-def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, text):
+def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, text, *, phase=None):
     from adaos.services.notifications.delivery import _enqueue
 
     message_key = digest(message_id)
@@ -161,6 +164,10 @@ def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, 
         JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
         WHERE c.original_intent_id=? AND c.message_id_digest=?""", (original_id, message_key)).fetchone()
     if previous:
+        if phase == "processing":
+            # The first confirmed choice is immutable. A delayed wake cannot
+            # put an earlier acknowledgement on a copy that has moved on.
+            return 0
         # A late provider acknowledgement must settle before the following edit can reach this copy.
         if previous["status"] not in {"delivered", "suppressed", "dead_letter"}:
             return 0
@@ -168,6 +175,8 @@ def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, 
             return 0
     edit = {"original_intent_id": original_id, "external_message_id": message_id,
             "render_digest": digest(text), "previous_intent_id": previous["update_intent_id"] if previous else None}
+    if phase:
+        edit["phase"] = phase
     update_id = _enqueue(service, con, record, endpoint, text=text, message_update=edit)
     if not update_id:
         return 0
@@ -177,15 +186,14 @@ def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, 
     return 1
 
 
-def _record_check(service, con, original_id, outcome, now, *, review=False):
-    from adaos.services.notifications.delivery import _enqueue, _row_record
+def _record_check(service, con, original_id, outcome, now, *, review=False, immediate=False):
+    from adaos.services.notifications.delivery import _row_record
 
     probe = con.execute("SELECT * FROM notification_message_updates WHERE original_intent_id=?",
                         (original_id,)).fetchone()
-    if probe and (probe["update_intent_id"] or probe["check_after"] > now):
+    if probe and (probe["update_intent_id"] or not immediate and probe["check_after"] > now):
         return False
     copy = _delivered_copy(con, original_id, result_review=review) if outcome else None
-    update_id = None
     enqueued = 0
     if copy:
         original, payload, ids = copy
@@ -199,20 +207,65 @@ def _record_check(service, con, original_id, outcome, now, *, review=False):
         if (text and endpoint and endpoint["route_id"] == original["route_id"]
             and _editable_binding(endpoint, route, record, payload["data"]["route_digest"], now)
             and original["content_revision"] == record["content_revision"]):
-            if review:
-                enqueued = sum(_enqueue_copy_edit(service, con, record, endpoint, original_id, mid, text) for mid in ids)
-            else:
-                update_id = _enqueue(service, con, record, endpoint, text=text, message_update={
-                    "original_intent_id": original_id, "external_message_id": ids[0],
-                })
-                enqueued = int(bool(update_id))
+            enqueued = sum(_enqueue_copy_edit(service, con, record, endpoint, original_id, mid, text,
+                                             phase=None if review else outcome[0]) for mid in ids)
     con.execute(
         """INSERT INTO notification_message_updates VALUES (?,?,?)
            ON CONFLICT(original_intent_id) DO UPDATE SET
            check_after=excluded.check_after,update_intent_id=excluded.update_intent_id""",
-        (original_id, now + _CHECK_SECONDS, update_id),
+        (original_id, now + _CHECK_SECONDS, None),
     )
     return enqueued
+
+
+def permission_response_committed(ctx, *, action_id, principal, domain, choice, applied=False):
+    """Queue edits of the delivered cards for this committed PA or permission decision."""
+    from adaos.services.conversation_delivery import notify_delivery_ready
+    from adaos.services.notifications.runtime import NotificationService
+    from adaos.services.trial_permission_actions import owner_ref
+    from adaos.services.trial_permission_notifications import APPLICATION, CATEGORY, notice_authority
+
+    if not action_id or choice not in {"approve", "refuse"} or principal != owner_ref(ctx):
+        return 0
+    service = NotificationService(ctx)
+    with service.store.connect() as con:
+        rows = con.execute("""SELECT n.record_json, i.intent_id FROM notification_records n
+            JOIN notification_outputs o ON o.notification_id=n.notification_id AND o.content_revision=n.content_revision
+            JOIN conversation_output_intents i ON i.intent_id=o.intent_id AND i.status='delivered'
+            JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
+            WHERE n.application_id=? AND n.category_id=? AND n.source_id=? AND n.principal_ref=?
+              AND o.digest_window_id IS NULL AND json_type(e.payload_json,'$.payload.data.trial_permission_buttons')='object'""",
+            (APPLICATION, CATEGORY, action_id, principal)).fetchall()
+        if not rows:
+            return 0
+        outcome = ("responded" if applied else "processing", choice)
+        con.execute("BEGIN IMMEDIATE")
+        count = 0
+        for row in rows:
+            authority = notice_authority(json.loads(row["record_json"]))
+            if (authority and authority.get("action_id") == action_id
+                    and all(domain.get(k) and authority.get(k) == domain[k] for k in ("ticket_id", "task_id", "package_digest"))):
+                count += _record_check(service, con, row["intent_id"], outcome, service.clock(), immediate=True)
+        con.commit()
+    if count:
+        notify_delivery_ready()
+    return count
+
+
+def original_or_edit_settled(con, attempt_id):
+    """Give the next phase priority as soon as the previous delivery receipt commits."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='notification_message_updates'").fetchone():
+        return False
+    change = con.execute("""INSERT INTO notification_message_updates(original_intent_id,check_after)
+         SELECT COALESCE(json_extract(e.payload_json,'$.payload.data.message_update.original_intent_id'),o.intent_id), -1
+           FROM conversation_output_intents i JOIN notification_outputs o ON o.intent_id=i.intent_id
+           JOIN notification_records n ON n.notification_id=o.notification_id
+           JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
+          WHERE i.attempt_id=? AND o.digest_window_id IS NULL AND n.application_id='adaos.pending-actions'
+            AND n.category_id IN ('trial.permissions','builder.trial_review')
+         ON CONFLICT(original_intent_id) DO UPDATE SET check_after=-1
+            WHERE notification_message_updates.update_intent_id IS NULL""", (attempt_id,))
+    return change.rowcount > 0
 
 
 def reconcile_message_updates(service):
@@ -261,4 +314,7 @@ def reconcile_message_updates(service):
         count = sum(_record_check(service, con, row["intent_id"], outcomes[row["notification_id"]], now,
                                   review=row["category_id"] == trial_review_actions.CATEGORY) for row in candidates)
         con.commit()
+    if count:
+        from adaos.services.conversation_delivery import notify_delivery_ready
+        notify_delivery_ready()
     return count
