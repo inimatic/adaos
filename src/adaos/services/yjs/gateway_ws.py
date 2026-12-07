@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 from fastapi import APIRouter, Header, HTTPException, Request, WebSocket
 from fastapi.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketState
 
 try:
     from anyio import create_task_group
@@ -2052,11 +2053,22 @@ class DiagnosticYRoom(YRoom):
         )
         return True
 
+    @contextlib.asynccontextmanager
+    async def _serve_client_task_group(self, websocket: YWebsocket):
+        # The room owns this entry across the initial handshake as well as
+        # the receive loop. A cancelled handshake or a failed child task must
+        # not leave a departed transport in the room's fanout list.
+        self.clients.append(websocket)
+        try:
+            async with create_task_group() as tg:
+                yield tg
+        finally:
+            self.clients = [client for client in self.clients if client != websocket]
+
     async def serve(self, websocket: YWebsocket):
         if sync is None or process_sync_message is None or read_sync_message is None:
             raise RuntimeError("ypy_websocket.yutils sync helpers are unavailable")
-        async with create_task_group() as tg:
-            self.clients.append(websocket)
+        async with self._serve_client_task_group(websocket) as tg:
             # In the server-authoritative protocol the browser opens the
             # handshake with STEP1 and the server answers with one complete
             # STEP2 below.  Sending the native server STEP1 as well makes a
@@ -2314,8 +2326,6 @@ class DiagnosticYRoom(YRoom):
                             tg.start_soon(client.send, message)
             except Exception as exc:
                 self.log.debug("Error serving endpoint: %s", websocket.path, exc_info=exc)
-
-            self.clients = [client for client in self.clients if client != websocket]
 
     async def _broadcast_updates(self):
         if self.ystore is not None and not self.ystore.started.is_set():
@@ -4347,16 +4357,22 @@ def _forward_ws_bus_event(ev: DomainEvent) -> None:
             _publish_ws_subscription_change(topics, "unsubscribed", str(id(websocket)))
 
 
-def _track_yws_connection(webspace_id: str, websocket: WebSocket, *, device_id: str | None = None) -> None:
+def _track_yws_connection(webspace_id: str, websocket: WebSocket, *, device_id: str | None = None) -> bool:
     key = str(webspace_id or "").strip() or "default"
     client_key = _websocket_yws_client_limit_key(websocket, fallback_device_id=device_id)
     _cancel_idle_room_reset(key)
     with _ACTIVE_YWS_LOCK:
         items = _ACTIVE_YWS_CONNECTIONS.setdefault(key, [])
-        if websocket not in items:
-            items.append(websocket)
+        if websocket in items:
+            return False
+        # Remember the exact admission identity, including a possible fallback
+        # device id. Replacement and normal handler cleanup share this ledger.
+        websocket._adaos_yws_limit_key = client_key
+        items.append(websocket)
         clients = _ACTIVE_YWS_CLIENTS.setdefault(key, {})
         clients[client_key] = int(clients.get(client_key) or 0) + 1
+        _transport_mark_open("yws")
+    return True
 
 
 def _track_events_ws_connection(webspace_id: str, websocket: WebSocket) -> None:
@@ -5486,6 +5502,7 @@ def _yws_guard_reject_reason(
     webspace_key = str(webspace_id or "").strip() or "default"
     dev_key = str(dev_id or "").strip() or "unknown"
     now = time.time()
+    _prune_terminal_yws_connections(webspace_key)
     active_total = _active_yws_connection_total_for_webspace(webspace_key)
     reason = ""
     recent_10s = 0
@@ -6149,6 +6166,7 @@ def yjs_balancer_snapshot(webspace_id: str | None = None, *, now_ts: float | Non
             "quarantine_incident_count": int(float(webspace_incident.get("count") or 0.0)),
             "selected_quarantine_total": selected_incident_total,
             "reject_total": int(guard_diag.get("reject_total") or 0),
+            "terminal_pruned_total": int(guard_diag.get("terminal_pruned_total") or 0),
             "last_reject_at": guard_diag.get("last_reject_at") or None,
             "last_reject_reason": str(guard_diag.get("last_reject_reason") or ""),
             "last_reject_webspace_id": str(guard_diag.get("last_reject_webspace_id") or ""),
@@ -6182,20 +6200,19 @@ def yjs_balancer_snapshot(webspace_id: str | None = None, *, now_ts: float | Non
     }
 
 
-def _untrack_yws_connection(webspace_id: str, websocket: WebSocket) -> None:
+def _untrack_yws_connection(webspace_id: str, websocket: WebSocket) -> bool:
     key = str(webspace_id or "").strip() or "default"
-    remaining_connections = 0
     with _ACTIVE_YWS_LOCK:
         items = _ACTIVE_YWS_CONNECTIONS.get(key)
-        if items:
-            try:
-                items.remove(websocket)
-            except ValueError:
-                pass
-            remaining_connections = len(items)
+        if not items or websocket not in items:
+            return False
+        items.remove(websocket)
+        remaining_connections = len(items)
         if not items:
             _ACTIVE_YWS_CONNECTIONS.pop(key, None)
-        client_key = _websocket_yws_client_limit_key(websocket)
+        client_key = getattr(websocket, "_adaos_yws_limit_key", None)
+        if client_key is None:
+            client_key = _websocket_yws_client_limit_key(websocket)
         clients = _ACTIVE_YWS_CLIENTS.get(key)
         if clients:
             remaining = int(clients.get(client_key) or 0) - 1
@@ -6205,6 +6222,7 @@ def _untrack_yws_connection(webspace_id: str, websocket: WebSocket) -> None:
                 clients.pop(client_key, None)
             if not clients:
                 _ACTIVE_YWS_CLIENTS.pop(key, None)
+        _transport_mark_close("yws")
     if remaining_connections <= 0:
         room = getattr(y_server, "rooms", {}).get(key)
         if room is not None:
@@ -6216,6 +6234,30 @@ def _untrack_yws_connection(webspace_id: str, websocket: WebSocket) -> None:
                     pass
     if remaining_connections <= 0:
         _schedule_idle_room_reset(key)
+    return True
+
+
+def _prune_terminal_yws_connections(webspace_id: str) -> int:
+    """Retire only sockets with a definitive ASGI disconnect.
+
+    A room may be warming or a healthy browser may be idle. Neither is
+    evidence of a departed transport and neither permits removing its slot.
+    """
+    key = str(webspace_id or "").strip() or "default"
+    with _ACTIVE_YWS_LOCK:
+        sockets = list(_ACTIVE_YWS_CONNECTIONS.get(key) or [])
+    removed = 0
+    for websocket in sockets:
+        if (
+            getattr(websocket, "client_state", None) == WebSocketState.DISCONNECTED
+            or getattr(websocket, "application_state", None) == WebSocketState.DISCONNECTED
+        ):
+            removed += int(_untrack_yws_connection(key, websocket))
+    if removed:
+        with _YWS_STORM_LOCK:
+            _YWS_GUARD_DIAG["terminal_pruned_total"] = int(_YWS_GUARD_DIAG.get("terminal_pruned_total") or 0) + removed
+        _ylog.warning("retired disconnected YWS admissions webspace=%s removed=%s", key, removed)
+    return removed
 
 
 def active_browser_session_snapshot(*, now_ts: float | None = None) -> dict[str, Any]:
@@ -10463,60 +10505,63 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         except Exception:
             pass
         return
-    _record_yws_open(webspace_id, dev_id)
-    _track_yws_connection(webspace_id, websocket, device_id=dev_id)
-    _transport_mark_open("yws")
-    _remember_yws_attempt(attempt_id, "open")
     yws_opened_at = time.time()
+    repair_replay_task: asyncio.Task[None] | None = None
+    desktop_access_watch: asyncio.Task[None] | None = None
+    _track_yws_connection(webspace_id, websocket, device_id=dev_id)
     try:
-        await _update_device_presence(webspace_id, dev_id)
-    except Exception:
-        _ylog.debug(
-            "failed to project device presence after yws room admission webspace=%s dev=%s attempt=%s",
-            webspace_id,
-            dev_id,
-            attempt_id,
-            exc_info=True,
-        )
-    try:
-        from adaos.services.access_links import touch_browser_session
+        _record_yws_open(webspace_id, dev_id)
+        _remember_yws_attempt(attempt_id, "open")
+        # Everything after admission belongs to this handler, including the
+        # asynchronous presence/registry setup before the first room frame.
+        try:
+            await _update_device_presence(webspace_id, dev_id)
+        except Exception:
+            _ylog.debug(
+                "failed to project device presence after yws room admission webspace=%s dev=%s attempt=%s",
+                webspace_id,
+                dev_id,
+                attempt_id,
+                exc_info=True,
+            )
+        try:
+            from adaos.services.access_links import touch_browser_session
 
-        await asyncio.to_thread(
-            touch_browser_session,
-            dev_id,
-            webspace_id=webspace_id,
-            connection_state="connected",
-            online=True,
-            **browser_metadata,
+            await asyncio.to_thread(
+                touch_browser_session,
+                dev_id,
+                webspace_id=webspace_id,
+                connection_state="connected",
+                online=True,
+                **browser_metadata,
+            )
+        except Exception:
+            _ylog.debug("browser access registry open update failed webspace=%s dev=%s", webspace_id, dev_id, exc_info=True)
+        _publish_runtime_event(
+            "browser.session.changed",
+            {
+                "device_id": dev_id,
+                "webspace_id": webspace_id,
+                "connection_state": "connected",
+                "yjs_channel_state": "open",
+                "yjs_attempt_id": attempt_id,
+                "client_yws_attempt_id": client_attempt_id or None,
+                "source": "yws.gateway",
+            },
         )
-    except Exception:
-        _ylog.debug("browser access registry open update failed webspace=%s dev=%s", webspace_id, dev_id, exc_info=True)
-    _publish_runtime_event(
-        "browser.session.changed",
-        {
-            "device_id": dev_id,
-            "webspace_id": webspace_id,
-            "connection_state": "connected",
-            "yjs_channel_state": "open",
-            "yjs_attempt_id": attempt_id,
-            "client_yws_attempt_id": client_attempt_id or None,
-            "source": "yws.gateway",
-        },
-    )
-    repair_replay_task: asyncio.Task[None] | None = asyncio.create_task(
-        _flush_pending_effective_repair_replays(
-            room_ref,
-            adapter,
-            webspace_id=webspace_id,
-            attempt_id=attempt_id,
-            client_attempt_id=client_attempt_id or None,
+        repair_replay_task = asyncio.create_task(
+            _flush_pending_effective_repair_replays(
+                room_ref,
+                adapter,
+                webspace_id=webspace_id,
+                attempt_id=attempt_id,
+                client_attempt_id=client_attempt_id or None,
+            )
         )
-    )
-    async def _close_revoked_desktop():
-        await websocket.close(code=1008, reason="desktop_access_revoked")
+        async def _close_revoked_desktop():
+            await websocket.close(code=1008, reason="desktop_access_revoked")
 
-    desktop_access_watch = asyncio.create_task(watch_desktop_access(desktop_principal, webspace_id, _close_revoked_desktop))
-    try:
+        desktop_access_watch = asyncio.create_task(watch_desktop_access(desktop_principal, webspace_id, _close_revoked_desktop))
         await room_ref.serve(adapter)
     except asyncio.CancelledError:
         adapter.close_initiator = "server"
@@ -10535,13 +10580,13 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         )
         return
     finally:
-        desktop_access_watch.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await desktop_access_watch
-        if repair_replay_task is not None:
-            repair_replay_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await repair_replay_task
+        # Release the admission before awaiting any companion task or registry
+        # IO. In particular, a failed access watcher must not leak capacity.
+        # Replacement/revocation may have already retired this exact socket.
+        companions = [task for task in (desktop_access_watch, repair_replay_task) if task is not None]
+        for task in companions:
+            task.cancel()
+        _untrack_yws_connection(webspace_id, websocket)
         yws_lifetime_s = max(0.0, time.time() - yws_opened_at)
         _record_yws_short_session(
             webspace_id,
@@ -10551,8 +10596,17 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             browser_session_id=browser_session_id,
             client_attempt_id=client_attempt_id or None,
         )
-        _untrack_yws_connection(webspace_id, websocket)
-        _transport_mark_close("yws")
+        if companions:
+            results = await asyncio.gather(*companions, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    _ylog.debug(
+                        "yws companion cleanup failed webspace=%s dev=%s attempt=%s",
+                        webspace_id,
+                        dev_id,
+                        attempt_id,
+                        exc_info=(type(result), result, result.__traceback__),
+                    )
         mark_offline = _should_mark_yws_browser_session_offline(dev_id)
         if mark_offline:
             try:
