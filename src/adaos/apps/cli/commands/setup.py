@@ -2198,10 +2198,15 @@ def autostart_enable_cmd(
     run_as: Optional[str] = typer.Option(None, "--run-as", help="Linux (system scope): run service as this user"),
     create_user: bool = typer.Option(False, "--create-user", help="Linux: create --run-as user if missing (requires root)"),
     base_dir: Optional[str] = typer.Option(None, "--base-dir", help="Override ADAOS_BASE_DIR for autostart"),
+    checkout: Optional[bool] = typer.Option(None, "--checkout/--managed-slot", help="Supervisor source profile (default: checkout in ENV_TYPE=dev)"),
     json_output: bool = typer.Option(False, "--json", help=_("cli.option.json")),
 ):
     ctx = get_ctx()
-    spec = default_autostart_spec(ctx, host=host, port=port, token=token)
+    from adaos.apps.cli.supervised_node import checkout_source
+
+    use_checkout = checkout if checkout is not None else str(getattr(ctx.settings, "env_type", "prod")).lower() == "dev"
+    spec = default_autostart_spec(ctx, host=host, port=port, token=token,
+                                 checkout=checkout_source() if use_checkout else None)
     if base_dir:
         spec.env["ADAOS_BASE_DIR"] = str(base_dir)
     try:

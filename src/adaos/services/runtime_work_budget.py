@@ -28,9 +28,19 @@ def observation_path(state_dir: Path) -> Path:
 def _supervisor_owns_instance(state_dir: Path, instance: str, *, ready: bool = False) -> bool:
     try:
         value = json.loads((Path(state_dir) / "supervisor/runtime.json").read_text(encoding="utf-8"))
-        return bool(value.get("runtime_instance_id") == instance
-                    and (not ready or (value.get("desired_running") and value.get("managed_alive")
-                                       and not value.get("stopping") and value.get("runtime_state") == "ready")))
+        if value.get("runtime_instance_id") != instance:
+            return False
+        if not ready:
+            return True
+        if not (value.get("desired_running") and value.get("managed_alive")
+                and not value.get("stopping") and value.get("runtime_state") == "ready"):
+            return False
+        sidecar = value.get("sidecar") or {}
+        process = sidecar.get("process") or {}
+        # Preserve recovery capacity when the required local transport is
+        # replacing its listener. An intentional disabled profile and a WAN
+        # outage alone are not reasons to freeze healthy local work forever.
+        return not sidecar.get("enabled") or bool(process.get("managed_alive") and process.get("listener_running"))
     except (OSError, ValueError, TypeError, AttributeError):
         return False
 
@@ -49,6 +59,9 @@ def publish_observation(state_dir: Path, *, state: str, limit: int,
     with mutation_lock(path.parent / "observation.lock", timeout_s=0.1):
         if supervised and not _supervisor_owns_instance(state_dir, runtime_instance_id):
             return False
+        if supervised and state == "normal" and not _supervisor_owns_instance(
+                state_dir, runtime_instance_id, ready=True):
+            payload["state"] = "node_not_ready"
         try:
             temporary.write_text(json.dumps(payload), encoding="utf-8")
             os.replace(temporary, path)

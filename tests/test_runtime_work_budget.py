@@ -35,11 +35,12 @@ def publish(state_dir, *, instance="fixture-core", state="normal", limit=1, supe
                                creation_time=psutil.Process().create_time(), supervised=supervised)
 
 
-def supervisor_status(state_dir, instance, *, stopping=False):
+def supervisor_status(state_dir, instance, *, stopping=False, sidecar=None):
     path = state_dir / "supervisor/runtime.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"runtime_instance_id": instance, "desired_running": True,
-        "managed_alive": True, "runtime_state": "ready", "stopping": stopping}), encoding="utf-8")
+        "managed_alive": True, "runtime_state": "ready", "stopping": stopping,
+        "sidecar": sidecar}), encoding="utf-8")
 
 
 def test_budget_requires_fresh_current_supervised_authority(tmp_path):
@@ -49,6 +50,16 @@ def test_budget_requires_fresh_current_supervised_authority(tmp_path):
     supervisor_status(tmp_path, "fixture-core")
     assert publish(tmp_path, supervised=True)
     lease = try_acquire_shared_work(tmp_path, require_supervisor=True)
+    assert lease is not None
+    lease.release()
+    supervisor_status(tmp_path, "fixture-core", sidecar={"enabled": True, "process": {
+        "managed_alive": False, "listener_running": False}})
+    assert try_acquire_shared_work(tmp_path) is None
+    assert publish(tmp_path, supervised=True)
+    assert json.loads(observation_path(tmp_path).read_text())["state"] == "node_not_ready"
+    supervisor_status(tmp_path, "fixture-core", sidecar={"enabled": False})
+    assert publish(tmp_path, supervised=True)
+    lease = try_acquire_shared_work(tmp_path)
     assert lease is not None
     lease.release()
     supervisor_status(tmp_path, "new-core")
