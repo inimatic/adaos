@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from adaos.services.builder.dialogue_ingress import with_dialogue_reader as _with_dialogue_reader
+
 
 def _dialog_model(project):
     import os
@@ -24,6 +26,19 @@ def _dialog_model(project):
     return model, profile, state.get("builder_llm_selection_source")
 
 
+@_with_dialogue_reader
+def current_turn() -> dict[str, Any]:
+    """Read this authenticated Builder message and its bounded history from the owning topic.
+
+    With status=ready, scope is application or projectless. Use the returned text,
+    source_message_id, conversation_id, thread_id and conversation_context for the model.
+    No identity or project selector is accepted. An unavailable turn carries reason and next_action.
+    """
+    from adaos.services.builder.dialogue_ingress import current_turn as read
+    return read()
+
+
+@_with_dialogue_reader
 def respond(text: str, *, frame, request_id: str, project=None, projects=(), reviews=(),
             run=None, route=None, reply_to=None, project_matches=None, evidence=(), conversation_context=None,
             conversation_id=None, thread_id=None, locale=None, cancelled=None,
@@ -92,6 +107,7 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
             "selection_source": source, "context_read": receipt}
 
 
+@_with_dialogue_reader
 def respond_in_application(text: str, *, application_id: str, request_id: str, locale: str = "en",
                            conversation_context=None, conversation_id=None, thread_id=None,
                            cancelled=None, spend_scope=None, spend_run_id=None) -> dict[str, Any]:
@@ -306,5 +322,5 @@ def promote_teacher_candidate(
     )
 
 
-__all__ = ["emit_intent_proposal", "interpret_turn", "promote_teacher_candidate", "respond",
+__all__ = ["current_turn", "emit_intent_proposal", "interpret_turn", "promote_teacher_candidate", "respond",
            "respond_in_application", "semantic_output"]

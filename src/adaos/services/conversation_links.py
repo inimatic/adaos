@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Mapping
 
@@ -93,6 +94,12 @@ def builder_topic_ref(
     }
 
 
+def builder_intake_thread(webspace_id: str, focus_ref: str | None = None) -> str:
+    """Address unassigned Builder intake on this desktop or exact messenger focus."""
+    project = "intake." + hashlib.sha256(focus_ref.encode()).hexdigest() if focus_ref else None
+    return builder_topic_ref(webspace_id, project_id=project)["thread_id"]
+
+
 def ensure_builder_topic(
     webspace_id: str | None = None,
     *,
@@ -119,7 +126,7 @@ def ensure_builder_topic(
                 thread_id=topic["thread_id"],
                 title=_clean(title, f"Builder: {topic['project_id']}"),
                 created_by={"type": "skill", "id": BUILDER_SKILL},
-                meta={**topic, **dict(meta or {})},
+                meta={**dict(meta or {}), **topic},
             )
             stored = True
     except Exception:

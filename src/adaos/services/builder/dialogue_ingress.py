@@ -1,0 +1,121 @@
+"""Resolve the source of a Builder turn from transport, ledger and publisher authorities."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from functools import wraps
+from itertools import islice
+
+from adaos.sdk import access, development_tickets
+from adaos.sdk.developer import compositions
+from adaos.services import conversation_links, conversation_store
+from adaos.services.agent_context import get_ctx
+from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
+
+
+def _unavailable(reason: str, next_action: str) -> dict:
+    return {"status": "unavailable", "reason": reason, "next_action": next_action}
+
+
+@contextmanager
+def bind_messenger_user(skill: str, tool: str, metadata):
+    """Lend a verified principal to a bounded SDK read, never to the chat handler."""
+    invocation = current_invocation() or {}
+    actor = invocation.get("conversation_actor_id") or ""
+    transport = metadata.get("io_type")
+    if not actor.startswith(("transport:telegram:", "transport:max:")):
+        yield
+        return
+    from adaos.domain.personalization_access import ScopeRef, SubjectRef
+    from adaos.services.dialog_runtime import transport_focus_scope
+    from adaos.services.notifications.endpoints import EndpointService
+    from adaos.services.policy.caller import verified_caller
+
+    principal = None
+    workspace = invocation.get("webspace_id")
+    if (skill == conversation_links.BUILDER_SKILL and tool == "chat" and transport in {"telegram", "max"}
+            and workspace and workspace == metadata.get("webspace_id") and invocation.get("conversation_focus_ref")
+            and actor == f"transport:{transport}:{metadata.get('user_id')}"):
+        try:
+            focus = transport_focus_scope(workspace, metadata)
+        except ValueError:
+            focus = None
+        if focus == invocation["conversation_focus_ref"]:
+            principal = EndpointService().personal_dialog_principal(transport, metadata)
+    user = SubjectRef("user", principal.removeprefix("user:")) if principal else None
+    with verified_caller(user, ScopeRef("skill", conversation_links.BUILDER_SKILL)):
+        yield
+
+
+def with_dialogue_reader(function):
+    """Keep account use on private messengers scoped to the exact ledger turn."""
+    @wraps(function)
+    def invoke(*args, **kwargs):
+        from adaos.sdk.io.context import get_current_meta
+
+        actor = (current_invocation() or {}).get("conversation_actor_id") or ""
+        if not actor.startswith(("transport:telegram:", "transport:max:")):
+            return function(*args, **kwargs)
+        skill = getattr(get_ctx().skill_ctx.get(), "name", None)
+        with bind_messenger_user(skill, "chat", get_current_meta()):
+            if function.__name__ == "current_turn":
+                return function(*args, **kwargs)
+            turn = current_turn()
+            project = kwargs.get("project")
+            text = args[0] if args else kwargs.get("text")
+            if (turn["status"] != "ready" or text != turn["text"] or kwargs.get("request_id") != turn["source_message_id"]
+                    or kwargs.get("application_id", turn["application_id"]) != turn["application_id"]
+                    or (function.__name__ == "respond" and (":".join(project) if project else None) != turn.get("project_ref"))
+                    or any(kwargs.get(k, turn[k]) != turn[k] for k in ("conversation_id", "thread_id"))):
+                ru = str(kwargs.get("locale") or "").lower().startswith("ru")
+                return {"ok": False, "disposition": "input_required", "reason": turn.get("reason", "turn_scope_changed"),
+                        "next_action": turn.get("next_action", "reopen_original_topic"),
+                        "message": ("Откройте исходную тему Builder под своей учётной записью." if ru
+                                    else "Open the original Builder topic with your signed-in account."),
+                        "source_message_id": kwargs.get("request_id"), "effects": [], "proposals": []}
+            for key in ("conversation_id", "thread_id", "conversation_context"):
+                kwargs[key] = turn[key]
+            return function(*args, **kwargs)
+    return invoke
+
+
+def current_turn() -> dict:
+    invocation = current_invocation() or {}
+    workspace = invocation.get("webspace_id")
+    source = dialog_source_message_id(workspace)
+    if not source or getattr(get_ctx().skill_ctx.get(), "name", None) != conversation_links.BUILDER_SKILL:
+        return _unavailable("verified_builder_message_required", "open_builder_chat")
+    actor = invocation["conversation_actor_id"]
+    user = access.current_user()
+    if not user or (actor.startswith("user:") and actor != "user:" + user["id"]):
+        return _unavailable("verified_user_required", "open_authenticated_builder_or_link_messenger")
+    try:
+        access.require("workspace.read")
+        access.require("applications.develop")
+        plans = development_tickets._publisher_plans("applications.develop")
+    except PermissionError:
+        return _unavailable("development_access_required", "request_development_access")
+    turn = conversation_store.owned_user_turn(source, webspace_id=workspace, channel_id=conversation_links.BUILDER_CHANNEL_ID,
+                                              owner=conversation_links.BUILDER_OWNER)
+    if not turn:
+        return _unavailable("source_message_unavailable", "reopen_original_topic")
+    thread = turn["thread_id"]
+    base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"], "webspace_id": workspace}
+    if thread == conversation_links.builder_intake_thread(workspace, invocation.get("conversation_focus_ref") or actor):
+        projects = [{"project_ref": "project:" + app.legacy_project_id, "name": app.display.get("title") or app.application_id}
+                    for app in islice(plans.publisher_applications(), 32)]
+        return {**base, "scope": "projectless", "application_id": None, "projects": projects}
+    prefix = "prompt-project:"
+    if thread.startswith(prefix):
+        component = thread[len(prefix):]
+        kind, _, identity = component.partition(":")
+        if kind in {"scenario", "skill"} and identity:
+            try:
+                project = compositions.project_for_component(component)
+            except compositions.ProjectOwnershipAmbiguous:
+                project = None
+            if project and project.get("primary_ref") == component:
+                apps = [app for app in plans.publisher_applications() if app.legacy_project_id == project["id"]]
+                if len(apps) == 1:
+                    return {**base, "scope": "application", "application_id": apps[0].application_id,
+                            "project_ref": component}
+    return _unavailable("project_topic_unresolved", "open_project_in_builder")

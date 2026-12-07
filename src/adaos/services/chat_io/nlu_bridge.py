@@ -415,11 +415,19 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 payload["webspace_id"] = webspace_id
             if meta:
                 payload["_meta"] = meta
+            from adaos.services import dialog_runtime
+            from adaos.services.yjs.webspace import coerce_webspace_id
+            addressed = coerce_webspace_id(webspace_id) if transport_verified else None
+            try:
+                focus = dialog_runtime.transport_focus_scope(addressed, meta) if addressed else None
+            except ValueError:
+                focus = None
             with verified_invocation(
                 request_id=idempotency_key if transport_verified else None,
                 idempotency_key=idempotency_key if transport_verified else None,
-                webspace_id=webspace_id if transport_verified else None,
+                webspace_id=addressed,
                 conversation_actor_id=actor_id if transport_verified else None,
+                conversation_focus_ref=focus,
             ):
                 bus.publish(
                     Event(
