@@ -180,16 +180,20 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
     base = tmp_path / "node"
     base.mkdir()
     dotenv = tmp_path / "isolated.env"
-    dotenv.write_text("", encoding="utf-8")
+    dotenv.write_text(f"ADAOS_REALTIME_IMPLEMENTATION={implementation}\n", encoding="utf-8")
     env = fixture_environment(base, ports, dotenv)
-    env["ADAOS_REALTIME_IMPLEMENTATION"] = implementation
     if implementation == "go":
-        env.update({"ADAOS_REALTIME_GO_BINARY": str(Path(os.environ["ADAOS_E2E_GO_SIDECAR_BINARY"]).resolve()),
-                    # The companion launcher is real; the authenticated Root
-                    # route has its own protocol-level fixture. This disposable
-                    # node intentionally has no real hub identity/certificate.
-                    "ADAOS_REALTIME_RTC_OWNER": "sidecar", "ADAOS_REALTIME_ROOT_ROUTE_V1": "0",
-                    "ADAOS_REALTIME_RTC_CONTROL_PORT": str(rtc_port)})
+        # Select the implementation via the persisted shared dotenv, as an
+        # OS-recovered Supervisor must do without the installing shell's env.
+        binary = str(Path(os.environ["ADAOS_E2E_GO_SIDECAR_BINARY"]).resolve())
+        with dotenv.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f"ADAOS_REALTIME_GO_BINARY={json.dumps(binary)}\n"
+                # The companion launcher is real; the authenticated Root
+                # route has a separate protocol-level fixture.
+                "ADAOS_REALTIME_RTC_OWNER=sidecar\nADAOS_REALTIME_ROOT_ROUTE_V1=0\n"
+                f"ADAOS_REALTIME_RTC_CONTROL_PORT={rtc_port}\n"
+            )
     _prepare_node(env, core, root)
     assert_source_intact()
     url = f"http://127.0.0.1:{sup}/api/supervisor"
@@ -217,11 +221,14 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
         result.raise_for_status()
         return result.json()
 
-    def post(path):
+    def cli(*args):
         assert_source_intact()
-        response = http.post(url + path, json={"reason": "fixture.lifecycle"}, timeout=180)
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "adaos", *args], cwd=ROOT, env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240,
+        )
         assert_source_intact()
-        assert response.status_code == 200, response.text[:1000]
+        assert result.returncode == 0, (result.stdout + result.stderr)[-6000:]
 
     def sidecar_binding(value):
         proc = (value.get("sidecar") or {}).get("process") or {}
@@ -233,6 +240,11 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             pid = int(diagnostic["pid"])
             epoch = diagnostic["transport_epoch"]
             if epoch and fixture_owns(pid):
+                actual = psutil.Process(pid)
+                if implementation == "go":
+                    assert Path(actual.exe()).resolve() == Path(binary).resolve(), "Go profile started another executable"
+                else:
+                    assert "adaos.services.realtime_sidecar" in actual.cmdline(), "Python profile started another worker"
                 return (pid, epoch)
         except (OSError, ValueError, IndexError, KeyError, psutil.Error):
             pass
@@ -305,7 +317,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             previous_core = core_listener_pid()
             for _ in range(2):
                 started = time.monotonic()
-                post("/runtime/restart")
+                cli("restart")
                 current = wait_until(status, lambda value: ready(value) and
                                      value["runtime_instance_id"] != previous["runtime_instance_id"],
                                      label="new Core identity")
@@ -344,7 +356,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert core_listener_pid() == previous_core
             assert sidecar_binding(recovered)[1] != epoch
             receipt["steps"].append(evidence(recovered))
-            post("/node/stop")
+            cli("stop")
             stopped = wait_until(status, lambda value: not value.get("desired_running") and not value.get("managed_alive"),
                                  seconds=30, label="full-node stop")
             assert not ((stopped.get("sidecar") or {}).get("process") or {}).get("managed_alive")
@@ -365,24 +377,51 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert not held.get("managed_alive") and not core_listener_pid()
             assert not ((held.get("sidecar") or {}).get("process") or {}).get("listener_running")
             receipt["steps"].append({**evidence(held), "operator_stop_recovered": True})
+            cli("start")
+            again = wait_until(status, ready, label="top-level CLI start on retained Supervisor")
+            assert again["runtime_instance_id"] != recovered["runtime_instance_id"]
+            assert again["operator_stop"] is None
+            receipt["steps"].append({**evidence(again), "root_cli_start": True})
             if implementation == "go":
                 # The CLI explicitly starting a node also works when its
                 # previous stopped Supervisor no longer exists. The OS
                 # autostart/recovery invocation never sets this flag.
-                held_pid = held["supervisor_pid"]
+                cli("stop")
+                held_pid = again["supervisor_pid"]
                 assert fixture_owns(held_pid)
                 victim = psutil.Process(held_pid)
                 victim.kill()
                 victim.wait(timeout=10)
                 process.wait(timeout=10)
                 process = launch_supervisor(explicit_start=True)
-            else:
-                post("/node/start")
-            again = wait_until(status, ready, label="same Supervisor node restart")
-            assert again["runtime_instance_id"] != recovered["runtime_instance_id"]
-            assert again["operator_stop"] is None
-            receipt["steps"].append({**evidence(again), "explicit_cli_launch": implementation == "go"})
-            post("/node/stop")
+                restarted = wait_until(status, ready, label="explicit launch after held Supervisor was lost")
+                assert restarted["runtime_instance_id"] != again["runtime_instance_id"]
+                assert restarted["operator_stop"] is None
+                receipt["steps"].append({**evidence(restarted), "explicit_cli_launch": True})
+                # Bootstrap may deliberately choose Python for a node whose
+                # Go worker was transport-only. Retire the entire old owner,
+                # retain the node base, then select the new persisted profile.
+                # No automatic binary fallback or authority transfer occurs.
+                cli("stop")
+                stopped_pid = restarted["supervisor_pid"]
+                assert fixture_owns(stopped_pid)
+                victim = psutil.Process(stopped_pid)
+                victim.kill()
+                victim.wait(timeout=10)
+                process.wait(timeout=10)
+                dotenv.write_text("ADAOS_REALTIME_IMPLEMENTATION=python\n", encoding="utf-8")
+                implementation = "python"
+                process = launch_supervisor()
+                wait_until(status, lambda value: not value.get("desired_running")
+                           and (value.get("operator_stop") or {}).get("state") == "confirmed",
+                           label="Python profile inherits explicit node stop")
+                cli("start")
+                switched = wait_until(status, ready, label="cold Go to Python transport replacement")
+                assert switched["source_profile"] == restarted["source_profile"]
+                assert switched["runtime_instance_id"] != restarted["runtime_instance_id"]
+                assert switched["active_slot"] is None
+                receipt["steps"].append({**evidence(switched), "cold_switch_to_python": True})
+            cli("stop")
             receipt["ok"] = True
         finally:
             (tmp_path / "supervised-qualification.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")

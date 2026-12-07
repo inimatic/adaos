@@ -60,6 +60,15 @@ from adaos.services.workspace_sync import workspace_kind_names as _workspace_syn
 _INSTALL_LANGUAGES = {"en": "en-US", "ru": "ru-RU"}
 
 
+def _selected_autostart_spec(ctx, *, checkout: bool | None = None, **kwargs):
+    """Use the same source selection for install and autostart enable."""
+    from adaos.apps.cli.supervised_node import checkout_source
+    from adaos.services.core_update_policy import current_env_type
+
+    use_checkout = checkout if checkout is not None else current_env_type(ctx.settings) == "dev"
+    return default_autostart_spec(ctx, checkout=checkout_source() if use_checkout else None, **kwargs)
+
+
 def _run_safe(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
@@ -714,7 +723,7 @@ def install(
 
     if autostart:
         try:
-            spec = default_autostart_spec(ctx)
+            spec = _selected_autostart_spec(ctx)
             res = autostart_enable(ctx, spec)
             installed["autostart"] = res
         except Exception as exc:
@@ -2202,14 +2211,10 @@ def autostart_enable_cmd(
     json_output: bool = typer.Option(False, "--json", help=_("cli.option.json")),
 ):
     ctx = get_ctx()
-    from adaos.apps.cli.supervised_node import checkout_source
-
-    use_checkout = checkout if checkout is not None else str(getattr(ctx.settings, "env_type", "prod")).lower() == "dev"
-    spec = default_autostart_spec(ctx, host=host, port=port, token=token,
-                                 checkout=checkout_source() if use_checkout else None)
-    if base_dir:
-        spec.env["ADAOS_BASE_DIR"] = str(base_dir)
     try:
+        spec = _selected_autostart_spec(ctx, host=host, port=port, token=token, checkout=checkout)
+        if base_dir:
+            spec.env["ADAOS_BASE_DIR"] = str(base_dir)
         res = autostart_enable(
             ctx,
             spec,
@@ -2217,7 +2222,7 @@ def autostart_enable_cmd(
             run_as=run_as,
             create_user=bool(create_user),
         )
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(1) from exc
     if json_output:

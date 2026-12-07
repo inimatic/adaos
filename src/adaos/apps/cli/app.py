@@ -127,16 +127,26 @@ def _should_reexec_repo_venv() -> bool:
     return not _same_executable_path(preferred, sys.executable)
 
 
-def _should_preserve_repo_runtime_for_api_command(
+def _should_preserve_selected_node_runtime(
     argv: list[str] | tuple[str, ...] | None = None,
 ) -> bool:
     """Node controls use the selected CLI, never a historical slot's CLI."""
 
     if os.getenv("ADAOS_CLI_SLOT_BOUND") == "1":
         return False
-    return _cli_command_tokens(argv)[:2] in (
+    tokens = _cli_command_tokens(argv)
+    if not tokens:
+        return False
+    if tokens[0] in {"start", "stop", "restart"}:
+        return True
+    if tokens[:2] in (
         ["dev", "serve"], ["api", "serve"], ["api", "restart"], ["api", "stop"],
-    )
+        ["autostart", "enable"], ["autostart", "status"], ["autostart", "disable"], ["autostart", "restart"],
+    ):
+        return True
+    # Bootstrap exports ENV_TYPE before invoking install. A stale slot
+    # selector must not redirect a development bootstrap to its old code.
+    return tokens[0] == "install" and os.getenv("ENV_TYPE", "").strip().lower() == "dev"
 
 
 def _should_reexec_active_slot_venv(
@@ -147,7 +157,7 @@ def _should_reexec_active_slot_venv(
         return False
     if os.getenv("ADAOS_DISABLE_ACTIVE_SLOT_PYTHON_REEXEC") == "1":
         return False
-    if _should_preserve_repo_runtime_for_api_command(argv):
+    if _should_preserve_selected_node_runtime(argv):
         return False
     preferred, _, _ = _active_slot_manifest_payload()
     if not preferred:
@@ -204,7 +214,7 @@ def _maybe_reexec_active_slot_venv():
 def _apply_active_slot_manifest_environment_if_current() -> bool:
     if os.getenv("ADAOS_DISABLE_ACTIVE_SLOT_ENV_APPLY") == "1":
         return False
-    if _should_preserve_repo_runtime_for_api_command():
+    if _should_preserve_selected_node_runtime():
         return False
     preferred, extra_env, repo_dir = _active_slot_manifest_payload()
     if not preferred or not _same_executable_path(preferred, sys.executable):
@@ -668,6 +678,12 @@ app.add_typer(dev.app, name="dev", help=_("cli.help_dev"))
 # Root-level setup helpers
 app.command("install", help=_("cli.install.help"))(setup_cmd.install)
 app.command("update", help=_("cli.update.help"))(setup_cmd.update)
+
+# One node lifecycle, shared with the API and dev subcommands. In particular,
+# restart replaces Core only; it must never restart the OS service or sidecar.
+app.command("start")(api.serve)
+app.command("stop")(api.stop)
+app.command("restart")(api.restart)
 
 # ---- Фильтрация интеграций по ENV ----
 _tts = _read("ADAOS_TTS", "native")

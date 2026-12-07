@@ -71,6 +71,10 @@ _AUTOSTART_PASSTHROUGH_ENV_KEYS = (
     "ADAOS_CORE_UPDATE_ARCHIVE_TOKEN",
     "ADAOS_CORE_UPDATE_REPO_URL",
     "ADAOS_REALTIME_ENABLE",
+    "ADAOS_REALTIME_IMPLEMENTATION",
+    "ADAOS_REALTIME_GO_BINARY",
+    "ADAOS_REALTIME_RTC_OWNER",
+    "ADAOS_REALTIME_ROOT_ROUTE_V1",
     "HUB_REALTIME_ENABLE",
     "ADAOS_REALTIME_ROUTE_PROXY_ENABLE",
     "ADAOS_REALTIME_ALLOW_API_FALLBACK",
@@ -1929,6 +1933,20 @@ def enable(
     scope = scope_norm  # type: ignore[assignment]
 
     base_dir = _base_dir_from_spec(ctx, spec)
+    from adaos.services.realtime_profile import validate_realtime_profile
+    from adaos.services.runtime_dotenv import runtime_dotenv_overrides
+
+    shared_dotenv = spec.env.get("ADAOS_SHARED_DOTENV_PATH")
+    effective_env = {**os.environ, **spec.env}
+    if shared_dotenv:
+        effective_env.update(runtime_dotenv_overrides(shared_dotenv))
+    try:
+        validate_realtime_profile(
+            effective_env.get("ADAOS_REALTIME_IMPLEMENTATION") or "python",
+            base_dir=base_dir, env=effective_env,
+        )
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from None
     checkout = spec.env.get(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE
     if checkout:
         from adaos.services.runtime_paths import source_checkout_base_dir_conflict

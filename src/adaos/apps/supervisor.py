@@ -10063,6 +10063,12 @@ async def _startup() -> None:
     owner.__enter__()
     app.state.supervisor_owner = owner
     try:
+        from adaos.services.realtime_profile import validate_realtime_profile
+
+        validate_realtime_profile(
+            os.getenv("ADAOS_REALTIME_IMPLEMENTATION") or "python",
+            base_dir=current_base_dir(), env=os.environ,
+        )
         init_ctx()
         manager = SupervisorManager(runtime_host=args.host, runtime_port=args.port, token=_resolved_token(args.token), checkout_source=checkout)
         app.state.manager = manager
@@ -10104,6 +10110,13 @@ def main() -> None:
     args = _parse_args()
     if bool(args.checkout) != bool(args.checkout_python):
         raise SystemExit("--checkout and --checkout-python must be selected together")
+    # Windows scheduled tasks don't source shell dotenv files. The common
+    # Supervisor, not a terminal's inherited environment, must select the
+    # same realtime profile after OS recovery on every supported platform.
+    from adaos.services.runtime_dotenv import apply_runtime_dotenv_overrides
+
+    dotenv = os.getenv("ADAOS_SHARED_DOTENV_PATH") or (Path(args.checkout) / ".env" if args.checkout else None)
+    apply_runtime_dotenv_overrides(dotenv_path=dotenv)
     if args.token:
         os.environ["ADAOS_TOKEN"] = str(args.token)
     os.environ["ADAOS_SUPERVISOR_ENABLED"] = "1"

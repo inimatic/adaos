@@ -146,7 +146,7 @@ class LocalSupervisor:
         if status is not None:
             self._verify_source(status, source=source, host=host, port=port)
             if foreground:
-                raise RuntimeError("Supervisor already running; use api restart or api stop")
+                raise RuntimeError("Supervisor already running; use adaos restart or adaos stop")
             self._post("node/start", "cli.node.start")
             return self._wait_ready()
 
@@ -193,7 +193,7 @@ class LocalSupervisor:
     def restart(self) -> dict[str, Any]:
         status = self._status()
         if status is None:
-            raise RuntimeError("No verified Supervisor; start the node with dev serve or autostart")
+            raise RuntimeError("No verified Supervisor; use adaos start or recover its autostart service")
         self._post("runtime/restart", "cli.runtime.restart")
         return self._wait_ready(old_instance=status.get("runtime_instance_id"))
 

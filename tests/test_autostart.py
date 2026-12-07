@@ -62,6 +62,45 @@ class _FakeCtx:
         self.settings = _FakeSettings()
 
 
+def test_checkout_autostart_persists_realtime_implementation(monkeypatch, tmp_path):
+    from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+    from adaos.services import autostart
+
+    checkout = CheckoutRuntimeSource(tmp_path / "repo", tmp_path / "python")
+    dotenv = tmp_path / ".env"
+    for key in ("ADAOS_REALTIME_IMPLEMENTATION", "ADAOS_REALTIME_GO_BINARY", "ADAOS_REALTIME_RTC_OWNER"):
+        monkeypatch.delenv(key, raising=False)
+    dotenv.write_text(
+        "ADAOS_REALTIME_IMPLEMENTATION=go\nADAOS_REALTIME_GO_BINARY=qualified-adaosd\n"
+        "ADAOS_REALTIME_RTC_OWNER=sidecar\nADAOS_SUPERVISOR_ENABLED=0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(autostart, "_shared_dotenv_path", lambda ctx: dotenv)
+    spec = autostart.default_spec(_FakeCtx(tmp_path / "base"), checkout=checkout)
+    assert spec.env["ADAOS_SUPERVISOR_ENABLED"] == "1"
+    assert spec.env["ADAOS_REALTIME_IMPLEMENTATION"] == "go"
+    assert spec.env["ADAOS_REALTIME_GO_BINARY"] == "qualified-adaosd"
+    assert spec.env["ADAOS_REALTIME_RTC_OWNER"] == "sidecar"
+    assert "--checkout" in spec.argv
+    wrapper = tmp_path / "autostart.ps1"
+    autostart._write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
+    assert autostart._parse_wrapper_env(wrapper)["ADAOS_REALTIME_IMPLEMENTATION"] == "go"
+
+
+def test_autostart_rejects_unretired_go_authority_before_service_work(monkeypatch, tmp_path):
+    from adaos.services import autostart
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES=desktop\n", encoding="utf-8")
+    spec = autostart.AutostartSpec("adaos", ("python",), {
+        "ADAOS_BASE_DIR": str(tmp_path / "base"), "ADAOS_REALTIME_IMPLEMENTATION": "python",
+        "ADAOS_SHARED_DOTENV_PATH": str(dotenv),
+    })
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: pytest.fail("must not allocate a slot"))
+    monkeypatch.setattr(autostart, "_run", lambda *args, **kwargs: pytest.fail("must not change service"))
+    with pytest.raises(RuntimeError, match="Yjs shadow/authority"):
+        autostart.enable(_FakeCtx(tmp_path), spec)
+
+
 class _FakeProc:
     def __init__(
         self,

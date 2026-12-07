@@ -8,6 +8,8 @@ from adaos.services import runtime_dotenv
 def test_runtime_dotenv_allows_realtime_sidecar_keys() -> None:
     assert runtime_dotenv._is_runtime_key("ADAOS_REALTIME_REMOTE_WS_URL")
     assert runtime_dotenv._is_runtime_key("ADAOS_REALTIME_ALLOW_API_FALLBACK")
+    assert runtime_dotenv._is_runtime_key("ADAOS_REALTIME_IMPLEMENTATION")
+    assert runtime_dotenv._is_runtime_key("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES")
 
 
 def test_runtime_dotenv_allows_core_owned_automation_transport_keys() -> None:

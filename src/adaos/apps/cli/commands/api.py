@@ -583,11 +583,16 @@ def serve_supervised_node(
 
     try:
         conf = load_config()
-        host, port = _resolve_bind(
-            conf, host, port,
-            explicit_host=ctx.get_parameter_source("host") == ParameterSource.COMMANDLINE,
-            explicit_port=ctx.get_parameter_source("port") == ParameterSource.COMMANDLINE,
-        )
+        explicit_host = ctx.get_parameter_source("host") == ParameterSource.COMMANDLINE
+        explicit_port = ctx.get_parameter_source("port") == ParameterSource.COMMANDLINE
+        # This is an operator's node start, not a Supervisor worker launch.
+        # Honour the node's configured local endpoint when no bind override
+        # was supplied, also with ADAOS_SUPERVISOR_ENABLED=1 in dev.
+        saved_bind = _resolve_stop_bind(conf) if not (explicit_host or explicit_port) else None
+        if saved_bind:
+            host, port = saved_bind
+        else:
+            host, port = _resolve_bind(conf, host, port, explicit_host=explicit_host, explicit_port=explicit_port)
         source = checkout_source() if checkout else None
         status = LocalSupervisor(token=token).start(source=source, host=host, port=port, foreground=foreground)
         typer.echo(f"AdaOS {status.get('runtime_state')} at {status.get('runtime_url')}")

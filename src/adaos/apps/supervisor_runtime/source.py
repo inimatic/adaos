@@ -109,6 +109,7 @@ class CheckoutRuntimeSource:
         env.update({
             SOURCE_MODE_ENV: CHECKOUT_SOURCE_MODE,
             "ENV_TYPE": "dev",
+            "ADAOS_SUPERVISOR_ENABLED": "1",
             "PYTHONPATH": str(self.repo_root / "src"),
             "ADAOS_RUNTIME_LAUNCH_MODE": "supervised_checkout",
             "ADAOS_SKIP_PENDING_CORE_UPDATE": "1",

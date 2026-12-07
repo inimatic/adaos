@@ -251,6 +251,47 @@ def test_cli_serve_delegates_one_supervisor_profile(monkeypatch):
     assert call.call_args.kwargs["checkout"] is False
 
 
+def test_root_node_lifecycle_reuses_the_same_supervisor(monkeypatch, tmp_path):
+    from adaos.apps.cli import app as cli_app
+
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setattr(cli_app, "init_ctx", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_app, "ensure_environment", lambda: None)
+    monkeypatch.setattr(api_cmd, "load_config", lambda: SimpleNamespace(
+        role="hub", local_api_url="http://127.0.0.1:8877",
+    ))
+    manager = Mock()
+    manager.start.return_value = {"runtime_state": "ready", "runtime_url": "http://127.0.0.1:8877"}
+    manager.restart.return_value = manager.start.return_value
+    monkeypatch.setattr(supervised_node, "LocalSupervisor", lambda **kwargs: manager)
+    source = object()
+    monkeypatch.setattr(supervised_node, "checkout_source", lambda: source)
+    runner = CliRunner()
+    for args in (["start"], ["restart"], ["stop"]):
+        result = runner.invoke(cli_app.app, args)
+        assert result.exit_code == 0, result.output
+    manager.start.assert_called_once_with(source=source, host="127.0.0.1", port=8877, foreground=False)
+    manager.restart.assert_called_once_with()
+    manager.stop.assert_called_once_with()
+
+
+@pytest.mark.parametrize("environment,explicit,use_checkout", [
+    ("dev", None, True), ("prod", None, False), ("prod", True, True), ("dev", False, False),
+])
+def test_autostart_source_selection_is_shared(monkeypatch, environment, explicit, use_checkout):
+    from adaos.apps.cli.commands import setup
+
+    ctx = SimpleNamespace(settings=SimpleNamespace(env_type=environment))
+    source = object()
+    monkeypatch.setattr(supervised_node, "checkout_source", lambda: source)
+    spec = Mock()
+    monkeypatch.setattr(setup, "default_autostart_spec", spec)
+    setup._selected_autostart_spec(ctx, checkout=explicit)
+    spec.assert_called_once_with(ctx, checkout=source if use_checkout else None)
+
+
 def test_local_supervisor_checks_identity_and_delegates(monkeypatch, checkout, tmp_path):
     monkeypatch.setattr(supervised_node, "current_base_dir", lambda: tmp_path)
     monkeypatch.setattr(supervised_node, "load_config", lambda: SimpleNamespace(node_id="node", subnet_id="net"))
