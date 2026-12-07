@@ -1429,6 +1429,56 @@ def test_realtime_sidecar_diag_cache_does_not_block_asyncio_owner_loop(
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize(
+    ("kind", "path", "message"),
+    [("ws", "/ws", "control-ready"), ("yws", "/yws/default", b"first-sync")],
+)
+def test_realtime_sidecar_browser_attach_tolerates_bounded_runtime_handshake_delay(
+    monkeypatch: pytest.MonkeyPatch, kind: str, path: str, message
+) -> None:
+    runtime_port = _free_port()
+    ws_proxy_port = _free_port()
+    yws_proxy_port = _free_port()
+    proxy_port = ws_proxy_port if kind == "ws" else yws_proxy_port
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_RUNTIME_PORT", str(runtime_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_proxy_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_proxy_port))
+
+    async def _run() -> None:
+        websockets = pytest.importorskip("websockets")
+        accepted = []
+
+        async def _delayed_upgrade(*_args):
+            # Reproduce a busy runtime's normal HTTP upgrade, not an
+            # authenticated session failure or an already accepted writer.
+            await asyncio.sleep(3.0)
+            return None
+
+        async def _echo(websocket, _path=None):
+            accepted.append(True)
+            async for payload in websocket:
+                await websocket.send(payload)
+
+        upstream = await websockets.serve(
+            _echo, "127.0.0.1", runtime_port,
+            process_request=_delayed_upgrade, compression=None,
+        )
+        server = RealtimeSidecarServer(host="127.0.0.1", port=0)
+        await server.start()
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{proxy_port}{path}") as client:
+                await client.send(message)
+                assert await asyncio.wait_for(client.recv(), timeout=7.0) == message
+                assert accepted == [True]
+        finally:
+            await server.close()
+            upstream.close()
+            await upstream.wait_closed()
+
+    asyncio.run(_run())
+
+
 def test_realtime_sidecar_route_proxy_relays_local_websocket_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
