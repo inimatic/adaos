@@ -76,6 +76,7 @@ def compare(package, descriptor, inventory):
         "declared_commands": sorted(expected_intents), "matched_commands": sorted(exact_commands),
         "examples": {"expected": len(expected_templates), "observed": len(templates)},
         "matchers": {"expected": len(expected_matchers), "observed": len(matchers)},
+        "vocabulary_conflicts": catalog.get("vocabulary_conflicts"),
     }
 
 

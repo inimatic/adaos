@@ -12,7 +12,8 @@ from adaos.services.pending_action_projection import project_pending_action_from
 from adaos.services.trial_permission_actions import owner_ref
 
 
-def test_review_survives_skill_scenario_projection_restart_and_external_verdict(tmp_path, monkeypatch):
+@pytest.mark.parametrize("verdict", ["revise", "accept_result"])
+def test_review_survives_skill_scenario_projection_restart_and_external_verdict(tmp_path, monkeypatch, verdict):
     ctx = get_ctx()
     principal = owner_ref(ctx)
     dest = {"scenario_id": "player", "webspace_id": "desk", "zone": "lo", "subnet_id": trial_review_actions.current_subnet_id(ctx)}
@@ -23,7 +24,8 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
              "candidate_digest": ref["package_digest"], "release_digest": ref["release_digest"]}
     ready = {"ok": True, "mode": "immutable_candidate_trial_workspace", "trial": trial, "activation": activation,
              "changelog": {"changes": ["Resume a scan from its checkpoint"]}}
-    session = {"status": "completed", "change_set_id": "change-1", "last_result_summary": {"changed_path_count": 2, "tests": "passed"}}
+    session = {"status": "completed", "change_set_id": "change-1", "object_type": "skill",
+               "object_id": "player_agent", "last_result_summary": {"changed_path_count": 2, "tests": "passed"}}
     selection = SimpleNamespace(source="local_trial", release_digest=ref["release_digest"], runtime_root_ref="trial:player")
     release = SimpleNamespace(accepted_candidate_id=ref["candidate_id"])
     monkeypatch.setattr(trial_reviews.ApplicationStore, "get_application",
@@ -65,6 +67,32 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
     activation["candidate_ref"] = {**ref, "release_digest": "sha256:" + "c"*64}
     assert service.trial_review(nid) is None
     activation["candidate_ref"] = deepcopy(ref)
+    if verdict == "accept_result":
+        from adaos.services.builder.automation import BuilderAutomationService
+        args = dict(candidate_id=ref["candidate_id"], candidate_digest=ref["package_digest"], webspace_id="desk", actor=principal)
+        with pytest.raises(ValueError):
+            restarted.accept_review(nid, **{**args, "webspace_id": "other"})
+        with pytest.raises(ValueError):
+            restarted.accept_review(nid, **{**args, "candidate_digest": "sha256:" + "d"*64})
+        calls = []
+        def accept_result(**command):
+            calls.append(command)
+            assert command == dict(object_type="skill", object_id="player_agent", decision="accept_result",
+                                   actor=principal, expected_candidate_id=ref["candidate_id"],
+                                   expected_candidate_digest=ref["package_digest"])
+            trial.update(status="reviewed", decision="accept_result")
+            write_skill()
+            raise RuntimeError("response lost after persisting review")
+        monkeypatch.setattr(BuilderAutomationService, "from_context", lambda: SimpleNamespace(decide_aprobation=accept_result))
+        with pytest.raises(RuntimeError, match="response lost"):
+            restarted.accept_review(nid, **args)
+        receipt = ComponentUpdateService(tmp_path).accept_review(nid, **args)
+        assert receipt["status"] == "reviewed" and not receipt["workspace_committed"]
+        assert restarted.accept_review(nid, **args) == receipt and len(calls) == 1
+        assert restarted.reconcile_trial_reviews(ctx) == []
+        assert conversation_store.get_interaction(identity)["metadata"]["domain_verdict"] == "accept_result"
+        assert restarted.trial_review(nid) is None
+        return
     trial.update(status="rejected", decision="revise")
     write_skill()
     assert restarted.reconcile_trial_reviews(ctx) == []

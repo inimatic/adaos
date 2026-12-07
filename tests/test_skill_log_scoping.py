@@ -452,6 +452,45 @@ def test_skill_context_logs_route_to_skill_runtime_log_not_platform_log(tmp_path
         clear_ctx()
 
 
+def test_trial_runtime_log_releases_workspace_and_retains_late_queue_records(tmp_path: Path) -> None:
+    from adaos.services.applications.trial_runtime import TrialPaths
+    from adaos.services.artifact_pipeline.storage import replace_with_retry
+    from adaos.services.logging import SkillContextCaptureFilter, SkillContextLogRouter
+
+    node_paths = PathProvider(tmp_path / "node")
+    root = tmp_path / "trial"
+    source = root / "skills" / "scan"
+    source.mkdir(parents=True)
+    paths = TrialPaths(SimpleNamespace(paths=node_paths), root)
+    skill_ctx = InprocSkillContext()
+    ctx = SimpleNamespace(paths=paths, skill_ctx=skill_ctx, application_log_identity=("media", "1.2.3"))
+    router = SkillContextLogRouter(node_paths, level=logging.DEBUG)
+    try:
+        set_ctx(ctx)
+        assert skill_ctx.set("scan", source)
+        log_path = skill_ctx.get().runtime_log_path
+        record = logging.makeLogRecord({"name": "adaos.scan", "levelno": logging.INFO, "msg": "scan checkpoint"})
+        SkillContextCaptureFilter().filter(record)
+        assert record.adaos_skill_log_root == str(root)
+        skill_ctx.clear()
+        clear_ctx()
+        router.handle(record)
+        assert not router._handlers
+        archived = tmp_path / "archive"
+        replace_with_retry(root, archived, attempts=1)
+        record.msg = "scan stopped"
+        router.handle(record)
+        assert not root.exists()
+        evidence = (archived / log_path.relative_to(root)).read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line)["msg"] for line in evidence] == ["scan checkpoint"]
+        late_log, = (node_paths.logs_dir() / "detached").glob("*/" + log_path.relative_to(root).as_posix())
+        assert json.loads(late_log.read_text(encoding="utf-8"))["msg"] == "scan stopped"
+    finally:
+        router.close()
+        skill_ctx.clear()
+        clear_ctx()
+
+
 def test_skill_exception_capture_avoids_traceback_formatter_and_cross_thread_frames(
     tmp_path: Path,
     monkeypatch,

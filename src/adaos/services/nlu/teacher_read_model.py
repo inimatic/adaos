@@ -834,6 +834,9 @@ def _package_authoring_inventory(
         "source_digest": package.package_digest,
         "workflow_digest": package.workflow_artifact.definition_digest if package.workflow_artifact else None,
         "commands": commands,
+        "vocabulary_conflicts": [
+            d["details"] for d in validation.report["diagnostics"] if d["code"] == "conversational.vocabulary.ambiguous"
+        ],
     }
     rows = [
         _template_row(

@@ -347,6 +347,36 @@ def is_catalog_vocabulary(item: Mapping[str, Any]) -> bool:
     )
 
 
+def _ambiguous_vocabulary(examples_source: Mapping[str, Any], matchers_source: Mapping[str, Any]) -> list[dict[str, Any]]:
+    diagnostics = []
+    for kind, entries in (("example", examples_source.get("examples")), ("matcher", matchers_source.get("matchers"))):
+        groups: dict[tuple, list[Mapping[str, Any]]] = {}
+        for item in entries if isinstance(entries, list) else ():
+            if not isinstance(item, Mapping) or not is_catalog_vocabulary(item):
+                continue
+            locale = str(item.get("locale") or "").casefold()
+            if kind == "example":
+                key = (locale, _normalized_phrase(item.get("text")))
+            else:
+                # Only identical matcher semantics are proven here. Overlap between different regexes needs turn tests.
+                flags = item.get("flags")
+                if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
+                    continue
+                key = (locale, str(item.get("kind")), str(item.get("pattern")), tuple(sorted(flags)))
+            groups.setdefault(key, []).append(item)
+        for key, items in groups.items():
+            intents = sorted({str(item.get("intent_id")) for item in items})
+            if len(intents) > 1:
+                diagnostics.append(_diagnostic(
+                    "conversational.vocabulary.ambiguous", f"{kind}s.yaml",
+                    "The same input has multiple intent labels in this locale. Distinguish the phrases or require context.",
+                    severity="warning",
+                    details={"kind": kind, "locale": key[0], "intent_ids": intents,
+                             "source_ids": sorted(str(item.get("id")) for item in items)},
+                ))
+    return diagnostics
+
+
 def _transition_by_id(compiled: CompiledWorkflowDefinition) -> dict[str, Any]:
     return {transition.transition_id: transition for transition in compiled.transitions}
 
@@ -375,6 +405,7 @@ def _cross_check_package(
     require_operation_catalog: bool,
 ) -> list[dict[str, Any]]:
     diagnostics: list[dict[str, Any]] = []
+    diagnostics.extend(_ambiguous_vocabulary(examples_source, matchers_source))
     package_id = str(manifest.get("package_id") or "").strip()
     for name, source in (
         ("input.yaml", input_source),

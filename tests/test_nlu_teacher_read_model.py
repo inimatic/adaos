@@ -68,6 +68,38 @@ def test_authoring_reads_the_bound_package_and_distinguishes_invalid_source(tmp_
     assert describe(name)["fingerprint"] != descriptor["fingerprint"]
 
 
+def test_authoring_identifies_conflicting_labels_without_blocking_an_installed_package(tmp_path, monkeypatch):
+    from adaos.services.nlu import teacher_read_model as teacher
+
+    fixture = Path(__file__).parents[1] / "src/adaos/skills_templates/conversational_workflow"
+    name = "conversational_release_skill"
+    directory = copytree(fixture, tmp_path / name) / "conversational"
+    monkeypatch.setattr(teacher, "_skill_roots", lambda ctx: [tmp_path])
+    path = directory / "input.yaml"
+    inputs = yaml.safe_load(path.read_text(encoding="utf-8"))
+    inputs["intents"].append({
+        **inputs["intents"][0], "id": "submit_help", "kind": "question", "workflow": None, "example_ids": ["help.en"],
+    })
+    path.write_text(yaml.safe_dump(inputs), encoding="utf-8")
+    for source, field in (("examples", "text"), ("matchers", "pattern")):
+        path = directory / f"{source}.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        original = data[source][0]
+        second = {**original, "intent_id": "submit_help", "id": "help.en"}
+        if field == "text":
+            second[field] = "   " + original[field].upper()
+        data[source].extend([second, {**original, "id": "same.intent"}])
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    catalog = teacher.describe_skill_nlu(name)["conversational_package"]
+    assert catalog["status"] == "valid"
+    assert catalog["commands"]["submit_help"]["workflow"] is None
+    assert catalog["commands"]["submit_help"]["action_policy"] is None
+    conflicts = catalog["vocabulary_conflicts"]
+    assert [(row["kind"], row["locale"]) for row in conflicts] == [("example", "en"), ("matcher", "en")]
+    assert all(row["intent_ids"] == ["submit_help", "submit_release"] for row in conflicts)
+
+
 def test_voice_affordance_matches_node_scoped_modal_inventory() -> None:
     from adaos.services.nlu.teacher_read_model import _voice_availability
 

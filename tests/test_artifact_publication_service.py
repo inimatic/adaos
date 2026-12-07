@@ -1350,7 +1350,8 @@ def test_candidate_rejects_legacy_workspace_downgrade_before_trial(tmp_path: Pat
     assert remote.archives == {}
 
 
-def test_rejected_trial_is_detached_with_durable_rollback_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize("placed", [False, True])
+def test_rejected_trial_is_detached_with_durable_rollback_evidence(tmp_path: Path, monkeypatch, placed: bool) -> None:
     dev = _scenario(tmp_path / "dev")
     service = ArtifactPublicationService(
         state_root=tmp_path / "state",
@@ -1371,6 +1372,12 @@ def test_rejected_trial_is_detached_with_durable_rollback_evidence(tmp_path: Pat
         validation_evidence={"status": "passed"},
     )
 
+    if placed:
+        from types import SimpleNamespace
+        from adaos.services.applications import private_storage
+        placement = SimpleNamespace(workspace=prepared.trial_workspace,
+                                    rollback=lambda trial_id: tmp_path / "volume" / trial_id / "workspace")
+        monkeypatch.setattr(private_storage, "load_candidate_storage", lambda *args: placement)
     rejected = service.decide_candidate(
         prepared.candidate.candidate_id,
         accepted=False,
@@ -1383,6 +1390,9 @@ def test_rejected_trial_is_detached_with_durable_rollback_evidence(tmp_path: Pat
     assert trial.duration_seconds is not None
     assert not prepared.trial_workspace.exists()
     assert Path(trial.rollback_receipt["archive"]).is_dir()
+    if placed:
+        assert Path(trial.rollback_receipt["archive"]) == placement.rollback(trial.trial_id)
+    assert service.decide_candidate(prepared.candidate.candidate_id, accepted=False).trials == rejected.trials
 
 
 def test_rejected_trial_quiesces_runtime_before_moving_workspace(
