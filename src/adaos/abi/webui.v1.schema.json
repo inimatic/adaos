@@ -2527,6 +2527,11 @@
           "default": true,
           "description": "When false, retain the trigger's label/icon instead of the selected option's. Selection remains visible in the menu. Useful for bounded command bars with long option labels."
         },
+        "emptyOptionsLabel": {
+          "type": "string",
+          "description": "Text shown in the menu when the option source returns no items."
+        },
+        "emptyOptionsLabel_i18n": { "$ref": "#/$defs/i18nTextSpec" },
         "options": {
           "type": "array",
           "items": { "type": "object", "additionalProperties": true },

@@ -678,11 +678,13 @@ def test_validation_repair_leads_with_failures_and_keeps_full_reference():
         "Original accepted task and resolved decisions.\nKeep the full reference."
     )
     prompt = _deterministic_repair_prompt(
-        original, ["scenario/test.py: ordered steps were collapsed"]
+        original, ["scenario/test.py: ordered steps were collapsed"], ["scenario/test.py"],
     )
     assert prompt.startswith("# Deterministic validation repair")
     assert prompt.index("ordered steps were collapsed") < prompt.index(original)
     assert prompt.count(original) == 1
+    assert "exact files:\n- scenario/test.py" in prompt
+    assert "needs_input" in prompt
     assert "candidate checks are diagnostic rather than acceptance" in prompt
     assert "Skill tests run in that skill package alone" in prompt
     assert "not repeat initial implementation" in prompt
