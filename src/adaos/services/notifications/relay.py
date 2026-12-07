@@ -25,6 +25,11 @@ def _proof(intent_id, record, current, reason=None, due=None, *, update_digest=N
             **({"message_update_digest": update_digest} if update_digest else {})}
 
 
+def defer_source_check(intent_id, current):
+    # Keep a transient refusal visible past the Root-to-Hub transport deadline.
+    return _proof(intent_id, {}, current, "source_check_pending", current + 8)
+
+
 def _edit_proof(con, ctx, record, endpoint, route, envelope, token, *, current, clock):
     from adaos.services.builder.trial_review_actions import checked_result_sources, result_sources_changed
     from adaos.services.notifications.message_updates import authorize_edit
@@ -146,8 +151,9 @@ def _initial_proof(con, service, record, endpoint, route, envelope, token, clock
     intent_id, data = envelope["envelope_id"], envelope["payload"]["data"]
     def deny(reason, due=None):
         current = clock()
-        # Root needs time to transport the denial before its retry timestamp.
-        return _proof(intent_id, record, current, reason, current + 8 if reason == "source_check_pending" else due)
+        if reason == "source_check_pending":
+            return defer_source_check(intent_id, current)
+        return _proof(intent_id, record, current, reason, due)
 
     members = data.get("members") or [{"notification_id": record["notification_id"], "content_revision": record["content_revision"]}]
     member_ids = {member["notification_id"] for member in members}

@@ -156,6 +156,7 @@ from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Request
 from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from adaos.apps.api.notification_relay_http import NotificationRelayEgress
 from contextlib import asynccontextmanager
 
 from adaos.apps.api.runtime_lifecycle import RuntimeApplicationLifecycle
@@ -3154,6 +3155,11 @@ async def private_network_access_middleware(request: Request, call_next):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
         response.headers["Vary"] = "Origin"
     return response
+
+
+# The provider check is valid for at most a second. Observe it outside all
+# response buffering and leave the normal private-network/CORS policy intact.
+app.add_middleware(NotificationRelayEgress)
 
 
 @app.get("/api/ping")
