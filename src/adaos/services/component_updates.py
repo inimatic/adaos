@@ -316,6 +316,15 @@ class ComponentUpdateService:
         source = state.get("review_sources", {}).get((notice.get("candidate") or {}).get("id"))
         return current_review(self.root.parent, notice, source) if source else None
 
+    def trial_review_for_candidate(self, candidate_id: str) -> dict[str, Any] | None:
+        from adaos.services.builder.trial_reviews import current_review
+        state = self._read()
+        source = (state.get("review_sources") or {}).get(candidate_id)
+        if not source:
+            return None
+        notice = state["notices"].get(review_notice_id(source))
+        return current_review(self.root.parent, notice, source) if notice else None
+
     def trial_review_page(self, notice_id: str, *, actor: str, subnet_id: str, include_outcome: bool = False) -> dict | None:
         """Read the addressed owner's review and the same notice from one retained snapshot."""
         from adaos.services.builder.trial_reviews import current_review, review_outcome

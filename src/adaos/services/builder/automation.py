@@ -41,7 +41,7 @@ from adaos.services.context_control import ContextControlService
 from adaos.services.builder_context import automation_core_projection, context_strategy
 from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.runtime_paths import current_repo_root, current_state_dir
-from adaos.services.skill_factory import SkillFactoryService, task_execution_stages
+from adaos.services.skill_factory import DEFAULT_TASK_TIMEOUT_SECONDS, SkillFactoryService, task_execution_stages
 from adaos.services.skill_factory_sources import (
     is_ephemeral_workfile,
     SourceSnapshotError,
@@ -228,6 +228,51 @@ def _admitted_execution_budget(
     # billable guard still caps aggregate provider usage.
     budget.setdefault("token_budget_metric", "fresh_plus_output")
     return with_effective_billable_token_limit(budget)
+
+
+def _continuation_execution_budget(execution_budget, session):
+    """Use the admitted wall time when a publisher iteration specifies only a token budget."""
+    previous = session.get("execution_budget") or {}
+    task = session.get("task") or {}
+    timeout = task.get("timeout_seconds") if task.get("task_id") == session.get("current_task_id") else None
+    inherited_wall = previous.get("max_wall_seconds", timeout or DEFAULT_TASK_TIMEOUT_SECONDS)
+    next_budget = _admitted_execution_budget(execution_budget) or {}
+    try:
+        max_model_tokens = int(
+            next_budget.get("max_model_tokens")
+            or next_budget.get("max_tokens")
+            or 0
+        )
+        max_wall_seconds = int(next_budget.get("max_wall_seconds", inherited_wall))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "execution budget limits must be integers"
+        ) from exc
+    if max_model_tokens and max_model_tokens < 1024:
+        raise ValueError(
+            "execution budget max_model_tokens must be at least 1024"
+        )
+    if not 60 <= max_wall_seconds <= 86_400:
+        raise ValueError(
+            "execution budget max_wall_seconds must be between 60 and 86400"
+        )
+    next_budget.update(
+        {
+            "schema": "adaos.builder.execution_budget.v1",
+            "source": str(
+                next_budget.get("source") or "builder.continuation"
+            ).strip()
+            or "builder.continuation",
+            "max_wall_seconds": max_wall_seconds,
+        }
+    )
+    if max_model_tokens:
+        next_budget["max_model_tokens"] = max_model_tokens
+    else:
+        next_budget.pop("max_model_tokens", None)
+        next_budget.pop("max_tokens", None)
+        next_budget.pop("max_billable_tokens", None)
+    return next_budget
 
 
 def _prototype_execution_budget(
@@ -4185,6 +4230,8 @@ class BuilderAutomationService:
                 raise ValueError(
                     "Core-blocked Automation session belongs to another Dev Ticket"
                 )
+            if execution_budget is not None:
+                execution_budget = _continuation_execution_budget(execution_budget, session)
             session["implementation_brief"] = brief
             session["links"] = {**current_links, **dict(links)}
             session["webspace_id"] = str(
@@ -6509,42 +6556,7 @@ class BuilderAutomationService:
                     if isinstance(session.get("execution_budget"), Mapping)
                     else {}
                 )
-                next_budget = _admitted_execution_budget(execution_budget) or {}
-                try:
-                    max_model_tokens = int(
-                        next_budget.get("max_model_tokens")
-                        or next_budget.get("max_tokens")
-                        or 0
-                    )
-                    max_wall_seconds = int(next_budget.get("max_wall_seconds") or 0)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "execution budget limits must be integers"
-                    ) from exc
-                if max_model_tokens and max_model_tokens < 1024:
-                    raise ValueError(
-                        "execution budget max_model_tokens must be at least 1024"
-                    )
-                if not 60 <= max_wall_seconds <= 86_400:
-                    raise ValueError(
-                        "execution budget max_wall_seconds must be between 60 and 86400"
-                    )
-                next_budget.update(
-                    {
-                        "schema": "adaos.builder.execution_budget.v1",
-                        "source": str(
-                            next_budget.get("source") or "builder.continuation"
-                        ).strip()
-                        or "builder.continuation",
-                        "max_wall_seconds": max_wall_seconds,
-                    }
-                )
-                if max_model_tokens:
-                    next_budget["max_model_tokens"] = max_model_tokens
-                else:
-                    next_budget.pop("max_model_tokens", None)
-                    next_budget.pop("max_tokens", None)
-                    next_budget.pop("max_billable_tokens", None)
+                next_budget = _continuation_execution_budget(execution_budget, session)
                 history = [
                     dict(item)
                     for item in session.get("execution_budget_history") or []

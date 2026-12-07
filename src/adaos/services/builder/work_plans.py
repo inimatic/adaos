@@ -83,12 +83,15 @@ class BuilderWorkPlans:
         self.repairs = BuilderRepairService(self.state_dir)
         self.public_pointer = public_pointer
 
+    def publisher_applications(self):
+        owned = (app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref)
+        return sorted(owned, key=lambda app: (app.updated_at, app.application_id), reverse=True)
+
     def list_applications(self, *, offset: int = 0, limit: int = 100) -> dict:
         """List the publisher's plan targets using only Application definitions."""
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Invalid work plan page")
-        owned = [app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref]
-        owned.sort(key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        owned = self.publisher_applications()
         rows = [{"application": {"application_id": app.application_id, "legacy_project_id": app.legacy_project_id,
                                  "display": {"title": app.display.get("title") or app.application_id}}}
                 for app in owned[offset:offset + limit]]
@@ -518,6 +521,37 @@ class BuilderWorkPlans:
                         return None
                     return self._dispatch_package(app, track, path, iteration, package, item, automation)
         return None
+
+    def resume_core_package(self, plan, package_id, *, task_id, actor, webspace_id, automation):
+        """Resume the owner's exact queued package after its verified Core dependency."""
+        app, path = self._scope(plan["application_id"], plan["track"])
+        if plan["track"] != "development":
+            raise ValueError("This continuation requires the development writer")
+        with mutation_lock(path.parent / "dispatch.lock", timeout_s=30):
+            state = self._read(path)
+            row = next((item for item in state["iterations"] if item["iteration_id"] == plan["iteration_id"]), None)
+            package = next((p for p in (row or {}).get("packages", []) if p["package_id"] == package_id), None)
+            if not package or row["state"] != "queued":
+                return {"ok": True, "started": False, "status": "iteration_no_longer_queued"}
+            kind, identity = package["target"]
+            session = automation.get_session(kind, identity) or {}
+            if ((session.get("links") or {}).get("builder_package_id") != package_id
+                    or session.get("current_task_id") != task_id or session.get("status") != "waiting_for_core"):
+                return {"ok": True, "started": False, "status": "continuation_no_longer_current"}
+            rework = row.get("trial_rework") or {}
+            basis = rework.get("successor_basis") if rework.get("status") == "recorded" else None
+            if self._basis(app, "development") != (basis or row["basis"]) or any(
+                _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]
+            ):
+                return {"ok": True, "started": False, **self._dispatch_status(path, package_id, "input_required",
+                        reason="review_changed_iteration_inputs", next_action="return_to_draft")}
+            with admit_runtime_work("builder.work_plan", package_id) as admitted:
+                if not admitted:
+                    return {"ok": True, "started": False, "status": "draining"}
+                return self.tickets.start_autonomous_package(
+                    package_id, actor=actor, webspace_id=webspace_id, repair_service=self.repairs,
+                    automation_service=automation, confirmed_technical_application_id=app.legacy_project_id,
+                    _queued_iteration=row["iteration_id"])
 
     def _dispatch_status(self, path, pid, status, **details):
         with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
