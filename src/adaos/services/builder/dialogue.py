@@ -73,15 +73,22 @@ FORMAT = {"format": {"type": "json_schema", "name": "builder_dialogue", "strict"
 def authoring_contract():
     """Public call and delivery semantics for a Builder implementation worker without Core sources."""
     return {
-        "methods": ["adaos.sdk.builder.conversation.respond", "adaos.sdk.builder.conversation.respond_in_application",
+        "methods": ["adaos.sdk.builder.conversation.current_turn", "adaos.sdk.builder.conversation.respond",
+                    "adaos.sdk.builder.conversation.respond_in_application",
                     "adaos.sdk.developer.prompt_context.get", "adaos.sdk.developer.prompt_context.set_preferences"],
+        "ingress": "At the owning builder_skill chat entry point call current_turn() with no arguments. "
+                   "For status=ready use its text, source_message_id, actor_ref, conversation_id, thread_id and "
+                   "conversation_context. scope=application includes the authorized application_id. scope=projectless "
+                   "is explicit intake and includes a bounded projects shortlist. For status=unavailable present its reason "
+                   "and next_action in the user's language. "
+                   "Never substitute an active workstation, message metadata, task runner or local CLI as authority.",
         "project_turn": "Call respond_in_application(text, application_id=verified_application_id, request_id=source_id, "
                         "conversation_context=router_packet, conversation_id=conversation_id, thread_id=thread_id, locale=locale). "
                         "Resolve application_id from the authenticated topic owner. The SDK reads the publisher's primary "
                         "component, model, phase, run and offered actions and rechecks the context before returning proposals.",
         "intake_turn": "For a topic without a project, call respond(text, frame=owner_frame, request_id=source_id, "
                        "projects=visible_projects, conversation_context=router_packet, conversation_id=conversation_id, "
-                       "thread_id=thread_id, locale=locale). With no observed actions use frame={} and projects=(). "
+                       "thread_id=thread_id, locale=locale). With no observed actions use frame={} and the intake's projects. "
                        "For a workspace action supply the actual owner's generation and offered actions in the frame.",
         "evidence": "respond accepts up to 16 authorized records of project_ref, revision, source_ref and summary. "
                     "Conversation history comes from messages strictly before request_id in the same conversation and thread.",

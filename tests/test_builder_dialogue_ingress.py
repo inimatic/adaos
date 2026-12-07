@@ -1,0 +1,117 @@
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from adaos.domain.personalization_access import SubjectRef
+from adaos.sdk.builder.conversation import current_turn
+from adaos.services import conversation_links as links, conversation_store as store, dialog_runtime
+from adaos.services.builder import dialogue_ingress
+from adaos.services.policy.caller import current_caller, verified_caller
+from adaos.services.policy.invocation import dialog_source_message_id, verified_invocation
+from test_notification_delivery import configure
+from test_notification_runtime import notification_runtime
+
+
+def test_current_turn_binds_persisted_message_and_primary_project(monkeypatch):
+    ws = "turn-" + uuid4().hex
+    address = {"conversation_id": "chat." + ws, "webspace_id": ws, "owner": links.BUILDER_OWNER}
+    store.upsert_conversation(**address)
+    thread = "prompt-project:scenario:edited"
+    skill = SimpleNamespace(name="builder_skill")
+    monkeypatch.setattr(dialogue_ingress, "get_ctx", lambda: SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: skill)))
+    granted = []
+    monkeypatch.setattr(dialogue_ingress.access, "require", granted.append)
+    app = SimpleNamespace(application_id="app-edited", legacy_project_id="edition", display={"title": "Edited"})
+    monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans",
+                        lambda capability: SimpleNamespace(publisher_applications=lambda: [app]))
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component",
+                        lambda component: {"id": "edition", "primary_ref": "scenario:edited"})
+
+    def message(identity, topic, text, role="user"):
+        store.append_message(**address, thread_id=topic, channel_id="builder", text=text, role=role,
+                             payload={"id": identity, "application_id": "another-app"})
+
+    def active(event):
+        return verified_invocation(request_id=event, idempotency_key=event, webspace_id=ws, conversation_actor_id="user:alice")
+
+    with verified_caller(SubjectRef("user", "alice")), active("one"):
+        source = dialog_source_message_id(ws)
+        assert current_turn()["reason"] == "source_message_unavailable"
+        message("before-" + ws, thread, "earlier")
+        message("other-" + ws, "different", "other project")
+        message(source, thread, "Which project is open?")
+        message("later-" + ws, thread, "later")
+        turn = current_turn()
+        assert (turn["actor_ref"], turn["scope"], turn["application_id"], turn["thread_id"]) == (
+            "user:alice", "application", "app-edited", thread)
+        assert turn["text"] == "Which project is open?"
+        assert turn["conversation_context"]["messages"] == [
+            {"id": "before-" + ws, "role": "user", "text": "earlier"}, {"id": source, "role": "user"}]
+        assert set(granted) == {"workspace.read", "applications.develop"}
+        skill.name = "other_skill"
+        assert current_turn()["status"] == "unavailable"
+        skill.name = "builder_skill"
+        with verified_caller(SubjectRef("user", "other")):
+            assert current_turn()["reason"] == "verified_user_required"
+    with verified_caller(SubjectRef("user", "alice")), active("one"):
+        assert current_turn() == turn
+    with verified_caller(SubjectRef("user", "alice")), active("two"):
+        message(dialog_source_message_id(ws), links.builder_intake_thread(ws, "user:alice"), "Create a project")
+        assert current_turn()["scope"] == "projectless"
+        assert current_turn()["application_id"] is None
+        assert current_turn()["projects"] == [{"project_ref": "project:edition", "name": "Edited"}]
+    with verified_caller(SubjectRef("user", "alice")), active("three"):
+        message(dialog_source_message_id(ws), "prompt-project:skill:dependency", "where am I?")
+        assert current_turn()["reason"] == "project_topic_unresolved"
+    assert current_turn()["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("transport,sender,chat", [("telegram", "101", "101"), ("max", "alice", "202")])
+def test_personal_messenger_resolves_exact_paired_sender_only_for_builder(notification_runtime, monkeypatch, transport, sender, chat):
+    from adaos.sdk.builder import conversation
+    from adaos.sdk.io.context import io_meta
+
+    service, binding, _, _ = notification_runtime
+    binding, endpoints, items = configure(service, binding, transports=(transport,))
+    metadata = {"hub_id": "A", "bot_id": "test", "user_id": sender, "chat_id": chat,
+                "io_type": transport, "webspace_id": "desktop", "binding_id": "binding:" + transport}
+    focus = dialog_runtime.transport_focus_scope("desktop", metadata)
+    assert endpoints.personal_dialog_principal(transport, {**metadata, "user_id": "another"}) is None
+    assert endpoints.personal_dialog_principal(transport, metadata) == binding.principal_ref
+    with verified_invocation(request_id="turn", idempotency_key="turn", webspace_id="desktop",
+                             conversation_actor_id=f"transport:{transport}:{sender}", conversation_focus_ref=focus):
+        skill = SimpleNamespace(name="builder_skill")
+        monkeypatch.setattr(dialogue_ingress, "get_ctx", lambda: SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: skill)))
+        monkeypatch.setattr(dialogue_ingress.access, "require", lambda cap: True)
+        monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans",
+                            lambda cap: SimpleNamespace(publisher_applications=lambda: []))
+        address = {"conversation_id": "chat." + focus, "webspace_id": "desktop", "owner": links.BUILDER_OWNER}
+        store.upsert_conversation(**address)
+        source = dialog_source_message_id("desktop")
+        thread = links.builder_intake_thread("desktop", focus)
+        store.append_message(**address, thread_id=thread, channel_id="builder", text="Hello", role="user", payload={"id": source})
+        observed = []
+        monkeypatch.setattr(conversation, "_dialog_model", lambda project: ("configured", {}, "user"))
+        def inference(*args, **kwargs):
+            observed.append(current_caller().ref())
+            return '{"reply":"Hello","proposals":[]}', {}
+        monkeypatch.setattr(conversation, "_root_dialogue", inference)
+        with io_meta(metadata):
+            assert current_turn()["scope"] == "projectless"
+            assert current_caller() is None
+            assert conversation.respond("Hello", request_id=source, frame={})["message"] == "Hello"
+            assert conversation.respond("Other text", request_id=source, frame={})["disposition"] == "input_required"
+            assert conversation.respond_in_application("Hello", request_id=source, application_id="other")["effects"] == []
+        assert observed == [binding.principal_ref]
+        assert current_caller() is None
+        with dialogue_ingress.bind_messenger_user("builder_skill", "chat", metadata):
+            assert current_caller().ref() == binding.principal_ref
+        with dialogue_ingress.bind_messenger_user("another_skill", "chat", metadata):
+            assert current_caller() is None
+        with dialogue_ingress.bind_messenger_user("builder_skill", "chat", {**metadata, "chat_id": "other"}):
+            assert current_caller() is None
+        ep = items[0]
+        endpoints.set_status(binding.principal_ref, ep["endpoint_id"], expected_revision=ep["revision"], status="paused")
+        with dialogue_ingress.bind_messenger_user("builder_skill", "chat", metadata):
+            assert current_caller() is None

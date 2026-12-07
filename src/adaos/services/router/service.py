@@ -2292,6 +2292,10 @@ class RouterService:
 
         def _normalize_builder_topic_id(webspace_id: str, topic_id: Any, *sources: Any) -> str:
             token = str(topic_id or "").strip()
+            if token.startswith("thread.builder."):
+                intake = conversation_links.builder_intake_thread(webspace_id)
+                if token == intake or token.startswith(intake.removesuffix("default") + "intake."):
+                    return token
             legacy = token.startswith("thread.builder.") or token.startswith("builder:")
             if token and not legacy:
                 return token
@@ -3209,6 +3213,7 @@ class RouterService:
             *,
             ledger_materialized: bool = False,
             wait_for_projection: bool = False,
+            wait_for_ledger: bool = False,
             stored_thread_id: str | None = None,
         ) -> None:
             clean_msg = dict(msg)
@@ -3461,6 +3466,8 @@ class RouterService:
                 async with append_lock:
                     await _materialize_voice_chat_append_locked()
 
+            ledger_ready = asyncio.get_running_loop().create_future() if wait_for_ledger else None
+
             async def _materialize_voice_chat_append_locked() -> None:
                 try:
                     materialized = await asyncio.to_thread(_append_voice_chat_message_sync)
@@ -3472,6 +3479,9 @@ class RouterService:
                     if not optimistic_published and visible_in_active_stream:
                         _fallback_publish_voice_chat_message(webspace_id, target_node_id, clean_msg)
                     return
+                finally:
+                    if ledger_ready is not None and not ledger_ready.done():
+                        ledger_ready.set_result(None)
                 await _refresh_general_chat_subscriptions(worker_webspace_id)
                 if not bool(materialized.get("visible_in_active_stream")):
                     if bool(materialized.get("finished_turn_trace")):
@@ -3575,6 +3585,9 @@ class RouterService:
                     self._vlog.warning("voice_chat.append materialization task failed", exc_info=True)
 
             task.add_done_callback(_forget_append_task)
+            if ledger_ready is not None:
+                # A cancelled append must release the waiting dispatch as well.
+                await asyncio.wait((ledger_ready, task), return_when=asyncio.FIRST_COMPLETED)
             if wait_for_projection:
                 await asyncio.shield(task)
                 persist_key = _voice_chat_persist_key(webspace_id, target_node_id)
@@ -6505,8 +6518,20 @@ class RouterService:
                     pass
                 _log_voice_phase("general_channel_requested")
             # Ensure voice chat history is updated even if io.out.chat.append routing breaks.
+            ingress_id = None
+            ingress_thread = None
+            if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
+                from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
+                ingress_id = dialog_source_message_id(ws)
+                if ingress_id:
+                    invocation = current_invocation()
+                    focus_ref = invocation.get("conversation_focus_ref") or invocation["conversation_actor_id"]
+                    ingress_thread = _voice_chat_topic_id_from_sources(meta, payload)
+                    if not ingress_thread or ingress_thread == conversation_links.builder_intake_thread(ws):
+                        ingress_thread = conversation_links.builder_intake_thread(ws, focus_ref)
+                    meta["thread_id"] = ingress_thread
             msg = {
-                "id": _make_id("m"),
+                "id": ingress_id or _make_id("m"),
                 "from": "user",
                 "text": text,
                 "ts": time.time(),
@@ -6528,7 +6553,8 @@ class RouterService:
             )
             msg["_meta"] = dict(meta)
             try:
-                await _append_voice_chat_message(ws, msg, target_node_id)
+                await _append_voice_chat_message(ws, msg, target_node_id, stored_thread_id=ingress_thread,
+                                                 wait_for_ledger=bool(ingress_id))
             except Exception:
                 pass
             _log_voice_phase("append_user_message")

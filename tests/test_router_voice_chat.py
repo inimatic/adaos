@@ -1305,7 +1305,10 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
 
     def publish_from_ingress(event):
         if event.type == 'voice.chat.user':
-            with verified_caller(owner):
+            from adaos.services.policy.invocation import verified_invocation
+            with verified_caller(owner), verified_invocation(
+                    request_id="browser-turn", idempotency_key="browser-turn", webspace_id=webspace_id,
+                    conversation_actor_id=owner.ref() if owner and not slow_builder else None):
                 publish(event)
         else:
             publish(event)
@@ -1357,6 +1360,15 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
 
     def _run_tool(skill, tool, payload, **opts):
         calls.append((skill, tool, dict(payload), dict(opts)))
+        if verified_user and not slow_builder:
+            from adaos.services import conversation_links
+            from adaos.services.policy.invocation import dialog_source_message_id
+            source = dialog_source_message_id(webspace_id)
+            assert source == payload["_meta"]["source_message_id"]
+            original = conversation_store.owned_user_turn(source, webspace_id=webspace_id,
+                                                         channel_id="builder", owner=conversation_links.BUILDER_OWNER)
+            assert original["thread_id"] == conversation_links.builder_intake_thread(webspace_id, owner.ref())
+            assert original["text"] == "Строитель, создадим приложение список покупок"
         if slow_builder:
             assert allow_builder_result.wait(timeout=10)
         return {
