@@ -1689,6 +1689,23 @@ def _supervisor_manages_sidecar() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _lifespan_manages_sidecar(app: FastAPI) -> bool:
+    """One startup/cleanup owner, including a CLI-adopted listener."""
+    return not _supervisor_manages_sidecar() and not bool(
+        getattr(app.state, "cli_sidecar_prepared", False)
+    )
+
+
+async def _start_lifespan_sidecar(app: FastAPI, *, role: str) -> None:
+    if _lifespan_manages_sidecar(app) and realtime_sidecar_enabled(role=role):
+        app.state.realtime_sidecar_proc = await start_realtime_sidecar_subprocess(role=role)
+
+
+async def _stop_lifespan_sidecar(app: FastAPI) -> None:
+    if _lifespan_manages_sidecar(app) and _shutdown_emits_subnet_lifecycle(app):
+        await stop_realtime_sidecar_subprocess(getattr(app.state, "realtime_sidecar_proc", None))
+
+
 def _ensure_runtime_admin_mutation_allowed(action: str) -> None:
     info = _runtime_identity_public_payload()
     if info.get("admin_mutation_allowed") is True:
@@ -2127,7 +2144,8 @@ async def _runtime_context(app: FastAPI):
         app.state.core_update_reconcile_task = None
         app.state.artifact_delayed_verification_task = None
         app.state.restart_marker = _consume_restart_marker(os.getenv("ADAOS_SELF_BASE_URL"))
-        app.state.realtime_sidecar_proc = None
+        if not getattr(app.state, "cli_sidecar_prepared", False):
+            app.state.realtime_sidecar_proc = None
         app.state.status_registry = app.state.ctx.status_registry
 
         # Public OAuth ingress acknowledges only after Core has durably stored
@@ -2240,8 +2258,7 @@ async def _runtime_context(app: FastAPI):
     try:
         conf = get_ctx().config
         role = str(getattr(conf, "role", "") or "").strip().lower()
-        if not _supervisor_manages_sidecar() and realtime_sidecar_enabled(role=role):
-            app.state.realtime_sidecar_proc = await start_realtime_sidecar_subprocess(role=role)
+        await _start_lifespan_sidecar(app, role=role)
     except Exception:
         logging.getLogger("adaos.realtime").warning("failed to start adaos-realtime sidecar", exc_info=True)
     boot_task: asyncio.Task[Any] | None = None
@@ -3067,11 +3084,10 @@ async def _runtime_context(app: FastAPI):
             pass
         except Exception:
             pass
-        if not _supervisor_manages_sidecar():
-            try:
-                await stop_realtime_sidecar_subprocess(getattr(app.state, "realtime_sidecar_proc", None))
-            except Exception:
-                logging.getLogger("adaos.realtime").warning("failed to stop adaos-realtime sidecar", exc_info=True)
+        try:
+            await _stop_lifespan_sidecar(app)
+        except Exception:
+            logging.getLogger("adaos.realtime").warning("failed to stop adaos-realtime sidecar", exc_info=True)
         with _StartupTimer("application_registry_projection_epoch_seal"):
             await asyncio.to_thread(_seal_application_registry_projection_epoch, app)
         await shutdown()

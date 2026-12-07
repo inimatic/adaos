@@ -318,7 +318,13 @@ def test_runtime_import_preflight_only_protects_live_replacement(monkeypatch):
     )
 
 
-def test_api_serve_skips_runtime_import_preflight_and_boots_runtime_in_background(monkeypatch, tmp_path):
+@pytest.mark.parametrize("shutdown_scope,adopted", [
+    ("subnet", False), ("runtime_retire", False),
+    ("subnet", True), ("runtime_retire", True),
+])
+def test_api_serve_skips_runtime_import_preflight_and_boots_runtime_in_background(
+    monkeypatch, tmp_path, shutdown_scope, adopted,
+):
     runner = CliRunner()
     conf = NodeConfig(
         node_id="n1",
@@ -330,12 +336,29 @@ def test_api_serve_skips_runtime_import_preflight_and_boots_runtime_in_backgroun
     )
     stopped: list[tuple[str, int]] = []
     fake_server = types.ModuleType("adaos.apps.api.server")
-    fake_app = object()
+    fake_app = types.SimpleNamespace(state=types.SimpleNamespace())
     fake_server.app = fake_app
     uvicorn_calls: list[dict[str, object]] = []
+    prepared = None if adopted else object()
+    replacement = object()
+    sidecar_stops: list[object] = []
+    preparations: list[str] = []
 
-    async def _no_sidecar(*_args, **_kwargs):
-        return None
+    async def _prepare_sidecar(*_args, **kwargs):
+        preparations.append(kwargs["launch_mode"])
+        return prepared
+
+    async def _stop_sidecar(proc):
+        sidecar_stops.append(proc)
+
+    def _serve(*args, **kwargs):
+        assert fake_app.state.cli_sidecar_prepared is True
+        assert fake_app.state.realtime_sidecar_proc is prepared
+        # The ordinary restart endpoint can replace the prepared/adopted
+        # process during the lifetime. Cleanup must not use an obsolete child.
+        fake_app.state.realtime_sidecar_proc = replacement
+        fake_app.state.shutdown_lifecycle_scope = shutdown_scope
+        uvicorn_calls.append({"args": args, "kwargs": kwargs})
 
     def _unexpected_runtime_import_preflight(*_args, **_kwargs):
         raise AssertionError("api serve must not duplicate runtime handler imports in preflight")
@@ -345,6 +368,9 @@ def test_api_serve_skips_runtime_import_preflight_and_boots_runtime_in_backgroun
     monkeypatch.setenv("ADAOS_RUNTIME_PORT", "9999")
     monkeypatch.setenv("ADAOS_RUNTIME_LAUNCH_MODE", "stale")
     monkeypatch.delenv("ADAOS_RUNTIME_BACKGROUND_BOOT", raising=False)
+    monkeypatch.delenv("ADAOS_AUTOSTART_MANAGED", raising=False)
+    monkeypatch.delenv("ADAOS_SUPERVISOR_ENABLED", raising=False)
+    monkeypatch.delenv("ADAOS_AUTOSTART_MODE", raising=False)
     monkeypatch.setitem(sys.modules, "adaos.apps.api.server", fake_server)
     monkeypatch.setattr(api_cmd, "load_config", lambda: conf)
     monkeypatch.setattr(api_cmd, "save_config", lambda _conf: None)
@@ -358,12 +384,9 @@ def test_api_serve_skips_runtime_import_preflight_and_boots_runtime_in_backgroun
     monkeypatch.setattr(api_cmd, "_write_pidfile", lambda *args, **kwargs: None)
     monkeypatch.setattr(api_cmd, "_cleanup_pidfile", lambda *args, **kwargs: None)
     monkeypatch.setattr(api_cmd.atexit, "register", lambda *args, **kwargs: None)
-    monkeypatch.setattr(api_cmd, "_ensure_api_serve_dev_sidecar", _no_sidecar)
-    monkeypatch.setattr(
-        api_cmd.uvicorn,
-        "run",
-        lambda *args, **kwargs: uvicorn_calls.append({"args": args, "kwargs": kwargs}),
-    )
+    monkeypatch.setattr(api_cmd, "_ensure_api_serve_dev_sidecar", _prepare_sidecar)
+    monkeypatch.setattr("adaos.services.realtime_sidecar.stop_realtime_sidecar_subprocess", _stop_sidecar)
+    monkeypatch.setattr(api_cmd.uvicorn, "run", _serve)
 
     result = runner.invoke(app, ["serve", "--host", "127.0.0.1", "--port", "8779"])
 
@@ -373,6 +396,9 @@ def test_api_serve_skips_runtime_import_preflight_and_boots_runtime_in_backgroun
     assert uvicorn_calls
     assert uvicorn_calls[0]["args"][0] is fake_app
     assert "preflight failed" not in result.stdout
+    assert preparations == ["api_serve"]
+    assert fake_app.state.cli_sidecar_prepared is False
+    assert sidecar_stops == ([replacement] if shutdown_scope == "subnet" else [])
 
 
 def test_api_restart_preflight_failure_keeps_previous_server(monkeypatch):
@@ -603,6 +629,7 @@ def test_api_restart_uses_configured_start_timeout_and_reports_launch_log(
         token="t1",
     )
     observed: dict[str, float] = {}
+    shutdown_scopes: list[str] = []
     launch = api_cmd.DetachedServerLaunch(pid=4321, log_path=tmp_path / "restart.log")
 
     monkeypatch.setattr(api_cmd, "load_config", lambda: conf)
@@ -612,7 +639,7 @@ def test_api_restart_uses_configured_start_timeout_and_reports_launch_log(
     monkeypatch.setattr(api_cmd, "_restart_marker_path", lambda _host, _port: tmp_path / "marker.json")
     monkeypatch.setattr(api_cmd, "_write_restart_marker", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(api_cmd, "_clear_restart_marker", lambda _path: None)
-    monkeypatch.setattr(api_cmd, "_request_graceful_shutdown", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(api_cmd, "_request_graceful_shutdown", lambda *_args, **kwargs: shutdown_scopes.append(kwargs["lifecycle_scope"]) or True)
     monkeypatch.setattr(api_cmd, "_spawn_detached_server", lambda *_args, **_kwargs: launch)
     monkeypatch.setattr(api_cmd, "_api_restart_start_timeout_seconds", lambda: 75.0)
     monkeypatch.setattr(api_cmd, "_api_restart_expected_git_commit", lambda: "abc123")
@@ -631,6 +658,7 @@ def test_api_restart_uses_configured_start_timeout_and_reports_launch_log(
     result = runner.invoke(app, ["restart"])
 
     assert result.exit_code == 1
+    assert shutdown_scopes == ["runtime_retire"]
     assert observed == {"timeout": 75.0, "expected_git_commit": "abc123", "expected_pid": 4321}
     assert "base_timeout=75s" in result.stdout
     assert "readiness_grace=120s" in result.stdout

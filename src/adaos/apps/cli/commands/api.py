@@ -1859,7 +1859,6 @@ async def _ensure_api_serve_dev_sidecar(conf, *, launch_mode: str) -> subprocess
             realtime_sidecar_local_url,
             resolve_realtime_remote_candidates,
             start_realtime_sidecar_subprocess,
-            stop_realtime_sidecar_subprocess,
         )
     except Exception:
         if _env_flag("ADAOS_CLI_DEBUG", default=False):
@@ -1906,20 +1905,9 @@ async def _ensure_api_serve_dev_sidecar(conf, *, launch_mode: str) -> subprocess
         "[AdaOS] realtime sidecar: dev-managed child "
         f"pid={getattr(proc, 'pid', None)} local={realtime_sidecar_local_url()} mode={launch_mode}"
     )
-
-    async def _stop_child() -> None:
-        await stop_realtime_sidecar_subprocess(proc)
-
-    def _stop_child_at_exit() -> None:
-        try:
-            asyncio.run(_stop_child())
-        except RuntimeError:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-
-    atexit.register(_stop_child_at_exit)
+    # run_api_runtime owns the prepared listener for the whole serve lifetime.
+    # A delayed atexit callback must not stop a listener that the replacement
+    # Core has already adopted, especially after runtime-only retirement.
     return proc
 
 
@@ -2002,12 +1990,26 @@ def run_api_runtime(
             pass
 
     dev_sidecar_proc: subprocess.Popen | None = None
+    cli_manages_sidecar = bool(
+        conf is not None
+        and str(getattr(conf, "role", "") or "").strip().lower() == "hub"
+        and not _is_managed_runtime_env()
+    )
     try:
         dev_sidecar_proc = asyncio.run(_ensure_api_serve_dev_sidecar(conf, launch_mode=launch_mode))
     except Exception as exc:
         typer.secho(f"[AdaOS] realtime sidecar dev startup failed: {exc}", fg=typer.colors.RED)
         _cleanup_pidfile(pidfile)
         raise typer.Exit(code=1)
+
+    if cli_manages_sidecar:
+        # None is also a completed preparation: an adopted listener, disabled
+        # sidecar or unavailable remote. The ASGI lifespan must not start or
+        # replace it a second time. Publish any owned process to the existing
+        # admin restart/status surface so it can track later replacements.
+        server_app.state.cli_sidecar_prepared = True
+        server_app.state.realtime_sidecar_proc = dev_sidecar_proc
+        server_app.state.shutdown_lifecycle_scope = "subnet"
 
     try:
         loop_mode = _uvicorn_loop_mode()
@@ -2030,13 +2032,19 @@ def run_api_runtime(
             ws_per_message_deflate=False,
         )
     finally:
-        if dev_sidecar_proc is not None:
+        if cli_manages_sidecar:
             try:
                 from adaos.services.realtime_sidecar import stop_realtime_sidecar_subprocess
 
-                asyncio.run(stop_realtime_sidecar_subprocess(dev_sidecar_proc))
+                # An explicit sidecar restart may have changed this handle.
+                # Retiring only Core deliberately leaves the current transport
+                # running for the next owner; a full stop owns its cleanup.
+                if getattr(server_app.state, "shutdown_lifecycle_scope", "subnet") != "runtime_retire":
+                    asyncio.run(stop_realtime_sidecar_subprocess(server_app.state.realtime_sidecar_proc))
             except Exception:
                 pass
+            finally:
+                server_app.state.cli_sidecar_prepared = False
         _cleanup_pidfile(pidfile)
 
 
@@ -2151,7 +2159,9 @@ def restart():
 
     stopped_gracefully = False
     try:
-        stopped_gracefully = _request_graceful_shutdown(host, port, token=token, reason="cli.restart")
+        stopped_gracefully = _request_graceful_shutdown(
+            host, port, token=token, reason="cli.restart", lifecycle_scope="runtime_retire",
+        )
         if not stopped_gracefully:
             _stop_previous_server(host, port)
             if _find_listening_server_pid(host, port) or _find_matching_server_pids(

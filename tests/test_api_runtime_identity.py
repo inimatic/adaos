@@ -1601,6 +1601,41 @@ def test_supervisor_manages_sidecar_helper(monkeypatch) -> None:
     assert api_server._supervisor_manages_sidecar() is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["cli", "cli_adopted", "supervisor", "lifespan"])
+@pytest.mark.parametrize("scope", ["runtime_retire", "subnet"])
+async def test_sidecar_lifespan_respects_startup_owner_and_runtime_retirement(monkeypatch, owner, scope):
+    from unittest.mock import AsyncMock
+
+    prepared = None if owner == "cli_adopted" else object()
+    new_proc = object()
+    fake_app = types.SimpleNamespace(state=types.SimpleNamespace(
+        cli_sidecar_prepared=owner.startswith("cli"),
+        realtime_sidecar_proc=prepared,
+        shutdown_lifecycle_scope=scope,
+    ))
+    monkeypatch.setattr(api_server, "_supervisor_manages_sidecar", lambda: owner == "supervisor")
+    monkeypatch.setattr(api_server, "realtime_sidecar_enabled", lambda **_kw: True)
+    start = AsyncMock(return_value=new_proc)
+    stop = AsyncMock()
+    monkeypatch.setattr(api_server, "start_realtime_sidecar_subprocess", start)
+    monkeypatch.setattr(api_server, "stop_realtime_sidecar_subprocess", stop)
+
+    await api_server._start_lifespan_sidecar(fake_app, role="hub")
+    await api_server._stop_lifespan_sidecar(fake_app)
+    if owner == "lifespan":
+        start.assert_awaited_once_with(role="hub")
+        assert fake_app.state.realtime_sidecar_proc is new_proc
+        if scope == "subnet":
+            stop.assert_awaited_once_with(new_proc)
+        else:
+            stop.assert_not_awaited()
+    else:
+        start.assert_not_awaited()
+        stop.assert_not_awaited()
+        assert fake_app.state.realtime_sidecar_proc is prepared
+
+
 def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")

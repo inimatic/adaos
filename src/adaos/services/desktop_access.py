@@ -402,14 +402,31 @@ def require_desktop_command(kind: str, payload: Mapping[str, Any], desktop_id: s
     """Called by every transport before dispatch; payload roles/actors are ignored."""
     if not isinstance(kind, str) or not isinstance(payload, Mapping):
         raise CallerAccessDenied("invalid_desktop_command")
+    # Resolve the same authority once for this command and verify its aliases
+    # against one locked snapshot. Multiple commands/frames still reacquire
+    # current facts independently; there is no reusable access decision.
+    service = DesktopAccessService()
+    attachment_targets: list[str] = []
+    with service.access.batch():
+        _require_desktop_command(service, kind, payload, desktop_id, principal, attachment_targets)
+    # Workspace lookup has its own storage/lock hierarchy. Do not hold the
+    # access-facts transaction over it. Recheck the actual attachment after
+    # all command scopes have passed.
+    for target in attachment_targets:
+        service.require_attachment(principal, target)
+
+
+def _require_desktop_command(service: DesktopAccessService, kind: str, payload: Mapping[str, Any],
+                             desktop_id: str, principal: DesktopPrincipal | None,
+                             attachment_targets: list[str]) -> None:
     if kind == "skill.event.publish":
         event = str(payload.get("event_type") or payload.get("type") or "")
         nested = payload.get("payload") or {}
         if not isinstance(nested, Mapping) or event == "skill.event.publish":
             raise CallerAccessDenied("invalid_desktop_command")
-        require_desktop_command(event, {**nested, "webspace_id": nested.get("webspace_id") or payload.get("webspace_id")}, desktop_id, principal)
+        _require_desktop_command(service, event, {**nested, "webspace_id": nested.get("webspace_id") or payload.get("webspace_id")}, desktop_id, principal, attachment_targets)
     if kind.startswith(("skills.", "nlp.teacher.", "sys.", "core.", "node.", "personalization.", "access.")):
-        DesktopAccessService().require(principal, None, administer=True)
+        service.require(principal, None, administer=True)
     target = str(payload.get("webspace_id") or payload.get("workspace_id") or
                  (payload.get("id") if kind.startswith("desktop.webspace.") else None) or desktop_id).strip()
     administrative = kind in ADMIN_COMMANDS or (
@@ -423,17 +440,17 @@ def require_desktop_command(kind: str, payload: Mapping[str, Any], desktop_id: s
     if kind.startswith("desktop.webspace.") and kind not in {
             "desktop.webspace.use", "desktop.webspace.go_home", "desktop.webspace.list", "desktop.webspace.describe"} and not delegated:
         administrative = True
-    DesktopAccessService().require(principal, None if kind == "desktop.webspace.create" else target,
-                                   administer=administrative, capability=delegated)
+    service.require(principal, None if kind == "desktop.webspace.create" else target,
+                    administer=administrative, capability=delegated)
     if kind == "device.register":
         # Registration is presence, never permission to resurrect a deleted
         # desktop while an old invitation/grant still exists.
-        DesktopAccessService().require_attachment(principal, target)
+        attachment_targets.append(target)
     if kind != "desktop.webspace.create":
         for alternate in [payload.get("workspace_id"),
                           payload.get("id") if kind.startswith("desktop.webspace.") else None]:
             if alternate:
-                DesktopAccessService().require(principal, str(alternate), administer=administrative, capability=delegated)
+                service.require(principal, str(alternate), administer=administrative, capability=delegated)
     meta = payload.get("_meta") or {}
     if isinstance(meta, Mapping) and meta.get("webspace_id"):
-        DesktopAccessService().require(principal, str(meta["webspace_id"]), administer=administrative, capability=delegated)
+        service.require(principal, str(meta["webspace_id"]), administer=administrative, capability=delegated)
