@@ -86,9 +86,12 @@ if __name__ == "__main__":
             continue
         start = time.monotonic()
         try:
+            observed = []
+            locale = "ru" if any("А" <= char <= "я" for char in utterance) else "en"
             proposal = interpret_turn(utterance, request_id="builder-turn-qual-" + uuid4().hex,
+                                      locale=locale, observe_proposal=observed.append,
                                       **{"frame": FRAME, "projects": PROJECTS, **overrides})
-            evidence = {"ok": matches(proposal, expected), "proposal": proposal}
+            evidence = {"ok": matches(proposal, expected), "proposal": proposal, "provider_acts": observed[0]["acts"]}
         except Exception as exc:
             evidence = {"ok": False, "error_type": type(exc).__name__, "reason": str(exc)[:240]}
         results.append({"case": label, "seconds": round(time.monotonic() - start, 2), **evidence})

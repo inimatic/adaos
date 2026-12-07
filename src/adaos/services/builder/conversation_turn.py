@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from jsonschema import Draft202012Validator
 
 from adaos.services.builder.action_contracts import builder_action_risk_policy
+from adaos.services.builder.surface import builder_turn_decision
 
 
 TOOLSET = "builder.conversation.turn"
@@ -134,13 +135,13 @@ class TurnTools:
         return {"context_digest": self.digest, **{key: self.view[key] for key in sections}}
 
 
-def inspect_proposal(text, tools):
+def inspect_proposal(text, tools, *, locale=None):
     """Check proposed references. Only the workflow/Interaction owner can admit an effect."""
     data = json.loads(text)
     Draft202012Validator(ACTS).validate(data)
     focus = tools.view["project"]
     known = {row.get("project_ref") for row in tools.view["projects"]} | {focus.get("project_ref")}
-    actions = {row["command"]: row for row in tools.view["actions"] if row.get("command")}
+    actions = tools.view["actions"]
     reviews = [r for r in tools.view["reviews"] if r.get("status") == "awaiting_input"]
     result = []
     for act in data["acts"]:
@@ -151,7 +152,8 @@ def inspect_proposal(text, tools):
         if (target and target not in known) or any(ref not in known for ref in act["reference_refs"]):
             disposition = "clarification_required"
         elif act["kind"] == "command":
-            action = actions.get(act["command"])
+            matches = [row for row in actions if row.get("command") == act["command"]]
+            action = matches[0] if len(matches) == 1 else None
             if (not target or target != focus.get("project_ref") or not action
                     or focus.get("generation") is None or action.get("expected_generation") != focus["generation"]):
                 disposition = "action_unavailable"
@@ -162,8 +164,6 @@ def inspect_proposal(text, tools):
         elif act["kind"] == "review":
             matching = [r for r in reviews if r.get("review_id") == act["review_id"] and r.get("project_ref") == target]
             disposition = "clarification_required"
-            choices = [{"review_id": r.get("review_id"), "generation": r.get("generation"),
-                        "prompt": r.get("prompt")} for r in reviews]
             if len(matching) == 1 and matching[0].get("generation") is not None:
                 review = matching[0]
                 bound = "reply_review_id" in focus or "reply_review_generation" in focus
@@ -184,6 +184,23 @@ def inspect_proposal(text, tools):
             disposition = "planning_proposal" if (act["new_title"] if act["kind"] == "create" else target) else "clarification_required"
         elif act["kind"] == "clarify":
             disposition = "clarification_required"
+            if focus.get("project_matches"):
+                choices = [r for r in tools.view["projects"] if r.get("project_ref") in focus["project_matches"]]
+            elif len(reviews) > 1:
+                choices = [_fields(r, ("review_id", "generation", "prompt")) for r in reviews]
+        # A model's narrative can claim approval even after its proposed binding
+        # was rejected. Only the owner produces a receipt. Present the actual gate.
+        message = {"present_review": "current_review", "review_superseded": "changed_review",
+                   "confirmation_required": "confirm", "action_unavailable": "unavailable"}.get(disposition)
+        if disposition == "clarification_required" and act["kind"] != "clarify":
+            message = "choose_project"
+            if act["kind"] == "review":
+                message = "choose_review" if reviews else "no_review"
+                choices = [_fields(r, ("review_id", "generation", "prompt")) for r in reviews]
+            act = {**act, "kind": "clarify", "command": None, "target_ref": None, "review_id": None,
+                   "reference_refs": [], "new_title": None}
+        if message:
+            act = {**act, "message": builder_turn_decision(message, locale)}
         result.append({"act": act, "disposition": disposition, "binding": binding,
                        **({"choices": choices} if choices else {})})
     return {"context_digest": tools.digest, "acts": result, "effects": []}

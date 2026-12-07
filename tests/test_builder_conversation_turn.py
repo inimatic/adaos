@@ -45,6 +45,24 @@ def test_clock_generations_and_unknown_references_cannot_be_promoted():
                                                                  "reply_review_generation": 1}), reply) == "review_superseded"
     assert classify(turn_view(FRAME, reviews=[{**review, "status": "superseded"}]), reply) == "clarification_required"
 
+    tools = TurnTools(turn_view(FRAME, reviews=[review, {**review, "review_id": "other"}]))
+    original = act("review", target_ref="trial", review_id="trial", message="You have accepted the Trial.")
+    row, = inspect_proposal(original, tools, locale="ru")["acts"]
+    assert row["act"]["kind"] == "clarify" and row["act"]["review_id"] is None
+    assert row["act"]["message"] == "Выберите вопрос, на который отвечаете."
+    assert [r["review_id"] for r in row["choices"]] == ["trial", "other"]
+    question, = inspect_proposal(act("clarify"), tools)["acts"]
+    assert question["choices"] == row["choices"]
+
+
+def test_identically_named_commands_cannot_select_an_arbitrary_operation():
+    action = FRAME["actions"][0]
+    tools = TurnTools(turn_view({**FRAME, "actions": [
+        {**action, "target_ref": "candidate:a"}, {**action, "target_ref": "candidate:b"}]}))
+    result, = inspect_proposal(act(message="Publication has started."), tools)["acts"]
+    assert result["disposition"] == "action_unavailable" and result["binding"] is None
+    assert result["act"]["message"] == "Read the current process status and available actions."
+
 
 def test_model_cannot_pick_between_two_owner_matches():
     rows = [{"project_ref": "project:p", "name": "Beacon East"}, {"project_ref": "project:q", "name": "Beacon West"}]

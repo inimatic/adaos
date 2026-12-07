@@ -9,7 +9,7 @@ from typing import Any
 
 def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=(), reviews=(),
                    run=None, route=None, reply_to=None, project_matches=None, cancelled=None,
-                   spend_scope=None, spend_run_id=None) -> dict[str, Any]:
+                   spend_scope=None, spend_run_id=None, locale=None, observe_proposal=None) -> dict[str, Any]:
     """Interpret one user turn against already authorized observations. Returns proposals only.
 
     Pass the current Interaction frame, visible project shortlist, pending reviews and
@@ -46,7 +46,11 @@ def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=
         output, receipt = _root_turn(messages, model=model, tools=tools, request_id=request_id, cancelled=cancelled,
                                      spend_scope=spend_scope, spend_run_id=spend_run_id)
         transport = "root"
-    return {**inspect_proposal(output, tools), "transport": transport, "model": model,
+    result = inspect_proposal(output, tools, locale=locale or (frame.get("locale_context") or {}).get("locale"))
+    if observe_proposal is not None:
+        import json
+        observe_proposal(json.loads(output))
+    return {**result, "transport": transport, "model": model,
             "selection_source": source, "context_read": receipt}
 
 

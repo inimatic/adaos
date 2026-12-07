@@ -111,6 +111,21 @@ def test_profile_updates_persist_access_state_once_per_operation(tmp_path, monke
     assert len(store.snapshot()["audit"]) == 2
 
 
+def test_reset_preference_reads_as_null_on_reopen_and_preserves_legacy_object_values(tmp_path):
+    ctx = _ctx()
+    access = PersonalizationAccessService(PersonalizationAccessStore(tmp_path / "access.json"),
+                                          owner=profile_module.SubjectRef("user", "masha"))
+    service = profile_module.UserProfileService(ctx, access=access)
+    service.update_preferences({"builder.conversation_model": {"choice_id": "root::sample"}})
+    service.update_preferences({"builder.conversation_model": None})
+    key = "users/masha/preferences.v0"
+    records = ctx.kv.get(key)
+    records["legacy"] = {"theme": "dark"}
+    ctx.kv.set(key, records)
+    reopened = profile_module.UserProfileService(ctx, access=access)
+    assert reopened.get_preferences() == {"builder.conversation_model": None, "legacy": {"theme": "dark"}}
+
+
 def test_phase2_profile_rejects_role_membership_policy_fields() -> None:
     service = profile_module.UserProfileService(_ctx())
 
