@@ -1457,6 +1457,9 @@ def _load_mark_write_listener(webspace_id: str, update: bytes, meta: dict[str, A
     if not payload:
         return
     metadata = dict(meta or {})
+    if metadata.get("authority_snapshot") is True:
+        # Reconciliation traffic is not a new local primary-doc write.
+        return
     root_names = metadata.get("root_names")
     if not isinstance(root_names, (list, tuple)):
         root_names = None

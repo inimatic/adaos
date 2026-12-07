@@ -79,6 +79,20 @@ def mediate_package_intent(
         "prompt_digest": None,
         "context_digest": None,
     }
+    if intent["kind"] in {"question", "feedback", "unrelated"}:
+        return build_noninvocation_intent_proposal(
+            conversation_id=conversation_id,
+            source_message_id=source_message_id,
+            source_text=source_text,
+            kind=intent["kind"],
+            confidence=confidence,
+            locale=locale,
+            provenance=provenance,
+            channel=channel,
+            modality=modality,
+            context_ref=context_ref,
+            reply_route_ref=reply_route_ref,
+        )
     binding = _mapping(intent.get("workflow") or affordance.get("workflow"))
     if binding:
         if not isinstance(workflow_instance_ref, Mapping):
@@ -119,16 +133,7 @@ def mediate_package_intent(
             channel=channel,
             modality=modality,
         )
-    kind = "question" if str(intent.get("kind") or "") in {"query", "view"} else "unrelated"
-    return build_noninvocation_intent_proposal(
-        conversation_id=conversation_id,
-        source_message_id=source_message_id,
-        source_text=source_text,
-        kind=kind,
-        confidence=confidence,
-        locale=locale,
-        provenance=provenance,
-    )
+    raise ConversationalIngressError(f"intent has no command binding: {intent_id}")
 
 
 def semantic_output_from_package(

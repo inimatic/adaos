@@ -20,7 +20,9 @@ from .prototype_context import prototype_requirement_inventory, prototype_proces
 from .prototype_stage import automation_obligations, automation_requirement_refs, PROTOTYPE_STAGE_CONTRACT
 from .prototype_contracts import STATE_PROOF_RULES, STATE_EVALUATION_POLICY
 from .workflow import BuilderWorkflowError
-from .semantic_presentations import legacy_view, view_extras, presentation_findings, compile_presentations
+from .semantic_presentations import (
+    apply_table_presentation, compile_presentations, legacy_view, presentation_findings, view_extras,
+)
 from .semantic_query_scope import compile_query_scopes, legacy_state, scope_findings, scoped_predicates
 from .semantic_selection import compile_selection_filters, selection_findings
 
@@ -5221,6 +5223,7 @@ def _compile_semantic_prototype_v2(
     project_ref: str | None = None,
     runtime_scope_ref: str | None = None,
     primary_locale: str | None = None,
+    collection_presentations: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     document = _validate_semantic_prototype_v2(value, brief=brief)
     resources = {str(item["id"]): dict(item) for item in document["resources"]}
@@ -5476,6 +5479,18 @@ def _compile_semantic_prototype_v2(
     from .semantic_media import compile_media
     compile_media(document, webui, prototype_resources, source_map)
     compile_presentations(document, webui, source_map)
+    if collection_presentations:
+        widgets_by_id = {widget["id"]: widget for widget in page_schema["widgets"]}
+        for view_ref, presentation in sorted(collection_presentations.items()):
+            view_id = view_ref.removeprefix("view:")
+            view = views.get(view_id) or {}
+            if (
+                view_ref == view_id
+                or view.get("role") != "collection"
+                or view.get("presentation") != "table"
+            ):
+                _fail(f"table presentation choice has no table collection: {view_ref}")
+            apply_table_presentation(widgets_by_id[view_id], presentation)
     from .semantic_action_previews import compile_action_previews
     compile_action_previews(document, webui, source_map, dictionaries, localize=_localized)
     from .semantic_surfaces import compile_capability_surfaces
@@ -5563,6 +5578,8 @@ def _compile_semantic_prototype_v2(
         result["prototype_records"] = copy.deepcopy(
             prototype_resources[0]["records"]
         )
+    if collection_presentations:
+        result["collection_presentations"] = dict(collection_presentations)
     return result
 
 
@@ -5597,6 +5614,7 @@ def _compile_semantic_prototype_v2_graph(
     project_ref: str | None = None,
     runtime_scope_ref: str | None = None,
     primary_locale: str | None = None,
+    collection_presentations: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compile semantic v2 through its canonical, lossless Core graph.
 
@@ -5625,6 +5643,7 @@ def _compile_semantic_prototype_v2_graph(
         project_ref=project_ref,
         runtime_scope_ref=runtime_scope_ref,
         primary_locale=primary_locale,
+        collection_presentations=collection_presentations,
     )
     if result.get("semantic_document") != canonical:
         _fail("semantic graph compiler changed the canonical source")
@@ -5645,13 +5664,17 @@ def compile_semantic_prototype(
     project_ref: str | None = None,
     runtime_scope_ref: str | None = None,
     primary_locale: str | None = None,
+    collection_presentations: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     if primary_locale not in {None, "en", "ru"}:
         _fail("primary_locale must be en or ru")
     if value.get("schema") == SEMANTIC_PROTOTYPE_V2_SCHEMA:
         return _compile_semantic_prototype_v2_graph(
-            value, brief=brief, project_ref=project_ref, primary_locale=primary_locale, runtime_scope_ref=runtime_scope_ref
+            value, brief=brief, project_ref=project_ref, primary_locale=primary_locale,
+            runtime_scope_ref=runtime_scope_ref, collection_presentations=collection_presentations,
         )
+    if collection_presentations:
+        _fail("collection presentation choices require semantic v2")
     return _compile_semantic_prototype_v1(
         value, brief=brief, project_ref=project_ref, runtime_scope_ref=runtime_scope_ref
     )

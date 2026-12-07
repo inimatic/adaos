@@ -1231,6 +1231,67 @@ def materialize_revision(**kwargs: Any) -> dict[str, Any]:
     return {"ok": True, "scheduled": True} if scheduled else _plain(result)
 
 
+def _retained_experiment_materialization(
+    session: Any,
+    snapshot_url: str,
+    token: str,
+    webspace_id: str,
+    request: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Confirm an exact, currently published EXP through the owner's rebuild receipt."""
+    from requests import RequestException
+
+    try:
+        response = session.get(snapshot_url, headers={"X-AdaOS-Token": token}, timeout=8)
+        response.raise_for_status()
+        observed = _plain(response.json())
+    except (RequestException, ValueError):
+        return None
+    ready = _plain(observed.get("materialization"))
+    rebuild = _plain(observed.get("rebuild"))
+    receipt = _plain(rebuild.get("builder_preview_receipt"))
+    identity = _plain(receipt.get("identity"))
+    snapshot = _plain(observed.get("snapshot"))
+    environment = _plain(_plain(snapshot.get("runtime")).get("environment"))
+    active = _plain(_plain(environment.get("materialization")).get("identity"))
+    scenario_id = request["scenario_id"]
+    required = {
+        "schema": "adaos.materialization.identity.v1",
+        "webspace_id": webspace_id,
+        "scenario_id": scenario_id,
+        "revision": request["revision"],
+    }
+    fingerprint = identity.get("source_fingerprint")
+    if (
+        observed.get("state") != "ready"
+        or observed.get("stale") is not False
+        or observed.get("degraded") is not False
+        or ready.get("ready") is not True
+        or ready.get("current_scenario") != scenario_id
+        or rebuild.get("status") != "ready"
+        or not receipt.get("request_id")
+        or receipt["request_id"] != rebuild.get("request_id")
+        or not fingerprint
+        or fingerprint != active.get("source_fingerprint")
+        or (request.get("source_fingerprint") is not None and request["source_fingerprint"] != fingerprint)
+        or any(identity.get(key) != value or active.get(key) != value for key, value in required.items())
+        or active.get("user_id") != request["user_id"]
+        or sorted(active.get("roles") or []) != sorted(request["roles"])
+        or active.get("policy_fingerprint") != request["policy_fingerprint"]
+    ):
+        return None
+    return {
+        "ok": True,
+        "accepted": True,
+        "action": "builder_revision_apply",
+        "source_of_truth": "builder_revision",
+        "webspace_id": webspace_id,
+        "scenario_id": scenario_id,
+        "request_id": receipt["request_id"],
+        "materialization_identity": active,
+    }
+
+
 def materialize_revision_via_owner(
     webspace_id: str,
     *,
@@ -1280,18 +1341,31 @@ def materialize_revision_via_owner(
     session.trust_env = False
     try:
         from adaos.services.builder.environment_recovery import connection_was_refused
+        owner_url = f"{base_url.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}"
+        experiment = preview_stage == "prototype" and str(body["revision"] or "").startswith("EXP-")
+        snapshot_url = f"{owner_url}/materialization/snapshot?scope=essential"
+        if experiment and not prewarm_room:
+            retained = _retained_experiment_materialization(session, snapshot_url, token, webspace_id, body)
+            if retained is not None:
+                return retained
         wait_budget = max(1.0, min(float(timeout_s), 120.0))
         deadline = time.monotonic() + wait_budget
         retry = 0
         while True:
             try:
                 response = session.post(
-                    f"{base_url.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}/builder-materialize",
+                    f"{owner_url}/builder-materialize",
                     headers={"X-AdaOS-Token": token, "Accept": "application/json"},
                     json=body,
                     timeout=max(1.0, deadline - time.monotonic()),
                 )
                 break
+            except requests.ReadTimeout:
+                if experiment and not prewarm_room:
+                    retained = _retained_experiment_materialization(session, snapshot_url, token, webspace_id, body)
+                    if retained is not None:
+                        return retained
+                raise
             except requests.ConnectionError as exc:
                 # A refused socket accepted no HTTP command. Read timeouts and
                 # all ambiguous outcomes remain subject to owner reconciliation.

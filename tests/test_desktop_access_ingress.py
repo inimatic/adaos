@@ -36,6 +36,8 @@ def credential(policy, actor):
 @pytest.fixture
 def client(authority):
     app = FastAPI()
+    from adaos.apps.api.node_api import node_yjs_authority_attachment
+    app.add_api_route("/api/node/yjs/authority-attachment",node_yjs_authority_attachment,methods=["GET"])
     # Use the production dependency at the production path shape. Handlers
     # have no effect, making failures attributable to admission itself.
     async def accepted(): return {'ok': True}
@@ -53,6 +55,26 @@ def client(authority):
         app.add_api_route('/api/node/yjs/webspaces/{webspace_id}' + suffix, accepted,
                           methods=[method], dependencies=[Depends(require_desktop_caller)])
     return TestClient(app)
+
+
+def test_sidecar_owner_attachment_is_short_lived_and_never_upgrades_a_guest(authority,client,monkeypatch):
+    monkeypatch.setenv("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES","b")
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED","0")
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE","active")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED","1")
+    owner=authority.access.owner
+    owner_token=credential(authority,owner)
+    guest=SubjectRef("user","guest")
+    authority.share(DesktopPrincipal(owner),"b",guest)
+    guest_token=credential(authority,guest)
+    path="/api/node/yjs/authority-attachment?webspace_id=b"
+    result=client.get(path,headers={"X-AdaOS-Desktop-Credential":owner_token})
+    assert result.status_code==200
+    assert result.json()["allowed"] is True
+    assert time.time()<result.json()["expires_at"]<=time.time()+30
+    assert client.get(path,headers={"X-AdaOS-Desktop-Credential":guest_token}).status_code==403
+    assert client.get(path,headers={"X-AdaOS-Token":"owner-node-secret"}).status_code==401
+    assert client.get(path.replace("=b","=a"),headers={"X-AdaOS-Desktop-Credential":owner_token}).status_code==403
 
 
 @pytest.mark.parametrize('role', ['owner', 'co_owner', 'admin'])

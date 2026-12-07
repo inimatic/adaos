@@ -90,6 +90,14 @@ def runtime_routes(handlers: Mapping[str, Callable[..., Any]]) -> tuple[Supervis
             _handler(handlers, "supervisor_sidecar_restart"),
             method="POST",
         ),
+        SupervisorRoute(
+            "/api/supervisor/yjs-authority-handoff/begin",
+            _handler(handlers,"supervisor_yjs_authority_handoff_begin"),method="POST",
+        ),
+        SupervisorRoute(
+            "/api/supervisor/yjs-authority-handoff/end",
+            _handler(handlers,"supervisor_yjs_authority_handoff_end"),method="POST",
+        ),
     )
 
 

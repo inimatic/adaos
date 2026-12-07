@@ -2,7 +2,10 @@ import copy
 
 import pytest
 
-from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+from adaos.services.builder.semantic_prototype import (
+    compile_semantic_prototype,
+    compile_semantic_prototype_candidate,
+)
 from adaos.services.builder.workflow import BuilderWorkflowError
 from test_builder_semantic_prototype import _multi_resource_candidate, _multi_resource_fixture, _text
 
@@ -63,7 +66,12 @@ def test_extended_collection_preserves_resource_query_and_field_provenance(prese
     if presentation == 'board':
         action = next(action for action in widget['actions'] if action['on'] == 'move')
         assert action['target'] == widget['dataSource']['resourceType']
-        assert action['params'] == {'operation_id': 'update', 'record_id': '$event.id', 'payload': '$event.patch'}
+        assert action['params'] == {
+            'operation_id': 'update',
+            'record_id': '$event.id',
+            'expected_revision': '$event.revision',
+            'payload': '$event.patch',
+        }
         assert widget['inputs']['reorderWithinLane'] is False
     elif presentation == 'accordion':
         assert widget['inputs']['groupDisplay'] == 'accordion'
@@ -135,6 +143,29 @@ def test_table_can_render_cards_only_on_compact_screens():
     assert widget['inputs']['compactPresentation'] == 'cards'
 
 
+def test_projection_choices_preserve_the_semantic_revision_and_table_behavior():
+    brief, semantic = _multi_resource_fixture()
+    view = semantic['views'][0]
+    view['presentation'] = 'table'
+    source = compile_semantic_prototype_candidate(
+        _multi_resource_candidate(semantic), brief=brief,
+    )['semantic_document']
+    view_ref = f"view:{view['id']}"
+    table, cards = [
+        compile_semantic_prototype(source, brief=brief, collection_presentations={view_ref: mode})
+        for mode in ('table', 'cards')
+    ]
+
+    assert table['semantic_digest'] == cards['semantic_digest']
+    assert table['source_map'] == cards['source_map']
+    for mode, result in zip(('table', 'cards'), (table, cards), strict=True):
+        widgets = result['webui']['ui']['application']['desktop']['pageSchema']['widgets']
+        widget = next(item for item in widgets if item['id'] == view['id'])
+        assert widget['type'] == 'ui.table'
+        assert widget['inputs'].pop('collectionPresentation') == mode
+    assert table['webui'] == cards['webui']
+
+
 def test_flat_list_can_compile_persisted_rank_reordering():
     brief, semantic = _multi_resource_fixture()
     resource = semantic['resources'][0]
@@ -179,6 +210,7 @@ def test_flat_list_can_compile_persisted_rank_reordering():
         'params': {
             'operation_id': 'update',
             'record_id': '$event.id',
+            'expected_revision': '$event.revision',
             'payload': '$event.patch',
         },
     }

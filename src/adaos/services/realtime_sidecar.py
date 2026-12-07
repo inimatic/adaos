@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -838,6 +839,7 @@ def _reset_media_proxy_runtime_state() -> None:
             "listener_url": _media_proxy_listener_url(host=listener_host, port=listener_port),
             "public_bases": _media_proxy_public_bases(host=listener_host, port=listener_port),
             "last_error": None,
+            "active_requests": 0,
         }
     )
 
@@ -1082,6 +1084,7 @@ def realtime_sidecar_media_proxy_contract(*, role: str | None = None) -> dict[st
         },
         "cache_policy": "private_max_age_3600",
         "range_requests": True,
+        "sessions": {"active": int(runtime_state.get("active_requests") or 0)},
         "blockers": blockers,
         "last_error": runtime_state.get("last_error"),
     }
@@ -2277,6 +2280,14 @@ async def start_realtime_sidecar_subprocess(
         port=port,
         repo_root=resolved_repo_root,
     )
+    if (
+        (
+            str(env.get("ADAOS_REALTIME_RTC_OWNER") or "").strip().lower() == "sidecar"
+            or str(env.get("ADAOS_REALTIME_ROOT_ROUTE_V1") or "") == "1"
+        )
+        and str(role or _default_realtime_sidecar_role() or "").strip().lower() == "hub"
+    ):
+        args = [sys.executable, "-m", "adaos.services.realtime_companion_launcher", *args]
     creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
     if os.name == "nt":
         # A dedicated process group lets the runtime request a graceful
@@ -2297,8 +2308,7 @@ async def start_realtime_sidecar_subprocess(
     with contextlib.suppress(Exception):
         stdout_handle.close()
     if not await wait_realtime_sidecar_bound(host=host, port=port, timeout_s=10.0):
-        with contextlib.suppress(Exception):
-            proc.terminate()
+        await asyncio.to_thread(_terminate_process_tree, proc.pid)
         raise RuntimeError(f"adaos-realtime sidecar did not bind {host}:{port}")
     return proc
 
@@ -2360,8 +2370,8 @@ async def stop_realtime_sidecar_subprocess(proc: subprocess.Popen[Any] | None) -
         if proc.poll() is not None and listener_pid is None:
             return
         await asyncio.sleep(0.1)
-    with contextlib.suppress(Exception):
-        proc.kill()
+    if proc.poll() is None:
+        await asyncio.to_thread(_terminate_process_tree, proc.pid)
 
 
 def _realtime_sidecar_listener_snapshot(
@@ -2628,7 +2638,23 @@ def _sidecar_runtime_lifecycle_state(
 ) -> dict[str, Any]:
     if env_bool("ADAOS_SUPERVISOR_ENABLED"):
         root = Path(base_dir).resolve() if base_dir is not None else current_base_dir()
-        return _read_lifecycle_state(root / "state" / "supervisor" / "runtime.json")
+        runtime = _read_lifecycle_state(root / "state" / "supervisor" / "runtime.json")
+        binding_path = root / "state" / "supervisor" / "realtime-binding.json"
+        if probe_readiness and (
+            binding_path.exists()
+            or str(os.getenv("ADAOS_REALTIME_RTC_OWNER") or "").strip().lower() == "sidecar"
+            or env_bool("ADAOS_REALTIME_ROOT_ROUTE_V1")
+        ):
+            from adaos.services.realtime_runtime_binding import read_active_binding
+
+            binding = read_active_binding(binding_path)
+            admitted = bool(binding and binding["runtime_instance_id"] == runtime.get("runtime_instance_id")
+                            and binding["runtime_port"] == runtime.get("runtime_port"))
+            runtime["runtime_api_ready"] = admitted
+            runtime["runtime_binding"] = binding if admitted else None
+            if not admitted and runtime.get("runtime_state") == "ready":
+                runtime["runtime_state"] = "unavailable"
+        return runtime
 
     host = _route_tunnel_upstream_host()
     port = _route_tunnel_upstream_port()
@@ -2766,8 +2792,76 @@ def _sidecar_lifecycle_semantic_fingerprint(payload: dict[str, Any]) -> str:
     semantic.pop("revision", None)
     supervisor = semantic.get("supervisor") if isinstance(semantic.get("supervisor"), dict) else {}
     supervisor.pop("observed_at", None)
+    transport = semantic.get("transport") if isinstance(semantic.get("transport"), dict) else {}
+    rtc = transport.get("rtc_peer") if isinstance(transport.get("rtc_peer"), dict) else {}
+    rtc.pop("observed_at", None)
     raw = json.dumps(semantic, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _rtc_companion_contract() -> dict[str, Any] | None:
+    if str(os.getenv("ADAOS_REALTIME_RTC_OWNER") or "").strip().lower() != "sidecar":
+        return None
+    profile = "adaos.realtime.rtc.events-bridge.v1"
+    unavailable = {
+        "schema": profile, "owner": "sidecar", "ready": False, "epoch": None,
+        "capabilities": {"events": True, "sync": False, "media": False},
+    }
+    generation = str(os.getenv("ADAOS_REALTIME_LAUNCH_GENERATION") or "")
+    if not generation:
+        return unavailable
+    try:
+        path = current_base_dir() / "state" / "realtime" / "rtc-peer.json"
+        with path.open("rb") as handle:
+            raw = handle.read(16 * 1024 + 1)
+        if len(raw) > 16 * 1024:
+            return unavailable
+        record = json.loads(raw)
+        if (
+            record.get("schema") != profile or record.get("owner") != "sidecar"
+            or record.get("launch_generation") != generation
+            or record.get("ready") is not True
+            or not isinstance(record.get("observed_at"), (float, int))
+            or not -1 <= time.time() - record["observed_at"] <= 5
+            or not isinstance(record.get("epoch"), str) or not record["epoch"]
+        ):
+            return unavailable
+        return {
+            **unavailable, "ready": True,
+            **_compact_lifecycle_fields(record, ("epoch", "observed_at", "active_peer_total", "attached_events_total")),
+        }
+    except (OSError, ValueError, AttributeError):
+        return unavailable
+
+
+def _root_route_companion_contract() -> dict[str, Any] | None:
+    if str(os.getenv("ADAOS_REALTIME_ROOT_ROUTE_V1") or "") != "1":
+        return None
+    schema = "adaos.realtime.root-route.v1"
+    unavailable = {"schema": schema, "owner": "sidecar", "ready": False, "epoch": None}
+    generation = str(os.getenv("ADAOS_REALTIME_LAUNCH_GENERATION") or "")
+    if not generation:
+        return unavailable
+    try:
+        path = current_base_dir() / "state" / "realtime" / "root-route.json"
+        with path.open("rb") as handle:
+            data = handle.read(16 * 1024 + 1)
+        if len(data) > 16 * 1024:
+            return unavailable
+        record = json.loads(data)
+        if (
+            record.get("schema") != schema or record.get("owner") != "sidecar"
+            or record.get("launch_generation") != generation or record.get("ready") is not True
+            or not isinstance(record.get("observed_at"), (int, float))
+            or not -1 <= time.time() - record["observed_at"] <= 5
+            or not isinstance(record.get("epoch"), str) or not record["epoch"]
+        ):
+            return unavailable
+        return {**unavailable, "ready": True, **_compact_lifecycle_fields(
+            record, ("epoch", "active_session_total", "observed_at"),
+        )}
+    except (OSError, ValueError, AttributeError):
+        return unavailable
 
 
 def build_sidecar_lifecycle_report(
@@ -2897,6 +2991,14 @@ def build_sidecar_lifecycle_report(
             ),
         },
     }
+    rtc = transport_snapshot.get("rtc_peer_contract")
+    if isinstance(rtc, dict):
+        # The report is mTLS-authenticated; retain the independent peer
+        # owner/epoch without exposing SDP or the IPC credential.
+        payload["transport"]["rtc_peer"] = rtc
+    root_route = transport_snapshot.get("root_route_contract")
+    if isinstance(root_route, dict):
+        payload["transport"]["root_route_epoch"] = root_route.get("epoch") if root_route.get("ready") is True else None
     normalized_shutdown_kind = str(shutdown_kind or "").strip().lower()
     if normalized_shutdown_kind:
         payload["shutdown"] = {
@@ -3169,6 +3271,9 @@ class RealtimeSidecarServer:
         return {
             "ts": round(time.time(), 3),
             "pid": os.getpid(),
+            "transport_epoch": self._lifecycle_source_epoch,
+            "launch_generation": os.getenv("ADAOS_REALTIME_LAUNCH_GENERATION") or "",
+            "runtime_binding": self._lifecycle_report_status.get("runtime_binding"),
             "lifecycle_report": {"source_epoch": self._lifecycle_source_epoch, **self._lifecycle_report_status},
             "listen": f"{self._host}:{self._port}",
             "session_id": self._stats.session_id,
@@ -3181,6 +3286,8 @@ class RealtimeSidecarServer:
             "enablement_policy": realtime_sidecar_enablement_policy(),
             "route_tunnel_contract": realtime_sidecar_route_tunnel_contract(),
             "media_proxy_contract": realtime_sidecar_media_proxy_contract(),
+            "rtc_peer_contract": _rtc_companion_contract(),
+            "root_route_contract": _root_route_companion_contract(),
             "remote_url": self._stats.remote_url,
             "ws_ping_interval_s": self._stats.ws_ping_interval_s,
             "sidecar_nats_ping_interval_s": self._stats.sidecar_nats_ping_interval_s,
@@ -3326,8 +3433,10 @@ class RealtimeSidecarServer:
                     runtime_state, last_runtime_ready_at, now=time.monotonic(),
                 )
             runtime_listener_ready = await self._runtime_listener_ready_for_lifecycle(runtime_state)
+            runtime_binding = runtime_state.get("runtime_binding") if runtime_listener_ready else None
             self._lifecycle_report_status.update(
                 observed_at=time.time(),
+                runtime_binding=runtime_binding,
                 runtime_api_ready=runtime_state.get("runtime_api_ready") is True,
                 runtime_listener_ready=runtime_listener_ready,
                 readiness_probe_status=runtime_state.get("readiness_probe_status"),
@@ -3711,7 +3820,29 @@ class RealtimeSidecarServer:
         method: str,
         byte_range: tuple[int, int] | None,
     ) -> None:
-        size = int(target.stat().st_size)
+        from adaos.services.isolated_media_reader import _IsolatedMediaFileReader
+
+        # A filesystem read (particularly indexed network storage) must
+        # never block Root transport, RTC or YWS on the sidecar owner loop.
+        reader = await _IsolatedMediaFileReader.open(target, 3.0, 5.0)
+        try:
+            await self._stream_media_proxy_reader(
+                writer, reader=reader, mime_type=mime_type,
+                method=method, byte_range=byte_range,
+            )
+        finally:
+            await reader.close()
+
+    async def _stream_media_proxy_reader(
+        self,
+        writer: asyncio.StreamWriter,
+        *,
+        reader: Any,
+        mime_type: str,
+        method: str,
+        byte_range: tuple[int, int] | None,
+    ) -> None:
+        size = int(reader.size)
         start = 0
         end = max(0, size - 1)
         status = 200
@@ -3723,6 +3854,13 @@ class RealtimeSidecarServer:
         }
         if byte_range is not None:
             start, end = byte_range
+            if start >= size or end >= size:
+                await self._media_proxy_response(
+                    writer, status=416, reason="Range Not Satisfiable",
+                    headers={"Content-Range": f"bytes */{size}"},
+                    body=b"range_not_satisfiable", method=method,
+                )
+                return
             status = 206
             reason = "Partial Content"
             headers["Content-Range"] = f"bytes {start}-{end}/{size}"
@@ -3736,25 +3874,30 @@ class RealtimeSidecarServer:
         }.items():
             writer.write(f"{key}: {value}\r\n".encode("latin-1", errors="replace"))
         writer.write(b"\r\n")
-        if method.upper() == "HEAD" or length <= 0:
-            await writer.drain()
-            return
-        remaining = length
-        with target.open("rb") as fh:
-            fh.seek(start)
+        # After a status line is written the only safe failure outcome is an
+        # incomplete response/closed connection, never a second HTTP status.
+        try:
+            if method.upper() == "HEAD" or length <= 0:
+                await asyncio.wait_for(writer.drain(), timeout=5.0)
+                return
+            remaining = length
+            reader.seek(start)
             while remaining > 0:
-                chunk = fh.read(min(262144, remaining))
+                chunk = await reader.read(min(262144, remaining))
                 if not chunk:
-                    break
+                    raise EOFError("media_source_changed")
                 remaining -= len(chunk)
                 writer.write(chunk)
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), timeout=5.0)
+        except Exception as exc:
+            _set_media_proxy_runtime_state(last_error=f"media_stream_incomplete:{type(exc).__name__}")
 
     async def _handle_media_proxy_http(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        admitted = False
         try:
             raw = await self._read_media_proxy_request(reader)
             if not raw:
@@ -3795,6 +3938,15 @@ class RealtimeSidecarServer:
                     method=method,
                 )
                 return
+            active = int(_MEDIA_PROXY_RUNTIME_STATE.get("active_requests") or 0)
+            if active >= 16:
+                await self._media_proxy_response(
+                    writer, status=503, reason="Service Unavailable",
+                    body=b"media_session_limit", method=method,
+                )
+                return
+            _set_media_proxy_runtime_state(active_requests=active + 1)
+            admitted = True
             path = unquote(str(parsed.path or ""))
             reference_prefixes = (
                 "/api/node/media/resources/content/",
@@ -3809,7 +3961,7 @@ class RealtimeSidecarServer:
                 try:
                     from adaos.services.media_core import resolve_media_reference
 
-                    resource = resolve_media_reference(reference_id)
+                    resource = await asyncio.to_thread(resolve_media_reference, reference_id)
                     target = resource.path
                     mime_type = resource.mime_type
                 except ValueError:
@@ -3840,13 +3992,13 @@ class RealtimeSidecarServer:
                     )
                     return
                 try:
-                    byte_range = self._media_proxy_parse_range(headers.get("range"), size=int(target.stat().st_size))
+                    byte_range = self._media_proxy_parse_range(headers.get("range"), size=int((await asyncio.to_thread(target.stat)).st_size))
                 except Exception:
                     await self._media_proxy_response(
                         writer,
                         status=416,
                         reason="Range Not Satisfiable",
-                        headers={"Content-Range": f"bytes */{int(target.stat().st_size)}"},
+                        headers={"Content-Range": f"bytes */{int((await asyncio.to_thread(target.stat)).st_size)}"},
                         body=b"range_not_satisfiable",
                         method=method,
                     )
@@ -3873,7 +4025,7 @@ class RealtimeSidecarServer:
                 try:
                     from adaos.services.media_indexer_library import guess_indexer_media_type, resolve_media_indexer_content
 
-                    target, payload = resolve_media_indexer_content(playback_id)
+                    target, payload = await asyncio.to_thread(resolve_media_indexer_content, playback_id)
                     mime_type = str(payload.get("mime_type") or "") or guess_indexer_media_type(target.name)
                 except ValueError:
                     await self._media_proxy_response(
@@ -3903,13 +4055,13 @@ class RealtimeSidecarServer:
                     )
                     return
                 try:
-                    byte_range = self._media_proxy_parse_range(headers.get("range"), size=int(target.stat().st_size))
+                    byte_range = self._media_proxy_parse_range(headers.get("range"), size=int((await asyncio.to_thread(target.stat)).st_size))
                 except Exception:
                     await self._media_proxy_response(
                         writer,
                         status=416,
                         reason="Range Not Satisfiable",
-                        headers={"Content-Range": f"bytes */{int(target.stat().st_size)}"},
+                        headers={"Content-Range": f"bytes */{int((await asyncio.to_thread(target.stat)).st_size)}"},
                         body=b"range_not_satisfiable",
                         method=method,
                     )
@@ -3936,12 +4088,12 @@ class RealtimeSidecarServer:
                 await self._media_proxy_response(writer, status=404, reason="Not Found", body=b"not_found", method=method)
                 return
             try:
-                target = _media_proxy_file_path(filename)
+                target = await asyncio.to_thread(_media_proxy_file_path, filename)
             except ValueError:
                 try:
                     from adaos.services.media_indexer_library import guess_indexer_media_type, resolve_media_indexer_content_by_name
 
-                    target, payload = resolve_media_indexer_content_by_name(filename)
+                    target, payload = await asyncio.to_thread(resolve_media_indexer_content_by_name, filename)
                     mime_type = str(payload.get("mime_type") or "") or guess_indexer_media_type(target.name)
                 except ValueError:
                     await self._media_proxy_response(
@@ -3972,11 +4124,11 @@ class RealtimeSidecarServer:
                     return
             else:
                 mime_type = _media_proxy_guess_media_type(target.name)
-            if not target.exists() or not target.is_file():
+            if not await asyncio.to_thread(target.is_file):
                 try:
                     from adaos.services.media_indexer_library import guess_indexer_media_type, resolve_media_indexer_content_by_name
 
-                    target, payload = resolve_media_indexer_content_by_name(filename)
+                    target, payload = await asyncio.to_thread(resolve_media_indexer_content_by_name, filename)
                     mime_type = str(payload.get("mime_type") or "") or guess_indexer_media_type(target.name)
                 except ValueError:
                     await self._media_proxy_response(
@@ -4006,13 +4158,13 @@ class RealtimeSidecarServer:
                     )
                     return
             try:
-                byte_range = self._media_proxy_parse_range(headers.get("range"), size=int(target.stat().st_size))
+                byte_range = self._media_proxy_parse_range(headers.get("range"), size=int((await asyncio.to_thread(target.stat)).st_size))
             except Exception:
                 await self._media_proxy_response(
                     writer,
                     status=416,
                     reason="Range Not Satisfiable",
-                    headers={"Content-Range": f"bytes */{int(target.stat().st_size)}"},
+                    headers={"Content-Range": f"bytes */{int((await asyncio.to_thread(target.stat)).st_size)}"},
                     body=b"range_not_satisfiable",
                     method=method,
                 )
@@ -4034,6 +4186,10 @@ class RealtimeSidecarServer:
                     body=b"media_proxy_error",
                 )
         finally:
+            if admitted:
+                _set_media_proxy_runtime_state(
+                    active_requests=max(0, int(_MEDIA_PROXY_RUNTIME_STATE.get("active_requests") or 0) - 1),
+                )
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -4078,7 +4234,7 @@ class RealtimeSidecarServer:
         kwargs = {
             "open_timeout": 2.5,
             "close_timeout": 2.0,
-            "max_size": None,
+            "max_size": (64 << 20) + (64 << 10),
             "compression": None,
             "ping_interval": None,
             "ping_timeout": None,
@@ -4185,7 +4341,11 @@ class RealtimeSidecarServer:
     @staticmethod
     def _route_tunnel_downstream_close_reason(reason: str, *, fallback: str) -> str:
         value = str(reason or fallback or "upstream_closed").strip() or "upstream_closed"
-        return value.encode("utf-8")[:120].decode("utf-8", errors="ignore") or "upstream_closed"
+        # Close reasons also enter diagnostics. Do not propagate arbitrary
+        # upstream payloads which might include a credential or URL.
+        if value.startswith("adaos-desktop-v1.") or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", value) or redact_log_text(value) != value:
+            return fallback
+        return value
 
     async def _handle_route_tunnel_websocket(
         self,
@@ -4219,6 +4379,24 @@ class RealtimeSidecarServer:
             with contextlib.suppress(Exception):
                 await websocket.close(code=1008, reason="unexpected_path")
             return
+        # Diagnostic correlation is not admission authority. A published
+        # local endpoint may become obsolete when the sidecar itself restarts;
+        # reject a stale epoch before attaching to any upstream.
+        try:
+            query = dict(parse_qsl(urlparse(requested_path).query, keep_blank_values=True, max_num_fields=128))
+        except ValueError:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1008, reason="invalid_route_query")
+            return
+        ingress_epoch = query.get("rt_ingress_epoch")
+        if ingress_epoch and ingress_epoch != self._lifecycle_source_epoch:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1012, reason="sidecar_epoch_changed")
+            return
+        attempt = query.get("client_yws_attempt_id" if kind == "yws" else "client_ws_attempt_id", "")
+        if not isinstance(attempt, str) or len(attempt) > 128 or not all(c.isascii() and (c.isalnum() or c in "_.:-") for c in attempt):
+            attempt = ""
+        ingress_id = "ing-" + uuid.uuid4().hex[:12]
         reconnect_delay_s = self._route_tunnel_reconnect_delay_s()
         handshake_timeout_s = self._route_tunnel_handshake_timeout_s()
         session_aware_reconnect = kind == "ws" and requested_path_only == "/ws/subnet"
@@ -4228,6 +4406,7 @@ class RealtimeSidecarServer:
         bootstrap_message: Any = None
         successful_handshakes = 0
         session_pending = 0
+        session_pending_bytes = 0
         relay_tasks: set[asyncio.Task[Any]] = set()
         active_upstream: Any = None
 
@@ -4245,7 +4424,7 @@ class RealtimeSidecarServer:
             )
 
         async def _client_reader() -> None:
-            nonlocal bootstrap_message
+            nonlocal bootstrap_message, session_pending_bytes
             try:
                 async for message in websocket:
                     if session_aware_reconnect and self._route_tunnel_is_subnet_hello(message):
@@ -4262,18 +4441,26 @@ class RealtimeSidecarServer:
                         with contextlib.suppress(Exception):
                             await websocket.close(code=1002, reason="hello_required")
                         return
-                    await outgoing.put(message)
+                    size = len(message.encode("utf-8")) if isinstance(message, str) else len(message)
+                    if outgoing.full() or session_pending_bytes + size > (72 << 20):
+                        with contextlib.suppress(Exception):
+                            await websocket.close(code=1013, reason="route_output_pressure")
+                        return
+                    outgoing.put_nowait(message)
+                    session_pending_bytes += size
                     _adjust_queue_depth(1)
             finally:
                 client_done.set()
 
         async def _send_to_upstream(upstream_ws: Any) -> None:
+            nonlocal session_pending_bytes
             while not client_done.is_set():
                 try:
                     message = await asyncio.wait_for(outgoing.get(), timeout=0.25)
                 except asyncio.TimeoutError:
                     continue
                 _adjust_queue_depth(-1)
+                session_pending_bytes -= len(message.encode("utf-8")) if isinstance(message, str) else len(message)
                 try:
                     await upstream_ws.send(message)
                 except Exception:
@@ -4297,16 +4484,25 @@ class RealtimeSidecarServer:
         client_task = asyncio.create_task(_client_reader(), name=f"adaos-realtime-{kind}-proxy-client")
         _increment_route_tunnel_runtime_counter(kind, "accepted_total")
         _increment_route_tunnel_runtime_counter(kind, "active_sessions")
+        self._log(f"{kind} ingress accepted epoch={self._lifecycle_source_epoch} session={ingress_id} client_attempt={attempt or '-'}")
         try:
             while not client_done.is_set() and not self._stopped.is_set():
                 target = self._route_tunnel_target_url(requested_path=requested_path)
+                target_log = target.partition("?")[0]
                 try:
                     upstream_ws = await self._connect_route_tunnel_upstream(target=target)
                     active_upstream = upstream_ws
                 except Exception as exc:
                     self._log(
-                        f"{kind} proxy upstream connect failed target={target} err={type(exc).__name__}: {exc}"
+                        f"{kind} proxy upstream connect failed target={target_log} err={type(exc).__name__}"
                     )
+                    response = getattr(exc, "response", None)
+                    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+                    if status in {401, 403, 410}:
+                        client_task.cancel()
+                        with contextlib.suppress(Exception):
+                            await websocket.close(code=1008, reason="upstream_access_denied")
+                        break
                     if not session_aware_reconnect:
                         _increment_route_tunnel_runtime_counter(kind, "downstream_reconnect_required_total")
                         client_task.cancel()
@@ -4320,6 +4516,7 @@ class RealtimeSidecarServer:
                     break
 
                 _increment_route_tunnel_runtime_counter(kind, "upstream_connect_total")
+                self._log(f"{kind} ingress upstream attached session={ingress_id} client_attempt={attempt or '-'}")
                 if session_aware_reconnect:
                     try:
                         await upstream_ws.send(await _wait_for_bootstrap())
@@ -4338,8 +4535,8 @@ class RealtimeSidecarServer:
                     except Exception as exc:
                         _increment_route_tunnel_runtime_counter(kind, "handshake_failure_total")
                         self._log(
-                            f"{kind} proxy upstream handshake failed target={target} "
-                            f"err={type(exc).__name__}: {exc}"
+                            f"{kind} proxy upstream handshake failed target={target_log} "
+                            f"err={type(exc).__name__}"
                         )
                         with contextlib.suppress(Exception):
                             await upstream_ws.close()
@@ -4349,7 +4546,7 @@ class RealtimeSidecarServer:
                         break
 
                 self._log(
-                    f"{kind} proxy upstream connected target={target} "
+                    f"{kind} proxy upstream connected target={target_log} "
                     f"resume={'handshake' if successful_handshakes > 1 else 'initial'} "
                     f"pending={outgoing.qsize()}"
                 )
@@ -4381,6 +4578,9 @@ class RealtimeSidecarServer:
                     upstream_ws,
                     errors,
                 )
+                close_reason = self._route_tunnel_downstream_close_reason(
+                    close_reason, fallback="upstream_closed",
+                ) if close_reason else ""
                 terminal_close = self._route_tunnel_upstream_close_is_terminal(close_code)
                 _set_route_tunnel_runtime_state(
                     kind,
@@ -4399,15 +4599,15 @@ class RealtimeSidecarServer:
                 if errors:
                     exc = errors[0]
                     self._log(
-                        f"{kind} proxy upstream disconnected target={target} "
-                        f"err={type(exc).__name__}: {exc}"
+                        f"{kind} proxy upstream disconnected target={target_log} "
+                        f"err={type(exc).__name__}"
                     )
                 else:
-                    self._log(f"{kind} proxy upstream disconnected target={target}")
-                if session_aware_reconnect and terminal_close:
+                    self._log(f"{kind} proxy upstream disconnected target={target_log}")
+                if terminal_close and (session_aware_reconnect or close_code != 1000):
                     _increment_route_tunnel_runtime_counter(kind, "upstream_terminal_close_total")
                     self._log(
-                        f"{kind} proxy upstream terminal close target={target} "
+                        f"{kind} proxy upstream terminal close target={target_log} "
                         f"code={close_code} reason={close_reason or '<none>'}"
                     )
                     client_task.cancel()
@@ -4432,6 +4632,7 @@ class RealtimeSidecarServer:
                     continue
         finally:
             _increment_route_tunnel_runtime_counter(kind, "active_sessions", -1)
+            self._log(f"{kind} ingress closed session={ingress_id} client_attempt={attempt or '-'}")
             if session_pending:
                 _increment_route_tunnel_runtime_counter(kind, "pending_total", -session_pending)
             if active_upstream is not None:
@@ -4472,7 +4673,7 @@ class RealtimeSidecarServer:
                     "subprotocols": ["nats"],
                     "open_timeout": 5.0,
                     "close_timeout": 2.0,
-                    "max_size": None,
+            "max_size": (64 << 20) + (64 << 10),
                     "max_queue": max_queue,
                     "compression": None,
                     "ping_interval": heartbeat_s,

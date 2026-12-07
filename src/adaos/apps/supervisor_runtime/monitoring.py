@@ -83,8 +83,12 @@ class SupervisorMonitoringService:
                     should_restart_sidecar = True
                     restart_reason = "supervisor.sidecar.missing"
                 elif sidecar_ready is False and manager._sidecar_consecutive_probe_failures >= 2:
-                    should_restart_sidecar = True
-                    restart_reason = "supervisor.sidecar.unhealthy"
+                    # The independent launcher has a small recovery budget to
+                    # replace only its failed primary transport. Do not tear
+                    # down an otherwise healthy RTC peer during this window.
+                    if not manager._sidecar_primary_recovery_in_progress():
+                        should_restart_sidecar = True
+                        restart_reason = "supervisor.sidecar.unhealthy"
                 elif code_changed and code_change_ready:
                     upgrade_allowed, upgrade_blocked_reason = await manager._sidecar_code_upgrade_restart_allowed()
                     if upgrade_allowed:

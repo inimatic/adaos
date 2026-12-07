@@ -27,15 +27,26 @@ from adaos.services.artifact_pipeline.storage import (
     read_atomic_json,
 )
 from adaos.services.runtime_paths import current_state_dir
+from adaos.services.ui_component_contracts import semantic_realization_choices
 
+from .semantic_presentations import apply_list_presentation, apply_table_presentation
 from .workflow import BuilderWorkflowError
 
 
 INTENT_SCHEMA = "adaos.builder.ui_studio_intent.v1"
 EXPERIMENT_SCHEMA = "adaos.builder.ui_studio_experiment.v1"
 PROFILE_REF = "geo_explorer.v1"
+WORKBENCH_PROFILE_REF = "workbench_review.v1"
 CONTEXT_LIMIT_BYTES = 64 * 1024
 EVALUATION_THRESHOLD = 80.0
+COLLECTION_REVIEW_WIDGET = "ui-studio-collection-review"
+COLLECTION_PRESENTATION_STATE = "uiStudioCollectionPresentation"
+COLLECTION_APPROVAL_STATE = "uiStudioCollectionApproval"
+STAGED_REVISION = re.compile(r"EXP-([A-F0-9]{12})-([A-Z][A-Z0-9_]{0,31})")
+PROJECTION_REVISION = re.compile(STAGED_REVISION.pattern + r"-P-([A-F0-9]{16})")
+REVIEW_SCHEMA = "adaos.builder.ui_studio_review.v1"
+WORKSPACE_REVIEW_SCHEMA = "adaos.builder.ui_studio_review.v2"
+REVIEW_LAYOUT_VARIANT = "ui-studio-alternate-overview"
 
 
 class BuilderUIStudioError(BuilderWorkflowError):
@@ -163,7 +174,31 @@ def ui_studio_profiles() -> list[dict[str, Any]]:
                 },
             ],
             "context_limit_bytes": CONTEXT_LIMIT_BYTES,
-        }
+        },
+        {
+            "profile_ref": WORKBENCH_PROFILE_REF,
+            "title": "Review workbench",
+            "status": "experimental",
+            "description": (
+                "Existing workbench with a primary comparison canvas and a list in a "
+                "resizable inspector. Compare pane proportions and list presentation."
+            ),
+            "required_roles": ["primary", "collection"],
+            "supported_relations": ["co_visible", "selection_drives"],
+            "options": [
+                {
+                    "option_id": "canvas",
+                    "label": "Просмотр",
+                    "description": "Больше места для сравнения изображений.",
+                },
+                {
+                    "option_id": "inspection",
+                    "label": "Подробности",
+                    "description": "Больше места для карточек и сведений о результатах.",
+                },
+            ],
+            "context_limit_bytes": CONTEXT_LIMIT_BYTES,
+        },
     ]
 
 
@@ -290,6 +325,40 @@ def small_cities_benchmark_intent(project_ref: str) -> dict[str, Any]:
             },
         }
     )
+
+
+def retouch_benchmark_intent(project_ref: str) -> dict[str, Any]:
+    primary = "view:image_compare"
+    history = "view:history_results"
+    return validate_ui_studio_intent({
+        "schema": INTENT_SCHEMA,
+        "intent_id": "ui-intent:retouch-review-v1",
+        "project_ref": project_ref,
+        "profile_ref": WORKBENCH_PROFILE_REF,
+        "goal": {
+            "kind": "compare",
+            "statement": (
+                "Сравнить оригинал и результат ретуши, затем выбрать результат в истории. "
+                "Проверить, сколько места нужно изображению и истории при разных представлениях."
+            ),
+            "primary_ref": primary,
+        },
+        "views": [
+            {"ref": primary, "widget_id": "image_compare", "role": "primary", "priority": 100},
+            {"ref": history, "widget_id": "history_results", "role": "collection", "priority": 95},
+            {"ref": "view:editor_stage_tabs", "widget_id": "editor_stage_tabs", "role": "navigation", "priority": 90},
+        ],
+        "relations": [
+            {"id": "review-together", "kind": "co_visible", "source_refs": [primary], "target_refs": [history], "strength": "hard"},
+            {"id": "select-result", "kind": "selection_drives", "source_refs": [history], "target_refs": [primary], "strength": "hard"},
+        ],
+        "constraints": [
+            {"id": rule, "rule": rule, "strength": "hard", "weight": 10, "refs": []}
+            for rule in ("preserve_data_contracts", "preserve_navigation", "compact_reachable", "bounded_context")
+        ],
+        "responsive": {"wide_min_px": 1024, "compact_strategy": "progressive_disclosure"},
+        "provenance": {"kind": "benchmark", "source": "retouch-review.v1"},
+    })
 
 
 def _page(webui: Mapping[str, Any]) -> dict[str, Any]:
@@ -632,12 +701,43 @@ def _consolidated_variant(
     return result
 
 
+def _overview_regions(map_area: str, collection_area: str, option_id: str) -> list[dict]:
+    atlas = option_id == "atlas"
+    return [
+        _region("studio-header", "toolbar"),
+        _region("studio-controls", "toolbar"),
+        _region("studio-filters", "toolbar"),
+        _region(map_area if atlas else collection_area, "main", grow=1, minimum=560),
+        _region(
+            collection_area if atlas else map_area,
+            "detail",
+            label="Города" if atlas else "Карта",
+            compact="sheet",
+            preferred=550 if atlas else 560,
+            minimum=480,
+            maximum=620,
+            resizable=True,
+        ),
+        _region(
+            "studio-inspector",
+            "inspector",
+            label="Выбранный город",
+            compact="sheet",
+            preferred=280,
+            minimum=260,
+            maximum=480,
+            resizable=True,
+        ),
+    ]
+
+
 def _compile_geo_option(
     base_webui: Mapping[str, Any],
     intent: Mapping[str, Any],
     *,
     option_id: str,
     experiment_id: str,
+    option_ids: tuple[str, ...],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if option_id not in {"atlas", "registry"}:
         raise BuilderUIStudioError(f"unsupported UI Studio option: {option_id}")
@@ -729,6 +829,27 @@ def _compile_geo_option(
     _project_columns(collection_widget, list(collection_view.get("field_refs") or []))
     navigation_effects = _stable_selection(primary_widget) + _stable_selection(collection_widget)
 
+    review = None
+    alternate_option = "registry" if option_id == "atlas" else "atlas"
+    if collection_widget.get("type") == "ui.table":
+        state_prefix = f"uiStudio_{experiment_id.removeprefix('UIX-')}_{option_id}"
+        layout_key = f"{state_prefix}_layout"
+        presentation_key = f"{state_prefix}_presentation"
+        apply_table_presentation(collection_widget, "table", state_key=presentation_key)
+        page.setdefault("initialState", {}).update({layout_key: option_id, presentation_key: "table"})
+        review = {
+            "schema": REVIEW_SCHEMA,
+            "experiment_id": experiment_id,
+            "source_revision": f"EXP-{experiment_id.removeprefix('UIX-')}-{option_id.upper()}",
+            "option_id": option_id,
+            "layout_options": list(option_ids),
+            "layout_state_key": layout_key,
+            "presentation_state_key": presentation_key,
+            "collection_view_ref": str(collection_view["ref"]),
+            "collection_area": collection_area,
+            "map_area": primary_area,
+        }
+
     inspector = copy.deepcopy(detail_widget)
     inspector["id"] = "ui-studio-selection-inspector"
     inspector["area"] = "studio-inspector"
@@ -783,50 +904,31 @@ def _compile_geo_option(
             new_variants.append(_consolidated_variant(variant, active_view=active_view))
             continue
         overview_found = True
-        new_variants.append(
-            {
-                "id": str(variant.get("id") or "overview"),
-                "when": str(variant.get("when") or scope),
-                "pattern": "master-detail",
-                "density": "compact",
-                "contentWidth": "fluid",
-                "maxContentWidthPx": 2000,
-                "scroll": "regions",
-                "regions": [
-                    _region("studio-header", "toolbar"),
-                    _region("studio-controls", "toolbar"),
-                    _region("studio-filters", "toolbar"),
-                    _region("studio-primary", "main", grow=1, minimum=560),
-                    _region(
-                        "studio-secondary",
-                        "detail",
-                        label="Города",
-                        compact="sheet",
-                        preferred=550 if option_id == "atlas" else 560,
-                        minimum=480,
-                        maximum=620,
-                        resizable=True,
-                    ),
-                    _region(
-                        "studio-inspector",
-                        "inspector",
-                        label="Выбранный город",
-                        compact="sheet",
-                        preferred=280,
-                        minimum=260,
-                        maximum=480,
-                        resizable=True,
-                    ),
-                ],
-                "interaction": {
-                    "selection": "single",
-                    "rowActivation": "select",
-                    "detail": "inline",
-                    "filters": "inline",
-                    "actions": "adaptive",
-                },
-            }
-        )
+        overview = {
+            "id": "overview",
+            "when": str(variant.get("when") or scope),
+            "pattern": "master-detail",
+            "density": "compact",
+            "contentWidth": "fluid",
+            "maxContentWidthPx": 2000,
+            "scroll": "regions",
+            "regions": _overview_regions(primary_area, collection_area, option_id),
+            "interaction": {
+                "selection": "single",
+                "rowActivation": "select",
+                "detail": "inline",
+                "filters": "inline",
+                "actions": "adaptive",
+            },
+        }
+        if review and alternate_option in option_ids:
+            new_variants.append({
+                **overview,
+                "id": REVIEW_LAYOUT_VARIANT,
+                "when": f"({overview['when']}) && $state.{layout_key} === '{alternate_option}'",
+                "regions": _overview_regions(primary_area, collection_area, alternate_option),
+            })
+        new_variants.append(overview)
     if not overview_found:
         raise BuilderUIStudioError("geo_explorer.v1 requires an overview layout variant")
     page["layout"] = {
@@ -857,6 +959,7 @@ def _compile_geo_option(
             "profile_ref": PROFILE_REF,
             "intent_digest": _digest(intent),
             "base_digest": _digest(base_webui),
+            **({"review": review} if review else {}),
         }
     )
     plan = {
@@ -871,6 +974,143 @@ def _compile_geo_option(
         "layout_pattern": "master-detail",
     }
     return candidate, plan
+
+
+def _widget_area(page: Mapping[str, Any], widget_id: str) -> str:
+    for root in page["widgets"]:
+        if any(widget["id"] == widget_id for widget in _walk_widgets([root])):
+            return str(root["area"])
+    raise BuilderUIStudioError(f"review view has no layout area: {widget_id}")
+
+
+def _collection_context(page: Mapping[str, Any], widget: Mapping[str, Any]) -> dict[str, str] | None:
+    # A guide can offer an existing tab whose sole action enters the collection's context.
+    visible = str(widget.get("visibleIf") or "")
+    for tab in _widget_index(page).values():
+        if tab.get("type") != "navigation.tabs":
+            continue
+        inputs = tab.get("inputs") or {}
+        key = str(inputs.get("selectedStateKey") or "")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        for button in inputs.get("buttons") or []:
+            value = str(button.get("id") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+                continue
+            if not re.search(rf"\$state\.{key}\s*===\s*(['\"]){value}\1", visible):
+                continue
+            actions = [item for item in tab.get("actions") or [] if item.get("on") == f"click:{value}"]
+            if (
+                len(actions) == 1
+                and actions[0].get("type") == "updateState"
+                and actions[0].get("params") == {key: value}
+                and not (set(actions[0]) - {"id", "on", "type", "params"})
+            ):
+                return {"state_key": key, "value": value, "label": str(button.get("label") or value)}
+    return None
+
+
+def _compile_workbench_option(
+    base_webui: Mapping[str, Any],
+    intent: Mapping[str, Any],
+    *,
+    option_id: str,
+    experiment_id: str,
+    option_ids: tuple[str, ...],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    candidate = copy.deepcopy(dict(base_webui))
+    page = candidate["ui"]["application"]["desktop"]["pageSchema"]
+    layout = page.get("layout") or {}
+    if layout.get("pattern") != "workbench" or layout.get("variants"):
+        raise BuilderUIStudioError("workbench_review.v1 requires one existing workbench layout")
+    roles = _role_views(intent)
+    primary = roles.get("primary", [])
+    collections = roles.get("collection", [])
+    if len(primary) != 1 or len(collections) != 1:
+        raise BuilderUIStudioError("workbench_review.v1 requires one primary view and one collection")
+    collection_view = collections[0]
+    primary_area = _widget_area(page, primary[0]["widget_id"])
+    collection_area = _widget_area(page, collection_view["widget_id"])
+    collection = _widget_index(page)[collection_view["widget_id"]]
+    regions = {item["id"]: item for item in layout["regions"]}
+    inspector = regions.get(collection_area) or {}
+    if (
+        regions.get(primary_area, {}).get("role") != "main"
+        or inspector.get("role") != "inspector"
+        or collection.get("type") != "ui.list"
+    ):
+        raise BuilderUIStudioError("workbench_review.v1 requires a main canvas and a list in the inspector")
+
+    size = inspector.get("size") or {}
+    preferred = size.get("preferredPx")
+    if not isinstance(preferred, int) or size.get("resizable") is not True:
+        raise BuilderUIStudioError("workbench_review.v1 requires a sized and resizable inspector")
+    wider = min(preferred + 150, size.get("maxPx", 1600), 1600)
+    if wider <= preferred:
+        raise BuilderUIStudioError("workbench inspector allows no wider alternative")
+    widths = {"canvas": preferred, "inspection": wider}
+    prefix = f"uiStudio_{experiment_id.removeprefix('UIX-')}_{option_id}"
+    layout_key = f"{prefix}_layout"
+    presentation_key = f"{prefix}_presentation"
+    inputs = collection.get("inputs") or {}
+    collection_inputs = collection.get("collection")
+    display = inputs.get("variant")
+    if isinstance(collection_inputs, Mapping):
+        display = collection_inputs.get("display", display)
+    presentation = "cards" if display in ("cards", "grid") else "list"
+    context = _collection_context(page, collection)
+    apply_list_presentation(collection, presentation, state_key=presentation_key)
+    page.setdefault("initialState", {}).update({layout_key: option_id, presentation_key: presentation})
+
+    # The same variant id survives approval so its per-user resize state remains scoped to it.
+    def variant(choice: str) -> dict[str, Any]:
+        value = copy.deepcopy({key: value for key, value in layout.items() if key != "version"})
+        for region in value["regions"]:
+            if region["id"] == collection_area:
+                region["size"]["preferredPx"] = widths[choice]
+        value["id"] = f"ui-studio-{choice}"
+        if choice == option_id:
+            value["default"] = True
+        else:
+            value["when"] = f"$state.{layout_key} === '{choice}'"
+        return value
+
+    layout["variants"] = [variant(choice) for choice in option_ids if choice != option_id] + [variant(option_id)]
+    page.setdefault("meta", {})["ui_studio"] = {
+        "schema": "adaos.builder.ui_studio_candidate.v1",
+        "experiment_id": experiment_id,
+        "option_id": option_id,
+        "profile_ref": WORKBENCH_PROFILE_REF,
+        "intent_digest": _digest(intent),
+        "base_digest": _digest(base_webui),
+        "review": {
+            "schema": WORKSPACE_REVIEW_SCHEMA,
+            "experiment_id": experiment_id,
+            "source_revision": f"EXP-{experiment_id.removeprefix('UIX-')}-{option_id.upper()}",
+            "option_id": option_id,
+            "layout_options": list(option_ids),
+            "layout_state_key": layout_key,
+            "presentation_state_key": presentation_key,
+            "presentation_options": ["list", "cards"],
+            "presentation_default": presentation,
+            "collection_view_ref": collection_view["ref"],
+            "collection_widget_id": collection_view["widget_id"],
+            "collection_area": collection_area,
+            "primary_area": primary_area,
+            **({"collection_context": context} if context else {}),
+        },
+    }
+    return candidate, {
+        "option_id": option_id,
+        "label": next(
+            item["label"]
+            for profile in ui_studio_profiles() if profile["profile_ref"] == WORKBENCH_PROFILE_REF
+            for item in profile["options"] if item["option_id"] == option_id
+        ),
+        "profile_ref": WORKBENCH_PROFILE_REF,
+        "primary_ref": primary[0]["ref"],
+        "layout_pattern": "workbench",
+    }
 
 
 def _webui_schema_findings(candidate: Mapping[str, Any]) -> tuple[bool, list[str]]:
@@ -1078,6 +1318,10 @@ def _candidate_evaluation(
             "weight": 1.5,
         },
     ]
+    return _score_evaluation(dimensions, findings)
+
+
+def _score_evaluation(dimensions: list[dict[str, Any]], findings: list[dict[str, Any]]) -> dict[str, Any]:
     total_weight = sum(item["weight"] for item in dimensions)
     score = round(
         sum(item["score"] * item["weight"] for item in dimensions) / total_weight,
@@ -1100,7 +1344,54 @@ def _candidate_evaluation(
     }
 
 
-def ui_studio_model_contract(widget_ids: list[str]) -> dict[str, Any]:
+def _workbench_evaluation(
+    base: Mapping[str, Any], candidate: Mapping[str, Any], intent: Mapping[str, Any], plan: Mapping[str, Any],
+) -> dict[str, Any]:
+    schema_ok, schema_errors = _webui_schema_findings(candidate)
+    page = _page(candidate)
+    guide = page["meta"]["ui_studio"]["review"]
+    expected = copy.deepcopy(_page(base))
+    collection_id = guide["collection_widget_id"]
+    apply_list_presentation(
+        _widget_index(expected)[collection_id], guide["presentation_default"], state_key=guide["presentation_state_key"],
+    )
+    preserves_widgets = page["widgets"] == expected["widgets"]
+    required_areas = {guide["primary_area"], guide["collection_area"]}
+    variants = [
+        {region["id"]: region for region in layout["regions"]}
+        for layout in page["layout"]["variants"]
+    ]
+    co_visible = all(all(
+        area in regions and regions[area]["presentation"]["wide"] == "pane" for area in required_areas
+    ) for regions in variants)
+    compact_reachable = all(all(
+        area in regions and regions[area]["presentation"]["compact"] != "hidden" for area in required_areas
+    ) for regions in variants)
+    primary_matches = intent["goal"]["primary_ref"] == plan["primary_ref"]
+    checks = [
+        ("schema.valid", schema_ok, "WebUI соответствует схеме.", schema_errors),
+        ("contract.widgets_preserved", preserves_widgets, "Состав компонентов, источники и действия сохранены.", [collection_id]),
+        ("composition.co_visible", co_visible, "Основная область и инспектор видны одновременно.", sorted(required_areas)),
+        ("responsive.reachable", compact_reachable, "Обе области доступны на компактном экране.", sorted(required_areas)),
+        ("composition.primary_alignment", primary_matches, "Основная область соответствует заданию.", [plan["primary_ref"]]),
+    ]
+    findings = [
+        {"id": key, "severity": "hard", "passed": passed, "message": message, "evidence": evidence}
+        for key, passed, message, evidence in checks
+    ]
+    dimensions = [
+        {"id": key, "score": 100.0 if passed else 0.0, "weight": weight}
+        for key, passed, weight in (
+            ("task_fit", primary_matches, 3.0),
+            ("information_architecture", co_visible, 2.0),
+            ("contract_preservation", preserves_widgets and schema_ok, 3.0),
+            ("responsive_reachability", compact_reachable, 1.5),
+        )
+    ]
+    return _score_evaluation(dimensions, findings)
+
+
+def ui_studio_model_contract(widget_ids: list[str], *, profile_ref: str = PROFILE_REF) -> dict[str, Any]:
     """Strict provider output: classification only, never WebUI or code."""
 
     ids = list(dict.fromkeys(_safe_token(item, field="widget id") for item in widget_ids))
@@ -1184,7 +1475,7 @@ def ui_studio_model_contract(widget_ids: list[str]) -> dict[str, Any]:
                 "enum": ["proposed", "clarification", "unsupported"],
             },
             "message": {"type": "string"},
-            "profile_ref": {"type": "string", "enum": [PROFILE_REF]},
+            "profile_ref": {"type": "string", "enum": [profile_ref]},
             "goal_kind": {
                 "type": "string",
                 "enum": ["explore", "compare", "monitor", "operate"],
@@ -1398,13 +1689,24 @@ class BuilderUIStudioService:
         self,
         intent_value: Mapping[str, Any],
         *,
-        option_ids: tuple[str, ...] = ("atlas", "registry"),
+        option_ids: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         intent = validate_ui_studio_intent(intent_value)
-        if intent["profile_ref"] != PROFILE_REF:
+        profile_ref = intent["profile_ref"]
+        profile = next((item for item in ui_studio_profiles() if item["profile_ref"] == profile_ref), None)
+        if profile is None:
             raise BuilderUIStudioError(
-                f"unsupported UI Studio profile: {intent['profile_ref']}"
+                f"unsupported UI Studio profile: {profile_ref}"
             )
+        available = tuple(item["option_id"] for item in profile["options"])
+        if option_ids is None:
+            option_ids = available
+        elif not option_ids or len(set(option_ids)) != len(option_ids) or not set(option_ids) <= set(available):
+            raise BuilderUIStudioError("unsupported or repeated UI Studio option")
+        compile_option, evaluate = (
+            (_compile_workbench_option, _workbench_evaluation)
+            if profile_ref == WORKBENCH_PROFILE_REF else (_compile_geo_option, _candidate_evaluation)
+        )
         project_ref = self.canonical_project_ref(str(intent["project_ref"]))
         if project_ref != intent["project_ref"]:
             intent = validate_ui_studio_intent({**intent, "project_ref": project_ref})
@@ -1426,13 +1728,14 @@ class BuilderUIStudioService:
             if location.exists():
                 raise BuilderUIStudioError("UI Studio experiment identity collision")
             for option_id in option_ids:
-                candidate, plan = _compile_geo_option(
+                candidate, plan = compile_option(
                     base,
                     intent,
                     option_id=option_id,
                     experiment_id=experiment_id,
+                    option_ids=option_ids,
                 )
-                evaluation = _candidate_evaluation(base, candidate, intent, plan)
+                evaluation = evaluate(base, candidate, intent, plan)
                 candidate_ref = f"candidate:{experiment_id}.{option_id}"
                 atomic_write_json(location / "candidates" / f"{option_id}.webui.json", candidate)
                 options.append(
@@ -1525,7 +1828,166 @@ class BuilderUIStudioService:
             "status": "ready",
             "profiles": ui_studio_profiles(),
             "experiment": self.inspect(str(value.get("experiment_id") or "")),
+            "approved_projection": self._latest_projection(project_ref),
         }
+
+    def _projection_pointer(self, scenario_id: str) -> Path:
+        return self.root / "approved-projections" / f"{scenario_id}.json"
+
+    @staticmethod
+    def _projection_summary(record: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            **record["identity"]["plan"],
+            "revision": record["revision"],
+            "experiment_id": record["identity"]["experiment_id"],
+            "webui_digest": record["identity"]["webui_digest"],
+        }
+
+    def _latest_projection(self, project_ref: str) -> dict[str, Any] | None:
+        scenario_id = project_ref.removeprefix("scenario:")
+        try:
+            pointer = read_atomic_json(self._projection_pointer(scenario_id))
+        except FileNotFoundError:
+            return None
+        return self._projection_summary(self.read_projection_revision(scenario_id, pointer["revision"]))
+
+    def approve_projection(
+        self,
+        experiment_id: str,
+        presentation: str,
+        *,
+        option_id: str | None = None,
+        source_revision: str | None = None,
+    ) -> dict[str, Any]:
+        """Seal the reviewed layout and collection presentation as one EXP snapshot."""
+        location = self._location(experiment_id)
+        with mutation_lock(location / ".lock"):
+            experiment = self.inspect(experiment_id)
+            scenario_id, _ = self._project(str(experiment["project_ref"]))
+            staged_revision = str(experiment.get("staged_revision") or "")
+            if source_revision is not None and source_revision != staged_revision:
+                raise BuilderUIStudioError("the review was opened from another staged revision")
+            staged = self.read_staged_revision(scenario_id, staged_revision)
+            source_option = str(experiment["selected_option_id"])
+            selected = option_id or source_option
+            if not any(
+                item["option_id"] == selected and item["evaluation"]["passed"]
+                for item in experiment["options"]
+            ):
+                raise BuilderUIStudioError("only a passed UI Studio layout can be approved")
+            webui = staged["after_webui"]
+            page = webui["ui"]["application"]["desktop"]["pageSchema"]
+            studio = page["meta"]["ui_studio"]
+            guide = studio.pop("review", None)
+            if guide:
+                review_view = guide["collection_view_ref"]
+                if selected not in guide["layout_options"]:
+                    raise BuilderUIStudioError("the reviewed layout is unavailable")
+                if guide["schema"] == WORKSPACE_REVIEW_SCHEMA:
+                    if presentation not in guide["presentation_options"]:
+                        raise BuilderUIStudioError(f"unsupported list presentation: {presentation}")
+                    accepted = next(item for item in page["layout"]["variants"] if item["id"] == f"ui-studio-{selected}")
+                    accepted.pop("when", None)
+                    accepted["default"] = True
+                    page["layout"]["variants"] = [accepted]
+                elif selected != source_option:
+                    variants = page["layout"]["variants"]
+                    original = next(item for item in variants if item["id"] == "overview")
+                    alternative = next(item for item in variants if item["id"] == REVIEW_LAYOUT_VARIANT)
+                    original["regions"] = alternative["regions"]
+                page["layout"]["variants"] = [
+                    item for item in page["layout"]["variants"] if item["id"] != REVIEW_LAYOUT_VARIANT
+                ]
+                for key in ("layout_state_key", "presentation_state_key"):
+                    page["initialState"].pop(guide[key], None)
+            else:
+                if selected != source_option:
+                    raise BuilderUIStudioError("this preview only supports its staged layout")
+                review_view = str(studio.get("collection_review_view_ref") or "")
+            if not review_view.startswith("view:"):
+                raise BuilderUIStudioError("this preview has no collection to review")
+            collection_id = (guide or {}).get("collection_widget_id", review_view.removeprefix("view:"))
+            collection = _widget_index(page).get(collection_id)
+            if collection is None:
+                raise BuilderUIStudioError("the reviewed collection is missing")
+            apply_presentation = apply_list_presentation if collection["type"] == "ui.list" else apply_table_presentation
+            apply_presentation(collection, presentation)
+            page["widgets"] = [
+                widget for widget in page["widgets"] if widget["id"] != COLLECTION_REVIEW_WIDGET
+            ]
+            for key in (COLLECTION_PRESENTATION_STATE, COLLECTION_APPROVAL_STATE):
+                page["initialState"].pop(key, None)
+            plan = {"view_ref": review_view, "presentation": presentation, "option_id": selected}
+            studio.update(option_id=selected, agreed_projection=plan)
+            _validate(webui, "webui.v1.schema.json", "UI Studio agreed WebUI")
+
+            contract = semantic_realization_choices()
+            identity = {
+                "schema": "adaos.builder.ui_studio_projection.v1",
+                "scenario_id": scenario_id,
+                "experiment_id": experiment_id,
+                "intent_digest": experiment["intent_digest"],
+                "base_revision": experiment["base_revision"],
+                "candidate_digest": staged["patch"]["candidate_digest"],
+                "source_option_id": source_option,
+                "plan": plan,
+                "component_contract": {
+                    key: contract[key] for key in ("contract_id", "version", "source_digest")
+                },
+                "webui_digest": _digest(webui),
+            }
+            revision = (
+                f"EXP-{experiment_id.removeprefix('UIX-')}-{selected.upper()}"
+                f"-P-{_digest(identity).removeprefix('sha256:')[:16].upper()}"
+            )
+            path = location / "projections" / f"{revision}.json"
+            if path.is_file():
+                record = self.read_projection_revision(scenario_id, revision)
+            else:
+                record = {
+                    "revision": revision,
+                    "identity": identity,
+                    "created_at": _now(),
+                    "after_webui": webui,
+                }
+                atomic_write_json(path, record)
+            atomic_write_json(self._projection_pointer(scenario_id), {"revision": revision})
+            return self._projection_summary(record)
+
+    def read_projection_revision(self, scenario_id: str, revision: str) -> dict[str, Any]:
+        """Replay the accepted compiler output by its receipt, even after DEV advances."""
+        match = PROJECTION_REVISION.fullmatch(revision)
+        if match is None:
+            raise BuilderUIStudioError("invalid UI Studio agreed projection revision")
+        experiment_id = f"UIX-{match[1]}"
+        selected = match[2].lower()
+        try:
+            record = read_atomic_json(self._location(experiment_id) / "projections" / f"{revision}.json")
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            raise BuilderUIStudioError("UI Studio agreed projection is unavailable") from exc
+        identity = record.get("identity") if isinstance(record, Mapping) else None
+        if not isinstance(identity, Mapping) or (
+            record.get("revision") != revision
+            or identity.get("schema") != "adaos.builder.ui_studio_projection.v1"
+            or identity.get("scenario_id") != scenario_id
+            or identity.get("experiment_id") != experiment_id
+            or _digest(identity).removeprefix("sha256:")[:16].upper() != match[3]
+            or _digest(record.get("after_webui")) != identity.get("webui_digest")
+        ):
+            raise BuilderUIStudioError("UI Studio agreed projection authority mismatch")
+        experiment = self.inspect(experiment_id)
+        source_option = identity.get("source_option_id", selected)
+        option = next((item for item in experiment["options"] if item["option_id"] == source_option), None)
+        if (
+            experiment["project_ref"] != f"scenario:{scenario_id}"
+            or experiment["intent_digest"] != identity.get("intent_digest")
+            or identity["plan"].get("option_id", "atlas") != selected
+            or option is None
+            or not option["evaluation"]["passed"]
+            or option["candidate_digest"] != identity.get("candidate_digest")
+        ):
+            raise BuilderUIStudioError("UI Studio agreed projection does not match its experiment")
+        return dict(record)
 
     def candidate(self, experiment_id: str, option_id: str | None = None) -> dict[str, Any]:
         experiment = self.inspect(experiment_id)
@@ -1646,10 +2108,9 @@ class BuilderUIStudioService:
 
         scenario_token = _safe_token(scenario_id, field="scenario id")
         revision_token = str(revision or "").strip()
-        match = re.fullmatch(
-            r"EXP-([A-F0-9]{12})-(ATLAS|REGISTRY)",
-            revision_token,
-        )
+        if PROJECTION_REVISION.fullmatch(revision_token):
+            return self.read_projection_revision(scenario_token, revision_token)
+        match = STAGED_REVISION.fullmatch(revision_token)
         if match is None:
             raise BuilderUIStudioError("invalid UI Studio revision id")
         experiment_id = f"UIX-{match.group(1)}"
@@ -1724,6 +2185,7 @@ class BuilderUIStudioService:
         _scenario_id, _root, webui, _revision = self._base(project_ref)
         inventory = compact_webui_inventory(webui)
         widget_ids = [str(item["id"]) for item in inventory["widgets"]]
+        profile = ui_studio_profiles()[0]
         contract = ui_studio_model_contract(widget_ids)
         rules = (
             "Classify an existing AdaOS declarative interface for one bounded UI profile. "
@@ -1734,9 +2196,20 @@ class BuilderUIStudioService:
             "inspector. Preserve the existing data and navigation contracts. If the inventory "
             "cannot satisfy geo_explorer.v1, return unsupported."
         )
+        layout = _page(webui).get("layout") or {}
+        if layout.get("pattern") == "workbench" and not layout.get("variants"):
+            profile = next(item for item in ui_studio_profiles() if item["profile_ref"] == WORKBENCH_PROFILE_REF)
+            contract = ui_studio_model_contract(widget_ids, profile_ref=WORKBENCH_PROFILE_REF)
+            rules = (
+                "Classify the existing AdaOS workbench for workbench_review.v1. Return roles and "
+                "relations using inventory widget ids. Use the existing main canvas as primary "
+                "and one existing ui.list in the inspector as collection. Preserve navigation, "
+                "actions, and data. Return unsupported if the required views are absent. "
+                "Do not emit code, layout configuration, or new widgets."
+            )
         user_input = {
             "request": prompt,
-            "selected_profile": ui_studio_profiles()[0],
+            "selected_profile": profile,
             "inventory": inventory,
         }
         from .model_controls import reasoning_for_model
@@ -1767,9 +2240,10 @@ class BuilderUIStudioService:
         input_bytes = len(_canonical(envelope))
         if input_bytes > CONTEXT_LIMIT_BYTES:
             raise BuilderUIStudioError("UI Studio model request exceeds its context budget")
-        request_id = "builder-ui-studio:" + hashlib.sha256(
-            _canonical([project_ref, prompt, model, _digest(webui)])
-        ).hexdigest()[:32]
+        request_identity = [project_ref, prompt, model, _digest(webui)]
+        if profile["profile_ref"] != PROFILE_REF:
+            request_identity.append(profile["profile_ref"])
+        request_id = "builder-ui-studio:" + hashlib.sha256(_canonical(request_identity)).hexdigest()[:32]
         model_root = self.root / "model-requests" / request_id.replace(":", "-")
         model_path = model_root / "request.json"
         from adaos.sdk.llm import llm_client

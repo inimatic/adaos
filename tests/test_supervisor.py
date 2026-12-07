@@ -6459,6 +6459,7 @@ def test_supervisor_monitor_applies_sidecar_code_upgrade_after_runtime_is_stable
 def test_supervisor_monitor_waits_to_upgrade_sidecar_during_runtime_transition(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_REALTIME_CODE_UPGRADE_POLICY", "when_idle")
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
 
     class _RunningProc:
@@ -6510,6 +6511,116 @@ def test_supervisor_monitor_waits_to_upgrade_sidecar_during_runtime_transition(m
     policy = manager._sidecar_restart_policy_state()
     assert policy["automatic_code_restart"] is True
     assert policy["code_upgrade_state"] == "waiting_for_runtime_stability"
+
+
+def test_sidecar_code_upgrade_is_separate_maintenance_by_default(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.delenv("ADAOS_REALTIME_CODE_UPGRADE_POLICY", raising=False)
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="test-token")
+    manager._sidecar_code_change_pending_fingerprint = "pending"
+
+    allowed, reason = asyncio.run(manager._sidecar_code_upgrade_restart_allowed())
+    assert allowed is False
+    assert reason == "supervisor.sidecar.code_upgrade_waiting_maintenance"
+    state = manager._sidecar_restart_policy_state()
+    assert state["automatic_code_restart"] is False
+    assert state["code_upgrade_state"] == "waiting_for_maintenance"
+
+
+def test_sidecar_idle_upgrade_does_not_treat_nats_down_as_idle(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_REALTIME_CODE_UPGRADE_POLICY", "when_idle")
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="test-token")
+    route = {
+        "ws": {"current_support": "ready", "sessions": {"active": 0}},
+        "yws": {"current_support": "ready", "sessions": {"active": 1}},
+    }
+    evidence = {
+        "diag_fresh": True, "active_session": False, "route_tunnel_contract": route,
+        "last_diag": {
+            "active_session": False, "route_tunnel_contract": route,
+            "media_proxy_contract": {"current_support": "ready", "sessions": {"active": 0}},
+        },
+    }
+    monkeypatch.setattr(manager, "_runtime_sidecar_runtime_payload", lambda: evidence)
+    allowed, reason = asyncio.run(manager._sidecar_code_upgrade_restart_allowed())
+    assert allowed is False
+    assert reason == "supervisor.sidecar.code_upgrade_waiting_idle"
+    assert manager._active_sidecar_channel_evidence(evidence)["active_route_sessions"] == {"yws": 1}
+    route["yws"]["sessions"]["active"] = 0
+    evidence["last_diag"]["media_proxy_contract"]["sessions"]["active"] = 1
+    assert manager._active_sidecar_channel_evidence(evidence)["media_active"] is True
+
+
+def test_yjs_authority_reservation_fences_active_and_candidate_spawns(monkeypatch,tmp_path):
+    monkeypatch.setenv("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES","canary")
+    manager=supervisor.SupervisorManager(runtime_host="127.0.0.1",runtime_port=8777,token="test-token")
+    guard_path=tmp_path/"handoff.json"
+    monkeypatch.setattr(supervisor,"_yjs_authority_handoff_guard_path",lambda:guard_path)
+    monkeypatch.setattr(supervisor,"read_core_update_status",lambda:{})
+    monkeypatch.setattr(supervisor,"_read_update_attempt",lambda:{})
+    monkeypatch.setattr(supervisor,"_listener_running",lambda *a,**kw:False)
+    monkeypatch.setattr(manager,"_persist_runtime_state",lambda:None)
+    monkeypatch.setattr("adaos.services.yjs.sidecar_authority._read_authority_record",
+                        lambda *_a,**_kw:{"state":"stable","owner":"sidecar","generation":2})
+    async def stop(**_kwargs):
+        manager._proc=None
+    monkeypatch.setattr(manager,"_terminate_proc_locked",stop)
+    reservation=asyncio.run(manager.begin_yjs_authority_handoff("canary"))
+    assert reservation["state"]=="offline"
+    assert manager._desired_running is False
+    asyncio.run(manager.ensure_started())
+    assert manager._desired_running is False
+    with pytest.raises(RuntimeError,match="handoff_reserved"):
+        asyncio.run(manager._spawn_candidate_runtime_locked(slot="B"))
+    monkeypatch.setattr("adaos.services.yjs.sidecar_authority._read_authority_record",lambda *_a,**_kw:{"state":"preparing"})
+    with pytest.raises(supervisor.HTTPException) as error:
+        asyncio.run(manager.end_yjs_authority_handoff(reservation["reservation_id"],resume_runtime=False))
+    assert error.value.status_code==409
+    assert guard_path.exists()
+    monkeypatch.setattr("adaos.services.yjs.sidecar_authority._read_authority_record",
+                        lambda *_a,**_kw:{"state":"stable","owner":"sidecar","generation":2})
+    result=asyncio.run(manager.end_yjs_authority_handoff(reservation["reservation_id"],resume_runtime=False))
+    assert result["generation"]==2
+    assert not guard_path.exists()
+
+
+def test_yjs_python_authority_reservation_requires_verified_final_checkpoint(monkeypatch,tmp_path):
+    monkeypatch.setenv("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES","canary")
+    manager=supervisor.SupervisorManager(runtime_host="127.0.0.1",runtime_port=8777,token="test-token")
+    guard_path=tmp_path/"state"/"supervisor"/"yjs-authority-handoff.json"
+    monkeypatch.setattr(supervisor,"_yjs_authority_handoff_guard_path",lambda:guard_path)
+    monkeypatch.setattr(supervisor,"read_core_update_status",lambda:{})
+    monkeypatch.setattr(supervisor,"_read_update_attempt",lambda:{})
+    monkeypatch.setattr(supervisor,"_listener_running",lambda *a,**kw:False)
+    monkeypatch.setattr(manager,"_persist_runtime_state",lambda:None)
+    monkeypatch.setattr("adaos.services.yjs.sidecar_authority._read_authority_record",
+                        lambda *_a,**_kw:{"state":"stable","owner":"python","generation":1})
+    # A previously stopped Core has no retirement proof for this reservation.
+    manager._proc=None
+    with pytest.raises(supervisor.HTTPException) as error:
+        asyncio.run(manager.begin_yjs_authority_handoff("canary"))
+    assert error.value.detail=="python_checkpoint_requires_running_core"
+    assert not guard_path.exists()
+    class Running:
+        def poll(self):
+            return None
+    manager._proc=Running()
+    manager._managed_runtime_instance_id="retiring-core"
+    async def forced_stop(**_kwargs):
+        manager._proc=None
+    monkeypatch.setattr(manager,"_terminate_proc_locked",forced_stop)
+    with pytest.raises(supervisor.HTTPException) as error:
+        asyncio.run(manager.begin_yjs_authority_handoff("canary"))
+    assert error.value.detail=="python_checkpoint_not_verified"
+    assert supervisor._read_json(guard_path)["state"]=="draining"
+    assert manager._desired_running is False
+    # The process remains fenced; only reconciliation with the unchanged
+    # stable owner is permitted. No transfer was admitted on the stale file.
+    result=asyncio.run(manager.end_yjs_authority_handoff(
+        supervisor._read_json(guard_path)["reservation_id"],resume_runtime=False))
+    assert result["owner"]=="python"
+    assert not guard_path.exists()
 
 
 def test_supervisor_monitor_restarts_confirmed_unhealthy_sidecar(monkeypatch, tmp_path) -> None:
@@ -7202,6 +7313,8 @@ def test_runtime_self_heal_refreshes_lost_adopted_runtime_identity(monkeypatch, 
                 "runtime_instance_id": "rt-a-a-existing",
                 "transition_role": "active",
                 "slot": "A",
+                "shared_state_write_authorized": True,
+                "runtime_port": manager.slot_runtime_port("A"),
             },
             "error_type": None,
         },
@@ -7210,6 +7323,10 @@ def test_runtime_self_heal_refreshes_lost_adopted_runtime_identity(monkeypatch, 
     assert manager._runtime_self_heal_decision(now=200.0) is None
     assert manager._managed_runtime_api_identity_verified is True
     assert manager._managed_runtime_api_identity["runtime_instance_id"] == "rt-a-a-existing"
+    from adaos.services.realtime_runtime_binding import read_active_binding
+    binding = read_active_binding(supervisor._supervisor_state_dir() / "realtime-binding.json")
+    assert binding and binding["runtime_instance_id"] == "rt-a-a-existing"
+    assert binding["runtime_port"] == manager.slot_runtime_port("A")
 
 
 def test_runtime_self_heal_keeps_verified_identity_during_transient_api_failure(monkeypatch, tmp_path) -> None:

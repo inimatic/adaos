@@ -3157,13 +3157,15 @@ async def private_network_access_middleware(request: Request, call_next):
 
 
 @app.get("/api/ping")
-async def ping():
+async def ping(request: Request = None, realtime_ingress: bool = False):
     # Discovery must bind an alternate local port to the same node before a
     # browser sends it credentials. Publish identifiers, never credentials or
     # arbitrary Root URLs; the browser resolves the zone via its directory.
     discovery_identity: dict[str, Any] = {}
+    discovery_role = None
     try:
         conf = get_ctx().config
+        discovery_role = getattr(conf, "role", None)
         discovery_identity = {
             "node_id": str(getattr(conf, "node_id", "") or "").strip() or None,
             "subnet_id": str(getattr(conf, "subnet_id", "") or "").strip() or None,
@@ -3171,18 +3173,26 @@ async def ping():
         }
     except Exception:
         pass
-    return {
+    runtime = _runtime_identity_public_payload()
+    result = {
         "ok": True,
         **discovery_identity,
         "ts": time.time(),
         "service": "adaos-runtime",
-        "runtime": _runtime_identity_public_payload(),
+        "runtime": runtime,
         "readiness": _runtime_boot_readiness_payload(),
         "workload_admission": {
             "promoted_service_start": _promoted_service_start_status_payload(),
             "managed_nlu_install": _managed_nlu_install_status_payload(),
         },
     }
+    if realtime_ingress:
+        from adaos.services.realtime_ingress import discover_local_realtime_ingress
+
+        ingress = await discover_local_realtime_ingress(request=request, identity={**discovery_identity, "role": discovery_role}, runtime=runtime)
+        if ingress is not None:
+            result["realtime_ingress"] = ingress
+    return result
 
 
 class SayRequest(BaseModel):

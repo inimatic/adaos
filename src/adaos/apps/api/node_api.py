@@ -4382,13 +4382,25 @@ async def node_status(
     request: Request = None,
     diagnostics: bool = Query(False),
     profile: str = Query("transport", pattern="^(transport|probe|transition)$"),
+    realtime_ingress: bool = Query(False),
 ):
-    if request is not None and getattr(request.state, "adaos_desktop_principal", None) is not None:
+    if profile == "probe" or (request is not None and getattr(request.state, "adaos_desktop_principal", None) is not None):
         # Desktop bootstrap needs identity/reachability, not the node-wide
         # diagnostic inventory or another participant's active attachments.
-        return NodeStatus(**current_node_probe_status_payload())
-    if profile == "probe":
-        return NodeStatus(**current_node_probe_status_payload())
+        payload = current_node_probe_status_payload()
+        if realtime_ingress is True:
+            from adaos.services.realtime_ingress import discover_local_realtime_ingress
+            from adaos.services.runtime_identity import runtime_identity_snapshot
+
+            runtime_identity = runtime_identity_snapshot()
+            ingress = await discover_local_realtime_ingress(request=request, identity=payload, runtime=runtime_identity)
+            if ingress is not None:
+                payload["runtime"].update({
+                    "runtime_instance_id": runtime_identity["runtime_instance_id"],
+                    "shared_state_write_authorized": runtime_identity["shared_state_write_authorized"],
+                    "realtime_ingress": ingress,
+                })
+        return NodeStatus(**payload)
     if profile == 'transition':
         return NodeStatus(**await asyncio.to_thread(current_node_transition_status_payload))
     # Keep the authoritative status shape, but perform its blocking
@@ -6396,6 +6408,45 @@ async def node_yjs_create_webspace(payload: WebspaceCreateRequest) -> dict[str, 
             webspace_id=info.id,
         ),
     }
+
+
+@router.get("/yjs/authority-attachment")
+async def node_yjs_authority_attachment(request: Request, webspace_id: str = Query(..., max_length=192)) -> dict[str, Any]:
+    """Bounded owner-desktop lease for the explicitly admitted Go Yjs room.
+
+    This is not a generic sidecar token mint: the original desktop session
+    must authenticate, belong to the node owner, and admit this exact room.
+    """
+    from adaos.apps.api.desktop_access import connection_principal
+    from adaos.services.realtime_rtc_control import active_bridge_runtime
+    from adaos.services.runtime_identity import runtime_instance_id
+    from adaos.services.yjs.sidecar_authority import sidecar_authority_eligible
+
+    credential = str(request.headers.get("X-AdaOS-Desktop-Credential") or "")
+    if not credential.startswith("adaos-desktop-v1."):
+        raise HTTPException(status_code=401, detail="desktop_credential_required")
+    if not sidecar_authority_eligible(webspace_id):
+        raise HTTPException(status_code=403, detail="sidecar_room_not_admitted")
+    if not await asyncio.to_thread(active_bridge_runtime):
+        raise HTTPException(status_code=503, detail="active_runtime_unavailable")
+
+    def admit():
+        principal = connection_principal(request)
+        policy = DesktopAccessService()
+        policy.require_owner_session_attachment(principal, webspace_id)
+        return principal
+
+    try:
+        principal = await asyncio.to_thread(admit)
+    except (PermissionError, ValueError, RuntimeError):
+        raise HTTPException(status_code=403, detail="desktop_access_denied") from None
+    now = time.time()
+    expires_at = min(now + 30.0, float(principal.expires_at)) if principal.expires_at is not None else now + 30.0
+    if expires_at <= now:
+        raise HTTPException(status_code=403, detail="desktop_access_denied")
+    return {"schema": "adaos.yjs.authority.attachment.v1", "allowed": True,
+            "webspace_id": webspace_id, "runtime_instance_id": runtime_instance_id(),
+            "expires_at": expires_at}
 
 
 @router.get("/yjs/sidecar-shadow", dependencies=[Depends(require_token)])

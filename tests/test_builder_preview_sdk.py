@@ -293,6 +293,63 @@ def test_set_selected_project_uses_public_sdk_boundary(monkeypatch) -> None:
     assert service.selection == result["selection"]
 
 
+@pytest.mark.parametrize("when", ["already_ready", "after_timeout", "different_revision"])
+def test_experiment_open_confirms_the_exact_owner_receipt(monkeypatch, when):
+    from requests import ReadTimeout
+
+    revision = "EXP-000000000001-CANVAS"
+    identity = {
+        "schema": "adaos.materialization.identity.v1",
+        "webspace_id": "desktop-dev",
+        "scenario_id": "retouch",
+        "revision": "EXP-000000000001-INSPECTION" if when == "different_revision" else revision,
+        "source_fingerprint": "prototype_sha256_match",
+    }
+    active = {**identity, "user_id": "guest", "roles": [], "policy_fingerprint": None}
+    calls = []
+
+    class _Session:
+        def get(self, *_args, **_kwargs):
+            calls.append("snapshot")
+            ready = when != "after_timeout" or "post" in calls
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
+                "state": "ready" if ready else "pending",
+                "stale": False,
+                "degraded": False,
+                "materialization": {"ready": ready, "current_scenario": "retouch"},
+                "rebuild": {
+                    "status": "ready",
+                    "request_id": "owner-1",
+                    "builder_preview_receipt": {"request_id": "owner-1", "identity": identity},
+                },
+                "snapshot": {"runtime": {"environment": {"materialization": {"identity": active}}}},
+            })
+
+        def post(self, *_args, **_kwargs):
+            calls.append("post")
+            raise ReadTimeout("The response did not arrive in time")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("requests.Session", _Session)
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_base_url", lambda **_: "http://127.0.0.1:8778")
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_token", lambda **_: "local-token")
+    def open_experiment():
+        return preview.materialize_revision_via_owner(
+            "desktop-dev", scenario_id="retouch", revision=revision, preview_stage="prototype",
+        )
+
+    if when == "different_revision":
+        with pytest.raises(ReadTimeout):
+            open_experiment()
+    else:
+        result = open_experiment()
+        assert result["materialization_identity"] == active
+        assert result["accepted"] is True
+    assert calls == (["snapshot"] if when == "already_ready" else ["snapshot", "post", "snapshot"])
+
+
 def test_materialize_revision_via_owner_uses_active_local_control(monkeypatch) -> None:
     captured: dict[str, object] = {}
 

@@ -1648,6 +1648,23 @@ class HubLinkManager:
         self._last_yjs_ingest_node_id = str(node_id or "")
         self._last_yjs_ingest_webspace_id = str(webspace_id or "default")
         self._last_yjs_ingest_bytes = len(update)
+        from adaos.services.yjs.sidecar_authority import select_sidecar_authority,sidecar_authority_eligible
+        if sidecar_authority_eligible(webspace_id):
+            authority=await asyncio.to_thread(select_sidecar_authority,webspace_id)
+            if authority is not None:
+                from adaos.services.yjs.governance import govern_primary_doc_write
+                if not await govern_primary_doc_write(
+                    webspace_id=webspace_id,owner="core:subnet_link_manager",root_names=["data","ui"],
+                    path="primary_shared_doc",source="subnet.link_manager",
+                    channel="core.subnet.link.update",update_bytes=len(update),
+                ):
+                    return
+                snapshot=await asyncio.to_thread(authority.snapshot)
+                await asyncio.to_thread(authority.apply,snapshot,update)
+                # The durable authority watcher fans out the committed CRDT
+                # delta. Never mirror it into an inactive Python owner.
+                self._yjs_live_apply_total += 1
+                return
         store = get_ystore_for_webspace(webspace_id)
         async with suppress_ystore_write_notifications():
             await store.write(update)

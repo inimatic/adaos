@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlencode
 
 
 def _service():
@@ -52,16 +53,22 @@ def benchmark(
     object_type: str,
     object_id: str,
     *,
-    benchmark_id: str = "small-cities.v1",
+    benchmark_id: str | None = None,
 ) -> dict[str, Any]:
     """Run a named repeatable vertical benchmark through the same compiler."""
 
-    if benchmark_id != "small-cities.v1":
-        raise ValueError(f"unknown UI Studio benchmark: {benchmark_id}")
-    from adaos.services.builder.ui_studio import small_cities_benchmark_intent
+    from adaos.services.builder.ui_studio import retouch_benchmark_intent, small_cities_benchmark_intent
 
-    intent = small_cities_benchmark_intent(_project_ref(object_type, object_id))
-    return _service().create_experiment(intent)
+    if benchmark_id is None:
+        benchmark_id = "retouch-review.v1" if object_id == "natural_retouch" else "small-cities.v1"
+    benchmarks = {
+        "small-cities.v1": small_cities_benchmark_intent,
+        "retouch-review.v1": retouch_benchmark_intent,
+    }
+    intent = benchmarks.get(benchmark_id)
+    if intent is None:
+        raise ValueError(f"unknown UI Studio benchmark: {benchmark_id}")
+    return _service().create_experiment(intent(_project_ref(object_type, object_id)))
 
 
 def propose(
@@ -98,6 +105,64 @@ def stage(experiment_id: str, option_id: str | None = None) -> dict[str, Any]:
     return _service().stage(experiment_id, option_id)
 
 
+def approve_projection(
+    experiment_id: str,
+    presentation: str,
+    *,
+    option_id: str | None = None,
+    source_revision: str | None = None,
+) -> dict[str, Any]:
+    """Keep the exact reviewed projection as an independent EXP snapshot."""
+    return {
+        "ok": True,
+        **_service().approve_projection(
+            experiment_id, presentation, option_id=option_id, source_revision=source_revision,
+        ),
+    }
+
+
+def _materialize_preview(
+    scenario_id: str,
+    revision: str,
+    *,
+    source_webspace_id: str,
+    via_owner: bool,
+) -> dict[str, Any]:
+    from . import preview as preview_sdk
+
+    return preview_sdk.select_target(
+        "scenario",
+        scenario_id,
+        stage="prototype",
+        revision=revision,
+        source_webspace_id=source_webspace_id,
+        follow_active=False,
+        via_owner=via_owner,
+    )
+
+
+def preview_projection(
+    object_type: str,
+    object_id: str,
+    revision: str,
+    *,
+    source_webspace_id: str = "desktop",
+    via_owner: bool = True,
+) -> dict[str, Any]:
+    service = _service()
+    scenario_id = service.canonical_project_ref(_project_ref(object_type, object_id)).removeprefix("scenario:")
+    record = service.read_projection_revision(scenario_id, revision)
+    materialized = _materialize_preview(
+        scenario_id, revision, source_webspace_id=source_webspace_id, via_owner=via_owner,
+    )
+    return {
+        "ok": bool(materialized.get("ok", True)),
+        "staged_revision": revision,
+        "webui_digest": record["identity"]["webui_digest"],
+        "preview": materialized,
+    }
+
+
 def preview(
     experiment_id: str,
     option_id: str | None = None,
@@ -108,15 +173,10 @@ def preview(
     """Stage and materialize one exact candidate in the paired Preview Webspace."""
 
     staged = stage(experiment_id, option_id)
-    from . import preview as preview_sdk
-
-    materialized = preview_sdk.select_target(
-        "scenario",
+    materialized = _materialize_preview(
         staged["scenario_id"],
-        stage="prototype",
-        revision=staged["revision"],
+        staged["revision"],
         source_webspace_id=source_webspace_id,
-        follow_active=False,
         via_owner=via_owner,
     )
     return {
@@ -128,12 +188,78 @@ def preview(
     }
 
 
+def _linked_revision(experiment_id: str, revision: str) -> tuple[str, bool]:
+    from adaos.services.builder.ui_studio import PROJECTION_REVISION, STAGED_REVISION
+
+    projection = PROJECTION_REVISION.fullmatch(revision)
+    match = projection or STAGED_REVISION.fullmatch(revision)
+    if not match or experiment_id != f"UIX-{match[1]}":
+        raise ValueError("UI Studio revision does not belong to the linked experiment")
+    return match[2].lower(), bool(projection)
+
+
+def preview_link(experiment_id: str, revision: str) -> str:
+    """Return a same-app address for a retained candidate or agreed projection."""
+    _linked_revision(experiment_id, revision)
+    return "?" + urlencode({"ui_studio_experiment": experiment_id, "ui_studio_revision": revision})
+
+
+def _link_source_webspace_id(value: str) -> str:
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+    from adaos.services.workspaces import index as workspace_index
+    from adaos.services.workspaces.relations import BUILDER_SELF_HOST, relation_purpose_for_scenario
+
+    workbench = BuilderWorkbenchService.from_context()
+    workspace = workspace_index.get_workspace(value)
+    if workspace is None:
+        source = "desktop"
+    else:
+        source = workbench.resolve_action_source_webspace_id(
+            value,
+            current_scenario_id=workspace.current_scenario_overlay or workspace.effective_home_scenario,
+        )
+    host = workbench.resolve_candidate_materialization_host(source)
+    paired = workbench.relationships.get_outgoing(host)
+    if paired is None:
+        return host
+    target = workspace_index.get_workspace(paired.target_webspace_id)
+    scenario = (target.current_scenario_overlay or target.effective_home_scenario) if target else None
+    if relation_purpose_for_scenario(scenario) == BUILDER_SELF_HOST:
+        builder_host = workbench.resolve_action_source_webspace_id(
+            paired.target_webspace_id, current_scenario_id=scenario,
+        )
+        return workbench.relationships.require_preview_host(builder_host)
+    if paired.purpose == BUILDER_SELF_HOST:
+        raise ValueError("The Builder workspace must be ready before opening its Preview")
+    return host
+
+
+def open_preview_link(
+    experiment_id: str,
+    revision: str,
+    *,
+    source_webspace_id: str = "desktop",
+) -> dict[str, Any]:
+    """Resolve the stored revision against the current Builder Preview topology."""
+    option_id, is_projection = _linked_revision(experiment_id, revision)
+    experiment = inspect(experiment_id)
+    source_webspace_id = _link_source_webspace_id(source_webspace_id)
+    if not is_projection:
+        return preview(experiment_id, option_id, source_webspace_id=source_webspace_id)
+    scenario_id = str(experiment["project_ref"]).removeprefix("scenario:")
+    return preview_projection("scenario", scenario_id, revision, source_webspace_id=source_webspace_id)
+
+
 __all__ = [
+    "approve_projection",
     "create",
     "benchmark",
     "inspect",
     "inventory",
     "preview",
+    "preview_link",
+    "open_preview_link",
+    "preview_projection",
     "profiles",
     "propose",
     "select",

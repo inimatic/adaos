@@ -1258,7 +1258,9 @@ def is_workspace_deleted(workspace_id: str) -> bool:
 
 
 def delete_workspace(workspace_id: str) -> None:
+    from adaos.services.yjs.sidecar_authority import assert_python_workspace_lifecycle_owner
     with workspace_lifecycle_lock(workspace_id):
+        assert_python_workspace_lifecycle_owner(_normalize_workspace_id(workspace_id))
         _delete_workspace_locked(workspace_id)
 
 
@@ -1286,6 +1288,9 @@ def _delete_workspace_locked(workspace_id: str) -> None:
 
 
 def reset_webspaces(rows: Iterable[WorkspaceRow]) -> None:
+    from adaos.services.yjs.sidecar_authority import _eligible_webspaces, assert_python_workspace_lifecycle_owner
+    for webspace_id in _eligible_webspaces():
+        assert_python_workspace_lifecycle_owner(webspace_id)
     normalized_rows = list(rows)
     sql = get_ctx().sql
     with sql.connect() as con:
