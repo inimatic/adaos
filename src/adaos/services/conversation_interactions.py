@@ -85,6 +85,10 @@ class ConversationInteractionError(ValueError):
     """Raised when an interaction cannot be safely created or answered."""
 
 
+class TrustedChoiceRequired(ConversationInteractionError):
+    """The pending question needs a choice from its current presentation."""
+
+
 @dataclass(frozen=True, slots=True)
 class InteractionHandle:
     interaction_id: str
@@ -1880,6 +1884,14 @@ def submit_response(
         response_values.setdefault("text", str(original_text))
         source = "intent" if intent_proposal is not None else "text"
 
+    if (
+        response_values.keys() == {"text"}
+        and semantic["input_spec"]["kind"] in {"choice", "multi_choice", "confirmation"}
+        and any(_action_assurance(action)["trusted_interface_required"] for action in semantic["actions"])
+    ):
+        # A plain reply can point back to the question. Recording it as a
+        # rejected answer would invalidate the buttons the user can still use.
+        raise TrustedChoiceRequired("Choose an action on the current question to record your decision")
     valid, missing, reason = _validate_response_values(semantic, response_values)
     response_status = "partial" if valid and missing else ("answered" if valid else "rejected")
     response_metadata = copy.deepcopy(dict(metadata or {}))
@@ -2405,15 +2417,24 @@ def resolve_unbound_text(
             ],
         }
     selected = live[0]
-    result = submit_response(
-        selected["interaction_id"],
-        actor_id=actor_id,
-        expected_generation=int(selected["generation"]),
-        idempotency_key=idempotency_key,
-        original_text=text,
-        intent_proposal=intent_proposal,
-        now=now,
-    )
+    try:
+        result = submit_response(
+            selected["interaction_id"],
+            actor_id=actor_id,
+            expected_generation=int(selected["generation"]),
+            idempotency_key=idempotency_key,
+            original_text=text,
+            intent_proposal=intent_proposal,
+            now=now,
+        )
+    except TrustedChoiceRequired:
+        if not _principal_can_read_interaction(selected, {"actor_id": actor_id}):
+            return {"status": "unbound", "reason_code": "no_pending_interaction", "candidates": []}
+        return {
+            "status": "confirmation_required",
+            "reason_code": "trusted_presentation_required",
+            "candidates": [{key: selected[key] for key in ("interaction_id", "prompt", "generation")}],
+        }
     return {"status": "resolved", **result}
 
 
