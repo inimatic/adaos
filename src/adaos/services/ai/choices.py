@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 import re
 
+_NON_CONVERSATIONAL = re.compile(r'(?:image|audio|transcribe|realtime|embedding|moderation|tts|whisper|sora|live-)', re.I)
+
 
 def execution_choices(root_catalog, personal_models=(), *, binding=None):
     result = []
@@ -17,7 +19,7 @@ def execution_choices(root_catalog, personal_models=(), *, binding=None):
         model = row.get('id') or row['model']
         # The provider's /models also advertises speech, images and embeddings.
         # They are not execution choices for a structured text authoring turn.
-        if re.search(r'(?:image|audio|transcribe|realtime|embedding|moderation|tts|whisper|sora|live-)', model, re.I):
+        if not isinstance(model, str) or _NON_CONVERSATIONAL.search(model):
             continue
         result.append({'id':'root::'+model, 'model':model, 'transport':'root',
             'label':str(row.get('label') or model)+' · API', 'available':row.get('available', True) is not False,
@@ -26,7 +28,8 @@ def execution_choices(root_catalog, personal_models=(), *, binding=None):
             'pricing':row.get('pricing'), 'funding_source':'platform_api'})
     if binding:
         for row in personal_models:
-            if not isinstance(row, Mapping) or not row.get('id'):
+            if (not isinstance(row, Mapping) or not isinstance(row.get('id'), str)
+                    or not row['id'] or _NON_CONVERSATIONAL.search(row['id'])):
                 continue
             result.append({'id':'personal::'+row['id'], 'model':row['id'], 'transport':'personal',
                 'label':str(row.get('label') or row['id'])+' · ChatGPT',

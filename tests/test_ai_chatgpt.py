@@ -20,6 +20,41 @@ class Vault:
     def clear(self): self.data = None
 
 
+@pytest.mark.parametrize("old_status", [200, 401])
+def test_inflight_catalog_from_disconnected_account_cannot_replace_or_revoke_new_account(tmp_path, old_status):
+    from concurrent.futures import ThreadPoolExecutor
+
+    waiting, release = threading.Event(), threading.Event()
+    calls = []
+    def credentials(owner):
+        return {"subject": owner, "access_token": owner, "client_id": "test", "scope": PLAN_SCOPE,
+                "expires_at": time.time() + 3600}
+    def endpoint(request):
+        owner = request.headers["Authorization"].split()[-1]
+        calls.append(owner)
+        if owner == "old":
+            waiting.set()
+            assert release.wait(5)
+        return httpx.Response(old_status if owner == "old" else 200, json={"data": [{"id": owner}]})
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as http, ThreadPoolExecutor(max_workers=1) as work:
+        vault = Vault(credentials("old"))
+        account = ChatGPTAccount(Store(tmp_path), vault, http=http)
+        old = work.submit(account.models)
+        try:
+            assert waiting.wait(5)
+            account.disconnect()
+            vault.write(credentials("new"))
+            assert [row["id"] for row in account.models()] == ["new"]
+        finally:
+            release.set()
+        with pytest.raises(AccountError, match="Аккаунт ChatGPT изменился"):
+            old.result(timeout=5)
+        assert account.status()["plan_enabled"] and account.store.setting("account_reauth") is None
+        assert [row["id"] for row in account.models()] == ["new"]
+        assert calls == ["old", "new"]
+
+
 def test_unreadable_saved_subscription_reports_recovery_and_clears_after_reconnect(tmp_path, monkeypatch):
     import keyring
     from cryptography.fernet import Fernet
@@ -31,12 +66,18 @@ def test_unreadable_saved_subscription_reports_recovery_and_clears_after_reconne
     session = {'access_token': 'fixture', 'scope': PLAN_SCOPE, 'expires_at': time.time() + 3600}
     path.write_bytes(Fernet(key).encrypt(json.dumps(session).encode()))
     monkeypatch.setattr(keyring, 'get_password', lambda *_: None)
-    assert 'Ключ сессии недоступен' in account.status()['error']
+    status = account.status()
+    assert 'Ключ сессии недоступен' in status['error'] and status['connection_state'] == 'session_key_missing'
     monkeypatch.setattr(keyring, 'get_password', lambda *_: Fernet.generate_key().decode())
-    assert 'Подключите аккаунт ChatGPT повторно' in account.status()['error']
+    status = account.status()
+    assert 'Подключите аккаунт ChatGPT повторно' in status['error'] and status['connection_state'] == 'session_unreadable'
+    def store_unavailable(*_):
+        raise OSError('fixture')
+    monkeypatch.setattr(keyring, 'get_password', store_unavailable)
+    assert account.status()['connection_state'] == 'storage_unavailable'
     monkeypatch.setattr(keyring, 'get_password', lambda *_: key.decode())
     status = account.status()
-    assert status['plan_enabled'] and not status['error']
+    assert status['plan_enabled'] and not status['error'] and status['connection_state'] == 'connected'
 
 
 def test_local_account_observation_does_not_construct_an_http_transport(tmp_path, monkeypatch):

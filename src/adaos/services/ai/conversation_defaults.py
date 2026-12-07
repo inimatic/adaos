@@ -15,6 +15,34 @@ from adaos.services.root.client import RootHttpError
 PREFERENCE = "builder.conversation_model"
 SYSTEM = "system"
 
+# Public, non-identifying messages for the user's Development settings.
+_CHATGPT_MESSAGES = {
+    "connected": ("ChatGPT подключён. Его модели отмечены в списке как ChatGPT.",
+                  "ChatGPT is connected. Its models are labelled ChatGPT in the list."),
+    "disconnected": ("Подключите личный ChatGPT в «Подписках», чтобы выбрать модель своего плана.",
+                     "Connect your ChatGPT account in Subscriptions to choose a model from your plan."),
+    "session_key_missing": ("В хранилище ОС недоступен ключ сохранённой сессии ChatGPT. Подключите аккаунт повторно в «Подписках».",
+                            "The key for your saved ChatGPT session is missing from the OS credential store. Reconnect in Subscriptions."),
+    "session_unreadable": ("Не удалось прочитать сохранённую сессию ChatGPT. Подключите аккаунт повторно в «Подписках».",
+                           "Your saved ChatGPT session could not be read. Reconnect in Subscriptions."),
+    "storage_unavailable": ("Хранилище учётных данных ОС недоступно службе AdaOS. После восстановления доступа обновите список.",
+                            "AdaOS cannot access the operating system credential store. Restore access and refresh the list."),
+    "reconnect_required": ("Сессия ChatGPT истекла или была отозвана. Подключите аккаунт повторно в «Подписках».",
+                           "Your ChatGPT session expired or was revoked. Reconnect your account in Subscriptions."),
+    "permission_required": ("ChatGPT подключён. Откройте «Подписки» и разрешите AdaOS использовать ваш план.",
+                            "ChatGPT is connected. Open Subscriptions and authorize AdaOS to use your plan."),
+    "connecting": ("Завершите вход в ChatGPT в браузере, затем обновите список моделей.",
+                   "Finish signing in to ChatGPT in your browser, then refresh the model list."),
+    "catalog_unavailable": ("Список моделей ChatGPT временно недоступен. Обновите список или проверьте подключение в «Подписках».",
+                            "The ChatGPT model list is temporarily unavailable. Refresh it or check the connection in Subscriptions."),
+    "no_models": ("ChatGPT подключён, но аккаунт пока не предлагает доступных разговорных моделей. Проверьте план в «Подписках».",
+                  "ChatGPT is connected. Your account currently offers no available conversation models. Check your plan in Subscriptions."),
+    "unavailable": ("Не удалось проверить подключение ChatGPT. Откройте «Подписки» или обновите список.",
+                    "The ChatGPT connection could not be checked. Open Subscriptions or refresh the list."),
+    "owner_only": ("Подключением личного ChatGPT управляет владелец рабочего пространства.",
+                   "The workspace owner manages their personal ChatGPT connection."),
+}
+
 
 def _profiles(ctx):
     return current_user_profile_service(getattr(ctx, "authority_context", None) or ctx)
@@ -34,6 +62,32 @@ def _saved(preferences):
     return value
 
 
+def _personal_catalog(ctx, actor):
+    if actor.id != current_user_id(getattr(ctx, "authority_context", None) or ctx):
+        return None, [], "owner_only"
+    try:
+        personal = ai_service(ctx)
+        status = personal.status(actor.ref())
+        binding = status.get("binding_ref")
+        if not status.get("plan_enabled") or not binding:
+            return None, [], status.get("connection_state") or "disconnected"
+        try:
+            models = personal.provider.models()
+        except (ValueError, OSError, requests.RequestException):
+            # A provider challenge (HTTP 401) can invalidate the saved binding.
+            status = personal.status(actor.ref())
+            state = "catalog_unavailable" if status.get("plan_enabled") else status.get("connection_state")
+            return None, [], state or "unavailable"
+        # A concurrent reconnect can replace the account during catalogue I/O.
+        status = personal.status(actor.ref())
+        if not status.get("plan_enabled") or status.get("binding_ref") != binding:
+            state = status.get("connection_state") if not status.get("plan_enabled") else "catalog_unavailable"
+            return None, [], state or "unavailable"
+    except (ValueError, OSError, requests.RequestException):
+        return None, [], "unavailable"
+    return binding, [m for m in models if isinstance(m, Mapping) and not m.get("reason")], "connected"
+
+
 def _catalog(ctx, actor):
     from adaos.sdk.llm.llm_client import list_llm_models
 
@@ -51,26 +105,23 @@ def _catalog(ctx, actor):
     eligible = [r for r in profiles if isinstance(r, Mapping)
                 and r.get("scope", "development") == "development"
                 and r.get("provider") != "openai-codex-cli"]
-    binding, models, personal_status = None, [], "unavailable"
-    if actor.id == current_user_id(getattr(ctx, "authority_context", None) or ctx):
-        personal = ai_service(ctx)
-        try:
-            status = personal.status(actor.ref())
-            personal_status = "disconnected"
-            if status.get("plan_enabled") and status.get("binding_ref"):
-                binding = status["binding_ref"]
-                models = [m for m in personal.provider.models() if not m.get("reason")]
-                personal_status = "connected"
-        except (ValueError, OSError, requests.RequestException):
-            personal_status = "unavailable"
+    binding, models, personal_state = _personal_catalog(ctx, actor)
     options = execution_choices({"data": eligible}, models, binding=binding)
     for row in options:
         if row["transport"] == "root" and row["model"] in unavailable:
             row["available"] = False
-    return options, {"root": root_status, "personal": personal_status}
+    if personal_state == "connected" and not any(o["transport"] == "personal" and o["available"] for o in options):
+        personal_state = "no_models"
+    if personal_state in ("connected", "no_models"):
+        personal_status = "connected"
+    elif personal_state in ("owner_only", "storage_unavailable", "catalog_unavailable", "unavailable"):
+        personal_status = "unavailable"
+    else:
+        personal_status = "disconnected"
+    return options, {"root": root_status, "personal": personal_status}, personal_state
 
 
-def _settings(saved, options, providers, *, russian):
+def _settings(saved, options, providers, personal_state, *, russian):
     selected = saved["choice_id"] if saved else SYSTEM
     unavailable = "недоступна" if russian else "unavailable"
     system_label = "Системная модель" if russian else "System default"
@@ -92,7 +143,9 @@ def _settings(saved, options, providers, *, russian):
         route = "ChatGPT" if selected.startswith("personal::") else "API"
         items.append({"id": selected, "value": selected, "label": f"{saved['model']} · {route} ({unavailable})",
                       "available": False})
-    return {"choice_id": selected, "available": available, "options": items, "providers": providers}
+    message = _CHATGPT_MESSAGES.get(personal_state, _CHATGPT_MESSAGES["unavailable"])[0 if russian else 1]
+    return {"choice_id": selected, "available": available, "options": items, "providers": providers,
+            "chatgpt": {"state": personal_state, "message": message, "can_manage": personal_state != "owner_only"}}
 
 
 def settings(ctx, actor):
@@ -107,7 +160,7 @@ def _russian(profile):
 
 def set_default(ctx, actor, choice_id, *, subscription_output_accepted=False, dry_run=False):
     _require_user(actor)
-    options, providers = _catalog(ctx, actor)
+    options, providers, personal_state = _catalog(ctx, actor)
     saved = None
     if choice_id != SYSTEM:
         choice = validate_choice(options, choice_id, subscription_output_accepted=subscription_output_accepted)
@@ -116,7 +169,7 @@ def set_default(ctx, actor, choice_id, *, subscription_output_accepted=False, dr
             saved.update(binding_ref=choice["binding_ref"], subscription_output_policy="provider_default")
     if not dry_run:
         _profiles(ctx).update_preferences({PREFERENCE: saved}, actor.id, actor=actor)
-    return _settings(saved, options, providers, russian=_russian(_profiles(ctx).get_profile(actor.id, actor=actor)))
+    return _settings(saved, options, providers, personal_state, russian=_russian(_profiles(ctx).get_profile(actor.id, actor=actor)))
 
 
 def project_selection(state):

@@ -55,6 +55,7 @@ def test_desktop_contract_user_isolation_and_funding(context):
     args = {"_mcp_context": {"actor": "user:one", "scope": {"subnet_id": "test"}}}
     settings = read(args, dry_run=True)["settings"]
     assert settings["choice_id"] == "system"
+    assert settings["chatgpt"]["state"] == "connected" and settings["chatgpt"]["can_manage"]
     assert settings["options"][0]["label"] == "Системная модель"
     assert {r["id"] for r in settings["options"] if r["available"]} == {"system", "root::shared", "personal::shared"}
     with pytest.raises(ValueError):
@@ -67,6 +68,8 @@ def test_desktop_contract_user_isolation_and_funding(context):
     write(args, dry_run=False)
     other = defaults.settings(ctx, SubjectRef("user", "two"))
     assert other["choice_id"] == "system" and all(r["id"] != "personal::shared" for r in other["options"])
+    assert other["chatgpt"]["state"] == "owner_only" and not other["chatgpt"]["can_manage"]
+    assert "account-a" not in repr(other)
     connection["binding_ref"] = "another-account"
     assert read(args, dry_run=True)["settings"]["available"] is False
     connection["plan_enabled"] = False
@@ -74,6 +77,50 @@ def test_desktop_contract_user_isolation_and_funding(context):
     assert stale["choice_id"] == "personal::shared" and not stale["options"][-1]["available"]
     assert "недоступна" in stale["options"][-1]["label"]
     assert write({**args, "choice_id": "system"}, dry_run=False)["settings"]["choice_id"] == "system"
+
+
+@pytest.mark.parametrize(("state", "hint"), [
+    ("disconnected", "Подключите личный"), ("session_key_missing", "ключ"),
+    ("session_unreadable", "сохранённую сессию"), ("storage_unavailable", "Хранилище"),
+    ("reconnect_required", "повторно"), ("permission_required", "разрешите"), ("connecting", "Завершите вход"),
+])
+def test_offline_personal_route_remains_visible_without_offering_a_paid_substitute(context, state, hint):
+    ctx, profiles, connection = context
+    connection.update(plan_enabled=False, binding_ref=None, connection_state=state,
+                      email="private@example.invalid", error="PRIVATE-DETAIL")
+    owner = SubjectRef("user", "one")
+    view = defaults.settings(ctx, owner)
+    assert view["chatgpt"]["state"] == state and view["chatgpt"]["can_manage"]
+    assert hint in view["chatgpt"]["message"]
+    assert "private@example" not in repr(view) and "PRIVATE-DETAIL" not in repr(view)
+    assert [r["id"] for r in view["options"] if r["available"]] == ["system", "root::shared"]
+    with pytest.raises(ValueError):
+        defaults.set_default(ctx, owner, "personal::shared", subscription_output_accepted=True)
+    assert not profiles.values
+
+
+def test_catalog_failure_and_account_change_are_distinct_from_disconnection(context, monkeypatch):
+    ctx, _, connection = context
+    owner = SubjectRef("user", "one")
+    provider = defaults.ai_service(ctx).provider
+    def unavailable():
+        raise OSError("private provider details")
+    monkeypatch.setattr(provider, "models", unavailable)
+    assert defaults.settings(ctx, owner)["chatgpt"]["state"] == "catalog_unavailable"
+    def rejected():
+        connection.update(plan_enabled=False, binding_ref=None, connection_state="reconnect_required")
+        raise ValueError("provider challenge")
+    monkeypatch.setattr(provider, "models", rejected)
+    assert defaults.settings(ctx, owner)["chatgpt"]["state"] == "reconnect_required"
+    connection.update(plan_enabled=True, binding_ref="account-a", connection_state="connected")
+    def switched():
+        connection["binding_ref"] = "account-b"
+        return [{"id": "owned-by-a"}]
+    monkeypatch.setattr(provider, "models", switched)
+    changed = defaults.settings(ctx, owner)
+    assert changed["chatgpt"]["state"] == "catalog_unavailable" and "owned-by-a" not in repr(changed)
+    monkeypatch.setattr(provider, "models", lambda: [{"id": "gpt-image-2"}, {"id": "disabled", "available": False}])
+    assert defaults.settings(ctx, owner)["chatgpt"]["state"] == "no_models"
 
 
 def test_project_inheritance_is_read_only_scoped_and_can_be_restored(context, monkeypatch):

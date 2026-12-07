@@ -27,9 +27,10 @@ PLAN_SCOPE = 'chatgpt.tokens.use.direct'
 
 
 class AccountError(ValueError):
-    def __init__(self, message, *, provider_rejection=None):
+    def __init__(self, message, *, provider_rejection=None, connection_state=None):
         from .provider_rejection import safe_rejection
         self.provider_rejection = safe_rejection(provider_rejection)
+        self.connection_state = connection_state
         super().__init__(message)
 
 
@@ -71,7 +72,8 @@ class KeyringVault:
             key = Fernet.generate_key().decode('ascii')
             keyring.set_password(self.service, self.identity, key)
         if not key:
-            raise AccountError('Ключ сессии недоступен в хранилище ОС. Подключите аккаунт повторно.')
+            raise AccountError('Ключ сессии недоступен в хранилище ОС. Подключите аккаунт повторно.',
+                               connection_state='session_key_missing')
         return key.encode('ascii')
 
     def read(self):
@@ -79,17 +81,21 @@ class KeyringVault:
             if not self.path.exists():
                 return None
             if self.path.stat().st_size > 256 * 1024:
-                raise AccountError('Сохранённая сессия повреждена. Подключите аккаунт повторно.')
+                raise AccountError('Сохранённая сессия повреждена. Подключите аккаунт повторно.',
+                                   connection_state='session_unreadable')
             record = json.loads(Fernet(self._key()).decrypt(self.path.read_bytes()))
             if not isinstance(record, dict):
-                raise AccountError('Сохранённая сессия повреждена. Подключите аккаунт повторно.')
+                raise AccountError('Сохранённая сессия повреждена. Подключите аккаунт повторно.',
+                                   connection_state='session_unreadable')
             return record
         except AccountError:
             raise
         except (InvalidToken, ValueError) as exc:
-            raise AccountError('Не удалось прочитать сохранённую сессию. Подключите аккаунт ChatGPT повторно.') from exc
+            raise AccountError('Не удалось прочитать сохранённую сессию. Подключите аккаунт ChatGPT повторно.',
+                               connection_state='session_unreadable') from exc
         except Exception as exc:
-            raise AccountError('Защищённое хранилище ОС недоступно. Проверьте доступ службы AdaOS к хранилищу текущего пользователя и повторите проверку.') from exc
+            raise AccountError('Защищённое хранилище ОС недоступно. Проверьте доступ службы AdaOS к хранилищу текущего пользователя и повторите проверку.',
+                               connection_state='storage_unavailable') from exc
 
     def write(self, value):
         staged = self.path.with_name(self.path.name + '.' + secrets.token_hex(8) + '.new')
@@ -132,7 +138,7 @@ class ChatGPTAccount:
         self.lock = threading.RLock()
         self.pending = None
         self.error = ''
-        self._models = (0, [])
+        self._models = None
         self.probe = {'status': 'idle'}
         self.generation = store.setting('generation', 0)
 
@@ -155,19 +161,32 @@ class ChatGPTAccount:
 
     def status(self):
         error = self.error
+        vault_state = None
         try:
             credentials = self.vault.read() or {}
         except AccountError as exc:
             credentials = {}
             error = str(exc)
+            vault_state = exc.connection_state or 'storage_unavailable'
         expired = (credentials.get('expires_at', 0) <= time.time() and not credentials.get('refresh_token')) or self.store.setting('account_reauth') == self._registration(credentials)
-        enabled = bool(credentials.get('access_token') and PLAN_SCOPE in credentials.get('scope', '').split() and not expired)
+        connected = bool(credentials.get('access_token'))
+        enabled = connected and PLAN_SCOPE in credentials.get('scope', '').split() and not expired
+        if enabled:
+            connection_state = 'connected'
+        elif self.pending:
+            connection_state = 'connecting'
+        elif vault_state:
+            connection_state = vault_state
+        elif connected:
+            connection_state = 'reconnect_required' if expired else 'permission_required'
+        else:
+            connection_state = 'disconnected'
         proof = self.store.setting('inference_verification', {})
         verified = bool(enabled and proof.get('registration') == self._registration(credentials))
-        return {'connected': bool(credentials.get('access_token')), 'plan_enabled': enabled,
+        return {'connected': connected, 'plan_enabled': enabled, 'connection_state': connection_state,
                 'binding_ref': self._registration(credentials) if enabled else None,
                 'email': credentials.get('email', ''), 'error': error,
-                'needs_reauth': bool(credentials.get('access_token') and expired),
+                'needs_reauth': connected and expired,
                 'generation': self.generation, 'inference_verified': verified,
                 'verified_model': proof.get('model', '') if verified else '',
                 'verified_at': proof.get('at', '') if verified else '', 'probe': dict(self.probe),
@@ -316,7 +335,7 @@ class ChatGPTAccount:
                 raise AccountError('Подключение отменено.')
             self.vault.write(data)
             self.store.set_setting('subject', identity['sub'])
-            self._models = (0, [])
+            self._models = None
             self.generation += 1
             self.store.set_setting('generation', self.generation)
             self.probe = {'status': 'idle'}
@@ -370,7 +389,7 @@ class ChatGPTAccount:
                     warning = 'Локальная сессия удалена. Отзыв на стороне OpenAI не подтверждён; отключите приложение в настройках ChatGPT.'
             self.vault.clear()
             self.pending = None
-            self._models = (0, [])
+            self._models = None
             self.generation += 1
             self.store.set_setting('generation', self.generation)
             self.probe = {'status': 'idle'}
@@ -382,13 +401,20 @@ class ChatGPTAccount:
         return self.status()
 
     def models(self, refresh=False):
-        token = self.access_token()
-        if not refresh and time.time()-self._models[0] < 90:
-            return self._models[1]
+        with self.lock:
+            token = self.access_token()
+            registration = self._registration(self.vault.read() or {})
+            session = (self.generation, registration)
+            if (not refresh and self._models and self._models[0] == session
+                    and time.monotonic() - self._models[1] < 90):
+                return self._models[2]
         try:
             response = self.http.get(API+'/models', headers={'Authorization': 'Bearer '+token})
             if response.status_code == 401:
-                self.store.set_setting('account_reauth', self._registration(self.vault.read() or {}))
+                with self.lock:
+                    self._check_catalog_session(session, token)
+                    self.store.set_setting('account_reauth', registration)
+                    self._models = None
                 raise AccountError('Сессия OpenAI истекла или отозвана. Подключите аккаунт повторно.')
             response.raise_for_status()
             payload = response.json()
@@ -396,7 +422,6 @@ class ChatGPTAccount:
             from .models import descriptor
             models = [descriptor(row) for row in rows if isinstance(row,dict) and row.get('visibility','list')=='list' and (row.get('slug') or row.get('id'))]
             from .provider_rejection import safe_rejection
-            registration = self._registration(self.vault.read() or {})
             for model in models:
                 rejection=self.store.setting('model_rejection:'+str(model['id']))
                 # Availability belongs to the current provider catalogue. A
@@ -407,10 +432,18 @@ class ChatGPTAccount:
                     evidence = safe_rejection(rejection)
                     if evidence:
                         model['last_request_rejection'] = evidence
-            self._models = (time.time(), models)
+            with self.lock:
+                self._check_catalog_session(session, token)
+                self._models = (session, time.monotonic(), models)
             return models
         except httpx.HTTPError as exc:
             raise AccountError('Не удалось получить доступные модели. Проверьте подключение аккаунта.') from exc
+
+    def _check_catalog_session(self, session, token):
+        credentials = self.vault.read() or {}
+        if (session != (self.generation, self._registration(credentials))
+                or token != credentials.get('access_token')):
+            raise AccountError('Аккаунт ChatGPT изменился. Обновите список моделей.')
 
     def stream(self, model, inputs, instructions, cancelled, web_search=False, on_citations=None, reasoning_effort=None, expected_binding=None, text=None, on_usage=None, tools=None, tool_choice=None, on_output_items=None, on_wire_request=None):
         with self.lock:
