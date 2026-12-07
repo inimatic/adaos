@@ -187,6 +187,17 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             required_capability="applications.develop", metadata={**metadata, "handler": "publisher_work_plan_applications"},
         ),
         RootMcpToolContract(
+            id="applications.development.conversation_context", title="Read the active Builder process",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="Inspect the publisher's active Project, Change, phase, generation and offered commands for this Application. Read the work plan for track-specific queue state.",
+            input_schema=schema_object(properties={**application_id, "locale": {"type": "string", "enum": ["ru", "en"]}},
+                                       required=["application_id"]),
+            output_schema=result_response(schema_object(properties={**application_id, "project_id": {"type": "string"},
+                "context_digest": release_digest, "view": {"type": "object"}},
+                required=["application_id", "project_id", "context_digest", "view"])),
+            required_capability="applications.develop", metadata={**metadata, "handler": "publisher_conversation_context"},
+        ),
+        RootMcpToolContract(
             id="applications.development.work_plan", title="Read publisher work plan",
             surface=RootMcpSurface.DEVELOPMENT, summary="Read both release tracks, draft order, approved packages and observed work.",
             input_schema=schema_object(properties=application_id, required=["application_id"]),
@@ -4255,6 +4266,10 @@ def _handle_work_plan(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, 
     return _builder_sdk().get_work_plan(arguments["application_id"])
 
 
+def _handle_conversation_context(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    return _builder_sdk().get_conversation_context(arguments["application_id"], arguments.get("locale", "en"))
+
+
 def _handle_planning_applications(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     return _builder_sdk().list_planning_applications(**_builder_request(arguments))
 
@@ -5064,6 +5079,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.record_prerelease_health": _handle_record_prerelease_health,
         "applications.development.list_operations": _handle_development_list_operations,
         "applications.development.work_plan": _handle_work_plan,
+        "applications.development.conversation_context": _handle_conversation_context,
         "applications.development.list_planning_applications": _handle_planning_applications,
         "applications.development.compare_editions": _handle_compare_editions,
         "applications.development.get_edition_facts": _handle_edition_facts,

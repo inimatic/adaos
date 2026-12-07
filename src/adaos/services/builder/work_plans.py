@@ -95,12 +95,16 @@ class BuilderWorkPlans:
         return {"applications": rows, "page": {"offset": offset, "limit": limit, "returned": len(rows),
                                                "has_more": offset + len(rows) < len(owned)}}
 
-    def _scope(self, application_id: str, track: str):
-        if track not in TRACKS:
-            raise ValueError("choose development or maintenance")
+    def publisher_application(self, application_id: str):
         app = self.applications.get_application(application_id)
         if app.publisher_ref != self.publisher_ref:
             raise ValueError("only the Application publisher can manage its work plan")
+        return app
+
+    def _scope(self, application_id: str, track: str):
+        if track not in TRACKS:
+            raise ValueError("choose development or maintenance")
+        app = self.publisher_application(application_id)
         path = self.state_dir / "builder" / "work_plans" / _digest([app.publisher_ref, app.legacy_project_id]) / f"{track}.json"
         return app, path
 
