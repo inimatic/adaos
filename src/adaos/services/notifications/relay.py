@@ -10,7 +10,7 @@ import hmac
 import json
 import time
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime
 
 from adaos.domain.notifications import digest
 from adaos.services.notifications.runtime import NotificationService
@@ -75,8 +75,171 @@ def _edit_proof(con, ctx, record, endpoint, route, envelope, token, *, current, 
     return _proof(intent_id, {"expires_at": deadline}, issued, update_digest=proof)
 
 
+def _initial_domain_window(notices, primary, ctx, clock, trials):
+    """Keep external grants within one second, or capture their exact revision."""
+    from adaos.services import trial_permission_notifications as permissions
+    from adaos.services.builder.trial_review_actions import _file_revision
+    from adaos.services.development_tickets import DevelopmentTicketService
+    from adaos.services.notifications.delivery import initial_delivery_block, live_application_authority
+
+    def blocked(notice):
+        if notice["notification_id"] == primary["notification_id"]:
+            return initial_delivery_block(notice, ctx)
+        return None if live_application_authority(notice, ctx) else "source_changed"
+
+    unchecked = []
+    for notice in notices.values():
+        authority = permissions.notice_authority(notice)
+        if authority and authority.get("webspace_id"):
+            path = DevelopmentTicketService().state_path
+            trials.append((authority, path, _file_revision(path)))
+        started = clock()
+        reason = blocked(notice)
+        if reason:
+            return reason, None
+        if not authority or not authority.get("webspace_id"):
+            unchecked.append((notice, started))
+
+    # Other producers can consult mutable grants outside this database. Anchor
+    # their allowance at the start of the actual check. If more time has been
+    # spent checking than remains for dispatch, take one current reading.
+    deadline = float("inf")
+    for notice, started in unchecked:
+        if clock() - started >= 0.5:
+            started = clock()
+            reason = blocked(notice)
+            if reason:
+                return reason, None
+        deadline = min(deadline, started + 1)
+    return None, deadline
+
+
+def _pending_trial_window(trials, clock):
+    from adaos.services.builder.trial_review_actions import _file_revision
+    from adaos.services.development_tickets import PUBLICATION_PERMISSION_PENDING_ACTION_KIND
+    from adaos.services.pending_actions import list_pending_actions
+
+    deadline = float("inf")
+    for authority, path, revision in trials:
+        # A desktop can record the answer before the ticket worker receives it.
+        webspace = authority.get("webspace_id")
+        started = clock()
+        action = list_pending_actions(webspace_id=webspace)["by_id"].get(authority["action_id"])
+        domain = (action or {}).get("domain_ref") or {}
+        if (not action or action.get("id") != authority["action_id"] or action.get("kind") != PUBLICATION_PERMISSION_PENDING_ACTION_KIND
+                or any(domain.get(k) != authority.get(k) for k in ("ticket_id", "task_id", "package_digest"))):
+            return "source_check_pending", None
+        if action.get("status") in {"responded", "expired", "cancelled"}:
+            return "decision_changed", None
+        if action.get("status") not in {"pending", "postponed"} or _file_revision(path) != revision:
+            return "source_check_pending", None
+        expires = min((value for value in (authority.get("expires_at"), action.get("expires_at")) if value is not None), default=float("inf"))
+        if expires <= clock():
+            return "expired", None
+        deadline = min(deadline, started + 1, expires)
+    return None, deadline
+
+
+def _initial_proof(con, service, record, endpoint, route, envelope, token, clock):
+    from adaos.services.notifications.delivery import _row_record
+
+    intent_id, data = envelope["envelope_id"], envelope["payload"]["data"]
+    def deny(reason, due=None):
+        current = clock()
+        # Root needs time to transport the denial before its retry timestamp.
+        return _proof(intent_id, record, current, reason, current + 8 if reason == "source_check_pending" else due)
+
+    members = data.get("members") or [{"notification_id": record["notification_id"], "content_revision": record["content_revision"]}]
+    member_ids = {member["notification_id"] for member in members}
+    notices = {record["notification_id"]: record}
+    for member in members:
+        key = member["notification_id"]
+        notice = notices.get(key) or _row_record(con, key)
+        if (not notice or notice["content_revision"] != member["content_revision"]
+                or notice["principal_ref"] != record["principal_ref"] or notice["subnet_ref"] != record["subnet_ref"]):
+            return deny("source_changed")
+        notices[key] = notice
+
+    trials = []
+    reason, deadline = _initial_domain_window(notices, record, service.ctx, clock, trials)
+    if reason:
+        return deny(reason)
+    # Limit the SQLite generation fence to the short final read. Unrelated
+    # database writes during the preceding domain I/O do not invalidate it.
+    generation = con.execute("PRAGMA data_version").fetchone()[0]
+    bound = con.execute("""SELECT p.*, r.payload_json AS route, e.payload_json AS envelope
+        FROM notification_outputs o JOIN notification_endpoints p ON p.endpoint_id=o.endpoint_id
+        JOIN conversation_output_intents i ON i.intent_id=o.intent_id
+        JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
+        JOIN conversation_reply_routes r ON r.route_id=i.route_id
+        WHERE o.intent_id=? AND o.notification_id=? AND o.content_revision=? AND o.relay_grant_digest=?
+          AND p.revision=o.endpoint_revision AND p.route_id=i.route_id AND p.status='active'
+          AND p.principal_ref=? AND p.subnet_ref=? AND i.status NOT IN ('suppressed','dead_letter','needs_review','delivered')""",
+        (intent_id, record["notification_id"], record["content_revision"], digest(token), record["principal_ref"], record["subnet_ref"])).fetchone()
+    if (not bound or bound["endpoint_id"] != endpoint["endpoint_id"] or bound["revision"] != endpoint["revision"]
+            or bound["binding_digest"] != data["route_digest"] or json.loads(bound["route"]) != route
+            or json.loads(bound["envelope"]) != envelope):
+        return deny("binding_or_envelope_changed")
+    current = clock()
+    guard = data.get("relay_guard") or {}
+    deadlines = [data["expires_at"], record["expires_at"]]
+    if guard.get("expires_at") is not None:
+        deadlines.append(guard["expires_at"])
+    if bound["expires_at"] is not None:
+        deadlines.append(bound["expires_at"])
+    if route.get("expires_at"):
+        expires = datetime.fromisoformat(route["expires_at"].replace("Z", "+00:00")).timestamp()
+        if expires <= current:
+            return deny("route_expired")
+        deadlines.append(expires)
+    caps = json.loads(bound["capabilities_json"])
+    if caps.get("source_audience") != "personal":
+        return deny("shared_destination_not_admitted")
+    if route["transport"] == "web" and caps.get("permission") != "granted":
+        return deny("device_permission_not_granted")
+    one_shot = data.get("one_shot")
+    if one_shot:
+        if not one_shot_current(con, record, one_shot, now=current):
+            return deny("decision_changed")
+        if one_shot["generation"] is not None:
+            expiry = con.execute("SELECT json_extract(payload_json,'$.expires_at') FROM conversation_interactions WHERE interaction_id=?",
+                                 (one_shot["decision_ref"],)).fetchone()
+            if expiry and expiry[0]:
+                deadlines.append(datetime.fromisoformat(expiry[0].replace("Z", "+00:00")).timestamp())
+    prefs = service.preferences.read(record["principal_ref"], record["subnet_ref"], connection=con)
+    levels = ("public", "private", "sensitive")
+    for old in notices.values():
+        notice = _row_record(con, old["notification_id"])
+        if not notice or notice != old:
+            return deny("source_check_pending")
+        deadlines.append(notice["expires_at"])
+        if notice["notification_id"] in member_ids:
+            plan = evaluate_output(notice, prefs, dict(bound), data, now=current)
+            if not plan["alert"] or endpoint["endpoint_id"] not in plan["endpoint_ids"]:
+                return deny(plan["reason"], plan["next_eligible_at"])
+            if plan.get("profile_expires_at") is not None:
+                deadlines.append(plan["profile_expires_at"])
+            if prefs["quiet_hours"].get("enabled") and not plan.get("quiet_exception"):
+                # Quiet-hours boundaries are expressed in local whole minutes.
+                deadlines.append((int(current) // 60 + 1) * 60)
+            if levels.index(notice["sensitivity"]) > levels.index(caps.get("maximum_sensitivity", "public")):
+                return deny("endpoint_sensitivity_denied")
+    reason, trial_deadline = _pending_trial_window(trials, clock)
+    if reason:
+        return deny(reason)
+    if con.execute("PRAGMA data_version").fetchone()[0] != generation:
+        return deny("source_check_pending")
+    issued = clock()
+    if min(deadlines) <= issued:
+        return deny("expired")
+    deadline = min(deadline, trial_deadline, current + 1)
+    if deadline <= issued:
+        return deny("source_check_pending")
+    return _proof(intent_id, {"expires_at": min(deadline, *deadlines)}, issued)
+
+
 def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
-    from adaos.services.notifications.delivery import _row_record, live_application_authority
+    from adaos.services.notifications.delivery import _row_record
     clock = time.time if now is None else lambda: now
     current = clock()
     service = NotificationService()
@@ -109,39 +272,10 @@ def authorize(intent_id: str, token: str, *, now=None, connection=None) -> dict:
                 or endpoint["binding_digest"] != envelope["payload"]["data"]["route_digest"]):
                 reason = "binding_or_envelope_changed"
             else:
-                from adaos.services import durable_delivery
                 data = envelope["payload"]["data"]
                 if data.get("message_update"):
                     return _edit_proof(con, service.ctx, record, endpoint, route, envelope, token, current=current, clock=clock)
-                if not live_application_authority(record, service.ctx):
-                    return _proof(intent_id, record, current, "permission_denied")
-                if durable_delivery._expired(route.get("expires_at"), now=datetime.fromtimestamp(current, timezone.utc).isoformat()):
-                    reason = "route_expired"
-                if data.get("one_shot") and not one_shot_current(con, record, data["one_shot"], now=current):
-                    reason = "decision_changed"
-                sources = data.get("members") or [
-                    {"notification_id": record["notification_id"], "content_revision": record["content_revision"]}]
-                caps = json.loads(endpoint["capabilities_json"])
-                if caps.get("source_audience") != "personal":
-                    reason = "shared_destination_not_admitted"
-                for source in sources if reason is None else []:
-                    notice = _row_record(con, source["notification_id"])
-                    if (not notice or notice["content_revision"] != source["content_revision"]
-                        or notice["principal_ref"] != record["principal_ref"] or notice["subnet_ref"] != record["subnet_ref"]
-                        or not live_application_authority(notice, service.ctx)):
-                        reason = "source_changed"
-                        break
-                    prefs = service.preferences.read(notice["principal_ref"], notice["subnet_ref"], connection=con)
-                    plan = evaluate_output(notice, prefs, dict(endpoint), data, now=current)
-                    if not plan["alert"] or endpoint["endpoint_id"] not in plan["endpoint_ids"]:
-                        reason, due = plan["reason"], plan["next_eligible_at"]
-                        break
-                    levels = ("public", "private", "sensitive")
-                    if levels.index(notice["sensitivity"]) > levels.index(caps.get("maximum_sensitivity", "public")):
-                        reason = "endpoint_sensitivity_denied"
-                        break
-                if route["transport"] == "web" and caps.get("permission") != "granted":
-                    reason = "device_permission_not_granted"
+                return _initial_proof(con, service, record, endpoint, route, envelope, token, clock)
     return _proof(intent_id, record, current, reason, due)
 
 
