@@ -195,6 +195,39 @@ def test_unbound_text_requires_disambiguation_for_multiple_pending_interactions(
     assert all(item["generation"] == 0 for item in result["candidates"])
 
 
+@pytest.mark.parametrize("kind", ["choice", "multi_choice", "confirmation"])
+def test_plain_reply_keeps_current_buttons_and_decision_available(kind) -> None:
+    request = _choice_interaction()
+    request["input_spec"]["kind"] = kind
+    for action in request["actions"]:
+        if kind == "multi_choice":
+            action["value"] = [action["value"]]
+        elif kind == "confirmation":
+            action["value"] = action["action_id"] == "prototype"
+    requested = chat.request(request, conversation_id="conv.builder", owner="skill:builder", bus=LocalEventBus())
+    handle = requested["handle"]
+    action = requested["presentation"]["actions"][0]
+    reply = conversation_interactions.resolve_unbound_text(
+        "conv.builder", "да", actor_id="user:local", idempotency_key="message:yes"
+    )
+    assert reply == {
+        "status": "confirmation_required",
+        "reason_code": "trusted_presentation_required",
+        "candidates": [{
+            "interaction_id": handle["interaction_id"], "prompt": request["prompt"], "generation": handle["generation"],
+        }],
+    }
+    with pytest.raises(conversation_interactions.TrustedChoiceRequired):
+        chat.respond(handle["interaction_id"], actor_id="user:local", expected_generation=handle["generation"],
+                     idempotency_key="form:yes", values={"text": "да"})
+    assert conversation_store.list_interaction_responses(handle["interaction_id"]) == []
+    assert conversation_store.get_interaction(handle["interaction_id"])["status"] == handle["status"]
+    answered = chat.respond(handle["interaction_id"], actor_id="user:local", expected_generation=handle["generation"],
+                            idempotency_key="web:button", action_token=action["token"])
+    assert answered["interaction"]["status"] == "answered"
+    assert answered["response"]["consumed_command"]["action_id"] == action["action_id"]
+
+
 def test_telegram_projection_converts_negotiated_actions_to_inline_keyboard() -> None:
     projection = _telegram_output_projection(
         {
