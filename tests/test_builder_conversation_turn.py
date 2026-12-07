@@ -31,6 +31,21 @@ def test_authorized_read_is_bounded_and_projection_has_no_credentials():
         turn_view(FRAME, projects=[{"name": "p"}] * 33)
 
 
+def test_process_read_names_only_the_focused_project():
+    current = {"project_ref": "project:p", "name": "Атлас К-208"}
+    other = {"project_ref": "project:q", "name": "Another project"}
+
+    def read(projects):
+        tools = TurnTools(turn_view(FRAME, projects=projects))
+        return tools.execute(READ["name"], {"sections": ["process"]})
+
+    response = read([other, current])
+    assert response["project"]["name"] == current["name"]
+    assert "projects" not in response
+    assert "name" not in read([other])["project"]
+    assert "name" not in read([current, {**current, "name": "A different name"}])["project"]
+
+
 def test_clock_generations_and_unknown_references_cannot_be_promoted():
     classify = lambda view, text: inspect_proposal(text, TurnTools(view))["acts"][0]["disposition"]
     assert classify(turn_view(FRAME), act()) == "confirmation_required"
@@ -97,19 +112,21 @@ def test_publisher_mcp_read_uses_primary_component_and_filtered_frame(monkeypatc
 
     def lookup(app_id):
         assert app_id == "owned"
-        return SimpleNamespace(application_id=app_id, legacy_project_id="owner-source")
+        return SimpleNamespace(application_id=app_id, legacy_project_id="owner-source", display={"title": "Atlas"})
     monkeypatch.setattr(development_tickets, "_publisher_plans",
                         lambda capability: SimpleNamespace(publisher_application=lookup))
     monkeypatch.setattr(compositions, "get", lambda project: {"components": {"owned": [
         {"role": "dependency", "ref": "skill:unrelated"}, {"role": "primary", "ref": "scenario:primary"}]}})
     def frame(kind, identity, locale):
         assert (kind, identity, locale) == ("scenario", "primary", "ru")
-        return FRAME
+        return {**FRAME, "context": {**FRAME["context"], "project_ref": "scenario:primary"}}
     monkeypatch.setattr(workflow, "get_interaction_frame", frame)
     result = applications_plane.handlers()["applications.development.conversation_context"](
         {"application_id": "owned", "locale": "ru"}, dry_run=True)
     assert result["project_id"] == "owner-source" and result["view"]["project"]["generation"] == 3
-    assert result["context_digest"] == TurnTools(result["view"]).digest
+    tools = TurnTools(result["view"])
+    assert result["context_digest"] == tools.digest
+    assert tools.execute(READ["name"], {"sections": ["project"]})["project"]["name"] == "Atlas"
     assert "excluded" not in json.dumps(result)
 
 
