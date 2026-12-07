@@ -132,3 +132,52 @@ def test_failed_message_wake_does_not_prevent_recovery_after_the_permission_comm
     )
     assert result["ok"] and result["recovery"] == {"ok": True}
     assert events == ["decision committed", "continued"]
+
+
+@pytest.mark.parametrize("choice", ["approve", "refuse"])
+def test_restart_applies_a_verified_response_once_if_its_route_was_interrupted(choice, trial_request, monkeypatch):
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    ctx, ticket, action = trial_request
+    principal = owner_ref(ctx)
+    ticket_id = ticket["ticket_id"]
+    # Simulate the stop after the PA store committed, before the event consumer ran.
+    monkeypatch.setattr(pending_actions, "_publish_route_response", lambda *_: None)
+    pending_actions.respond_pending_action(action["id"], choice, ctx=ctx, webspace_id=action["webspace_id"],
+        responder={"actor": principal, "type": "transport", "verified": True}, idempotency_key="owner-reply")
+    tickets = DevelopmentTicketService()
+    assert "publication_permission_decision" not in tickets.get_ticket(ticket_id)["metadata"]
+    recoveries = []
+
+    def recover(**kwargs):
+        recoveries.append(kwargs["permission_decision"]["approval_id"])
+        return {"ok": True}
+
+    monkeypatch.setattr(BuilderAutomationService, "from_context", lambda **_: SimpleNamespace(recover_validated_result=recover))
+    tickets.restore_ticket_pending_actions()
+    tickets.restore_ticket_pending_actions()
+    saved = tickets.get_ticket(ticket_id)
+    assert saved["metadata"]["publication_permission_decision"]["approved"] is (choice == "approve")
+    assert saved["metadata"]["publication_permission_decision"]["actor"] == principal
+    assert [entry["pending_action_id"] for entry in saved["history"] if entry["kind"] == "publication_permission_decided"] == [action["id"]]
+    assert recoveries == (["pending-action:" + action["id"]] if choice == "approve" else [])
+
+
+@pytest.mark.parametrize("mismatch", ["actor", "unverified", "id", "task_id", "package_digest", "webspace_id"])
+def test_restart_ignores_a_response_outside_its_verified_permission_request(mismatch, trial_request, monkeypatch):
+    ctx, ticket, action = trial_request
+    tickets = DevelopmentTicketService()
+    record = deepcopy(action)
+    record.update(status="responded", response={"response_action_id": "approve", "responder": {"actor": owner_ref(ctx), "verified": True}})
+    if mismatch in {"task_id", "package_digest"}:
+        record["domain_ref"][mismatch] = "different"
+    elif mismatch == "actor":
+        record["response"]["responder"]["actor"] = "user:other"
+    elif mismatch == "unverified":
+        record["response"]["responder"]["verified"] = False
+    else:
+        record[mismatch] = "different"
+    monkeypatch.setattr(DevelopmentTicketService, "reconcile_publication_permission_projection",
+                        lambda self, key: {"ticket": ticket, "pending_action": record})
+    tickets.restore_publication_permission_projections()
+    assert "publication_permission_decision" not in tickets.get_ticket(ticket["ticket_id"])["metadata"]

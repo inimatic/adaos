@@ -9226,12 +9226,32 @@ class DevelopmentTicketService:
             )
 
     def restore_publication_permission_projections(self) -> None:
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.trial_permission_actions import active_request, matches_action, require_response_authority
+
         for ticket in self.list_tickets(status="accepted,waiting_for_user", source="builder_publication_gate"):
             if self.publication_permission_request(ticket) is None:
                 continue
             ticket_id = ticket["ticket_id"]
             try:
-                self.reconcile_publication_permission_projection(ticket_id)
+                restored = self.reconcile_publication_permission_projection(ticket_id)
+                action = restored["pending_action"]
+                if action.get("status") != "responded":
+                    continue
+                # The PA and the domain effect have separate commits. Recover the exact
+                # owner's saved response when shutdown happened between those commits.
+                request = active_request(restored["ticket"])
+                response = _mapping(action.get("response"))
+                choice = response.get("response_action_id")
+                if not request or not matches_action(request, action) or choice not in {"approve", "refuse"}:
+                    continue
+                responder = _mapping(response.get("responder"))
+                require_response_authority(get_ctx(), responder)
+                self.handle_publication_permission_response(
+                    ticket_id=ticket_id, response_action_id=choice, pending_action_id=action["id"],
+                    object_type=request["object_type"], object_id=request["object_id"], task_id=request["task_id"],
+                    package_digest=request["package_digest"], responder=responder, response_payload=_mapping(response.get("payload")),
+                )
             except (KeyError, OSError, RuntimeError, ValueError):
                 logging.getLogger(__name__).warning("Trial permission request could not be restored: %s", ticket_id, exc_info=True)
 
