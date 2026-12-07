@@ -1849,6 +1849,140 @@ def test_shared_provider_rebinds_executor_and_rechecks_contract(monkeypatch, pro
         assert not calls
 
 
+@pytest.mark.parametrize("case", ["read", "write", "undeclared", "unshared", "scope_denied", "application_denied",
+                                  "changed", "provider_missing", "package_changed"])
+def test_hosted_shared_trial_uses_its_own_effects_from_first_admission(monkeypatch, tmp_path, case):
+    ctx = _fake_ctx()
+    ctx.paths = SimpleNamespace(state_dir=lambda: tmp_path)
+    executed, scoped, authorized = [], [], []
+    host_release, provider_release, package = "sha256:host", "sha256:provider", "sha256:package"
+    address = ("provider_app", provider_release, package)
+    runtime = SimpleNamespace(release_digest=provider_release,
+        identity=lambda _: {"release_digest": provider_release, "package_digest": "other" if case == "package_changed" else package})
+    workspace = SimpleNamespace(ctx=ctx)
+    provider = SimpleNamespace(ctx=ctx, run_tool=lambda *_, **__: executed.append("provider") or {"ok": True})
+
+    async def exact(_ctx, room, app, digest, kind, skill, classified):
+        assert (room, kind, skill, classified) == ("desktop", "skill", "shared_skill", True)
+        if app == "embedding_app":
+            assert digest == host_release
+            return None
+        assert (app, digest) == address[:2]
+        return None if case == "provider_missing" else runtime
+
+    async def scope(body, _ctx, trial, *, resolved_manager):
+        assert trial is runtime and resolved_manager is provider
+        scoped.append("provider")
+        if case == "scope_denied":
+            raise HTTPException(403, detail="scoped_permission_denied")
+
+    async def admission(**args):
+        assert args["manager"] is provider and args["declared_side_effects"] == "read_only"
+        authorized.append("provider")
+        if case == "application_denied":
+            raise HTTPException(403, detail="application_permission_denied")
+        return args["body"], {"context": {
+            "application_id": "provider_app", "release_digest": provider_release, "webspace_id": "desktop",
+            "runtime_root_ref": "trial:provider", "package_digest": "replaced" if case == "changed" else package,
+        }}
+
+    def contract(manager, **_kwargs):
+        if manager is workspace:
+            return {"side_effects": "local_write"}
+        return {"side_effects": {"write": "external_write", "undeclared": ""}.get(case, "read_only")}
+
+    async def ready(*_args):
+        return provider
+
+    async def manager(_ctx):
+        return workspace
+
+    async def gate(**args):
+        assert args["forced_side_effect_class"] == "read_only"
+        return {"risk_class": "none", "approval_required": False}
+
+    monkeypatch.setattr(tool_bridge_module, "_webspace_uses_dev_runtime", lambda *_args: False)
+    monkeypatch.setattr(tool_bridge_module, "_skill_manager_for_context", manager)
+    monkeypatch.setattr(tool_bridge_module, "_shared_skill_trial_address", lambda *_: address)
+    monkeypatch.setattr(tool_bridge_module, "_selected_trial_exact_singleflight", exact)
+    monkeypatch.setattr(tool_bridge_module, "_ready_trial_manager_singleflight", ready)
+    monkeypatch.setattr(tool_bridge_module, "_declared_skill_webui_owner",
+                        lambda *_, **__: "node" if case == "unshared" else "shared")
+    monkeypatch.setattr(tool_bridge_module, "_authorize_scoped_tool_call", scope)
+    monkeypatch.setattr(tool_bridge_module, "_authorize_application_tool_call", admission)
+    monkeypatch.setattr(tool_bridge_module, "_declared_tool_contract", contract)
+    monkeypatch.setattr(tool_bridge_module, "_runtime_contract_diagnostics", lambda *_, **__: {})
+    monkeypatch.setattr(tool_bridge_module, "_enforce_runtime_action_gate", gate)
+    monkeypatch.setattr(tool_bridge_module, "is_accepting_new_work", lambda: True)
+    body = tool_bridge_module.ToolCall(tool="shared_skill:get_status", intent="read",
+        arguments={"webspace_id": "desktop"}, context={"webspace_id": "desktop", "scenario_id": "host",
+        "application_id": "embedding_app", "application_release_digest": host_release})
+    response = Response()
+    call = tool_bridge_module._call_tool_with_identity(body, SimpleNamespace(headers={}, state=SimpleNamespace()), response, ctx)
+    if case == "read":
+        assert asyncio.run(call)["ok"]
+        assert executed == scoped == authorized == ["provider"]
+        assert response.headers["X-AdaOS-Package-Digest"] == package
+    else:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(call)
+        if case in {"write", "undeclared"}:
+            assert error.value.detail["error"] == "tool_intent_mismatch"
+        elif case in {"scope_denied", "application_denied"}:
+            assert error.value.status_code == 403
+        else:
+            assert error.value.detail["error"] == "trial_runtime_unavailable"
+        assert not executed
+
+
+@pytest.mark.parametrize("case", ["selected", "compat_host", "owned", "node_skill", "other_room",
+                                  "stale_host", "unknown_host", "replaced_host", "ambiguous", "stable_provider"])
+def test_shared_provider_discovery_preserves_host_membership_and_room(monkeypatch, tmp_path, case):
+    from adaos.services.applications import access_management, runtime
+    from adaos.services.applications.access import ApplicationAccessError
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    def host_selection(room, app):
+        assert (room, app) == ("desktop", "host")
+        if case in {"compat_host", "unknown_host"}:
+            raise FileNotFoundError(app)
+        return SimpleNamespace(release_digest="current" if case == "stale_host" else "host-release")
+
+    def installation(_app):
+        if case == "unknown_host":
+            raise FileNotFoundError(_app)
+        return SimpleNamespace(status="active", installed_release_digest="host-release")
+
+    def resolve(*, skill_name, webspace_id):
+        assert skill_name == "shared_skill" and webspace_id == "desktop"
+        assert case not in {"owned", "node_skill", "unknown_host"}, "do not resolve an alternate provider"
+        if case == "ambiguous":
+            raise ApplicationAccessError("ambiguous Application")
+        provider_id = "host" if case == "replaced_host" else "provider"
+        picked = {"application_id": provider_id, "release_digest": "release",
+                  "runtime_root_ref": "workspace" if case == "stable_provider" else "trial:candidate",
+                  "webspace_id": "other" if case == "other_room" else "desktop"}
+        component = SimpleNamespace(kind="skill", artifact_id=skill_name, digest="package")
+        release = SimpleNamespace(project_release=SimpleNamespace(components=[component]))
+        return {"runtime_selection": picked, "application_id": provider_id, "release_digest": "release", "release": release}
+
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    store = SimpleNamespace(get_runtime_selection=host_selection, get_installation=installation,
+                            release_component_keys=lambda *_: [("skill", "shared_skill")] if case == "owned" else [])
+    monkeypatch.setattr(runtime, "get_application_service", lambda _: None)
+    monkeypatch.setattr(access_management, "ApplicationAccessManagementService",
+                        lambda _: SimpleNamespace(store=store, resolve_runtime_context=resolve))
+    monkeypatch.setattr(tool_bridge_module, "_declared_skill_webui_owner",
+                        lambda *_, **__: "node" if case == "node_skill" else "shared")
+    args = ctx, object(), "desktop", "host", "host-release", "shared_skill"
+    if case in {"ambiguous", "stale_host", "other_room", "replaced_host"}:
+        with pytest.raises(TrialRuntimeUnavailable):
+            tool_bridge_module._shared_skill_trial_address(*args)
+    else:
+        expected = ("provider", "release", "package") if case in {"selected", "compat_host"} else None
+        assert tool_bridge_module._shared_skill_trial_address(*args) == expected
+
+
 def test_exact_stable_application_authority_does_not_inherit_selected_trial_unavailability(
     monkeypatch,
 ) -> None:
