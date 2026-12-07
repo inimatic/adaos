@@ -129,7 +129,7 @@ class DesktopAccessService:
 
     def allowed(self, principal: DesktopPrincipal, desktop_id: str | None, *, administer: bool = False,
                 capability: str | None = None) -> bool:
-        with self.access.batch():
+        with self.access.read_batch():
             subjects = self._subjects(principal)
             if self.access.owner in subjects:
                 return True
@@ -162,11 +162,12 @@ class DesktopAccessService:
                                      "desktop_system_access_denied" if administer else "desktop_access_denied")
 
     def permissions(self, principal: DesktopPrincipal, desktop_id: str) -> dict[str, bool]:
-        return {name: self.allowed(principal, desktop_id, capability=name) for name in DESKTOP_PERMISSIONS}
+        with self.access.read_batch():
+            return {name: self.allowed(principal, desktop_id, capability=name) for name in DESKTOP_PERMISSIONS}
 
     def session_identity(self, principal: DesktopPrincipal) -> dict[str, Any]:
         """Project the live session's identity; invitation captions grant no role."""
-        with self.access.batch():
+        with self.access.read_batch():
             subjects = self._subjects(principal)
             user = next((subject for subject in subjects if subject.kind == 'user'), None)
             roles = {record.get('role') for record in self._records(subjects, None)}
@@ -215,16 +216,17 @@ class DesktopAccessService:
         self.require_attachment(principal, desktop_id)
 
     def filter_catalog(self, principal: DesktopPrincipal, items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        result = []
-        subjects = self._subjects(principal)
-        personalization_scope = next((subject.ref() for subject in subjects if subject.kind == 'user'), principal.actor.ref())
-        for item in items:
-            target = str(item.get("id") or item.get("webspace_id") or "")
-            if self.allowed(principal, target):
-                result.append({**item, "can_administer": self.allowed(principal, target, administer=True),
-                               "permissions": self.permissions(principal, target),
-                               "personalization_scope": personalization_scope})
-        return result
+        with self.access.read_batch():
+            result = []
+            subjects = self._subjects(principal)
+            personalization_scope = next((subject.ref() for subject in subjects if subject.kind == 'user'), principal.actor.ref())
+            for item in items:
+                target = str(item.get("id") or item.get("webspace_id") or "")
+                if self.allowed(principal, target):
+                    result.append({**item, "can_administer": self.allowed(principal, target, administer=True),
+                                   "permissions": self.permissions(principal, target),
+                                   "personalization_scope": personalization_scope})
+            return result
 
     def set_allowed_desktops(self, actor: DesktopPrincipal, subject: SubjectRef,
                              desktops: list[str] | None) -> dict[str, Any]:
@@ -282,7 +284,7 @@ class DesktopAccessService:
         if not separator or not session_id or len(secret) != 43:
             raise CallerAccessDenied("desktop_credential_invalid")
         principal = DesktopPrincipal(SubjectRef("session", session_id), session_id)
-        with self.access.batch():
+        with self.access.read_batch():
             self._subjects(principal)
             credential = (self.access.store.get_session(session_id) or {}).get("desktop_credential") or {}
             try:
@@ -298,7 +300,8 @@ class DesktopAccessService:
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,
                                *, administer: bool = False, close_busy=None) -> None:
     """Expire idle attachments as well as checking access on every data frame."""
-    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_revocation_control
+    from adaos.services.personalization_access import PersonalizationAccessError
 
     while True:
         await asyncio.sleep(1)
@@ -309,8 +312,8 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 else:
                     DesktopAccessService().require_attachment(principal, desktop_id)
 
-            await asyncio.wait_for(run_runtime_browser_control(check), timeout=2.0)
-        except (BrowserControlBusy, asyncio.TimeoutError):
+            await asyncio.wait_for(run_runtime_revocation_control(check), timeout=2.0)
+        except (BrowserControlBusy, asyncio.TimeoutError, PersonalizationAccessError):
             # Do not keep a potentially revoked attachment alive indefinitely
             # behind a busy policy store, or misreport overload as a denial.
             await (close_busy or close)()
@@ -403,11 +406,11 @@ def require_desktop_command(kind: str, payload: Mapping[str, Any], desktop_id: s
     if not isinstance(kind, str) or not isinstance(payload, Mapping):
         raise CallerAccessDenied("invalid_desktop_command")
     # Resolve the same authority once for this command and verify its aliases
-    # against one locked snapshot. Multiple commands/frames still reacquire
+    # against one committed snapshot. Multiple commands/frames still observe
     # current facts independently; there is no reusable access decision.
     service = DesktopAccessService()
     attachment_targets: list[str] = []
-    with service.access.batch():
+    with service.access.read_batch():
         _require_desktop_command(service, kind, payload, desktop_id, principal, attachment_targets)
     # Workspace lookup has its own storage/lock hierarchy. Do not hold the
     # access-facts transaction over it. Recheck the actual attachment after

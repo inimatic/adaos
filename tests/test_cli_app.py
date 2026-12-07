@@ -176,7 +176,8 @@ def test_api_commands_from_repo_venv_preserve_selected_runtime(monkeypatch, tmp_
     assert cli_app._should_preserve_repo_runtime_for_api_command(["api", "serve"])
     assert not cli_app._should_reexec_active_slot_venv(["api", "restart"])
     assert not cli_app._should_reexec_active_slot_venv(["api", "serve"])
-    assert cli_app._should_reexec_active_slot_venv(["api", "stop"])
+    assert not cli_app._should_reexec_active_slot_venv(["api", "stop"])
+    assert not cli_app._should_reexec_active_slot_venv(["dev", "serve"])
 
 
 def test_windows_wrapper_reexec_does_not_block_active_slot_reexec(monkeypatch, tmp_path: Path) -> None:

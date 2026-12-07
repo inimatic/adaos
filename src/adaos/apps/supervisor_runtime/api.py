@@ -149,9 +149,28 @@ class SupervisorApiAdapter:
 
     async def supervisor_runtime_restart(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = payload if isinstance(payload, dict) else {}
-        status = await self._manager().restart_runtime(
-            reason=str(body.get("reason") or "supervisor.restart")
-        )
+        try:
+            status = await self._manager().restart_runtime(
+                reason=str(body.get("reason") or "supervisor.restart")
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True, "runtime": status}
+
+    async def supervisor_node_start(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            status = await self._manager().start_node(reason=str(body.get("reason") or "supervisor.node.start"))
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True, "runtime": status}
+
+    async def supervisor_node_stop(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            status = await self._manager().stop_node(reason=str(body.get("reason") or "supervisor.node.stop"))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         return {"ok": True, "runtime": status}
 
     async def supervisor_runtime_candidate_start(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -249,6 +268,8 @@ class SupervisorApiAdapter:
                 "supervisor_sidecar_status",
                 "supervisor_service_restart",
                 "supervisor_runtime_restart",
+                "supervisor_node_start",
+                "supervisor_node_stop",
                 "supervisor_runtime_candidate_start",
                 "supervisor_runtime_candidate_stop",
                 "supervisor_sidecar_restart",

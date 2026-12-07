@@ -20,6 +20,8 @@ def current_env_type(settings: Any | None = None) -> str:
 
 
 def core_update_reactions_disabled_reason(settings: Any | None = None) -> str | None:
+    if str(os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") or "").strip() == "checkout":
+        return "supervised_checkout_core_update_disabled"
     if _api_serve_core_update_disabled():
         return "dev_api_serve_core_update_sync_disabled"
     if current_env_type(settings) != "dev":

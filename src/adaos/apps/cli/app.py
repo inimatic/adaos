@@ -130,20 +130,13 @@ def _should_reexec_repo_venv() -> bool:
 def _should_preserve_repo_runtime_for_api_command(
     argv: list[str] | tuple[str, ...] | None = None,
 ) -> bool:
-    """Keep an explicitly selected source checkout bound for development API commands.
-
-    Production entry points still bind to the active core slot.  The exception
-    is deliberately narrow: ``api serve`` and ``api restart`` invoked by the
-    checkout's own virtual environment must keep using that development
-    runtime, not silently swap it for a potentially older active slot.
-    """
+    """Node controls use the selected CLI, never a historical slot's CLI."""
 
     if os.getenv("ADAOS_CLI_SLOT_BOUND") == "1":
         return False
-    if _cli_command_tokens(argv)[:2] not in (["api", "serve"], ["api", "restart"]):
-        return False
-    repo_python = _repo_venv_python()
-    return bool(repo_python and _same_executable_path(repo_python, sys.executable))
+    return _cli_command_tokens(argv)[:2] in (
+        ["dev", "serve"], ["api", "serve"], ["api", "restart"], ["api", "stop"],
+    )
 
 
 def _should_reexec_active_slot_venv(
@@ -210,6 +203,8 @@ def _maybe_reexec_active_slot_venv():
 
 def _apply_active_slot_manifest_environment_if_current() -> bool:
     if os.getenv("ADAOS_DISABLE_ACTIVE_SLOT_ENV_APPLY") == "1":
+        return False
+    if _should_preserve_repo_runtime_for_api_command():
         return False
     preferred, extra_env, repo_dir = _active_slot_manifest_payload()
     if not preferred or not _same_executable_path(preferred, sys.executable):

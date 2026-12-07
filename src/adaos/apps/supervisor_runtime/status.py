@@ -554,6 +554,11 @@ class SupervisorStatusService:
         if manager._verified_adopted_runtime_matches_active_slot(current_slot=current_slot):
             managed_matches_active_slot = True
             managed_slot_match_basis = "runtime_api_identity"
+        managed_matches_source = managed_matches_active_slot
+        if manager.uses_checkout:
+            managed_matches_active_slot = None
+            managed_slot_match_basis = "checkout_profile"
+            managed_matches_source = manager._managed_runtime_api_identity_verified
         warm_switch = manager._warm_switch_state(
             current_slot=current_slot,
             update_status=update_status,
@@ -615,6 +620,8 @@ class SupervisorStatusService:
             "ok": True,
             "supervisor_pid": os.getpid(),
             "supervisor_url": operations.supervisor_base_url(),
+            "source_profile": manager.source_profile(),
+            "managed_matches_source": managed_matches_source,
             "sidecar": manager._sidecar_status_payload(),
             "runtime_url": active_runtime_url,
             "runtime_host": manager.runtime_host,

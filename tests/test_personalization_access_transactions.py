@@ -1,5 +1,7 @@
 import json
 import multiprocessing
+import os
+import threading
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
@@ -158,9 +160,73 @@ def test_nested_policy_reads_reuse_the_held_filesystem_lock(tmp_path, monkeypatc
         facade = PersonalizationAccessStore(path)
         assert facade.get_grant("read")["status"] == "active"
     assert len(acquisitions) == 1
-    # A later top-level transaction must acquire the path lock again.
+    # A later committed read observes the file generation, not the writer lock.
     assert store.get_grant("read")["status"] == "active"
+    assert len(acquisitions) == 1
+    store.update_grant("read", {"status": "revoked"})
     assert len(acquisitions) == 2
+
+
+def test_realtime_read_does_not_wait_for_staged_access_writer(tmp_path):
+    path = tmp_path / "access.json"
+    writer = PersonalizationAccessStore(path)
+    _grant(writer)
+    reader = PersonalizationAccessStore(path)
+    staged, commit = threading.Event(), threading.Event()
+
+    def revoke():
+        with writer.batch():
+            writer.update_grant("read", {"status": "revoked"})
+            assert writer.get_grant("read")["status"] == "revoked"
+            staged.set()
+            assert commit.wait(5)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(revoke)
+        assert staged.wait(2)
+        try:
+            with reader.read_batch():
+                assert reader.get_grant("read")["status"] == "active"
+                # Another facade joins exactly this committed observation.
+                assert PersonalizationAccessStore(path).get_grant("read")["status"] == "active"
+                commit.set()
+                pending.result(timeout=2)
+                assert reader.get_grant("read")["status"] == "active"
+            assert reader.get_grant("read")["status"] == "revoked"
+        finally:
+            commit.set()
+
+
+def test_access_snapshot_is_not_mutable_or_reusable_after_commit(tmp_path):
+    path = tmp_path / "access.json"
+    store = PersonalizationAccessStore(path)
+    _grant(store)
+    with store.read_batch():
+        record = store.get_grant("read")
+        record["status"] = "revoked"
+        assert store.get_grant("read")["status"] == "active"
+        with pytest.raises(PersonalizationAccessError, match="cannot mutate"):
+            PersonalizationAccessStore(path).update_grant("read", {"status": "revoked"})
+    store.update_grant("read", {"status": "revoked"})
+    assert store.get_grant("read")["status"] == "revoked"
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(PersonalizationAccessError):
+        store.get_grant("read")
+
+
+def test_atomic_replace_invalidates_same_size_same_mtime_snapshot(tmp_path):
+    path = tmp_path / "access.json"
+    store = PersonalizationAccessStore(path)
+    _grant(store)
+    assert store.get_grant("read")["status"] == "active"
+    original = path.stat()
+    payload = path.read_bytes()
+    replacement = tmp_path / "next.json"
+    replacement.write_bytes(payload.replace(b'"status":"active"', b'"status":"denied"'))
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(path)
+    assert path.stat().st_size == original.st_size
+    assert store.get_grant("read")["status"] == "denied"
 
 
 def test_nested_factory_failure_rolls_back_the_outer_transaction(tmp_path):

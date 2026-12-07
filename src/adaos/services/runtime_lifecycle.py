@@ -26,6 +26,12 @@ def admit_runtime_work(owner: str, operation_id: str):
     with _IDLE:
         admitted = _STATE.node_state == "ready" and key not in _ACTIVE
         if admitted:
+            from adaos.services.runtime_pressure import DEFERRABLE_OWNERS, GATE
+            if owner in DEFERRABLE_OWNERS:
+                admitted = GATE.admit(active_deferrable=sum(
+                    active_owner in DEFERRABLE_OWNERS for active_owner, _ in _ACTIVE
+                ))
+        if admitted:
             _ACTIVE[key] = time.time()
     try:
         yield admitted
@@ -62,6 +68,7 @@ def request_drain(*, reason: str) -> RuntimeLifecycleState:
 
 
 def runtime_lifecycle_snapshot() -> dict[str, object]:
+    from adaos.services.runtime_pressure import GATE
     with _LOCK:
         return {
             "node_state": _STATE.node_state,
@@ -69,6 +76,7 @@ def runtime_lifecycle_snapshot() -> dict[str, object]:
             "changed_at": _STATE.changed_at,
             "draining": _STATE.node_state == "draining",
             "accepting_new_work": _STATE.node_state == "ready",
+            "resource_admission": GATE.snapshot(),
             "active_work": [{"owner": owner, "operation_id": operation_id, "started_at": started_at}
                             for (owner, operation_id), started_at in sorted(_ACTIVE.items())],
         }

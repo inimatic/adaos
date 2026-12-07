@@ -1490,25 +1490,6 @@ def _host_matches_listener(host: str, other: str | None) -> bool:
     return False
 
 
-def _cmdline_option_value(cmdline: list[str], option: str) -> str | None:
-    opt = str(option or "").strip().lower()
-    if not opt:
-        return None
-    for idx, part in enumerate(cmdline):
-        item = str(part or "").strip()
-        lower = item.lower()
-        if lower == opt:
-            if idx + 1 < len(cmdline):
-                value = str(cmdline[idx + 1] or "").strip()
-                return value or None
-            return None
-        prefix = f"{opt}="
-        if lower.startswith(prefix):
-            value = item[len(prefix) :].strip()
-            return value or None
-    return None
-
-
 def _process_looks_like_adaos_realtime(proc: Any) -> bool:
     try:
         cmdline = [str(part).lower() for part in proc.cmdline()]
@@ -1520,24 +1501,6 @@ def _process_looks_like_adaos_realtime(proc: Any) -> bool:
     if "adaosd" in joined and "realtime-sidecar" in joined:
         return True
     return "adaos" in joined and "realtime" in joined and "serve" in joined
-
-
-def _process_matches_realtime_bind(proc: Any, host: str, port: int) -> bool:
-    try:
-        cmdline = [str(part) for part in proc.cmdline()]
-    except Exception:
-        return False
-    if not _process_looks_like_adaos_realtime(proc):
-        return False
-    raw_port = _cmdline_option_value(cmdline, "--port")
-    try:
-        cmd_port = int(str(raw_port or "").strip() or "7422")
-    except Exception:
-        return False
-    if cmd_port != int(port):
-        return False
-    cmd_host = _cmdline_option_value(cmdline, "--host") or "127.0.0.1"
-    return _host_matches_listener(host, cmd_host)
 
 
 def _y_py_loaded() -> bool:
@@ -1718,31 +1681,6 @@ def _terminate_process_tree(pid: int) -> bool:
     except psutil.Error:
         pass
     return True
-
-
-def _replace_existing_realtime_listener(host: str, port: int) -> bool:
-    try:
-        import psutil
-    except Exception:
-        return False
-    pid = _find_realtime_listener_pid(host, port)
-    if not pid or pid == os.getpid():
-        return False
-    try:
-        proc = psutil.Process(pid)
-    except psutil.Error:
-        return False
-    if not _process_matches_realtime_bind(proc, host, port):
-        return False
-    if not _terminate_process_tree(pid):
-        return False
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
-        owner_pid = _find_realtime_listener_pid(host, port)
-        if not owner_pid or owner_pid == os.getpid():
-            return True
-        time.sleep(0.1)
-    return False
 
 
 def _realtime_ws_heartbeat_s() -> float | None:
@@ -2244,11 +2182,8 @@ async def start_realtime_sidecar_subprocess(
         return None
     host = realtime_sidecar_host()
     port = realtime_sidecar_port()
-    if await _is_port_open(host, port):
-        try:
-            await asyncio.to_thread(_replace_existing_realtime_listener, host, port)
-        except Exception:
-            pass
+    # Only the supervisor's explicit, identity-checked restart may retire a
+    # running sidecar. Starting a new child never takes over an occupied port.
     if await _is_port_open(host, port):
         return None
     env = merged_runtime_dotenv_env(os.environ.copy())
@@ -2547,21 +2482,12 @@ async def restart_realtime_sidecar_subprocess(
             "after": before,
         }
     if (proc is None or proc.poll() is not None) and before.get("listener_running"):
-        # A surviving sidecar has no Popen handle after an API-only restart.
-        # Stop it through its control protocol, without killing an unknown PID.
-        stopped = await _request_realtime_sidecar_graceful_shutdown()
-        deadline = time.monotonic() + 5.0
-        while stopped and await _is_port_open(realtime_sidecar_host(), realtime_sidecar_port()):
-            if time.monotonic() >= deadline:
-                stopped = False
-                break
-            await asyncio.sleep(0.1)
-        if not stopped:
-            return proc, {
-                "ok": False, "accepted": False, "enabled": True,
-                "reason": "existing_sidecar_shutdown_failed",
-                "before": before, "after": realtime_sidecar_listener_snapshot(proc, role=role),
-            }
+        # Recover and prove ownership in the Supervisor first. A listener on
+        # a configured port is not permission to stop another process.
+        return proc, {
+            "ok": False, "accepted": False, "enabled": True,
+            "reason": "existing_sidecar_not_owned", "before": before, "after": before,
+        }
     else:
         await stop_realtime_sidecar_subprocess(proc)
     new_proc = await start_realtime_sidecar_subprocess(role=role, repo_root=repo_root)

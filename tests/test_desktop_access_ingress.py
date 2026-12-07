@@ -92,7 +92,7 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     async def busy(*args, **kwargs):
         raise runtime_executor.BrowserControlBusy("browser_control_busy")
 
-    monkeypatch.setattr(runtime_executor, "run_runtime_browser_control", busy)
+    monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", busy)
     closed = []
 
     async def denied():
@@ -189,14 +189,14 @@ def test_one_command_checks_aliases_in_one_fresh_access_transaction(authority, m
     visitor = DesktopPrincipal(SubjectRef('user', 'batched-visitor'))
     grant = authority.share(owner, 'b', visitor.actor)
     store = authority.access.store
-    original_load = store._load
+    original_load = store._committed_facts
     loads = []
 
     def load():
         loads.append(True)
         return original_load()
 
-    monkeypatch.setattr(store, '_load', load)
+    monkeypatch.setattr(store, '_committed_facts', load)
     payload = {'webspace_id': 'b', 'workspace_id': 'b', '_meta': {'webspace_id': 'b'}}
     require_desktop_command('desktop.navigation.set', payload, 'b', visitor)
     assert len(loads) == 1

@@ -107,7 +107,6 @@ from adaos.services.skill.runtime import SkillDirectoryNotFoundError, find_skill
 from adaos.services.realtime_sidecar import (
     realtime_sidecar_enablement_policy,
     realtime_sidecar_listener_snapshot,
-    restart_realtime_sidecar_subprocess,
 )
 from adaos.services.root_mcp.logs import list_local_logs, normalize_log_category
 from adaos.services.ui_runtime_diagnostics import ingest_ui_runtime_diagnostics
@@ -4420,10 +4419,10 @@ async def node_status(
     if profile == "probe" or (request is not None and getattr(request.state, "adaos_desktop_principal", None) is not None):
         # Desktop bootstrap needs identity/reachability, not the node-wide
         # diagnostic inventory or another participant's active attachments.
-        from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+        from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_system_control
 
         try:
-            payload = await run_runtime_browser_control(current_node_probe_status_payload)
+            payload = await run_runtime_system_control(current_node_probe_status_payload)
         except BrowserControlBusy as exc:
             raise HTTPException(status_code=503, detail="browser_control_busy",
                                 headers={"Retry-After": "1"}) from exc
@@ -5252,7 +5251,7 @@ async def sidecar_status(request: Request) -> dict[str, Any]:
         conf = await anyio.to_thread.run_sync(load_config)
         runtime = sidecar_runtime_snapshot(role=conf.role)
         process = realtime_sidecar_listener_snapshot(
-            getattr(request.app.state, "realtime_sidecar_proc", None),
+            None,
             role=conf.role,
         )
         payload = {
@@ -5282,62 +5281,17 @@ async def sidecar_status(request: Request) -> dict[str, Any]:
 
 @router.post("/sidecar/restart", dependencies=[Depends(require_token)])
 async def sidecar_restart(request: Request, payload: SidecarRestartRequest) -> dict[str, Any]:
-    if _supervisor_enabled():
-        return await _proxy_supervisor_json(
-            method="POST",
-            path="/api/supervisor/sidecar/restart",
-            payload={
-                "reconnect_hub_root": bool(payload.reconnect_hub_root),
-                "allow_active_channel_disruption": bool(payload.allow_active_channel_disruption),
-            },
-            timeout=10.0,
-        )
-    conf = await anyio.to_thread.run_sync(load_config)
-    if str(conf.role or "").strip().lower() == "hub" and not payload.allow_active_channel_disruption:
-        reliability_before = await _current_reliability_payload_async()
-        runtime_before = (
-            reliability_before.get("runtime")
-            if isinstance(reliability_before.get("runtime"), dict)
-            else {}
-        )
-        sidecar_before = (
-            runtime_before.get("sidecar_runtime")
-            if isinstance(runtime_before.get("sidecar_runtime"), dict)
-            else {}
-        )
-        remote_state = str(sidecar_before.get("remote_session_state") or "").strip().lower()
-        sidecar_status = str(sidecar_before.get("status") or "").strip().lower()
-        if bool(
-            sidecar_before.get("active_session")
-            or sidecar_before.get("transport_ready")
-            or remote_state == "ready"
-            or sidecar_status == "ready"
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "active_sidecar_channel",
-                    "message": "sidecar restart would disrupt active NATS and browser proxy sessions",
-                    "required_override": "allow_active_channel_disruption=true",
-                },
-            )
-    proc = getattr(request.app.state, "realtime_sidecar_proc", None)
-    new_proc, restart_result = await restart_realtime_sidecar_subprocess(proc=proc, role=conf.role)
-    request.app.state.realtime_sidecar_proc = new_proc
-    reconnect_result: dict[str, Any] | None = None
-    if (restart_result.get("ok") and restart_result.get("accepted")
-            and bool(payload.reconnect_hub_root) and str(conf.role or "").strip().lower() == "hub"):
-        reconnect_result = await request_hub_root_reconnect()
-    reliability = await _current_reliability_payload_async()
-    runtime = reliability.get("runtime") if isinstance(reliability.get("runtime"), dict) else {}
-    return {
-        "ok": bool(restart_result.get("ok")),
-        "accepted": bool(restart_result.get("accepted")),
-        "restart": restart_result,
-        "reconnect": reconnect_result,
-        "runtime": runtime.get("sidecar_runtime") if isinstance(runtime.get("sidecar_runtime"), dict) else {},
-        "process": realtime_sidecar_listener_snapshot(new_proc, role=conf.role),
-    }
+    if not _supervisor_enabled():
+        raise HTTPException(status_code=503, detail="sidecar_supervisor_required")
+    return await _proxy_supervisor_json(
+        method="POST",
+        path="/api/supervisor/sidecar/restart",
+        payload={
+            "reconnect_hub_root": bool(payload.reconnect_hub_root),
+            "allow_active_channel_disruption": bool(payload.allow_active_channel_disruption),
+        },
+        timeout=10.0,
+    )
 
 
 @router.post("/role", response_model=RoleChangeResponse, dependencies=[Depends(require_token)])

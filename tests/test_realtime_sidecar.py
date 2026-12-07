@@ -754,10 +754,9 @@ def test_unmanaged_readiness_grace_requires_a_prior_success_and_is_not_extended_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shutdown_accepted", [True, False])
-async def test_restart_surviving_sidecar_requires_confirmed_shutdown(monkeypatch, shutdown_accepted):
+async def test_restart_surviving_sidecar_requires_proven_ownership(monkeypatch):
     replacement = SimpleNamespace(poll=lambda: None)
-    shutdown = AsyncMock(return_value=shutdown_accepted)
+    shutdown = AsyncMock()
     start = AsyncMock(return_value=replacement)
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_enabled", lambda **kwargs: True)
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_listener_snapshot",
@@ -768,17 +767,11 @@ async def test_restart_surviving_sidecar_requires_confirmed_shutdown(monkeypatch
 
     process, result = await realtime_sidecar_mod.restart_realtime_sidecar_subprocess(proc=None, role="hub")
 
-    shutdown.assert_awaited_once()
-    assert result["ok"] is shutdown_accepted
-    assert result["accepted"] is shutdown_accepted
-    if shutdown_accepted:
-        start.assert_awaited_once()
-        assert process is replacement
-        assert result["reason"] == "restarted"
-    else:
-        start.assert_not_awaited()
-        assert process is None
-        assert result["reason"] == "existing_sidecar_shutdown_failed"
+    shutdown.assert_not_awaited()
+    start.assert_not_awaited()
+    assert process is None
+    assert result["ok"] is False and result["accepted"] is False
+    assert result["reason"] == "existing_sidecar_not_owned"
 
 
 @pytest.mark.asyncio
@@ -3191,50 +3184,14 @@ async def test_realtime_sidecar_subprocess_starts_for_direct_tcp_node_url(
 
 
 @pytest.mark.asyncio
-async def test_realtime_sidecar_subprocess_replaces_stale_listener(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    popen_env: dict[str, str] = {}
-    replace_calls: list[tuple[str, int]] = []
-
-    class _FakeProc:
-        def poll(self):
-            return None
-
-        def terminate(self) -> None:
-            return None
-
-    async def _fake_is_port_open(_host: str, _port: int) -> bool:
-        return not replace_calls
-
-    async def _fake_wait_bound(*, host: str, port: int, timeout_s: float = 10.0) -> bool:
-        return True
-
-    def _fake_popen(*args, **kwargs):
-        nonlocal popen_env
-        popen_env = dict(kwargs["env"])
-        return _FakeProc()
-
-    def _fake_replace_existing_realtime_listener(host: str, port: int) -> bool:
-        replace_calls.append((host, port))
-        return True
-
+async def test_realtime_sidecar_subprocess_refuses_occupied_listener(monkeypatch, tmp_path):
     monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
     monkeypatch.setenv("ADAOS_REALTIME_LOG", str(tmp_path / "sidecar.log"))
-    monkeypatch.setattr(realtime_sidecar_mod, "_is_port_open", _fake_is_port_open)
-    monkeypatch.setattr(
-        realtime_sidecar_mod,
-        "_replace_existing_realtime_listener",
-        _fake_replace_existing_realtime_listener,
-    )
-    monkeypatch.setattr(realtime_sidecar_mod, "wait_realtime_sidecar_bound", _fake_wait_bound)
-    monkeypatch.setattr(realtime_sidecar_mod.subprocess, "Popen", _fake_popen)
-
-    proc = await realtime_sidecar_mod.start_realtime_sidecar_subprocess(role="hub")
-
-    assert proc is not None
-    assert replace_calls == [("127.0.0.1", 7422)]
-    assert popen_env["ADAOS_REALTIME_WIN_LOOP"] == "proactor"
+    monkeypatch.setattr(realtime_sidecar_mod, "_is_port_open", AsyncMock(return_value=True))
+    def unexpected(*args, **kwargs):
+        pytest.fail("an occupied listener must not trigger another process")
+    monkeypatch.setattr(realtime_sidecar_mod.subprocess, "Popen", unexpected)
+    assert await realtime_sidecar_mod.start_realtime_sidecar_subprocess(role="hub") is None
 
 
 def test_realtime_sidecar_never_injects_nats_keepalive_into_byte_stream(

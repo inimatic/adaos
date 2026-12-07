@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from fastapi import HTTPException
+from typer.testing import CliRunner
+
+from adaos.apps import supervisor
+from adaos.apps.cli import supervised_node
+from adaos.apps.cli.commands import api as api_cmd, dev as dev_cmd
+from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+from adaos.services import core_update_policy
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    python = tmp_path / "selected-python"
+    python.touch()
+    return CheckoutRuntimeSource(root, python)
+
+
+def test_checkout_launch_does_not_consult_historical_slots(monkeypatch, checkout, tmp_path):
+    def unexpected(*args, **kwargs):
+        pytest.fail("checkout must not read an A/B slot")
+    for name in ("active_slot", "active_slot_manifest", "core_slot_status", "read_slot_manifest"):
+        monkeypatch.setattr(supervisor, name, unexpected)
+    monkeypatch.setenv("ADAOS_ACTIVE_CORE_SLOT", "B")
+    monkeypatch.setenv("ADAOS_SLOT_REPO_ROOT", "obsolete")
+    monkeypatch.setenv("ADAOS_GIT_COMMIT", "obsolete")
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    argv, command, env, cwd, instance, role = manager._runtime_launch_spec(profile_mode="normal")
+    assert argv == [str(checkout.python), "-m", "adaos.apps.checkout_runner",
+                    "--host", "127.0.0.1", "--port", "8877"]
+    assert command is None and cwd == str(checkout.repo_root)
+    assert env["PYTHONPATH"] == str(checkout.repo_root / "src")
+    assert env["ADAOS_RUNTIME_INSTANCE_ID"] == instance
+    assert env["ADAOS_SUPERVISOR_ENABLED"] == "1" and role == "active"
+    assert env["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] == "1"
+    assert env["ADAOS_SUPERVISOR_SOURCE_MODE"] == "checkout"
+    assert env["ADAOS_SKIP_PENDING_CORE_UPDATE"] == "1"
+    assert all(key not in env for key in ("ADAOS_ACTIVE_CORE_SLOT", "ADAOS_SLOT_REPO_ROOT", "ADAOS_GIT_COMMIT"))
+    assert manager.active_runtime_slot() is None
+    assert manager.source_profile()["checkout"] == checkout.identity()
+    monkeypatch.setenv("ADAOS_SUPERVISOR_SOURCE_MODE", "checkout")
+    monkeypatch.setenv("ADAOS_DEV_ALLOW_CORE_UPDATE", "1")
+    assert core_update_policy.core_update_reactions_disabled_reason() == "supervised_checkout_core_update_disabled"
+    with pytest.raises(HTTPException) as error:
+        manager._require_slot_profile()
+    assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_core_restarts_and_full_node_stop_share_lifecycle(monkeypatch, checkout):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    receipt = {**checkout.identity(), "commit": "test-commit", "version": "test"}
+    prepare = AsyncMock(return_value=receipt)
+    monkeypatch.setattr(manager, "_prepare_checkout_source", prepare)
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *a: False)
+    monkeypatch.setattr(manager, "_transition_continuity_guard_decision", lambda **kw: None)
+    monkeypatch.setattr(manager, "_persist_runtime_state", Mock())
+    monkeypatch.setattr(manager, "_runtime_state_payload", lambda: {})
+    monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: checkout.repo_root / "no-guard")
+    stop_scopes = []
+    started = []
+    sidecar = SimpleNamespace(pid=10, poll=lambda: None)
+
+    async def start_sidecar(**kwargs):
+        manager._process_supervisor.track_sidecar(sidecar)
+
+    async def spawn_runtime(*, prepared_checkout=None, **kwargs):
+        assert prepared_checkout == receipt or manager._proc is not None
+        if manager._proc is None:
+            proc = SimpleNamespace(pid=20 + len(started), poll=lambda: None)
+            started.append(proc)
+            manager._process_supervisor.track_active(proc)
+
+    async def retire(*, proc, graceful, reason, lifecycle_scope="subnet", **kwargs):
+        stop_scopes.append(lifecycle_scope)
+        manager._process_supervisor.track_active(None)
+
+    async def monitor():
+        await asyncio.Event().wait()
+
+    async def stopped_transport(proc):
+        proc.poll = lambda: 0
+    stop_sidecar = AsyncMock(side_effect=stopped_transport)
+    monkeypatch.setattr(manager, "_spawn_sidecar_locked", start_sidecar)
+    monkeypatch.setattr(manager, "_spawn_runtime_locked", spawn_runtime)
+    monkeypatch.setattr(manager, "_terminate_proc_locked", retire)
+    monkeypatch.setattr(manager, "_terminate_candidate_proc_locked", AsyncMock())
+    monkeypatch.setattr(manager, "monitor_forever", monitor)
+    monkeypatch.setattr(supervisor, "stop_realtime_sidecar_subprocess", stop_sidecar)
+    await manager.start_node()
+    await manager.start_node()
+    assert len(started) == 1
+    monitor_task = manager._process_supervisor.monitor_task
+    for _ in range(2):
+        await manager.restart_runtime()
+        assert manager._sidecar_proc is sidecar
+        assert manager._process_supervisor.monitor_task is monitor_task
+    assert len(started) == 3
+    assert stop_scopes == ["runtime_retire", "runtime_retire"]
+    stop_sidecar.assert_not_awaited()
+    prepare.side_effect = RuntimeError("invalid selected source")
+    current = manager._proc
+    with pytest.raises(RuntimeError, match="invalid selected source"):
+        await manager.restart_runtime()
+    assert manager._proc is current and manager._sidecar_proc is sidecar
+    assert len(stop_scopes) == 2
+    await manager.stop_node()
+    assert stop_scopes[-1] == "subnet"
+    stop_sidecar.assert_awaited_once_with(sidecar)
+    assert manager._proc is None and manager._sidecar_proc is None
+    assert not manager._desired_running
+    assert monitor_task.done()
+
+
+@pytest.mark.asyncio
+async def test_unknown_checkout_runtime_does_not_touch_sidecar(monkeypatch, checkout):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: checkout.repo_root / "none")
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *args: True)
+    monkeypatch.setattr(manager, "_adopt_active_runtime_listener", lambda **kwargs: False)
+    spawn = AsyncMock()
+    monkeypatch.setattr(manager, "_spawn_sidecar_locked", spawn)
+    with pytest.raises(RuntimeError, match="not_owned"):
+        await manager.start_node()
+    spawn.assert_not_awaited()
+
+
+def test_checkout_identity_proves_exact_admitted_instance(monkeypatch, checkout):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    manager._managed_checkout_receipt = {**checkout.identity(), "commit": "admitted"}
+    manager._managed_runtime_instance_id = "new-boot"
+    identity = {"runtime_instance_id": "new-boot", "slot": None, "transition_role": "active",
+                "shared_state_write_authorized": True, "source": {"mode": "checkout", "commit": "admitted"}}
+    assert manager._refresh_managed_runtime_api_identity(current_slot=None, probe={"runtime": identity}) is True
+    for changes in ({"slot": "B"}, {"runtime_instance_id": "old-boot"},
+                    {"source": {"mode": "checkout", "commit": "different"}},
+                    {"shared_state_write_authorized": False}):
+        assert manager._refresh_managed_runtime_api_identity(
+            current_slot=None, probe={"runtime": {**identity, **changes}}) is False
+
+
+def test_runtime_shutdown_checks_owned_listener_and_instance(monkeypatch, checkout):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    proc = SimpleNamespace(pid=987654, poll=lambda: None)
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_: 123456)
+    assert not manager._runtime_shutdown_owner_matches(proc, "http://127.0.0.1:8877", "expected")
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_: proc.pid)
+    assert manager._runtime_shutdown_owner_matches(proc, "http://127.0.0.1:8877", "expected")
+    assert not manager._runtime_shutdown_owner_matches(proc, "http://127.0.0.1:8877", "")
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_: None)
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", lambda *a, **k: {"runtime": {"runtime_instance_id": "other"}})
+    assert not manager._runtime_shutdown_owner_matches(proc, "http://127.0.0.1:8877", "expected")
+
+
+@pytest.mark.asyncio
+async def test_shutdown_body_cannot_retire_replacement_instance(monkeypatch):
+    from adaos.apps.api import server
+    monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "replacement")
+    monkeypatch.setattr(server, "request_drain", lambda **kw: pytest.fail("must not drain replacement"))
+    with pytest.raises(HTTPException) as error:
+        await server.admin_shutdown(server.ShutdownRequest(expected_runtime_instance_id="retired"), None)
+    assert error.value.status_code == 409
+
+
+def test_cli_serve_delegates_one_supervisor_profile(monkeypatch):
+    call = Mock()
+    monkeypatch.setattr(api_cmd, "serve_supervised_node", call)
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    runner = CliRunner()
+    assert runner.invoke(dev_cmd.app, ["serve", "--port", "8877"]).exit_code == 0
+    assert call.call_args.kwargs["checkout"] is True
+    assert call.call_args.kwargs["port"] == 8877
+    assert runner.invoke(api_cmd.app, ["serve"]).exit_code == 0
+    assert call.call_args.kwargs["checkout"] is True
+    monkeypatch.setenv("ENV_TYPE", "prod")
+    assert runner.invoke(api_cmd.app, ["serve"]).exit_code == 0
+    assert call.call_args.kwargs["checkout"] is False
+
+
+def test_local_supervisor_checks_identity_and_delegates(monkeypatch, checkout, tmp_path):
+    monkeypatch.setattr(supervised_node, "current_base_dir", lambda: tmp_path)
+    monkeypatch.setattr(supervised_node, "load_config", lambda: SimpleNamespace(node_id="node", subnet_id="net"))
+    monkeypatch.setattr(supervised_node, "resolve_control_token", lambda **kw: "test-token")
+    monkeypatch.setattr(supervised_node, "supervisor_host_from_env", lambda: "127.0.0.1")
+    monkeypatch.setattr(supervised_node, "supervisor_port_from_env", lambda: 8876)
+    client = supervised_node.LocalSupervisor()
+    status = {"source_profile": {"base_dir": str(tmp_path), "node_id": "node", "subnet_id": "net",
+                                  "mode": "checkout", "checkout": checkout.identity()},
+              "runtime_url": "http://127.0.0.1:8877", "runtime_instance_id": "initial",
+              "runtime_state": "ready", "desired_running": True, "managed_matches_source": True}
+    response = Mock(status_code=200)
+    response.json.return_value = status
+    monkeypatch.setattr(client.session, "get", Mock(return_value=response))
+    post = Mock(return_value=Mock(status_code=200))
+    monkeypatch.setattr(client.session, "post", post)
+
+    assert client.start(source=checkout, host="127.0.0.1", port=8877) == status
+    assert post.call_args.args[0].endswith("/node/start")
+    with pytest.raises(RuntimeError, match="endpoint differs"):
+        client.start(source=checkout, host="127.0.0.1", port=8878)
+    status["source_profile"]["node_id"] = "foreign"
+    with pytest.raises(RuntimeError, match="different or unverified"):
+        client.restart()
+    assert post.call_count == 1

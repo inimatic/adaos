@@ -211,11 +211,6 @@ from adaos.services.bootstrap import (
 from adaos.services.observe import start_observer, stop_observer
 from adaos.services.agent_context import get_ctx
 from adaos.services.router import RouterService
-from adaos.services.realtime_sidecar import (
-    realtime_sidecar_enabled,
-    start_realtime_sidecar_subprocess,
-    stop_realtime_sidecar_subprocess,
-)
 from adaos.services.reliability import ReadinessStatus, record_runtime_event_loop_lag_sample, set_integration_readiness
 from adaos.services.skill.service_supervisor import get_service_supervisor
 from adaos.services.registry.subnet_directory import get_directory
@@ -1647,6 +1642,8 @@ def _runtime_identity_public_payload() -> dict[str, Any]:
         identity.get("shared_state_write_authorized", runtime_shared_state_write_authorized())
     )
     source = runtime_source_identity()
+    if os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") == "checkout":
+        slot_name = ""
     return {
         "runtime_instance_id": str(identity.get("runtime_instance_id") or "").strip() or None,
         "source": {
@@ -1682,28 +1679,6 @@ def _compact_public_update_status(status: dict[str, Any] | None) -> dict[str, An
         "restart_requested_at": source.get("restart_requested_at"),
         "updated_at": source.get("updated_at"),
     }
-
-
-def _supervisor_manages_sidecar() -> bool:
-    raw = str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _lifespan_manages_sidecar(app: FastAPI) -> bool:
-    """One startup/cleanup owner, including a CLI-adopted listener."""
-    return not _supervisor_manages_sidecar() and not bool(
-        getattr(app.state, "cli_sidecar_prepared", False)
-    )
-
-
-async def _start_lifespan_sidecar(app: FastAPI, *, role: str) -> None:
-    if _lifespan_manages_sidecar(app) and realtime_sidecar_enabled(role=role):
-        app.state.realtime_sidecar_proc = await start_realtime_sidecar_subprocess(role=role)
-
-
-async def _stop_lifespan_sidecar(app: FastAPI) -> None:
-    if _lifespan_manages_sidecar(app) and _shutdown_emits_subnet_lifecycle(app):
-        await stop_realtime_sidecar_subprocess(getattr(app.state, "realtime_sidecar_proc", None))
 
 
 def _ensure_runtime_admin_mutation_allowed(action: str) -> None:
@@ -2144,8 +2119,6 @@ async def _runtime_context(app: FastAPI):
         app.state.core_update_reconcile_task = None
         app.state.artifact_delayed_verification_task = None
         app.state.restart_marker = _consume_restart_marker(os.getenv("ADAOS_SELF_BASE_URL"))
-        if not getattr(app.state, "cli_sidecar_prepared", False):
-            app.state.realtime_sidecar_proc = None
         app.state.status_registry = app.state.ctx.status_registry
 
         # Public OAuth ingress acknowledges only after Core has durably stored
@@ -2221,6 +2194,10 @@ async def _runtime_context(app: FastAPI):
         )
         event_loop_watchdog.start()
     app.state.runtime_event_loop_watchdog = event_loop_watchdog
+    from adaos.services.runtime_pressure import RuntimePressureMonitor
+    pressure_monitor = RuntimePressureMonitor(observe_event_loop=_runtime_event_loop_lag_monitor_enabled())
+    pressure_monitor.start()
+    app.state.runtime_pressure_monitor = pressure_monitor
     if runtime_shared_state_write_authorized():
         await _restore_runtime_incidents()
     process_activity_task = asyncio.create_task(
@@ -2255,12 +2232,6 @@ async def _runtime_context(app: FastAPI):
                 save_config(conf)
     except Exception:
         pass
-    try:
-        conf = get_ctx().config
-        role = str(getattr(conf, "role", "") or "").strip().lower()
-        await _start_lifespan_sidecar(app, role=role)
-    except Exception:
-        logging.getLogger("adaos.realtime").warning("failed to start adaos-realtime sidecar", exc_info=True)
     boot_task: asyncio.Task[Any] | None = None
     app.state.runtime_boot_task = None
     app.state.runtime_startup_tail_tasks = []
@@ -2963,6 +2934,10 @@ async def _runtime_context(app: FastAPI):
             await _cancel_background_task(getattr(app.state, "runtime_event_loop_lag_task", None))
         finally:
             app.state.runtime_event_loop_lag_task = None
+        pressure_monitor = getattr(app.state, "runtime_pressure_monitor", None)
+        if pressure_monitor is not None:
+            await asyncio.to_thread(pressure_monitor.stop)
+            app.state.runtime_pressure_monitor = None
         try:
             await _cancel_background_task(getattr(app.state, "runtime_process_activity_task", None))
         finally:
@@ -3084,10 +3059,6 @@ async def _runtime_context(app: FastAPI):
             pass
         except Exception:
             pass
-        try:
-            await _stop_lifespan_sidecar(app)
-        except Exception:
-            logging.getLogger("adaos.realtime").warning("failed to stop adaos-realtime sidecar", exc_info=True)
         with _StartupTimer("application_registry_projection_epoch_seal"):
             await asyncio.to_thread(_seal_application_registry_projection_epoch, app)
         await shutdown()
@@ -3275,6 +3246,7 @@ class ShutdownRequest(BaseModel):
     signal_delay_sec: float = Field(default=_DEFAULT_SHUTDOWN_SIGNAL_DELAY_SEC, ge=0.0, le=5.0)
     lifecycle_scope: Literal["subnet", "runtime_retire"] = "subnet"
     shutdown_request_id: str | None = Field(default=None, max_length=180)
+    expected_runtime_instance_id: str | None = Field(default=None, min_length=1, max_length=180)
 
 
 class ShutdownResponse(BaseModel):
@@ -3697,6 +3669,9 @@ async def set_alias(body: SetAliasRequest, background: BackgroundTasks, token=De
 
 @app.post("/api/admin/shutdown", response_model=ShutdownResponse, dependencies=[Depends(require_token)])
 async def admin_shutdown(body: ShutdownRequest, background: BackgroundTasks):
+    if (body.expected_runtime_instance_id is not None
+            and body.expected_runtime_instance_id != runtime_identity_snapshot().get("runtime_instance_id")):
+        raise HTTPException(status_code=409, detail="runtime_shutdown_instance_mismatch")
     conf = get_ctx().config
     request_drain(reason=body.reason)
     if getattr(app.state, "shutdown_requested", False):

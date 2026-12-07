@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import os
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -40,6 +41,7 @@ class PersonalizationAccessError(RuntimeError):
 
 _AUDIT_DIAGNOSTICS_LOCK = threading.Lock()
 _ACCESS_TRANSACTIONS = threading.local()
+_ACCESS_READ_TRANSACTIONS = threading.local()
 _AUDIT_DIAGNOSTICS: dict[str, Any] = {
     "schema": "adaos.personalization.audit_diagnostics.v1",
     "successful_read_suppressed_total": 0,
@@ -158,6 +160,15 @@ def _access_transaction(method):
     return operation
 
 
+def _access_read_transaction(method):
+    """Read a committed facts generation; never join an unrelated writer."""
+    @wraps(method)
+    def operation(self, *args, **kwargs):
+        with self.read_batch():
+            return copy.deepcopy(method(self, *args, **kwargs))
+    return operation
+
+
 class PersonalizationAccessStore:
     """Small JSON-backed Phase 1 store for identity/access facts.
 
@@ -184,38 +195,93 @@ class PersonalizationAccessStore:
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path).resolve() if path else None
+        self._transaction_key = str(self.path) if self.path else id(self)
         self._memory_lock = threading.RLock()
-        self._data: dict[str, Any] = {key: ({} if key != "audit" else []) for key in self._BUCKETS}
-        self._loaded_signature: tuple[int, int] | None = None
+        self._write_data: dict[str, Any] = self._empty_facts()
+        self._loaded_signature: tuple[int, ...] | None = None
+        self._committed_cache: tuple[tuple[int, ...], dict[str, Any]] | None = None
         self._batch_depth = 0
         self._batch_dirty = False
         self._batch_failed = False
-        with self.batch():
+        with self.read_batch():
             pass
 
-    def _load(self) -> None:
-        if self.path is None:
-            return
-        try:
-            stat = self.path.stat()
-            signature = (int(stat.st_mtime_ns), int(stat.st_size))
-        except FileNotFoundError:
-            signature = None
-        if signature is not None and signature == self._loaded_signature:
-            return
-        try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            payload = {}
-        except (OSError, json.JSONDecodeError) as exc:
-            raise PersonalizationAccessError("access facts cannot be read; refusing an empty-state fallback") from exc
+    @classmethod
+    def _empty_facts(cls) -> dict[str, Any]:
+        return {key: ({} if key != "audit" else []) for key in cls._BUCKETS}
+
+    @property
+    def _data(self) -> dict[str, Any]:
+        readers = getattr(_ACCESS_READ_TRANSACTIONS, "active", {})
+        # Writer data and committed reader data never alias. A reader can see
+        # the old committed generation while a writer stages the next one.
+        return readers.get(self._transaction_key, self._write_data)
+
+    @_data.setter
+    def _data(self, payload: dict[str, Any]) -> None:
+        self._write_data = payload
+
+    @staticmethod
+    def _signature(stat: os.stat_result) -> tuple[int, ...]:
+        # Atomic replacement changes the file identity even if the byte count
+        # and modification timestamp happen to match the previous generation.
+        return (int(stat.st_dev), int(stat.st_ino), int(stat.st_ctime_ns),
+                int(stat.st_mtime_ns), int(stat.st_size))
+
+    def _validate_facts(self, payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict) or any(
             key in payload and not isinstance(payload[key], list if key == "audit" else dict)
             for key in self._BUCKETS
         ):
             raise PersonalizationAccessError("access facts have an invalid bucket shape")
-        self._data = {key: _list(payload.get(key)) if key == "audit" else _dict(payload.get(key))
-                      for key in self._BUCKETS}
+        return {key: _list(payload.get(key)) if key == "audit" else _dict(payload.get(key))
+                for key in self._BUCKETS}
+
+    def _committed_facts(self) -> tuple[tuple[int, ...] | None, dict[str, Any]]:
+        """Observe one atomically published file without a mutation lock.
+
+        Cached *facts*, not authorization decisions: every outer read checks
+        the file generation. No TTL and no stale-on-error behavior. Parse
+        outside a shared lock so revocation/admission do not queue behind a
+        writer's JSON/audit serialization or a different reader's disk I/O.
+        """
+        assert self.path is not None
+        observed_file = False
+        for _ in range(3):
+            try:
+                signature = self._signature(self.path.stat())
+                observed_file = True
+                cached = self._committed_cache
+                if cached is not None and cached[0] == signature:
+                    return cached
+                # The writer publishes with atomic replace. Validate that the
+                # observed generation did not change while reading/parsing.
+                raw = self.path.read_bytes()
+                if self._signature(self.path.stat()) != signature:
+                    continue
+                payload = self._validate_facts(json.loads(raw))
+                result = (signature, payload)
+                self._committed_cache = result
+                return result
+            except FileNotFoundError as exc:
+                if observed_file or self._committed_cache is not None or self._loaded_signature is not None:
+                    raise PersonalizationAccessError("committed access facts disappeared") from exc
+                # Only a never-initialized store may start with empty facts.
+                if not self.path.exists():
+                    return None, self._empty_facts()
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise PersonalizationAccessError("access facts cannot be read; refusing an empty-state fallback") from exc
+        raise PersonalizationAccessError("access facts changed during observation")
+
+    def _load(self) -> None:
+        if self.path is None:
+            return
+        signature, committed = self._committed_facts()
+        if signature is not None and signature == self._loaded_signature:
+            return
+        # The mutation transaction has its own copy. Never mutate a cached
+        # committed generation being used by admitted realtime readers.
+        self._data = copy.deepcopy(committed)
         self._loaded_signature = signature
 
     def save(self) -> None:
@@ -241,7 +307,7 @@ class PersonalizationAccessStore:
                 try:
                     temporary_path.replace(self.path)
                     stat = self.path.stat()
-                    self._loaded_signature = (int(stat.st_mtime_ns), int(stat.st_size))
+                    self._loaded_signature = self._signature(stat)
                     return
                 except PermissionError:
                     if time.time() >= deadline:
@@ -252,11 +318,39 @@ class PersonalizationAccessStore:
                 temporary_path.unlink()
 
     @contextmanager
+    def read_batch(self) -> Iterator[None]:
+        key = self._transaction_key
+        if key in getattr(_ACCESS_TRANSACTIONS, "active", {}):
+            # Reads within an explicit mutation transaction see its staged
+            # facts, using the existing writer's lock and rollback semantics.
+            with self.batch():
+                yield
+            return
+        active = getattr(_ACCESS_READ_TRANSACTIONS, "active", None)
+        if active is None:
+            active = _ACCESS_READ_TRANSACTIONS.active = {}
+        if key in active:
+            yield
+            return
+        if self.path is None:
+            with self._memory_lock:
+                snapshot = copy.deepcopy(self._write_data)
+        else:
+            _, snapshot = self._committed_facts()
+        active[key] = snapshot
+        try:
+            yield
+        finally:
+            active.pop(key, None)
+
+    @contextmanager
     def batch(self) -> Iterator[None]:
         active = getattr(_ACCESS_TRANSACTIONS, "active", None)
         if active is None:
             active = _ACCESS_TRANSACTIONS.active = {}
-        key = str(self.path) if self.path else id(self)
+        key = self._transaction_key
+        if key in getattr(_ACCESS_READ_TRANSACTIONS, "active", {}):
+            raise PersonalizationAccessError("cannot mutate a committed read snapshot")
         # An active transaction on this thread already holds the path's lock.
         # Re-resolving the path and creating its directory on each nested
         # policy read turns a desktop catalog into hundreds of filesystem ops.
@@ -278,6 +372,9 @@ class PersonalizationAccessStore:
                 finally:
                     owner._batch_dirty |= self._batch_dirty
                     self._batch_dirty = False
+                    # This facade borrowed mutable staging data. Never reuse
+                    # that alias after the outer owner commits or aborts.
+                    self._loaded_signature = None
                     self._batch_depth -= 1
                 return
             outer = self._batch_depth == 0
@@ -310,7 +407,7 @@ class PersonalizationAccessStore:
                     self._batch_dirty = self._batch_failed = False
                     active.pop(key, None)
 
-    @_access_transaction
+    @_access_read_transaction
     def snapshot(self, *, buckets: Iterable[str] | None = None) -> dict[str, Any]:
         if buckets is None:
             return self._data
@@ -329,12 +426,12 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_user(self, user_id: str) -> dict[str, Any] | None:
         data = self._data["users"].get(str(user_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
 
-    @_access_transaction
+    @_access_read_transaction
     def get_desktop_policy(self, subject: SubjectRef) -> dict[str, Any] | None:
         data = self._data["desktop_policies"].get(subject.ref())
         return dict(data) if isinstance(data, Mapping) else None
@@ -353,7 +450,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_profile(self, user_id: str) -> dict[str, Any] | None:
         data = self._data["profiles"].get(str(user_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
@@ -418,7 +515,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_preference(
         self,
         subject: SubjectRef,
@@ -428,7 +525,7 @@ class PersonalizationAccessStore:
         data = self._data["preferences"].get(self._preference_key(subject, key, scope))
         return dict(data) if isinstance(data, Mapping) else None
 
-    @_access_transaction
+    @_access_read_transaction
     def list_preferences(self, subject: SubjectRef, scope: ScopeRef | None = None) -> list[dict[str, Any]]:
         scope_key = scope.ref() if scope else ""
         result: list[dict[str, Any]] = []
@@ -454,7 +551,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_user_key(self, key_id: str) -> dict[str, Any] | None:
         data = self._data["user_keys"].get(str(key_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
@@ -476,7 +573,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_device_key(self, device_id: str) -> dict[str, Any] | None:
         data = self._data["device_keys"].get(str(device_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
@@ -498,7 +595,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         data = self._data["sessions"].get(str(session_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
@@ -528,7 +625,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_grant(self, grant_id: str) -> dict[str, Any] | None:
         data = self._data["grants"].get(str(grant_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
@@ -553,7 +650,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_invite(self, invite_id: str) -> dict[str, Any] | None:
         data = self._data["invites"].get(str(invite_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
@@ -578,7 +675,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def get_recovery_action(self, recovery_id: str) -> dict[str, Any] | None:
         data = self._data["recovery_actions"].get(str(recovery_id or "").strip())
         return dict(data) if isinstance(data, Mapping) else None
@@ -611,7 +708,7 @@ class PersonalizationAccessStore:
         self.save()
         return data
 
-    @_access_transaction
+    @_access_read_transaction
     def iter_sessions(self, *, status: str = "active") -> list[dict[str, Any]]:
         return [
             dict(item)
@@ -619,7 +716,7 @@ class PersonalizationAccessStore:
             if isinstance(item, Mapping) and _record_status(item) == status
         ]
 
-    @_access_transaction
+    @_access_read_transaction
     def iter_invites(self, *, status: str | None = "pending") -> list[dict[str, Any]]:
         return [
             dict(item)
@@ -627,7 +724,7 @@ class PersonalizationAccessStore:
             if isinstance(item, Mapping) and (status is None or _record_status(item) == status)
         ]
 
-    @_access_transaction
+    @_access_read_transaction
     def iter_grants(self, *, status: str = "active") -> list[dict[str, Any]]:
         return [
             dict(item)
@@ -635,7 +732,7 @@ class PersonalizationAccessStore:
             if isinstance(item, Mapping) and _record_status(item) == status
         ]
 
-    @_access_transaction
+    @_access_read_transaction
     def iter_memberships(self, *, status: str = "active") -> list[dict[str, Any]]:
         return [
             dict(item)
@@ -643,7 +740,7 @@ class PersonalizationAccessStore:
             if isinstance(item, Mapping) and _record_status(item) == status
         ]
 
-    @_access_transaction
+    @_access_read_transaction
     def list_audit(
         self,
         *,
@@ -710,6 +807,9 @@ class PersonalizationAccessService:
 
     def batch(self):
         return self.store.batch()
+
+    def read_batch(self):
+        return self.store.read_batch()
 
     def put_user(
         self,

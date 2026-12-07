@@ -72,6 +72,7 @@ async def test_browser_control_overload_is_retriable_not_access_denied_or_allowe
         raise runtime_executor.BrowserControlBusy("browser_control_busy")
 
     monkeypatch.setattr(gateway_ws, "run_runtime_browser_control", busy)
+    monkeypatch.setattr(gateway_ws, "run_runtime_attachment_control", busy)
     with pytest.raises(HTTPException) as error:
         await gateway_ws.browser_session_authorize(
             request=None, dev="browser", ws="desktop",

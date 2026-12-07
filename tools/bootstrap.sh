@@ -549,7 +549,7 @@ READY.
 
 Next steps:
   1) API:
-     python -m adaos api serve --host 127.0.0.1 --port 8777 --reload
+     python -m adaos dev serve --host 127.0.0.1 --port 8777
   2) Backend (optional):
      cd src/adaos/integrations/adaos-backend
      npm run start:api-dev
