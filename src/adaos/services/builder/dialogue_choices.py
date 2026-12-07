@@ -110,7 +110,13 @@ def present(turn, result, *, transport, review_snapshot=None):
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
+    titles = {action["action_id"]: proposal["project_title"] for action, proposal in zip(actions, proposals)
+              if action["value"] == "builder.project.create" and isinstance(proposal.get("project_title"), str)
+              and 1 <= len(proposal["project_title"].strip()) <= 180}
     for action in actions:
+        if action["value"] == "builder.project.create" and action["action_id"] not in titles:
+            return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
+                    "proposals": [], "effects": []}
         if (action["value"] in INPUT_COMMANDS and action["command"] != "retry_automation"
                 and action["action_id"] not in inputs):
             return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
@@ -120,6 +126,8 @@ def present(turn, result, *, transport, review_snapshot=None):
         label = action["label"]
         value = inputs.get(action["action_id"])
         details = [label]
+        if action["action_id"] in titles:
+            details.append(f"{'Название' if locale == 'ru' else 'Title'} · {titles[action['action_id']]}")
         if action["confirmation_required"]:
             project = menu["metadata"].get("project_ref")
             name = next((p["name"] for p in turn.get("projects", ()) if p["project_ref"] == project), None)
@@ -135,14 +143,14 @@ def present(turn, result, *, transport, review_snapshot=None):
         prompts.append("\n".join(details))
     identity = _digest([BUILDER_OWNER, turn["webspace_id"], turn["conversation_id"], turn["thread_id"],
                         turn["actor_ref"], turn["source_message_id"]])
-    signature = _digest([menu["metadata"]["frame_generation"], actions, inputs])
+    signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else [])])
     ws = turn["webspace_id"]
     decision = {key: menu["metadata"].get(key) for key in
                 ("project_ref", "change_ref", "candidate_id", "prototype_revision", "frame_generation", "workflow_type")}
     decision.update(source_message_id=turn["source_message_id"], source_webspace_id=ws,
                     thread_id=turn["thread_id"], scope=turn["scope"], focus_ref=turn.get("focus_ref") or turn["actor_ref"],
                     user_ref=turn.get("user_ref") or turn["actor_ref"],
-                    principal_route=turn.get("principal_route"), proposal_inputs=inputs)
+                    principal_route=turn.get("principal_route"), proposal_inputs=inputs, proposal_titles=titles)
     record = interactions.create_interaction(
         interaction_id="interaction.builder." + identity[:40], owner=BUILDER_OWNER, conversation_id=turn["conversation_id"],
         thread_id=turn["thread_id"], prompt="\n\n".join(prompts), locale_context=builder_surface_locale_context(locale),

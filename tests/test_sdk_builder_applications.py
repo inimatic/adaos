@@ -358,6 +358,8 @@ def test_builder_application_create_uses_bounded_composition_and_core(monkeypatc
     )
 
     assert operation["status"] == "succeeded"
+    assert operation["decision_receipt"] == {"status": "succeeded", "receipt_ref": operation["operation_id"],
+                                              "selected_project_ref": "project:applications"}
     assert service.store.get_application("applications").legacy_project_id == "applications"
     assert service.store.get_application("applications").protection["system_application"] is True
     assert created[0][1]["kind"] == "scenario"

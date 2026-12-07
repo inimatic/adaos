@@ -4414,6 +4414,10 @@ class RootDeveloperService:
                 prototype_value = template if template else "default"
                 return candidate, prototype_value
 
+        if kind == "scenarios" and template == "empty" and (builtin_dir / default_name).is_dir():
+            # Published Application SDKs request this name for the built-in empty desktop canvas.
+            return builtin_dir / default_name, "default"
+
         available_user = self._collect_templates(workspace_dir)
         available_builtin = self._collect_templates(builtin_dir)
 

@@ -126,6 +126,7 @@ def read_confirmed_action(response_id):
     return {**topic, "status": "ready", "action_id": action_id, "operation": action["value"],
             "command": action["command"], "target_ref": action["target_ref"],
             "input_text": decision["proposal_inputs"].get(action_id),
+            "project_title": (decision.get("proposal_titles") or {}).get(action_id),
             **{key: decision.get(key) for key in ("scope", "project_ref", "change_ref", "frame_generation",
                                                   "prototype_revision", "candidate_id")}}
 
@@ -186,10 +187,10 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         with _owner_caller(choice["user_ref"]):
             receipt = apply(choice)
         status = receipt["status"]
-        if status not in {"succeeded", "dispatched", "input_required", "rejected"}:
+        if status not in {"succeeded", "dispatched", "input_required", "rejected", "outcome_unknown"}:
             raise ValueError("A Builder action requires an observed owner result")
         key = {"succeeded": "receipt_ref", "dispatched": "attempt_id",
-               "input_required": "reason_code", "rejected": "reason_code"}[status]
+               "input_required": "reason_code", "rejected": "reason_code", "outcome_unknown": "reason_code"}[status]
         if not isinstance(receipt.get(key), str) or not 1 <= len(receipt[key].strip()) <= 240:
             raise ValueError("A Builder action requires a bounded owner reference or reason")
         outcome = {key: receipt[key], "operation": choice["operation"], "target_ref": choice["target_ref"]}
@@ -209,7 +210,14 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
             "Builder decision needs reconciliation response_id=%s error_type=%s", response_id, type(exc).__name__)
         status, outcome = "outcome_unknown", {"reason_code": "inspect_builder_owner_receipt",
                                                "operation": choice["operation"], "target_ref": choice["target_ref"]}
-    conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker,
-                                                      status=status, outcome=outcome)
+    from adaos.services.conversation_action_semantics import ActionSemanticsError
+    try:
+        conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker,
+                                                          status=status, outcome=outcome)
+    except ActionSemanticsError:
+        # The owner may have changed state before returning an incomplete effect assertion.
+        conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker, status="outcome_unknown",
+            outcome={"reason_code": "inspect_builder_owner_receipt", "operation": choice["operation"],
+                     "target_ref": choice["target_ref"]})
     durable = workflow.get_interaction_outcome(response_id, actor_id=choice["actor_ref"])
     return {**choice, "status": "handled" if durable["terminal"] else "in_progress", "outcome": durable}

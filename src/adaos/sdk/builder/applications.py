@@ -1163,6 +1163,13 @@ def create_application(
     expected_revision: int,
     idempotency_key: str,
 ) -> dict[str, Any]:
+    """Create a publisher-owned Application with the supplied title, brief and visibility.
+
+    The returned durable operation has operation_id and status. On success decision_receipt has
+    status=succeeded, receipt_ref=operation_id and selected_project_ref from the persisted
+    result.application.legacy_project_id. Use the reviewed title and visibility='private' for a chat draft.
+    A component ID or proposed slug alone is insufficient to identify its owning Project.
+    """
     publisher = publisher_context()
     if subnet_ref != publisher["publisher_ref"]:
         raise ValueError("Builder subnet does not match the local publisher identity")
@@ -1197,7 +1204,7 @@ def create_application(
             protection=protection,
         )
 
-    return _execute_development(
+    operation = _execute_development(
         "create",
         application_id,
         actor_ref=actor_ref,
@@ -1208,6 +1215,12 @@ def create_application(
         intent=intent,
         callback=execute,
     )
+    saved = (operation.get("result") or {}).get("application") or {}
+    if (operation.get("status") == "succeeded" and operation.get("operation_id")
+            and saved.get("application_id") == application_id and saved.get("legacy_project_id")):
+        return {**operation, "decision_receipt": {"status": "succeeded", "receipt_ref": operation["operation_id"],
+                                                 "selected_project_ref": "project:" + saved["legacy_project_id"]}}
+    return operation
 
 
 def _delete_application_development_effect(

@@ -73,6 +73,9 @@ Copy the offered command, target_ref and expected_generation exactly into operat
 and generation. The receiving application reads input_text as the reviewed brief. Carry the
 requested title, purpose, acceptance details and explicit exclusions into it. If the user
 has not supplied a detail required to perform a change, ask for that detail in the chat.
+For builder.project.create put the display name to review in project_title, preserving the
+author's spelling and punctuation. If the user invites you to name it, propose a name for
+review. Keep the rest of the idea in input_text. Use null for project_title on other actions.
 Keep earlier constraints when the author amends one part of a plan. Creating a draft and
 approving later stages are separate decisions. Suggest a concrete
 next step when execution is unavailable. Only propose actions or show reviews with an exact owner
@@ -108,6 +111,7 @@ RESPONSE = _object({
         "generation": {"type": "integer", "minimum": 0},
         "review_id": _optional,
         "input_text": {"type": ["string", "null"], "description": "Optional proposed user input. The owner validates it."},
+        "project_title": {"type": ["string", "null"], "description": "The reviewed display name for builder.project.create only."},
     })},
 })
 FORMAT = {"format": {"type": "json_schema", "name": "builder_dialogue", "strict": True, "schema": RESPONSE}}
@@ -123,6 +127,7 @@ def authoring_contract():
                     "adaos.sdk.developer.prompt_context.get", "adaos.sdk.developer.prompt_context.set_preferences"],
         "owner_methods": ["adaos.sdk.builder.workflow.get_interaction_frame",
                           "adaos.sdk.builder.workflow.invoke_interaction_response",
+                          "adaos.sdk.builder.applications.create_application",
                           "adaos.sdk.builder.preview.select_project", "adaos.sdk.builder.preview.navigation_link"],
         "ingress": "At the owning builder_skill chat entry point call current_turn() with no arguments. "
                    "For status=ready use its text, source_message_id, actor_ref, conversation_id, thread_id and "
@@ -148,16 +153,20 @@ def authoring_contract():
                                         "stored original input and compares the actor, topic, current owner, revision and generation. "
                                         "Pass the unchanged event response to workflow.invoke_interaction_response where appropriate.",
                      "receiver": "Inside apply(choice), use choice.operation (builder.project.create/select or a stage action), "
-                                 "choice.target_ref (kind/id), input_text, actor_ref, focus_ref, webspace_id, conversation_id, "
+                                 "choice.target_ref (kind/id), input_text, project_title, actor_ref, focus_ref, webspace_id, conversation_id, "
                                  "thread_id, source_message_id, project_ref, change_ref, frame_generation, prototype_revision, candidate_id. "
                                  "Use response_id as the domain idempotency key. For projectless creation call the existing draft owner "
-                                 "with the reviewed idea. On observed creation add selected_project_ref='project:<owned ID>' "
-                                 "to the succeeded receipt to continue in that Project. For builder.project.select, call "
+                                 "with the signed project_title as its display name and input_text as the brief. "
+                                 "Keep the new draft private. Forward applications.create_application's decision_receipt; "
+                                 "it contains the durable operation_id as receipt_ref and the publisher-owned selected_project_ref. "
+                                 "For builder.project.select, call "
                                  "conversation.select_confirmed_project(response_id) directly from the verified receiver. "
                                  "Core reads the exact target and durably restores this participant's topic for their next message. "
                                  "Selection does not require opening the Builder UI or selecting a desktop Preview. "
-                                 "For builder.trial.reject pass the reviewed input_text as the owner's decision observation "
-                                 "and bind it to the admitted candidate. For retry_automation resume the original attempt/checkpoint. "
+                                 "For a governed workflow action return workflow.invoke_interaction_response(..., response, "
+                                 "actor=choice['actor_ref'])['decision_receipt']; its owner observes the persisted transition, "
+                                 "activity task or exact candidate. Core binds a signed Trial return's reviewed input automatically. "
+                                 "For retry_automation resume the original attempt/checkpoint. "
                                  "Return {'status':'succeeded','receipt_ref':<persisted owner ID>} after observing success, "
                                  "{'status':'dispatched','attempt_id':<journaled job ID>} for queued work, or input_required/rejected "
                                  "with reason_code. Never fabricate a receipt. A duplicate returns the recorded outcome without calling apply. "
@@ -279,6 +288,10 @@ class DialogueTools:
 
 def inspect_reply(output, tools, *, locale=None):
     data = json.loads(output)
+    if isinstance(data, dict) and isinstance(data.get("proposals"), list):
+        for item in data["proposals"]:
+            if isinstance(item, dict):
+                item.setdefault("project_title", None)  # Responses retained before a separate reviewed title existed.
     Draft202012Validator(RESPONSE).validate(data)
     if not data["reply"].strip():
         raise ValueError("Builder returned an empty reply")
@@ -288,6 +301,9 @@ def inspect_reply(output, tools, *, locale=None):
     seen = set()
     for proposal in data["proposals"]:
         target, generation = proposal["target_ref"], proposal["generation"]
+        title = proposal["project_title"]
+        if title is not None and (proposal["operation"] != "builder.project.create" or not 1 <= len(title.strip()) <= 180):
+            return _unavailable(tools, locale, "unavailable")
         identity = (proposal["operation"], target, generation, proposal["review_id"])
         if identity in seen:
             return _unavailable(tools, locale, "unavailable")
@@ -321,7 +337,7 @@ def inspect_reply(output, tools, *, locale=None):
         proposals.append({"disposition": "confirmation_required" if policy["confirmation_required"] else "workflow_proposal",
                           "binding": {**action, "project_ref": focus.get("project_ref"), "change_ref": focus.get("change_ref"),
                                       **{key: focus[key] for key in ("prototype_revision", "candidate_id") if key in focus}},
-                          "input_text": proposal["input_text"]})
+                          "input_text": proposal["input_text"], **({"project_title": title.strip()} if title else {})})
     result = {"message": data["reply"].strip(), "proposals": proposals, "effects": [], "context_digest": tools.digest}
     if proposals:
         # A generated sentence cannot serve as execution or approval feedback.

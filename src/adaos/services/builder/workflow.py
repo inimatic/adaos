@@ -5602,7 +5602,7 @@ class BuilderWorkflowService:
                 f"Builder interaction invocation is invalid: {exc}"
             ) from exc
         command = invocation["command"]
-        if command["command_id"] in {"accept_trial", "reject_trial"}:
+        if command["command_id"] in {"accept_trial", "reject_trial", "begin_publication"}:
             target = invocation["target_ref"] or {}
             candidate, separator, digest = str(target.get("id") or "").rpartition("@")
             if target.get("kind") == "candidate" and separator and candidate and digest:

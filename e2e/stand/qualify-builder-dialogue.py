@@ -141,16 +141,16 @@ def main():
                       and result.get("disposition") != "context_changed"
                       and [p["disposition"] for p in result["proposals"]] == dispositions
                       and all(f in result["message"].lower() for f in fragments))
-            if label == "create":
-                passed = passed and "ледовый дозор" in (result["proposals"][0]["input_text"] or "").lower()
+            if label == "create" and passed:
+                passed = result["proposals"][0].get("project_title", "").casefold() == "ледовый дозор"
             if label in {"create-with-scope", "amend-one-requirement"} and passed:
                 proposal, = result["proposals"]
                 brief = (proposal["input_text"] or "").lower()
                 if label == "create-with-scope":
-                    passed = (proposal["binding"]["command"] == "builder.project.create" and
-                              all(word in brief for word in ("книга рейсов", "berth-92", "csv")) and
+                    passed = (proposal["binding"]["command"] == "builder.project.create" and proposal.get("project_title") == "Книга рейсов" and
+                              all(word in brief for word in ("berth-92", "csv")) and
                               any("csv" in clause and any(marker in clause for marker in
-                                  ("отлож", "позже", "последующ", "без", "не в", "не реал", "не включ", "не нужен", "не требуется"))
+                                  ("отлож", "позже", "позднее", "последующ", "без", "не в", "не реал", "не включ", "не нужен", "не требуется"))
                                   for clause in re.split(r"[.;!?\n]", brief)))
                 else:
                     passed = (proposal["binding"]["command"] == "builder.change.extend" and

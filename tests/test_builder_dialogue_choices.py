@@ -16,10 +16,10 @@ from adaos.services.policy.invocation import verified_invocation
 from test_builder_workflow import workflow_project
 
 
-def _proposal(turn, frame, command, argument=None, target=None):
+def _proposal(turn, frame, command, argument=None, target=None, *, title=None):
     row = next(r for r in frame["actions"] if r["command"] == command and (not target or target == r["target_ref"]))
     data = {"reply": "Готово", "proposals": [{"operation": command, "target_ref": row["target_ref"],
-            "generation": frame["generation"], "review_id": None, "input_text": argument}]}
+            "generation": frame["generation"], "review_id": None, "input_text": argument, "project_title": title}]}
     tools = dialogue.DialogueTools(turn_view(frame, projects=turn.get("projects", [])),
                                    {"available": False, "messages": []})
     return {**dialogue.inspect_reply(json.dumps(data), tools, locale="ru"), "source_message_id": turn["source_message_id"]}
@@ -63,7 +63,7 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
     skill, apps = _receiver(monkeypatch, turn, projects)
     monkeypatch.setattr(conversation, "current_turn", lambda: turn)
     monkeypatch.setattr(chat, "send", lambda *a, **k: pytest.fail("The Router owns delivery"))
-    result = _proposal(turn, frame, "builder.project.create", "Диспетчерский журнал")
+    result = _proposal(turn, frame, "builder.project.create", "Диспетчерский журнал", title="Порт · 07")
     incomplete = conversation.prepare_reply(_proposal(turn, frame, "builder.project.create"))
     assert incomplete["disposition"] == "input_required" and "приложение" in incomplete["message"]
     assert "response_envelope" not in incomplete
@@ -77,6 +77,8 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
     iid = address["interaction_id"]
     snapshot = conversation_store.get_interaction(iid)
     assert snapshot["metadata"]["proposal_inputs"] == {action["action_id"]: "Диспетчерский журнал"}
+    assert "Название · Порт · 07" in envelope["content"][0]["text"]
+    assert snapshot["metadata"]["decision_context"]["proposal_titles"] == {action["action_id"]: "Порт · 07"}
     assert snapshot["thread_id"] == thread and snapshot["owner"] == "skill:builder_skill"
     assert conversation.prepare_reply(_proposal(turn, frame, "builder.project.select", target="project:two"))["disposition"] == "context_changed"
     assert not conversation_store.list_interaction_responses(iid)
@@ -114,6 +116,7 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
         ready = conversation.read_confirmed_action(rid)
         assert ready["status"] == "ready" and ready["actor_ref"] == actor and ready["thread_id"] == thread
         assert ready["input_text"] == "Диспетчерский журнал" and ready["target_ref"]["id"] == ws
+        assert ready["project_title"] == "Порт · 07"
         if transport != "web":
             binding = endpoint.personal_dialog_principal
             endpoint.personal_dialog_principal = lambda channel, route: "user:another"
@@ -184,9 +187,11 @@ def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start
                                             idempotency_key="reviewed-prototype")["response"]
     approvals = []
     def approve(choice):
-        approval = owner.invoke_interaction_response("scenario", "recipes", accepted, actor=choice["actor_ref"])
+        from adaos.sdk.builder import workflow
+        approval = workflow.invoke_interaction_response("scenario", "recipes", accepted, actor=choice["actor_ref"])
         approvals.append(approval["workflow"]["governed"]["state"])
-        return {"status": "succeeded", "receipt_ref": approval["invocation"]["invocation_id"]}
+        assert approval["decision_receipt"]["receipt_ref"] == approval["invocation"]["invocation_id"]
+        return approval["decision_receipt"]
     with _callback(turn, accepted["response_id"]):
         for _ in range(2):
             assert conversation.handle_confirmed_action(accepted["response_id"], approve)["outcome"]["status"] == "succeeded"
@@ -237,9 +242,11 @@ def test_trial_return_preserves_the_authors_observation_and_exact_candidate(work
     monkeypatch.setattr(lifecycle.projects, "decide_candidate", decide)
     monkeypatch.setattr(local_release_transition, "reconcile_rejected_local_trial", lambda *args: {})
     def apply(choice):
-        result = owner.invoke_interaction_response("scenario", "recipes", submitted, actor=choice["actor_ref"],
+        from adaos.sdk.builder import workflow
+        result = workflow.invoke_interaction_response("scenario", "recipes", submitted, actor=choice["actor_ref"],
             metadata={"expected_candidate_id": "unreviewed", "review_feedback": "replacement input"})
-        return {"status": "succeeded", "receipt_ref": result["invocation"]["invocation_id"]}
+        assert result["decision_receipt"]["receipt_ref"] == "candidate:trial-for-review@" + digest
+        return result["decision_receipt"]
     with _callback(turn, submitted["response_id"]):
         assert conversation.handle_confirmed_action(submitted["response_id"], apply)["outcome"]["status"] == "succeeded"
         assert conversation.handle_confirmed_action(submitted["response_id"], apply)["outcome"]["status"] == "succeeded"
@@ -315,6 +322,16 @@ def test_callback_returns_the_observed_outcome_without_reapplying(monkeypatch, e
     assert first["status"] == {"project_withdrawn": "rejected", "effect_unknown": "outcome_unknown",
                                "still_running": "dispatched"}[event]
     assert invoked == ([] if event == "project_withdrawn" else ["pier"])
+
+
+@pytest.mark.parametrize(("session_status", "expected"), [
+    ("queued", "dispatched"), ("awaiting_input", "input_required"), ("failed", "outcome_unknown")])
+def test_workflow_receipt_identifies_a_wait_even_when_the_worker_task_is_still_known(session_status, expected):
+    from adaos.sdk.builder.workflow import _decision_receipt
+    result = {"invocation": {"command": {"command_id": "retry_automation"}, "invocation_id": "invocation.one",
+                              "response_ref": {"id": "response.one"}},
+              "session": {"status": session_status, "current_task_id": "task.one"}}
+    assert _decision_receipt(result)["status"] == expected
 
 
 def test_catalogue_search_reaches_older_projects_and_asks_about_duplicate_titles():

@@ -208,8 +208,10 @@ def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
 def read_confirmed_action(response_id: str) -> dict[str, Any]:
     """Read the exact decision from the current authenticated Builder receiver. Takes no caller-supplied scope.
 
-    ready returns operation, command, target_ref, input_text, actor_ref, focus_ref, project_ref, change_ref,
-    frame_generation, candidate_id, prototype_revision and the original topic. Use response_id for idempotency.
+    ready returns operation, command, target_ref, input_text, project_title, actor_ref, focus_ref, project_ref, change_ref,
+    frame_generation, candidate_id, prototype_revision and the original topic. For creation use the signed
+    project_title for the display name and input_text for the brief. Historical choices can lack project_title.
+    Use response_id for idempotency.
     handled or in_progress returns the durable outcome. unavailable carries a reason. Only ready admits handling.
     """
     from adaos.services.builder import dialogue_decisions
