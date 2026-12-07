@@ -62,6 +62,10 @@ def test_budget_requires_fresh_current_supervised_authority(tmp_path):
     lease = try_acquire_shared_work(tmp_path)
     assert lease is not None
     lease.release()
+    marker = tmp_path / "supervisor/operator-stop.json"
+    marker.write_text("{}")
+    assert try_acquire_shared_work(tmp_path) is None
+    marker.unlink()
     supervisor_status(tmp_path, "new-core")
     assert try_acquire_shared_work(tmp_path) is None
     assert not publish(tmp_path, supervised=True)  # an old owner cannot renew

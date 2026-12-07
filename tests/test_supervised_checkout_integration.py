@@ -347,10 +347,27 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             stopped = wait_until(status, lambda value: not value.get("desired_running") and not value.get("managed_alive"),
                                  seconds=30, label="full-node stop")
             assert not ((stopped.get("sidecar") or {}).get("process") or {}).get("managed_alive")
+            assert stopped["operator_stop"]["state"] == "confirmed"
             receipt["steps"].append(evidence(stopped))
+            # OS service/checkout launcher recovery must preserve the
+            # operator's acknowledged full-node stop, not resurrect children.
+            stopped_pid = stopped["supervisor_pid"]
+            assert fixture_owns(stopped_pid)
+            victim = psutil.Process(stopped_pid)
+            victim.kill()
+            victim.wait(timeout=10)
+            process.wait(timeout=10)
+            process = launch_supervisor()
+            held = wait_until(status, lambda value: not value.get("desired_running")
+                              and (value.get("operator_stop") or {}).get("state") == "confirmed",
+                              label="operator stop after Supervisor recovery")
+            assert not held.get("managed_alive") and not core_listener_pid()
+            assert not ((held.get("sidecar") or {}).get("process") or {}).get("listener_running")
+            receipt["steps"].append({**evidence(held), "operator_stop_recovered": True})
             post("/node/start")
             again = wait_until(status, ready, label="same Supervisor node restart")
             assert again["runtime_instance_id"] != recovered["runtime_instance_id"]
+            assert again["operator_stop"] is None
             receipt["steps"].append(evidence(again))
             post("/node/stop")
             receipt["ok"] = True

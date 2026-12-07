@@ -276,6 +276,10 @@ def _supervisor_runtime_state_path() -> Path:
     return (_supervisor_state_dir() / "runtime.json").resolve()
 
 
+def _operator_stop_intent_path() -> Path:
+    return _supervisor_state_dir() / "operator-stop.json"
+
+
 def _yjs_authority_handoff_guard_path() -> Path:
     return (_supervisor_state_dir() / "yjs-authority-handoff.json").resolve()
 
@@ -2436,6 +2440,7 @@ class SupervisorManager:
         self._candidate_proc: Any | None = None
         self._sidecar_proc: Any | None = None
         self._desired_running = True
+        self._operator_stop_receipt: dict[str, Any] | None = None
         self._stopping = False
         self._lock = asyncio.Lock()
         self._monitor_task: asyncio.Task[Any] | None = None
@@ -2623,6 +2628,34 @@ class SupervisorManager:
             "checkout": self.checkout_source.identity() if self.checkout_source else None,
             "running_checkout": dict(self._managed_checkout_receipt or {}) if self.uses_checkout else None,
         }
+
+    def _operator_stop_intent(self) -> dict[str, Any] | None:
+        path = _operator_stop_intent_path()
+        if not path.exists():
+            self._operator_stop_receipt = None
+            return None
+        value = _read_json(path)
+        profile = self.source_profile()
+        if (not isinstance(value, dict) or value.get("schema") != "adaos.supervisor.operator_stop.v1"
+                or value.get("state") not in {"requested", "confirmed"}
+                or not profile.get("node_id") or any(value.get(key) != profile.get(key)
+                    for key in ("base_dir", "node_id", "subnet_id"))):
+            raise RuntimeOwnershipConflict("operator_stop_intent_unverified")
+        self._operator_stop_receipt = value
+        return value
+
+    def _record_operator_stop(self, reason: str, *, confirmed: bool) -> None:
+        profile = self.source_profile()
+        if not profile.get("node_id"):
+            raise RuntimeOwnershipConflict("operator_stop_node_identity_unavailable")
+        receipt = {
+            "schema": "adaos.supervisor.operator_stop.v1",
+            **{key: profile[key] for key in ("base_dir", "node_id", "subnet_id")},
+            "reason": str(reason or "supervisor.node.stop"),
+            "state": "confirmed" if confirmed else "requested", "observed_at": time.time(),
+        }
+        _write_json(_operator_stop_intent_path(), receipt)
+        self._operator_stop_receipt = receipt
 
     async def _prepare_checkout_source(self) -> dict[str, Any] | None:
         if not self.checkout_source:
@@ -7531,7 +7564,7 @@ class SupervisorManager:
 
     async def ensure_started(self, *, reason: str = "supervisor.start") -> None:
         async with self._lock:
-            if _yjs_authority_handoff_guard_path().exists():
+            if _yjs_authority_handoff_guard_path().exists() or self._operator_stop_intent() is not None:
                 self._process_supervisor.desired_running=False
                 self._process_supervisor.stopping=False
                 self._persist_runtime_state()
@@ -7542,6 +7575,7 @@ class SupervisorManager:
     async def start_node(self, *, reason: str = "supervisor.node.start") -> dict[str, Any]:
         """Shared node lifecycle: start transport and active source exactly once."""
         async with self._lock:
+            operator_hold = self._operator_stop_intent()
             prepared_checkout = None
             reserved = _yjs_authority_handoff_guard_path().exists()
             if not reserved and (self._proc is None or self._proc.poll() is not None):
@@ -7552,6 +7586,12 @@ class SupervisorManager:
                         raise RuntimeOwnershipConflict("runtime_listener_not_owned")
                 elif self.uses_checkout:
                     prepared_checkout = await self._prepare_checkout_source()
+            if operator_hold is not None and not reserved:
+                # Explicit start changes the node's desired state. Failure
+                # after that still follows the normal fenced start/recovery
+                # rules; no implicit operator stop remains from a prior run.
+                _operator_stop_intent_path().unlink(missing_ok=True)
+                self._operator_stop_receipt = None
             self._process_supervisor.request_running()
             try:
                 try:
@@ -7933,17 +7973,18 @@ class SupervisorManager:
             self._persist_runtime_state()
             return self._runtime_state_payload()
 
-    async def stop_node(self, *, reason: str = "supervisor.node.stop") -> dict[str, Any]:
+    async def stop_node(self, *, reason: str = "supervisor.node.stop", operator_stop: bool = True) -> dict[str, Any]:
         """An explicit full-node stop is distinct from Core-only retirement."""
         async with self._lock:
             if _yjs_authority_handoff_guard_path().exists():
                 raise HTTPException(status_code=409, detail="yjs_authority_handoff_reserved")
+            if operator_stop:
+                self._operator_stop_intent()
+                self._record_operator_stop(reason, confirmed=False)
             self._process_supervisor.request_stop()
             await self._process_supervisor.stop_monitor()
             await self._terminate_proc_locked(proc=self._proc, graceful=True, reason=reason, lifecycle_scope="subnet")
-            if self._proc is not None and await asyncio.to_thread(
-                _listener_running, self.runtime_host, self.active_runtime_port,
-            ):
+            if await asyncio.to_thread(_listener_running, self.runtime_host, self.active_runtime_port):
                 raise RuntimeOwnershipConflict("runtime_listener_stop_unconfirmed")
             self._last_stop_reason = reason
             await self._terminate_candidate_proc_locked(graceful=True, reason=f"{reason}.candidate")
@@ -7961,6 +8002,14 @@ class SupervisorManager:
             self._process_supervisor.track_sidecar(None)
             self._sidecar_last_restart_reason = reason
             self._process_supervisor.stopping = False
+            if ((sidecar_before.get("listener_running") or realtime_sidecar_enabled(role=self._sidecar_role()))
+                    and int(sidecar_before.get("port") or 0) > 0 and await asyncio.to_thread(
+                    _listener_running, str(sidecar_before.get("host") or "127.0.0.1"),
+                    int(sidecar_before.get("port") or 0))):
+                raise RuntimeOwnershipConflict("sidecar_listener_stop_unconfirmed")
+            if operator_stop:
+                self._operator_stop_intent()
+                self._record_operator_stop(reason, confirmed=True)
             self._persist_runtime_state()
             return self.status()
 
@@ -8733,7 +8782,29 @@ class SupervisorManager:
         self._runtime_event_publisher.start()
         _register_core_update_status_sink(self._publish_core_update_status)
         try:
-            await self.start_node(reason="supervisor.start")
+            operator_hold = self._operator_stop_intent()
+            if operator_hold is not None:
+                # An API node-stop intent is not a Core retirement or an
+                # OS-service shutdown. Even an interrupted stop cannot turn
+                # into an automatic start or an unconfirmed ownership claim.
+                self._process_supervisor.request_stop()
+                self._process_supervisor.stopping = False
+                self._last_stop_reason = str(operator_hold.get("reason") or "operator_stop")
+                if operator_hold["state"] != "confirmed":
+                    self._last_error = "operator_stop_unconfirmed; explicit reconciliation required"
+                if await asyncio.to_thread(_listener_running, self.runtime_host, self.active_runtime_port):
+                    self._last_error = "operator_stopped_node_has_unverified_runtime_listener"
+                if realtime_sidecar_listener_snapshot(role=self._sidecar_role()).get("listener_running"):
+                    self._last_error = "operator_stopped_node_has_unverified_sidecar_listener"
+                if self._last_error:
+                    # Retain the previous process proof for explicit recovery;
+                    # a read model with an unresolved stop is not a new owner.
+                    with contextlib.suppress(Exception):
+                        self._refresh_status_snapshot(reason="operator_stop_requires_reconciliation", persist=False)
+                else:
+                    self._persist_runtime_state()
+            else:
+                await self.start_node(reason="supervisor.start")
         except Exception as exc:
             if not self.uses_checkout and not isinstance(exc, RuntimeOwnershipConflict):
                 raise
@@ -8742,7 +8813,11 @@ class SupervisorManager:
             self._process_supervisor.request_stop()
             self._process_supervisor.stopping = False
             self._last_error = str(exc)
-            self._persist_runtime_state()
+            if _operator_stop_intent_path().exists():
+                with contextlib.suppress(Exception):
+                    self._refresh_status_snapshot(reason="operator_stop_unverified", persist=False)
+            else:
+                self._persist_runtime_state()
             _LOG.warning("supervised node start refused: %s", exc)
         if not self.uses_checkout:
             self._publish_core_update_status(read_core_update_status())
@@ -8768,8 +8843,10 @@ class SupervisorManager:
             )
             self._persist_runtime_state()
             return
+        if self._operator_stop_receipt is not None and self._proc is None and self._sidecar_proc is None:
+            return
         try:
-            await self.stop_node(reason="supervisor.shutdown")
+            await self.stop_node(reason="supervisor.shutdown", operator_stop=False)
         except Exception:
             _LOG.warning("failed to stop supervised node", exc_info=True)
 
@@ -8805,6 +8882,9 @@ class SupervisorManager:
             "durable_state_updated_at": durable_updated_at,
         }
         payload["update_task_running"] = self._update_state_machine.task_running()
+        payload["operator_stop"] = (None if self._operator_stop_receipt is None else {
+            key: self._operator_stop_receipt.get(key) for key in ("state", "reason", "observed_at")
+        })
         payload["runtime_event_publisher"] = self._runtime_event_publisher.snapshot()
         payload["workload_admission"] = {
             "core_update_holds_skill_migration_gate": self._skill_runtime_migration_gate_lease is not None,

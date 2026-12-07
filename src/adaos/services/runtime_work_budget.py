@@ -32,6 +32,8 @@ def _supervisor_owns_instance(state_dir: Path, instance: str, *, ready: bool = F
             return False
         if not ready:
             return True
+        if (Path(state_dir) / "supervisor/operator-stop.json").exists():
+            return False
         if not (value.get("desired_running") and value.get("managed_alive")
                 and not value.get("stopping") and value.get("runtime_state") == "ready"):
             return False

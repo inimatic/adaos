@@ -58,6 +58,40 @@ def test_checkout_launch_does_not_consult_historical_slots(monkeypatch, checkout
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_operator_stop_intent_survives_control_owner_recreation(monkeypatch, checkout, confirmed):
+    path = checkout.repo_root / "operator-stop.json"
+    monkeypatch.setattr(supervisor, "_operator_stop_intent_path", lambda: path)
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_args: False)
+    monkeypatch.setattr(supervisor, "realtime_sidecar_listener_snapshot", lambda *_args, **_kwargs: {"listener_running": False})
+    monkeypatch.setattr(supervisor, "_register_core_update_status_sink", lambda _: None)
+    original = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                            token="test", checkout_source=checkout)
+    profile = {**original.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(original, "source_profile", lambda: profile)
+    original._record_operator_stop("operator.fixture", confirmed=confirmed)
+    replacement = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                               token="test", checkout_source=checkout)
+    monkeypatch.setattr(replacement, "source_profile", lambda: profile)
+    monkeypatch.setattr(replacement._runtime_event_publisher, "start", Mock())
+    monkeypatch.setattr(replacement, "_persist_runtime_state", Mock())
+    snapshot = Mock()
+    monkeypatch.setattr(replacement, "_refresh_status_snapshot", snapshot)
+    start_node = AsyncMock()
+    monkeypatch.setattr(replacement, "start_node", start_node)
+    await replacement.start()
+    start_node.assert_not_awaited()
+    assert replacement._desired_running is False
+    assert replacement._operator_stop_receipt["state"] == ("confirmed" if confirmed else "requested")
+    if confirmed:
+        replacement._persist_runtime_state.assert_called_once()
+    else:
+        assert replacement._last_error.startswith("operator_stop_unconfirmed")
+        snapshot.assert_called_once_with(reason="operator_stop_requires_reconciliation", persist=False)
+        replacement._persist_runtime_state.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_core_restarts_and_full_node_stop_share_lifecycle(monkeypatch, checkout):
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
                                            token="test", checkout_source=checkout)
@@ -69,6 +103,9 @@ async def test_core_restarts_and_full_node_stop_share_lifecycle(monkeypatch, che
     monkeypatch.setattr(manager, "_persist_runtime_state", Mock())
     monkeypatch.setattr(manager, "_runtime_state_payload", lambda: {})
     monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: checkout.repo_root / "no-guard")
+    monkeypatch.setattr(supervisor, "_operator_stop_intent_path", lambda: checkout.repo_root / "fixture-stop-receipt.json")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
     stop_scopes = []
     started = []
     sidecar = SimpleNamespace(pid=10, poll=lambda: None)
@@ -117,6 +154,7 @@ async def test_core_restarts_and_full_node_stop_share_lifecycle(monkeypatch, che
     assert manager._proc is current and manager._sidecar_proc is sidecar
     assert len(stop_scopes) == 2
     await manager.stop_node()
+    assert manager._operator_stop_intent()["state"] == "confirmed"
     assert stop_scopes[-1] == "subnet"
     stop_sidecar.assert_awaited_once_with(sidecar)
     assert manager._proc is None and manager._sidecar_proc is None
@@ -135,6 +173,7 @@ async def test_unknown_checkout_runtime_does_not_touch_sidecar(monkeypatch, chec
     monkeypatch.setattr(manager, "_spawn_sidecar_locked", spawn)
     with pytest.raises(RuntimeError, match="not_owned"):
         await manager.start_node()
+    assert manager._operator_stop_intent() is None
     spawn.assert_not_awaited()
 
 
