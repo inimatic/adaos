@@ -137,14 +137,12 @@ class NotificationStory:
 
     def evaluate(self, notification_id: str) -> dict:
         """Simulate attention using the real policy; receipt is never provider proof."""
-        from adaos.services.notifications.policy import evaluate
         notice = self.service.get(self.binding.principal_ref, notification_id)
         if not notice:
             raise PermissionError("notification belongs to another fixture")
         prefs = self.service.preferences.read(self.binding.principal_ref, self.binding.subnet_ref)
-        with self.service.store.connect() as con:
-            endpoints = self.service._endpoints(con, self.binding.principal_ref, self.binding.subnet_ref)
-        plan = evaluate({**notice, "test_only": False}, prefs, endpoints, now=self.now)
+        with self.service.store.connect(read_only=True) as con:
+            plan, _ = self.service.evaluate_delivery(con, {**notice, "test_only": False}, prefs, now=self.now)
         return {**plan, "test_only": True, "provider_calls": 0}
 
 
