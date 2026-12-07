@@ -296,15 +296,25 @@ class DesktopAccessService:
 
 
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,
-                               *, administer: bool = False) -> None:
+                               *, administer: bool = False, close_busy=None) -> None:
     """Expire idle attachments as well as checking access on every data frame."""
+    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+
     while True:
         await asyncio.sleep(1)
         try:
-            if desktop_id is None:
-                await asyncio.to_thread(lambda: DesktopAccessService().require(principal, None, administer=administer))
-            else:
-                await asyncio.to_thread(lambda: DesktopAccessService().require_attachment(principal, desktop_id))
+            def check():
+                if desktop_id is None:
+                    DesktopAccessService().require(principal, None, administer=administer)
+                else:
+                    DesktopAccessService().require_attachment(principal, desktop_id)
+
+            await asyncio.wait_for(run_runtime_browser_control(check), timeout=2.0)
+        except (BrowserControlBusy, asyncio.TimeoutError):
+            # Do not keep a potentially revoked attachment alive indefinitely
+            # behind a busy policy store, or misreport overload as a denial.
+            await (close_busy or close)()
+            return
         except (PermissionError, ValueError, RuntimeError):
             await close()
             return

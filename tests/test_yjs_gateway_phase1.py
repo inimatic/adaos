@@ -5240,6 +5240,16 @@ def test_device_register_websocket_path_does_not_serialize_post_projection(monke
         assert responses[-1]["ok"] is True
         await asyncio.wait_for(post_started.wait(), timeout=0.2)
         assert published == []
+        # A retry still gets its own ACK but must not start the same expensive
+        # presence/catalog post-projection a second time.
+        assert await gateway_module.process_events_command(
+            kind="device.register", cmd_id="cmd-deferred-retry",
+            payload={"device_id": "dev-deferred", "webspace_id": "ops"},
+            device_id="dev-deferred", webspace_id="default",
+            send_response=_send_response, defer_device_register_post=True,
+        ) == "ops"
+        assert responses[-1]["ok"] is True
+        assert len(gateway_module._DEVICE_REGISTER_POST_TASKS) == 1
         release_post.set()
         await asyncio.gather(*tuple(gateway_module._DEVICE_REGISTER_POST_TASKS))
 
@@ -7118,7 +7128,7 @@ def test_yws_admission_retires_terminal_sockets_but_preserves_healthy_capacity(
     gateway_module._untrack_yws_connection("desktop", other)
 
 
-@pytest.mark.parametrize("stage", ["presence_cancelled", "access_watch_failed", "repair_replay_failed"])
+@pytest.mark.parametrize("stage", ["presence_cancelled", "presence_blocked", "access_watch_failed", "repair_replay_failed"])
 def test_yws_admission_releases_capacity_across_setup_and_companion_exit(
     stage, monkeypatch, isolated_yws_admissions
 ) -> None:
@@ -7148,7 +7158,11 @@ def test_yws_admission_releases_capacity_across_setup_and_companion_exit(
 
         async def _presence(*args, **kwargs):
             if stage == "presence_cancelled":
+                finished_companion.set()
                 raise asyncio.CancelledError()
+            if stage == "presence_blocked":
+                finished_companion.set()
+                await asyncio.Future()
 
         async def _watch(*args, **kwargs):
             if stage == "access_watch_failed":
@@ -7170,13 +7184,10 @@ def test_yws_admission_releases_capacity_across_setup_and_companion_exit(
         monkeypatch.setattr(gateway_module, "_update_device_presence", _presence)
         monkeypatch.setattr(gateway_module, "_flush_pending_effective_repair_replays", _replay)
         monkeypatch.setattr(gateway_module, "_publish_runtime_event", lambda *args, **kwargs: None)
-        if stage == "presence_cancelled":
-            with pytest.raises(asyncio.CancelledError):
-                await gateway_module._yws_impl(_FakeWebSocket(), "desktop")
-            assert not entered_room
-        else:
-            await gateway_module._yws_impl(_FakeWebSocket(), "desktop")
-            assert entered_room
+        await gateway_module._yws_impl(_FakeWebSocket(), "desktop")
+        # Best-effort presence may be cancelled or blocked independently of
+        # admission. The room must serve, and capacity must still retire.
+        assert entered_room
         assert gateway_module._ACTIVE_YWS_CONNECTIONS == {}
         assert gateway_module._ACTIVE_YWS_CLIENTS == {}
         assert isolated_yws_admissions["active_connections"] == 0
@@ -7316,6 +7327,12 @@ def test_events_ws_refreshes_snapshots_for_new_shared_consumer_without_duplicate
         async def receive_text(self) -> str:
             message = next(self.messages, None)
             if message is None:
+                # A real consumer remains connected while its ordered
+                # subscription worker publishes the two requested snapshots.
+                async def wait_snapshots():
+                    while len(projection_snapshots) < 2:
+                        await asyncio.sleep(0.001)
+                await asyncio.wait_for(wait_snapshots(), timeout=2)
                 raise gateway_module.WebSocketDisconnect()
             return json.dumps(message)
 
@@ -7352,8 +7369,77 @@ def test_events_ws_refreshes_snapshots_for_new_shared_consumer_without_duplicate
     assert stream_snapshots == snapshots
     assert projection_snapshots == snapshots
     assert demand_changes == ["subscribed", "unsubscribed"]
-    assert len(approval_threads) == 3
+    assert len(approval_threads) == 2  # identical outstanding subscription coalesced
     assert all(thread != owner_thread for thread in approval_threads + demand_threads)
+
+
+def test_events_ws_registration_ack_is_not_blocked_by_snapshot_worker(monkeypatch) -> None:
+    from adaos.services import desktop_access
+
+    snapshot_entered = threading.Event()
+    release_snapshot = threading.Event()
+    observed: list[str] = []
+    bus = _FakeBus()
+
+    async def _exercise() -> None:
+        ack = asyncio.Event()
+
+        class Browser:
+            query_params: dict[str, str] = {}
+            headers: dict[str, str] = {}
+            scope = {"client": ("127.0.0.1", 9348)}
+            step = 0
+
+            async def accept(self):
+                pass
+
+            async def receive_text(self):
+                self.step += 1
+                if self.step == 1:
+                    return json.dumps({"type": "subscribe", "topics": ["node.status"]})
+                if self.step == 2:
+                    async def wait_snapshot():
+                        while not snapshot_entered.is_set():
+                            await asyncio.sleep(0.001)
+                    await asyncio.wait_for(wait_snapshot(), 2)
+                    return json.dumps({"ch": "events", "t": "cmd", "id": "register", "kind": "device.register", "payload": {"device_id": "busy-browser", "webspace_id": "desktop"}})
+                await asyncio.wait_for(ack.wait(), 1)
+                assert not release_snapshot.is_set()
+                release_snapshot.set()
+                raise gateway_module.WebSocketDisconnect()
+
+            async def send_text(self, message):
+                row = json.loads(message)
+                if row.get("t") == "ack" and row.get("id") == "register":
+                    assert row.get("ok") is True
+                    observed.append("ack")
+                    ack.set()
+
+        def blocked_snapshot(*_args):
+            snapshot_entered.set()
+            assert release_snapshot.wait(5)
+            observed.append("snapshot_complete")
+
+        async def register(**kwargs):
+            await kwargs["send_response"]({"ch": "events", "t": "ack", "id": kwargs["cmd_id"], "ok": True})
+            return "desktop"
+
+        monkeypatch.setattr(desktop_access, "filter_desktop_topics", lambda _, topics: topics)
+        monkeypatch.setattr(gateway_module, "get_agent_ctx", lambda: SimpleNamespace(bus=bus))
+        monkeypatch.setattr(gateway_module, "_request_ws_subscription_snapshots", blocked_snapshot)
+        monkeypatch.setattr(gateway_module, "process_events_command", register)
+        monkeypatch.setattr(gateway_module, "_publish_ws_subscription_change", lambda *args: None)
+        gateway_module._WS_EVENT_SUBSCRIBERS.clear()
+        gateway_module._WS_EVENT_FORWARDER_INSTALLED = False
+        try:
+            await asyncio.wait_for(gateway_module.events_ws(Browser()), 4)
+        finally:
+            release_snapshot.set()
+            gateway_module._WS_EVENT_SUBSCRIBERS.clear()
+            gateway_module._WS_EVENT_FORWARDER_INSTALLED = False
+
+    asyncio.run(_exercise())
+    assert observed == ["ack", "snapshot_complete"]
 
 
 def test_iter_initial_ws_event_messages_includes_hub_node_status(monkeypatch) -> None:

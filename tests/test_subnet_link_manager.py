@@ -674,6 +674,41 @@ def test_update_member_snapshot_reconnect_reuses_cached_material_fingerprint(mon
     assert fake_directory.heartbeats == [("member-1", 130.0, "ready")]
 
 
+def test_runtime_observation_refreshes_only_on_runtime_reports_and_survives_version_skew(monkeypatch):
+    fake_bus = _FakeBus()
+    fake_directory = _FakeDirectory()
+    monkeypatch.setattr(mod, "get_ctx", lambda: _FakeCtx(fake_bus))
+    monkeypatch.setattr("adaos.services.registry.subnet_directory.get_directory", lambda: fake_directory)
+    manager = mod.HubLinkManager()
+    monkeypatch.setattr(mod, "_HUB_MANAGER", manager)
+    manager._links["member-1"] = mod.HubMemberLink(node_id="member-1", websocket=_FakeWebSocket())
+    first = {"node_id": "member-1", "captured_at": 100.0, "build": {"version": "0.1.2"},
+             "runtime_status": {"version": "0.1.2", "runtime_instance_id": "rt-a-first",
+                                "observed_at": 100.0, "received_at": 100.0}}
+    assert asyncio.run(manager.update_member_status("member-1", status=first))["changed"]
+    before = mod.peek_member_runtime_reports()["member-1"]
+    assert before["received_at"] is not None
+    heartbeat = dict(first, captured_at=101.0, runtime_status=dict(first["runtime_status"], observed_at=101.0, received_at=101.0))
+    assert not asyncio.run(manager.update_member_status("member-1", status=heartbeat))["changed"]
+    assert len(fake_directory.calls) == 1
+    changed = dict(heartbeat, runtime_status=dict(heartbeat["runtime_status"], runtime_instance_id="rt-a-second"))
+    assert asyncio.run(manager.update_member_status("member-1", status=changed))["changed"]
+    asyncio.run(manager.unregister("member-1"))
+    assert mod.peek_member_runtime_reports()["member-1"]["received_at"] is None
+    manager._links["member-1"] = mod.HubMemberLink(node_id="member-1", websocket=_FakeWebSocket())
+    assert mod.peek_member_runtime_reports()["member-1"]["received_at"] is None
+    # First reconnect traffic that is not a runtime report does not make
+    # the previous instance authoritative on the new physical link.
+    asyncio.run(manager.update_member_status("member-1", status={"node_names": ["Member"]}))
+    assert mod.peek_member_runtime_reports()["member-1"]["received_at"] is None
+    older = {"node_id": "member-1", "captured_at": 104.0, "build": {"version": "0.1.1"}}
+    asyncio.run(manager.update_member_status("member-1", status=older))
+    recovered = mod.peek_member_runtime_reports()["member-1"]
+    assert recovered["received_at"] is not None
+    assert "runtime_status" not in recovered["snapshot"]
+    assert recovered["snapshot"]["build"]["version"] == "0.1.1"
+
+
 def test_update_member_snapshot_heartbeat_refreshes_runtime_snapshot(monkeypatch) -> None:
     fake_bus = _FakeBus()
     fake_directory = _FakeDirectory()

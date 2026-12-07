@@ -378,7 +378,7 @@
 			}
 		},
 		"data_routes": {
-			"description": "Reviewable browser-facing data route plan. Each entry states whether a surface uses Yjs, stream, details/tool, skill-local storage, or diagnostic logs, plus the expected budget and guard visibility.",
+			"description": "Reviewable browser-facing data route plan. Each entry states whether a surface uses Yjs, stream, a Core-owned read API, details/tool, skill-local storage, or diagnostic logs, plus the expected budget and guard visibility.",
 			"type": "array",
 			"items": { "$ref": "#/$defs/dataRoute" }
 		},
@@ -639,7 +639,7 @@
 				"surface": { "type": "string", "minLength": 1 },
 				"route": {
 					"type": "string",
-					"enum": ["yjs", "stream", "tool", "details", "tool/details", "skill-local", "disk", "360log", "disk/360log"],
+					"enum": ["yjs", "stream", "api", "tool", "details", "tool/details", "skill-local", "disk", "360log", "disk/360log"],
 					"description": "Status cards/statusPlane are compact indexes over these routes, not valid data routes."
 				},
 				"owner": { "type": "string", "minLength": 1 },

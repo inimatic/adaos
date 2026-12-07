@@ -590,6 +590,10 @@ def _hub_route_local_http_timeout(path: str, headers: Any | None = None) -> tupl
     path_norm = "/" + str(path or "").split("?", 1)[0].lstrip("/")
     if path_norm in ("/api/node/status", "/api/ping", "/healthz"):
         return (0.5, 1.2)
+    if path_norm == "/api/node/runtime-status":
+        # The Core status read has a bounded 3s member observation wait.
+        # Leave enough time to return its explicit unavailable response.
+        return (0.5, 4.5)
     if re.match(r"^/api/skills/[^/]+/files/", path_norm):
         return (3.0, 300.0)
     if re.match(r"^/api/builder/projects/skill/[^/]+/artifacts/[^/]+/[^/]+/content$", path_norm):
@@ -727,6 +731,7 @@ def _hub_route_should_resend_http_resp(path: Any) -> bool:
     path_norm = "/" + str(path or "").split("?", 1)[0].lstrip("/")
     if path_norm in (
         "/api/node/status",
+        "/api/node/runtime-status",
         "/api/ping",
         "/healthz",
         "/api/supervisor/public/update-status",

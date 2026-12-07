@@ -1,9 +1,9 @@
 import os
-import asyncio
 
 from fastapi import Header, HTTPException, Request, status
 
 from adaos.services.agent_context import get_ctx
+from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
 
 
 def _expected_token() -> str:
@@ -56,12 +56,17 @@ async def require_token(
         from adaos.services.desktop_access import DesktopAccessService
         from adaos.services.policy.caller import CallerAccessDenied
         try:
-            principal = DesktopAccessService().authenticate(desktop_credential)
+            principal = await run_runtime_browser_control(
+                lambda: DesktopAccessService().authenticate(desktop_credential)
+            )
+        except BrowserControlBusy as exc:
+            raise HTTPException(status_code=503, detail="browser_control_busy",
+                                headers={"Retry-After": "1"}) from exc
         except (CallerAccessDenied, ValueError, TypeError) as exc:
             raise HTTPException(status_code=401, detail="desktop_credential_invalid") from exc
         # Desktop credentials are purpose-bound. A forwarded node token must
         # never silently elevate them on an unrelated administrative API.
-        allowed_reads = {"/api/node/status", "/api/node/summary", "/api/ping"}
+        allowed_reads = {"/api/node/status", "/api/node/summary", "/api/node/runtime-status", "/api/ping"}
         if request.method not in {"GET", "HEAD"} or request.url.path not in allowed_reads:
             raise HTTPException(status_code=403, detail="desktop_credential_scope_denied")
         request.state.adaos_verified_caller = principal.actor
@@ -111,13 +116,18 @@ async def require_tool_caller(request: Request) -> None:
         from adaos.services.desktop_access import DesktopAccessService
         from adaos.domain.personalization_access import ScopeRef
         try:
-            principal = await asyncio.to_thread(connection_principal, request)
+            principal = await run_runtime_browser_control(connection_principal, request)
             body = await request.json()
             context, arguments = body.get("context") or {}, body.get("arguments") or {}
             target = str(context.get("webspace_id") or "").strip()
             if not target or (arguments.get("webspace_id") and str(arguments["webspace_id"]) != target):
                 raise PermissionError("desktop_tool_scope_required")
-            await asyncio.to_thread(DesktopAccessService().require, principal, target)
+            await run_runtime_browser_control(
+                lambda: DesktopAccessService().require(principal, target)
+            )
+        except BrowserControlBusy as exc:
+            raise HTTPException(status_code=503, detail="browser_control_busy",
+                                headers={"Retry-After": "1"}) from exc
         except (PermissionError, ValueError, TypeError, AttributeError) as exc:
             raise HTTPException(status_code=403, detail="desktop_tool_access_denied") from exc
         request.state.adaos_verified_caller = principal.actor

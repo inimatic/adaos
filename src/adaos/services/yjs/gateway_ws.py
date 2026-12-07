@@ -76,6 +76,7 @@ from adaos.services.webio_snapshot_demand import request_snapshot_event, snapsho
 from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
+from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
 
 router = APIRouter()
 _log = logging.getLogger("adaos.events_ws")
@@ -811,6 +812,7 @@ _LIVE_ROOM_REFRESH_RECENT: deque[dict[str, Any]] = deque(maxlen=_LIVE_ROOM_REFRE
 _DEVICE_REGISTER_DIAG_LOCK = threading.RLock()
 _DEVICE_REGISTER_RECENT: deque[dict[str, Any]] = deque(maxlen=64)
 _DEVICE_REGISTER_POST_TASKS: set[asyncio.Task[Any]] = set()
+_DEVICE_REGISTER_POST_INFLIGHT: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 
 
 def _record_device_register_diagnostic(value: Mapping[str, Any]) -> None:
@@ -9846,11 +9848,18 @@ async def _require_gateway_desktop_access(
         else:
             service.require(principal, webspace_id)
 
-    await asyncio.to_thread(check)
+    await run_runtime_browser_control(check)
 
 
 async def _workspace_bootstrap_snapshot(webspace_id: str) -> dict[str, Any]:
-    return await asyncio.to_thread(_workspace_bootstrap_snapshot_sync, webspace_id)
+    return await run_runtime_browser_control(_workspace_bootstrap_snapshot_sync, webspace_id)
+
+
+async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = False) -> None:
+    """Backpressure is retriable transport state, never an authentication result."""
+    if accepted or await _accept_websocket(websocket, channel="browser.control.busy"):
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1013, reason="browser_control_busy")
 
 
 async def ensure_webspace_ready(webspace_id: str, scenario_id: str | None = None) -> None:
@@ -10296,8 +10305,11 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     from adaos.services.desktop_access import watch_desktop_access
     from adaos.services.policy.caller import CallerAccessDenied
     try:
-        desktop_principal = await asyncio.to_thread(connection_principal, websocket)
+        desktop_principal = await run_runtime_browser_control(connection_principal, websocket)
         await _require_gateway_desktop_access(desktop_principal, webspace_id, attachment=True)
+    except BrowserControlBusy:
+        await _close_browser_control_busy(websocket)
+        return
     except (CallerAccessDenied, ValueError):
         if await _accept_websocket(websocket, channel="yws.desktop_access_denied"):
             await websocket.close(code=1008, reason="desktop_access_denied")
@@ -10333,12 +10345,18 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     )
     browser_metadata = _browser_session_metadata(params)
 
-    if _development_webspace_access_denied(
-        webspace_id,
-        routed=str(params.get("adaos_routed") or "").strip() == "1",
-        development_access=(str(params.get("adaos_development_access") or "").strip() == "1"
-                            or bool(desktop_principal.session_id)),
-    ):
+    try:
+        development_denied = await run_runtime_browser_control(
+            _development_webspace_access_denied,
+            webspace_id,
+            routed=str(params.get("adaos_routed") or "").strip() == "1",
+            development_access=(str(params.get("adaos_development_access") or "").strip() == "1"
+                                or bool(desktop_principal.session_id)),
+        )
+    except BrowserControlBusy:
+        await _close_browser_control_busy(websocket)
+        return
+    if development_denied:
         if await _accept_websocket(websocket, channel="yws.development_access_denied"):
             try:
                 await websocket.close(code=1008, reason="development_access_required")
@@ -10366,7 +10384,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         reason = _browser_env_rejected_reason(dev_id, browser_metadata)
         allowed = reason is None
         if allowed:
-            allowed, reason = await asyncio.to_thread(authorize_link, "browser", dev_id)
+            allowed, reason = await run_runtime_browser_control(authorize_link, "browser", dev_id)
         if not allowed:
             reason_token = str(reason or "denied").strip().lower() or "denied"
             try:
@@ -10391,6 +10409,11 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
                 except Exception:
                     pass
             return
+    except BrowserControlBusy:
+        # Do not let executor saturation fall through the legacy link-policy
+        # storage-error recovery. No attachment was admitted.
+        await _close_browser_control_busy(websocket)
+        return
     except Exception:
         _ylog.debug("browser access policy check failed webspace=%s dev=%s attempt=%s", webspace_id, dev_id, attempt_id, exc_info=True)
     if not _yws_direct_transport_enabled():
@@ -10489,6 +10512,10 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     adapter.desktop_principal = desktop_principal
     try:
         room_ref = await _acquire_yws_room(webspace_id, dev_id, yws_attempt_id=attempt_id)
+    except BrowserControlBusy:
+        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason="browser_control_busy")
+        await _close_browser_control_busy(websocket, accepted=True)
+        return
     except asyncio.TimeoutError:
         _remember_yws_attempt(attempt_id, "room_timeout")
         _ylog.warning(
@@ -10508,47 +10535,54 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     yws_opened_at = time.time()
     repair_replay_task: asyncio.Task[None] | None = None
     desktop_access_watch: asyncio.Task[None] | None = None
+    attachment_projection_task: asyncio.Task[None] | None = None
     _track_yws_connection(webspace_id, websocket, device_id=dev_id)
     try:
         _record_yws_open(webspace_id, dev_id)
         _remember_yws_attempt(attempt_id, "open")
-        # Everything after admission belongs to this handler, including the
-        # asynchronous presence/registry setup before the first room frame.
-        try:
-            await _update_device_presence(webspace_id, dev_id)
-        except Exception:
-            _ylog.debug(
-                "failed to project device presence after yws room admission webspace=%s dev=%s attempt=%s",
-                webspace_id,
-                dev_id,
-                attempt_id,
-                exc_info=True,
+        # Presence and the access-link inventory are projections of an already
+        # admitted connection, not additional admission gates. A blocked
+        # registry worker must not prevent the first binary sync frame.
+        async def _project_admitted_attachment() -> None:
+            _publish_runtime_event(
+                "browser.session.changed",
+                {
+                    "device_id": dev_id,
+                    "webspace_id": webspace_id,
+                    "connection_state": "connected",
+                    "yjs_channel_state": "open",
+                    "yjs_attempt_id": attempt_id,
+                    "client_yws_attempt_id": client_attempt_id or None,
+                    "source": "yws.gateway",
+                },
             )
-        try:
-            from adaos.services.access_links import touch_browser_session
+            try:
+                await _update_device_presence(webspace_id, dev_id)
+            except Exception:
+                _ylog.debug(
+                    "failed to project device presence after yws room admission webspace=%s dev=%s attempt=%s",
+                    webspace_id, dev_id, attempt_id, exc_info=True,
+                )
+            try:
+                from adaos.services.access_links import touch_browser_session
 
-            await asyncio.to_thread(
-                touch_browser_session,
-                dev_id,
-                webspace_id=webspace_id,
-                connection_state="connected",
-                online=True,
-                **browser_metadata,
-            )
-        except Exception:
-            _ylog.debug("browser access registry open update failed webspace=%s dev=%s", webspace_id, dev_id, exc_info=True)
-        _publish_runtime_event(
-            "browser.session.changed",
-            {
-                "device_id": dev_id,
-                "webspace_id": webspace_id,
-                "connection_state": "connected",
-                "yjs_channel_state": "open",
-                "yjs_attempt_id": attempt_id,
-                "client_yws_attempt_id": client_attempt_id or None,
-                "source": "yws.gateway",
-            },
-        )
+                projection_write = asyncio.create_task(asyncio.to_thread(
+                    touch_browser_session,
+                    dev_id,
+                    webspace_id=webspace_id,
+                    connection_state="connected",
+                    online=True,
+                    **browser_metadata,
+                ))
+                try:
+                    await asyncio.shield(projection_write)
+                except asyncio.CancelledError:
+                    # Native registry work cannot necessarily be cancelled.
+                    # Finish it before teardown writes the terminal state.
+                    await asyncio.gather(projection_write, return_exceptions=True)
+                    raise
+            except Exception:
+                _ylog.debug("browser access registry open update failed webspace=%s dev=%s", webspace_id, dev_id, exc_info=True)
         repair_replay_task = asyncio.create_task(
             _flush_pending_effective_repair_replays(
                 room_ref,
@@ -10561,7 +10595,13 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         async def _close_revoked_desktop():
             await websocket.close(code=1008, reason="desktop_access_revoked")
 
-        desktop_access_watch = asyncio.create_task(watch_desktop_access(desktop_principal, webspace_id, _close_revoked_desktop))
+        desktop_access_watch = asyncio.create_task(watch_desktop_access(
+            desktop_principal, webspace_id, _close_revoked_desktop,
+            close_busy=lambda: _close_browser_control_busy(websocket, accepted=True),
+        ))
+        attachment_projection_task = asyncio.create_task(
+            _project_admitted_attachment(), name=f"yws-attach-projection:{attempt_id}",
+        )
         await room_ref.serve(adapter)
     except asyncio.CancelledError:
         adapter.close_initiator = "server"
@@ -10583,7 +10623,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         # Release the admission before awaiting any companion task or registry
         # IO. In particular, a failed access watcher must not leak capacity.
         # Replacement/revocation may have already retired this exact socket.
-        companions = [task for task in (desktop_access_watch, repair_replay_task) if task is not None]
+        companions = [task for task in (desktop_access_watch, repair_replay_task, attachment_projection_task) if task is not None]
         for task in companions:
             task.cancel()
         _untrack_yws_connection(webspace_id, websocket)
@@ -10740,8 +10780,10 @@ async def browser_session_authorize(
     if request is not None:
         from adaos.apps.api.desktop_access import connection_principal
         try:
-            principal = await asyncio.to_thread(connection_principal, request)
+            principal = await run_runtime_browser_control(connection_principal, request)
             await _require_gateway_desktop_access(principal, webspace_id, attachment=True)
+        except BrowserControlBusy as exc:
+            raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
         except (PermissionError, ValueError, RuntimeError):
             return _browser_auth_response_payload(dev_id=dev_id, webspace_id=webspace_id,
                                                   allowed=False, reason="desktop_access_denied")
@@ -10776,12 +10818,17 @@ async def browser_session_authorize(
         if value is not None:
             metadata_params[key] = value
     metadata = _browser_session_metadata(metadata_params)
-    if _development_webspace_access_denied(
-        webspace_id,
-        routed=str(x_adaos_route_authenticated or "").strip() == "1",
-        development_access=(str(x_adaos_development_access or "").strip() == "1"
-                            or bool(principal and principal.session_id)),
-    ):
+    try:
+        development_denied = await run_runtime_browser_control(
+            _development_webspace_access_denied,
+            webspace_id,
+            routed=str(x_adaos_route_authenticated or "").strip() == "1",
+            development_access=(str(x_adaos_development_access or "").strip() == "1"
+                                or bool(principal and principal.session_id)),
+        )
+    except BrowserControlBusy as exc:
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
+    if development_denied:
         return _browser_auth_response_payload(
             dev_id=dev_id,
             webspace_id=webspace_id,
@@ -10794,7 +10841,7 @@ async def browser_session_authorize(
         reason = _browser_env_rejected_reason(dev_id, metadata)
         allowed = reason is None
         if allowed:
-            allowed, reason = await asyncio.to_thread(authorize_link, "browser", dev_id)
+            allowed, reason = await run_runtime_browser_control(authorize_link, "browser", dev_id)
         if not allowed:
             try:
                 await asyncio.to_thread(
@@ -10813,6 +10860,8 @@ async def browser_session_authorize(
             allowed=allowed,
             reason=reason,
         )
+    except BrowserControlBusy as exc:
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
     except Exception:
         _ylog.debug(
             "browser session authorize policy check failed webspace=%s dev=%s",
@@ -10961,7 +11010,10 @@ async def _process_events_command_impl(
 
     try:
         principal = desktop_principal or (DesktopPrincipal(verified_owner, verified_owner.id if verified_owner.kind == "session" else None) if verified_owner else None)
-        await asyncio.to_thread(require_desktop_command, kind, payload, webspace_id, principal)
+        await run_runtime_browser_control(require_desktop_command, kind, payload, webspace_id, principal)
+    except BrowserControlBusy:
+        await _ack(False, error="browser_control_busy")
+        return None
     except CallerAccessDenied as exc:
         await _ack(False, error=str(exc))
         return None
@@ -10977,11 +11029,13 @@ async def _process_events_command_impl(
         # Persistent relation lookup performs SQLite setup/read work. Keep the
         # first cache miss away from the owner event loop so an events command
         # cannot stall the sibling Yjs WebSocket handshake.
-        payload = await asyncio.to_thread(
-            _verified_builder_preview_control_payload,
-            kind,
-            payload,
-        )
+        try:
+            payload = await run_runtime_browser_control(
+                _verified_builder_preview_control_payload, kind, payload,
+            )
+        except BrowserControlBusy:
+            await _ack(False, error="browser_control_busy")
+            return None
 
     if kind == "desktop.projection.ack":
         from adaos.services.yjs.projection_convergence import acknowledge
@@ -11221,12 +11275,37 @@ async def _process_events_command_impl(
                 )
 
         if defer_device_register_post:
+            actor = getattr(principal, "actor", None)
+            post_key = (
+                asyncio.get_running_loop(), str(captured_ws), str(captured_device),
+                str(getattr(actor, "kind", "")), str(getattr(actor, "id", "")),
+                str(getattr(principal, "session_id", "") or ""),
+                json.dumps(browser_metadata, sort_keys=True, separators=(",", ":"), default=str),
+            )
+            existing_post = _DEVICE_REGISTER_POST_INFLIGHT.get(post_key)
+            if existing_post is not None and not existing_post.done():
+                # The control ACK is still per command. Identical retries do
+                # not start another inventory/room projection behind the first.
+                _record_device_register_diagnostic({
+                    "recorded_at": time.time(), "device_id": str(captured_device),
+                    "webspace_id": str(captured_ws), "status": "post_coalesced",
+                    "queue_age_ms": queue_age_ms, "ack_ms": ack_ms,
+                    "total_ms": _elapsed_ms_since(register_started),
+                })
+                return new_webspace
             task = asyncio.create_task(
                 _complete_post_registration(),
                 name=f"device-register-post:{captured_ws}:{captured_device}",
             )
             _DEVICE_REGISTER_POST_TASKS.add(task)
-            task.add_done_callback(_DEVICE_REGISTER_POST_TASKS.discard)
+            _DEVICE_REGISTER_POST_INFLIGHT[post_key] = task
+
+            def _complete_post_task(completed: asyncio.Task[Any]) -> None:
+                _DEVICE_REGISTER_POST_TASKS.discard(completed)
+                if _DEVICE_REGISTER_POST_INFLIGHT.get(post_key) is completed:
+                    _DEVICE_REGISTER_POST_INFLIGHT.pop(post_key, None)
+
+            task.add_done_callback(_complete_post_task)
             return new_webspace
 
         await _complete_post_registration()
@@ -12037,7 +12116,11 @@ async def events_ws(websocket: WebSocket):
     """
     if not await _accept_websocket(websocket, channel="events"):
         return
-    verified_owner = _events_verified_owner(websocket)
+    try:
+        verified_owner = await run_runtime_browser_control(_events_verified_owner, websocket)
+    except BrowserControlBusy:
+        await _close_browser_control_busy(websocket, accepted=True)
+        return
     if verified_owner is None:
         await websocket.close(code=1008, reason="desktop_authentication_required")
         return
@@ -12073,6 +12156,62 @@ async def events_ws(websocket: WebSocket):
     signaling_lock = asyncio.Lock()
     desktop_principal = websocket.scope.get("adaos_desktop_principal")
     sidecar_bridge_attached = False
+    subscription_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
+    last_subscription_key: tuple[Any, ...] | None = None
+
+    def _subscription_key(message: dict[str, Any]) -> tuple[Any, ...] | None:
+        topics = message.get("topics")
+        if (not isinstance(topics, list) or len(topics) > 256
+                or not all(isinstance(topic, str) for topic in topics)):
+            return None
+        return message.get("type"), tuple(sorted(set(topics))), message.get("refresh") is True
+
+    async def _subscription_worker() -> None:
+        nonlocal last_subscription_key
+        from adaos.services.desktop_access import filter_desktop_topics
+
+        while True:
+            message = await subscription_queue.get()
+            try:
+                if message.get("type") == "subscribe":
+                    approved = await run_runtime_browser_control(
+                        filter_desktop_topics, desktop_principal, message.get("topics"),
+                    )
+                    added, aliases = _register_ws_event_subscriptions(websocket, ws_loop, approved)
+                    connection_id = str(id(websocket))
+                    await _notify_ws_subscription_change(websocket, added, "subscribed")
+                    snapshot_topics = added | aliases
+                    if message.get("refresh") is True:
+                        snapshot_topics |= _normalize_ws_event_topics(approved)
+                    if snapshot_topics:
+                        await _send_initial_ws_event_messages(websocket, snapshot_topics)
+                        snapshot = asyncio.create_task(asyncio.to_thread(
+                            _request_ws_subscription_snapshots, snapshot_topics, connection_id,
+                        ))
+                        try:
+                            await asyncio.shield(snapshot)
+                        except asyncio.CancelledError:
+                            # Do not let a native snapshot publisher outlive
+                            # the corresponding terminal unsubscribe.
+                            await asyncio.gather(snapshot, return_exceptions=True)
+                            raise
+                else:
+                    removed = _unregister_ws_event_subscription_topics(websocket, message.get("topics"))
+                    await _notify_ws_subscription_change(websocket, removed, "unsubscribed")
+            except BrowserControlBusy:
+                await _close_browser_control_busy(websocket, accepted=True)
+                return
+            except Exception:
+                _log.warning("events subscription processing failed", exc_info=True)
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1011, reason="subscription_failed")
+                return
+            finally:
+                subscription_queue.task_done()
+                if subscription_queue.empty():
+                    last_subscription_key = None
+
+    subscription_task = asyncio.create_task(_subscription_worker(), name="events-subscriptions")
 
     async def _handle_command(msg: dict[str, Any], default_webspace: str) -> None:
         nonlocal device_id, sidecar_bridge_attached
@@ -12087,7 +12226,7 @@ async def events_ws(websocket: WebSocket):
                 await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "core_bridge_inactive"})
                 return
         try:
-            await asyncio.to_thread(require_desktop_command, kind, payload, webspace_id, desktop_principal)
+            await run_runtime_browser_control(require_desktop_command, kind, payload, webspace_id, desktop_principal)
         except (CallerAccessDenied, ValueError, RuntimeError) as exc:
             await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": str(exc)})
             return
@@ -12101,7 +12240,12 @@ async def events_ws(websocket: WebSocket):
                     await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "core_bridge_inactive"})
                     return
                 try:
-                    await asyncio.to_thread(DesktopAccessService().require_attachment, desktop_principal, webspace_id)
+                    await run_runtime_browser_control(
+                        lambda: DesktopAccessService().require_attachment(desktop_principal, webspace_id)
+                    )
+                except BrowserControlBusy:
+                    await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "browser_control_busy"})
+                    return
                 except (PermissionError, ValueError, RuntimeError):
                     await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "desktop_access_denied"})
                     return
@@ -12211,6 +12355,8 @@ async def events_ws(websocket: WebSocket):
                         desktop_principal=desktop_principal,
                     )
                     await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": True, "data": answer})
+                except BrowserControlBusy:
+                    await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "browser_control_busy"})
                 except Exception as e:
                     _log.error(f"rtc.offer failed: {e!r}", exc_info=True)
                     await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": f"rtc_offer_failed: {e}"})
@@ -12291,25 +12437,21 @@ async def events_ws(websocket: WebSocket):
             except Exception:
                 continue
 
-            if msg.get("type") == "subscribe":
-                from adaos.services.desktop_access import filter_desktop_topics
-
-                approved = await asyncio.to_thread(filter_desktop_topics, desktop_principal, msg.get("topics"))
-                added, aliases = _register_ws_event_subscriptions(websocket, ws_loop, approved)
-                connection_id = str(id(websocket))
-                await _notify_ws_subscription_change(websocket, added, "subscribed")
-                # Shared consumers can request snapshots for already registered topics.
-                snapshot_topics = added | aliases
-                if msg.get("refresh") is True:
-                    snapshot_topics |= _normalize_ws_event_topics(approved)
-                if snapshot_topics:
-                    await _send_initial_ws_event_messages(websocket, snapshot_topics)
-                    await asyncio.to_thread(_request_ws_subscription_snapshots, snapshot_topics, connection_id)
-                continue
-
-            if msg.get("type") == "unsubscribe":
-                removed = _unregister_ws_event_subscription_topics(websocket, msg.get("topics"))
-                await _notify_ws_subscription_change(websocket, removed, "unsubscribed")
+            if msg.get("type") in {"subscribe", "unsubscribe"}:
+                # Preserve subscription order on its own bounded worker. The
+                # reader can continue admitting commands (including the first
+                # device.register) while a skill snapshot is being published.
+                # Only adjacent identical outstanding requests are coalesced;
+                # a subscribe after an intervening unsubscribe is never lost.
+                key = _subscription_key(msg)
+                if key is not None and key == last_subscription_key:
+                    continue
+                try:
+                    subscription_queue.put_nowait(msg)
+                    last_subscription_key = key
+                except asyncio.QueueFull:
+                    await _close_browser_control_busy(websocket, accepted=True)
+                    break
                 continue
 
             ch = msg.get("ch")
@@ -12345,12 +12487,14 @@ async def events_ws(websocket: WebSocket):
             if kind == "device.register" and isinstance(payload, Mapping):
                 device_id = str(payload.get("device_id") or "dev-unknown")
     finally:
+        subscription_task.cancel()
         for task in list(command_tasks):
             task.cancel()
-        if command_tasks:
-            await asyncio.gather(*command_tasks, return_exceptions=True)
         _transport_mark_close("ws")
         _untrack_events_ws_connection(websocket)
+        if command_tasks:
+            await asyncio.gather(*command_tasks, return_exceptions=True)
+        await asyncio.gather(subscription_task, return_exceptions=True)
         topics = _unregister_ws_event_subscriptions(websocket)
         await _notify_ws_subscription_change(websocket, topics, "unsubscribed")
         _ = device_id

@@ -1381,6 +1381,10 @@ def _scope_node_data_source(data_source: Any, *, node_id: str) -> Any:
     if kind == "y" and scoped.get("path") is not None:
         scoped["path"] = node_scope_data_path(str(scoped.get("path") or ""), node_id)
     if kind == "api":
+        if scoped.get("url") == "/api/node/runtime-status" and scoped.get("scope") == "node" and node_id:
+            # A pinned operational card belongs to its catalog node, even
+            # when a retained declaration carries a different old target.
+            scoped["params"] = {**_coerce_dict(scoped.get("params")), "node_id": node_id, "target_node_id": node_id}
         for key in ("params", "body"):
             value = scoped.get(key)
             if isinstance(value, dict) and node_id and not str(value.get("node_id") or value.get("target_node_id") or "").strip():
@@ -1411,6 +1415,42 @@ def _scope_node_observe_spec(observe_spec: Any, *, node_id: str) -> Any:
         scoped["path"] = node_scope_data_path(str(scoped.get("path") or ""), node_id)
         scoped.setdefault("kind", "y")
     return scoped
+
+
+def _upgrade_legacy_runtime_widget(entry: Dict[str, Any], *, node_id: str) -> Dict[str, Any]:
+    """Keep Infra State truthful while hubs/members carry different releases."""
+    identifier = _strip_node_scoped_catalog_prefix(str(entry.get("id") or ""))
+    source = entry.get("dataSource")
+    if not node_id or identifier not in {"infrastate_widget", "infrastate-summary"} or not isinstance(source, Mapping):
+        return entry
+    legacy_path = str(source.get("path") or "")
+    if source.get("kind") != "y" or legacy_path not in {
+        "data/infrastate/summary", f"data/nodes/{node_id}/infrastate/summary",
+    }:
+        return entry
+    # This is a migration of one existing, Core-owned operational surface,
+    # not a general rewrite of skill Yjs projections.
+    data = dict(entry)
+    data["dataSource"] = {
+        "kind": "api", "url": "/api/node/runtime-status", "method": "GET",
+        "scope": "node", "params": {"target_node_id": node_id, "webspace_id": "$client.webspaceId"},
+        "cacheTtlMs": 5000, "preserveLastValue": True,
+        "maxRequestHz": 0.2,
+        "invalidationTags": ["web_desktop.system", "system.members", "system.update"],
+    }
+    data["inputs"] = {**_coerce_dict(data.get("inputs")),
+                      "emptyText": "Runtime status unavailable", "refreshMs": 10000}
+    if identifier == "infrastate_widget":
+        actions = [dict(action) for action in data.get("actions") or [] if isinstance(action, Mapping)]
+        # The old card had only cancel; keep the same governed host action
+        # for the transition choices already offered by Infra State.
+        if any(action.get("target") == "infrastate.action" for action in actions):
+            for action_id in ("defer_update_5m", "defer_update_15m", "refuse_update"):
+                if not any(action.get("on") == f"click:{action_id}" for action in actions):
+                    actions.append({"on": f"click:{action_id}", "type": "callHost",
+                                    "target": "infrastate.action", "params": {"id": "$event.id"}})
+        data["actions"] = actions
+    return data
 
 
 def _apply_node_context_to_ui(
@@ -1455,6 +1495,7 @@ def _apply_node_context_to_ui(
             override_existing=override_node_display,
         )
     if isinstance(data.get("dataSource"), Mapping):
+        data = _upgrade_legacy_runtime_widget(data, node_id=node_id)
         data["dataSource"] = _scope_node_data_source(data.get("dataSource"), node_id=node_id)
     if isinstance(data.get("source"), str):
         data["source"] = node_scope_data_path(str(data.get("source") or ""), node_id)
@@ -3499,7 +3540,7 @@ def _refresh_pinned_widgets_from_catalog_entries(
 ) -> List[Dict[str, Any]]:
     pinned = _normalize_overlay_widget_entries(pinned_widgets)
     if not pinned or not isinstance(catalog_widgets, list):
-        return pinned
+        return [_upgrade_legacy_runtime_widget(item, node_id=str(item.get("node_id") or "")) for item in pinned]
     catalog_by_id: Dict[str, Dict[str, Any]] = {}
     for raw in catalog_widgets:
         if not isinstance(raw, Mapping):
@@ -3508,12 +3549,12 @@ def _refresh_pinned_widgets_from_catalog_entries(
         if item_id and item_id not in catalog_by_id:
             catalog_by_id[item_id] = dict(raw)
     if not catalog_by_id:
-        return pinned
+        return [_upgrade_legacy_runtime_widget(item, node_id=str(item.get("node_id") or "")) for item in pinned]
     refreshed: List[Dict[str, Any]] = []
     for item in pinned:
         base = catalog_by_id.get(str(item.get("id") or "").strip())
         if not isinstance(base, dict):
-            refreshed.append(item)
+            refreshed.append(_upgrade_legacy_runtime_widget(item, node_id=str(item.get("node_id") or "")))
             continue
         merged = dict(item)
         for key in (
@@ -3538,7 +3579,7 @@ def _refresh_pinned_widgets_from_catalog_entries(
         ):
             if key in base:
                 merged[key] = _clone_json_like(base[key])
-        refreshed.append(merged)
+        refreshed.append(_upgrade_legacy_runtime_widget(merged, node_id=str(merged.get("node_id") or "")))
     return refreshed
 
 

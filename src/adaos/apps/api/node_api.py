@@ -4377,6 +4377,39 @@ async def node_source_policy() -> dict[str, Any]:
     return await asyncio.to_thread(delivery_snapshot)
 
 
+@router.get("/runtime-status", dependencies=[Depends(require_token)])
+async def node_runtime_status(
+    request: Request,
+    target_node_id: str | None = Query(None, max_length=256),
+    node_id: str | None = Query(None, max_length=256),
+    webspace_id: str | None = Query(None, max_length=256),
+    include_members: bool = Query(False),
+) -> dict[str, Any]:
+    """Serving Core identity, not a skill, installation receipt or Yjs cache."""
+    from adaos.domain.node_identity import node_identities_match
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+    from adaos.services.system_model.runtime_status import read_runtime_status
+
+    if node_id and target_node_id and not node_identities_match(node_id, target_node_id):
+        raise HTTPException(status_code=400, detail="node_identity_mismatch")
+    principal = getattr(request.state, "adaos_desktop_principal", None)
+    try:
+        if principal is not None:
+            # Unlike the attachment probe, this is a workspace read. A
+            # desktop invitation alone does not authorize the System roster.
+            if not webspace_id:
+                raise CallerAccessDenied("runtime_status_workspace_required")
+            await run_runtime_browser_control(
+                lambda: DesktopAccessService().require(principal, webspace_id, administer=include_members)
+            )
+        return await read_runtime_status(target_node_id or node_id, include_members=include_members)
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail="runtime_status_access_denied") from exc
+    except (BrowserControlBusy, asyncio.TimeoutError) as exc:
+        raise HTTPException(status_code=503, detail="runtime_status_busy", headers={"Retry-After": "1"}) from exc
+
+
 @router.get("/status", response_model=NodeStatus, dependencies=[Depends(require_token)])
 async def node_status(
     request: Request = None,
@@ -4387,7 +4420,13 @@ async def node_status(
     if profile == "probe" or (request is not None and getattr(request.state, "adaos_desktop_principal", None) is not None):
         # Desktop bootstrap needs identity/reachability, not the node-wide
         # diagnostic inventory or another participant's active attachments.
-        payload = current_node_probe_status_payload()
+        from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+
+        try:
+            payload = await run_runtime_browser_control(current_node_probe_status_payload)
+        except BrowserControlBusy as exc:
+            raise HTTPException(status_code=503, detail="browser_control_busy",
+                                headers={"Retry-After": "1"}) from exc
         if realtime_ingress is True:
             from adaos.services.realtime_ingress import discover_local_realtime_ingress
             from adaos.services.runtime_identity import runtime_identity_snapshot
