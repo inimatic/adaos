@@ -1615,6 +1615,8 @@ def invalidate_scenario_caches(scenario_id: str, *, reason: str = "sdk.builder.p
         invalidate(scenario_id=scenario_id, reason=reason)
 
 
+__sdk_exports__ = ("select_project", "navigation_link")
+
 __all__ = [
     "context_inspector",
     "deliver_generation_publication",

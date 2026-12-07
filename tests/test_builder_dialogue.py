@@ -52,6 +52,9 @@ def test_isolated_worker_receives_named_sdk_contracts_and_only_missing_scoped_di
     bundle = worker._implementation_sdk_contract_bundle(checks)
     names = {row["name"]: row["signature"] for row in bundle["contracts"]}
     assert set(bundle["response_contracts"]["builder_dialogue"]["methods"]) <= names.keys()
+    assert set(bundle["response_contracts"]["builder_dialogue"]["owner_methods"]) <= names.keys()
+    assert "review_operation_id" in names["adaos.sdk.builder.preview.navigation_link"]
+    assert "response" in names["adaos.sdk.builder.workflow.invoke_interaction_response"]
     assert "inherit_llm_model" in names["adaos.sdk.developer.prompt_context.set_preferences"]
     assert "request_id" in names["adaos.sdk.builder.conversation.respond"]
     assert "key" in names["adaos.sdk.continuations.get"]

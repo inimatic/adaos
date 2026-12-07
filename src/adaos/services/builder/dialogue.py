@@ -102,6 +102,9 @@ def authoring_contract():
         "methods": ["adaos.sdk.builder.conversation.current_turn", "adaos.sdk.builder.conversation.respond",
                     "adaos.sdk.builder.conversation.respond_in_application", "adaos.sdk.builder.conversation.prepare_reply",
                     "adaos.sdk.developer.prompt_context.get", "adaos.sdk.developer.prompt_context.set_preferences"],
+        "owner_methods": ["adaos.sdk.builder.workflow.get_interaction_frame",
+                          "adaos.sdk.builder.workflow.invoke_interaction_response",
+                          "adaos.sdk.builder.preview.select_project", "adaos.sdk.builder.preview.navigation_link"],
         "ingress": "At the owning builder_skill chat entry point call current_turn() with no arguments. "
                    "For status=ready use its text, source_message_id, actor_ref, conversation_id, thread_id and "
                    "conversation_context. scope=application includes the authorized application_id. scope=projectless "
@@ -123,6 +126,16 @@ def authoring_contract():
                      "confirmed_input": "After the shared interaction receiver supplies a consumed_command, recover its "
                                         "reviewed input from interaction.metadata.proposal_inputs[action_id]. Verify the "
                                         "project, change, actor and frame_generation before invoking the owner operation.",
+                     "receiver": "The application's existing interaction receiver gets interaction and response. Use the "
+                                 "stored response_id for idempotency, consumed_command.value for the surface operation, "
+                                 "consumed_command.target_ref for its target and response.actor_id for the actor. Preserve "
+                                 "the durable response for workflow.invoke_interaction_response. Workspace create/select "
+                                 "also work in an intake without a selected component. Reuse the application's draft "
+                                 "creation and project selection operations. Never reconstruct decisions from chat text.",
+                     "preview": "For a prototype or Alpha review use the owner's destination for the reviewed revision. "
+                                "preview.navigation_link(source_webspace_id, review_operation_id=...) resolves a specific "
+                                "Alpha review. A generic link follows the current selection and needs matching target and "
+                                "revision. A Trial uses the current review destination returned by prepare_reply.",
                      "proposals": "Each has disposition and binding from the owner. confirmation_required presents a signed "
                                   "owner decision; present_review shows that exact pending review; workflow_proposal offers the "
                                   "bound action. A text reply, including yes, is never a signature or receipt.",

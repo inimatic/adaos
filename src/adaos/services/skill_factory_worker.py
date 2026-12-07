@@ -634,6 +634,7 @@ def _implementation_sdk_contract_bundle(checks=()) -> dict[str, Any]:
     dialogue = authoring_contract()
     if selected.intersection(dialogue["methods"]):
         selected.update(dialogue["methods"])
+        selected.update(dialogue["owner_methods"])
         bundle["response_contracts"]["builder_dialogue"] = dialogue
     included = {entry["name"] for entry in bundle["contracts"]}
     bundle["contracts"].extend(copy.deepcopy(catalog[name]) for name in sorted(selected - included))

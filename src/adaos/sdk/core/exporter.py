@@ -36,6 +36,7 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
     "adaos.sdk.builder.applications",
     "adaos.sdk.builder.automation",
     "adaos.sdk.builder.conversation",
+    "adaos.sdk.builder.preview",
     "adaos.sdk.builder.prototype",
     "adaos.sdk.builder.workflow",
     "adaos.sdk.builder.semantic_ui",
@@ -75,6 +76,7 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
 )
 _PUBLIC_FACADE_SUMMARIES: dict[str, str] = {
     "adaos.sdk.builder.conversation": "Answer a free Builder turn using the selected model, scoped project evidence and the current conversation. Proposed actions require the owner's admission.",
+    "adaos.sdk.builder.preview": "Select an owned project and resolve its Preview destination, including the exact revision associated with an Alpha review.",
     "adaos.sdk.developer.prompt_context": "Read project development preferences, select a conversation model or restore the desktop default.",
     "adaos.sdk.ai": "Use an explicit personal AI resource through Core; connection management requires verified owner consent. Credentials and provider transport never belong to an Application.",
     "adaos.sdk.developer.compositions": "Author distributable DEV Projects and attach package-neutral CBS capability requirements through manifest CAS; declarations never grant access or activate a provider.",
