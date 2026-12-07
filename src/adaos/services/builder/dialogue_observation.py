@@ -1,0 +1,91 @@
+"""Read the publisher's definitions and the journal of the exact selected Builder Change."""
+
+from itertools import chain, islice
+
+from adaos.services.builder.conversation_turn import TurnTools, turn_view
+
+
+def _recorded_run(session, task_id):
+    run = {"run_id": task_id, "status": session["status"]}
+    ready = session.get("completion_readiness") or {}
+    if ready.get("task_id") != task_id:
+        return run
+    result = [ready["outcome"]] if ready.get("outcome") else []
+    if ready.get("outcome") == "waiting_for_core":
+        result.extend(str(ref) for ref in (ready.get("core_ticket_ids") or [])[:4])
+    summary = session.get("last_result_summary") or {}
+    tests = summary.get("tests") or {}
+    if isinstance(tests, dict) and tests.get("status"):
+        result.append(f"tests={tests['status']}")
+    if result:
+        run["last_result"] = " · ".join(result)[:768]
+    for checkpoint in ready.get("vcs_checkpoints") or ():
+        revision = checkpoint.get("source_revision") or checkpoint.get("commit")
+        if (checkpoint.get("ok") and str(checkpoint.get("kind")).rstrip("s") == session.get("object_type")
+                and checkpoint.get("name") == session.get("object_id") and revision):
+            run["checkpoint"] = str(revision)[:180]
+            break
+    return run
+
+
+def _trial_reviews(app, project_ref, session, candidate_id):
+    from adaos.sdk import access
+    from adaos.sdk.data import pending_actions
+    from adaos.services.builder.trial_review_actions import OWNER
+    from adaos.services.component_updates import ComponentUpdateService
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    if not candidate_id or not access.caller():
+        return []
+    service = ComponentUpdateService()
+    review = service.trial_review_for_candidate(candidate_id)
+    if (not review or review["application_id"] != app.application_id
+            or review["change_set_id"] != session["change_set_id"]):
+        return []
+    try:
+        page = pending_actions.list_pending_interactions(conversation_id="builder-review:" + review["notice_id"],
+                                                        owners=[OWNER], limit=16)
+    except CallerAccessDenied:
+        return []
+    return [{"review_id": item["interaction_id"], "generation": item["generation"], "status": "awaiting_input",
+             "prompt": item["prompt"][:768], "project_ref": project_ref}
+            for item in page["items"] if item.get("status") == "awaiting_input"]
+
+
+def observe(plans, app, frame, kind, identity):
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    project_ref = f"{kind}:{identity}"
+    projects, evidence = [], []
+    others = (item for item in plans.publisher_applications() if item.application_id != app.application_id)
+    for definition in islice(chain([app], others), 32):
+        ref = project_ref if definition.application_id == app.application_id else "project:" + definition.legacy_project_id
+        projects.append({"project_ref": ref, "name": definition.display.get("title") or definition.application_id})
+        summary = definition.display.get("summary")
+        if isinstance(summary, str) and summary.strip() and len(evidence) < 16:
+            evidence.append({"project_ref": ref, "revision": str(definition.revision),
+                             "source_ref": "application:" + definition.application_id, "summary": summary.strip()[:768]})
+    focus = frame.get("context") or {}
+    session = BuilderAutomationService.from_context().get_session(kind, identity) if focus.get("change_ref") else None
+    run, reviews = {}, []
+    if (session and session.get("change_set_id") and focus["change_ref"] == "change:" + session["change_set_id"]
+            and focus.get("project_ref") == project_ref and (task_id := session.get("current_task_id"))):
+        run = _recorded_run(session, task_id)
+        ready = session.get("completion_readiness") or {}
+        if ready.get("task_id") == task_id:
+            trial = (ready.get("aprobation") or {}).get("trial") or {}
+            if trial.get("status") == "trial" and not trial.get("decision"):
+                reviews = _trial_reviews(app, project_ref, session, trial.get("candidate_id"))
+            for ticket_id in (ready.get("core_ticket_ids") or [])[:4]:
+                ticket = plans.tickets.get_ticket(ticket_id)
+                if ticket and ticket.get("owner_area") == "core" and ticket.get("summary"):
+                    fact = f"{ticket['status']} · {ticket['summary']}"
+                    evidence.insert(0, {"project_ref": project_ref, "source_ref": ticket_id, "revision": str(ticket["revision"]),
+                                        "summary": fact[:768]})
+                    if ready.get("outcome") == "waiting_for_core":
+                        run["last_result"] = f"{run['last_result']} · {fact}"[:768]
+        if (frame.get("status") or {}).get("workflow_state") == "automation_waiting":
+            frame = {**frame, "status": {**frame["status"], "reason": run.get("last_result")}}
+    tools = TurnTools(turn_view(frame, projects=projects, run=run, reviews=reviews))
+    return {"application_id": app.application_id, "project_id": app.legacy_project_id,
+            "context_digest": tools.digest, "view": tools.view, "evidence": evidence[:16]}

@@ -334,6 +334,47 @@ def test_active_preserved_validation_keeps_the_approved_lane_until_review(planni
         command(plans, "approve", 5, {})
 
 
+def test_verified_core_action_resumes_only_the_same_task_and_approved_iteration(planning, monkeypatch):
+    from adaos.services import agent_context, trial_permission_actions
+    from adaos.services.builder.automation import BuilderAutomationService
+    from adaos.services.development_tickets import CORE_CAPABILITY_PENDING_ACTION_KIND, DevelopmentTicketService
+    plans, ids = planning
+    command(plans, "add", 0, {"ticket_id": ids[0], "outcome": "Keep metric history"})
+    command(plans, "configure", 1, {"goal": "Update metrics", "max_tokens": 50000})
+    row = command(plans, "approve", 2, {})
+    command(plans, "enqueue", 3, {"iteration_id": row["iteration_id"], "autostart": True})
+    item = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]
+    package_id = item["package_id"]
+    continuation = {"package_id": package_id, "task_id": "original"}
+    session = {"links": {"builder_package_id": package_id}, "status": "waiting_for_core", "current_task_id": "original"}
+    automation = SimpleNamespace(get_session=lambda *_: session)
+    monkeypatch.setattr(BuilderAutomationService, "from_context", lambda: automation)
+    scoped_ticket = plans.tickets.get_ticket(ids[0])
+    notice = {"id": "pa.core", "kind": CORE_CAPABILITY_PENDING_ACTION_KIND, "core_ticket_id": "core",
+              "webspace_id": "desktop", "continuation": continuation, "verified_at": "revision"}
+    ticket = {**scoped_ticket, "pending_action_refs": [notice], "status": "ready_for_builder",
+              "metadata": {**scoped_ticket["metadata"], "core_capability": {
+                  "core_ticket_id": "core", "stage": "verified", "updated_at": "revision"}}}
+    get_ticket = DevelopmentTicketService.get_ticket
+    monkeypatch.setattr(DevelopmentTicketService, "get_ticket",
+                        lambda service, key: ticket if service is plans.tickets else get_ticket(service, key))
+    monkeypatch.setattr(DevelopmentTicketService, "_core_repair_continuation", staticmethod(lambda _: continuation))
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: None)
+    monkeypatch.setattr(trial_permission_actions, "owner_ref", lambda _: "user:owner")
+    calls = []
+    def start(self, pid, **kwargs):
+        assert kwargs["_queued_iteration"] == row["iteration_id"] and kwargs["automation_service"] is automation
+        calls.append(pid)
+        session.update(status="queued", current_task_id="successor")
+        return {"ok": True, "started": True}
+    monkeypatch.setattr(DevelopmentTicketService, "start_autonomous_package", start)
+    def reply():
+        return plans.tickets.handle_core_capability_response(ids[0], "core", "pa.core", "start_autonomous_repair",
+                                                            {"verified": True, "actor": "user:owner"})
+    assert reply()["started"]
+    assert reply()["status"] == "continuation_no_longer_current" and calls == [package_id]
+
+
 def test_approved_repair_retains_previous_prototype_and_recovers_its_own_plan(planning, monkeypatch):
     from adaos.domain.application import ApplicationInstallation
     from adaos.services.builder.automation import BuilderAutomationService

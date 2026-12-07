@@ -108,10 +108,12 @@ def test_publisher_entry_uses_actual_model_target_and_rechecks_action_after_infe
         assert (application_id, locale) == ("owned", "ru")
         reads.append(application_id)
         return {"context_digest": "old" if len(reads) == 1 or kind != "superseded" else "new",
+                "evidence": [{"project_ref": "project:p", "source_ref": "application:p", "revision": "7", "summary": "Maps"}],
                 "view": turn_view({**FRAME, "context": {"project_ref": "scenario:primary"}}, projects=PROJECTS)}
     def answer(text, **kwargs):
         assert kwargs["project"] == ("scenario", "primary") and kwargs["frame"]["generation"] == 5
         assert kwargs["request_id"] == "m1"
+        assert kwargs["evidence"][0]["revision"] == "7"
         return {"message": "Model answer", "effects": [], "proposals": [] if kind == "answer" else [{}]}
     monkeypatch.setattr(applications, "get_conversation_context", observe)
     monkeypatch.setattr(conversation, "respond", answer)

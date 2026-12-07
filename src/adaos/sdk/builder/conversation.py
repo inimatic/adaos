@@ -111,6 +111,7 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
     frame = {"context": focus, "generation": focus["generation"], "status": view["process"], "actions": view["actions"]}
     result = respond(text, frame=frame, project=(kind, identity), projects=view["projects"], run=view["process"],
                      reviews=view["reviews"], route=focus.get("route"), reply_to=focus, locale=locale,
+                     evidence=snapshot.get("evidence", ()),
                      project_matches=focus.get("project_matches"), request_id=request_id,
                      conversation_context=conversation_context, conversation_id=conversation_id, thread_id=thread_id,
                      cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
