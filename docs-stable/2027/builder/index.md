@@ -255,7 +255,9 @@ external users:
 
 ## Review a completed Trial
 
-When Builder has a runnable Trial ready for your decision, Pending Actions shows its application, version, desktop, recorded changes, test result and linked Dev Tickets. Open Trial to inspect the candidate on its admitted desktop. Opening the application leaves the decision available. Personal notification settings control delivery to Telegram and MAX.
+When Builder has a runnable Trial ready for your decision, Pending Actions shows its application, version, desktop, recorded changes, test result and linked Dev Tickets. **Open Trial** opens **Recent Changes** for that version on its desktop. You can close the panel to try the application and return to it to record your decision. Personal notification settings control delivery to Telegram and MAX.
+
+After you accept a Trial or request changes, Builder updates the original review message in each messenger that delivered it. Opening the original review link shows the recorded outcome for that version. A link to open Stable appears once that exact release is installed and selected on the review desktop.
 
 Choose **Needs changes** in Recent Changes, or **Plan changes** in the Pending Action, to open the application's work plan. Record a finding against the Trial and add it to the development draft. Review the outcomes and budget before queuing the iteration. For a queued successor, **Request Trial changes** shows its tickets and whether Builder will start automatically. Confirming records the verdict for the displayed candidate and links the work to that iteration. **Return to draft** edits the scope of unstarted queued work. The Trial stays available for review while you edit the plan.
 

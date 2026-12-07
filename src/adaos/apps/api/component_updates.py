@@ -238,12 +238,15 @@ def _review_owner(request: Request) -> str:
 
 
 @router.get("/{notice_id}/review", dependencies=[Depends(notification_user)])
-def open_trial_review(notice_id: str, request: Request, service: ComponentUpdateService = Depends(_get_service)):
-    _review_owner(request)
-    review = service.trial_review(notice_id)
-    if not review:
+def open_trial_review(notice_id: str, request: Request, service: ComponentUpdateService = Depends(_get_service),
+                      include_outcome: bool = False):
+    from adaos.services.personalization_runtime import current_subnet_id
+
+    actor = _review_owner(request)
+    page = service.trial_review_page(notice_id, actor=actor, subnet_id=current_subnet_id(), include_outcome=include_outcome)
+    if not page:
         raise HTTPException(409, "This Trial is no longer available for review")
-    return {"ok": True, "review": review}
+    return {"ok": True, **page}
 
 
 class TrialReworkRequest(BaseModel):

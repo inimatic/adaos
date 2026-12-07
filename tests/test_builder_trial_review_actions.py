@@ -44,6 +44,12 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
             "application_id": "player", "source": "local_trial", "runtime_root_ref": selection.runtime_root_ref}})
     nid = _notice_id("scenario", "player", ref["candidate_id"])
     assert service.trial_review(nid)["ticket_ids"] == ["dticket.review"]
+    before_open = service.state_path.read_bytes()
+    page = service.trial_review_page(nid, actor=principal, subnet_id=dest["subnet_id"], include_outcome=True)
+    assert page["review"]["candidate_ref"] == ref and "outcome" not in page
+    assert page["notice"]["notice_id"] == nid and page["notice"]["ticket_ids"] == ["dticket.review"]
+    assert page["notice"]["viewer_state"] == {} and service.state_path.read_bytes() == before_open
+    assert service.trial_review_page(nid, actor=principal, subnet_id="foreign", include_outcome=True) is None
     first = service.reconcile_trial_reviews(ctx)
     assert len(first) == 1
     restarted = ComponentUpdateService(tmp_path)
@@ -104,12 +110,37 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
         assert conversation_store.get_interaction(identity)["generation"] == resolved["generation"]
         assert conversation_store.list_interaction_responses(identity) == []
         assert restarted.trial_review(nid) is None
+        assert restarted.trial_review_page(nid, actor=principal, subnet_id=dest["subnet_id"]) is None
+        page = restarted.trial_review_page(nid, actor=principal, subnet_id=dest["subnet_id"], include_outcome=True)
+        assert page["review"] is None and not page["notice"]["transition"]["requires_user_decision"]
+        assert page["outcome"]["state"] == "reviewed" and page["outcome"]["candidate_ref"] == ref
+        assert "stable_destination" not in page["outcome"]
+
+        selection.source = "stable_installation"
+        release.project_release = SimpleNamespace(version="1.1")
+        installed = SimpleNamespace(status="active", installed_release_digest="another-release")
+        monkeypatch.setattr(trial_reviews.ApplicationStore, "get_installation", lambda *_: installed)
+        def result():
+            return restarted.trial_review_page(nid, actor=principal, subnet_id=dest["subnet_id"], include_outcome=True)["outcome"]
+        assert result()["state"] == "reviewed"
+        installed.installed_release_digest = ref["release_digest"]
+        stable = result()
+        assert stable["state"] == "stable" and stable["target"] == dest
+        assert stable["stable_destination"]["expected_scenario_id"] == "player"
+        assert stable["stable_destination"]["webspace_id"] == "desk" and "trial_review_id" not in stable["stable_destination"]
+        installed.status = "degraded"
+        assert "stable_destination" not in result()
+        installed.status = "active"
+        selection.release_digest = "new-selection"
+        assert "stable_destination" not in result()
         return
     trial.update(status="rejected", decision="revise")
     write_skill()
     assert restarted.reconcile_trial_reviews(ctx) == []
     assert conversation_store.get_interaction(identity)["metadata"]["domain_verdict"] == "revise"
     assert restarted.trial_review(nid) is None
+    outcome = restarted.trial_review_page(nid, actor=principal, subnet_id=dest["subnet_id"], include_outcome=True)["outcome"]
+    assert outcome["state"] == "changes_requested" and "stable_destination" not in outcome
     trial.update(status="trial", decision=None)
     write_skill()
     assert restarted.reconcile_trial_reviews(ctx) == []

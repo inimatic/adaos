@@ -4,11 +4,44 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from adaos.apps.api import component_updates as updates_api
 from adaos.services.component_updates import ComponentUpdateService
+
+
+def test_review_link_returns_the_addressed_notice_and_keeps_history_owner_scoped(monkeypatch):
+    from adaos.services import personalization_runtime
+
+    principal = "user:owner"
+    reads = []
+    def authenticated(request: Request):
+        request.state.notification_subject = SimpleNamespace(ref=lambda: principal)
+    def read(notice_id, *, actor, subnet_id, include_outcome):
+        reads.append((notice_id, actor, subnet_id, include_outcome))
+        if notice_id == "old" and include_outcome:
+            return {"review": None, "notice": {"notice_id": "old"}, "outcome": {"state": "changes_requested"}}
+        if notice_id == "current":
+            return {"review": {"notice_id": "current"}, "notice": {"notice_id": "current"}}
+        return None
+
+    app = FastAPI()
+    app.include_router(updates_api.router, prefix="/updates")
+    app.dependency_overrides[updates_api.require_token] = lambda: None
+    app.dependency_overrides[updates_api.notification_user] = authenticated
+    app.dependency_overrides[updates_api._get_service] = lambda: SimpleNamespace(trial_review_page=read)
+    monkeypatch.setattr(personalization_runtime, "current_user_id", lambda: "owner")
+    monkeypatch.setattr(personalization_runtime, "current_subnet_id", lambda: "local")
+    with TestClient(app) as client:
+        assert client.get("/updates/current/review").json()["notice"] == {"notice_id": "current"}
+        assert client.get("/updates/old/review").status_code == 409
+        assert client.get("/updates/old/review?include_outcome=true").json()["outcome"]["state"] == "changes_requested"
+        assert client.get("/updates/unknown/review?include_outcome=true").status_code == 409
+        assert reads[-2:] == [("old", "user:owner", "local", True), ("unknown", "user:owner", "local", True)]
+        principal = "user:other"
+        assert client.get("/updates/old/review?include_outcome=true").status_code == 403
+        assert len(reads) == 4
 
 
 def test_notice_projects_exact_fenced_cutover_instead_of_offering_accept_again(tmp_path):
