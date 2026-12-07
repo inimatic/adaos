@@ -133,16 +133,31 @@ def review_outcome(state_dir: Path, notice: Mapping, source: Mapping, *, subnet_
     store = ApplicationStore(state_dir)
     try:
         app = store.get_application(app_id)
-        release = store.get_release(app_id, ref["release_digest"])
     except FileNotFoundError:
         return None
-    if app.publisher_ref != "subnet:" + subnet_id or release.accepted_candidate_id != cid:
+    if app.publisher_ref != "subnet:" + subnet_id:
+        return None
+    try:
+        release = store.get_verified_release_projection(app_id, ref["release_digest"])
+    except FileNotFoundError:
+        # The owner's signed-in review can outlive the locally retained release.
+        receipt = source.get("review_receipt") or {}
+        intent = source.get("review_intent") or {}
+        if (
+            receipt.get("status") != "reviewed" or receipt.get("ok") is not True
+            or receipt.get("candidate_id") != cid or receipt.get("candidate_digest") != ref["package_digest"]
+            or intent.get("candidate_id") != cid or intent.get("candidate_digest") != ref["package_digest"]
+            or intent.get("notice_id") != notice["notice_id"] or intent.get("webspace_id") != target["webspace_id"]
+        ):
+            return None
+        release = None
+    if release and release["accepted_candidate_id"] != cid:
         return None
     result = {"state": outcome, "notice_id": notice["notice_id"], "application_id": app_id,
               "candidate_ref": {key: ref[key] for key in ("candidate_id", "package_digest", "release_digest")},
               "target": {key: target[key] for key in ("zone", "subnet_id", "webspace_id", "scenario_id")},
               "version": source["version"], "title": notice["title"]}
-    if outcome in {"reviewed", "publishing", "publication_failed", "publication_unknown"}:
+    if release and outcome in {"reviewed", "publishing", "publication_failed", "publication_unknown"}:
         try:
             selected = store.get_runtime_selection(target["webspace_id"], app_id)
             installed = store.get_installation(app_id)
@@ -150,7 +165,7 @@ def review_outcome(state_dir: Path, notice: Mapping, source: Mapping, *, subnet_
             return result
         if (selected.source == "stable_installation" and installed.status == "active"
                 and selected.release_digest == installed.installed_release_digest == ref["release_digest"]
-                and release.project_release.version == source["version"]):
+                and release["version"] == source["version"]):
             result["state"] = "stable"
             result["stable_destination"] = navigation.webspace_destination(zone=target["zone"], subnet_id=subnet_id,
                 webspace_id=target["webspace_id"], expected_scenario_id=scenario, space_kind="workspace")

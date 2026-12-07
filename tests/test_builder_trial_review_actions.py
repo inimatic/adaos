@@ -32,6 +32,8 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
                         lambda *_: SimpleNamespace(publisher_ref="subnet:" + dest["subnet_id"]))
     monkeypatch.setattr(trial_reviews.ApplicationStore, "get_runtime_selection", lambda *_: selection)
     monkeypatch.setattr(trial_reviews.ApplicationStore, "get_release", lambda *_: release)
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_verified_release_projection", lambda *_: {
+        "accepted_candidate_id": release.accepted_candidate_id, "version": trial["version"]})
     monkeypatch.setattr(trial_reviews.CandidateStore, "load", lambda *_: SimpleNamespace(**ref, status="accepted"))
     monkeypatch.setattr(trial_reviews.TrialActivationStore, "load", lambda *_: activation)
     service = ComponentUpdateService(tmp_path)
@@ -117,7 +119,6 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
         assert "stable_destination" not in page["outcome"]
 
         selection.source = "stable_installation"
-        release.project_release = SimpleNamespace(version="1.1")
         installed = SimpleNamespace(status="active", installed_release_digest="another-release")
         monkeypatch.setattr(trial_reviews.ApplicationStore, "get_installation", lambda *_: installed)
         def result():
@@ -133,6 +134,14 @@ def test_review_survives_skill_scenario_projection_restart_and_external_verdict(
         installed.status = "active"
         selection.release_digest = "new-selection"
         assert "stable_destination" not in result()
+        def removed_release(*_):
+            raise FileNotFoundError
+        monkeypatch.setattr(trial_reviews.ApplicationStore, "get_verified_release_projection", removed_release)
+        assert result()["state"] == "reviewed" and "stable_destination" not in result()
+        retained = restarted._read()
+        source = retained["review_sources"][ref["candidate_id"]]
+        source["review_intent"]["candidate_digest"] = "sha256:" + "e" * 64
+        assert trial_reviews.review_outcome(tmp_path, retained["notices"][nid], source, subnet_id=dest["subnet_id"]) is None
         return
     trial.update(status="rejected", decision="revise")
     write_skill()
