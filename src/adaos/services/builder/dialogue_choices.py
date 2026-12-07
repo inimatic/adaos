@@ -64,7 +64,8 @@ def _selected_actions(menu, proposals, actor):
         binding = proposal["binding"]
         if (binding.get("expected_generation") != metadata["frame_generation"]
                 or binding.get("project_ref") != metadata.get("project_ref")
-                or binding.get("change_ref") != metadata.get("change_ref")):
+                or binding.get("change_ref") != metadata.get("change_ref")
+                or any(binding[k] != metadata.get(k) for k in ("prototype_revision", "candidate_id") if k in binding)):
             return [], {}
         target = binding.get("target_ref") or binding.get("project_ref")
         for action in menu["actions"]:
@@ -113,7 +114,20 @@ def present(turn, result, *, transport, review_snapshot=None):
     for action in actions:
         label = action["label"]
         value = inputs.get(action["action_id"])
-        prompts.append(label if value is None else f"{label}\n{value}")
+        details = [label]
+        if action["confirmation_required"]:
+            project = menu["metadata"].get("project_ref")
+            name = next((p["name"] for p in turn.get("projects", ()) if p["project_ref"] == project), None)
+            if project:
+                details.append(f"{'Проект' if locale == 'ru' else 'Project'} · {name or project}")
+            target = action.get("target_ref") or {}
+            if target.get("kind") == "candidate":
+                details.append(f"Trial · {menu['metadata'].get('candidate_id') or target['id']}")
+            elif action["value"] == "builder.prototype.approve" and menu["metadata"].get("prototype_revision"):
+                details.append(f"{'Ревизия прототипа' if locale == 'ru' else 'Prototype revision'} · {menu['metadata']['prototype_revision']}")
+        if value is not None:
+            details.append(value)
+        prompts.append("\n".join(details))
     identity = _digest([BUILDER_OWNER, turn["webspace_id"], turn["conversation_id"], turn["thread_id"],
                         turn["actor_ref"], turn["source_message_id"]])
     signature = _digest([menu["metadata"]["frame_generation"], actions, inputs])
@@ -126,6 +140,7 @@ def present(turn, result, *, transport, review_snapshot=None):
                                                  for a in actions]},
         metadata={"domain": "builder", "interaction_role": "action_menu", "project_ref": turn.get("project_ref"),
                   "change_ref": menu["metadata"].get("change_ref"), "frame_generation": menu["metadata"]["frame_generation"],
+                  "prototype_revision": menu["metadata"].get("prototype_revision"), "candidate_id": menu["metadata"].get("candidate_id"),
                   "source_message_id": turn["source_message_id"], "dialog_channel_id": BUILDER_CHANNEL_ID,
                   "source_webspace_id": ws, "execution_webspace_id": ws, "reply_webspace_id": ws,
                   "proposal_inputs": inputs, "proposal_digest": signature})

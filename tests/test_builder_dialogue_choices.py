@@ -76,6 +76,12 @@ def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start
     assert (action["command"], action["value"], action["confirmation_required"]) == (
         "accept_prototype", "builder.prototype.approve", True)
     ref = response["interaction"]["interaction_id"]
+    assert "Ревизия прототипа · 001" in response["content"][0]["text"] and "recipes" in response["content"][0]["text"]
+    saved = conversation_store.get_interaction(ref)
+    assert saved["metadata"]["prototype_revision"] == "001"
+    result["proposals"][0]["binding"]["prototype_revision"] = "different"
+    assert conversation.prepare_reply(result)["disposition"] == "context_changed"
+    result["proposals"][0]["binding"]["prototype_revision"] = "001"
     assert interactions.resolve_unbound_text(turn["conversation_id"], "да", actor_id=turn["actor_ref"],
                                              idempotency_key="just-text")["status"] != "answered"
     assert not conversation_store.list_interaction_responses(ref)

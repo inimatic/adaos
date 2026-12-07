@@ -4972,9 +4972,9 @@ class BuilderWorkflowService:
             projection.get("change") or projection.get("change_set")
         )
         active_phase = str(projection.get("active_phase") or "prototype")
-        delivery_status = str(
-            _mapping(projection.get("delivery")).get("status") or "idle"
-        )
+        delivery = _mapping(projection.get("delivery"))
+        delivery_status = str(delivery.get("status") or "idle")
+        publication = _mapping(projection.get("publication"))
         automation_status = str(
             _mapping(projection.get("automation")).get("status") or "not_started"
         )
@@ -5345,6 +5345,10 @@ class BuilderWorkflowService:
                 "gate": change.get("gate") if change else None,
                 "implementation": automation_status,
                 "delivery": delivery_status,
+                "review_feedback": " · ".join(note[:240] for note in (delivery.get("decision_observations") or ())[:4]
+                                              if isinstance(note, str) and note.strip()) or None,
+                "publication_status": publication.get("status"),
+                "last_published_version": publication.get("current_version"),
                 "data_mode": str(
                     _mapping(projection.get("data_binding")).get("selected_mode")
                     or "mock"
@@ -5468,6 +5472,8 @@ class BuilderWorkflowService:
                 "project_ref": f"{projection['object_type']}:{projection['object_id']}",
                 "change_ref": frame["context"].get("change_ref"),
                 "frame_generation": frame["generation"],
+                "prototype_revision": frame["context"].get("prototype_revision"),
+                "candidate_id": frame["context"].get("candidate_id"),
                 "process_generation": _mapping(projection.get("process")).get(
                     "generation"
                 ),

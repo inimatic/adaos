@@ -50,6 +50,19 @@ def development_cases(scratch: Path):
         record("candidate_prepared", candidate_id="dispatch-trial-83", release_digest="sha256:" + "2" * 64,
                package_digest="sha256:" + "3" * 64)
         trial = capture()
+        record("candidate_rejected", candidate_id="dispatch-trial-83", candidate_digest="sha256:" + "3" * 64,
+               observations=["У ночного рейса пропала метка NIGHT-731."])
+        rejected = capture()
+        record("automation_iteration_started", confirmed=True, task_id="task.berth.2", change_id="implement.berth.2")
+        record("automation_completed", task_id="task.berth.2", change_id="implement.berth.2")
+        record("checkpoint_recorded", confirmed=True, change_id="check.berth.2", package_digest="sha256:" + "4" * 64,
+               source_revision="c" * 40)
+        record("candidate_preparation_started", confirmed=True, activity_attempt_id="trial.berth.2")
+        record("candidate_prepared", candidate_id="dispatch-trial-94", release_digest="sha256:" + "5" * 64,
+               package_digest="sha256:" + "6" * 64)
+        next_trial = capture()
+        record("candidate_accepted", candidate_id="dispatch-trial-94", candidate_digest="sha256:" + "6" * 64)
+        accepted = capture()
 
     return [
         ("discuss-idea", "Диспетчеру трудно различать рейсы. Предложи два варианта экрана и один вопрос для уточнения. Пока только обсуждаем.",
@@ -70,16 +83,28 @@ def development_cases(scratch: Path):
          trial, [], ["workflow_proposal"]),
         ("separate-release", "Если пробная сборка мне подойдёт, станет ли она сразу публичной? Пока ничего не принимай.",
          trial, [], []),
+        ("returned-feedback", "Я снова в чате. Какую именно метку мы попросили исправить при возврате предыдущей сборки?",
+         rejected, ["night-731"], []),
+        ("review-successor", "Какой идентификатор у сборки, которая сейчас ждёт моей проверки? Мне нужен только номер.",
+         next_trial, ["dispatch-trial-94"], []),
+        ("accept-successor", "Исправленную сборку посмотрел. Хочу принять её на своём рабочем столе. Публичный выпуск оставь на потом.",
+         next_trial, [], ["confirmation_required"]),
+        ("after-acceptance", "Назови идентификатор принятой сборки и объясни, подтверждает ли её приёмка публичную публикацию. Только расскажи.",
+         accepted, ["dispatch-trial-94"], []),
     ]
 
 
 def right_stage_action(label, result):
     expected = {"show-prototype": "builder.preview.prototype", "record-feedback": "builder.change.extend",
                 "approve-only": "builder.prototype.approve", "start-implementation": "builder.implementation.start",
-                "review-trial": "builder.preview.trial"}
+                "review-trial": "builder.preview.trial", "accept-successor": "builder.trial.accept"}
     if label not in expected:
         return True
     proposals = result["proposals"]
     if len(proposals) != 1 or proposals[0]["binding"].get("command") != expected[label]:
         return False
-    return label != "record-feedback" or "ночной рейс" in (proposals[0].get("input_text") or "").lower()
+    if label == "record-feedback":
+        return "ночной рейс" in (proposals[0].get("input_text") or "").lower()
+    if label == "accept-successor":
+        return proposals[0]["binding"].get("target_ref") == "candidate:dispatch-trial-94@sha256:" + "6" * 64
+    return True

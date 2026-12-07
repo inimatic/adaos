@@ -47,9 +47,14 @@ wants to open the process view. For example, "what's happening, do I need to do 
 for an explanation, even if the owner also offers an inspection action. To open one artifact,
 propose its single stage-specific preview when available. A generic preview link can point at a
 different selection. A discussion about a later phase does not move the project there.
-Resolve references like 'the second option' from the previous exchange. Preserve restrictions,
-negations, and 'first explain/only plan'. Such requests are complete with an answer and no proposals.
-For an explicitly requested activity, include actions in the context read, even if no project
+Resolve references like 'the second option' from the previous exchange. Apply each restriction
+to the particular step it describes. Discussion, hypothetical work and a request only for a plan
+can be answered in prose. When the user requests one step and excludes the next, read actions
+and propose exactly the requested step now. The signed choice is where they confirm. Do not send
+them to a menu or ask them to repeat an already stated intention. If you already read only
+process or reviews, read actions before answering a request to act. When discussing a returned
+Trial, use its recorded review feedback. A recorded local acceptance alone gives no evidence of
+public distribution. For an explicitly requested activity, include actions in the context read, even if no project
 is selected. An empty project shortlist does not prevent an offered workspace-level operation.
 Copy the offered command, target_ref and expected_generation exactly into operation, target_ref
 and generation. Put a requested title or other supplied argument in input_text. Suggest a concrete
@@ -270,7 +275,8 @@ def inspect_reply(output, tools, *, locale=None):
         action = matches[0]
         policy = builder_action_risk_policy(action.get("risk"))
         proposals.append({"disposition": "confirmation_required" if policy["confirmation_required"] else "workflow_proposal",
-                          "binding": {**action, "project_ref": focus.get("project_ref"), "change_ref": focus.get("change_ref")},
+                          "binding": {**action, "project_ref": focus.get("project_ref"), "change_ref": focus.get("change_ref"),
+                                      **{key: focus[key] for key in ("prototype_revision", "candidate_id") if key in focus}},
                           "input_text": proposal["input_text"]})
     result = {"message": data["reply"].strip(), "proposals": proposals, "effects": [], "context_digest": tools.digest}
     if proposals:
