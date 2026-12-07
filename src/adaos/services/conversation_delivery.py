@@ -15,6 +15,7 @@ from adaos.services import conversation_publication as publication, durable_deli
 from adaos.services.agent_context import get_ctx, set_ctx
 
 _LOG = logging.getLogger("adaos.conversation.delivery")
+_TELEGRAM_PERMANENT_REJECTION = re.compile(r"telegram_http_non_ok status=(?:400|401|403|404|405|406|410|413|415|422)\b")
 _UNSUPPORTED_ROOTS: dict[str, float] = {}
 _DELIVERY_CONDITION = threading.Condition()
 _delivery_generation = 0
@@ -96,16 +97,15 @@ def apply_receipt(payload: dict[str, Any]) -> bool:
 
     value = telegram_delivery.validate_receipt(payload)
     attempt = telegram_delivery.get_attempt(value["delivery_attempt_id"])
-    if not attempt or attempt["operation_key"] != value["operation_key"]:
+    if not attempt or attempt["operation_key"] != value["operation_key"] or value["transport"] != "telegram":
         raise ValueError("delivery receipt identity mismatch")
     error = str(value.get("error") or "")
-    permanent_rejection = bool(re.search(r"telegram_http_non_ok status=(?:400|401|403|404|405|406|410|413|415|422)\b", error))
     if not attempt.get("durable_attempt_id"):
         action_edit = value["operation_key"].startswith("ia-edit:")
         if action_edit:
             from adaos.services.conversation_interaction_updates import validate_provider_receipt
             validate_provider_receipt(value)
-        if (value["delivered"] and value["external_message_ids"]) or (action_edit and not value["delivered"] and permanent_rejection):
+        if (value["delivered"] and value["external_message_ids"]) or (action_edit and not value["delivered"] and _TELEGRAM_PERMANENT_REJECTION.search(error)):
             telegram_delivery.complete_outbound(attempt["attempt_id"], delivered=value["delivered"], receipt=value, error=error)
             if action_edit:
                 from adaos.services.conversation_interaction_updates import provider_receipt_committed
@@ -116,23 +116,43 @@ def apply_receipt(payload: dict[str, Any]) -> bool:
         edit = (envelope.get("payload", {}).get("data") or {}).get("message_update")
         if edit and value["external_message_ids"] != [edit["external_message_id"]]:
             raise ValueError("Telegram edit receipt does not match the delivered copy")
+    previous = attempt.get("receipt") or {}
+    if attempt["status"] == "delivered" or (attempt["status"] == "failed" and not value["delivered"]):
+        if previous.get("delivery_attempt_id") == attempt["attempt_id"] and previous.get("operation_key") == attempt["operation_key"]:
+            value = previous
+            error = str(value.get("error") or "")
+        elif attempt["status"] == "delivered" and not value["delivered"]:
+            return True  # A legacy, locally confirmed delivery can lack a full Root receipt.
+    refusal = None
+    if error.startswith("notification_suppressed:"):
+        from adaos.services.notifications.delivery_receipts import guarded_card_status
+        with get_ctx().sql.connect() as con:
+            refusal = guarded_card_status(con, value, transport="telegram",
+                durable_attempt_id=attempt["durable_attempt_id"], message_count=attempt["message_count"])
+    ids = value["external_message_ids"]
+    proven_delivery = value["delivered"] and all(ids) and len(ids) == len(set(ids)) == attempt["message_count"]
+    proven_rejection = not value["delivered"] and not ids and (refusal == "suppressed" or _TELEGRAM_PERMANENT_REJECTION.search(error))
     if error.startswith(("telegram_rate_limited", "notification_authority_unavailable", "notification_deferred",
                          "notification_message_update_retry")):
         # Root retains this exact queued operation and owns the safe retry.
         status = "reconciling"
-    elif (value["delivered"] and not value["external_message_ids"]) or (not value["delivered"] and not permanent_rejection):
+    elif not proven_delivery and not proven_rejection:
         # Stop automatic polling/replay, but still admit a later exact positive receipt.
         status = "needs_review"
     else:
         completed = telegram_delivery.complete_outbound(attempt["attempt_id"],
             delivered=value["delivered"], receipt=value, error=value.get("error"))
+        stored = completed.get("receipt") or {}
+        if stored.get("delivery_attempt_id") == attempt["attempt_id"]:
+            value = stored
         durable_delivery.complete_delivery(attempt["durable_attempt_id"],
-            delivered=completed["status"] == "delivered", receipt=value, error=value.get("error"))
-        status = "delivered" if value["delivered"] else "dead_letter"
+            delivered=completed["status"] == "delivered", receipt=value, error=value.get("error"),
+            verified_transport_receipt=True)
+        status = "delivered" if completed["status"] == "delivered" else refusal or "dead_letter"
     with get_ctx().sql.connect() as con:
         change = con.execute("""UPDATE conversation_output_intents SET status=?,last_error=?,updated_at=?
-            WHERE attempt_id=? AND status!='delivered'""",
-            (status, value.get("error"), time.time(), attempt["durable_attempt_id"]))
+            WHERE attempt_id=? AND status!='delivered' AND (status!='suppressed' OR ?='delivered')""",
+            (status, value.get("error"), time.time(), attempt["durable_attempt_id"], status))
         from adaos.services.notifications.message_updates import original_or_edit_settled
         wake = change.rowcount and status in {"delivered", "dead_letter"} and original_or_edit_settled(con, attempt["durable_attempt_id"])
         con.commit()
@@ -340,26 +360,34 @@ def reconcile_once() -> bool:
     now = time.time()
     with ctx.sql.connect() as con:
         con.row_factory = sqlite3.Row
-        due = con.execute("""SELECT 1 FROM conversation_output_intents i
-            JOIN telegram_outbound_attempts t ON t.attempt_id=i.transport_attempt_id
-            WHERE i.status='reconciling' AND i.next_attempt_at<=? LIMIT 1""", (now,)).fetchone()
-        if not due:
-            return False
-        con.execute("BEGIN IMMEDIATE")
-        row = con.execute("""SELECT i.intent_id,t.payload_json,
+        select = """SELECT i.intent_id,i.status,i.transport_attempt_id,t.payload_json,
             json_type(e.payload_json,'$.payload.data.message_update')='object'
               AND json_type(e.payload_json,'$.payload.data.relay_guard')='object' AS guarded_edit
             FROM conversation_output_intents i
             JOIN telegram_outbound_attempts t
             ON t.attempt_id=i.transport_attempt_id
-            LEFT JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
-            WHERE i.status='reconciling' AND i.next_attempt_at<=? LIMIT 1""", (now,)).fetchone()
+            LEFT JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id """
+        row = con.execute(select + "WHERE i.status='reconciling' AND i.next_attempt_at<=? ORDER BY i.next_attempt_at LIMIT 1",
+                          (now,)).fetchone()
         if not row:
-            con.commit()
+            # Older Hubs kept a definitive Root refusal as an uncompleted send.
+            # Only re-read its exact operation during the original receipt window.
+            row = con.execute(select + """WHERE i.status='needs_review' AND i.next_attempt_at<=?
+                AND i.last_error IN ('notification_suppressed:decision_changed','notification_suppressed:permission_denied')
+                AND t.status='claimed' AND CAST(strftime('%s',t.claimed_at) AS INTEGER)>=?
+                AND json_extract(t.payload_json,'$.message_count')=1
+                AND json_extract(e.payload_json,'$.payload.data.relay_guard.intent_id')=i.intent_id
+                AND json_type(e.payload_json,'$.payload.data.trial_permission_buttons')='object'
+                AND json_type(e.payload_json,'$.payload.data.message_update') IS NULL
+                ORDER BY i.next_attempt_at LIMIT 1""", (now, int(now)-86400)).fetchone()
+        if not row:
             return False
-        con.execute("UPDATE conversation_output_intents SET next_attempt_at=? WHERE intent_id=?",
-                    (now + 300, row["intent_id"]))
+        change = con.execute("""UPDATE conversation_output_intents SET next_attempt_at=? WHERE intent_id=?
+            AND status=? AND transport_attempt_id=? AND next_attempt_at<=?""",
+            (now + 300, row["intent_id"], row["status"], row["transport_attempt_id"], now))
         con.commit()
+        if not change.rowcount:
+            return False
     attempt = json.loads(row["payload_json"])
     claimed_at = datetime.fromisoformat(attempt["claimed_at"].replace("Z", "+00:00"))
     if claimed_at.tzinfo is None:
@@ -374,7 +402,10 @@ def reconcile_once() -> bool:
     try:
         response = query_receipt(attempt)
         if response and response.get("receipt"):
-            apply_receipt(response["receipt"])
+            receipt = response["receipt"]
+            if receipt.get("delivery_attempt_id") != attempt["attempt_id"] or receipt.get("operation_key") != attempt["operation_key"]:
+                raise ValueError("receipt does not match the queried Telegram operation")
+            apply_receipt(receipt)
         elif response:
             error = ("receipt_not_found" if response.get("ok") else
                      "receipt_query:" + str(response.get("status") or "unavailable"))

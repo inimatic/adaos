@@ -191,6 +191,20 @@ class WebspaceResolutionOperations:
     workspace_index: Any
 
 
+def _strip_authored_review_candidate(value):
+    """Reserve both metadata locations merged by the browser for Core's receipt."""
+    if not isinstance(value, Mapping):
+        return value
+    result = value
+    for level in (None, "schema"):
+        owner = value.get(level) if level else value
+        meta = owner.get("_adaos") if isinstance(owner, Mapping) else None
+        if isinstance(meta, Mapping) and "reviewCandidate" in meta:
+            clean = {**owner, "_adaos": {k: v for k, v in meta.items() if k != "reviewCandidate"}}
+            result = {**result, level: clean} if level else clean
+    return result
+
+
 def _apply_component_metadata(
     value: Mapping[str, Any],
     *,
@@ -200,8 +214,9 @@ def _apply_component_metadata(
     source_authority: str = "",
     component_update: Mapping[str, Any] | None = None,
     application: Mapping[str, Any] | None = None,
+    review_candidate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    data = dict(value)
+    data = dict(_strip_authored_review_candidate(value))
     metadata = dict(data.get("_adaos") or {}) if isinstance(data.get("_adaos"), Mapping) else {}
     component = {
         "type": str(component_type or "").strip(),
@@ -220,6 +235,9 @@ def _apply_component_metadata(
     if materialized_stage:
         metadata["releaseStage"] = materialized_stage
     metadata["component"] = component
+    metadata.pop("reviewCandidate", None)
+    if review_candidate:
+        metadata["reviewCandidate"] = dict(review_candidate)
     metadata.pop("application", None)
     if application:
         metadata["application"] = dict(application)
@@ -273,21 +291,30 @@ def _merge_trial_and_ambient_skill_decls(
     return merged
 
 
-def _selected_ui_trial(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
+def _selected_ui_authority(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
     """UI follows this host's exact channel, never another host's legacy Trial."""
     from adaos.services.applications.runtime_selection import selected_application, selected_trial_exact
     authority = selected_application(ctx, webspace_id, kind, component_id,
         installed_compatibility=False, workspace_is_dev=workspace_is_dev)
     if authority is None or authority.runtime_root_ref == "workspace":
-        return None
-    return selected_trial_exact(ctx, webspace_id, authority.application_id,
+        return None, None
+    provider = selected_trial_exact(ctx, webspace_id, authority.application_id,
         authority.release_digest, kind, component_id, workspace_classified=workspace_is_dev is not None)
+    return authority, provider
+
+
+def _selected_ui_trial(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
+    return _selected_ui_authority(ctx, webspace_id, kind, component_id, workspace_is_dev=workspace_is_dev)[1]
 
 
 def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, declarations,
                                  *, required_skills: set[str] | None = None,
                                  workspace_is_dev: bool | None = None):
     """Read shared UI from the host-selected immutable provider, without starting it."""
+    # Only a local, selected immutable provider may mint this render receipt.
+    # Mutable and member declarations can contain arbitrary application UI.
+    if any("review_candidate" in decl for decl in declarations):
+        declarations = [{k: v for k, v in decl.items() if k != "review_candidate"} for decl in declarations]
     if str(source_mode).strip().lower() == "dev":
         return declarations
     local_node = str(operations.local_node_id() or "")
@@ -302,7 +329,7 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
         from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 
         try:
-            provider = _selected_ui_trial(runtime.ctx, webspace_id, "skill", skill,
+            authority, provider = _selected_ui_authority(runtime.ctx, webspace_id, "skill", skill,
                 workspace_is_dev=workspace_is_dev)
             if provider is None:
                 result.append(declaration)
@@ -323,7 +350,15 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
             # A selected release that removed this surface must not resurrect
             # the old Workspace declaration. Exact-source failures propagate.
             continue
-        result.append({**selected, "application_runtime": provider.identity(skill)})
+        identity = provider.identity(skill)
+        output = {**selected, "application_runtime": identity}
+        source = getattr(authority, "source", None)
+        if (local_node and source in {"local_trial", "stable_installation"} and identity.get("candidate_id")
+                and identity.get("package_digest") and identity.get("release_digest") == authority.release_digest):
+            output["review_candidate"] = {key: identity[key] for key in ("candidate_id", "release_digest", "package_digest")}
+            output["review_candidate"].update(application_id=authority.application_id, source=source,
+                                              webspace_id=webspace_id, node_id=local_node)
+        result.append(output)
     return result
 
 
@@ -1061,7 +1096,7 @@ class WebspaceResolutionService:
         merged_modals_map: Dict[str, Any] = {}
         base_modals_map = operations.coerce_dict(scenario_application.get("modals") or {})
         for key, value in base_modals_map.items():
-            merged_modals_map[str(key)] = value
+            merged_modals_map[str(key)] = _strip_authored_review_candidate(value)
         for decl in skill_decls:
             reg = decl.get("registry") or {}
             mod_spec = reg.get("modals") or {}
@@ -1100,6 +1135,7 @@ class WebspaceResolutionService:
                         component_id=skill_name,
                         version=str(decl.get("runtime_version") or decl.get("version") or "").strip(),
                         source_authority=str(decl.get("source_authority") or "").strip(),
+                        review_candidate=decl.get("review_candidate"),
                         component_update=(
                             dict(decl.get("component_update"))
                             if isinstance(decl.get("component_update"), Mapping)

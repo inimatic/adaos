@@ -195,6 +195,14 @@ def live_application_authority(record, ctx) -> bool:
     return False
 
 
+def initial_delivery_block(record, ctx) -> str | None:
+    from adaos.services import trial_permission_notifications
+
+    if not record.get("test_only") and trial_permission_notifications.notice_authority(record):
+        return trial_permission_notifications.initial_delivery_block(record, ctx)
+    return None if live_application_authority(record, ctx) else "permission_denied"
+
+
 def _set_intent(con, item, status, reason, *, due=None):
     con.execute("""UPDATE conversation_output_intents SET status=?,last_error=?,next_attempt_at=?,
         attempt_count=MAX(0,attempt_count-1),lease_token=NULL,lease_until=NULL,updated_at=?
@@ -227,12 +235,12 @@ def gate(item, envelope, route, *, now=None) -> bool:
                 con.commit()
                 return True
             reason = "message_update_target_unavailable"
-        elif not live_application_authority(record, service.ctx):
-            reason = "permission_denied"
-        elif data.get("one_shot"):
-            from adaos.services.notifications.actions import one_shot_current
-            if not one_shot_current(con, record, data["one_shot"], now=current):
-                reason = "decision_changed"
+        else:
+            reason = initial_delivery_block(record, service.ctx)
+            if reason is None and data.get("one_shot"):
+                from adaos.services.notifications.actions import one_shot_current
+                if not one_shot_current(con, record, data["one_shot"], now=current):
+                    reason = "decision_changed"
         members = envelope["payload"]["data"].get("members") or []
         for member in (members if reason is None else []):
             source = _row_record(con, member["notification_id"])

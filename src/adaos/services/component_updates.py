@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.builder.trial_presentation import primary_skill, review_component, review_notice_id
 from adaos.services.runtime_paths import current_state_dir
 
 
@@ -166,7 +167,7 @@ class ComponentUpdateService:
             state = self._read()
             notices = state["notices"]
             from adaos.services.builder.trial_reviews import record_review_source
-            source_changed = record_review_source(state, builder_session, aprobation, linked_ticket_ids)
+            source_changed = record_review_source(state, builder_session, aprobation, linked_ticket_ids, state_dir=self.root.parent)
             evidence = state.get("review_sources", {}).get(candidate_id, {})
             if (stage == "beta" and notice_status == "active" and review_state in {"pending", "publishing"}
                     and evidence.get("verdict") == "accept_result"):
@@ -290,7 +291,7 @@ class ComponentUpdateService:
                 tickets = [item for item in ticket_ids if item] + list((ready.get("changelog") or {}).get("ticket_ids") or [])
                 with mutation_lock(self.lock_path, timeout_s=30):
                     state = self._read()
-                    if record_review_source(state, session, ready, tickets):
+                    if record_review_source(state, session, ready, tickets, state_dir=self.root.parent):
                         self._write(state)
                         reconciled += 1
                 continue
@@ -327,7 +328,7 @@ class ComponentUpdateService:
         if not source or source["target"].get("subnet_id") != subnet_id:
             return None
         target = source["target"]
-        if notice_id != _notice_id("scenario", target["scenario_id"], source["candidate_ref"]["candidate_id"]):
+        if notice_id != review_notice_id(source):
             return None
         review = current_review(self.root.parent, notice, source)
         outcome = None
@@ -348,8 +349,7 @@ class ComponentUpdateService:
 
     def has_owner_review(self, notice_id: str, candidate_id: str) -> bool:
         source = self._read().get("review_sources", {}).get(candidate_id, {})
-        target = source.get("target", {})
-        return bool(target.get("scenario_id") and notice_id == _notice_id("scenario", target["scenario_id"], candidate_id))
+        return bool(source and notice_id == review_notice_id(source))
 
     def accept_review(self, notice_id: str, *, candidate_id: str, candidate_digest: str,
                       webspace_id: str, actor: str) -> dict[str, Any]:
@@ -366,7 +366,7 @@ class ComponentUpdateService:
             source = state.get("review_sources", {}).get(candidate_id, {})
             target, ref = source.get("target", {}), source.get("candidate_ref", {})
             if (ref.get("package_digest") != candidate_digest or target.get("webspace_id") != webspace_id
-                    or notice_id != _notice_id("scenario", target.get("scenario_id", ""), candidate_id)
+                    or not source or notice_id != review_notice_id(source)
                     or (notice.get("candidate") or {}).get("id") != candidate_id):
                 raise ValueError("The reviewed Trial changed. Reopen its changes.")
             if source.get("review_intent") == intent:
@@ -407,9 +407,9 @@ class ComponentUpdateService:
             self.reconcile_builder_sessions(review_sources_only=True)
         state = self._read()
         sources = state.get("review_sources") or {}
-        rooms = {source["target"]["webspace_id"] for cid, source in sources.items()
+        rooms = {source["target"]["webspace_id"] for source in sources.values()
                  if not source.get("verdict") and (state["notices"].get(
-                     _notice_id("scenario", source["target"]["scenario_id"], cid), {}
+                     review_notice_id(source), {}
                  ).get("source_kind") != "builder_local_trial")}
         for room in rooms:
             self.reconcile_local_trials(room)
@@ -621,6 +621,11 @@ class ComponentUpdateService:
                     or _text(activation_candidate.get("package_digest")) != candidate_digest
                 ):
                     continue
+                if (activation.get("project_ref") or {}).get("kind") == "skill":
+                    skill = primary_skill(activation)
+                    if not skill or sum(item.get("presentation_ref") == f"skill:{skill}" for item in entrypoints) != 1:
+                        continue
+                    component_type, component_id = "skill", skill
                 target_webspace_id = _text(activation_target.get("webspace_id"))
                 if target_webspace_id and target_webspace_id != selection.webspace_id:
                     try:
@@ -858,7 +863,7 @@ class ComponentUpdateService:
         if (source and notice.get("source_kind") == "builder_local_trial"
                 and candidate.get("digest") == source["candidate_ref"]["package_digest"]
                 and candidate.get("release_digest") == source["candidate_ref"]["release_digest"]
-                and component.get("id") == source["target"]["scenario_id"]
+                and (component.get("type"), component.get("id")) == review_component(source)
                 and notice.get("webspace_id") == source["target"]["webspace_id"]):
             notice["review_source"] = {key: copy.deepcopy(source[key]) for key in
                                        ("change_set_id", "changes", "ticket_ids", "changed_path_count", "tests")}

@@ -59,28 +59,32 @@ def notice_authority(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
+def _matching_request(ticket, authority):
+    if not ticket or (authority.get("expires_at") and authority["expires_at"] <= time.time()):
+        return None
+    request = active_request(ticket)
+    if request and all(request[key] == authority.get(key) for key in ("action_id", "task_id", "package_digest")):
+        return request
+    return None
+
+
 def _current_notice(record: Mapping[str, Any], ctx: Any) -> tuple[dict, dict] | None:
     from adaos.services.development_tickets import DevelopmentTicketService
 
     authority = notice_authority(record)
-    if (not authority or record.get("principal_ref") != owner_ref(ctx)
-            or authority.get("expires_at") and authority["expires_at"] <= time.time()):
+    if not authority or record.get("principal_ref") != owner_ref(ctx):
         return None
     ticket = DevelopmentTicketService().get_ticket(authority["ticket_id"])
-    request = active_request(ticket) if ticket else None
-    if request and all(request[key] == authority.get(key) for key in ("action_id", "task_id", "package_digest")):
-        return ticket, request
-    return None
+    request = _matching_request(ticket, authority)
+    return (ticket, request) if request else None
 
 
 def notice_is_current(record: Mapping[str, Any], ctx: Any) -> bool:
     return _current_notice(record, ctx) is not None
 
 
-def message_outcome(record: Mapping[str, Any], ctx: Any) -> tuple[str, str | None] | None:
-    """Distinguish a recorded owner response from its applied permission decision."""
-    from adaos.services.development_tickets import DevelopmentTicketService, PUBLICATION_PERMISSION_PENDING_ACTION_KIND
-    from adaos.services.pending_actions import list_pending_actions
+def _owner_ticket(record, ctx):
+    from adaos.services.development_tickets import DevelopmentTicketService
     from adaos.services.personalization_runtime import current_subnet_id
 
     authority = notice_authority(record)
@@ -92,6 +96,13 @@ def message_outcome(record: Mapping[str, Any], ctx: Any) -> tuple[str, str | Non
     ticket = DevelopmentTicketService().get_ticket(authority["ticket_id"])
     if not ticket or ticket.get("ticket_id") != authority["ticket_id"]:
         return None
+    return authority, ticket
+
+
+def _recorded_outcome(record, authority, ticket):
+    from adaos.services.development_tickets import PUBLICATION_PERMISSION_PENDING_ACTION_KIND
+    from adaos.services.pending_actions import list_pending_actions
+
     meta = ticket.get("metadata") or {}
     action_id = authority["action_id"]
     decision = meta.get("publication_permission_decision") or {}
@@ -130,6 +141,24 @@ def message_outcome(record: Mapping[str, Any], ctx: Any) -> tuple[str, str | Non
         and responder.get("actor") == record["principal_ref"] and choice in _CHOICES.values()):
         return "processing", choice
     return None
+
+
+def message_outcome(record: Mapping[str, Any], ctx: Any) -> tuple[str, str | None] | None:
+    """Distinguish a recorded owner response from its applied permission decision."""
+    source = _owner_ticket(record, ctx)
+    return _recorded_outcome(record, *source) if source else None
+
+
+def initial_delivery_block(record: Mapping[str, Any], ctx: Any) -> str | None:
+    """An answer on any endpoint closes outstanding invitations for this exact Trial."""
+    source = _owner_ticket(record, ctx)
+    if source:
+        authority, ticket = source
+        if _recorded_outcome(record, authority, ticket):
+            return "decision_changed"
+        if _matching_request(ticket, authority):
+            return None
+    return "permission_denied"
 
 
 def _notice_content(ticket: Mapping[str, Any], request: Mapping[str, Any], locale: str):
