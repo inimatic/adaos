@@ -558,7 +558,7 @@ class SupervisorStatusService:
         if manager.uses_checkout:
             managed_matches_active_slot = None
             managed_slot_match_basis = "checkout_profile"
-            managed_matches_source = manager._managed_runtime_api_identity_verified
+            managed_matches_source = bool(managed_alive and api_ready and manager._managed_runtime_api_identity_verified)
         warm_switch = manager._warm_switch_state(
             current_slot=current_slot,
             update_status=update_status,

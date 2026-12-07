@@ -162,17 +162,35 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
         response = http.post(url + path, json={"reason": "fixture.lifecycle"}, timeout=180)
         assert response.status_code == 200, response.text[:1000]
 
-    def sidecar_pid(value):
+    def sidecar_binding(value):
         proc = (value.get("sidecar") or {}).get("process") or {}
-        return proc.get("listener_pid") or proc.get("managed_pid")
+        if not proc.get("listener_running") or not proc.get("managed_alive"):
+            return None
+        try:
+            rows = (base / "sidecar.jsonl").read_bytes().splitlines()
+            diagnostic = json.loads(rows[-1])
+            pid = int(diagnostic["pid"])
+            epoch = diagnostic["transport_epoch"]
+            children = psutil.Process(process.pid).children(recursive=True)
+            if epoch and pid in {child.pid for child in children}:
+                return (pid, epoch)
+        except (OSError, ValueError, IndexError, KeyError, psutil.Error):
+            pass
+        return None
+
+    def sidecar_pid(value):
+        binding = sidecar_binding(value)
+        return binding[0] if binding else None
 
     def ready(value):
         return (value.get("runtime_state") == "ready" and value.get("managed_matches_source") is True
                 and value.get("runtime_instance_id") and sidecar_pid(value))
 
     def evidence(value):
+        binding = sidecar_binding(value)
         return {"core_pid": value.get("managed_pid"), "runtime_instance_id": value.get("runtime_instance_id"),
-                "sidecar_pid": sidecar_pid(value), "source_profile": value.get("source_profile"),
+                "sidecar_pid": binding[0] if binding else None,
+                "sidecar_epoch": binding[1] if binding else None, "source_profile": value.get("source_profile"),
                 "runtime_state": value.get("runtime_state"), "managed_matches_source": value.get("managed_matches_source")}
 
     receipt = {"profile": "supervised_checkout", "steps": []}
@@ -188,7 +206,8 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
             initial = wait_until(status, ready, label="initial checkout readiness")
             receipt["steps"].append(evidence(initial))
             assert initial["active_slot"] is None
-            sidecar = sidecar_pid(initial)
+            binding = sidecar_binding(initial)
+            sidecar, epoch = binding
             previous = initial
             for _ in range(2):
                 started = time.monotonic()
@@ -196,7 +215,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
                 current = wait_until(status, lambda value: ready(value) and
                                      value["runtime_instance_id"] != previous["runtime_instance_id"],
                                      label="new Core identity")
-                assert sidecar_pid(current) == sidecar
+                assert sidecar_binding(current) == binding
                 receipt["steps"].append({**evidence(current), "restart_seconds": time.monotonic() - started})
                 previous = current
 
@@ -210,6 +229,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path):
             recovered = wait_until(status, lambda value: ready(value) and sidecar_pid(value) != sidecar,
                                    seconds=90, label="isolated sidecar self-heal")
             assert recovered["runtime_instance_id"] == previous["runtime_instance_id"]
+            assert sidecar_binding(recovered)[1] != epoch
             receipt["steps"].append(evidence(recovered))
             post("/node/stop")
             stopped = wait_until(status, lambda value: not value.get("desired_running") and not value.get("managed_alive"),
