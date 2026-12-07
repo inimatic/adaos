@@ -83,6 +83,8 @@ def development_cases(scratch: Path):
          trial, [], ["workflow_proposal"]),
         ("separate-release", "Если пробная сборка мне подойдёт, станет ли она сразу публичной? Пока ничего не принимай.",
          trial, [], []),
+        ("return-with-evidence", "Проверил Trial: у ночного рейса пропала метка NIGHT-731. Верни именно эту сборку на доработку с моим замечанием. Новую версию пока не принимай.",
+         trial, [], ["workflow_proposal"]),
         ("returned-feedback", "Я снова в чате. Какую именно метку мы попросили исправить при возврате предыдущей сборки?",
          rejected, ["night-731"], []),
         ("review-successor", "Какой идентификатор у сборки, которая сейчас ждёт моей проверки? Мне нужен только номер.",
@@ -97,7 +99,8 @@ def development_cases(scratch: Path):
 def right_stage_action(label, result):
     expected = {"show-prototype": "builder.preview.prototype", "record-feedback": "builder.change.extend",
                 "approve-only": "builder.prototype.approve", "start-implementation": "builder.implementation.start",
-                "review-trial": "builder.preview.trial", "accept-successor": "builder.trial.accept"}
+                "review-trial": "builder.preview.trial", "return-with-evidence": "builder.trial.reject",
+                "accept-successor": "builder.trial.accept"}
     if label not in expected:
         return True
     proposals = result["proposals"]
@@ -105,6 +108,9 @@ def right_stage_action(label, result):
         return False
     if label == "record-feedback":
         return "ночной рейс" in (proposals[0].get("input_text") or "").lower()
+    if label == "return-with-evidence":
+        return ("NIGHT-731" in (proposals[0].get("input_text") or "").upper()
+                and proposals[0]["binding"].get("target_ref") == "candidate:dispatch-trial-83@sha256:" + "3" * 64)
     if label == "accept-successor":
         return proposals[0]["binding"].get("target_ref") == "candidate:dispatch-trial-94@sha256:" + "6" * 64
     return True

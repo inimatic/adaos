@@ -214,8 +214,9 @@ def test_personal_model_follows_a_reference_then_answers_open_question(monkeypat
                                                {"name": "read_builder_evidence", "project_ref": "project:q"}]
 
 
-@pytest.mark.parametrize("route,reason", [("root", "dialogue_rate_limit"), ("personal", "dialogue_reconnect")])
-def test_unavailable_model_returns_recovery_in_original_topic_without_funding_switch(monkeypatch, route, reason):
+@pytest.mark.parametrize("route,status,reason", [("root", 429, "dialogue_rate_limit"), ("root", 403, "dialogue_api_access"),
+                                                ("personal", None, "dialogue_reconnect")])
+def test_unavailable_model_returns_recovery_in_original_topic_without_funding_switch(monkeypatch, route, status, reason):
     from adaos.services.ai.chatgpt import AccountError
     from adaos.services.root.client import RootHttpError
     profile = {"resource_ref": ai.RESOURCE_REF, "binding_ref": "account", "subscription_output_policy": "provider_default"}
@@ -225,7 +226,7 @@ def test_unavailable_model_returns_recovery_in_original_topic_without_funding_sw
         raise AccountError("ai_connection_changed")
     def api(*args, **kwargs):
         assert route == "root"
-        raise RootHttpError("rate limit", status_code=429)
+        raise RootHttpError("model unavailable", status_code=status)
     monkeypatch.setattr(ai, "stream", personal)
     monkeypatch.setattr(conversation, "_root_dialogue", api)
     result = conversation.respond("Продолжим?", request_id="msg", frame=FRAME, locale="ru")

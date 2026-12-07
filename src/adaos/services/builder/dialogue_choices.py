@@ -13,7 +13,7 @@ from adaos.services.builder.surface import builder_input_prompt, builder_surface
 
 
 INPUT_COMMANDS = {"builder.project.create", "builder.change.plan", "builder.change.extend", "builder.prototype.edit",
-                  "builder.implementation.iterate", "builder.publication.place"}
+                  "builder.implementation.iterate", "builder.publication.place", "builder.trial.reject"}
 
 
 def _reference(token):
@@ -111,7 +111,8 @@ def present(turn, result, *, transport, review_snapshot=None):
     if not actions:
         return unavailable(locale)
     for action in actions:
-        if action["value"] in INPUT_COMMANDS and action["action_id"] not in inputs:
+        if (action["value"] in INPUT_COMMANDS and action["command"] != "retry_automation"
+                and action["action_id"] not in inputs):
             return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
                     "proposals": [], "effects": []}
     prompts = []

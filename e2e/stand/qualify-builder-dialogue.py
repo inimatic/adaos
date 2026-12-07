@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -148,7 +149,9 @@ def main():
                 if label == "create-with-scope":
                     passed = (proposal["binding"]["command"] == "builder.project.create" and
                               all(word in brief for word in ("книга рейсов", "berth-92", "csv")) and
-                              any(exclusion in brief for exclusion in ("отлож", "позже", "последующ", "без", "не в", "не реал", "не включ")))
+                              any("csv" in clause and any(marker in clause for marker in
+                                  ("отлож", "позже", "последующ", "без", "не в", "не реал", "не включ", "не нужен", "не требуется"))
+                                  for clause in re.split(r"[.;!?\n]", brief)))
                 else:
                     passed = (proposal["binding"]["command"] == "builder.change.extend" and
                               all(word in brief for word in ("12", "07:45")) and "08:15" not in brief)

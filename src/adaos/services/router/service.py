@@ -6524,7 +6524,7 @@ class RouterService:
                 ingress_id = dialog_source_message_id(ws)
                 if ingress_id:
                     from adaos.services.builder.dialogue_ingress import route_thread
-                    route_context = _voice_message_dialog_context(ws, {"_meta": meta})
+                    route_context = _voice_message_dialog_context(ws, {"from": "user", "text": text, "_meta": meta})
                     ingress_thread = await asyncio.to_thread(route_thread, ws, route_context["conversation_id"],
                                                               _voice_chat_topic_id_from_sources(meta, payload), meta)
                     meta["thread_id"] = ingress_thread

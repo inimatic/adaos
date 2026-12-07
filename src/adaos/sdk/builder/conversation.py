@@ -96,6 +96,8 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
             raise InterruptedError("Builder dialogue cancelled")
         result = dialogue.inspect_reply(output, tools, locale=language)
     except RootHttpError as exc:
+        if exc.status_code in {401, 403}:
+            return unavailable("dialogue_api_access")
         return unavailable("dialogue_rate_limit" if exc.status_code == 429 else "dialogue_provider_unavailable")
     except AccountError as exc:
         connection = str(exc) in {"ai_connection_changed", "ai_connection_not_enabled"}

@@ -196,6 +196,58 @@ def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start
     assert after["generation"] == frame["generation"] + 1
 
 
+def test_trial_return_preserves_the_authors_observation_and_exact_candidate(workflow_project, monkeypatch):
+    from adaos.sdk.builder import lifecycle
+    from adaos.services.applications import local_release_transition
+    owner, _ = workflow_project
+    def record(action, **metadata):
+        owner.transition("scenario", "recipes", action, metadata=metadata)
+    record("plan_change_set", change_set_id="CH-trial-note", request="Показать метку", issues=[
+        {"issue_id": "tag", "title": "Метка", "lane": "prototype", "acceptance_criteria": ["Виден рейс"]},
+        {"issue_id": "save", "title": "Сохранить", "lane": "automation", "acceptance_criteria": ["Метка сохранена"]}])
+    record("stabilize_prototype", confirmed=True, revision="001")
+    record("automation_started", confirmed=True, task_id="task.card", change_id="implement.card")
+    record("automation_completed", task_id="task.card", change_id="implement.card")
+    record("checkpoint_recorded", confirmed=True, change_id="check.card", package_digest="sha256:" + "1" * 64,
+           source_revision="b" * 40)
+    record("candidate_preparation_started", confirmed=True, activity_attempt_id="trial.card")
+    digest = "sha256:" + "3" * 64
+    record("candidate_prepared", candidate_id="trial-for-review", release_digest="sha256:" + "2" * 64, package_digest=digest)
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": "scenario:recipes",
+            "actor_ref": "user:owner", "webspace_id": "desktop", "thread_id": "prompt-project:scenario:recipes",
+            "conversation_id": "chat:" + uuid4().hex, "source_message_id": "note:" + uuid4().hex, "locale": "ru"}
+    _receiver(monkeypatch, turn, [{"project_ref": "project:p", "name": "Recipes"}])
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component", lambda ref: {"id": "p", "primary_ref": ref})
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+    note = "После перезапуска у рейса пропала метка NIGHT-731."
+    assert conversation.prepare_reply(_proposal(turn, frame, "builder.trial.reject"))["disposition"] == "input_required"
+    envelope = conversation.prepare_reply(_proposal(turn, frame, "builder.trial.reject", note))["response_envelope"]
+    action, = envelope["actions"]
+    assert action["target_ref"]["id"] == "trial-for-review@" + digest and note in envelope["content"][0]["text"]
+    submitted = interactions.submit_response(envelope["interaction"]["interaction_id"], actor_id=turn["actor_ref"],
+        action_token=action["token"], expected_generation=0, idempotency_key="return-with-feedback")["response"]
+    reviewed = []
+    def decide(candidate_id, *, accepted, observations):
+        assert candidate_id == "trial-for-review" and not accepted
+        reviewed.extend(observations)
+        return {"candidate": {"candidate_id": candidate_id, "status": "rejected", "package_digest": digest,
+                              "trials": [{"observations": observations}]}}
+    monkeypatch.setattr(lifecycle.projects, "decide_candidate", decide)
+    monkeypatch.setattr(local_release_transition, "reconcile_rejected_local_trial", lambda *args: {})
+    def apply(choice):
+        result = owner.invoke_interaction_response("scenario", "recipes", submitted, actor=choice["actor_ref"],
+            metadata={"expected_candidate_id": "unreviewed", "review_feedback": "replacement input"})
+        return {"status": "succeeded", "receipt_ref": result["invocation"]["invocation_id"]}
+    with _callback(turn, submitted["response_id"]):
+        assert conversation.handle_confirmed_action(submitted["response_id"], apply)["outcome"]["status"] == "succeeded"
+        assert conversation.handle_confirmed_action(submitted["response_id"], apply)["outcome"]["status"] == "succeeded"
+    assert [observation["review_feedback"] for observation in reviewed] == [note]
+    after = owner.interaction_frame("scenario", "recipes", locale="ru")
+    assert after["status"]["delivery"] == "rejected" and after["status"]["review_feedback"] == note
+
+
 def test_only_the_owner_review_link_is_delivered_and_model_failure_is_visible():
     turn = {"source_message_id": "msg", "locale": "en"}
     binding = {"review_id": "review.one", "project_ref": "scenario:one", "generation": 2}

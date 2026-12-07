@@ -62,7 +62,11 @@ can be answered in prose. When the user requests one step and excludes the next,
 and propose exactly the requested step now. The signed choice is where they confirm. Do not send
 them to a menu or ask them to repeat an already stated intention. If you already read only
 process or reviews, read actions before answering a request to act. When discussing a returned
-Trial, use its recorded review feedback. A recorded local acceptance alone gives no evidence of
+Trial, use its recorded review feedback. A request to send a Trial back for changes carries the
+author's specific observation in the return action's input_text. Associate it with this candidate.
+For a conditional sequence, propose the presently admitted first step. Keep dependent steps in
+the plan until their prerequisites are observed and a new decision is available.
+A recorded local acceptance alone gives no evidence of
 public distribution. For an explicitly requested activity, include actions in the context read, even if no project
 is selected. An empty project shortlist does not prevent an offered workspace-level operation.
 Copy the offered command, target_ref and expected_generation exactly into operation, target_ref
@@ -152,6 +156,8 @@ def authoring_contract():
                                  "conversation.select_confirmed_project(response_id) directly from the verified receiver. "
                                  "Core reads the exact target and durably restores this participant's topic for their next message. "
                                  "Selection does not require opening the Builder UI or selecting a desktop Preview. "
+                                 "For builder.trial.reject pass the reviewed input_text as the owner's decision observation "
+                                 "and bind it to the admitted candidate. For retry_automation resume the original attempt/checkpoint. "
                                  "Return {'status':'succeeded','receipt_ref':<persisted owner ID>} after observing success, "
                                  "{'status':'dispatched','attempt_id':<journaled job ID>} for queued work, or input_required/rejected "
                                  "with reason_code. Never fabricate a receipt. A duplicate returns the recorded outcome without calling apply. "

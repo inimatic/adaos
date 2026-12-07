@@ -65,6 +65,10 @@ _INPUT_PROMPTS: dict[str, dict[str, str]] = {
         "en": "Describe what should be corrected in the current implementation.",
         "ru": "Опишите, что нужно исправить в текущей реализации.",
     },
+    "builder.trial.reject": {
+        "en": "What did you observe in this Trial, and what should change? I'll include your feedback in the review.",
+        "ru": "Что вы увидели при проверке Trial и что нужно исправить? Я приложу ваше замечание к решению.",
+    },
     "builder.publication.place": {
         "en": "Enter the target Workspace Webspace id for the published project.",
         "ru": "Укажите id целевого Workspace Webspace для опубликованного проекта.",
@@ -98,6 +102,8 @@ _TURN_DECISIONS = {
                               "ru": "Выберите разговорную модель и аккаунт в разделе «Разработка», затем повторите запрос здесь."},
     "dialogue_rate_limit": {"en": "The API model reached its request limit. Wait a little and repeat this message.",
                             "ru": "Достигнут лимит запросов к API-модели. Немного подождите и повторите сообщение."},
+    "dialogue_api_access": {"en": "Root denied access to the selected API model. Check the API connection and model access in Development, then repeat your message here.",
+                            "ru": "Root отклонил запрос к выбранной API-модели. Проверьте подключение API и доступ к модели в настройках разработки, затем повторите сообщение здесь."},
     "dialogue_reconnect": {"en": "Open Subscriptions and verify the ChatGPT connection, then repeat your request here.",
                           "ru": "Откройте «Подписки» и проверьте подключение ChatGPT, затем повторите запрос здесь."},
     "dialogue_provider_unavailable": {"en": "The selected model is temporarily unavailable. Repeat the message in this conversation.",

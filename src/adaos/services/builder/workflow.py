@@ -350,6 +350,21 @@ def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+def _trial_feedback(trials):
+    """Expose the reviewer's notes from durable Trial evidence, including older text-only reports."""
+    notes = []
+    for trial in trials:
+        remarks = (trial,) if isinstance(trial, str) else (
+            observation.get("review_feedback") for observation in _mapping(trial).get("observations") or ()
+            if isinstance(observation, Mapping))
+        for remark in remarks:
+            if isinstance(remark, str) and remark.strip():
+                notes.append(remark.strip()[:240])
+                if len(notes) == 4:
+                    return " · ".join(notes)
+    return " · ".join(notes) or None
+
+
 def _manifest_name(kind: str) -> str:
     return {
         "project": "project.yaml",
@@ -5345,8 +5360,7 @@ class BuilderWorkflowService:
                 "gate": change.get("gate") if change else None,
                 "implementation": automation_status,
                 "delivery": delivery_status,
-                "review_feedback": " · ".join(note[:240] for note in (delivery.get("decision_observations") or ())[:4]
-                                              if isinstance(note, str) and note.strip()) or None,
+                "review_feedback": _trial_feedback(delivery.get("decision_observations") or ()),
                 "publication_status": publication.get("status"),
                 "last_published_version": publication.get("current_version"),
                 "data_mode": str(
@@ -5587,6 +5601,24 @@ class BuilderWorkflowService:
             raise BuilderWorkflowError(
                 f"Builder interaction invocation is invalid: {exc}"
             ) from exc
+        command = invocation["command"]
+        if command["command_id"] in {"accept_trial", "reject_trial"}:
+            target = invocation["target_ref"] or {}
+            candidate, separator, digest = str(target.get("id") or "").rpartition("@")
+            if target.get("kind") == "candidate" and separator and candidate and digest:
+                # This exact identity came from the admitted choice. A candidate may
+                # have been replaced between presentation, dispatch and domain execution.
+                command["input"].update(expected_candidate_id=candidate, expected_candidate_digest=digest)
+            if command["command_id"] == "reject_trial":
+                from adaos.services import conversation_store
+                interaction = conversation_store.get_interaction(invocation["interaction_ref"]["id"]) or {}
+                decision = (interaction.get("metadata") or {}).get("decision_context") or {}
+                if decision.get("proposal_inputs"):
+                    stored = conversation_store.get_interaction_response(invocation["response_ref"]["id"]) or {}
+                    action_id = (stored.get("consumed_command") or {}).get("action_id")
+                    feedback = decision["proposal_inputs"].get(action_id)
+                    if feedback:
+                        command["input"]["review_feedback"] = feedback
         return self._invoke_prepared_command(
             object_type,
             object_id,
