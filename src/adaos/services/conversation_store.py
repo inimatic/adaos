@@ -11,9 +11,10 @@ import uuid
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.conversation_action_semantics import validate_effect_assertion
+from adaos.services import conversation_interaction_updates as interaction_updates
 
 
-_CONVERSATION_SCHEMA_VERSION = 3
+_CONVERSATION_SCHEMA_VERSION = 4
 
 
 def _publish_interaction_projection_invalidation(kind: str) -> None:
@@ -475,6 +476,16 @@ _SCHEMA = (
     CREATE INDEX IF NOT EXISTS idx_conversation_dispatches_status
     ON conversation_interaction_dispatches(status, updated_at);
     """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_interaction_message_edits (
+        response_id TEXT PRIMARY KEY, copy_json TEXT NOT NULL, desired TEXT NOT NULL,
+        sending TEXT, lease TEXT, due REAL, operation_key TEXT, receipt_due INTEGER DEFAULT 0
+    );
+    """,
+    """CREATE INDEX IF NOT EXISTS idx_conversation_interaction_message_edits_due
+       ON conversation_interaction_message_edits(due,response_id) WHERE due IS NOT NULL;""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_interaction_message_edits_operation
+       ON conversation_interaction_message_edits(operation_key) WHERE operation_key IS NOT NULL;""",
     """
     CREATE TABLE IF NOT EXISTS conversation_interaction_retention (
         interaction_id TEXT PRIMARY KEY,
@@ -2675,6 +2686,7 @@ def commit_interaction_supersession(
             """,
             _params(candidate),
         )
+        edit_due = False
         for dispatch_row in active_dispatches:
             dispatch = _json_load(dispatch_row["payload_json"], {})
             if str(dispatch.get("status") or "") != "pending":
@@ -2689,7 +2701,10 @@ def commit_interaction_supersession(
                 """,
                 (_json_dump(dispatch), dispatch["updated_at"], dispatch["dispatch_id"]),
             )
+            edit_due |= interaction_updates.observe_outcome(con, dispatch["response_id"], "rejected")
         con.commit()
+    if edit_due:
+        interaction_updates.wake()
     _publish_interaction_projection_invalidation("conversation.interaction.changed")
     return {"interaction": current, "replacement": candidate}
 
@@ -3269,6 +3284,13 @@ def apply_interaction_retention(
                     (max(timestamp, time.time()), interaction_id),
                 )
                 continue
+            # A pending messenger edit holds a copy of the displayed question.
+            # Apply the same deadline as its terminal source, including direct audit erasure.
+            con.execute(
+                """DELETE FROM conversation_interaction_message_edits WHERE response_id IN
+                   (SELECT response_id FROM conversation_interaction_responses WHERE interaction_id=?)""",
+                (interaction_id,),
+            )
             audit_due = (
                 policy["audit_retention_until"] is not None
                 and float(policy["audit_retention_until"]) <= timestamp
@@ -3473,6 +3495,7 @@ def commit_interaction_response(
     interaction: Mapping[str, Any],
     *,
     expected_generation: int,
+    provider_copy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Commit one response and its interaction CAS in a single transaction.
 
@@ -3652,8 +3675,12 @@ def commit_interaction_response(
         if con.total_changes != expected_changes:
             con.rollback()
             raise ValueError("interaction response transaction did not close every required write")
+        if provider_copy is not None and dispatch_value is not None:
+            interaction_updates.record(con, response_id, provider_copy)
         con.commit()
     _publish_interaction_projection_invalidation("conversation.interaction.responded")
+    if provider_copy is not None:
+        interaction_updates.wake()
     return {
         "interaction": dict(interaction_value),
         "response": dict(response_value),
@@ -3942,7 +3969,10 @@ def complete_interaction_dispatch(
             """,
             (selected_status, _json_dump(record), timestamp, identifier),
         )
+        edit_due = interaction_updates.observe_outcome(con, record["response_id"], selected_status)
         con.commit()
+    if edit_due:
+        interaction_updates.wake()
     _publish_interaction_projection_invalidation("conversation.interaction.dispatch.changed")
     return record
 
@@ -3995,7 +4025,10 @@ def reject_interaction_dispatch_if_pending(
         if con.total_changes != 1:
             con.rollback()
             return get_interaction_dispatch(response_id=response)
+        edit_due = interaction_updates.observe_outcome(con, response, "rejected")
         con.commit()
+    if edit_due:
+        interaction_updates.wake()
     _publish_interaction_projection_invalidation("conversation.interaction.dispatch.changed")
     return record
 

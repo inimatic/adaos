@@ -1971,10 +1971,13 @@ def submit_response(
         "latest_response_id": response["response_id"],
     }
     try:
+        from adaos.services.conversation_interaction_updates import verified_copy
+
         committed = conversation_store.commit_interaction_response(
             response,
             updated,
             expected_generation=int(semantic["generation"]),
+            provider_copy=verified_copy(presentation, response, transport_verified=transport_verified),
         )
     except ValueError as exc:
         raise ConversationInteractionError(str(exc)) from exc
