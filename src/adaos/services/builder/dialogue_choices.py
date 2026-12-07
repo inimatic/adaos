@@ -9,7 +9,7 @@ import json
 from adaos.services import conversation_interactions as interactions
 from adaos.services.conversation_links import BUILDER_CHANNEL_ID, BUILDER_OWNER
 from adaos.services.builder.action_contracts import builder_action_risk_policy
-from adaos.services.builder.surface import builder_surface_locale_context, builder_turn_decision
+from adaos.services.builder.surface import builder_input_prompt, builder_surface_locale_context, builder_turn_decision
 
 
 INPUT_COMMANDS = {"builder.project.create", "builder.change.plan", "builder.change.extend", "builder.prototype.edit",
@@ -110,6 +110,10 @@ def present(turn, result, *, transport, review_snapshot=None):
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
+    for action in actions:
+        if action["value"] in INPUT_COMMANDS and action["action_id"] not in inputs:
+            return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
+                    "proposals": [], "effects": []}
     prompts = []
     for action in actions:
         label = action["label"]

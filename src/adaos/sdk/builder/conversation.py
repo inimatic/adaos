@@ -169,7 +169,24 @@ def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
         if result.get("disposition") == "choose_project":
             message += "".join(f"\n{i}. {r['name']} ({r['project_ref']})" for i, r in enumerate(result["choices"], 1))
         elif result.get("disposition") == "choose_review":
-            message += "".join(f"\n{i}. {r['prompt']}" for i, r in enumerate(result["choices"], 1))
+            turn = current_turn()
+            if (turn.get("scope") != "application" or not turn.get("application_id")
+                    or turn.get("source_message_id") != result.get("source_message_id")):
+                return dialogue_choices.unavailable(turn.get("locale"), "changed_review")
+            from adaos.sdk.builder.applications import get_conversation_context
+            with dialogue_ingress.bind_messenger_user("builder_skill", "chat", get_current_meta()):
+                snapshot = get_conversation_context(turn["application_id"], turn["locale"])
+            bound = {(r["review_id"], r["generation"], r["project_ref"]) for r in result["choices"]}
+            current = [r for r in snapshot["view"]["reviews"] if r.get("status") == "awaiting_input"
+                       and (r["review_id"], r["generation"], r["project_ref"]) in bound]
+            if not current:
+                return dialogue_choices.unavailable(turn["locale"], "changed_review")
+            result = {**result, "choices": current}
+            links = snapshot.get("review_destinations") or {}
+            for i, row in enumerate(current, 1):
+                message += f"\n{i}. {row['prompt']}"
+                if links.get(row["review_id"]):
+                    message += "\n" + links[row["review_id"]]
         return {**result, "message": message, "ok": True}
     turn = current_turn()
     if turn.get("status") != "ready" or result.get("source_message_id") != turn.get("source_message_id"):

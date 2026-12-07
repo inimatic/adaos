@@ -45,6 +45,10 @@ _ACTION_LABELS: dict[str, dict[str, str]] = {
 }
 
 _INPUT_PROMPTS: dict[str, dict[str, str]] = {
+    "builder.project.create": {
+        "en": "What would you like the new application to do, and what shall we call it?",
+        "ru": "Что должно делать новое приложение и как его назвать?",
+    },
     "builder.change.plan": {
         "en": "Describe what should be changed. Builder will turn the request into Issues and a Change.",
         "ru": "Опишите, что нужно изменить. Строитель разложит запрос на Issues и Change.",

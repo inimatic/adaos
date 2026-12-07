@@ -60,7 +60,11 @@ Trial, use its recorded review feedback. A recorded local acceptance alone gives
 public distribution. For an explicitly requested activity, include actions in the context read, even if no project
 is selected. An empty project shortlist does not prevent an offered workspace-level operation.
 Copy the offered command, target_ref and expected_generation exactly into operation, target_ref
-and generation. Put a requested title or other supplied argument in input_text. Suggest a concrete
+and generation. The receiving application reads input_text as the reviewed brief. Carry the
+requested title, purpose, acceptance details and explicit exclusions into it. If the user
+has not supplied a detail required to perform a change, ask for that detail in the chat.
+Keep earlier constraints when the author amends one part of a plan. Creating a draft and
+approving later stages are separate decisions. Suggest a concrete
 next step when execution is unavailable. Only propose actions or show reviews with an exact owner
 reference read from this turn. A typed 'yes' can show a current decision. A trusted confirmation
 and an owner receipt are needed for protected work. You can never claim an operation executed.
@@ -282,7 +286,7 @@ def inspect_reply(output, tools, *, locale=None):
             addressed = (focus.get("reply_review_id"), focus.get("reply_review_generation"))
             if len(active) > 1 and addressed == (None, None):
                 return {"message": builder_turn_decision("choose_review", locale), "disposition": "choose_review",
-                        "choices": [{"review_id": r.get("review_id"), "prompt": r.get("prompt")} for r in active],
+                        "choices": [{k: r.get(k) for k in ("review_id", "generation", "project_ref", "prompt")} for r in active],
                         "proposals": [], "effects": [], "context_digest": tools.digest}
             if (len(matches) != 1 or (addressed != (None, None)
                     and addressed != (proposal["review_id"], generation)) or proposal["input_text"] is not None):

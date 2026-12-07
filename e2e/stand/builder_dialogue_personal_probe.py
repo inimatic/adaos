@@ -47,16 +47,23 @@ def serve(spec: Path) -> None:
 
 def respond_personal(text, *, model, scope, frame, conversation_context, request_id, locale,
                      conversation_id, thread_id, projects=(), reviews=(), run=None, evidence=()):
+    history = dialogue.previous_exchange(conversation_context, conversation_id=conversation_id,
+                                         thread_id=thread_id, source_id=request_id)
+    view = turn_view(frame, projects=projects, reviews=reviews, run=run)
+    tools = dialogue.DialogueTools(view, history, evidence)
+    output, reads = infer_personal(text, model=model, scope=scope, tools=tools)
+    result = dialogue.inspect_reply(output, tools, locale=locale)
+    return {**result, "transport": "personal-codex", "model": model, "context_read": {"reads": reads}}
+
+
+def infer_personal(text, *, model, scope, tools):
+    """Run the read-only qualification transport with the caller's exact MCP context."""
     executable = shutil.which("codex")
     if not executable:
         raise RuntimeError("The personal qualification requires the Codex CLI")
     status = subprocess.run([executable, "login", "status"], capture_output=True, timeout=15)
     if status.returncode or b"chatgpt" not in (status.stdout + status.stderr).lower():
         raise RuntimeError("Sign in to Codex with the selected ChatGPT account")
-    history = dialogue.previous_exchange(conversation_context, conversation_id=conversation_id,
-                                         thread_id=thread_id, source_id=request_id)
-    view = turn_view(frame, projects=projects, reviews=reviews, run=run)
-    tools = dialogue.DialogueTools(view, history, evidence)
     with TemporaryDirectory(prefix="dialogue-", dir=scope) as work:
         directory = Path(work).resolve()
         spec = directory / "view.json"
@@ -78,8 +85,7 @@ def respond_personal(text, *, model, scope, frame, conversation_context, request
         if not reads or reads[0]["name"] != dialogue.READ["name"] or len(reads) > tools.max_tool_calls:
             names = [entry["name"] for entry in reads]
             raise RuntimeError(f"Expected {dialogue.READ['name']} first and at most {tools.max_tool_calls} reads; got {names}")
-        result = dialogue.inspect_reply(answer.read_text(encoding="utf-8"), tools, locale=locale)
-        return {**result, "transport": "personal-codex", "model": model, "context_read": {"reads": reads}}
+        return answer.read_text(encoding="utf-8"), reads
 
 
 if __name__ == "__main__":

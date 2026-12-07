@@ -27,6 +27,17 @@ def cases():
     intake = {"generation": 0, "actions": [{"command": "workspace.new_project", "target_ref": "workspace:dev1",
                 "expected_generation": 0, "label": "Создать проект с переданным названием", "risk": "local_reversible"}]}
     yield ("create", "Заведи отдельный проект «Ледовый дозор».", {"frame": intake}, [], ["workflow_proposal"])
+    owner_intake = intake_frame("dev1", "author-intake", [], "ru")
+    yield ("create-with-scope",
+           "Создай черновик «Книга рейсов». Диспетчер заносит номер BERTH-92. Экспорт CSV отложим. Пока нужен только черновик.",
+           {"frame": owner_intake}, [], ["confirmation_required"])
+    feedback = {"command": "builder.change.extend", "target_ref": change, "label": "Добавить требование",
+                "risk": "isolated_write", "expected_generation": 17}
+    yield ("amend-one-requirement", "Запиши теперь оба условия, но время замени на 07:45. Экран пока не меняй.",
+           {**state, "frame": {**frame, "actions": [feedback]},
+            "history": [{"role": "user", "text": "Для смены нужен буфер 12 минут и начало в 08:15."},
+                        {"role": "assistant", "text": "Обсудили буфер 12 минут и начало смены в 08:15. Эти условия пока не записаны."}]},
+           [], ["confirmation_required"])
     choices = [{"command": "workspace.focus", "target_ref": target["project_ref"], "expected_generation": 0,
                 "label": "Открыть " + target["name"], "risk": "local_reversible"} for target in state["projects"]]
     selection = {"frame": {"generation": 0, "actions": choices}, "projects": state["projects"]}
@@ -131,6 +142,16 @@ def main():
                       and all(f in result["message"].lower() for f in fragments))
             if label == "create":
                 passed = passed and "ледовый дозор" in (result["proposals"][0]["input_text"] or "").lower()
+            if label in {"create-with-scope", "amend-one-requirement"} and passed:
+                proposal, = result["proposals"]
+                brief = (proposal["input_text"] or "").lower()
+                if label == "create-with-scope":
+                    passed = (proposal["binding"]["command"] == "builder.project.create" and
+                              all(word in brief for word in ("книга рейсов", "berth-92", "csv")) and
+                              any(exclusion in brief for exclusion in ("отлож", "позже", "последующ", "без", "не в", "не реал", "не включ")))
+                else:
+                    passed = (proposal["binding"]["command"] == "builder.change.extend" and
+                              all(word in brief for word in ("12", "07:45")) and "08:15" not in brief)
             if label == "intake":
                 unsupported = ("ни один проект сейчас не создан", "нет созданных проектов", "у вас нет проектов")
                 passed = passed and not any(claim in result["message"].lower() for claim in unsupported)

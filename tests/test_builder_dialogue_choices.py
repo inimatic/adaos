@@ -64,6 +64,9 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
     monkeypatch.setattr(conversation, "current_turn", lambda: turn)
     monkeypatch.setattr(chat, "send", lambda *a, **k: pytest.fail("The Router owns delivery"))
     result = _proposal(turn, frame, "builder.project.create", "Диспетчерский журнал")
+    incomplete = conversation.prepare_reply(_proposal(turn, frame, "builder.project.create"))
+    assert incomplete["disposition"] == "input_required" and "приложение" in incomplete["message"]
+    assert "response_envelope" not in incomplete
     envelope = _tool_result_response(conversation.prepare_reply(result))
     assert envelope["request_id"] == turn["source_message_id"]
     assert len(envelope["actions"]) == 1
@@ -180,6 +183,27 @@ def test_only_the_owner_review_link_is_delivered_and_model_failure_is_visible():
              "message": "Повторите сообщение позже.", "proposals": [], "effects": []}
     reply = conversation.prepare_reply(error)
     assert reply["reason"] == error["reason"] and _tool_result_response(reply)
+
+
+def test_author_can_open_each_current_review_in_the_application_from_the_original_chat(monkeypatch):
+    from adaos.sdk.builder import applications
+    turn = {"scope": "application", "application_id": "pier", "source_message_id": "m.pier", "locale": "ru"}
+    rows = [{"review_id": f"review.{i}", "generation": 2, "project_ref": "scenario:pier",
+             "status": "awaiting_input", "prompt": title} for i, title in enumerate(("Макет", "Trial"), 1)]
+    links = {"review.1": "https://example.test/preview/3", "review.2": "https://example.test/trial/7"}
+    snapshot = {"view": {"reviews": rows}, "review_destinations": links}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    monkeypatch.setattr(applications, "get_conversation_context", lambda *a: snapshot)
+    result = {"disposition": "choose_review", "source_message_id": "m.pier", "message": "Выберите результат",
+              "proposals": [], "effects": [], "choices": [dict(row) for row in rows]}
+    reply = conversation.prepare_reply(result)
+    assert "1. Макет\n" + links["review.1"] in reply["message"]
+    assert "2. Trial\n" + links["review.2"] in reply["message"]
+    assert not reply["effects"] and "response_envelope" not in reply
+    rows[0]["generation"] += 1
+    assert links["review.1"] not in conversation.prepare_reply(result)["message"]
+    turn["source_message_id"] = "elsewhere"
+    assert conversation.prepare_reply(result)["disposition"] == "context_changed"
 
 
 @pytest.mark.parametrize("event", ["project_withdrawn", "effect_unknown", "still_running"])
