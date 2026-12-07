@@ -164,13 +164,28 @@ def test_runtime_skips_dirty_development_workspace_without_registry_mutation(
             "webspace_count": 0,
             "refreshed_count": 0,
             "failed_count": 0,
+            "skipped_count": 0,
             "webspaces": [],
         },
     }
 
 
 def test_startup_recovers_all_selected_stable_webspaces(monkeypatch) -> None:
+    from adaos.services.workspaces import index
+
     selections = (
+        SimpleNamespace(
+            webspace_id="aaa-deleted",
+            application_id="management",
+            source="stable_installation",
+            runtime_root_ref="workspace",
+        ),
+        SimpleNamespace(
+            webspace_id="aaa-live",
+            application_id="management",
+            source="stable_installation",
+            runtime_root_ref="workspace",
+        ),
         SimpleNamespace(
             webspace_id="desktop",
             application_id="management",
@@ -191,15 +206,18 @@ def test_startup_recovers_all_selected_stable_webspaces(monkeypatch) -> None:
         ),
     )
     monkeypatch.setattr(runtime, "_runtime_selections_for_context", lambda _ctx: selections)
+    monkeypatch.setattr(index, "deleted_workspace_ids", lambda: {"aaa-deleted"})
 
     assert runtime._materialization_refresh_webspaces(
         SimpleNamespace(),
         {"status": "completed", "applied_count": 0},
         recover_all_stable=True,
-    ) == ["desktop", "office"]
+    ) == ["desktop", "aaa-live", "office"]
 
 
 def test_registry_update_refreshes_only_affected_application_webspaces(monkeypatch) -> None:
+    from adaos.services.workspaces import index
+
     selections = (
         SimpleNamespace(
             webspace_id="desktop",
@@ -215,6 +233,7 @@ def test_registry_update_refreshes_only_affected_application_webspaces(monkeypat
         ),
     )
     monkeypatch.setattr(runtime, "_runtime_selections_for_context", lambda _ctx: selections)
+    monkeypatch.setattr(index, "deleted_workspace_ids", lambda: set())
 
     assert runtime._materialization_refresh_webspaces(
         SimpleNamespace(),
@@ -257,6 +276,29 @@ def test_materialization_reconcile_continues_after_webspace_failure(monkeypatch)
         "desktop",
         "office",
     ]
+
+
+def test_materialization_reconcile_treats_concurrent_deletion_as_terminal(monkeypatch) -> None:
+    from adaos.services.workspaces.index import WorkspaceDeletedError
+
+    monkeypatch.setattr(
+        runtime, "_materialization_refresh_webspaces", lambda *_args, **_kwargs: ["desktop", "retired"]
+    )
+
+    async def refresh(webspace_id: str):
+        if webspace_id == "retired":
+            raise WorkspaceDeletedError("workspace_deleted:retired")
+        return {"ok": True, "accepted": True, "scenario_id": "home"}
+
+    monkeypatch.setattr(runtime, "_refresh_webspace_materialization", refresh)
+    result = asyncio.run(runtime._reconcile_application_materializations(
+        SimpleNamespace(), {}, trigger="sys.ready"
+    ))
+    assert result["status"] == "completed"
+    assert result["refreshed_count"] == 1
+    assert result["failed_count"] == 0
+    assert result["skipped_count"] == 1
+    assert result["webspaces"][-1]["reason"] == "workspace_deleted"
 
 
 def test_materialization_refresh_preserves_current_navigation_fence(monkeypatch) -> None:

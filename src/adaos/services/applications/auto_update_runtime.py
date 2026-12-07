@@ -67,22 +67,32 @@ def _materialization_refresh_webspaces(
     except Exception:
         _LOG.warning("failed to inspect Application channels for materialization refresh", exc_info=True)
         return []
-    return sorted(
-        {
-            str(selection.webspace_id).strip()
-            for selection in selections
-            if str(getattr(selection, "webspace_id", "") or "").strip()
-            and str(getattr(selection, "source", "") or "").strip()
-            == "stable_installation"
-            and str(getattr(selection, "runtime_root_ref", "") or "").strip()
-            == "workspace"
-            and (
-                recover_all_stable
-                or str(getattr(selection, "application_id", "") or "").strip()
-                in affected_applications
-            )
-        }
-    )
+    candidates = {
+        str(selection.webspace_id).strip()
+        for selection in selections
+        if str(getattr(selection, "webspace_id", "") or "").strip()
+        and str(getattr(selection, "source", "") or "").strip()
+        == "stable_installation"
+        and str(getattr(selection, "runtime_root_ref", "") or "").strip()
+        == "workspace"
+        and (
+            recover_all_stable
+            or str(getattr(selection, "application_id", "") or "").strip()
+            in affected_applications
+        )
+    }
+    if not candidates:
+        return []
+    # Application selection records are durable and may survive desktop
+    # deletion. Replaying those historical selections at every Core boot
+    # wastes the interactive projection executor and cannot restore a
+    # tombstoned desktop. Take one authoritative tombstone snapshot instead.
+    from adaos.services.workspaces.index import deleted_workspace_ids
+    from adaos.services.yjs.webspace import default_webspace_id
+
+    retired = deleted_workspace_ids()
+    primary = default_webspace_id()
+    return sorted(candidates - retired, key=lambda webspace_id: (webspace_id != primary, webspace_id))
 
 
 async def _refresh_webspace_materialization(webspace_id: str) -> dict[str, Any]:
@@ -129,6 +139,8 @@ async def _reconcile_application_materializations(
         result,
         recover_all_stable=trigger == "sys.ready",
     )
+    from adaos.services.workspaces.index import WorkspaceDeletedError
+
     items: list[dict[str, Any]] = []
     for webspace_id in webspace_ids:
         try:
@@ -145,6 +157,18 @@ async def _reconcile_application_materializations(
             )
         except asyncio.CancelledError:
             raise
+        except WorkspaceDeletedError:
+            # A deletion after the selection snapshot wins the race. Do not
+            # retry a retired workspace or report it as a refresh failure.
+            items.append({
+                "webspace_id": webspace_id,
+                "ok": True,
+                "accepted": False,
+                "skipped": True,
+                "scenario_id": None,
+                "error": None,
+                "reason": "workspace_deleted",
+            })
         except Exception as exc:
             _LOG.warning(
                 "Application materialization refresh failed webspace=%s",
@@ -160,12 +184,14 @@ async def _reconcile_application_materializations(
                     "error": f"{type(exc).__name__}: {exc}"[:500],
                 }
             )
-    failed = sum(1 for item in items if not item["ok"] or not item["accepted"])
+    skipped = sum(1 for item in items if item.get("skipped"))
+    failed = sum(1 for item in items if not item.get("skipped") and (not item["ok"] or not item["accepted"]))
     return {
         "status": "failed" if failed else "completed" if items else "not_required",
         "trigger": trigger,
         "webspace_count": len(items),
-        "refreshed_count": len(items) - failed,
+        "refreshed_count": len(items) - failed - skipped,
+        "skipped_count": skipped,
         "failed_count": failed,
         "webspaces": items,
     }
