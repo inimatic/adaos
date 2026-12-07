@@ -487,6 +487,10 @@ jobs:
         tests/test_builder_trial_review_actions.py
         tests/test_builder_skill_trial_review.py
         tests/test_selected_shared_ui_authority.py
+        tests/test_tool_bridge.py::test_hosted_shared_trial_uses_its_own_effects_from_first_admission
+        tests/test_tool_bridge.py::test_shared_provider_discovery_preserves_host_membership_and_room
+        tests/test_tool_bridge.py::test_shared_provider_rebinds_executor_and_rechecks_contract
+        tests/test_tool_bridge.py::test_exact_stable_application_authority_does_not_inherit_selected_trial_unavailability
         tests/test_application_materialization_runtime.py
         tests/test_trial_review_message_updates.py
         tests/test_trial_permission_delivery.py
