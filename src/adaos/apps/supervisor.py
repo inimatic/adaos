@@ -270,6 +270,10 @@ def _supervisor_runtime_state_path() -> Path:
     return (_supervisor_state_dir() / "runtime.json").resolve()
 
 
+def _yjs_authority_handoff_guard_path() -> Path:
+    return (_supervisor_state_dir() / "yjs-authority-handoff.json").resolve()
+
+
 def _supervisor_hub_root_watchdog_log_path() -> Path:
     return (_supervisor_state_dir() / "hub_root_watchdog.jsonl").resolve()
 
@@ -780,6 +784,13 @@ def _warm_switch_max_deferrals() -> int:
 
 def _sidecar_code_change_debounce_sec() -> float:
     return _RUNTIME_CONFIG.sidecar_code_change_debounce_sec()
+
+
+def _sidecar_code_upgrade_policy() -> str:
+    # A healthy sidecar is not a dependent runtime slot. A Core promotion
+    # stages sidecar code, but does not authorize a second transport outage.
+    policy = str(os.getenv("ADAOS_REALTIME_CODE_UPGRADE_POLICY") or "maintenance").strip().lower()
+    return "when_idle" if policy == "when_idle" else "maintenance"
 
 
 def _sidecar_recovery_settle_timeout_sec() -> float:
@@ -2936,20 +2947,23 @@ class SupervisorManager:
     def _sidecar_restart_policy_state(self) -> dict[str, Any]:
         now = time.time()
         pending_code = bool(self._sidecar_code_change_pending_fingerprint)
+        policy = _sidecar_code_upgrade_policy()
+        reason = str(self._sidecar_last_restart_reason or "")
         waiting_for_runtime = bool(
-            pending_code
-            and str(self._sidecar_last_restart_reason or "").startswith(
-                "supervisor.sidecar.code_upgrade_waiting"
-            )
+            pending_code and policy == "when_idle"
+            and reason.startswith("supervisor.sidecar.code_upgrade_waiting")
+            and reason != "supervisor.sidecar.code_upgrade_waiting_idle"
         )
         return {
             "code_change_debounce_sec": _sidecar_code_change_debounce_sec(),
-            "automatic_code_restart": True,
-            "code_upgrade_policy": "controlled_restart_after_runtime_stable",
+            "automatic_code_restart": policy == "when_idle",
+            "code_upgrade_policy": policy,
             "code_upgrade_state": (
-                "waiting_for_runtime_stability"
-                if waiting_for_runtime
-                else ("pending_debounce" if pending_code else "current")
+                "current" if not pending_code
+                else "waiting_for_maintenance" if policy == "maintenance"
+                else "waiting_for_idle" if reason == "supervisor.sidecar.code_upgrade_waiting_idle"
+                else "waiting_for_runtime_stability" if waiting_for_runtime
+                else "pending_debounce"
             ),
             "waiting_for_runtime_stability": waiting_for_runtime,
             "restart_window_sec": _sidecar_restart_window_sec(),
@@ -3007,6 +3021,38 @@ class SupervisorManager:
         return True, None
 
     async def _sidecar_code_upgrade_restart_allowed(self) -> tuple[bool, str | None]:
+        if _yjs_authority_handoff_guard_path().exists():
+            return False, "supervisor.sidecar.code_upgrade_waiting_authority_handoff"
+        if _sidecar_code_upgrade_policy() == "maintenance":
+            return False, "supervisor.sidecar.code_upgrade_waiting_maintenance"
+        # Absence of a Core/NATS client is not evidence that the sidecar has
+        # no active browser, media, or independently owned room sessions.
+        try:
+            evidence = await asyncio.to_thread(self._runtime_sidecar_runtime_payload)
+        except Exception:
+            evidence = {}
+        if not isinstance(evidence, dict) or evidence.get("diag_fresh") is not True:
+            return False, "supervisor.sidecar.code_upgrade_waiting_idle"
+        diag = evidence.get("last_diag")
+        if not isinstance(diag, dict) or not isinstance(diag.get("active_session"), bool):
+            return False, "supervisor.sidecar.code_upgrade_waiting_idle"
+        # Compatibility with an older sidecar is not permission to assume an
+        # absent session counter is zero.
+        route = diag.get("route_tunnel_contract")
+        media = diag.get("media_proxy_contract")
+        if not isinstance(route, dict) or not isinstance(media, dict):
+            return False, "supervisor.sidecar.code_upgrade_waiting_idle"
+        entries = [route.get("ws"), route.get("yws"), media]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return False, "supervisor.sidecar.code_upgrade_waiting_idle"
+            if entry.get("current_support") == "disabled":
+                continue
+            sessions = entry.get("sessions")
+            if not isinstance(sessions, dict) or type(sessions.get("active")) is not int:
+                return False, "supervisor.sidecar.code_upgrade_waiting_idle"
+        if self._active_sidecar_channel_evidence(evidence) is not None:
+            return False, "supervisor.sidecar.code_upgrade_waiting_idle"
         if self._stopping or not self._desired_running:
             return False, "supervisor.sidecar.code_upgrade_waiting_runtime_stop"
         proc = self._proc
@@ -3028,6 +3074,36 @@ class SupervisorManager:
         if not ready:
             return False, "supervisor.sidecar.code_upgrade_waiting_runtime_api"
         return True, None
+
+    def _sidecar_primary_recovery_in_progress(self) -> bool:
+        """A bounded internal worker recovery is not a group failure."""
+        proc = self._sidecar_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            path = current_base_dir() / "state" / "realtime" / "launcher.json"
+            with path.open("rb") as handle:
+                raw = handle.read(8193)
+            if len(raw) > 8192:
+                return False
+            value = json.loads(raw)
+            observed = value.get("observed_at")
+            started = value.get("primary_recovery_started_at")
+            now = time.time()
+            from adaos.services.realtime_sidecar import _listener_process_relationship
+            launcher_pid = value.get("pid")
+            owned = type(launcher_pid) is int and (
+                launcher_pid == proc.pid
+                or _listener_process_relationship(launcher_pid, proc.pid) == "managed_descendant"
+            )
+            return (
+                value.get("schema") == "adaos.realtime.launcher.v1"
+                and owned
+                and type(observed) in (int, float) and 0 <= now-observed <= 3.0
+                and type(started) in (int, float) and 0 <= now-started <= 12.0
+            )
+        except (OSError, ValueError, AttributeError):
+            return False
 
     async def _probe_sidecar_health(self, *, force: bool = False) -> bool | None:
         snapshot = await asyncio.to_thread(
@@ -6293,6 +6369,21 @@ class SupervisorManager:
         persisted_at = None
         if persist:
             _write_json(_supervisor_runtime_state_path(), payload)
+            # A durable slot/stop transition invalidates a previously
+            # observed peer attachment immediately; it never refreshes an
+            # older liveness observation with a new wall-clock timestamp.
+            binding_path = _supervisor_state_dir() / "realtime-binding.json"
+            existing = _read_json(binding_path) or {}
+            if (
+                existing.get("runtime_instance_id") != payload.get("runtime_instance_id")
+                or existing.get("runtime_port") != payload.get("runtime_port")
+                or payload.get("desired_running") is not True
+                or payload.get("runtime_api_ready") is not True
+                or payload.get("transition_role") != "active"
+            ):
+                _write_json(binding_path, {
+                    "schema": "adaos.realtime.active-binding.v1", "ready": False, "observed_at": time.time(),
+                })
             persisted_at = time.time()
         self._publish_status_snapshot(
             payload,
@@ -6993,6 +7084,10 @@ class SupervisorManager:
     def _runtime_self_heal_decision(self, *, now: float | None = None) -> dict[str, Any] | None:
         proc = self._proc
         if proc is None or proc.poll() is not None or self._stopping or not self._desired_running:
+            with contextlib.suppress(Exception):
+                _write_json(_supervisor_state_dir() / "realtime-binding.json", {
+                    "schema": "adaos.realtime.active-binding.v1", "ready": False, "observed_at": time.time(),
+                })
             self._recovery_policy.clear_unhealthy_window()
             self._publish_status_observation(
                 reason="runtime_health_observation",
@@ -7035,6 +7130,20 @@ class SupervisorManager:
             managed_matches_active_slot = api_identity_matches
         if self._verified_adopted_runtime_matches_active_slot(current_slot=current_slot):
             managed_matches_active_slot = True
+        identity = api_probe.get("runtime") or {}
+        binding_ready = (
+            api_ready and api_identity_matches is True
+            and identity.get("shared_state_write_authorized") is True
+            and identity.get("runtime_port") == runtime_port
+        )
+        with contextlib.suppress(Exception):
+            _write_json(_supervisor_state_dir() / "realtime-binding.json", {
+                "schema": "adaos.realtime.active-binding.v1",
+                "ready": bool(binding_ready), "observed_at": time.time(),
+                "runtime_instance_id": self._managed_runtime_instance_id,
+                "transition_role": self._managed_transition_role, "runtime_port": runtime_port,
+                "runtime_host": self.runtime_host, "shared_state_write_authorized": binding_ready,
+            })
         current_time = time.time() if now is None else float(now)
         evaluation = self._recovery_policy.evaluate(
             RuntimeRecoveryFacts(
@@ -7119,6 +7228,9 @@ class SupervisorManager:
         reason: str = "supervisor.start",
         adopt_existing: bool = False,
     ) -> None:
+        if _yjs_authority_handoff_guard_path().exists():
+            self._process_supervisor.desired_running=False
+            raise RuntimeError("yjs_authority_handoff_reserved")
         if self._proc is not None and self._proc.poll() is None:
             return
         if adopt_existing and self._adopt_active_runtime_listener(reason="supervisor.adopt.active_listener"):
@@ -7231,6 +7343,8 @@ class SupervisorManager:
         self._persist_runtime_state()
 
     async def _spawn_candidate_runtime_locked(self, *, slot: str, reason: str = "supervisor.candidate.start") -> None:
+        if _yjs_authority_handoff_guard_path().exists():
+            raise RuntimeError("yjs_authority_handoff_reserved")
         resolved_slot = str(slot or "").strip().upper()
         if not resolved_slot:
             raise RuntimeError("candidate slot is required")
@@ -7275,6 +7389,11 @@ class SupervisorManager:
 
     async def ensure_started(self, *, reason: str = "supervisor.start") -> None:
         async with self._lock:
+            if _yjs_authority_handoff_guard_path().exists():
+                self._process_supervisor.desired_running=False
+                self._process_supervisor.stopping=False
+                self._persist_runtime_state()
+                return
             self._process_supervisor.request_running()
             await self._spawn_runtime_locked(reason=reason, adopt_existing=True)
 
@@ -7577,6 +7696,8 @@ class SupervisorManager:
         if decision is not None:
             self._raise_restart_continuity_block(decision)
         async with self._lock:
+            if _yjs_authority_handoff_guard_path().exists():
+                raise HTTPException(status_code=409,detail="yjs_authority_handoff_reserved")
             self._process_supervisor.desired_running = True
             await self._terminate_proc_locked(proc=self._proc, graceful=True, reason=reason)
             self._last_stop_reason = str(reason or "supervisor.restart")
@@ -7593,8 +7714,101 @@ class SupervisorManager:
             await self._terminate_candidate_proc_locked(graceful=True, reason=f"{reason}.candidate")
             self._persist_runtime_state()
 
+    async def begin_yjs_authority_handoff(self, webspace_id: str) -> dict[str, Any]:
+        """Reserve a stopped Core writer for an explicit offline authority transfer."""
+        from adaos.services.yjs.sidecar_authority import _read_authority_record, sidecar_authority_eligible
+        from adaos.services.yjs.sidecar_authority_checkpoint import verify_checkpoint_receipt
+
+        room=str(webspace_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,192}",room) or room in {".",".."} or not sidecar_authority_eligible(room):
+            raise HTTPException(status_code=400,detail="sidecar_room_not_admitted")
+        path=_yjs_authority_handoff_guard_path()
+        async with self._lock:
+            current=_read_json(path)
+            if path.exists() and (not isinstance(current,dict) or current.get("webspace_id")!=room or not current.get("reservation_id")):
+                raise HTTPException(status_code=409,detail="another_yjs_authority_handoff_reserved")
+            if self._update_state_machine.task_running() or _is_transition_in_progress(read_core_update_status(),_read_update_attempt()):
+                raise HTTPException(status_code=409,detail="runtime_transition_in_progress")
+            if self._candidate_proc is not None and self._candidate_proc.poll() is None:
+                raise HTTPException(status_code=409,detail="candidate_runtime_active")
+            if isinstance(current,dict) and current.get("reservation_id"):
+                guard=current
+            else:
+                try:
+                    record=await asyncio.to_thread(_read_authority_record,room,control_token=self.token)
+                except Exception:
+                    raise HTTPException(status_code=503,detail="authority_record_unavailable") from None
+                owner=record.get("owner")
+                if record.get("state")!="stable" or owner not in {"python","sidecar"}:
+                    raise HTTPException(status_code=409,detail="authority_not_stable")
+                if owner=="python" and (
+                    self._proc is None or self._proc.poll() is not None or not self._managed_runtime_instance_id
+                ):
+                    # An old file is not proof that the last Python owner
+                    # persisted every accepted update. Resume/verify it first.
+                    raise HTTPException(status_code=409,detail="python_checkpoint_requires_running_core")
+                guard={
+                    "schema":"adaos.yjs.authority.offline-reservation.v1","reservation_id":uuid.uuid4().hex,
+                    "webspace_id":room,"created_at":time.time(),"source_owner":owner,
+                    "source_generation":record["generation"],
+                    "source_runtime_instance_id":self._managed_runtime_instance_id,
+                }
+            guard["state"]="draining"
+            _write_json(path,guard)
+            # The persisted reservation is checked by every active/candidate
+            # spawn, including a replacement Supervisor after a crash.
+            self._process_supervisor.desired_running=False
+            await self._terminate_proc_locked(proc=self._proc,graceful=True,reason="supervisor.yjs_authority_handoff")
+            if self._proc is not None and self._proc.poll() is None:
+                raise HTTPException(status_code=409,detail="runtime_not_quiesced")
+            ports={self.slot_runtime_port(slot) for slot in ("A","B")}
+            if self._managed_runtime_port:
+                ports.add(self._managed_runtime_port)
+            for port in ports:
+                if port and await asyncio.to_thread(_listener_running,self.runtime_host,port):
+                    raise HTTPException(status_code=409,detail="runtime_listener_still_active")
+            self._process_supervisor.stopping=False
+            if guard.get("source_owner")=="python":
+                try:
+                    guard["python_checkpoint_sha256"]=await asyncio.to_thread(
+                        verify_checkpoint_receipt,path.parent.parent,guard,
+                    )
+                except Exception:
+                    self._persist_runtime_state()
+                    raise HTTPException(status_code=409,detail="python_checkpoint_not_verified") from None
+            elif guard.get("source_owner")!="sidecar":
+                raise HTTPException(status_code=409,detail="authority_reservation_source_unknown")
+            guard["state"]="offline"
+            guard["observed_at"]=time.time()
+            _write_json(path,guard)
+            self._persist_runtime_state()
+            return {"ok":True,**guard}
+
+    async def end_yjs_authority_handoff(self, reservation_id: str,*,resume_runtime: bool=True) -> dict[str, Any]:
+        from adaos.services.yjs.sidecar_authority import _read_authority_record
+
+        path=_yjs_authority_handoff_guard_path()
+        async with self._lock:
+            guard=_read_json(path)
+            if not isinstance(guard,dict) or not reservation_id or guard.get("reservation_id")!=reservation_id:
+                raise HTTPException(status_code=409,detail="authority_reservation_mismatch")
+            try:
+                record=await asyncio.to_thread(_read_authority_record,str(guard.get("webspace_id") or ""),control_token=self.token)
+            except Exception:
+                raise HTTPException(status_code=503,detail="authority_record_unavailable") from None
+            if record.get("state")!="stable" or record.get("owner") not in {"python","sidecar"}:
+                raise HTTPException(status_code=409,detail="authority_handoff_not_reconciled")
+            path.unlink()
+            if resume_runtime:
+                self._process_supervisor.request_running()
+                await self._spawn_runtime_locked(reason="supervisor.yjs_authority_handoff_completed")
+            self._persist_runtime_state()
+            return {"ok":True,"owner":record["owner"],"generation":record["generation"],"runtime_resumed":resume_runtime}
+
     async def stop_sidecar(self, *, reason: str = "supervisor.sidecar.stop") -> dict[str, Any]:
         async with self._lock:
+            if _yjs_authority_handoff_guard_path().exists():
+                raise HTTPException(status_code=409,detail="yjs_authority_handoff_reserved")
             await stop_realtime_sidecar_subprocess(self._sidecar_proc)
             self._process_supervisor.track_sidecar(None)
             self._sidecar_last_restart_reason = str(reason or "supervisor.sidecar.stop")
@@ -7755,24 +7969,49 @@ class SupervisorManager:
             ),
         }
 
-    def _active_sidecar_channel_evidence(self) -> dict[str, Any] | None:
-        if str(self._sidecar_role() or "").strip().lower() != "hub":
-            return None
-        try:
-            runtime = self._runtime_sidecar_runtime_payload()
-        except Exception:
-            runtime = {}
+    def _active_sidecar_channel_evidence(self, runtime: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        if runtime is None:
+            try:
+                runtime = self._runtime_sidecar_runtime_payload()
+            except Exception:
+                runtime = {}
         if not isinstance(runtime, dict):
             runtime = {}
         remote_state = str(runtime.get("remote_session_state") or "").strip().lower()
         status = str(runtime.get("status") or "").strip().lower()
+        route = runtime.get("route_tunnel_contract")
+        diag = runtime.get("last_diag")
+        diag = diag if isinstance(diag, dict) else {}
+        route = route if isinstance(route, dict) else {}
+        active_routes = {
+            kind: entry["sessions"]["active"]
+            for kind in ("ws", "yws")
+            if isinstance((entry := route.get(kind)), dict)
+            and isinstance(entry.get("sessions"), dict)
+            and isinstance(entry["sessions"].get("active"), int)
+            and entry["sessions"]["active"] > 0
+        }
+        media = diag.get("media_proxy_contract")
+        media = media if isinstance(media, dict) else {}
+        media_sessions = media.get("sessions")
+        media_active = bool(isinstance(media_sessions, dict) and media_sessions.get("active"))
+        rtc = diag.get("rtc_peer_contract")
+        rtc_active = bool(isinstance(rtc, dict) and rtc.get("active_peer_total"))
+        root_route = diag.get("root_route_contract")
+        independent_route_active = bool(isinstance(root_route, dict) and root_route.get("ready"))
         active = bool(
             runtime.get("active_session")
             or runtime.get("transport_ready")
             or remote_state == "ready"
             or status == "ready"
+            or active_routes
+            or media_active
+            or rtc_active
+            or independent_route_active
         )
         if not active:
+            if runtime.get("enabled") is True and runtime.get("local_listener_state") in {"ready", "stale"} and runtime.get("diag_fresh") is not True:
+                return {"state": "unknown", "reason": "sidecar_session_evidence_stale"}
             return None
         return {
             "active_session": bool(runtime.get("active_session")),
@@ -7780,8 +8019,10 @@ class SupervisorManager:
             "status": status or None,
             "remote_session_state": remote_state or None,
             "session_id": runtime.get("session_id"),
-            "remote_url": runtime.get("remote_url"),
-            "route_tunnel_contract": runtime.get("route_tunnel_contract"),
+            "active_route_sessions": active_routes,
+            "media_active": media_active,
+            "rtc_active": rtc_active,
+            "independent_root_route_active": independent_route_active,
         }
 
     async def restart_sidecar(
@@ -7813,6 +8054,8 @@ class SupervisorManager:
         response: dict[str, Any] | None = None
         try:
             async with self._lock:
+                if _yjs_authority_handoff_guard_path().exists():
+                    raise HTTPException(status_code=409,detail="yjs_authority_handoff_reserved")
                 # A validated slot may contain newer sidecar-controlled files than
                 # root. Sync before launch so one operator request produces one
                 # process generation and the monitor has nothing left to restart.
@@ -9035,6 +9278,8 @@ class SupervisorManager:
         bypass_min_period: bool = False,
         source_policy_snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if _yjs_authority_handoff_guard_path().exists():
+            return {"ok":False,"accepted":False,"reason":"yjs_authority_handoff_reserved","_served_by":"supervisor"}
         request = _transition_request_payload(
             action=action,
             target_rev=target_rev,

@@ -1410,14 +1410,15 @@ class DiagnosticYRoom(YRoom):
     def _diag_room_id(self) -> str:
         return str(getattr(self, "_webspace_id", "") or "default").strip() or "default"
 
-    async def drain_pending_ystore_writes(self) -> None:
+    async def drain_pending_ystore_writes(self) -> bool:
         """Allow already accepted writes to settle before cancelling the room."""
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             await asyncio.sleep(0.02)
             stats = _memory_stream_statistics(self._update_receive_stream)
             if stats.get("tasks_waiting_receive") and not self._diag_pending_store_tasks:
-                return
+                return True
+        return False
 
     def _diag_ystore_snapshot(self) -> dict[str, Any]:
         ystore = getattr(self, "ystore", None)
@@ -6546,8 +6547,9 @@ async def reset_live_webspace_room(
             ystore is not None and persist_ystore_snapshot and close_reason == "y_server_shutdown"
             and runtime_shared_state_write_authorized()
         )
+        checkpoint_drained = False
         if (verify_checkpoint or checkpoint_projected_room) and isinstance(room, DiagnosticYRoom):
-            await room.drain_pending_ystore_writes()
+            checkpoint_drained = await room.drain_pending_ystore_writes()
         stop_room = getattr(room, "stop", None)
         if callable(stop_room):
             try:
@@ -6559,6 +6561,8 @@ async def reset_live_webspace_room(
                 room_stopped = False
         if ystore is not None:
             expected_checkpoint = None
+            handoff_reservation = None
+            handoff_frozen = False
             if checkpoint_projected_room:
                 try:
                     import y_py as Y
@@ -6580,7 +6584,13 @@ async def reset_live_webspace_room(
             if verify_checkpoint:
                 try:
                     from adaos.services.yjs.sync_protocol import document_checkpoint_fingerprint
+                    from adaos.services.yjs.sidecar_authority_checkpoint import (
+                        freeze_for_checkpoint, retiring_reservation,
+                    )
 
+                    handoff_reservation = retiring_reservation(key)
+                    if handoff_reservation is not None and room_stopped and checkpoint_drained:
+                        handoff_frozen = freeze_for_checkpoint(key)
                     expected_checkpoint = document_checkpoint_fingerprint(room.ydoc)
                 except Exception:
                     _ylog.warning("could not capture live Yjs checkpoint webspace=%s", key, exc_info=True)
@@ -6590,14 +6600,17 @@ async def reset_live_webspace_room(
             except Exception:
                 ystore_stopped = False
             try:
-                eviction = await evict_ystore_for_webspace(
-                    key,
-                    store=ystore,
-                    persist_snapshot=bool(persist_ystore_snapshot) and (not verify_checkpoint or expected_checkpoint is not None),
-                    compact_runtime=True,
-                    backup_kind=f"room_reset:{close_reason}",
-                    **({"expected_checkpoint": expected_checkpoint} if expected_checkpoint is not None else {}),
-                )
+                from adaos.services.yjs.sidecar_authority_checkpoint import final_checkpoint_backup
+
+                with final_checkpoint_backup(key) if handoff_frozen else contextlib.nullcontext():
+                    eviction = await evict_ystore_for_webspace(
+                        key,
+                        store=ystore,
+                        persist_snapshot=bool(persist_ystore_snapshot) and (not verify_checkpoint or expected_checkpoint is not None),
+                        compact_runtime=True,
+                        backup_kind=f"room_reset:{close_reason}",
+                        **({"expected_checkpoint": expected_checkpoint} if expected_checkpoint is not None else {}),
+                    )
             except BaseException as exc:
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
@@ -6617,6 +6630,16 @@ async def reset_live_webspace_room(
             ystore_snapshot_persisted = bool(eviction.get("persisted"))
             if verify_checkpoint:
                 checkpoint_verified = bool(eviction.get("checkpoint_verified"))
+                if (
+                    handoff_frozen and handoff_reservation is not None
+                    and checkpoint_verified and room_stopped and ystore_stopped
+                    and ystore_snapshot_persisted
+                ):
+                    try:
+                        from adaos.services.yjs.sidecar_authority_checkpoint import write_checkpoint_receipt
+                        await asyncio.to_thread(write_checkpoint_receipt, key, handoff_reservation)
+                    except Exception:
+                        _ylog.warning("failed to record final authority checkpoint webspace=%s", key, exc_info=True)
                 if not checkpoint_verified:
                     from adaos.services.incident_registry import record_incident
 
@@ -9855,6 +9878,8 @@ class FastAPIWebsocketAdapter:
             raise StopAsyncIteration()
 
     async def send(self, message: bytes) -> None:
+        if not await self._python_room_admitted():
+            return
         principal = getattr(self, "desktop_principal", None)
         if principal is not None:
             try:
@@ -9892,6 +9917,8 @@ class FastAPIWebsocketAdapter:
                 raise RuntimeError("websocket first message timeout") from exc
             if principal is not None:
                 await _require_gateway_desktop_access(principal, self.path)
+            if not await self._python_room_admitted():
+                raise RuntimeError("python_yjs_authority_fenced")
             msg_type = msg.get("type")
             if msg_type == "websocket.receive":
                 if msg.get("bytes") is not None:
@@ -9914,6 +9941,18 @@ class FastAPIWebsocketAdapter:
                 self.close_cause = "disconnect_frame"
                 raise RuntimeError("websocket disconnected")
             raise RuntimeError(f"unexpected websocket event: {msg_type}")
+
+    async def _python_room_admitted(self) -> bool:
+        from adaos.services.yjs.sidecar_authority import (
+            SidecarYjsAuthorityError, assert_python_yjs_write_authority,
+        )
+        try:
+            await assert_python_yjs_write_authority(self.path)
+            return True
+        except SidecarYjsAuthorityError:
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await self.close(1012,"yjs_authority_changed")
+            return False
 
 
 async def _update_device_presence(webspace_id: str, device_id: str) -> bool:
@@ -10220,6 +10259,17 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     except (CallerAccessDenied, ValueError):
         if await _accept_websocket(websocket, channel="yws.desktop_access_denied"):
             await websocket.close(code=1008, reason="desktop_access_denied")
+        return
+    from adaos.services.yjs.sidecar_authority import (
+        SidecarYjsAuthorityError, assert_python_yjs_write_authority,
+    )
+    try:
+        # An authoritative sidecar room cannot be read from or written to a
+        # stale Core gateway merely by choosing another WebSocket endpoint.
+        await assert_python_yjs_write_authority(webspace_id)
+    except SidecarYjsAuthorityError:
+        if await _accept_websocket(websocket, channel="yws.authority_fenced"):
+            await websocket.close(code=1012,reason="yjs_authority_changed")
         return
     dev_id = params.get("dev") or "unknown"
     attempt_id = _next_yws_attempt_id(webspace_id, dev_id)
@@ -11968,20 +12018,43 @@ async def events_ws(websocket: WebSocket):
     command_tasks: set[asyncio.Task] = set()
     signaling_lock = asyncio.Lock()
     desktop_principal = websocket.scope.get("adaos_desktop_principal")
+    sidecar_bridge_attached = False
 
     async def _handle_command(msg: dict[str, Any], default_webspace: str) -> None:
-        nonlocal device_id
+        nonlocal device_id, sidecar_bridge_attached
         from adaos.services.desktop_access import require_desktop_command
         from adaos.services.policy.caller import verified_caller, CallerAccessDenied
         from adaos.domain.personalization_access import ScopeRef
         kind, cmd_id, payload = msg.get("kind"), msg.get("id"), msg.get("payload") or {}
         webspace_id = str(payload.get("webspace_id") or default_webspace) if isinstance(payload, Mapping) else default_webspace
+        if sidecar_bridge_attached:
+            from adaos.services.realtime_rtc_control import active_bridge_runtime
+            if not await asyncio.to_thread(active_bridge_runtime):
+                await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "core_bridge_inactive"})
+                return
         try:
             await asyncio.to_thread(require_desktop_command, kind, payload, webspace_id, desktop_principal)
         except (CallerAccessDenied, ValueError, RuntimeError) as exc:
             await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": str(exc)})
             return
         with verified_caller(desktop_principal.actor, ScopeRef("webspace", webspace_id)):
+            if kind == "rtc.bridge.hello":
+                from adaos.services.desktop_access import DesktopAccessService
+                from adaos.services.realtime_rtc_control import active_bridge_runtime, rtc_sidecar_enabled
+                from adaos.services.runtime_identity import runtime_instance_id
+
+                if not rtc_sidecar_enabled() or not await asyncio.to_thread(active_bridge_runtime):
+                    await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "core_bridge_inactive"})
+                    return
+                try:
+                    await asyncio.to_thread(DesktopAccessService().require_attachment, desktop_principal, webspace_id)
+                except (PermissionError, ValueError, RuntimeError):
+                    await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": False, "error": "desktop_access_denied"})
+                    return
+                sidecar_bridge_attached = True
+                await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": True,
+                                "data": {"runtime_instance_id": runtime_instance_id()}})
+                return
             if kind == "device.register" and isinstance(payload, Mapping):
                 registration_webspace = _coerce_gateway_webspace_id(
                     payload.get("webspace_id") or payload.get("id") or webspace_id
@@ -12057,6 +12130,17 @@ async def events_ws(websocket: WebSocket):
                             # Connection closed - silently return
                             return
 
+                    from adaos.services.realtime_rtc_control import rtc_sidecar_enabled, sidecar_rtc_offer
+                    if rtc_sidecar_enabled():
+                        answer = await sidecar_rtc_offer(
+                            connection=websocket, principal=desktop_principal,
+                            peer_id=signal_peer_id, generation_id=signal_generation_id,
+                            webspace_id=signal_webspace_id, sdp=payload.get("sdp", ""),
+                            offer_type=payload.get("type", "offer"),
+                            negotiation_mode=payload.get("negotiation_mode"),
+                        )
+                        await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": True, "data": answer})
+                        return
                     answer = await handle_rtc_offer(
                         offer_sdp=payload.get("sdp", ""),
                         offer_type=payload.get("type", "offer"),
@@ -12092,6 +12176,14 @@ async def events_ws(websocket: WebSocket):
                     if payload.get("webspace_id"):
                         webspace_id = _coerce_gateway_webspace_id(payload.get("webspace_id"))
                         _track_events_ws_connection(webspace_id, websocket)
+                    from adaos.services.realtime_rtc_control import rtc_sidecar_enabled, sidecar_rtc_ice
+                    if rtc_sidecar_enabled():
+                        await sidecar_rtc_ice(
+                            connection=websocket, peer_id=signal_peer_id,
+                            generation_id=payload.get("generation_id"), candidate=payload.get("candidate"),
+                        )
+                        await _ws_send({"ch": "events", "t": "ack", "id": cmd_id, "ok": True})
+                        return
                     await handle_remote_ice(
                         signal_device_id,
                         payload.get("candidate"),

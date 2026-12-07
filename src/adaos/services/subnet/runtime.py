@@ -24,6 +24,7 @@ async def start_subnet_p2p(app: Any) -> None:
     state: dict[str, Any] = {
         "remove_ystore_listener": None,
         "member_link_start": "not_applicable",
+        "sidecar_authority_watch": None,
     }
 
     if conf.role == "hub" and yjs_enabled:
@@ -45,6 +46,12 @@ async def start_subnet_p2p(app: Any) -> None:
                 return
 
         state["remove_ystore_listener"] = add_ystore_write_listener(_on_write)
+        from adaos.services.yjs.sidecar_authority import _eligible_webspaces
+        if _eligible_webspaces():
+            from adaos.services.yjs.sidecar_authority_watch import SidecarAuthorityWatcher
+            state["sidecar_authority_watch"]=asyncio.create_task(
+                SidecarAuthorityWatcher().run(),name="sidecar-yjs-authority-watch",
+            )
 
     if conf.role == "member":
         if runtime_transition_role() == "candidate":
@@ -65,6 +72,10 @@ async def stop_subnet_p2p(app: Any) -> None:
     state = getattr(app.state, "subnet_p2p", None)
     if not state:
         return
+    watcher=state.get("sidecar_authority_watch")
+    if watcher is not None:
+        watcher.cancel()
+        await asyncio.gather(watcher,return_exceptions=True)
     try:
         rm = state.get("remove_ystore_listener")
         if rm:
