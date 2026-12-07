@@ -58,7 +58,7 @@ def test_job_environment_does_not_use_runner_context() -> None:
 
 def test_exact_go_profile_is_a_required_private_consumer_gate():
     workflow = yaml.safe_load((WORKFLOW_ROOT / "ci.yml").read_text(encoding="utf-8"))
-    job = workflow["jobs"]["builder_contracts"]
+    job = workflow["jobs"]["realtime_contracts"]
     assert job["environment"] == "private-contract-consumers"
     steps = {step.get("name"): step for step in job["steps"]}
     checkout = steps["Checkout exact Go sidecar contract consumer"]["with"]
@@ -72,4 +72,5 @@ def test_exact_go_profile_is_a_required_private_consumer_gate():
                  "Qualify integrated Go Yjs authority, RTC, Root route and protected pressure"):
         assert "--require-complete" in steps[name]["run"]
         assert "continue-on-error" not in steps[name] and "if" not in steps[name]
-    assert "builder_contracts" in workflow["jobs"]["record-qualification"]["needs"]
+    assert "realtime_contracts" in workflow["jobs"]["record-qualification"]["needs"]
+    assert job["name"] in (WORKFLOW_ROOT / "core-delivery.yml").read_text(encoding="utf-8")

@@ -36,7 +36,7 @@ jobs:
       id: regression
       uses: inimatic/.github/.github/actions/nightly-gate@4f3c32c67fae5621c5dd1b83241e09c163c31bc9
       with:
-        environment: python3.11-node22-uvlocked-v1
+        environment: python3.11-node22-go1.23-uvlocked-realtime-v2
   quick_tests:
     name: Fast SDK checks (Ubuntu)
     runs-on: ubuntu-latest
@@ -177,6 +177,7 @@ jobs:
         tests/test_personalization_access_transactions.py
         tests/test_desktop_access_ingress.py
         tests/test_supervisor_checkout.py
+        tests/test_autostart.py
         tests/test_builder_worker_bootstrap.py
         tests/test_runtime_status.py
         tests/test_subnet_link_manager.py::test_runtime_observation_refreshes_only_on_runtime_reports_and_survives_version_skew
@@ -383,7 +384,7 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     environment: private-contract-consumers
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 15
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
@@ -534,12 +535,43 @@ jobs:
       run: |
         uv run python e2e/stand/qualify-channel-reliability.py --output e2e/artifacts/channel-reliability-ci
         uv run python e2e/stand/qualify-channel-reliability.py --compression --output e2e/artifacts/channel-compression-ci
+    - name: Retain source-bound test evidence in the job summary
+      if: always()
+      run: python tools/write_ci_test_summary.py
+    - name: Upload contract receipts
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: builder-context-delivery-usability-contracts
+        path: 'reports/builder-contracts.xml
+
+          reports/native-builder.xml
+
+          e2e/artifacts/channel-reliability-ci/
+
+          '
+        retention-days: 7
+    needs: changes
+  realtime_contracts:
+    name: Integrated realtime continuity (Go)
+    if: needs.changes.outputs.run == 'true'
+    environment: private-contract-consumers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      ADAOS_TESTING: '1'
+    steps:
+    - uses: actions/checkout@v4
     - name: Resolve exact Go sidecar contract pin
       id: sidecar-pin
       run: |
         revision="$(git ls-tree HEAD src/adaos/integrations/adaosd | awk '{print $3}')"
         test -n "$revision"
         echo "revision=$revision" >> "$GITHUB_OUTPUT"
+        echo "client=$(git ls-tree HEAD src/adaos/integrations/adaos-client | awk '{print $3}')" >> "$GITHUB_OUTPUT"
     - name: Require scoped Go sidecar CI access
       env:
         SIDECAR_CHECKOUT_KEY: ${{ secrets.ADAOS_SIDECAR_READONLY_DEPLOY_KEY }}
@@ -548,7 +580,39 @@ jobs:
           echo "::error::Required read-only sidecar contract consumer key is not configured"
           exit 1
         fi
-        uv run adaos maintenance workspace-check --reserve-gib 2 --json
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Install locked runtime and integration test dependencies
+      run: uv sync --locked --extra dev --extra e2e
+    - name: Check isolated qualification storage admission
+      run: uv run --locked --extra dev --extra e2e adaos maintenance workspace-check --reserve-gib 2 --json
+    - name: Checkout exact Client for integrated realtime qualification
+      uses: actions/checkout@v4
+      with:
+        repository: inimatic/adaos-client
+        ref: ${{ steps.sidecar-pin.outputs.client }}
+        path: src/adaos/integrations/adaos-client
+        ssh-key: ${{ secrets.ADAOS_CLIENT_READONLY_DEPLOY_KEY }}
+        persist-credentials: false
+    - name: Cache locked integration browser dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/.npm
+        key: npm-${{ runner.os }}-${{ hashFiles('src/adaos/integrations/adaos-client/package-lock.json', 'e2e/stand/browser/package-lock.json') }}
+    - name: Install exact Client dependencies
+      run: uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label realtime-client-install --cwd src/adaos/integrations/adaos-client -- npm ci
+    - name: Install locked integration browser
+      working-directory: e2e/stand/browser
+      run: |
+        npm ci
+        npx playwright install --with-deps chromium
     - name: Checkout exact Go sidecar contract consumer
       uses: actions/checkout@v4
       with:
@@ -566,7 +630,7 @@ jobs:
         test "$(git -C .tmp/ci-go-contract-source rev-parse HEAD)" = "${{ steps.sidecar-pin.outputs.revision }}"
         test -z "$(git -C .tmp/ci-go-contract-source status --porcelain)"
         mkdir -p .tmp/private-contract-checks
-        uv run python scripts/run_private_contract_check.py --label go-sidecar-build --cwd .tmp/ci-go-contract-source -- go build -mod=readonly -trimpath -buildvcs=true -o "$GITHUB_WORKSPACE/.tmp/private-contract-checks/adaosd" ./cmd/adaosd
+        uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label go-sidecar-build --cwd .tmp/ci-go-contract-source -- go build -mod=readonly -trimpath -buildvcs=true -o "$GITHUB_WORKSPACE/.tmp/private-contract-checks/adaosd" ./cmd/adaosd
         go version -m .tmp/private-contract-checks/adaosd > .tmp/private-contract-checks/go-build-info.txt
         grep -Fq "vcs.revision=${{ steps.sidecar-pin.outputs.revision }}" .tmp/private-contract-checks/go-build-info.txt
         grep -Fq "vcs.modified=false" .tmp/private-contract-checks/go-build-info.txt
@@ -575,7 +639,7 @@ jobs:
         ADAOS_E2E_SUPERVISED_CHECKOUT: '1'
         ADAOS_E2E_GO_SIDECAR_BINARY: ${{ github.workspace }}/.tmp/private-contract-checks/adaosd
       run: |
-        uv run python scripts/run_private_contract_check.py --label go-supervisor --require-complete \
+        uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label go-supervisor --require-complete \
           --junit .tmp/private-contract-checks/go-supervisor.xml --public-junit reports/go-supervisor.xml -- \
           python -m pytest -q tests/test_supervised_checkout_integration.py -k go \
           --basetemp=.tmp/ci-go-supervised-checkout --junitxml=.tmp/private-contract-checks/go-supervisor.xml
@@ -588,31 +652,23 @@ jobs:
           python e2e/stand/qualify-channel-reliability.py --sidecar-continuity \
           --go-sidecar-binary "$GITHUB_WORKSPACE/.tmp/private-contract-checks/adaosd" \
           --pressure-seconds 20 --idle-seconds 30 --output e2e/artifacts/rc1-go-continuity-ci
-    - name: Retain source-bound test evidence in the job summary
+    - name: Retain source-bound realtime test evidence
       if: always()
       run: python tools/write_ci_test_summary.py
-    - name: Upload contract receipts
+    - name: Upload sanitized integrated test receipts
       if: always()
       continue-on-error: true
       uses: actions/upload-artifact@v4
       with:
-        name: builder-context-delivery-usability-contracts
-        path: 'reports/builder-contracts.xml
-
-          reports/native-builder.xml
-
+        name: integrated-realtime-continuity
+        path: |
           reports/go-supervisor.xml
-
           reports/go-realtime-continuity.xml
-
-          e2e/artifacts/channel-reliability-ci/
-
-          '
         retention-days: 7
     needs: changes
   record-qualification:
     name: Retain full source and environment qualification
-    needs: [changes, quick_tests, skills_tests, builder_contracts]
+    needs: [changes, quick_tests, skills_tests, builder_contracts, realtime_contracts]
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -620,5 +676,5 @@ jobs:
     - uses: actions/checkout@v4
     - uses: inimatic/.github/.github/actions/nightly-gate@4f3c32c67fae5621c5dd1b83241e09c163c31bc9
       with:
-        environment: python3.11-node22-uvlocked-v1
+        environment: python3.11-node22-go1.23-uvlocked-realtime-v2
         mode: record
