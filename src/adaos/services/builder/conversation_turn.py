@@ -110,6 +110,12 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                              "last_published_version"))
     if "requirements" in status:
         state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
+    browser = (run or {}).get("browser_verification")
+    if browser is not None:
+        state["browser_verification"] = _fields(browser, ("status", "attribution"))
+        if "viewports" in browser:
+            state["browser_verification"]["viewports"] = _rows(browser["viewports"], (
+                "layout", "recorded_checks", "target_observed", "runtime_connection_refusals"), 2)
     return {"project": {**focus, "generation": generation, **_fields({"route": route}, ("route",)),
                         **_fields(reply_to or {}, ("reply_review_id", "reply_review_generation"))},
             "projects": visible,

@@ -44,6 +44,31 @@ def test_current_worker_observation_survives_a_heartbeat_without_reusing_an_old_
     assert observed().view["process"]["retryable"] is True
 
 
+def test_browser_check_in_chat_uses_the_same_task_and_excludes_private_network_details():
+    from adaos.services.builder.dialogue_observation import _recorded_run
+
+    receipt = {"schema": "adaos.builder.browser_feedback_receipt.v1", "task_id": "task.2",
+               "status": "failed", "runtime_url": "http://127.0.0.1:8000", "source": {
+                   "digest": "fixture-source", "expected_materialization": {"revision": "ui-7"}},
+               "fault_attribution": {"classification": "insufficient_evidence"}, "report": {
+                   "source_digest": "fixture-source", "samples": [
+                       {"layout": "wide", "checks": ["opened"], "observed_materialization": {"revision": "ui-7"}},
+                       {"layout": "compact", "checks": [], "request_failures": [
+                           {"url": "http://127.0.0.1:8000/private?opaque=1", "error": "net::ERR_CONNECTION_REFUSED"},
+                           {"url": "http://other.invalid/private", "error": "net::ERR_CONNECTION_REFUSED"}]}]}}
+    session = {"status": "failed", "completion_readiness": {"task_id": "task.2", "browser_feedback": receipt}}
+    def observed():
+        return dialogue.DialogueTools(turn_view(FRAME, run=_recorded_run(session, "task.2")), HISTORY).view["process"]
+    check = observed()["browser_verification"]
+    assert check == {"status": "failed", "attribution": "insufficient_evidence", "viewports": [
+        {"layout": "wide", "recorded_checks": 1, "target_observed": True},
+        {"layout": "compact", "recorded_checks": 0, "target_observed": False, "runtime_connection_refusals": 1}]}
+    receipt["report"]["source_digest"] = "previous-source"
+    assert "viewports" not in observed()["browser_verification"]
+    receipt["task_id"] = "task.earlier"
+    assert "browser_verification" not in observed()
+
+
 def test_isolated_worker_receives_named_sdk_contracts_and_only_missing_scoped_discovery():
     from adaos.services import skill_factory_worker as worker
 

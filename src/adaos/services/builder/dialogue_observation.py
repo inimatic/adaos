@@ -1,8 +1,48 @@
 """Read the publisher's definitions and the journal of the exact selected Builder Change."""
 
 from itertools import chain, islice
+from urllib.parse import urlsplit
 
 from adaos.services.builder.conversation_turn import TurnTools, turn_view
+
+
+def _browser_observation(receipt, task_id):
+    """Keep the verifier's observations and attribution. Raw network logs stay with their owner."""
+    if (not isinstance(receipt, dict) or receipt.get("schema") != "adaos.builder.browser_feedback_receipt.v1"
+            or receipt.get("task_id") != task_id or receipt.get("status") not in {"passed", "failed", "skipped"}):
+        return None
+    result = {"status": receipt["status"]}
+    attribution = receipt.get("fault_attribution") or {}
+    if attribution.get("classification"):
+        result["attribution"] = attribution["classification"]
+    report, source = receipt.get("report") or {}, receipt.get("source") or {}
+    if not source.get("digest") or source["digest"] != report.get("source_digest"):
+        return result
+    runtime = urlsplit(receipt.get("runtime_url") or "")
+    samples = []
+    for sample in report.get("samples") or ():
+        if sample.get("layout") not in {"wide", "compact"}:
+            continue
+        expected = source.get("expected_materialization") or {}
+        observed = sample.get("observed_materialization") or {}
+        row = {"layout": sample["layout"], "recorded_checks": len(sample.get("checks") or ())}
+        if expected:
+            row["target_observed"] = all(observed.get(key) == value for key, value in expected.items())
+        refusals = 0
+        for request in sample.get("request_failures") or ():
+            if request.get("error") == "net::ERR_CONNECTION_REFUSED":
+                try:
+                    endpoint = urlsplit(request.get("url") or "")
+                except ValueError:
+                    continue
+                if runtime.netloc and (runtime.scheme, runtime.netloc) == (endpoint.scheme, endpoint.netloc):
+                    refusals += 1
+        if refusals:
+            row["runtime_connection_refusals"] = refusals
+        samples.append(row)
+    if samples:
+        result["viewports"] = samples[:2]
+    return result
 
 
 def _recorded_run(session, task_id, *, runs_root=None):
@@ -24,6 +64,9 @@ def _recorded_run(session, task_id, *, runs_root=None):
     ready = session.get("completion_readiness") or {}
     if ready.get("task_id") != task_id:
         return run
+    browser = _browser_observation(ready.get("browser_feedback"), task_id)
+    if browser:
+        run["browser_verification"] = browser
     result = [ready["outcome"]] if ready.get("outcome") else []
     if ready.get("outcome") == "waiting_for_core":
         result.extend(str(ref) for ref in (ready.get("core_ticket_ids") or [])[:4])

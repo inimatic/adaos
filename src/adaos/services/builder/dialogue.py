@@ -37,6 +37,9 @@ implementation. When asked to record a requirement, carry the user's actual word
 offered action. For work in progress report the recorded stage and the most recent observation;
 call out a wait, a failure or an outstanding decision only when evidenced. A test allowance expiring
 does not identify a failing assertion. A successful worker check can still precede Trial admission.
+Browser verification reports the viewports actually checked and whether their target was observed.
+If the runtime refused a connection, explain which check remains open. Attribute a source defect
+or ask for a new build only when the verifier has evidence for it.
 Reviewing a Trial, accepting it locally and distributing a release are different decisions.
 Show the requested artifact through its offered preview or current review. Use recorded review
 links only. Never construct an application URL. If asked how to continue, say what can be done
