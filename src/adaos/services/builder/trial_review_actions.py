@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import logging
+import re
 
 from adaos.domain.notifications import ProducerBinding
 from adaos.sdk import navigation
@@ -55,6 +56,45 @@ def read_result_sources():
 
     service = ComponentUpdateService()
     return service.root.parent, service._read()
+
+
+def _file_revision(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def checked_result_sources(record):
+    """Capture the inputs to this exact review once for the final provider check."""
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.component_updates import ComponentUpdateService
+
+    authority = notice_authority(record)
+    if not authority:
+        return None, {}
+    service = ComponentUpdateService()
+    revisions = {service.state_path: _file_revision(service.state_path)}
+    root, state = service.root.parent, service._read()
+    ref = authority["candidate_ref"]
+    source = state.get("review_sources", {}).get(ref.get("candidate_id")) or {}
+    desk = (source.get("target") or {}).get("webspace_id")
+    release = ref.get("release_digest") or ""
+    app_id = authority["application_id"]
+    if desk and isinstance(release, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", release):
+        store = ApplicationStore(root)
+        channel = ApplicationRuntimeChannel(root, app_id).path
+        paths = (store._current_path("definitions", app_id), store._current_path("installations", app_id),
+                 store._release_path(app_id, release), channel, channel.with_name(channel.name + "-wal"),
+                 store._current_path("runtime_selections", store._selection_identity(desk, app_id)))
+        revisions.update((path, _file_revision(path)) for path in paths)
+    return (root, state), revisions
+
+
+def result_sources_changed(revisions):
+    return any(_file_revision(path) != revision for path, revision in revisions.items())
 
 
 def result_message(record, ctx, *, sources=None):

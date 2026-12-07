@@ -94,7 +94,7 @@ def _editable_binding(endpoint, route, record, route_digest, now):
     )
 
 
-def authorize_edit(con, record, endpoint, route, envelope, ctx, *, now):
+def authorize_edit(con, record, endpoint, route, envelope, ctx, *, now, review_sources=None):
     """Only the registered edit of this exact delivered copy may leave Core."""
     from adaos.services.trial_permission_actions import owner_ref
 
@@ -127,7 +127,7 @@ def authorize_edit(con, record, endpoint, route, envelope, ctx, *, now):
         return None
     if review:
         try:
-            if trial_review_actions.result_message(record, ctx) != envelope["payload"]["text"]:
+            if trial_review_actions.result_message(record, ctx, sources=review_sources) != envelope["payload"]["text"]:
                 return None
         except (ValueError, KeyError, OSError, RuntimeError):
             _LOG.warning("Could not verify the current Trial message outcome id=%s", record["notification_id"], exc_info=True)
