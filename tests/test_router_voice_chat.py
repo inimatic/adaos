@@ -1536,6 +1536,16 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
 async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypatch) -> None:
     from adaos.services import conversation_store, dialog_runtime
     from adaos.services.agent_context import get_ctx as actual_ctx
+    from adaos.services.nlu import teacher_confirmation_runtime, voice_control
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A free Builder turn reached a text matcher or Rasa")
+
+    monkeypatch.setattr(voice_control, "detect_voice_control_intent", forbidden)
+    monkeypatch.setattr(teacher_confirmation_runtime, "should_consume_voice_confirmation_answer", forbidden)
+    monkeypatch.setattr(dialog_runtime, "repair_state_for_input", forbidden)
+    monkeypatch.setattr(dialog_runtime, "is_exit_text", forbidden)
+    monkeypatch.setattr(router_service_module, "correct_light_text", forbidden)
 
     ctx = actual_ctx()
     bus = LocalEventBus()
@@ -1599,11 +1609,12 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
             source="test",
             ts=1.0,
             payload={
-                "text": "создадим приложение список покупок",
+                "text": "Объясни слово «стоп». Ничего не отменяй.",
                 "webspace_id": webspace_id,
                 "_meta": {
                     "route_id": "voice_chat",
                     "voice_chat_scope": "shared",
+                    "capture_id": "voice-capture",
                     "dialog_channel_id": "builder",
                     "active_agent_id": "agent:builder_skill:builder",
                 },
@@ -1616,7 +1627,7 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
     assert seen_nlu == []
     assert calls
     assert calls[0][0:2] == ("builder_skill", "chat")
-    assert calls[0][2]["text"] == "создадим приложение список покупок"
+    assert calls[0][2]["text"] == "Объясни слово «стоп». Ничего не отменяй."
     assert calls[0][2]["_meta"]["dialog_channel_id"] == "builder"
     state = dialog_runtime.get_active_channel(webspace_id)
     assert state is not None

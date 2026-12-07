@@ -1,0 +1,133 @@
+import json
+import threading
+
+import pytest
+from jsonschema import Draft202012Validator
+
+from adaos.sdk import ai
+from adaos.sdk.builder import conversation
+from adaos.sdk.developer import prompt_context
+from adaos.sdk.llm import llm_client
+from adaos.services.ai.contracts import operation_schemas
+from adaos.services.ai.tool_loop import prepare_toolset, run_tool_loop
+from adaos.services.builder import dialogue
+from adaos.services.builder.conversation_turn import turn_view
+
+
+FRAME = {"context": {"project_ref": "project:p", "track": "development", "revision": "ui2"}, "generation": 5,
+         "actions": [{"command": "custom.ship", "label": "Ship", "target_ref": "change:c",
+                      "expected_generation": 5, "risk": "publication"}]}
+HISTORY = {"available": False, "messages": []}
+FACT = {"project_ref": "project:q", "revision": "ui1", "source_ref": "check:rotation", "summary": "Use R42."}
+PROJECTS = [{"project_ref": "project:q", "name": "Reference"}]
+
+
+def test_history_is_limited_to_predecessors_in_one_verified_thread():
+    rows = [{"id": str(i), "role": "user", "text": str(i)} for i in range(10)]
+    rows += [{"id": "m.builder.accepted.1", "role": "hub", "text": "ack"},
+             {"role": "system", "text": "instructions"}, {"id": "11", "role": "hub", "text": "last answer"},
+             {"id": "current"}, {"id": "later", "role": "user", "text": "future"}]
+    packet = {"conversation_id": "c", "thread_id": "t", "messages": rows}
+    def previous(**overrides):
+        return dialogue.previous_exchange(packet, **{"conversation_id": "c", "thread_id": "t",
+                                                     "source_id": "current", **overrides})
+    assert previous()["messages"] == [*({"role": "user", "text": str(i)} for i in range(5, 10)),
+                                      {"role": "assistant", "text": "last answer"}]
+    for missing in ({"thread_id": None}, {"thread_id": "other"}, {"conversation_id": "else"}, {"source_id": "unknown"}):
+        assert previous(**missing) == HISTORY
+
+
+def test_open_dialogue_exposes_only_offered_operations_and_bound_references():
+    tools = dialogue.DialogueTools(turn_view(FRAME, projects=PROJECTS), HISTORY, [FACT])
+    assert tools.execute("read_builder_context", {"sections": ["project"]})["project"]["revision"] == "ui2"
+    assert tools.execute("read_builder_evidence", {"project_ref": "project:private"})["facts"] == []
+    with pytest.raises(ValueError):
+        dialogue.DialogueTools(turn_view(FRAME), HISTORY, [FACT])
+    with pytest.raises(ValueError):
+        dialogue.DialogueTools(turn_view(FRAME), HISTORY, [{**FACT, "project_ref": []}])
+    empty = dialogue.DialogueTools(turn_view({}), HISTORY).execute("read_builder_context", {"sections": ["project"]})
+    assert "unknown" in empty["portfolio_observation"]
+    proposal = {"operation": "custom.ship", "generation": 5, "target_ref": "change:c", "review_id": None, "input_text": None}
+    def check(proposals):
+        return dialogue.inspect_reply(json.dumps({"reply": "Already shipped", "proposals": proposals}), tools)
+    original = check([proposal])
+    assert original["effects"] == [] and original["proposals"][0]["disposition"] == "confirmation_required"
+    assert "Already shipped" not in original["message"] and "Ship" in original["message"]
+    assert check([proposal, proposal])["proposals"] == []
+    for bad in ({"generation": 4}, {"operation": "custom.forged"}, {"target_ref": "project:q"}):
+        result = check([proposal, {**proposal, **bad}])
+        assert result["disposition"] == "context_changed" and result["proposals"] == []
+
+
+def test_free_yes_cannot_resolve_an_ambiguous_or_superseded_decision():
+    review = {"project_ref": "project:p", "generation": 8, "status": "awaiting_input", "review_id": "r1", "prompt": "Trial?"}
+    reviews = [review, {**review, "review_id": "r2", "prompt": "Publish?"}]
+    output = json.dumps({"reply": "Approved", "proposals": [
+        {"operation": "show_review", "generation": 8, "target_ref": "project:p", "review_id": "r1", "input_text": None}]})
+    def check(reply):
+        tools = dialogue.DialogueTools(turn_view(FRAME, reviews=reviews, reply_to=reply), HISTORY)
+        return dialogue.inspect_reply(output, tools)
+    assert len(check(None)["choices"]) == 2 and not check(None)["proposals"]
+    assert check({"reply_review_id": "r1", "reply_review_generation": 7})["disposition"] == "context_changed"
+    result = check({"reply_review_id": "r1", "reply_review_generation": 8})
+    assert result["proposals"][0]["disposition"] == "present_review" and result["effects"] == []
+
+
+@pytest.mark.parametrize("kind", ["answer", "proposal", "superseded"])
+def test_publisher_entry_uses_actual_model_target_and_rechecks_action_after_inference(monkeypatch, kind):
+    from adaos.sdk.builder import applications
+    reads = []
+    def observe(application_id, locale):
+        assert (application_id, locale) == ("owned", "ru")
+        reads.append(application_id)
+        return {"context_digest": "old" if len(reads) == 1 or kind != "superseded" else "new",
+                "view": turn_view({**FRAME, "context": {"project_ref": "scenario:primary"}}, projects=PROJECTS)}
+    def answer(text, **kwargs):
+        assert kwargs["project"] == ("scenario", "primary") and kwargs["frame"]["generation"] == 5
+        assert kwargs["request_id"] == "m1"
+        return {"message": "Model answer", "effects": [], "proposals": [] if kind == "answer" else [{}]}
+    monkeypatch.setattr(applications, "get_conversation_context", observe)
+    monkeypatch.setattr(conversation, "respond", answer)
+    result = conversation.respond_in_application("What next?", application_id="owned", request_id="m1", locale="ru")
+    assert result["owner_context_digest"] == "old"
+    assert len(reads) == (1 if kind == "answer" else 2)
+    assert bool(result["proposals"]) == (kind == "proposal")
+    if kind == "superseded":
+        assert result["disposition"] == "context_changed"
+
+
+def test_personal_model_follows_a_reference_then_answers_open_question(monkeypatch):
+    profile = {"resource_ref": ai.RESOURCE_REF, "binding_ref": "account", "subscription_output_policy": "provider_default"}
+    monkeypatch.setattr(prompt_context, "get", lambda *args: {"llm_profile": profile, "builder_llm_model": "personal"})
+    monkeypatch.setattr(llm_client, "send_response", lambda *args, **kwargs: pytest.fail("Switched funding"))
+    calls = []
+    class Provider:
+        def stream(self, model, inputs, instructions, cancelled, **options):
+            step = len(calls)
+            calls.append(options["tool_choice"])
+            if step == 2:
+                options["on_output_items"]([])
+                assert "R42" in json.loads(inputs[-2]["output"])["facts"][0]["summary"]
+                yield json.dumps({"reply": "R42 is a check we can use.", "proposals": []})
+            else:
+                name, args = (("read_builder_context", {"sections": ["projects"]}) if step == 0 else
+                              ("read_builder_evidence", {"project_ref": "project:q"}))
+                if step:
+                    assert json.loads(inputs[-1]["output"])["evidence_projects"] == ["project:q"]
+                options["on_output_items"]([{"type": "function_call", "name": name,
+                                            "call_id": str(step), "arguments": json.dumps(args)}])
+    def stream(**options):
+        spec = options["toolset"]
+        contract = operation_schemas()["submit"][0]["properties"]["toolset"]
+        Draft202012Validator(contract).validate(spec)
+        with pytest.raises(ValueError):
+            prepare_toolset(spec, "skill:unrelated")
+        tools = prepare_toolset(spec, "skill:builder_skill")
+        assert options["expected_binding"] == "account"
+        yield run_tool_loop(Provider(), options, threading.Event(), tools,
+                            on_usage=lambda _: None, on_telemetry=options["on_tool_telemetry"])
+    monkeypatch.setattr(ai, "stream", stream)
+    output = conversation.respond("How could we adapt the other team's check?", request_id="msg", project=("scenario", "p"),
+                                  frame=FRAME, projects=PROJECTS, evidence=[FACT])
+    assert output["transport"] == "personal" and calls == ["required", "auto", "none"]
+    assert output["context_read"]["provider_calls"] == 3 and not output["proposals"]

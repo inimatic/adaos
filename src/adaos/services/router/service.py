@@ -6354,8 +6354,17 @@ class RouterService:
             ):
                 requested_dialog_channel_id = CONVERSATIONAL_DIALOG_CHANNEL_ID
                 meta["dialog_channel_id"] = CONVERSATIONAL_DIALOG_CHANNEL_ID
+            if not requested_dialog_channel_id and requested_active_agent_id == "agent:builder_skill:builder":
+                requested_dialog_channel_id = BUILDER_DIALOG_CHANNEL_ID
+                meta["dialog_channel_id"] = requested_dialog_channel_id
+            selected_focus = None
+            if not requested_dialog_channel_id and not requested_active_agent_id:
+                selected_focus = await asyncio.to_thread(dialog_runtime.get_active_channel, ws, scope_meta=meta)
+                if selected_focus and selected_focus.channel_id == BUILDER_DIALOG_CHANNEL_ID:
+                    requested_dialog_channel_id = selected_focus.channel_id
+                    meta["dialog_channel_id"] = requested_dialog_channel_id
             try:
-                pre_addressed_agent = _extract_addressed_agent(text)
+                pre_addressed_agent = None if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID else _extract_addressed_agent(text)
             except Exception:
                 pre_addressed_agent = None
             if pre_addressed_agent is not None:
@@ -6373,16 +6382,14 @@ class RouterService:
                     meta["voice_gender"] = str(pre_agent.get("gender") or "").strip()
                     meta["voice"] = str(pre_agent.get("voice") or "").strip()
                     meta["voice_profile"] = _agent_voice_profile(pre_agent)
-            elif not requested_dialog_channel_id and not requested_active_agent_id and meta.get("io_type") in {"telegram", "max"}:
-                selected_focus = await asyncio.to_thread(dialog_runtime.get_active_channel, ws, scope_meta=meta)
-                if selected_focus is not None:
-                    requested_dialog_channel_id = selected_focus.channel_id
-                    meta["dialog_channel_id"] = selected_focus.channel_id
-                    for field in ("active_agent_id", "active_agent_label", "active_agent_owner", "active_agent_kind",
-                                  "active_agent_gender", "active_agent_voice", "active_agent_icon", "active_agent_avatar_ref"):
-                        value = getattr(selected_focus, field, None)
-                        if value:
-                            meta[field] = value
+            elif selected_focus is not None and meta.get("io_type") in {"telegram", "max"}:
+                requested_dialog_channel_id = selected_focus.channel_id
+                meta["dialog_channel_id"] = selected_focus.channel_id
+                for field in ("active_agent_id", "active_agent_label", "active_agent_owner", "active_agent_kind",
+                              "active_agent_gender", "active_agent_voice", "active_agent_icon", "active_agent_avatar_ref"):
+                    value = getattr(selected_focus, field, None)
+                    if value:
+                        meta[field] = value
             _log_voice_phase(
                 "metadata_prepared",
                 extra=(
@@ -6462,7 +6469,8 @@ class RouterService:
                     )
                 )
                 if (
-                    meta.get("voice_long_form_replay") is not True
+                    requested_dialog_channel_id != BUILDER_DIALOG_CHANNEL_ID
+                    and meta.get("voice_long_form_replay") is not True
                     and (voice_input or long_form_state.get("state") == "recording")
                 ):
                     control_texts = [text]
@@ -6542,6 +6550,80 @@ class RouterService:
             except Exception:
                 pass
             _log_voice_phase("publish_user_echo")
+
+            async def dispatch_followup(utterance: str) -> bool:
+                try:
+                    requested_non_general_channel = (
+                        requested_dialog_channel_id
+                        if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID
+                        else ""
+                    )
+                    if requested_non_general_channel:
+                        await _activate_requested_dialog_channel(ws, requested_non_general_channel, meta)
+                        _log_voice_phase("requested_dialog_channel_activated", extra=f"channel={requested_non_general_channel}")
+                    dialog_action = dialog_runtime.resolve_followup_action(
+                        webspace_id=ws,
+                        text=utterance,
+                        route_id=turn_route_id,
+                        meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
+                    )
+                except Exception:
+                    dialog_action = None
+                _log_voice_phase("followup_action_resolved", extra=f"has_action={isinstance(dialog_action, dict)}")
+                if requested_dialog_channel_id == "builder":
+                    from adaos.services.turn_timing import record_turn_timing
+                    record_turn_timing(meta=meta, stage="router_ingress", timings={**voice_phases,
+                        "until_tool_ms": (time.perf_counter() - voice_started) * 1000})
+                if (requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID and isinstance(dialog_action, dict)
+                        and dialog_action.get("skill") != BUILDER_SKILL_ID):
+                    dialog_action = None
+                if isinstance(dialog_action, dict) and await _handle_dialog_action(
+                    dialog_action=dialog_action,
+                    webspace_id=ws,
+                    meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
+                    route_id=turn_route_id,
+                    mark_request=False,
+                ):
+                    _log_voice_phase("followup_action_handled")
+                    try:
+                        await _ensure_tts_state(ws)
+                    except Exception:
+                        pass
+                    _log_voice_phase("ensure_tts_after_followup")
+                    return True
+                if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID:
+                    _record_voice_turn_trace(
+                        ws,
+                        meta,
+                        text=utterance,
+                        selected_tool="dialog.requested_channel.unavailable",
+                        reason="requested_dialog_tool_unavailable",
+                        renderer={"receiver": "voice_chat.messages", "projection": "tool_unavailable"},
+                        status="failed",
+                        target_node_id=target_node_id,
+                    )
+                    try:
+                        await _append_dialog_tool_unavailable(ws, requested_dialog_channel_id, meta, target_node_id)
+                    except Exception:
+                        logging.getLogger("adaos.router.voice_chat").debug(
+                            "requested dialog tool unavailable message failed webspace=%s channel=%s",
+                            ws,
+                            requested_dialog_channel_id,
+                            exc_info=True,
+                        )
+                    try:
+                        await _ensure_tts_state(ws)
+                    except Exception:
+                        pass
+                    return True
+                return False
+
+            if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
+                # The verified channel owns free language across Web, voice and messengers.
+                # Preserve quoted commands, names and short replies through owner dispatch.
+                utterance = pre_addressed_agent[1] if pre_addressed_agent and pre_addressed_agent[1] else text
+                await dispatch_followup(utterance)
+                return
             try:
                 from adaos.services.nlu.teacher_confirmation_runtime import (
                     should_consume_voice_confirmation_answer,
@@ -6939,66 +7021,7 @@ class RouterService:
                 except Exception:
                     pass
                 return
-            try:
-                requested_non_general_channel = (
-                    requested_dialog_channel_id
-                    if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID
-                    else ""
-                )
-                if requested_non_general_channel:
-                    await _activate_requested_dialog_channel(ws, requested_non_general_channel, meta)
-                    _log_voice_phase("requested_dialog_channel_activated", extra=f"channel={requested_non_general_channel}")
-                dialog_action = dialog_runtime.resolve_followup_action(
-                    webspace_id=ws,
-                    text=text,
-                    route_id=turn_route_id,
-                    meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
-                )
-            except Exception:
-                dialog_action = None
-            _log_voice_phase("followup_action_resolved", extra=f"has_action={isinstance(dialog_action, dict)}")
-            if requested_dialog_channel_id == "builder":
-                from adaos.services.turn_timing import record_turn_timing
-                record_turn_timing(meta=meta, stage="router_ingress", timings={**voice_phases,
-                    "until_tool_ms": (time.perf_counter() - voice_started) * 1000})
-            if isinstance(dialog_action, dict) and await _handle_dialog_action(
-                dialog_action=dialog_action,
-                webspace_id=ws,
-                meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
-                route_id=turn_route_id,
-                mark_request=False,
-            ):
-                _log_voice_phase("followup_action_handled")
-                try:
-                    await _ensure_tts_state(ws)
-                except Exception:
-                    pass
-                _log_voice_phase("ensure_tts_after_followup")
-                return
-            if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID:
-                _record_voice_turn_trace(
-                    ws,
-                    meta,
-                    text=text,
-                    selected_tool="dialog.requested_channel.unavailable",
-                    reason="requested_dialog_tool_unavailable",
-                    renderer={"receiver": "voice_chat.messages", "projection": "tool_unavailable"},
-                    status="failed",
-                    target_node_id=target_node_id,
-                )
-                try:
-                    await _append_dialog_tool_unavailable(ws, requested_dialog_channel_id, meta, target_node_id)
-                except Exception:
-                    logging.getLogger("adaos.router.voice_chat").debug(
-                        "requested dialog tool unavailable message failed webspace=%s channel=%s",
-                        ws,
-                        requested_dialog_channel_id,
-                        exc_info=True,
-                    )
-                try:
-                    await _ensure_tts_state(ws)
-                except Exception:
-                    pass
+            if await dispatch_followup(text):
                 return
             # Fire-and-forget NLU detection so that text commands can be
             # mapped to scenario/skill actions via an external interpreter.

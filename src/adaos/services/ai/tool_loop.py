@@ -14,17 +14,20 @@ from .chatgpt import AccountError
 def prepare_toolset(specification, consumer):
     from adaos.services.builder.prototype_mcp import PERSONAL_TOOLSET, PersonalGuidanceTools
     from adaos.services.builder.conversation_turn import TOOLSET, TurnTools
+    from adaos.services.builder import dialogue
     if not isinstance(specification, dict) or consumer != 'skill:builder_skill':
         raise ValueError('ai_toolset_not_allowed')
     if specification.get('id') == PERSONAL_TOOLSET:
         return PersonalGuidanceTools(specification)
     if specification.get('id') == TOOLSET and set(specification) == {'id', 'view'}:
         return TurnTools(specification['view'])
+    if specification.get('id') == dialogue.TOOLSET and set(specification) == {'id', 'view', 'history', 'evidence'}:
+        return dialogue.DialogueTools(specification['view'], specification['history'], specification['evidence'])
     raise ValueError('ai_toolset_not_allowed')
 
 
 def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemetry):
-    """One durable attempt, at most two provider calls and four public reads."""
+    """Run one durable attempt within the registered toolset's total call budgets."""
     inputs = list(request['inputs'])
     used = set()
     trace = []
@@ -39,9 +42,14 @@ def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemet
             raise AccountError('ai_input_capacity_exceeded')
         output_items, chunks = [], []
         options = {key: request[key] for key in ('expected_binding', 'reasoning_effort', 'text') if key in request}
+        can_read = turn + 1 < toolset.max_provider_calls and len(used) < toolset.max_tool_calls
+        definitions = getattr(toolset, 'first_definitions', toolset.definitions) if turn == 0 else toolset.definitions
+        tool_choice = 'auto' if can_read else 'none'
+        if turn == 0 and getattr(toolset, 'require_first_read', False):
+            tool_choice = 'required'
         options.update(tools=[{'type': 'namespace', 'name': toolset.namespace,
             'description': getattr(toolset, 'description', 'Read-only, digest-pinned public AdaOS Prototype authoring guidance.'),
-            'tools': toolset.definitions}], tool_choice='auto' if turn == 0 else 'none',
+            'tools': definitions}], tool_choice=tool_choice,
             on_usage=lambda usage: receipts.append(usage))
         def telemetry():
             on_telemetry({'provider_calls': turn + 1, 'tool_calls': list(trace),
@@ -82,7 +90,7 @@ def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemet
             if set(getattr(toolset, 'required_reads', ())) - {entry['name'] for entry in trace}:
                 raise AccountError('ai_required_context_not_retrieved')
             return text
-        if turn or len(calls) > toolset.max_tool_calls:
+        if not can_read or len(used) + len(calls) > toolset.max_tool_calls:
             raise AccountError('ai_tool_budget_exceeded')
         admitted = []
         for call in calls:
@@ -91,14 +99,14 @@ def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemet
                 name = name[len(toolset.namespace) + 1:]
             if (not isinstance(identity, str) or not identity or len(identity) > 200 or identity in used
                     or call.get('namespace') not in (None, toolset.namespace)
-                    or name not in {row['name'] for row in toolset.definitions}
+                    or name not in {row['name'] for row in definitions}
                     or not isinstance(call.get('arguments'), str) or len(call['arguments']) > 4096):
                 raise AccountError('ai_tool_call_not_allowed')
             used.add(identity)
             try:
                 arguments = json.loads(call['arguments'])
                 from jsonschema import Draft202012Validator
-                definition = next(row for row in toolset.definitions if row['name'] == name)
+                definition = next(row for row in definitions if row['name'] == name)
                 Draft202012Validator(definition['parameters']).validate(arguments)
             except Exception as exc:
                 raise AccountError('ai_tool_arguments_invalid') from exc
@@ -122,7 +130,8 @@ def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemet
                 retrieved.update(identities)
                 trace[-1].update(fragment_ids=identities, library_digest=result['library_digest'])
             telemetry()
-        inputs.append({'role': 'developer', 'content': 'The read-only tool budget is now closed. Use the retrieved guidance and return the requested final answer. Do not request more tools.'})
+        if turn + 2 >= toolset.max_provider_calls or len(used) >= toolset.max_tool_calls:
+            inputs.append({'role': 'developer', 'content': 'The read-only tool budget is now closed. Use the retrieved guidance and return the requested final answer. Do not request more tools.'})
     raise AccountError('ai_tool_budget_exceeded')
 
 

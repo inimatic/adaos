@@ -90,7 +90,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     An empty frame supports project intake. Action tokens, prompts, arbitrary metadata,
     links and source files never form part of this view.
     """
-    focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus"))
+    focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus",
+                                                "track", "revision", "edition", "candidate_id"))
     generation = frame.get("generation")
     if generation is not None and (type(generation) is not int or generation < 0):
         raise ValueError("Invalid Builder frame generation")
