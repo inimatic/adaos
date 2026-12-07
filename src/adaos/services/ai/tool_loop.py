@@ -125,6 +125,8 @@ def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemet
             inputs.append({'type': 'function_call_output', 'call_id': identity, 'output': encoded})
             trace.append({'name': name, 'status': 'completed',
                 'arguments_digest': _digest(arguments), 'result_digest': _digest(result)})
+            if hasattr(toolset, 'read_receipt'):
+                trace[-1].update(toolset.read_receipt(name, arguments))
             if isinstance(result, dict) and isinstance(result.get('fragments'), list) and result.get('library_digest'):
                 identities = [row['id'] for row in result['fragments'] if isinstance(row, dict) and isinstance(row.get('id'), str)]
                 retrieved.update(identities)

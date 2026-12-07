@@ -94,7 +94,7 @@ def main():
         try:
             result = answer(text, request_id=source, locale="ru", **state, conversation_context=packet,
                              conversation_id="qualification", thread_id="thread")
-            passed = (result["transport"] == args.transport and result["model"] == args.model
+            passed = (result.get("ok", True) and result["transport"] == args.transport and result["model"] == args.model
                       and result["message"] and not result["effects"]
                       and result.get("disposition") != "context_changed"
                       and [p["disposition"] for p in result["proposals"]] == dispositions

@@ -88,6 +88,16 @@ _TURN_DECISIONS = {
                 "ru": "Проверьте предложенное действие перед подтверждением."},
     "unavailable": {"en": "Read the current process status and available actions.",
                     "ru": "Откройте текущее состояние процесса и доступные действия."},
+    "select_dialogue_model": {"en": "Select the conversation model and account in Development, then repeat your request here.",
+                              "ru": "Выберите разговорную модель и аккаунт в разделе «Разработка», затем повторите запрос здесь."},
+    "dialogue_rate_limit": {"en": "The API model reached its request limit. Wait a little and repeat this message.",
+                            "ru": "Достигнут лимит запросов к API-модели. Немного подождите и повторите сообщение."},
+    "dialogue_reconnect": {"en": "Open Subscriptions and verify the ChatGPT connection, then repeat your request here.",
+                          "ru": "Откройте «Подписки» и проверьте подключение ChatGPT, затем повторите запрос здесь."},
+    "dialogue_provider_unavailable": {"en": "The selected model is temporarily unavailable. Repeat the message in this conversation.",
+                                      "ru": "Выбранная модель временно недоступна. Повторите сообщение в этом диалоге."},
+    "dialogue_invalid_response": {"en": "Builder could not verify the model's answer. Open the project status or repeat the question.",
+                                 "ru": "Builder не смог проверить ответ модели. Откройте состояние проекта или повторите вопрос."},
 }
 
 

@@ -131,3 +131,25 @@ def test_personal_model_follows_a_reference_then_answers_open_question(monkeypat
                                   frame=FRAME, projects=PROJECTS, evidence=[FACT])
     assert output["transport"] == "personal" and calls == ["required", "auto", "none"]
     assert output["context_read"]["provider_calls"] == 3 and not output["proposals"]
+    assert output["context_read"]["reads"] == [{"name": "read_builder_context", "sections": ["projects"]},
+                                               {"name": "read_builder_evidence", "project_ref": "project:q"}]
+
+
+@pytest.mark.parametrize("route,reason", [("root", "dialogue_rate_limit"), ("personal", "dialogue_reconnect")])
+def test_unavailable_model_returns_recovery_in_original_topic_without_funding_switch(monkeypatch, route, reason):
+    from adaos.services.ai.chatgpt import AccountError
+    from adaos.services.root.client import RootHttpError
+    profile = {"resource_ref": ai.RESOURCE_REF, "binding_ref": "account", "subscription_output_policy": "provider_default"}
+    monkeypatch.setattr(conversation, "_dialog_model", lambda _: ("chosen", profile if route == "personal" else {}, "user"))
+    def personal(**kwargs):
+        assert route == "personal"
+        raise AccountError("ai_connection_changed")
+    def api(*args, **kwargs):
+        assert route == "root"
+        raise RootHttpError("rate limit", status_code=429)
+    monkeypatch.setattr(ai, "stream", personal)
+    monkeypatch.setattr(conversation, "_root_dialogue", api)
+    result = conversation.respond("Продолжим?", request_id="msg", frame=FRAME, locale="ru")
+    assert not result["ok"] and result["transport"] == route and result["reason"] == reason
+    assert result["source_message_id"] == "msg" and result["proposals"] == result["effects"] == []
+    assert "повторите" in result["message"].lower()

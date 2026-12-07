@@ -98,6 +98,12 @@ class DialogueTools:
     max_provider_calls = 3
     max_tool_calls = 2
 
+    @staticmethod
+    def read_receipt(name, arguments):
+        if name == READ["name"]:
+            return {"sections": list(arguments["sections"])}
+        return {"project_ref": arguments["project_ref"]}
+
     def __init__(self, view, history, evidence=()):
         self.context = TurnTools(view)
         if (not isinstance(history, dict) or set(history) != {"available", "messages"}

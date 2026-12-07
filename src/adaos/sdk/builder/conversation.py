@@ -36,6 +36,11 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     """
     from adaos.services.builder import dialogue
     from adaos.services.builder.conversation_turn import turn_view
+    from adaos.services.builder.surface import builder_turn_decision
+    from adaos.services.ai.chatgpt import AccountError
+    from adaos.services.root.client import RootHttpError
+    from httpx import TransportError
+    from jsonschema import ValidationError
 
     if not isinstance(text, str) or not text.strip() or len(text) > 8000 or not isinstance(request_id, str) or not 1 <= len(request_id) <= 180:
         raise ValueError("A bounded user turn and stable source message ID are required")
@@ -44,22 +49,45 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     history = dialogue.previous_exchange(conversation_context, conversation_id=conversation_id,
                                          thread_id=thread_id, source_id=request_id)
     tools = dialogue.DialogueTools(view, history, evidence)
-    model, profile, source = _dialog_model(project)
+    language = locale or (frame.get("locale_context") or {}).get("locale")
+    model = transport = source = None
+    receipt = {}
+    def unavailable(reason):
+        return {"ok": False, "disposition": "model_unavailable", "reason": reason, "source_message_id": request_id,
+                "message": builder_turn_decision(reason, language), "transport": transport, "model": model,
+                "selection_source": source, "context_digest": tools.digest, "context_read": receipt,
+                "effects": [], "proposals": []}
+    try:
+        model, profile, source = _dialog_model(project)
+    except ValueError:
+        return unavailable("select_dialogue_model")
+    transport = "personal" if profile.get("resource_ref") else "root"
     messages = [{"role": "user", "content": text}]
-    if profile.get("resource_ref"):
-        from adaos.sdk import ai
-        receipt = {}
-        output = "".join(ai.stream(model=model, inputs=messages, instructions=dialogue.INSTRUCTIONS,
-                                   expected_binding=profile["binding_ref"], text=dialogue.FORMAT,
-                                   cancelled=cancelled, request_id=request_id,
-                                   toolset={"id": dialogue.TOOLSET, "view": tools.view, "history": tools.history, "evidence": tools.evidence},
-                                   on_tool_telemetry=receipt.update))
-        transport = "personal"
-    else:
-        output, receipt = _root_dialogue(messages, model=model, tools=tools, request_id=request_id,
-                                         cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
-        transport = "root"
-    result = dialogue.inspect_reply(output, tools, locale=locale or (frame.get("locale_context") or {}).get("locale"))
+    try:
+        if transport == "personal":
+            from adaos.sdk import ai
+            output = "".join(ai.stream(model=model, inputs=messages, instructions=dialogue.INSTRUCTIONS,
+                                       expected_binding=profile["binding_ref"], text=dialogue.FORMAT,
+                                       cancelled=cancelled, request_id=request_id,
+                                       toolset={"id": dialogue.TOOLSET, "view": tools.view, "history": tools.history, "evidence": tools.evidence},
+                                       on_tool_telemetry=receipt.update))
+            receipt["reads"] = [{key: entry[key] for key in ("name", "sections", "project_ref") if key in entry}
+                                for entry in receipt.get("tool_calls", ())]
+        else:
+            output, receipt = _root_dialogue(messages, model=model, tools=tools, request_id=request_id,
+                                             cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError("Builder dialogue cancelled")
+        result = dialogue.inspect_reply(output, tools, locale=language)
+    except RootHttpError as exc:
+        return unavailable("dialogue_rate_limit" if exc.status_code == 429 else "dialogue_provider_unavailable")
+    except AccountError as exc:
+        connection = str(exc) in {"ai_connection_changed", "ai_connection_not_enabled"}
+        return unavailable("dialogue_reconnect" if connection else "dialogue_provider_unavailable")
+    except (TimeoutError, TransportError):
+        return unavailable("dialogue_provider_unavailable")
+    except (ValueError, ValidationError):
+        return unavailable("dialogue_invalid_response")
     return {**result, "transport": transport, "model": model, "selection_source": source, "context_read": receipt}
 
 
