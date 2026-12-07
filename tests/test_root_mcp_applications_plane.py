@@ -372,6 +372,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.request_development_report_resync",
         "applications.development.list_operations",
         "applications.development.work_plan",
+        "applications.development.conversation_context",
         "applications.development.list_planning_applications",
         "applications.development.compare_editions",
         "applications.development.read_edition_source",

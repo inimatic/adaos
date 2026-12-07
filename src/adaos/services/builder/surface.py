@@ -71,6 +71,30 @@ def normalize_builder_locale(value: Any) -> str:
     return token if token in BUILDER_SURFACE_LOCALES else BUILDER_SURFACE_DEFAULT_LOCALE
 
 
+_TURN_DECISIONS = {
+    "draft_plan": {"en": "The proposed plan is ready to review.", "ru": "Предложенный план готов к просмотру."},
+    "draft_project": {"en": "Review the proposed project.", "ru": "Проверьте предложение о создании проекта."},
+    "draft_selection": {"en": "Review the project selection.", "ru": "Проверьте выбор проекта."},
+    "draft_action": {"en": "The action is ready to submit.", "ru": "Действие подготовлено к отправке."},
+    "choose_review": {"en": "Choose the question you are answering.", "ru": "Выберите вопрос, на который отвечаете."},
+    "no_review": {"en": "There is no current decision for this reply. Open the project status.",
+                  "ru": "Для этого ответа нет текущего решения. Откройте состояние проекта."},
+    "choose_project": {"en": "Specify the project you mean.", "ru": "Уточните, какой проект вы имеете в виду."},
+    "current_review": {"en": "Open the current review to record your decision.",
+                       "ru": "Откройте текущую приёмку и укажите ваше решение."},
+    "changed_review": {"en": "The review changed. Open the current question.",
+                       "ru": "Приёмка изменилась. Откройте текущий вопрос."},
+    "confirm": {"en": "Review the proposed action before confirming.",
+                "ru": "Проверьте предложенное действие перед подтверждением."},
+    "unavailable": {"en": "Read the current process status and available actions.",
+                    "ru": "Откройте текущее состояние процесса и доступные действия."},
+}
+
+
+def builder_turn_decision(decision: str, locale: Any = None) -> str:
+    return _TURN_DECISIONS[decision][normalize_builder_locale(locale)]
+
+
 def builder_action_label_ref(command: Any) -> str:
     token = str(command or "").strip()
     return f"builder.action.{token.removeprefix('builder.').replace('.', '_')}"

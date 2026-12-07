@@ -6,6 +6,7 @@ import time
 from typing import Dict, Mapping, Optional
 
 from adaos.domain.personalization_access import (
+    PERSONALIZATION_ACCESS_CONTRACT_VERSION,
     Preference,
     ScopeRef,
     SubjectRef,
@@ -203,7 +204,11 @@ class UserProfileService:
             token = str(key or "").strip()
             if not token:
                 continue
-            if isinstance(value, Mapping) and "value" in value:
+            if isinstance(value, Mapping) and ("value" in value or (
+                value.get("schema_version") == PERSONALIZATION_ACCESS_CONTRACT_VERSION
+                and value.get("key") == token and value.get("subject") == subject.to_dict()
+            )):
+                # The serialized Preference omits a null value after a reset.
                 result[token] = value.get("value")
             else:
                 result[token] = value

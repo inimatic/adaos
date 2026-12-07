@@ -13,10 +13,14 @@ from .chatgpt import AccountError
 
 def prepare_toolset(specification, consumer):
     from adaos.services.builder.prototype_mcp import PERSONAL_TOOLSET, PersonalGuidanceTools
-    if (not isinstance(specification, dict) or specification.get('id') != PERSONAL_TOOLSET
-            or consumer != 'skill:builder_skill'):
+    from adaos.services.builder.conversation_turn import TOOLSET, TurnTools
+    if not isinstance(specification, dict) or consumer != 'skill:builder_skill':
         raise ValueError('ai_toolset_not_allowed')
-    return PersonalGuidanceTools(specification)
+    if specification.get('id') == PERSONAL_TOOLSET:
+        return PersonalGuidanceTools(specification)
+    if specification.get('id') == TOOLSET and set(specification) == {'id', 'view'}:
+        return TurnTools(specification['view'])
+    raise ValueError('ai_toolset_not_allowed')
 
 
 def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemetry):
@@ -36,7 +40,7 @@ def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemet
         output_items, chunks = [], []
         options = {key: request[key] for key in ('expected_binding', 'reasoning_effort', 'text') if key in request}
         options.update(tools=[{'type': 'namespace', 'name': toolset.namespace,
-            'description': 'Read-only, digest-pinned public AdaOS Prototype authoring guidance.',
+            'description': getattr(toolset, 'description', 'Read-only, digest-pinned public AdaOS Prototype authoring guidance.'),
             'tools': toolset.definitions}], tool_choice='auto' if turn == 0 else 'none',
             on_usage=lambda usage: receipts.append(usage))
         def telemetry():
@@ -75,6 +79,8 @@ def run_tool_loop(provider, request, cancelled, toolset, *, on_usage, on_telemet
                 raise AccountError('ai_text_response_required')
             if set(getattr(toolset, 'required_fragments', ())) - retrieved:
                 raise AccountError('ai_required_guidance_not_retrieved')
+            if set(getattr(toolset, 'required_reads', ())) - {entry['name'] for entry in trace}:
+                raise AccountError('ai_required_context_not_retrieved')
             return text
         if turn or len(calls) > toolset.max_tool_calls:
             raise AccountError('ai_tool_budget_exceeded')

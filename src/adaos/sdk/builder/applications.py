@@ -77,6 +77,28 @@ def get_work_plan(application_id: str) -> dict[str, Any]:
     return development_tickets.get_work_plan(application_id)
 
 
+def get_conversation_context(application_id: str, locale: str = "en") -> dict[str, Any]:
+    """Publisher-scoped process observation for interpreting a turn in the active Builder project."""
+    from adaos.sdk import development_tickets
+    from adaos.sdk.builder import workflow
+    from adaos.sdk.developer import compositions
+    from adaos.services.builder.conversation_turn import TurnTools, turn_view
+
+    app = development_tickets._publisher_plans("applications.develop").publisher_application(application_id)
+    project = compositions.get(app.legacy_project_id)
+    primary = [r["ref"] for r in project.get("components", {}).get("owned", ())
+               if r.get("role") == "primary" and r.get("ref")]
+    if len(primary) != 1:
+        raise ValueError("Select an Application with one primary Builder component")
+    kind, _, identity = primary[0].partition(":")
+    if kind not in {"skill", "scenario"} or not identity:
+        raise ValueError("Unsupported primary Builder component")
+    frame = workflow.get_interaction_frame(kind, identity, locale=locale)
+    tools = TurnTools(turn_view(frame))
+    return {"application_id": app.application_id, "project_id": app.legacy_project_id,
+            "context_digest": tools.digest, "view": tools.view}
+
+
 def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,
                      check_ids: list[str]) -> dict[str, Any]:
     """Compare two exact releases and their retained common ancestor by acceptance check."""
@@ -2775,6 +2797,7 @@ def list_development_operations(application_id: str | None = None) -> list[dict[
 
 __all__ = [
     "get_work_plan",
+    "get_conversation_context",
     "list_planning_applications",
     "change_work_plan",
     "compare_editions",
