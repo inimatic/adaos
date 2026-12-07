@@ -140,6 +140,35 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
     return result
 
 
+def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Return one Router reply for this verified Builder message. Never invoke a proposed action.
+
+    Ordinary answers keep their message. Choices are checked against the current owner and carry
+    a response_envelope for the originating chat. On confirmed delivery the application reads the
+    consumed action_id and its original input in interaction.metadata.proposal_inputs.
+    """
+    from adaos.sdk.io.context import get_current_meta
+    from adaos.services.builder import dialogue_choices, dialogue_ingress
+
+    if not result.get("proposals"):
+        if not isinstance(result.get("message"), str) or not result["message"].strip():
+            raise ValueError("A Builder dialogue reply needs a message")
+        # A provider or scope error is still a valid answer to deliver in the user's topic.
+        return {**result, "ok": True}
+    turn = current_turn()
+    if turn.get("status") != "ready" or result.get("source_message_id") != turn.get("source_message_id"):
+        return dialogue_choices.unavailable(turn.get("locale"))
+    meta = get_current_meta()
+    review = None
+    if any(p.get("disposition") == "present_review" for p in result["proposals"]) and turn.get("application_id"):
+        from adaos.sdk.builder.applications import get_conversation_context
+        with dialogue_ingress.bind_messenger_user("builder_skill", "chat", meta):
+            review = get_conversation_context(turn["application_id"], turn["locale"])
+    actor = turn["actor_ref"].split(":", 2)
+    transport = actor[1] if len(actor) == 3 and actor[0] == "transport" and actor[1] in {"telegram", "max"} else "web"
+    return dialogue_choices.present(turn, result, transport=transport, review_snapshot=review)
+
+
 def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id):
     import json
     from adaos.sdk.llm.llm_client import send_response
@@ -322,5 +351,5 @@ def promote_teacher_candidate(
     )
 
 
-__all__ = ["current_turn", "emit_intent_proposal", "interpret_turn", "promote_teacher_candidate", "respond",
+__all__ = ["current_turn", "emit_intent_proposal", "interpret_turn", "prepare_reply", "promote_teacher_candidate", "respond",
            "respond_in_application", "semantic_output"]

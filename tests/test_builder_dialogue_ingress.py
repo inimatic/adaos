@@ -61,6 +61,12 @@ def test_current_turn_binds_persisted_message_and_primary_project(monkeypatch):
         assert current_turn()["scope"] == "projectless"
         assert current_turn()["application_id"] is None
         assert current_turn()["projects"] == [{"project_ref": "project:edition", "name": "Edited"}]
+        frame = current_turn()["frame"]
+        create, select = frame["actions"]
+        assert create["command"] == "builder.project.create" and create["target_ref"] == "webspace:" + ws
+        assert select["command"] == "builder.project.select" and select["target_ref"] == "project:edition"
+        assert frame["generation"] == select["expected_generation"] == current_turn()["frame"]["generation"]
+        assert dialogue_ingress.intake_frame(ws, "another-topic", [], "ru")["generation"] != frame["generation"]
     with verified_caller(SubjectRef("user", "alice")), active("three"):
         message(dialog_source_message_id(ws), "prompt-project:skill:dependency", "where am I?")
         assert current_turn()["reason"] == "project_topic_unresolved"

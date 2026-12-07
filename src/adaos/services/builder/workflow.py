@@ -4962,7 +4962,9 @@ class BuilderWorkflowService:
     ) -> dict[str, Any]:
         """Project the current workflow into channel-neutral deterministic actions."""
 
-        projection = self.describe(object_type, object_id)
+        return self._interaction_frame(self.describe(object_type, object_id), locale=locale)
+
+    def _interaction_frame(self, projection: Mapping[str, Any], *, locale: str | None) -> dict[str, Any]:
         generation = int(projection.get("generation") or 0)
         project_ref = f"{projection['object_type']}:{projection['object_id']}"
         interaction = _mapping(projection.get("interaction"))
@@ -5368,12 +5370,13 @@ class BuilderWorkflowService:
         prompt: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         locale: str | None = None,
+        persist: bool = True,
     ) -> dict[str, Any]:
         """Project the same canonical commands into the shared interaction protocol."""
 
         projection = self.describe(object_type, object_id)
         selected_locale = normalize_builder_locale(locale)
-        frame = self.interaction_frame(object_type, object_id, locale=selected_locale)
+        frame = self._interaction_frame(projection, locale=selected_locale)
         governed = _mapping(projection.get("governed"))
         workflow_ref = {
             "schema": "adaos.workflow.ref.v1",
@@ -5457,11 +5460,14 @@ class BuilderWorkflowService:
                 "sensitive": False,
             },
             actions=actions,
+            persist=persist,
             optional_capabilities=("buttons",),
             fallbacks=("numbered_text", "plain_text", "unsupported"),
             metadata={
                 "domain": "builder",
                 "project_ref": f"{projection['object_type']}:{projection['object_id']}",
+                "change_ref": frame["context"].get("change_ref"),
+                "frame_generation": frame["generation"],
                 "process_generation": _mapping(projection.get("process")).get(
                     "generation"
                 ),
@@ -5514,7 +5520,7 @@ class BuilderWorkflowService:
             )
         projection = self.describe(object_type, object_id)
         selected_locale = normalize_builder_locale(locale)
-        frame = self.interaction_frame(object_type, object_id, locale=selected_locale)
+        frame = self._interaction_frame(projection, locale=selected_locale)
         if not any(
             str(item.get("command") or "") == command
             for item in frame.get("actions") or []

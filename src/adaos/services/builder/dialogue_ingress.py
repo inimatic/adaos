@@ -3,17 +3,35 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from functools import wraps
+import hashlib
 from itertools import islice
+import json
 
 from adaos.sdk import access, development_tickets
 from adaos.sdk.developer import compositions
 from adaos.services import conversation_links, conversation_store
 from adaos.services.agent_context import get_ctx
 from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
+from adaos.services.builder.surface import builder_action_label, normalize_builder_locale
 
 
 def _unavailable(reason: str, next_action: str) -> dict:
     return {"status": "unavailable", "reason": reason, "next_action": next_action}
+
+
+def intake_frame(workspace, thread, projects, locale):
+    """Describe the owner's draft creation and project selection in this exact intake."""
+    digest = hashlib.sha256(json.dumps([workspace, thread, projects], ensure_ascii=False, sort_keys=True).encode())
+    generation = int(digest.hexdigest()[:12], 16)
+    target = "webspace:" + workspace
+    actions = [{"command": "builder.project.create", "target_ref": target, "risk": "isolated_write",
+                "expected_generation": generation, "label": builder_action_label("builder.project.create", locale=locale)}]
+    for row in projects:
+        actions.append({"command": "builder.project.select", "target_ref": row["project_ref"], "risk": "local_reversible",
+                        "expected_generation": generation,
+                        "label": f"{builder_action_label('builder.project.select', locale=locale)} · {row['name']}"})
+    return {"generation": generation, "context": {}, "status": {"phase": "intake"}, "actions": actions,
+            "locale_context": {"locale": locale}}
 
 
 @contextmanager
@@ -79,6 +97,7 @@ def with_dialogue_reader(function):
 
 
 def current_turn() -> dict:
+    from adaos.sdk.io.context import get_current_meta
     invocation = current_invocation() or {}
     workspace = invocation.get("webspace_id")
     source = dialog_source_message_id(workspace)
@@ -99,11 +118,15 @@ def current_turn() -> dict:
     if not turn:
         return _unavailable("source_message_unavailable", "reopen_original_topic")
     thread = turn["thread_id"]
-    base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"], "webspace_id": workspace}
+    meta = get_current_meta()
+    locale = normalize_builder_locale(meta.get("locale") or meta.get("language_code") or meta.get("language"))
+    base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],
+            "webspace_id": workspace, "locale": locale}
     if thread == conversation_links.builder_intake_thread(workspace, invocation.get("conversation_focus_ref") or actor):
-        projects = [{"project_ref": "project:" + app.legacy_project_id, "name": app.display.get("title") or app.application_id}
+        projects = [{"project_ref": "project:" + app.legacy_project_id, "name": (app.display.get("title") or app.application_id)[:180]}
                     for app in islice(plans.publisher_applications(), 32)]
-        return {**base, "scope": "projectless", "application_id": None, "projects": projects}
+        return {**base, "scope": "projectless", "application_id": None, "projects": projects,
+                "frame": intake_frame(workspace, thread, projects, locale)}
     prefix = "prompt-project:"
     if thread.startswith(prefix):
         component = thread[len(prefix):]

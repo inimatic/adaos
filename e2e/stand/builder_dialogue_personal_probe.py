@@ -76,7 +76,8 @@ def respond_personal(text, *, model, scope, frame, conversation_context, request
         calls = spec.with_suffix(".reads")
         reads = [json.loads(row) for row in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
         if not reads or reads[0]["name"] != dialogue.READ["name"] or len(reads) > tools.max_tool_calls:
-            raise RuntimeError("The personal model did not use the bounded context reads")
+            names = [entry["name"] for entry in reads]
+            raise RuntimeError(f"Expected {dialogue.READ['name']} first and at most {tools.max_tool_calls} reads; got {names}")
         result = dialogue.inspect_reply(answer.read_text(encoding="utf-8"), tools, locale=locale)
         return {**result, "transport": "personal-codex", "model": model, "context_read": {"reads": reads}}
 

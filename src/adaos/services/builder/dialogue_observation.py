@@ -45,7 +45,7 @@ def _recorded_run(session, task_id, *, runs_root=None):
 def _trial_reviews(app, project_ref, session, candidate_id):
     from adaos.sdk import access
     from adaos.sdk.data import pending_actions
-    from adaos.services.builder.trial_review_actions import OWNER
+    from adaos.services.builder.trial_review_actions import OWNER, review_url
     from adaos.services.component_updates import ComponentUpdateService
     from adaos.services.policy.caller import CallerAccessDenied
 
@@ -62,7 +62,8 @@ def _trial_reviews(app, project_ref, session, candidate_id):
     except CallerAccessDenied:
         return []
     return [{"review_id": item["interaction_id"], "generation": item["generation"], "status": "awaiting_input",
-             "prompt": item["prompt"][:768], "project_ref": project_ref}
+             "prompt": item["prompt"][:768], "project_ref": project_ref,
+             **({"url": review_url(review)} if review.get("target") else {})}
             for item in page["items"] if item.get("status") == "awaiting_input"]
 
 
@@ -104,4 +105,5 @@ def observe(plans, app, frame, kind, identity):
     tools = TurnTools(turn_view(frame, projects=projects, run=run, reviews=reviews))
     return {"application_id": app.application_id, "project_id": app.legacy_project_id,
             "context_digest": tools.digest, "decision_digest": tools.decision_digest,
-            "view": tools.view, "evidence": evidence[:16]}
+            "view": tools.view, "evidence": evidence[:16],
+            "review_destinations": {r["review_id"]: r["url"] for r in reviews if r.get("url")}}

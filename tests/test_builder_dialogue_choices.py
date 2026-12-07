@@ -1,0 +1,101 @@
+import json
+from uuid import uuid4
+
+import pytest
+
+from adaos.sdk import chat
+from adaos.sdk.builder import conversation
+from adaos.services import conversation_interactions as interactions, conversation_store
+from adaos.services.builder import dialogue, dialogue_choices, dialogue_ingress
+from adaos.services.builder.conversation_turn import turn_view
+from adaos.services.builder.workflow import BuilderWorkflowService
+from adaos.services.conversation_response import _tool_result_response
+from test_builder_workflow import workflow_project
+
+
+def _proposal(turn, frame, command, argument=None, target=None):
+    row = next(r for r in frame["actions"] if r["command"] == command and (not target or target == r["target_ref"]))
+    data = {"reply": "Готово", "proposals": [{"operation": command, "target_ref": row["target_ref"],
+            "generation": frame["generation"], "review_id": None, "input_text": argument}]}
+    tools = dialogue.DialogueTools(turn_view(frame, projects=turn.get("projects", [])),
+                                   {"available": False, "messages": []})
+    return {**dialogue.inspect_reply(json.dumps(data), tools, locale="ru"), "source_message_id": turn["source_message_id"]}
+
+
+@pytest.mark.parametrize("transport", ["web", "telegram", "max"])
+def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transport):
+    ws = "owner-" + uuid4().hex
+    thread = "intake:" + ws
+    actor = "user:owner" if transport == "web" else f"transport:{transport}:owner"
+    projects = [{"project_ref": "project:one", "name": "First"}, {"project_ref": "project:two", "name": "Other"}]
+    frame = dialogue_ingress.intake_frame(ws, thread, projects, "ru")
+    turn = {"status": "ready", "scope": "projectless", "actor_ref": actor, "webspace_id": ws, "projects": projects,
+            "thread_id": thread, "conversation_id": "chat:" + ws, "source_message_id": "message:" + ws,
+            "locale": "ru", "frame": frame}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    monkeypatch.setattr(chat, "send", lambda *a, **k: pytest.fail("The Router owns delivery"))
+    result = _proposal(turn, frame, "builder.project.create", "Диспетчерский журнал")
+    envelope = _tool_result_response(conversation.prepare_reply(result))
+    assert envelope["request_id"] == turn["source_message_id"]
+    assert len(envelope["actions"]) == 1
+    assert "Диспетчерский журнал" in envelope["content"][0]["text"] and "Готово" not in envelope["content"][0]["text"]
+    address, action = envelope["interaction"], envelope["actions"][0]
+    assert action["enabled"] and action["principal_scope"] == [actor]
+    assert action["token"] == conversation.prepare_reply(result)["response_envelope"]["actions"][0]["token"]
+    iid = address["interaction_id"]
+    snapshot = conversation_store.get_interaction(iid)
+    assert snapshot["metadata"]["proposal_inputs"] == {action["action_id"]: "Диспетчерский журнал"}
+    assert snapshot["thread_id"] == thread and snapshot["owner"] == "skill:builder_skill"
+    assert conversation.prepare_reply(_proposal(turn, frame, "builder.project.select", target="project:two"))["disposition"] == "context_changed"
+    assert not conversation_store.list_interaction_responses(iid)
+    with pytest.raises(interactions.ConversationInteractionError, match="principal"):
+        interactions.submit_response(iid, actor_id="user:other", action_token=action["token"],
+                                     expected_generation=0, idempotency_key="other")
+    exact = dict(actor_id=actor, expected_generation=0, action_token=action["token"], idempotency_key="my-click")
+    delivered = interactions.submit_response(iid, **exact)["response"]
+    assert delivered["consumed_command"]["target_ref"]["id"] == ws
+    assert delivered["response_id"] == interactions.submit_response(iid, **exact)["response"]["response_id"]
+    assert conversation.prepare_reply(result)["disposition"] == "context_changed"
+
+
+def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start_implementation(workflow_project, monkeypatch):
+    owner, _ = workflow_project
+    owner.transition("scenario", "recipes", "plan_change_set", metadata={"change_set_id": "CH-card",
+                     "request": "Уточнить карточку", "issues": [{"issue_id": "card", "title": "Карточка",
+                     "lane": "prototype", "acceptance_criteria": ["Виден рейс"]}]})
+    frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": "scenario:recipes",
+            "actor_ref": "user:owner", "webspace_id": "desktop", "thread_id": "prompt-project:scenario:recipes",
+            "conversation_id": "chat:" + uuid4().hex, "source_message_id": "message:prototype", "locale": "ru"}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    result = _proposal(turn, frame, "builder.prototype.approve")
+    response = conversation.prepare_reply(result)["response_envelope"]
+    action, = response["actions"]
+    assert (action["command"], action["value"], action["confirmation_required"]) == (
+        "accept_prototype", "builder.prototype.approve", True)
+    ref = response["interaction"]["interaction_id"]
+    assert interactions.resolve_unbound_text(turn["conversation_id"], "да", actor_id=turn["actor_ref"],
+                                             idempotency_key="just-text")["status"] != "answered"
+    assert not conversation_store.list_interaction_responses(ref)
+    assert owner.interaction_frame("scenario", "recipes", locale="ru")["generation"] == frame["generation"]
+    turn["source_message_id"] = "message:other"
+    assert conversation.prepare_reply(result)["disposition"] == "context_changed"
+    result["source_message_id"] = turn["source_message_id"]
+    result["proposals"][0]["binding"]["expected_generation"] += 1
+    assert conversation.prepare_reply(result)["disposition"] == "context_changed"
+
+
+def test_only_the_owner_review_link_is_delivered_and_model_failure_is_visible():
+    turn = {"source_message_id": "msg", "locale": "en"}
+    binding = {"review_id": "review.one", "project_ref": "scenario:one", "generation": 2}
+    review = {**binding, "status": "awaiting_input", "prompt": "Inspect the trial"}
+    result = {"source_message_id": "msg", "proposals": [{"disposition": "present_review", "binding": binding}]}
+    snapshot = {"view": {"reviews": [review]}, "review_destinations": {"review.one": "https://example.test/review/1"}}
+    assert dialogue_choices.present(turn, result, transport="web", review_snapshot=snapshot)["message"].endswith("/review/1")
+    review["generation"] += 1
+    assert "example.test" not in dialogue_choices.present(turn, result, transport="web", review_snapshot=snapshot)["message"]
+    error = {"ok": False, "disposition": "model_unavailable", "reason": "dialogue_rate_limit",
+             "message": "Повторите сообщение позже.", "proposals": [], "effects": []}
+    reply = conversation.prepare_reply(error)
+    assert reply["reason"] == error["reason"] and _tool_result_response(reply)

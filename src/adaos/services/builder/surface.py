@@ -16,6 +16,8 @@ BUILDER_SURFACE_DEFAULT_LOCALE = "en"
 BUILDER_SURFACE_LOCALES = ("en", "ru")
 
 _ACTION_LABELS: dict[str, dict[str, str]] = {
+    "builder.project.create": {"en": "Create an application draft", "ru": "Создать черновик приложения"},
+    "builder.project.select": {"en": "Continue project", "ru": "Продолжить проект"},
     "builder.process.inspect": {"en": "Show process", "ru": "Показать процесс"},
     "builder.change.plan": {"en": "Refine project", "ru": "Доработать проект"},
     "builder.change.extend": {"en": "Add requirement", "ru": "Добавить требование"},
