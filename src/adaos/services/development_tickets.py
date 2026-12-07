@@ -9333,6 +9333,17 @@ class DevelopmentTicketService:
                 "package_digest": _text(package_digest) or None,
             },
         )
+        if pending_action_id:
+            try:
+                from adaos.services.agent_context import get_ctx
+                from adaos.services.notifications.message_updates import permission_response_committed
+
+                permission_response_committed(
+                    get_ctx(), action_id=pending_action_id, principal=actor, choice=action, applied=True,
+                    domain={"ticket_id": ticket_id, "task_id": decision["task_id"], "package_digest": decision["package_digest"]},
+                )
+            except Exception:
+                _log.warning("Could not wake Trial permission message delivery ticket=%s", ticket_id, exc_info=True)
         recovery = None
         if approved and resume:
             from adaos.services.builder.automation import BuilderAutomationService

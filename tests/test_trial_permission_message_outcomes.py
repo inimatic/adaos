@@ -1,6 +1,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -97,3 +98,37 @@ async def test_callback_matches_the_receipted_original_keyboard(
     assert pending_actions.list_pending_actions(webspace_id=action["webspace_id"])["by_id"][action["id"]]["status"] == "pending"
     result = await respond_from_messenger(ctx, token, metadata, source=source)
     assert result["response"]["response_action_id"] == "approve"
+
+
+def test_failed_message_wake_does_not_prevent_recovery_after_the_permission_commit(trial_request, monkeypatch):
+    from adaos.services.builder.automation import BuilderAutomationService
+    from adaos.services.notifications import message_updates
+
+    ctx, ticket, action = trial_request
+    tickets = DevelopmentTicketService()
+    principal = owner_ref(ctx)
+    meta = ticket["metadata"]
+    events = []
+
+    def failed_delivery(context, *, action_id, principal, choice, domain, applied):
+        stored = tickets.get_ticket(ticket["ticket_id"])["metadata"]["publication_permission_decision"]
+        assert stored["approved"] is True and stored["actor"] == principal
+        assert applied and choice == "approve" and action_id == action["id"]
+        assert domain == {"ticket_id": ticket["ticket_id"], "task_id": meta["task_id"], "package_digest": meta["package_digest"]}
+        events.append("decision committed")
+        raise OSError("test delivery unavailable")
+
+    def recover(**kwargs):
+        assert kwargs["permission_decision"]["approval_id"] == "pending-action:" + action["id"]
+        events.append("continued")
+        return {"ok": True}
+
+    monkeypatch.setattr(message_updates, "permission_response_committed", failed_delivery, raising=False)
+    monkeypatch.setattr(BuilderAutomationService, "from_context", lambda **_: SimpleNamespace(recover_validated_result=recover))
+    result = tickets.handle_publication_permission_response(
+        ticket_id=ticket["ticket_id"], object_type="scenario", object_id="infra_ops", response_action_id="approve",
+        task_id=meta["task_id"], package_digest=meta["package_digest"], pending_action_id=action["id"],
+        responder={"actor": principal},
+    )
+    assert result["ok"] and result["recovery"] == {"ok": True}
+    assert events == ["decision committed", "continued"]
