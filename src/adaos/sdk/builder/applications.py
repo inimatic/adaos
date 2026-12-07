@@ -67,6 +67,11 @@ def _application_service():
     return get_application_service(_state_dir())
 
 
+def list_planning_applications(*, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+    from adaos.sdk import development_tickets
+    return development_tickets.list_planning_applications(offset=offset, limit=limit)
+
+
 def get_work_plan(application_id: str) -> dict[str, Any]:
     from adaos.sdk import development_tickets
     return development_tickets.get_work_plan(application_id)
@@ -2770,6 +2775,7 @@ def list_development_operations(application_id: str | None = None) -> list[dict[
 
 __all__ = [
     "get_work_plan",
+    "list_planning_applications",
     "change_work_plan",
     "compare_editions",
     "read_edition_source",

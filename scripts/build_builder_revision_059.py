@@ -12,6 +12,8 @@ from typing import Any
 import yaml
 from jsonschema import Draft202012Validator
 
+from adaos.services.builder.ui_studio import PROJECTION_REVISION, STAGED_REVISION, ui_studio_profiles
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEV = ROOT / ".adaos" / "dev" / "sn_6acf0c01"
@@ -23,10 +25,11 @@ SCENARIO_YAML = SCENARIO / "scenario.yaml"
 CURRENT = SCENARIO / "ui_revisions" / "current.txt"
 HANDLER = SKILL / "handlers" / "main.py"
 SKILL_YAML = SKILL / "skill.yaml"
-REVISION = "006"
-VERSION = "0.2.125"
-SKILL_VERSION = "0.2.37"
-MARKER = "builder-ui-studio-explicit-variant-preview-062"
+REVISION = "012"
+VERSION = "0.2.131"
+SKILL_VERSION = "0.2.42"
+MARKER = "builder-ui-studio-preview-guide"
+OPTION_IDS = [option["option_id"] for profile in ui_studio_profiles() for option in profile["options"]]
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -49,6 +52,7 @@ HANDLER_BLOCK = r'''
 
 def _ui_studio_projection(value: Mapping[str, Any]) -> dict[str, Any]:
     experiment = value.get("experiment") if isinstance(value.get("experiment"), Mapping) else {}
+    experiment_id = str(experiment.get("experiment_id") or "")
     options = []
     selected = str(experiment.get("selected_option_id") or "").strip()
     for item in experiment.get("options") or []:
@@ -56,6 +60,10 @@ def _ui_studio_projection(value: Mapping[str, Any]) -> dict[str, Any]:
             continue
         evaluation = item.get("evaluation") if isinstance(item.get("evaluation"), Mapping) else {}
         option_id = str(item.get("option_id") or "").strip()
+        preview_link = (
+            ui_studio.preview_link(experiment_id, f"EXP-{experiment_id.removeprefix('UIX-')}-{option_id.upper()}")
+            if evaluation.get("passed") else None
+        )
         options.append({
             "option_id": option_id,
             "label": item.get("label"),
@@ -64,6 +72,7 @@ def _ui_studio_projection(value: Mapping[str, Any]) -> dict[str, Any]:
             "hard_failures": int(evaluation.get("hard_failures") or 0),
             "primary_ref": item.get("primary_ref"),
             "layout_pattern": item.get("layout_pattern"),
+            "preview_link": preview_link,
             "selected": option_id == selected,
             "status_label": "Выбран" if option_id == selected else "Допущен" if evaluation.get("passed") else "Отклонён",
         })
@@ -80,6 +89,13 @@ def _ui_studio_projection(value: Mapping[str, Any]) -> dict[str, Any]:
         intent_source_label = f"Обычная LLM · {provenance_model or provenance_source or 'model'}"
     else:
         intent_source_label = provenance_source or provenance_kind or None
+    approved = value.get("approved_projection") or {}
+    approved_presentation = {"table": "Таблица", "list": "Список", "cards": "Карточки"}.get(approved.get("presentation"))
+    approved_option = approved.get("option_id", "atlas")
+    approved_layout = next(
+        (option["label"] for option in options if option["option_id"] == approved_option),
+        approved_option,
+    )
     return {
         "ok": True,
         "status": value.get("status") or experiment.get("status") or "not_started",
@@ -95,6 +111,11 @@ def _ui_studio_projection(value: Mapping[str, Any]) -> dict[str, Any]:
         "selected_option_label": selected_option.get("label"),
         "selected_score": selected_option.get("score"),
         "staged_revision": experiment.get("staged_revision"),
+        "approved_projection_revision": approved.get("revision"),
+        "approved_projection_link": (
+            ui_studio.preview_link(approved["experiment_id"], approved["revision"]) if approved else None
+        ),
+        "approved_projection_label": f"{approved_layout} · {approved_presentation}" if approved_presentation else None,
         "context_usage": (
             f"{budget.get('input_bytes', 0)} / {budget.get('limit_bytes', 0)} bytes · "
             f"{budget.get('included_widgets', 0)} of {budget.get('total_widgets', 0)} widgets"
@@ -116,15 +137,15 @@ def get_ui_studio(
     return _ui_studio_projection(ui_studio.state(kind, project_id))
 
 
-@tool("create_ui_studio_benchmark", summary="Compile and evaluate the Small Cities UI benchmark without changing its accepted revision.", side_effects="local_write")
+@tool("create_ui_studio_benchmark", summary="Compile and evaluate the selected project's UI benchmark.", side_effects="local_write")
 def create_ui_studio_benchmark(
     object_type: str = DEFAULT_PROJECT_KIND,
     object_id: str = DEFAULT_PROJECT_ID,
 ) -> dict[str, Any]:
     kind, project_id = _identity(object_type, object_id)
-    if project_id != "small_cities_analytics":
-        raise ValueError("small-cities.v1 is available only for the Small Cities benchmark project")
-    ui_studio.benchmark(kind, project_id, benchmark_id="small-cities.v1")
+    if project_id not in {"small_cities_analytics", "natural_retouch"}:
+        raise ValueError("no UI Studio benchmark is available for this project")
+    ui_studio.benchmark(kind, project_id)
     return _ui_studio_projection(ui_studio.state(kind, project_id))
 
 
@@ -169,6 +190,33 @@ def preview_ui_studio(
         option_id,
         source_webspace_id=_preview_source_webspace_id(webspace_id, _meta),
     )
+
+
+@tool("approve_ui_studio_projection", summary="Record the agreed layout and collection presentation and their exact WebUI.", side_effects="local_write")
+def approve_ui_studio_projection(
+    experiment_id: str,
+    presentation: str,
+    option_id: str | None = None,
+    source_revision: str | None = None,
+) -> dict[str, Any]:
+    return ui_studio.approve_projection(
+        experiment_id, presentation, option_id=option_id, source_revision=source_revision,
+    )
+
+
+@tool("reopen_ui_studio_projection", summary="Materialize an agreed UI Studio projection by its recorded revision.", side_effects="ui_navigation")
+def reopen_ui_studio_projection(
+    revision: str,
+    object_type: str = DEFAULT_PROJECT_KIND,
+    object_id: str = DEFAULT_PROJECT_ID,
+    webspace_id: str | None = None,
+    _meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    kind, project_id = _identity(object_type, object_id)
+    return ui_studio.preview_projection(
+        kind, project_id, revision,
+        source_webspace_id=_preview_source_webspace_id(webspace_id, _meta),
+    )
 '''
 
 
@@ -189,7 +237,7 @@ TOOLS = [
     },
     {
         "name": "create_ui_studio_benchmark",
-        "description": "Compile and evaluate the Small Cities UI benchmark without changing its accepted revision.",
+        "description": "Compile and evaluate the selected project's UI benchmark.",
         "entry": "handlers.main:create_ui_studio_benchmark",
         "side_effects": "local_write",
         "input_schema": {
@@ -250,6 +298,40 @@ TOOLS = [
         },
         "output_schema": {"type": "object"},
     },
+    {
+        "name": "approve_ui_studio_projection",
+        "description": "Record the agreed layout and collection presentation and their exact WebUI.",
+        "entry": "handlers.main:approve_ui_studio_projection",
+        "side_effects": "local_write",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "experiment_id": {"type": "string", "pattern": "^UIX-[A-F0-9]{12}$"},
+                "presentation": {"enum": ["table", "list", "cards"]},
+                "option_id": {"enum": OPTION_IDS},
+                "source_revision": {"type": "string", "pattern": f"^{STAGED_REVISION.pattern}$"},
+            },
+            "required": ["experiment_id", "presentation"],
+        },
+        "output_schema": {"type": "object"},
+    },
+    {
+        "name": "reopen_ui_studio_projection",
+        "description": "Materialize an agreed UI Studio projection by its recorded revision.",
+        "entry": "handlers.main:reopen_ui_studio_projection",
+        "side_effects": "ui_navigation",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "revision": {"type": "string", "pattern": f"^{PROJECTION_REVISION.pattern}$"},
+                "object_type": {"type": "string"},
+                "object_id": {"type": "string"},
+                "webspace_id": {"type": "string"},
+            },
+            "required": ["revision", "object_type", "object_id"],
+        },
+        "output_schema": {"type": "object"},
+    },
 ]
 
 
@@ -281,6 +363,8 @@ def _patch_handler() -> None:
         "propose_ui_studio",
         "select_ui_studio_option",
         "preview_ui_studio",
+        "approve_ui_studio_projection",
+        "reopen_ui_studio_projection",
     ]
     for name in reversed(exports):
         token = f'    "{name}",'
@@ -293,10 +377,12 @@ def _patch_handler() -> None:
 def _patch_skill_manifest() -> None:
     manifest = yaml.safe_load(SKILL_YAML.read_text(encoding="utf-8-sig")) or {}
     tools = manifest.setdefault("tools", [])
-    existing = {str(item.get("name") or "") for item in tools if isinstance(item, dict)}
+    existing = {str(item.get("name") or ""): item for item in tools if isinstance(item, dict)}
     for tool in TOOLS:
         if tool["name"] not in existing:
             tools.append(copy.deepcopy(tool))
+        elif tool["name"] in {"create_ui_studio_benchmark", "approve_ui_studio_projection", "reopen_ui_studio_projection"}:
+            existing[tool["name"]].update(copy.deepcopy(tool))
     manifest["version"] = SKILL_VERSION
     assessment = (
         manifest.setdefault("runtime", {})
@@ -334,11 +420,10 @@ def _studio_widgets() -> list[dict[str, Any]]:
             "inputs": {
                 "content": (
                     "## LLM UI Studio · экспериментальный режим\n\n"
-                    "Обычная LLM формирует только компактный **intent**: роли представлений, "
-                    "отношения и приоритеты. Core собирает несколько декларативных вариантов, "
-                    "проверяет контракты данных, адаптивность и непрерывность выбора. HTML, CSS "
-                    "и Angular-код модель не генерирует. Кандидаты остаются EXP-ревизиями до "
-                    "отдельного решения о принятии."
+                    "LLM предлагает роли и связи, Core собирает варианты и проверяет их контракты.\n\n"
+                    "**Сравнить в Preview** открывает пробный экран. Кнопка **Варианты** в шапке "
+                    "открывает гид по компоновке и виду коллекции. Для гида создайте новый эксперимент. "
+                    "**Открыть согласованный вид** показывает зафиксированную ревизию."
                 )
             },
         },
@@ -362,11 +447,14 @@ def _studio_widgets() -> list[dict[str, Any]]:
                     {"key": "selected_score", "label": "Оценка / 100"},
                     {"key": "context_usage", "label": "LLM context"},
                     {"key": "staged_revision", "label": "Preview EXP"},
+                    {"key": "approved_projection_label", "label": "Согласованный вид"},
+                    {"key": "approved_projection_revision", "label": "Ревизия согласования"},
                 ],
                 "stateBindings": {
                     "uiStudioExperimentId": "experiment_id",
                     "uiStudioSelectedOptionId": "selected_option_id",
                     "uiStudioCanPreview": "can_preview",
+                    "uiStudioApprovedLink": "approved_projection_link",
                 },
                 "emptyText": "Эксперимент ещё не создан.",
             },
@@ -382,7 +470,13 @@ def _studio_widgets() -> list[dict[str, Any]]:
                     {
                         "id": "benchmark",
                         "label": "Создать новый эталонный эксперимент",
-                        "visibleIf": "$state.selectedProjectId === 'small_cities_analytics'",
+                        "visibleIf": "$state.selectedProjectId === 'small_cities_analytics' || $state.selectedProjectId === 'natural_retouch'",
+                    },
+                    {
+                        "id": "reopen-projection",
+                        "label": "Открыть согласованный вид ↗",
+                        "visibleIf": "$state.uiStudioApprovedLink",
+                        "icon": "open-outline",
                     },
                 ],
             },
@@ -398,6 +492,16 @@ def _studio_widgets() -> list[dict[str, Any]]:
                         "_meta": {"current_scenario": "builder"},
                     },
                     "invalidates": ["builder.ui-studio"],
+                },
+                {
+                    "id": "reopen-projection",
+                    "on": "click:reopen-projection",
+                    "type": "openUrl",
+                    "params": {
+                        "url": "$state.uiStudioApprovedLink",
+                        "preferCurrentOrigin": True,
+                        "withAuth": False,
+                    },
                 },
             ],
         },
@@ -427,8 +531,8 @@ def _studio_widgets() -> list[dict[str, Any]]:
                     },
                     {
                         "id": "preview-option",
-                        "label": "Preview ↗",
-                        "tooltip": "Открыть выбранный Preview в новой вкладке",
+                        "label": "Сравнить в Preview ↗",
+                        "tooltip": "Открыть пробный экран выбранного варианта в новой вкладке",
                         "icon": "open-outline",
                         "whenKey": "selected",
                         "whenEquals": True,
@@ -451,27 +555,12 @@ def _studio_widgets() -> list[dict[str, Any]]:
                 {
                     "id": "preview-option",
                     "on": "click:preview-option",
-                    "type": "callSkill",
-                    "target": "builder_sdk_control_skill.preview_ui_studio",
+                    "type": "openUrl",
                     "params": {
-                        "experiment_id": "$state.uiStudioExperimentId",
-                        "option_id": "$event.option_id",
-                        "_meta": {"current_scenario": "builder"},
+                        "url": "$event.preview_link",
+                        "preferCurrentOrigin": True,
+                        "withAuth": False,
                     },
-                    "resultStateKey": "uiStudioPreviewResult",
-                    "pendingStateKey": "uiStudioPreviewPending",
-                    "errorStateKey": "uiStudioPreviewError",
-                    "invalidates": ["builder.ui-studio", "builder.project.preview"],
-                    "followups": [
-                        {
-                            "type": "openWorkspace",
-                            "params": {
-                                "webspace_id": "$state.uiStudioPreviewResult.preview.preview_webspace_id",
-                                "expected_scenario_id": "$state.uiStudioPreviewResult.preview.target.scenario_id",
-                                "newWindow": True,
-                            },
-                        }
-                    ],
                 },
             ],
         },
@@ -492,7 +581,7 @@ def _studio_widgets() -> list[dict[str, Any]]:
                         "type": "longText",
                         "label": "Цель интерфейса",
                         "required": True,
-                        "defaultValue": "Собери профессиональный аналитический интерфейс: карта и реестр видны одновременно, выбор города не теряется, детали раскрываются постепенно.",
+                        "placeholder": "Опишите задачу пользователя и что ему нужно видеть одновременно.",
                     },
                     {
                         "id": "model",
@@ -559,9 +648,7 @@ def _patch_webui(before: dict[str, Any]) -> dict[str, Any]:
             "uiStudioExperimentId": "",
             "uiStudioSelectedOptionId": "",
             "uiStudioCanPreview": False,
-            "uiStudioPreviewResult": {},
-            "uiStudioPreviewPending": False,
-            "uiStudioPreviewError": {},
+            "uiStudioApprovedLink": "",
         }
     )
     builder_meta = page.setdefault("meta", {}).setdefault("builder", {})
@@ -571,8 +658,8 @@ def _patch_webui(before: dict[str, Any]) -> dict[str, Any]:
             "previous_revision": str(builder_meta.get("ui_revision") or "002"),
             "ui_studio": {
                 "status": "experimental",
-                "profile_ref": "geo_explorer.v1",
-                "benchmark": "small-cities.v1",
+                "profile_refs": [profile["profile_ref"] for profile in ui_studio_profiles()],
+                "benchmarks": ["small-cities.v1", "retouch-review.v1"],
                 "model_boundary": "typed_intent_only",
             },
         }
@@ -619,7 +706,7 @@ def build() -> None:
         raise RuntimeError("Builder DEV package is incomplete: " + ", ".join(missing))
     before = _read(WEBUI)
     prior_revision = CURRENT.read_text(encoding="utf-8-sig").strip()
-    if prior_revision not in {"002", "003", "004", "005", REVISION}:
+    if prior_revision not in {"002", "003", "004", "005", "006", "007", "008", "009", "010", "011", REVISION}:
         raise RuntimeError(f"Unexpected active Builder revision: {prior_revision}")
     _patch_handler()
     _patch_skill_manifest()
@@ -646,14 +733,14 @@ def build() -> None:
         "created_at": now,
         "scenario_id": "builder",
         "request": {
-            "text": "Add an experimental LLM UI Studio surface with typed intent, variants, evaluation and exact Preview."
+            "text": "Use the same Preview guide for the Small Cities dashboard and Retouch workbench."
         },
         "patch": {
             "id": MARKER,
             "target": "builder.workbench",
             "operation": "add_typed_llm_ui_studio",
-            "profile_ref": "geo_explorer.v1",
-            "benchmark": "small-cities.v1",
+            "profile_refs": [profile["profile_ref"] for profile in ui_studio_profiles()],
+            "benchmarks": ["small-cities.v1", "retouch-review.v1"],
             "status": "applied",
         },
         "before_webui": before,

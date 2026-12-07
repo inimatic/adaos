@@ -2,10 +2,70 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from shutil import copytree
 from uuid import uuid4
 
 import pytest
 import yaml
+
+
+@pytest.mark.parametrize("kind", ["skill", "scenario"])
+def test_authoring_reads_the_bound_package_and_distinguishes_invalid_source(tmp_path, monkeypatch, kind):
+    from adaos.services.nlu import teacher_read_model as teacher
+
+    fixture = Path(__file__).parents[1] / "src/adaos/skills_templates/conversational_workflow"
+    name = "conversational_release_skill"
+    root = tmp_path / "owners"
+    component = copytree(fixture, root / name)
+    if kind == "scenario":
+        (component / "skill.yaml").rename(component / "scenario.yaml")
+        scenario_path = component / "scenario.yaml"
+        scenario = yaml.safe_load(scenario_path.read_text(encoding="utf-8"))
+        scenario["id"] = scenario.pop("name")
+        scenario_path.write_text(yaml.safe_dump(scenario), encoding="utf-8")
+        manifest_path = component / "conversational/manifest.yaml"
+        manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        manifest["package_kind"] = kind
+        manifest["owner_ref"]["kind"] = kind
+        manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    # Two configured roots may resolve to the same effective owner.
+    monkeypatch.setattr(teacher, "_skill_roots", lambda ctx: [root, root] if kind == "skill" else [])
+    monkeypatch.setattr(teacher, "_scenario_roots", lambda ctx: [root, root] if kind == "scenario" else [])
+    describe = teacher.describe_skill_nlu if kind == "skill" else teacher.describe_scenario_nlu
+    examples_path = component / "conversational/examples.yaml"
+    examples = yaml.safe_load(examples_path.read_text(encoding="utf-8"))
+    base = examples["examples"][0]
+    examples["examples"].extend([
+        {**base, "id": "candidate.trace", "text": "individual runtime correction", "source": "trace"},
+        {**base, "id": "candidate.private", "text": "private name", "provenance": {"scope": "user"}},
+        {**base, "id": "candidate.reviewed", "text": "Send the release for review", "source": "teacher_promoted"},
+    ])
+    examples_path.write_text(yaml.safe_dump(examples), encoding="utf-8")
+
+    descriptor = describe(name)
+    commands = descriptor["conversational_package"]
+    assert commands["status"] == "valid"
+    assert commands["commands"]["submit_release"]["workflow"]["command_id"] == "submit"
+    assert commands["commands"]["submit_release"]["action_policy"]["risk_class"] == "isolated_write"
+    listing = teacher.list_nlu_templates(owner_type=kind, owner_id=name, include_system_actions=False)
+    rows = listing["templates"]
+    assert sorted(row["kind"] for row in rows) == ["command_descriptor", "example", "example", "regex_matcher"]
+    assert {row["payload"]["package_digest"] for row in rows} == {commands["source_digest"]}
+    assert {row["mutation"] for row in rows} == {"none"}
+    assert {row["payload"]["text"]: row["payload"]["vocabulary_source"] for row in rows if row["kind"] == "example"} == {
+        "Submit this release for review": "authored",
+        "Send the release for review": "teacher_promoted",
+    }
+    targets = teacher.list_training_targets(include_system_actions=False)
+    assert len(targets["targets"]) == 1
+    assert targets["targets"][0]["intents"] == ["submit_release"]
+
+    examples_path.write_text("invalid: true", encoding="utf-8")
+    invalid = teacher.list_nlu_templates(owner_type=kind, owner_id=name, include_system_actions=False)
+    assert invalid["templates"] == []
+    assert invalid["conversational_packages"][0]["status"] == "invalid"
+    assert invalid["conversational_packages"][0]["diagnostic_codes"]
+    assert describe(name)["fingerprint"] != descriptor["fingerprint"]
 
 
 def test_voice_affordance_matches_node_scoped_modal_inventory() -> None:

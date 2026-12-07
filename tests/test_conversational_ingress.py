@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from shutil import copytree
+
+import yaml
 
 from adaos.sdk.builder import conversation
 from adaos.services.conversational_compiler import resolve_message
@@ -51,6 +54,33 @@ def test_web_telegram_voice_and_text_share_one_package_bound_proposal() -> None:
         "voice",
         "text",
     }
+
+
+def test_informational_acts_keep_their_kind_and_turn_context_without_invoking_an_affordance(tmp_path):
+    root = copytree(EXAMPLE, tmp_path / "example")
+    path = root / "conversational/input.yaml"
+    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    kinds = ("question", "feedback", "unrelated")
+    for kind in kinds:
+        source["intents"].append({
+            "id": f"test.{kind}", "kind": kind, "description": kind,
+            "affordance_id": "submit_release" if kind == "question" else None,
+            "workflow": None, "skill_invocation": None, "example_ids": [], "slots": [],
+        })
+    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    focus = workflow_ref("command_context", "project:test-project")
+    route = workflow_ref("reply_route", "dialog:test")
+    for kind in kinds:
+        result = conversation.emit_intent_proposal(
+            root, manifest_name="skill.yaml", intent_id=f"test.{kind}", source_text="How does release work?",
+            source_message_id=f"turn:{kind}", conversation_id="dialog:test", locale="en",
+            channel="telegram", context_ref=focus, reply_route_ref=route,
+        )
+        act, = result["semantic_acts"]
+        assert act["kind"] == kind and act["command"] is None and act["skill_invocation"] is None
+        assert result["input_context"]["channel"] == "telegram"
+        assert result["input_context"]["context_ref"] == focus
+        assert result["input_context"]["reply_route_ref"] == route
 
 
 def test_semantic_output_is_localized_before_channel_materialization() -> None:

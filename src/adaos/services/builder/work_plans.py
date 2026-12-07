@@ -19,7 +19,7 @@ from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.builder import release_basis
 from adaos.services.builder.work_plan_events import notify_work_plan_changed
-from adaos.services.builder.repair import BuilderRepairService
+from adaos.services.builder.repair import BuilderRepairService, automation_work_status
 from adaos.services.development_tickets import MAX_BUILDER_PACKAGE_TARGET_FILES, TERMINAL_TICKET_STATES, DevelopmentTicketService
 from adaos.services.runtime_lifecycle import admit_runtime_work
 
@@ -82,6 +82,18 @@ class BuilderWorkPlans:
         self.tickets = DevelopmentTicketService(self.state_dir)
         self.repairs = BuilderRepairService(self.state_dir)
         self.public_pointer = public_pointer
+
+    def list_applications(self, *, offset: int = 0, limit: int = 100) -> dict:
+        """List the publisher's plan targets using only Application definitions."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ValueError("Invalid work plan page")
+        owned = [app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref]
+        owned.sort(key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        rows = [{"application": {"application_id": app.application_id, "legacy_project_id": app.legacy_project_id,
+                                 "display": {"title": app.display.get("title") or app.application_id}}}
+                for app in owned[offset:offset + limit]]
+        return {"applications": rows, "page": {"offset": offset, "limit": limit, "returned": len(rows),
+                                               "has_more": offset + len(rows) < len(owned)}}
 
     def _scope(self, application_id: str, track: str):
         if track not in TRACKS:
@@ -288,10 +300,23 @@ class BuilderWorkPlans:
                 # The repair registry committed before the board write. The
                 # same return command can finish restoring the original draft.
                 return True
-            if not items or any(item["work_status"] not in {"completed", "superseded"} and
-                                not _worker_finished_with_failure(item) for item in items):
+            if not items:
                 return True
+            for item in items:
+                if item["work_status"] in {"completed", "superseded"}:
+                    continue
+                if not _worker_finished_with_failure(item):
+                    return True
+                worker = self._package_worker(package, item)
+                if worker and (worker.get("permission_ticket_id") or
+                               worker.get("model_free_recheck") and automation_work_status(worker) != "failed"):
+                    return True
         return False
+
+    def _package_worker(self, package, item):
+        from .automation import observe_planned_task
+        return observe_planned_task(self.state_dir, package["target"], package["package_id"],
+                                    item["context"].get("automation") or {})
 
     def _return_to_draft(self, iteration, draft, actor):
         if iteration["state"] != "queued":
@@ -568,7 +593,7 @@ class BuilderWorkPlans:
         return review
 
     def request_trial_changes(self, application_id, track, *, iteration_id, notice_id, candidate_id,
-                              package_digest, expected_revision, actor, automation):
+                              package_digest, expected_revision, actor):
         """Bind the owner's verdict to the immutable iteration they inspected on the board."""
         from adaos.services.component_updates import ComponentUpdateService
         _, path = self._scope(application_id, track)
@@ -583,8 +608,7 @@ class BuilderWorkPlans:
                 if receipt:
                     if receipt["subject"] != subject or receipt["actor"] != actor:
                         raise ValueError("The iteration already records a different Trial decision")
-                    if receipt["status"] in {"recorded", "needs_review"}:
-                        return receipt
+                    return receipt
                 else:
                     if iteration["state"] != "queued" or state["revision"] != expected_revision:
                         raise PlanRevisionConflict("The plan changed. Review the current iteration")
@@ -610,7 +634,8 @@ class BuilderWorkPlans:
                     }
                     state["revision"] += 1
                     atomic_write_json(path, state)
-            return self._finish_trial_rework(path, iteration, automation)
+        notify_work_plan_changed(self.state_dir)
+        return iteration["trial_rework"]
 
     def _finish_trial_rework(self, path, iteration, automation):
         receipt = iteration["trial_rework"]
@@ -632,13 +657,30 @@ class BuilderWorkPlans:
                 iteration_id=iteration["iteration_id"], successor_package_id=package["package_id"],
                 reason=iteration["goal"] + "\n" + "\n".join(card["ticket_id"] + " · " + card["outcome"] for card in package["cards"]),
             )
-            result = {"status": "recorded", "recorded_at": _now()}
+        except OSError as exc:
+            # The worker may have committed the exact decision before losing the response.
+            # Retain its identity across retries and expose the delay to subscribed boards.
+            result = {"status": "requested", "retry_reason": "trial_handoff_retry", "error_type": type(exc).__name__}
         except TrialDecisionConflict as exc:
             result = {"status": "needs_review", "reason": str(exc), "updated_at": _now()}
+        else:
+            result = {"status": "recorded", "recorded_at": _now()}
+            if path.stem == "development":
+                try:
+                    successor = release_basis.reviewed_trial_successor(self.state_dir, iteration["basis"]["ref"], subject)
+                except (OSError, ValueError):
+                    # Preserve the committed verdict. Dispatch will compare the original approved basis.
+                    successor = None
+                if successor:
+                    result["successor_basis"] = successor
         with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
             current = self._read(path)
             row = next(item for item in current["iterations"] if item["iteration_id"] == iteration["iteration_id"])
             receipt = row["trial_rework"]
+            if all(receipt.get(key) == value for key, value in result.items()):
+                return receipt
+            receipt.pop("retry_reason", None)
+            receipt.pop("error_type", None)
             receipt.update(result)
             current["revision"] += 1
             atomic_write_json(path, current)
@@ -681,7 +723,9 @@ class BuilderWorkPlans:
                     return self._dispatch_status(path, pid, "waiting", reason="review_current_trial",
                                                  change_id=head["change_set_id"], review=review)
                 return self._dispatch_status(path, pid, "waiting", reason="current_builder_change", change_id=head["change_set_id"])
-        if (self._basis(app, track) != iteration["basis"] or any(
+        rework = iteration.get("trial_rework") or {}
+        approved_basis = rework.get("successor_basis") if rework.get("status") == "recorded" else None
+        if (self._basis(app, track) != (approved_basis or iteration["basis"]) or any(
             _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]
         )):
             return self._dispatch_status(path, pid, "input_required", reason="review_changed_iteration_inputs",
@@ -791,17 +835,32 @@ class BuilderWorkPlans:
                     item = items.get(package["package_id"])
                     partially_enqueued |= bool(package["package_id"])
                     dispatch = package.get("dispatch") or {}
+                    receipt = iteration.get("trial_rework") or {}
+                    if (dispatch.get("reason") == "review_current_trial" and receipt.get("package_id") == package["package_id"]
+                            and receipt.get("status") in {"requested", "recorded"}):
+                        # The observed predecessor still exists while the worker is finishing the handoff.
+                        # Surface the saved verdict instead of prompting for it again.
+                        package["dispatch"] = {"status": "waiting", "reason": receipt.get("retry_reason") or
+                                               ("trial_handoff_pending" if receipt["status"] == "requested" else "trial_handoff_complete"),
+                                               "updated_at": receipt.get("recorded_at") or receipt["requested_at"]}
                     can_return &= (not item or item["work_status"] == "planned") and (
                         dispatch.get("status") in {None, "waiting"} or
                         dispatch.get("status") == "input_required" and dispatch.get("reason") == "review_changed_iteration_inputs"
                     )
                     observation = {key: item[key] for key in ("work_item_id", "work_status", "updated_at", "acceptance")} if item else None
+                    if observation and observation["work_status"] in {"claimed", "in_progress", "validating", "failed"}:
+                        worker = self._package_worker(package, item)
+                        if worker:
+                            observation["worker"] = worker
+                            observation["work_status"] = automation_work_status(worker) or observation["work_status"]
+                            observation["updated_at"] = worker.get("updated_at") or observation["updated_at"]
                     package["work_items"] = [observation] if observation else []
                     lane = "planned"
-                    if item:
+                    if observation:
                         lane = {"planned": "queued", "claimed": "queued", "in_progress": "in_progress", "validating": "in_verification",
-                                "published": "in_verification", "completed": "in_verification"}.get(item["work_status"], "in_progress")
-                    can_replan = item and _worker_finished_with_failure(item) and not self._active(iteration)
+                                "published": "in_verification", "completed": "in_verification"}.get(observation["work_status"], "in_progress")
+                    can_replan = (item and observation["work_status"] == "failed" and _worker_finished_with_failure(item)
+                                  and not self._active(iteration))
                     if can_replan:
                         lane = "backlog"
                     for card in package["cards"]:

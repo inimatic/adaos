@@ -340,6 +340,13 @@ def _contains_private_provenance(value: Mapping[str, Any]) -> bool:
     return False
 
 
+def is_catalog_vocabulary(item: Mapping[str, Any]) -> bool:
+    """Return whether a package example or matcher can appear in the shared command catalog."""
+    return item.get("source") in {"authored", "teacher_promoted"} and not _contains_private_provenance(
+        item.get("provenance") or {}
+    )
+
+
 def _transition_by_id(compiled: CompiledWorkflowDefinition) -> dict[str, Any]:
     return {transition.transition_id: transition for transition in compiled.transitions}
 
@@ -2278,6 +2285,7 @@ __all__ = [
     "REPAIR_SCHEMA",
     "STORY_SCHEMA",
     "VALIDATION_REPORT_SCHEMA",
+    "is_catalog_vocabulary",
     "run_conversation_story",
     "validate_conversational_package",
 ]

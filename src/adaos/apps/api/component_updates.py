@@ -259,14 +259,12 @@ class TrialReworkRequest(BaseModel):
 def request_trial_changes(notice_id: str, body: TrialReworkRequest, request: Request,
                           service: ComponentUpdateService = Depends(_get_service)):
     from adaos.services.agent_context import get_ctx
-    from adaos.services.builder.automation import BuilderAutomationService
     from adaos.services.builder.work_plans import BuilderWorkPlans
     actor = _review_owner(request)
     from adaos.services.personalization_runtime import current_subnet_id
     plans = BuilderWorkPlans(service.root.parent, "subnet:" + current_subnet_id(get_ctx()))
     try:
-        receipt = plans.request_trial_changes(**body.model_dump(), notice_id=notice_id, actor=actor,
-                                              automation=BuilderAutomationService.from_context())
+        receipt = plans.request_trial_changes(**body.model_dump(), notice_id=notice_id, actor=actor)
     except (ValueError, KeyError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "receipt": receipt}
@@ -277,6 +275,20 @@ class ComponentTrialAcceptRequest(BaseModel):
     candidate_digest: str = Field(min_length=1)
     webspace_id: str = Field(min_length=1)
     confirmed: bool = False
+    publish_and_apply: bool = False
+
+
+@router.post("/{notice_id}/accept-review", dependencies=[Depends(notification_user)])
+def accept_trial_review(notice_id: str, body: ComponentTrialAcceptRequest, request: Request,
+                        service: ComponentUpdateService = Depends(_get_service)) -> dict[str, Any]:
+    actor = _review_owner(request)
+    if not body.confirmed:
+        raise HTTPException(409, "Trial review requires confirmation")
+    try:
+        return service.accept_review(notice_id, candidate_id=body.candidate_id,
+            candidate_digest=body.candidate_digest, webspace_id=body.webspace_id, actor=actor)
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/{notice_id}/accept-trial")
@@ -286,6 +298,8 @@ def accept_component_trial(notice_id: str, body: ComponentTrialAcceptRequest,
 
     if not body.confirmed:
         raise HTTPException(status_code=409, detail="Workspace acceptance requires confirmation")
+    if not body.publish_and_apply and service.has_owner_review(notice_id, body.candidate_id):
+        raise HTTPException(409, "Open Latest changes and accept the review result. Publish the release separately in Applications.")
     try:
         result = service.accept_local_trial(notice_id, candidate_id=body.candidate_id,
             candidate_digest=body.candidate_digest, webspace_id=body.webspace_id,

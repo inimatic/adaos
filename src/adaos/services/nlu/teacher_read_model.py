@@ -746,6 +746,10 @@ def _nlu_descriptor_from_manifest(payload: Mapping[str, Any], *, owner_type: str
             "publishes": list(events.get("publish") or []) if isinstance(events.get("publish"), list) else [],
             "llm_policy": dict(payload.get("llm_policy") or {}) if isinstance(payload.get("llm_policy"), Mapping) else {},
         }
+    package_info, _ = _package_authoring_inventory(payload, path, descriptor["owner"])
+    if package_info is not None:
+        descriptor["conversational_package"] = package_info
+        descriptor["fingerprint"] = _hash_payload({"legacy": descriptor["fingerprint"], "package": package_info})
     return descriptor
 
 
@@ -788,6 +792,85 @@ def _template_row(
     base["fingerprint"] = _hash_payload(base)
     base["id"] = _template_id(base)
     return base
+
+
+def _package_authoring_inventory(
+    payload: Mapping[str, Any],
+    path: Path | None,
+    owner: Mapping[str, str],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Describe authored vocabulary for inspection. Runtime overlays and dispatch stay with their owners."""
+    if path is None or "conversational" not in payload:
+        return None, []
+    from adaos.services.conversational_artifacts import is_catalog_vocabulary, validate_conversational_package
+
+    validation = validate_conversational_package(path.parent, manifest_name=path.name, run_stories=False)
+    package = validation.package
+    if package is None:
+        codes = sorted({d["code"] for d in validation.report["diagnostics"] if d["severity"] == "error"})
+        return {"status": "invalid", "diagnostic_codes": codes}, []
+    ref = package.manifest["owner_ref"]
+    if (ref["kind"], ref["id"]) != (owner["type"], owner["id"]):
+        return {"status": "invalid", "diagnostic_codes": ["owner_mismatch"]}, []
+
+    affordances = {row["id"]: row for row in package.affordances_source["affordances"]}
+    commands = {}
+    for intent in package.input_source["intents"]:
+        invokable = intent["kind"] in {"workflow_command", "skill_invocation", "query"}
+        affordance = affordances.get(intent.get("affordance_id"), {}) if invokable else {}
+        commands[intent["id"]] = {
+            "kind": intent["kind"],
+            "description": intent["description"],
+            "slots": intent["slots"],
+            "workflow": (intent.get("workflow") or affordance.get("workflow")) if invokable else None,
+            "skill_invocation": (intent.get("skill_invocation") or affordance.get("skill_invocation")) if invokable else None,
+            "action_policy": affordance.get("action_policy"),
+            "required_capabilities": affordance.get("required_capabilities", []),
+        }
+    info = {
+        "status": "valid",
+        "id": package.manifest["package_id"],
+        "version": package.manifest["version"],
+        "source_digest": package.package_digest,
+        "workflow_digest": package.workflow_artifact.definition_digest if package.workflow_artifact else None,
+        "commands": commands,
+    }
+    rows = [
+        _template_row(
+            owner=owner, intent=intent_id, kind="command_descriptor",
+            path=package.package_dir / package.manifest["files"]["input"],
+            payload={"source": "conversational_package", "package_digest": package.package_digest,
+                     "workflow_digest": info["workflow_digest"], **command},
+            mutation="none",
+        )
+        for intent_id, command in commands.items()
+    ]
+    for source_name, items, fields in (
+        ("examples", package.examples_source["examples"], ("text", "entities")),
+        ("matchers", package.matchers_source.get("matchers", []), ("pattern", "flags", "slots")),
+    ):
+        for item in items:
+            if not is_catalog_vocabulary(item):
+                continue
+            kind = "example" if source_name == "examples" else item["kind"] + "_matcher"
+            rows.append(
+                _template_row(
+                    owner=owner,
+                    intent=item["intent_id"],
+                    kind=kind,
+                    path=package.package_dir / package.manifest["files"][source_name],
+                    payload={
+                        "source": "conversational_package",
+                        "vocabulary_source": item["source"],
+                        "id": item["id"],
+                        "locale": item["locale"],
+                        "package_digest": package.package_digest,
+                        **{key: item[key] for key in fields},
+                    },
+                    mutation="none",
+                )
+            )
+    return info, rows
 
 
 def _iter_artifact_nlu_templates(
@@ -870,6 +953,27 @@ def describe_scenario_nlu(scenario_id: str, *, ctx: AgentContext | None = None) 
     return _nlu_descriptor_from_manifest(payload, owner_type="scenario", owner_id=token, path=path)
 
 
+def _owner_manifests(ctx: AgentContext, owner_type: str | None = None, owner_id: str | None = None):
+    for kind, roots, read_manifest in (
+        ("skill", _skill_roots(ctx), _read_skill_manifest),
+        ("scenario", _scenario_roots(ctx), _read_scenario_manifest),
+    ):
+        if owner_type and kind != owner_type:
+            continue
+        seen = set()
+        for root in roots:
+            if not root.exists():
+                continue
+            for child in sorted(root.iterdir()):
+                name = child.name
+                if (owner_id and name != owner_id) or name in seen or name.startswith(".") or not child.is_dir():
+                    continue
+                seen.add(name)
+                payload, path = read_manifest(name, ctx=ctx)
+                if payload is not None:
+                    yield kind, name, payload, path
+
+
 def list_nlu_templates(
     *,
     webspace_id: str | None = None,
@@ -883,28 +987,14 @@ def list_nlu_templates(
     owner_type_token = str(owner_type or "").strip() or None
     owner_id_token = str(owner_id or "").strip() or None
     rows: list[dict[str, Any]] = []
-    for root in _skill_roots(ctx):
-        if not root.exists():
-            continue
-        for skill_dir in sorted(child for child in root.iterdir() if child.is_dir() and not child.name.startswith(".")):
-            payload, path = _read_skill_manifest(skill_dir.name, ctx=ctx)
-            if payload is None:
-                continue
-            owner = {"type": "skill", "id": skill_dir.name}
-            if not _target_matches(owner, owner_type=owner_type_token, owner_id=owner_id_token):
-                continue
-            rows.extend(_iter_artifact_nlu_templates(owner_type="skill", owner_id=skill_dir.name, payload=payload, path=path))
-    for root in _scenario_roots(ctx):
-        if not root.exists():
-            continue
-        for scenario_dir in sorted(child for child in root.iterdir() if child.is_dir() and not child.name.startswith(".")):
-            payload, path = _read_scenario_manifest(scenario_dir.name, ctx=ctx)
-            if payload is None:
-                continue
-            owner = {"type": "scenario", "id": scenario_dir.name}
-            if not _target_matches(owner, owner_type=owner_type_token, owner_id=owner_id_token):
-                continue
-            rows.extend(_iter_artifact_nlu_templates(owner_type="scenario", owner_id=scenario_dir.name, payload=payload, path=path))
+    package_sources = []
+    for kind, name, payload, path in _owner_manifests(ctx, owner_type_token, owner_id_token):
+        rows.extend(_iter_artifact_nlu_templates(owner_type=kind, owner_id=name, payload=payload, path=path))
+        owner = {"type": kind, "id": name}
+        package, templates = _package_authoring_inventory(payload, path, owner)
+        if package is not None:
+            package_sources.append({"owner": owner, **{key: value for key, value in package.items() if key != "commands"}})
+            rows.extend(templates)
     if include_system_actions:
         for intent, spec in sorted(system_action_nlu_intents().items()):
             owner = {"type": "system_action", "id": str(spec.get("action_id") or intent)}
@@ -942,6 +1032,7 @@ def list_nlu_templates(
         "ok": True,
         "webspace_id": _webspace_id(webspace_id),
         "templates": rows,
+        "conversational_packages": package_sources,
         "summary": {
             "count": len(rows),
             "by_kind": {
@@ -1018,39 +1109,22 @@ def list_training_targets(*, webspace_id: str | None = None, include_system_acti
 
     ctx = get_ctx()
     targets: list[dict[str, Any]] = []
-    for root in _skill_roots(ctx):
-        if not root.exists():
-            continue
-        for skill_dir in sorted(child for child in root.iterdir() if child.is_dir() and not child.name.startswith(".")):
-            descriptor = describe_skill_nlu(skill_dir.name, ctx=ctx)
-            if descriptor.get("ok"):
-                targets.append(
-                    {
-                        "type": "skill",
-                        "id": skill_dir.name,
-                        "path": descriptor.get("path"),
-                        "fingerprint": descriptor.get("fingerprint"),
-                        "intents": sorted((descriptor.get("nlu") or {}).get("intents") or {}),
-                        "regex_rules_count": (descriptor.get("nlu") or {}).get("regex_rules_count", 0),
-                        "llm_policy": (descriptor.get("skill_surface") or {}).get("llm_policy") or {},
-                    }
-                )
-    for root in _scenario_roots(ctx):
-        if not root.exists():
-            continue
-        for scenario_dir in sorted(child for child in root.iterdir() if child.is_dir() and not child.name.startswith(".")):
-            descriptor = describe_scenario_nlu(scenario_dir.name, ctx=ctx)
-            if descriptor.get("ok"):
-                targets.append(
-                    {
-                        "type": "scenario",
-                        "id": scenario_dir.name,
-                        "path": descriptor.get("path"),
-                        "fingerprint": descriptor.get("fingerprint"),
-                        "intents": sorted((descriptor.get("nlu") or {}).get("intents") or {}),
-                        "regex_rules_count": (descriptor.get("nlu") or {}).get("regex_rules_count", 0),
-                    }
-                )
+    for kind, name, payload, path in _owner_manifests(ctx):
+        descriptor = _nlu_descriptor_from_manifest(payload, owner_type=kind, owner_id=name, path=path)
+        package = descriptor.get("conversational_package", {})
+        target = {
+            "type": kind,
+            "id": name,
+            "path": descriptor["path"],
+            "fingerprint": descriptor["fingerprint"],
+            "intents": sorted(set(descriptor["nlu"]["intents"]) | set(package.get("commands", {}))),
+            "regex_rules_count": descriptor["nlu"]["regex_rules_count"],
+        }
+        if kind == "skill":
+            target["llm_policy"] = descriptor["skill_surface"]["llm_policy"]
+        if package:
+            target["conversational_package"] = {key: value for key, value in package.items() if key != "commands"}
+        targets.append(target)
     if include_system_actions:
         for intent, spec in sorted(system_action_nlu_intents().items()):
             actions = [dict(item) for item in iter_mappings(spec.get("actions"))]

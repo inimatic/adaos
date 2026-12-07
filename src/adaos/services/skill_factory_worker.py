@@ -31,6 +31,7 @@ import yaml
 from adaos.domain.development_validation import (
     derive_validation_budget,
     normalize_validation_budget,
+    preserved_test_wall_limit,
 )
 from adaos.domain.development_escalations import parse_development_escalations
 from adaos.domain.development_feedback import (
@@ -5588,6 +5589,32 @@ def retained_test_timeout_seconds(run_root: Path) -> int | None:
                and check.get("kind") == "pytest.packaged" and check.get("status") == "timeout")
 
 
+def failed_revalidation_suites(run_root: Path) -> dict[str, int]:
+    """Return failed suites and the allowance actually used by their model-free check."""
+    try:
+        report = json.loads((run_root / "output" / "test_report.json").read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(report, Mapping) or report.get("ok") is not False:
+        return {}
+    suites = {}
+    for check in report.get("checks") or []:
+        if not isinstance(check, Mapping) or check.get("ok") is not False:
+            continue
+        path, budget = check.get("path"), check.get("validation_budget")
+        if (check.get("kind") != "pytest.packaged" or not isinstance(path, str)
+                or not re.fullmatch(r"[a-zA-Z0-9_./-]{1,200}", path)
+                or ".." in path.split("/") or path.startswith("/")
+                or not isinstance(budget, Mapping) or budget.get("source") != "builder.operator_revalidation"
+                or type(check.get("timeout_seconds")) is not int or check["timeout_seconds"] <= 0
+                or check["timeout_seconds"] != budget.get("packaged_pytest_wall_seconds")):
+            return {}
+        suites[path] = check["timeout_seconds"]
+    errors = report.get("errors") or []
+    failed_paths = {error.partition(": packaged pytest failed:")[0] for error in errors if isinstance(error, str)}
+    return suites if len(errors) == len(suites) and failed_paths == suites.keys() else {}
+
+
 def retained_validation_expiry(run_root: Path, task: Mapping[str, Any]) -> str | None:
     """Identify a stopped executor that kept a complete test-timeout report."""
     timestamp = str(task.get("expired_at") or "").strip()
@@ -5625,7 +5652,7 @@ def _generated_test_budget(assignment: Mapping[str, Any] | None) -> dict[str, An
         override = normalize_validation_budget(checkpoint["validation_budget"], operator_revalidation=True)
         development = artifacts.get("development_context") or {}
         declared = (development.get("execution_budget") if isinstance(development, Mapping) else None) or artifacts.get("execution_budget") or {}
-        allowed_wall = int(declared.get("max_wall_seconds") or 0)
+        allowed_wall = preserved_test_wall_limit(declared)
         if (override["source"] != "builder.operator_revalidation"
                 or not override["execution_max_wall_seconds"]
                 or not allowed_wall

@@ -79,7 +79,7 @@ def _work_status_for_legacy(status: Any) -> str:
     }.get(str(status or "").strip(), "planned")
 
 
-def _automation_work_status(automation: Mapping[str, Any]) -> str | None:
+def automation_work_status(automation: Mapping[str, Any]) -> str | None:
     projection = automation.get("automation") if isinstance(automation.get("automation"), Mapping) else automation
     session = automation.get("session") if isinstance(automation.get("session"), Mapping) else {}
     task = session.get("task") if isinstance(session.get("task"), Mapping) else automation.get("task")
@@ -92,8 +92,12 @@ def _automation_work_status(automation: Mapping[str, Any]) -> str | None:
     ).strip().lower()
     if status in {"queued", "submitted", "waiting", "pending"}:
         return "claimed"
-    if status in {"running", "in_progress", "busy"}:
+    if status in {"running", "in_progress", "busy", "workspace_preparing"}:
         return "in_progress"
+    if status in {"tests_running", "commit_ready"}:
+        return "validating"
+    if status == "awaiting_input" and projection.get("phase") == "trial_permission":
+        return "validating"
     if status == "waiting_for_core":
         return "blocked"
     if status in {"failed", "errored", "cancelled", "expired"}:
@@ -744,7 +748,7 @@ class BuilderRepairService:
             repair["source_refs"] = self._merge_refs(repair.get("source_refs") or [], refs)
             if repair.get("status") == "open":
                 repair["status"] = "in_progress"
-            automation_work_status = _automation_work_status(automation)
+            observed_work_status = automation_work_status(automation)
             repair_is_resolved = str(repair.get("status") or "").strip() == "resolved"
             if repair_is_resolved and str(repair.get("work_status") or "").strip() != "completed":
                 self._set_work_status_locked(
@@ -755,10 +759,10 @@ class BuilderRepairService:
                     allow_any=True,
                 )
             repair_is_complete = repair_is_resolved
-            if automation_work_status and not repair_is_complete:
+            if observed_work_status and not repair_is_complete:
                 self._set_work_status_locked(
                     repair,
-                    automation_work_status,
+                    observed_work_status,
                     actor=str(actor),
                     reason=f"automation:{status or 'linked'}",
                     allow_any=True,

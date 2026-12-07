@@ -8,7 +8,6 @@ const hub = env.ADAOS_E2E_HUB_URL
 const token = env.ADAOS_E2E_HUB_TOKEN
 const subnet = env.ADAOS_E2E_SUBNET_ID || 'sn_6acf0c01'
 const builderHost = env.ADAOS_E2E_WEBSPACE_ID || 'desktop-dev'
-const builderRevision = env.ADAOS_E2E_BUILDER_REVISION || '006'
 const output = path.resolve(env.ADAOS_E2E_OUTPUT || 'e2e/artifacts/builder/ui-studio')
 const client = env.ADAOS_E2E_CLIENT_URL || 'http://127.0.0.1:8100/'
 const projectId = env.ADAOS_E2E_PROJECT_ID || 'small_cities_analytics'
@@ -29,7 +28,10 @@ const report = {
   passed: false,
 }
 
-const record = (check, details = {}) => report.checks.push({ check, passed: true, ...details })
+const record = (check, details = {}) => {
+  report.checks.push({ check, passed: true, ...details })
+  console.log(check)
+}
 
 const addRuntimeContext = async (context, host) => {
   await context.addInitScript(({ hub, token, subnet, host }) => {
@@ -69,7 +71,7 @@ const skillResult = body => {
   return body
 }
 
-const appUrl = ({ host, scenario, revision }) => {
+const appUrl = ({ host, scenario }) => {
   const url = new URL(client)
   for (const [key, value] of Object.entries({
     intent: 'webspace.open',
@@ -77,9 +79,7 @@ const appUrl = ({ host, scenario, revision }) => {
     subnet_id: subnet,
     webspace_id: host,
     space_kind: 'development',
-    scenario_id: scenario,
     expected_scenario_id: scenario,
-    expected_revision: revision,
     try_local_hub: '1',
   })) {
     if (value) url.searchParams.set(key, value)
@@ -108,7 +108,14 @@ try {
 
   const widget = id => builderPage.locator(`[data-webui-widget-id="${id}"]`).filter({ visible: true }).first()
   const command = id => builderPage.locator(`[data-command-id="${id}"]`).filter({ visible: true }).first()
-  await builderPage.goto(appUrl({ host: builderHost, scenario: 'builder', revision: builderRevision }), {
+  const openStudio = async () => {
+    const intro = widget('ui-studio-intro')
+    await expect(async () => {
+      if (!await intro.isVisible()) await command('ui-studio').click({ timeout: 5_000 })
+      await expect(intro).toBeVisible({ timeout: 5_000 })
+    }).toPass({ timeout: 60_000 })
+  }
+  await builderPage.goto(appUrl({ host: builderHost, scenario: 'builder' }), {
     waitUntil: 'domcontentloaded', timeout: 60_000,
   })
   await widget('design-current-work').waitFor({ timeout: 60_000 })
@@ -138,13 +145,10 @@ try {
   }
   record('small_cities_project_selected')
 
-  const [studioResponse] = await Promise.all([
-    builderPage.waitForResponse(response => skillName(response) === 'get_ui_studio', { timeout: 60_000 }),
-    command('ui-studio').click(),
-  ])
-  await widget('ui-studio-intro').waitFor({ state: 'visible' })
-  const studioEnvelope = await studioResponse.json()
-  let studio = skillResult(studioEnvelope)
+  await openStudio()
+  const studioResponse = () => report.requests.findLast(request => request.tool === 'get_ui_studio' && request.status === 200)
+  await expect.poll(studioResponse, { timeout: 60_000 }).toBeTruthy()
+  let studio = skillResult(studioResponse().response)
   if (env.ADAOS_E2E_CREATE_BENCHMARK === '1' || !studio?.experiment_id) {
     const benchmarkReply = builderPage.waitForResponse(
       response => skillName(response) === 'create_ui_studio_benchmark',
@@ -191,7 +195,7 @@ try {
     return sync?.materializationReady && sync.materialization.currentScenario === 'builder'
   }, undefined, { timeout: 60_000 })
   await expect.poll(selectedProject, { timeout: 60_000 }).toBe(projectId)
-  if (!await widget('ui-studio-intro').isVisible()) await command('ui-studio').click()
+  await openStudio()
   await expect(widget('ui-studio-state')).toContainText(studio.experiment_id, { timeout: 60_000 })
   await expect(widget('ui-studio-state')).toContainText(studio.goal, { timeout: 60_000 })
   await expect(widget('ui-studio-options').locator('tbody tr')).toHaveCount(2, { timeout: 60_000 })
@@ -220,18 +224,31 @@ try {
   await registryRow.locator('[data-command-id="preview-option"]').filter({ visible: true }).waitFor()
   record('registry_variant_selected_through_ui')
 
+  const openLinkedPreview = async control => {
+    const reply = builderContext.waitForEvent('response', {
+      predicate: response => response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === `/api/builder/ui-studio/experiments/${studio.experiment_id}/open`,
+      timeout: 180_000,
+    })
+    const popup = builderPage.waitForEvent('popup', { timeout: 30_000 })
+    await control.click()
+    const page = await popup
+    await installSystemOverlayDismissal(page)
+    const response = await reply
+    expect(response.ok()).toBe(true)
+    const result = await response.json()
+    const address = new URL(page.url()).searchParams
+    expect(address.get('ui_studio_experiment')).toBe(studio.experiment_id)
+    expect(address.get('ui_studio_revision')).toBe(result.staged_revision)
+    return { page, result }
+  }
+
   const builderUrlBeforeRegistryPreview = builderPage.url()
-  const registryPreviewReply = builderPage.waitForResponse(
-    response => skillName(response) === 'preview_ui_studio',
-    { timeout: 180_000 },
+  const { page: registryPage, result: registryPreview } = await openLinkedPreview(
+    registryRow.locator('[data-command-id="preview-option"]').filter({ visible: true }),
   )
-  const registryPopupReply = builderPage.waitForEvent('popup', { timeout: 30_000 })
-  await registryRow.locator('[data-command-id="preview-option"]').filter({ visible: true }).click()
-  const registryPage = await registryPopupReply
-  await installSystemOverlayDismissal(registryPage)
   registryPage.setDefaultTimeout(30_000)
   registryPage.on('pageerror', error => report.errors.push({ surface: 'registry-preview', message: error.message }))
-  const registryPreview = skillResult(await (await registryPreviewReply).json())
   const registryHost = registryPreview?.preview?.preview_webspace_id
   const registryRevision = registryPreview?.staged_revision
   expect(registryPreview?.preview?.target?.scenario_id).toBe(projectId)
@@ -294,15 +311,11 @@ try {
   record('best_variant_reselected_through_ui')
 
   const builderUrlBeforePreview = builderPage.url()
-  const previewReply = builderPage.waitForResponse(response => skillName(response) === 'preview_ui_studio', { timeout: 180_000 })
-  const previewPopupReply = builderPage.waitForEvent('popup', { timeout: 30_000 })
-  await atlasRow.locator('[data-command-id="preview-option"]').filter({ visible: true }).click()
-  previewPage = await previewPopupReply
-  await installSystemOverlayDismissal(previewPage)
+  const opened = await openLinkedPreview(atlasRow.locator('[data-command-id="preview-option"]').filter({ visible: true }))
+  previewPage = opened.page
   previewPage.setDefaultTimeout(30_000)
   previewPage.on('pageerror', error => report.errors.push({ surface: 'atlas-preview', message: error.message }))
-  const previewEnvelope = await (await previewReply).json()
-  const preview = skillResult(previewEnvelope)
+  const preview = opened.result
   const previewHost = preview?.preview?.preview_webspace_id
   const revision = preview?.staged_revision
   const target = preview?.preview?.target
@@ -355,6 +368,151 @@ try {
   await expect(inspector).toContainText(/Пл[ёе]с/i, { timeout: 30_000 })
   record('table_and_map_share_stable_city_selection')
 
+  const guideButton = () => previewPage.locator('[data-ui-studio-guide-trigger]')
+  const guide = previewPage.locator('#ui-studio-guide')
+  const dragHandle = guide.locator('[data-review-drag-handle]')
+  const outline = previewPage.locator('[data-review-outline]')
+  const chooseStep = step => guide.locator('[data-review-step="' + step + '"]').click()
+  const testView = () => guide.locator('[data-review-try]').click()
+  const registry = previewWidget('overview-table')
+  const regionGeometry = () => previewPage.evaluate(() => {
+    return ['overview-map', 'overview-table', 'ui-studio-selection-inspector'].map(id => {
+      const element = document.querySelector('[data-webui-widget-id="' + id + '"]')?.closest('[data-region-id]')
+      if (!element) return null
+      const bounds = element.getBoundingClientRect()
+      return [bounds.x, bounds.y, bounds.width, bounds.height].map(Math.round)
+    })
+  })
+  await expect(previewWidget('ui-studio-collection-review')).toHaveCount(0)
+  const populationHeader = registry.locator('button.sort-header').filter({ hasText: /Значение/i }).first()
+  await populationHeader.click()
+  const firstInTable = await registry.locator('tbody tr[data-record-id]').first().getAttribute('data-record-id')
+  const tableRegion = await registry.evaluate(el => el.closest('[data-region-id]')?.getAttribute('data-region-id'))
+  const beforeGuide = await regionGeometry()
+  await guideButton().click()
+  await expect(guide).toBeVisible()
+  await expect(outline).toHaveCount(2)
+  expect(await regionGeometry()).toEqual(beforeGuide)
+  const tools = previewPage.locator('.header-tools')
+  const roleBounds = await tools.locator('.dev-role-simulator__select').boundingBox()
+  const variantsBounds = await tools.locator('[data-ui-studio-guide-trigger]').boundingBox()
+  const micBounds = await tools.locator('.header-voice-input').boundingBox()
+  expect(roleBounds.x).toBeLessThan(variantsBounds.x)
+  expect(variantsBounds.x).toBeLessThan(micBounds.x)
+
+  const initialPanel = await guide.boundingBox()
+  const handle = await dragHandle.boundingBox()
+  const pointer = { x: handle.x + handle.width / 2, y: handle.y + handle.height / 2 }
+  await previewPage.mouse.move(pointer.x, pointer.y)
+  await previewPage.mouse.down()
+  await previewPage.mouse.move(pointer.x - 600, pointer.y + 110, { steps: 12 })
+  await previewPage.mouse.up()
+  const movedPanel = await guide.boundingBox()
+  expect(movedPanel.x).toBeCloseTo(initialPanel.x - 600, 0)
+  expect(movedPanel.y).toBeCloseTo(initialPanel.y + 110, 0)
+  expect(await regionGeometry()).toEqual(beforeGuide)
+  await expect(outline).toHaveCount(2)
+  await dragHandle.press('ArrowDown')
+  await expect.poll(async () => (await guide.boundingBox()).y).toBeCloseTo(movedPanel.y + 16, 0)
+  const movedPosition = await guide.boundingBox()
+  await guide.locator('[data-review-next]').click()
+  await expect(outline).toHaveAttribute('data-review-outline', tableRegion)
+  await guide.locator('[data-review-presentation="cards"]').click()
+  await expect(registry.locator('.presentation-cards')).toBeVisible()
+  await expect(registry.locator('.card-sort-controls option:checked')).toHaveText('Значение')
+  await expect(registry.locator('tbody tr[data-record-id]').first()).toHaveAttribute('data-record-id', firstInTable)
+  await expect(registry.locator('tbody tr.row-selected')).toContainText(/Пл[ёе]с/i)
+  const reviewGeometry = await regionGeometry()
+  await previewPage.screenshot({ path: path.join(output, 'small-cities-guide-wide.png'), animations: 'disabled' })
+  await testView()
+  await expect(guide).toHaveCount(0)
+  await expect(outline).toHaveCount(0)
+  expect(await regionGeometry()).toEqual(reviewGeometry)
+  await guideButton().click()
+  await expect(guide.locator('[data-review-step="registry"]')).toHaveAttribute('aria-current', 'step')
+  expect((await guide.boundingBox()).x).toBeCloseTo(movedPosition.x, 0)
+  expect((await guide.boundingBox()).y).toBeCloseTo(movedPosition.y, 0)
+
+  await previewPage.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(async () => {
+    const bounds = await guide.boundingBox()
+    return !!bounds && bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 390 && bounds.y + bounds.height <= 844
+  }).toBe(true)
+  await expect(previewPage.locator('.header-tools .dev-role-simulator__select')).toHaveCount(0)
+  await expect(previewPage.locator('.header-tools [data-ui-studio-guide-trigger]')).toHaveCount(0)
+  const headerToggle = previewPage.locator('.mobile-header-toggle')
+  await headerToggle.click()
+  const mobileTools = previewPage.locator('.mobile-header-tools')
+  await expect(mobileTools.locator('.dev-role-simulator__select')).toBeVisible()
+  await expect(mobileTools.locator('[data-ui-studio-guide-trigger]')).toBeVisible()
+  const secondRow = await previewPage.locator('.mobile-header-details').boundingBox()
+  expect((await mobileTools.boundingBox()).y).toBeGreaterThanOrEqual(secondRow.y + secondRow.height - 1)
+  await headerToggle.click()
+  await expect(mobileTools).toHaveCount(0)
+  record('mobile_disclosure_moves_role_and_variants_to_third_row')
+  record('review_panel_drags_and_header_tools_stay_together')
+  const mobileTrigger = previewPage.locator('[data-region-trigger="' + tableRegion + '"]').filter({ visible: true }).first()
+  await expect(mobileTrigger).toBeVisible()
+  await expect.poll(async () => {
+    const target = await mobileTrigger.boundingBox()
+    const frame = await outline.first().boundingBox()
+    return !!target && !!frame && Math.abs(target.x - frame.x) < 2 && Math.abs(target.y - frame.y) < 2
+  }).toBe(true)
+  await previewPage.screenshot({ path: path.join(output, 'small-cities-guide-compact.png'), animations: 'disabled' })
+  await previewPage.setViewportSize({ width: 1600, height: 1000 })
+  await expect(registry).toBeVisible()
+  await chooseStep('layout')
+  await guide.locator('[data-review-layout="registry"]').click()
+  await expect.poll(async () => {
+    const [map, table] = await regionGeometry()
+    return !!map && !!table && table[0] < map[0]
+  }).toBe(true)
+  await expect(registry.locator('tbody tr[data-record-id]').first()).toHaveAttribute('data-record-id', firstInTable)
+  await expect(registry.locator('tbody tr.row-selected')).toContainText(/Пл[ёе]с/i)
+  await chooseStep('registry')
+  await expect(guide).toContainText('Проверьте вид реестра в новой компоновке.')
+  await testView()
+  const cardSort = registry.locator('.card-sort-controls select')
+  await expect(cardSort).toBeVisible()
+  await expect(cardSort.locator('option:checked')).toHaveText('Значение')
+  await registry.locator('.card-sort-direction').click()
+  await expect(registry.locator('tbody tr[data-record-id]').first()).not.toHaveAttribute('data-record-id', firstInTable)
+  await registry.locator('tbody tr').filter({ hasText: 'Кохма' }).first().click()
+  await expect(inspector).toContainText('Кохма')
+  await expect(previewPage.locator('.coordinate-map__point.is-selected')).toHaveAttribute('aria-label', /Кохма/i)
+  await previewCommand('open-detail').click()
+  await expect(previewWidget('passport-city')).toContainText('Кохма')
+  await guideButton().click()
+  await expect(guide.locator('[data-review-step="registry"]')).toHaveAttribute('aria-current', 'step')
+  await guide.locator('[data-review-overview]').click()
+  await expect(registry.locator('.presentation-cards')).toBeVisible()
+  await expect(outline).toHaveAttribute('data-review-outline', tableRegion)
+  await testView()
+  const cleanGeometry = await regionGeometry()
+  record('guide_preserves_geometry_while_open_and_retains_sort_selection_and_passport')
+
+  await guideButton().click()
+  await chooseStep('verify')
+  const approvalResponse = previewPage.waitForResponse(response => skillName(response) === 'approve_ui_studio_projection', {
+    timeout: 60_000,
+  })
+  await guide.locator('[data-review-approve]').click()
+  const approved = skillResult(await (await approvalResponse).json())
+  expect(approved.ok).toBe(true)
+  expect(approved.presentation).toBe('cards')
+  expect(approved.option_id).toBe('registry')
+  expect(approved.view_ref).toBe('view:overview-table')
+  expect(approved.experiment_id).toBe(studio.experiment_id)
+  await expect(guide.getByRole('status')).toContainText(approved.revision)
+  report.projection = { approved }
+  record('combined_layout_and_collection_presentation_approved_in_guide', approved)
+  await chooseStep('layout')
+  await guide.locator('[data-review-layout="atlas"]').click()
+  await chooseStep('registry')
+  await guide.locator('[data-review-presentation="table"]').click()
+  await testView()
+  await expect(registry.locator('.presentation-cards')).toHaveCount(0)
+
   const tableAcceptance = async (id, { minimumRows = 1, verifyToggle = false } = {}) => {
     const table = previewWidget(id)
     await table.waitFor({ state: 'visible', timeout: 60_000 })
@@ -385,34 +543,36 @@ try {
     return result
   }
 
-  await previewCommand('passport').click()
-  const passportAcceptance = await tableAcceptance('passport-indicators')
+  if (env.ADAOS_E2E_GUIDE_ONLY !== '1') {
+    await previewCommand('passport').click()
+    const passportAcceptance = await tableAcceptance('passport-indicators')
 
-  await previewCommand('history').click()
-  await previewWidget('history-chart').waitFor({ state: 'visible', timeout: 60_000 })
-  await expect(previewWidget('history-chart').locator('.summary-list')).toHaveCount(0)
-  const historyAcceptance = await tableAcceptance('history-table', { minimumRows: 5, verifyToggle: true })
-  await previewPage.screenshot({ path: path.join(output, 'small-cities-atlas-history-wide.png'), fullPage: true, animations: 'disabled' })
+    await previewCommand('history').click()
+    await previewWidget('history-chart').waitFor({ state: 'visible', timeout: 60_000 })
+    await expect(previewWidget('history-chart').locator('.summary-list')).toHaveCount(0)
+    const historyAcceptance = await tableAcceptance('history-table', { minimumRows: 5, verifyToggle: true })
+    await previewPage.screenshot({ path: path.join(output, 'small-cities-atlas-history-wide.png'), fullPage: true, animations: 'disabled' })
 
-  await previewCommand('compare').click()
-  const compareAcceptance = await tableAcceptance('compare-choices', { minimumRows: 5 })
+    await previewCommand('compare').click()
+    const compareAcceptance = await tableAcceptance('compare-choices', { minimumRows: 5 })
 
-  await previewCommand('data').click()
-  const dataAcceptance = await tableAcceptance('coverage')
+    await previewCommand('data').click()
+    const dataAcceptance = await tableAcceptance('coverage')
 
-  await previewCommand('overview').click()
-  await previewWidget('overview-map').waitFor({ state: 'visible', timeout: 60_000 })
-  await previewWidget('overview-table').waitFor({ state: 'visible', timeout: 60_000 })
-  const overviewAcceptance = await tableAcceptance('overview-table', { minimumRows: 5 })
-  report.viewAcceptance = {
-    overview: overviewAcceptance,
-    passport: passportAcceptance,
-    history: historyAcceptance,
-    compare: compareAcceptance,
-    data: dataAcceptance,
-    chartPointSummary: 'hidden-by-default',
+    await previewCommand('overview').click()
+    await previewWidget('overview-map').waitFor({ state: 'visible', timeout: 60_000 })
+    await previewWidget('overview-table').waitFor({ state: 'visible', timeout: 60_000 })
+    const overviewAcceptance = await tableAcceptance('overview-table', { minimumRows: 5 })
+    report.viewAcceptance = {
+      overview: overviewAcceptance,
+      passport: passportAcceptance,
+      history: historyAcceptance,
+      compare: compareAcceptance,
+      data: dataAcceptance,
+      chartPointSummary: 'hidden-by-default',
+    }
+    record('all_views_and_table_sorting_accepted', report.viewAcceptance)
   }
-  record('all_views_and_table_sorting_accepted', report.viewAcceptance)
 
   const metrics = async () => previewPage.evaluate(() => {
     const rectangle = id => {
@@ -465,7 +625,7 @@ try {
   expect(compactRegistry.table?.y || Number.MAX_SAFE_INTEGER).toBeLessThan(844)
   await previewPage.screenshot({ path: path.join(output, 'small-cities-atlas-compact-registry.png'), fullPage: true, animations: 'disabled' })
   const closePanel = async () => {
-    const close = previewPage.locator('ada-layout-region.is-compact.is-open .layout-region__header button[aria-label]').filter({ visible: true }).last()
+    const close = previewPage.locator('ada-layout-region.is-compact.is-open .layout-region__header button[aria-label], .workspace.compact .panel-header button').filter({ visible: true }).last()
     if (await close.count()) await close.click()
     else await previewPage.keyboard.press('Escape')
   }
@@ -481,6 +641,46 @@ try {
   await previewPage.screenshot({ path: path.join(output, 'small-cities-atlas-compact-inspector.png'), fullPage: true, animations: 'disabled' })
   report.preview.compact = { map: compactMap, registry: compactRegistry, inspector: compactInspector }
   record('atlas_compact_panels_are_publicly_reachable_without_horizontal_overflow', report.preview.compact)
+
+  await previewPage.close()
+  await builderPage.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 })
+  await widget('design-current-work').waitFor({ timeout: 60_000 })
+  await openStudio()
+  await expect(widget('ui-studio-state')).toContainText(approved.revision, { timeout: 60_000 })
+  const acceptedLink = widget('ui-studio-actions').locator('[data-command-id="reopen-projection"]').filter({ visible: true })
+  const reviewBuilderUrl = builderPage.url()
+  const replay = await openLinkedPreview(acceptedLink)
+  previewPage = replay.page
+  const replayed = replay.result
+  expect(replayed.ok).toBe(true)
+  expect(replayed.staged_revision).toBe(approved.revision)
+  expect(replayed.webui_digest).toBe(approved.webui_digest)
+  expect(replayed.preview.target.revision).toBe(approved.revision)
+  await expect(previewWidget('overview-table').locator('.presentation-cards')).toBeVisible({ timeout: 90_000 })
+  await expect(previewWidget('overview-table').locator('.card-sort-controls select')).toBeVisible()
+  await expect(previewWidget('ui-studio-collection-review')).toHaveCount(0)
+  await expect(guideButton()).toHaveCount(0)
+  await expect.poll(regionGeometry).toEqual(cleanGeometry)
+  expect(builderPage.url()).toBe(reviewBuilderUrl)
+  await previewPage.screenshot({ path: path.join(output, 'small-cities-agreed-cards.png'), fullPage: true, animations: 'disabled' })
+  await previewPage.setViewportSize({ width: 390, height: 844 })
+  await revealPrototypeWidget(previewPage, [], { id: 'overview-table' })
+  await expect(previewWidget('overview-table').locator('.card-sort-controls select')).toBeVisible()
+  expect((await metrics()).documentWidth).toBeLessThanOrEqual(391)
+  await previewPage.screenshot({ path: path.join(output, 'small-cities-agreed-cards-compact.png'), fullPage: true, animations: 'disabled' })
+  record('same_agreed_projection_reopened_and_sort_accessible_at_both_widths', {
+    revision: replayed.staged_revision, digest: replayed.webui_digest,
+    cleanGeometry,
+  })
+
+  await previewPage.close()
+  const resume = await openLinkedPreview(atlasRow.locator('[data-command-id="preview-option"]').filter({ visible: true }))
+  previewPage = resume.page
+  const resumed = resume.result
+  expect(resumed.ok).toBe(true)
+  expect(resumed.staged_revision).toBe(revision)
+  await expect(guideButton()).toBeVisible({ timeout: 90_000 })
+  record('review_resumed_after_opening_the_agreed_projection', { url: previewPage.url() })
 
   report.passed = true
 } catch (error) {

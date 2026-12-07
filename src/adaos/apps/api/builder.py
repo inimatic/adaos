@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import ClientDisconnect
 
 from adaos.apps.api.auth import require_token
+from adaos.apps.api.desktop_access import require_desktop_caller
 from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
 from adaos.sdk.developer import artifact_context
 from adaos.sdk.developer.projects import DeveloperProjectError
@@ -141,6 +142,11 @@ class BuilderUIStudioStageRequest(BaseModel):
 
 class BuilderUIStudioPreviewRequest(BaseModel):
     option_id: str | None = Field(default=None, min_length=1, max_length=128)
+    source_webspace_id: str = Field(default="desktop", min_length=1, max_length=160)
+
+
+class BuilderUIStudioLinkRequest(BaseModel):
+    revision: str = Field(min_length=1, max_length=64)
     source_webspace_id: str = Field(default="desktop", min_length=1, max_length=160)
 
 
@@ -1029,5 +1035,21 @@ def preview_ui_studio_option(
             body.option_id,
             source_webspace_id=body.source_webspace_id,
         )
+    except (BuilderUIStudioError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/ui-studio/experiments/{experiment_id}/open", dependencies=[Depends(require_desktop_caller)])
+def open_ui_studio_preview_link(experiment_id: str, body: BuilderUIStudioLinkRequest) -> dict[str, Any]:
+    from requests import Timeout
+
+    from adaos.sdk.builder import ui_studio
+
+    try:
+        return ui_studio.open_preview_link(
+            experiment_id, body.revision, source_webspace_id=body.source_webspace_id,
+        )
+    except Timeout as exc:
+        raise HTTPException(status_code=504, detail="UI Studio Preview materialization was not confirmed") from exc
     except (BuilderUIStudioError, FileNotFoundError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

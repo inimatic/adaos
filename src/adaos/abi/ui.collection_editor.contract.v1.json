@@ -1,7 +1,7 @@
 {
   "schema": "adaos.ui.component_contract.v1",
   "contract_id": "ui.collection_editor",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "owner": "adaos.core.ui",
   "projection_version": "1",
   "applicability": {
@@ -586,6 +586,25 @@
       ]
     },
     {
+      "id": "collection.table.presentation",
+      "relation": "alternative",
+      "source_roles": ["collection"],
+      "condition": "collection.table",
+      "required": ["ui.table"],
+      "alternatives": ["table", "cards"],
+      "choice": {
+        "source_field": "collectionPresentation",
+        "default": "table",
+        "default_owner": "compiler",
+        "material_change": "author_acceptance"
+      },
+      "obligations": [
+        "query.scope_preserved",
+        "selection.stable_id",
+        "collection.sort_reachable"
+      ]
+    },
+    {
       "id": "collection.query",
       "relation": "refinement",
       "source_roles": [
@@ -731,6 +750,7 @@
     "command.confirmation_before_write",
     "command.opener_owner_preserved",
     "command.stored_lock_affordance",
+    "collection.sort_reachable",
     "collection.metadata_realized",
     "collection.preview_realized"
   ],

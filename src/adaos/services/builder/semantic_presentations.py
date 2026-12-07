@@ -5,12 +5,44 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 
+from adaos.services.ui_component_contracts import semantic_realization_choices
+
 from .workflow import BuilderWorkflowError
 
 
 EXTENDED_PRESENTATIONS = frozenset({"board", "tree", "chart", "accordion"})
 OPTION_PRESENTATIONS = EXTENDED_PRESENTATIONS | {"list"}
 VIEW_EXTRAS = frozenset({"surface", "media", "presentation_options", "compact_presentation", "field_display", "section", "scope_filters", "selection", "initial_selection_id", "selection_filter", "activation_source_view_ref", "preview_actions"})
+
+
+def apply_table_presentation(widget: dict, presentation: str, *, state_key: str | None = None) -> None:
+    """Lower a presentation choice onto the same collection, bindings and actions."""
+    choice = semantic_realization_choices()["mappings"]["collection.table.presentation"]
+    if widget.get("type") != "ui.table":
+        raise BuilderWorkflowError("table presentation requires a table collection")
+    if presentation not in choice["alternatives"]:
+        raise BuilderWorkflowError(f"unsupported table presentation: {presentation}")
+    inputs = widget.setdefault("inputs", {})
+    inputs["collectionPresentation"] = presentation
+    if state_key is None:
+        inputs.pop("collectionPresentationStateKey", None)
+    else:
+        inputs["collectionPresentationStateKey"] = state_key
+
+
+def apply_list_presentation(widget: dict, presentation: str, *, state_key: str | None = None) -> None:
+    """Use ui.list's display control without replacing the widget or its actions."""
+    if widget.get("type") != "ui.list" or presentation not in {"list", "cards"}:
+        raise BuilderWorkflowError(f"unsupported list presentation: {presentation}")
+    inputs = widget.setdefault("inputs", {})
+    collection = widget.get("collection")
+    target = collection if isinstance(collection, dict) else inputs
+    target["display" if target is collection else "variant"] = presentation
+    inputs.pop("displayModeStateKey", None)
+    if state_key is None:
+        target.pop("displayModeStateKey", None)
+    else:
+        target["displayModeStateKey"] = state_key
 
 
 def legacy_view(view: Mapping) -> dict:

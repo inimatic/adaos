@@ -786,6 +786,10 @@ def build_noninvocation_intent_proposal(
     confidence: float = 1.0,
     locale: str = "en",
     input_context: Mapping[str, Any] | None = None,
+    channel: str = "text",
+    modality: str = "text",
+    context_ref: Mapping[str, Any] | None = None,
+    reply_route_ref: Mapping[str, Any] | None = None,
     provenance: Mapping[str, Any] | None = None,
     trace: Mapping[str, Any] | None = None,
     now: str | None = None,
@@ -811,7 +815,9 @@ def build_noninvocation_intent_proposal(
         source_text=source_text,
         locale=locale,
         semantic_acts=(act,),
-        input_context=input_context,
+        input_context=input_context if input_context is not None else _input_context(
+            channel=channel, modality=modality, context_ref=context_ref, reply_route_ref=reply_route_ref
+        ),
         provenance=provenance,
         trace=trace,
         now=now,

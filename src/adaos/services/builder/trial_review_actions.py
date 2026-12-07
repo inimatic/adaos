@@ -142,7 +142,7 @@ def reconcile(service, ctx):
                     previous = conversation_store.get_interaction(identity)
                     if previous and previous["status"] not in _TERMINAL:
                         verdict = source.get("verdict") or notice["review_state"]
-                        if verdict in {"accept", "accepted", "publishing", "revise", "changes_requested", "rollback", "rolled_back"}:
+                        if verdict in {"accept_result", "accept", "accepted", "publishing", "revise", "changes_requested", "rollback", "rolled_back"}:
                             finished = interactions.complete_domain_review(identity, owner=OWNER, record_id=nid, verdict=verdict)
                         else:
                             finished = interactions.transition_interaction(identity, "supersede", expected_generation=previous["generation"],

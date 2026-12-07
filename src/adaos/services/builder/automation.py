@@ -52,6 +52,7 @@ from adaos.services.skill_factory_sources import (
 from adaos.services.skill_factory_worker import (
     LocalSkillFactoryWorker,
     context_packet_prompt_projection,
+    failed_revalidation_suites,
     manifest_scope_blocking_feedback_message,
     preservable_blocking_feedback_message,
     recovered_terminal_outcome_message,
@@ -1786,6 +1787,75 @@ def _continuation_allows_large_manifest_rewrite(
         and str(checkpoint.get("source_task_id") or "").strip()
         and isinstance(checkpoint.get("continuation_contract"), Mapping)
     )
+
+
+def _compact_automation_path(state_dir, kind, identifier):
+    return Path(state_dir) / "builder" / "automation" / f"{_safe_token(kind)}.{_safe_token(identifier)}.summary.json"
+
+
+def _planned_result_stage(worker, task_id):
+    progress = worker.get("progress") or {}
+    if (worker.get("status") == "commit_ready" and task_id and isinstance(progress, Mapping)
+            and progress.get("task_id") == task_id):
+        return progress.get("stage")
+    return None
+
+
+def _pending_trial_permission_ticket(state_dir, session):
+    ticket_id = session.get("publication_permission_ticket_id") or BuilderAutomationService._publication_permission_ticket_id(session)
+    failure = session.get("last_failure") or session.get("failure") or {}
+    interrupted_projection = session.get("status") == "failed" and str(
+        failure.get("message") or ""
+    ).startswith("TrialPermissionReviewRequired")
+    if not ticket_id and not interrupted_projection:
+        return None
+    from adaos.services.development_tickets import DevelopmentTicketService
+
+    tickets = DevelopmentTicketService(state_dir=state_dir)
+    candidates = [tickets.get_ticket(ticket_id)] if ticket_id else tickets.list_tickets(
+        source="builder_publication_gate", status="accepted,waiting_for_user", target_id=session.get("object_id"))
+    for ticket in candidates:
+        request = tickets.publication_permission_request(ticket) if ticket else None
+        if request and all(request[key] == session.get(field) for key, field in (
+            ("object_type", "object_type"), ("object_id", "object_id"), ("task_id", "current_task_id"),
+            ("webspace_id", "webspace_id"),
+        )) and ticket["metadata"].get("session_id") == session.get("session_id"):
+            return ticket["ticket_id"]
+    return None
+
+
+def observe_planned_task(state_dir, target, package_id, link):
+    """Read the saved worker phase only when the package, task and reused session all match."""
+    if not link.get("task_id") or not link.get("session_id"):
+        return None
+    try:
+        result = read_atomic_json(_compact_automation_path(state_dir, *target))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    worker = result.get("automation") or {}
+    if (worker.get("session_id") != link["session_id"]
+            or (worker.get("links") or {}).get("builder_package_id") != package_id):
+        return None
+    sources = worker.get("revalidation_source_tasks") or []
+    if worker.get("task_id") != link["task_id"] and link["task_id"] not in sources:
+        return None
+    observed = {key: worker.get(key) for key in ("task_id", "status", "phase", "updated_at")}
+    if stage := _planned_result_stage(worker, worker.get("task_id")):
+        observed["result_stage"] = stage
+    if sources:
+        observed["model_free_recheck"] = True
+    session = result.get("session") or {}
+    if (worker.get("status") == "failed" and worker.get("task_id") == session.get("current_task_id")
+            and worker.get("session_id") == session.get("session_id")):
+        if ticket := _pending_trial_permission_ticket(state_dir, session):
+            return {**observed, "status": "awaiting_input", "phase": "trial_permission", "permission_ticket_id": ticket}
+    if worker.get("status") == "failed" and worker.get("failure_stage") == "deterministic_validation":
+        run = Path(state_dir) / "skill_factory/local_runs" / _safe_token(worker["task_id"])
+        if seconds := retained_test_timeout_seconds(run):
+            observed["validation_timeout_seconds"] = seconds
+        elif sources and (suites := failed_revalidation_suites(run)):
+            observed["failed_validation_suites"] = sorted(suites)
+    return observed
 
 
 def _publish_automation_changed(projection: Mapping[str, Any]) -> None:
@@ -5939,7 +6009,9 @@ class BuilderAutomationService:
     ) -> dict[str, Any]:
         """Validate retained source, optionally applying exact guarded edits."""
 
-        from adaos.domain.development_validation import MAX_PRESERVED_PYTEST_WALL_SECONDS
+        from adaos.domain.development_validation import (
+            MAX_PACKAGED_PYTEST_WALL_SECONDS, MAX_PRESERVED_PYTEST_WALL_SECONDS, preserved_test_wall_limit,
+        )
         if validation_timeout_seconds is not None:
             if (type(validation_timeout_seconds) is not int
                     or not 1 <= validation_timeout_seconds <= MAX_PRESERVED_PYTEST_WALL_SECONDS):
@@ -5966,11 +6038,15 @@ class BuilderAutomationService:
             # gates; a no-model successor must not silently lose UI authority.
             session = self.get_session(object_type, object_id) or {}
             checkpoint = dict(admission.get("checkpoint") or {})
-            wall = int((session.get("execution_budget") or {}).get("max_wall_seconds") or 0)
+            wall = preserved_test_wall_limit(session.get("execution_budget"))
             if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
-                prior = retained_test_timeout_seconds(Path(self.runs_root) / _safe_token(checkpoint["source_task_id"]))
+                run = Path(self.runs_root) / _safe_token(checkpoint["source_task_id"])
+                prior = retained_test_timeout_seconds(run)
                 if prior:
-                    validation_timeout_seconds = min(prior * 2, wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
+                    validation_timeout_seconds = min(max(prior * 2, MAX_PACKAGED_PYTEST_WALL_SECONDS),
+                                                     wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
+                elif suites := failed_revalidation_suites(run):
+                    validation_timeout_seconds = min(max(suites.values()), wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
             if validation_timeout_seconds is not None:
                 if not wall or validation_timeout_seconds > wall:
                     raise ValueError("validation timeout exceeds execution authority")
@@ -9372,8 +9448,8 @@ class BuilderAutomationService:
         """Accept, revise, or roll back one user-visible Builder Trial."""
 
         decision_token = str(decision or "").strip().lower()
-        if decision_token not in {"accept", "revise", "rollback"}:
-            raise ValueError("Trial decision must be accept, revise, or rollback")
+        if decision_token not in {"accept", "accept_result", "revise", "rollback"}:
+            raise ValueError("Trial decision must be accept, accept_result, revise, or rollback")
         actor_token = str(actor or "").strip()
         if not actor_token:
             raise ValueError("Trial decision requires actor")
@@ -9382,7 +9458,7 @@ class BuilderAutomationService:
 
         if rejection_token and rejection_token not in REJECTION_CLASSES:
             raise ValueError(f"unsupported Builder rejection class: {rejection_token}")
-        if decision_token == "accept" and rejection_token:
+        if decision_token in {"accept", "accept_result"} and rejection_token:
             raise ValueError("an accepted Builder Trial cannot have a rejection class")
         kind, project_id = self._project_ref(object_type, object_id)
         with _LOCK:
@@ -9445,7 +9521,7 @@ class BuilderAutomationService:
 
         from adaos.sdk.builder import lifecycle
 
-        accepted = decision_token == "accept"
+        accepted = decision_token in {"accept", "accept_result"}
         rollback: dict[str, Any] | None = None
         workflow_before = self._workflow().describe(kind, project_id)
         governed_before = (
@@ -9541,6 +9617,16 @@ class BuilderAutomationService:
         component_update_projection: dict[str, Any] | None = None
         persisted = dict(current)
         persisted_aprobation = dict(aprobation)
+        if decision_token == "accept_result":
+            if published_already:
+                raise ValueError("This Candidate is already published")
+            persisted, reviewed = self._persist_aprobation_trial_state(
+                persisted, persisted_aprobation, trial, status="reviewed",
+                decision=decision_token, actor=actor_token,
+            )
+            self._record_component_update(persisted, reviewed)
+            return {"ok": True, "status": "reviewed", "candidate_id": candidate_id,
+                    "candidate_digest": candidate_digest, "workspace_committed": False}
         if accepted and not published_already:
             persisted, persisted_aprobation = self._persist_aprobation_trial_state(
                 persisted,
@@ -16536,6 +16622,9 @@ class BuilderAutomationService:
                 if isinstance(persisted_aprobation.get("trial"), Mapping)
                 else dict(trial)
             )
+            if (persisted_trial.get("candidate_id"), persisted_trial.get("candidate_digest")) != (
+                    trial.get("candidate_id"), trial.get("candidate_digest")):
+                raise ValueError("The Builder Trial changed while recording the decision")
             persisted_trial.update(
                 {
                     "status": status,
@@ -17778,9 +17867,7 @@ class BuilderAutomationService:
         return self.root / f"{_safe_token(object_type)}.{_safe_token(object_id)}.json"
 
     def _compact_status_path(self, object_type: str, object_id: str) -> Path:
-        return self.root / (
-            f"{_safe_token(object_type)}.{_safe_token(object_id)}.summary.json"
-        )
+        return _compact_automation_path(self.state_dir, object_type, object_id)
 
     def _read_compact_status(
         self,
@@ -17830,31 +17917,8 @@ class BuilderAutomationService:
         return self._with_trial_permission_review(dict(payload))
 
     def _with_trial_permission_review(self, payload: dict[str, Any]) -> dict[str, Any]:
-        session = payload["session"]
-        ticket_id = session.get("publication_permission_ticket_id") or self._publication_permission_ticket_id(session)
-        failure = session.get("last_failure") or session.get("failure") or {}
-        interrupted_projection = (
-            session.get("status") == "failed"
-            and str(failure.get("message") or "").startswith("TrialPermissionReviewRequired")
-        )
-        if not ticket_id and not interrupted_projection:
-            return payload
-        from adaos.services.development_tickets import DevelopmentTicketService
-
-        tickets = DevelopmentTicketService(state_dir=self.state_dir)
-        candidates = [tickets.get_ticket(ticket_id)] if ticket_id else tickets.list_tickets(
-            source="builder_publication_gate", status="accepted,waiting_for_user",
-            target_id=session.get("object_id"),
-        )
-        for ticket in candidates:
-            request = tickets.publication_permission_request(ticket) if ticket else None
-            if request and all(request[key] == session.get(field) for key, field in (
-                ("object_type", "object_type"), ("object_id", "object_id"), ("task_id", "current_task_id"),
-                ("webspace_id", "webspace_id"),
-            )) and ticket["metadata"].get("session_id") == session.get("session_id"):
-                ticket_id = ticket["ticket_id"]
-                break
-        else:
+        ticket_id = _pending_trial_permission_ticket(self.state_dir, payload["session"])
+        if not ticket_id:
             return payload
 
         automation = payload["automation"]
@@ -17881,10 +17945,21 @@ class BuilderAutomationService:
         }}
 
     def _compact_status_payload(self, session: Mapping[str, Any]) -> dict[str, Any]:
+        worker = self.project_session(session)
+        task = worker.get("task_id")
+        sources = []
+        for checkpoint in reversed(session.get("continuation_history") or []):
+            if (task and checkpoint.get("resumed_by_task_id") == task
+                    and checkpoint.get("mode") == "validate_preserved_candidate" and checkpoint.get("model_policy") == "forbid"):
+                task = checkpoint.get("source_task_id")
+                if task:
+                    sources.append(task)
+        if sources:
+            worker["revalidation_source_tasks"] = sources
         return {
             "ok": True,
             "session": self.compact_session(session),
-            "automation": self.project_session(session),
+            "automation": worker,
             "detail_available": True,
         }
 
@@ -18248,6 +18323,13 @@ class BuilderAutomationService:
     def _notify_execution_state_change(self, session: Mapping[str, Any], previous: Mapping[str, Any] | None) -> None:
         """Publish actual worker phase changes and failures alongside start/end."""
         status = str(session.get('status') or '')
+        if (session.get('links') or {}).get('builder_package_id') and (
+            previous is None or any(session.get(k) != previous.get(k) for k in ('current_task_id', 'status'))
+            or _planned_result_stage(session, session.get('current_task_id'))
+            != _planned_result_stage(previous, previous.get('current_task_id'))
+        ):
+            from .work_plan_events import notify_work_plan_changed
+            notify_work_plan_changed(self.state_dir)
         labels = {'workspace_preparing': 'подготавливает рабочую копию',
                   'in_progress': 'реализует приложение', 'tests_running': 'выполняет проверки',
                   'commit_ready': 'подготовил проверенный кандидат',

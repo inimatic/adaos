@@ -13,6 +13,7 @@ from adaos.services.builder.ui_studio import (
     BuilderUIStudioError,
     BuilderUIStudioService,
     compact_webui_inventory,
+    retouch_benchmark_intent,
     validate_ui_studio_intent,
 )
 from adaos.services.scenario.webspace_components.builder_publication import (
@@ -526,6 +527,215 @@ def test_staged_revision_rejects_mutated_exp_file(
 
     with pytest.raises(BuilderUIStudioError, match="authority mismatch"):
         service.read_staged_revision("towns", staged["revision"])
+
+
+def test_preview_link_reopens_its_revision_in_current_workspace(
+    studio: tuple[BuilderUIStudioService, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from adaos.sdk.builder import ui_studio
+
+    service, _source = studio
+    experiment_id = service.create_experiment(_intent())["experiment_id"]
+    revision = service.stage(experiment_id, "atlas")["revision"]
+    source_id = "current-builder"
+    monkeypatch.setattr(ui_studio, "_service", lambda: service)
+    monkeypatch.setattr(ui_studio, "_link_source_webspace_id", lambda _source: source_id)
+
+    def materialize(scenario_id, revision, *, source_webspace_id, via_owner):
+        return {"ok": True, "target": {"scenario_id": scenario_id, "revision": revision},
+                "preview_webspace_id": f"{source_webspace_id}-preview"}
+
+    monkeypatch.setattr(ui_studio, "_materialize_preview", materialize)
+    link = ui_studio.preview_link(experiment_id, revision)
+    assert link == f"?ui_studio_experiment={experiment_id}&ui_studio_revision={revision}"
+    service.stage(experiment_id, "registry")
+    reopened = ui_studio.open_preview_link(experiment_id, revision, source_webspace_id="old-preview")
+    assert reopened["staged_revision"] == revision
+    assert reopened["preview"]["preview_webspace_id"] == "current-builder-preview"
+    approved = service.approve_projection(experiment_id, "cards")
+    assert ui_studio.open_preview_link(experiment_id, approved["revision"])["webui_digest"] == approved["webui_digest"]
+    with pytest.raises(ValueError, match="does not belong"):
+        ui_studio.open_preview_link("UIX-000000000000", revision)
+
+
+@pytest.mark.parametrize("preferred", ["desktop", "desktop-dev", "desktop-dev-dev", "retired"])
+def test_preview_link_uses_the_child_of_the_active_builder(monkeypatch, preferred):
+    from adaos.sdk.builder import ui_studio
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+    from adaos.services.workspaces import index
+    from adaos.services.workspaces.relations import BUILDER_PROJECT_PREVIEW, BUILDER_SELF_HOST
+
+    addresses = {"desktop": "web_desktop", "desktop-dev": "builder", "desktop-dev-dev": "natural_retouch"}
+    relations = {
+        "desktop": SimpleNamespace(target_webspace_id="desktop-dev", purpose=BUILDER_SELF_HOST),
+        "desktop-dev": SimpleNamespace(target_webspace_id="desktop-dev-dev", purpose=BUILDER_PROJECT_PREVIEW),
+    }
+
+    def resolve_action(source, *, current_scenario_id):
+        return "desktop-dev" if source == "desktop-dev-dev" else source
+
+    def get_workspace(value):
+        scenario = addresses.get(value)
+        return SimpleNamespace(current_scenario_overlay=scenario, effective_home_scenario=None) if scenario else None
+
+    registry = SimpleNamespace(get_outgoing=relations.get, require_preview_host=lambda host: host)
+    workbench = SimpleNamespace(
+        relationships=registry,
+        resolve_action_source_webspace_id=resolve_action,
+        resolve_candidate_materialization_host=lambda host: host,
+    )
+    monkeypatch.setattr(BuilderWorkbenchService, "from_context", lambda: workbench)
+    monkeypatch.setattr(index, "get_workspace", get_workspace)
+
+    assert ui_studio._link_source_webspace_id(preferred) == "desktop-dev"
+
+
+def test_agreed_projection_replays_after_selection_and_base_advance(
+    studio: tuple[BuilderUIStudioService, Path],
+) -> None:
+    service, source = studio
+    experiment = service.create_experiment(_intent())
+    experiment_id = experiment["experiment_id"]
+    staged = service.stage(experiment_id, "atlas")
+    review_webui = service.candidate(experiment_id, "atlas")
+    candidate = _widgets(review_webui)
+    review_page = review_webui["ui"]["application"]["desktop"]["pageSchema"]
+    guide = review_page["meta"]["ui_studio"]["review"]
+    assert candidate["overview-table"]["inputs"]["collectionPresentation"] == "table"
+    assert candidate["overview-table"]["inputs"]["collectionPresentationStateKey"] == guide["presentation_state_key"]
+    assert "ui-studio-collection-review" not in candidate
+    assert guide["collection_area"] == candidate["overview-table"]["area"]
+    alternate = next(item for item in review_page["layout"]["variants"] if item["id"] == "ui-studio-alternate-overview")
+    assert next(region["id"] for region in alternate["regions"] if region["role"] == "main") == guide["collection_area"]
+
+    choice = {"option_id": "registry", "source_revision": staged["revision"]}
+    approved = service.approve_projection(experiment_id, "cards", **choice)
+    assert service.approve_projection(experiment_id, "cards", **choice) == approved
+    assert approved["option_id"] == "registry"
+    assert (source / "ui_revisions" / "current.txt").read_text(encoding="utf-8").strip() == "001"
+    sealed = service.read_staged_revision("towns", approved["revision"])
+    widgets = _widgets(sealed["after_webui"])
+    accepted_page = sealed["after_webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    assert "review" not in accepted_page["meta"]["ui_studio"]
+    assert guide["layout_state_key"] not in accepted_page["initialState"]
+    assert guide["presentation_state_key"] not in accepted_page["initialState"]
+    overview = next(item for item in accepted_page["layout"]["variants"] if item["id"] == "overview")
+    assert overview["regions"] == alternate["regions"]
+    assert guide["layout_state_key"] not in overview["when"]
+    assert all(item["id"] != alternate["id"] for item in accepted_page["layout"]["variants"])
+    assert "ui-studio-collection-review" not in widgets
+    table = widgets["overview-table"]
+    assert table["inputs"]["collectionPresentation"] == "cards"
+    assert "collectionPresentationStateKey" not in table["inputs"]
+    assert table["dataSource"] == candidate["overview-table"]["dataSource"]
+    assert table["actions"] == candidate["overview-table"]["actions"]
+
+    service.select(experiment_id, "registry")
+    (source / "ui_revisions" / "current.txt").write_text("002\n", encoding="utf-8")
+    successor = service.create_experiment(_intent())
+    assert successor["experiment_id"] != experiment_id
+    assert service.latest("scenario:towns")["approved_projection"] == approved
+    assert service.read_staged_revision("towns", approved["revision"]) == sealed
+    with pytest.raises(BuilderUIStudioError, match="not the active staged option"):
+        service.read_staged_revision("towns", staged["revision"])
+
+    path = service.root / "experiments" / experiment_id / "projections" / f"{approved['revision']}.json"
+    sealed["after_webui"]["ui"]["application"]["desktop"]["pageSchema"]["title"] = "Changed"
+    path.write_text(json.dumps(sealed), encoding="utf-8")
+    with pytest.raises(BuilderUIStudioError, match="projection authority mismatch"):
+        service.read_staged_revision("towns", approved["revision"])
+
+
+def test_workbench_review_keeps_the_workflow_and_replays_both_choices(
+    studio: tuple[BuilderUIStudioService, Path],
+) -> None:
+    service, source = studio
+    base = _webui()
+    page = base["ui"]["application"]["desktop"]["pageSchema"]
+    inspector = _region("inspector", "inspector")
+    inspector["presentation"]["compact"] = "sheet"
+    inspector["size"] = {"minPx": 320, "preferredPx": 370, "maxPx": 560, "resizable": True}
+    page.update(
+        layout={
+            "version": 2, "pattern": "workbench", "density": "comfortable",
+            "regions": [_region("toolbar", "toolbar"), _region("main", "main"), inspector],
+        },
+        initialState={"stage": "prepare", "photo": None, "result": None},
+        widgets=[
+            {
+                "id": "editor_stage_tabs", "type": "navigation.tabs", "area": "toolbar",
+                "inputs": {"selectedStateKey": "stage", "buttons": [{"id": "evaluate", "label": "Оценка"}]},
+                "actions": [{"on": "click:evaluate", "type": "updateState", "params": {"stage": "evaluate"}}],
+            },
+            {
+                "id": "viewer", "type": "layout.group", "area": "main",
+                "children": [{"id": "image_compare", "type": "visual.imageCompare", "area": "viewer"}],
+            },
+            {
+                "id": "history_results", "type": "ui.list", "area": "inspector",
+                "visibleIf": "$state.photo && ($state.stage === 'evaluate')",
+                "collection": {"display": "cards", "displayModeStateKey": "oldDisplay"},
+                "actions": [{"on": "select", "type": "updateState", "params": {"result": "$event.id"}}],
+            },
+        ],
+    )
+    (source / "webui.json").write_text(json.dumps(base), encoding="utf-8")
+    intent = retouch_benchmark_intent("scenario:towns")
+    experiment = service.create_experiment(intent)
+    assert [option["option_id"] for option in experiment["options"] if option["evaluation"]["passed"]] == ["canvas", "inspection"]
+    experiment_id = experiment["experiment_id"]
+    staged = service.stage(experiment_id, "canvas")
+    preview = service.candidate(experiment_id)
+    preview_page = preview["ui"]["application"]["desktop"]["pageSchema"]
+    guide = preview_page["meta"]["ui_studio"]["review"]
+    assert guide["primary_area"] == "main"
+    assert guide["collection_context"] == {"state_key": "stage", "value": "evaluate", "label": "Оценка"}
+    assert guide["presentation_default"] == "cards"
+    assert preview_page["widgets"][2]["collection"]["displayModeStateKey"] == guide["presentation_state_key"]
+
+    choice = {"option_id": "inspection", "source_revision": staged["revision"]}
+    with pytest.raises(BuilderUIStudioError, match="unsupported list presentation"):
+        service.approve_projection(experiment_id, "table", **choice)
+    accepted = service.approve_projection(experiment_id, "list", **choice)
+    assert service.approve_projection(experiment_id, "list", **choice) == accepted
+    assert (source / "ui_revisions" / "current.txt").read_text(encoding="utf-8").strip() == "001"
+    (source / "ui_revisions" / "current.txt").write_text("002\n", encoding="utf-8")
+    service.create_experiment(intent)
+    replay = service.read_staged_revision("towns", accepted["revision"])
+    accepted_page = replay["after_webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    assert accepted_page["initialState"] == page["initialState"]
+    assert "review" not in accepted_page["meta"]["ui_studio"]
+    [layout] = accepted_page["layout"]["variants"]
+    assert layout["id"] == "ui-studio-inspection" and layout["default"] is True and "when" not in layout
+    assert next(region for region in layout["regions"] if region["id"] == "inspector")["size"]["preferredPx"] == 520
+    assert accepted_page["widgets"][:2] == page["widgets"][:2]
+    assert accepted_page["widgets"][2]["collection"] == {"display": "list"}
+    assert accepted_page["widgets"][2]["actions"] == page["widgets"][2]["actions"]
+
+    def submit(**request):
+        context = json.loads(request["messages"][1]["content"])
+        assert context["selected_profile"]["profile_ref"] == "workbench_review.v1"
+        assert request["text"]["format"]["schema"]["properties"]["profile_ref"]["enum"] == ["workbench_review.v1"]
+        return {"job_id": "job-workbench"}
+
+    proposal = {
+        "status": "proposed",
+        "message": "",
+        "profile_ref": "workbench_review.v1",
+        "goal_kind": "compare",
+        "primary_widget_id": "image_compare",
+        "views": [
+            {"widget_id": view["widget_id"], "role": view["role"], "priority": view["priority"], "field_refs": []}
+            for view in intent["views"]
+        ],
+        "relations": [],
+    }
+    service.submit = submit
+    service.wait = lambda *_args, **_kwargs: {"status": "succeeded", "output_text": json.dumps(proposal)}
+    proposed = service.propose(project_ref="scenario:towns", prompt="Compare two images beside the history.", model="gpt-5")
+    assert proposed["model_calls"] == 1
+    assert [option["option_id"] for option in proposed["experiment"]["options"]] == ["canvas", "inspection"]
+    assert service.latest("scenario:towns")["approved_projection"] == accepted
 
 
 def test_inventory_is_bounded_even_when_widget_content_is_large() -> None:

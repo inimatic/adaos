@@ -263,6 +263,11 @@ def lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any]) -> d
             if not widget or widget["type"] != "ui.table":
                 raise ValueError("component.table_realization_missing:" + ref)
             record("collection.table", [ref], [{"ref": "ui.table", "widget_id": view["id"]}])
+            presentation = (widget.get("inputs") or {}).get("collectionPresentation")
+            if presentation is not None:
+                record("collection.table.presentation", [ref], [
+                    {"ref": "ui.table", "widget_id": view["id"], "alternative": presentation},
+                ])
             if view.get("query_controls"):
                 toolbar = by_id.get("queries-" + view["id"])
                 if not toolbar or toolbar["type"] != "ui.queryToolbar":
