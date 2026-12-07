@@ -59,7 +59,8 @@ def adopt_legacy(service, *, confirmed=False):
                        ('legacy_adoption', json.dumps({'source': 'context_chat', 'status': 'copied'})))
         service.provider.generation += 1
         service.store.set_setting('generation', service.provider.generation)
-        service.provider._models = (0, [])
+        service.provider._models = None
+        service.provider.notify_connection_changed()
         # Do not revoke upstream: the same registration now belongs to Core.
         # If cleanup fails the receipt remains copied and a retry is safe.
         legacy.clear()

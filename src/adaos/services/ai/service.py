@@ -10,6 +10,7 @@ import json
 import os
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,10 +25,12 @@ _LOCK = threading.Lock()
 
 
 class AIService:
-    def __init__(self, root: Path, owner_ref: str, *, provider: AIProvider | None = None):
+    def __init__(self, root: Path, owner_ref: str, *, provider: AIProvider | None = None, bus=None):
         self.owner_ref = owner_ref
         self.store = AIStore(root)
-        self.provider = provider or ChatGPTAccount(self.store)
+        from adaos.services.eventbus import emit
+        notify = partial(emit, bus, 'ai.connection.changed', {}, 'core.ai') if bus is not None else None
+        self.provider = provider or ChatGPTAccount(self.store, on_connection_changed=notify)
         self.lock = threading.RLock()
         self.running = {}
         # Do not replay an ambiguous provider request after Core restarts.
@@ -259,7 +262,8 @@ def ai_service(ctx):
         if key not in _SERVICES:
             from .contracts import install_contracts
             install_contracts(state)
-            _SERVICES[key] = AIService(state / 'ai' / hashlib.sha256(owner_ref.encode()).hexdigest(), owner_ref)
+            _SERVICES[key] = AIService(state / 'ai' / hashlib.sha256(owner_ref.encode()).hexdigest(),
+                                       owner_ref, bus=getattr(authority, 'bus', None))
         return _SERVICES[key]
 
 
