@@ -11,6 +11,23 @@ observed, and rolled back.
 
 ## Current Shape
 
+### Conversation model on your desktop
+
+In the Management beta, open **Development** to choose a default for Builder
+conversations. Each model shows its funding source. A project with its own
+model keeps that choice. Personal ChatGPT models come from the account
+connected in **System → AI usage → Details**.
+
+Use **Continue with ChatGPT** to open sign-in. If the browser window closes,
+the same button reopens the current attempt. **Cancel sign-in** lets you
+start a fresh attempt. Once you finish signing in, **Verify access** runs a
+small model request using your plan. Accepting the provider's output limits
+is saved with the personal model and account you selected.
+
+For applications using this SDK, `ai.connection.changed` signals a change
+to the connection or verification. Read the current owner's status again
+with `adaos.sdk.ai.status()`. A status read consumes no model resources.
+
 ### Application editions
 
 A publisher can read `adaos.sdk.applications.get_edition_facts(application_id, webspace_id=...)`.

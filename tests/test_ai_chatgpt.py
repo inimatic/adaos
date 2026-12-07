@@ -68,6 +68,13 @@ def test_unreadable_saved_subscription_reports_recovery_and_clears_after_reconne
     monkeypatch.setattr(keyring, 'get_password', lambda *_: None)
     status = account.status()
     assert 'Ключ сессии недоступен' in status['error'] and status['connection_state'] == 'session_key_missing'
+    account.start()
+    try:
+        status = account.status()
+        assert status['connection_state'] == 'connecting' and not status['error']
+    finally:
+        account.cancel_sign_in()
+    assert account.status()['connection_state'] == 'session_key_missing'
     monkeypatch.setattr(keyring, 'get_password', lambda *_: Fernet.generate_key().decode())
     status = account.status()
     assert 'Подключите аккаунт ChatGPT повторно' in status['error'] and status['connection_state'] == 'session_unreadable'
@@ -329,7 +336,116 @@ def test_oauth_pkce_and_invalid_state(tmp_path):
     assert PLAN_SCOPE in values['scope'][0]
     response=httpx.get(values['redirect_uri'][0]+'?state=invalid&code=ignored',trust_env=False)
     assert response.status_code==400 and account.pending is not None
-    account.pending=None
+    account.cancel_sign_in()
+
+
+def test_continue_reopens_one_attempt_and_cancel_then_continue_starts_another(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import parse_qs, urlsplit
+
+    account = ChatGPTAccount(Store(tmp_path), Vault())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        opened = list(pool.map(lambda _: account.start()['url'], range(2)))
+    assert opened[0] == opened[1]
+    original = account.pending
+    assert account.status()['pending']
+    assert account.start()['url'] == opened[0]
+    assert account.pending is original
+    assert 'authorization_url' not in account.status()
+    account.cancel_sign_in()
+    assert not account.status()['pending']
+    try:
+        current = parse_qs(urlsplit(account.start()['url']).query)
+        previous = parse_qs(urlsplit(opened[0]).query)
+        assert all(current[key] != previous[key] for key in ('state', 'nonce', 'code_challenge'))
+    finally:
+        account.cancel_sign_in()
+
+
+def test_continue_starts_fresh_immediately_after_expiration(tmp_path):
+    account = ChatGPTAccount(Store(tmp_path), Vault())
+    old = account.start()['url']
+    with account.lock:
+        account.pending['deadline'] = time.monotonic() - 1
+        fresh = account.start()['url']
+    try:
+        assert old != fresh and account.start()['url'] == fresh
+        assert account.status()['pending'] and not account.status()['error']
+    finally:
+        account.cancel_sign_in()
+
+
+def test_cancel_during_exchange_does_not_change_the_next_attempt(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from adaos.services.ai import chatgpt
+
+    exchanging, finish = threading.Event(), threading.Event()
+    def endpoint(request):
+        if request.url.path.endswith('/token'):
+            exchanging.set()
+            assert finish.wait(5)
+            return httpx.Response(200, json={'access_token': 'fixture', 'id_token': 'fixture', 'scope': PLAN_SCOPE})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(chatgpt, 'validate_id_token', lambda *args: {'sub': 'test-owner'})
+    account = ChatGPTAccount(Store(tmp_path), Vault(), httpx.Client(transport=httpx.MockTransport(endpoint)))
+    account.start()
+    old = account.pending
+    callback = old['redirect_uri'] + '?state=' + old['state'] + '&code=fixture&client_id=fixture-client'
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(httpx.get, callback, trust_env=False)
+            try:
+                assert exchanging.wait(3)
+                account.cancel_sign_in()
+                fresh = account.start()['url']
+            finally:
+                finish.set()
+            assert 'отменено' in response.result(timeout=5).content.decode()
+        assert account.vault.read() is None and not account.store.setting('client_id')
+        assert account.status()['pending'] and not account.status()['error']
+        assert account.start()['url'] == fresh
+    finally:
+        finish.set()
+        account.cancel_sign_in()
+
+
+def test_open_subscription_gets_empty_invalidations_for_sign_in_and_verification(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from adaos.services.ai.service import AIService
+
+    events = []
+    account = AIService(tmp_path, 'user:one', bus=SimpleNamespace(publish=events.append)).provider
+    account.vault = Vault()
+    account.start()
+    account.start()
+    account.cancel_sign_in()
+    account.cancel_sign_in()
+    assert len(events) == 2
+    account.vault.write({'access_token': 'fixture', 'scope': PLAN_SCOPE, 'subject': 'fixture',
+                         'client_id': 'fixture-client', 'expires_at': time.time() + 300})
+    started, finish = threading.Event(), threading.Event()
+    def models(refresh=False):
+        started.set()
+        assert finish.wait(5)
+        return [{'id': 'fixture'}]
+    monkeypatch.setattr(account, 'models', models)
+    monkeypatch.setattr(account, 'stream', lambda *args, **kwargs: iter(['OK']))
+    account.verify()
+    try:
+        assert started.wait(3)
+        assert account.status()['probe']['status'] == 'running'
+        account.verify()
+        assert len(events) == 3
+    finally:
+        finish.set()
+    for _ in range(150):
+        if len(events) == 4:
+            break
+        time.sleep(.02)
+    assert account.status()['probe']['status'] == 'completed'
+    assert len(events) == 4
+    assert all(event.type == 'ai.connection.changed' and event.payload == {} for event in events)
 
 
 def test_refresh_rotation_and_redacted_status(tmp_path):
@@ -352,7 +468,7 @@ def test_oauth_callback_exchanges_code_validates_identity_and_checks_scope(tmp_p
     def encode(raw): return base64.urlsafe_b64encode(raw).decode().rstrip('=')
     public=key.public_key().public_numbers()
     jwks={'keys':[{'kid':'callback-key','kty':'RSA','n':encode(public.n.to_bytes(256,'big')),'e':encode(public.e.to_bytes(3,'big'))}]}
-    seen=[]; vault=Vault()
+    seen=[]; vault=Vault(); observed=[]
     def handler(request):
         seen.append(request)
         if request.url.path.endswith('/jwks.json'):
@@ -362,11 +478,16 @@ def test_oauth_callback_exchanges_code_validates_identity_and_checks_scope(tmp_p
         body=header+'.'+payload
         token=body+'.'+encode(key.sign(body.encode(),padding.PKCS1v15(),hashes.SHA256()))
         return httpx.Response(200,json={'id_token':token,'access_token':'private-access','refresh_token':'private-refresh','scope':PLAN_SCOPE if granted else 'openid email','expires_in':3600})
-    account=ChatGPTAccount(Store(tmp_path),vault,httpx.Client(transport=httpx.MockTransport(handler)))
+    def observe():
+        status = account.status()
+        observed.append((status['pending'], status['plan_enabled']))
+    account=ChatGPTAccount(Store(tmp_path),vault,httpx.Client(transport=httpx.MockTransport(handler)),
+                           on_connection_changed=observe)
     account.start()
     callback=account.pending['redirect_uri']+'?state='+account.pending['state']+'&code=valid-code&client_id=issued-client'
     assert httpx.get(callback,trust_env=False).status_code==200
     assert account.status()['plan_enabled'] is granted
+    assert observed == [(True, False), (False, granted)]
     assert account.pending is None
     assert account.store.setting('client_id')=='issued-client'
     assert b'code_verifier=' in seen[0].content
