@@ -4231,8 +4231,16 @@ class RealtimeSidecarServer:
     async def _connect_route_tunnel_upstream(self, *, target: str) -> Any:
         import websockets  # type: ignore
 
+        # A browser is already attached to the sidecar when Core performs
+        # its authenticated upgrade. A short event-loop/registry stall in
+        # Core must not immediately destroy that physical browser socket.
+        # Keep the subnet tunnel's fast reconnect behavior separate: unlike
+        # the opaque browser control/Yjs paths it has a resumable hello.
+        # Still bound the initial browser attach; do not retry an admitted
+        # upstream or treat listener readiness as successful sync.
+        browser_attach = urlparse(target).path != "/ws/subnet"
         kwargs = {
-            "open_timeout": 2.5,
+            "open_timeout": 8.0 if browser_attach else 2.5,
             "close_timeout": 2.0,
             "max_size": (64 << 20) + (64 << 10),
             "compression": None,
