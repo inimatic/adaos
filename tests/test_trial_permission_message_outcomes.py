@@ -7,6 +7,7 @@ import pytest
 
 from adaos.services import conversation_delivery, durable_delivery, max_delivery, pending_actions
 from adaos.services.development_tickets import DevelopmentTicketService
+from adaos.services.notifications.delivery import initial_delivery_block
 from adaos.services.trial_permission_actions import owner_ref
 from adaos.services.trial_permission_notifications import (
     _authorized_button, message_outcome, messenger_buttons, publish_notice, respond_from_messenger,
@@ -30,17 +31,28 @@ def test_durable_response_and_permission_effect_have_distinct_states(
     notice = publish_notice(ctx, ticket, action, locale="ru")
     record = service.get(principal, notice["notification_id"])
     assert message_outcome(record, ctx) is None
+    assert initial_delivery_block(record, ctx) is None
     responder = {"type": "transport", "transport": "telegram", "actor": principal, "verified": True}
     pending_actions.respond_pending_action(action["id"], choice, ctx=ctx, webspace_id=action["webspace_id"],
         responder=responder, idempotency_key="owner-permission-choice")
     assert message_outcome(record, ctx) == ("processing", choice)
+    assert initial_delivery_block(record, ctx) == "decision_changed"
+    unused = SimpleNamespace(send=lambda *args: pytest.fail("A recorded answer reached the sender"))
+    assert conversation_delivery.dispatch_once(unused, transport="telegram")
+    with service.store.connect(read_only=True) as con:
+        status, reason = con.execute(
+            "SELECT status, last_error FROM conversation_output_intents WHERE route_id='route:telegram'"
+        ).fetchone()
+    assert (status, reason) == ("suppressed", "decision_changed")
     request = record["producer_binding"]["authority"]
 
     def assert_scoped():
         changed = deepcopy(record)
         changed["producer_binding"]["authority"]["task_id"] = "other-task"
         assert message_outcome(changed, ctx) is None
+        assert initial_delivery_block(changed, ctx) == "permission_denied"
         assert message_outcome({**record, "subnet_ref": "subnet:other"}, ctx) is None
+        assert initial_delivery_block({**record, "subnet_ref": "subnet:other"}, ctx) == "permission_denied"
 
     assert_scoped()
     result = DevelopmentTicketService().handle_publication_permission_response(
@@ -50,6 +62,7 @@ def test_durable_response_and_permission_effect_have_distinct_states(
     )
     assert result["ok"] and result["recovery"] is None
     assert message_outcome(record, ctx) == ("responded", choice)
+    assert initial_delivery_block(record, ctx) == "decision_changed"
     assert_scoped()
     later = deepcopy(result["ticket"])
     later["metadata"]["publication_permission_decision"]["package_digest"] = "later-package"
