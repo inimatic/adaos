@@ -49,6 +49,7 @@ def main():
              managed_storage_run(output, owner='e2e.channel-reliability', retention_class='e2e_run',
                                  success_retain_seconds=14*86400, failure_retain_seconds=14*86400):
             command = ([sys.executable, '-m', 'pytest', '-vv', '--basetemp='+str(task/'pytest'),
+                        '--junitxml='+str(output/'junit.xml'),
                         str(root/'tests/test_realtime_continuity_integrated.py')]
                        if args.sidecar_continuity else
                        ['node', str(root/'e2e/stand/browser/channel-reliability-regression.mjs')])
