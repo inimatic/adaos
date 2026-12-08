@@ -4061,6 +4061,8 @@ def _scenario_switch_materialization_identity(
         if runtime_authority is None:
             runtime_authority_source = "compatibility_global_scan"
             runtime_authority = runtime_authority_fingerprint(state_dir)
+        elif application is None and selected is None:
+            runtime_authority_source = "addressed_profile_no_selection"
         else:
             runtime_authority_source = "addressed_owner_witnesses"
         phases_ms["runtime_authority"] = _elapsed_ms(phase_started)
