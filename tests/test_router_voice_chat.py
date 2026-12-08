@@ -2825,8 +2825,9 @@ async def test_voice_chat_user_active_dialog_tool_failure_reports_runtime_and_ex
     dialog_runtime.reset_all()
 
 
-async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(monkeypatch) -> None:
-    from adaos.services import dialog_runtime
+@pytest.mark.parametrize("legacy_focus", [False, True])
+async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(monkeypatch, legacy_focus) -> None:
+    from adaos.services import conversation_inference, conversation_links, conversation_store, dialog_runtime
 
     bus = LocalEventBus()
     doc = _Doc()
@@ -2861,6 +2862,10 @@ async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(mo
 
     def _run_tool(skill, tool, payload, **opts):
         calls.append((skill, tool, dict(payload), dict(opts)))
+        if legacy_focus:
+            conversation_inference.record(payload["_meta"]["source_message_id"], "job", 1, "processing", "en", "user:owner",
+                                          {"io_type": "telegram", "hub_id": "sn-test", "bot_id": "main-bot",
+                                           "chat_id": "42", "user_id": "42", "webspace_id": webspace_id})
         return {
             "ok": True,
             "message": "Builder: выбран проект test05_recipes.",
@@ -2899,6 +2904,7 @@ async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(mo
                     "update_id": "100",
                     "reply_to": 55,
                     "idempotency_key": "transport:tg:main-bot:42:100",
+                    **({"conversation_id": f"{conversation_links.BUILDER_CONVERSATION_ID}.{webspace_id}"} if legacy_focus else {}),
                 },
             },
         )
@@ -2915,15 +2921,21 @@ async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(mo
     source_message_id = calls[0][2]["_meta"]["source_message_id"]
     messages = doc.get_map("data")["nodes"]["hub-node"]["voice_chat"]["messages"]
     assert any(row["id"] == source_message_id and row["from"] == "user" for row in messages)
-    assert len(outputs) == 1
-    assert outputs[0].type == "tg.output.main-bot.chat.42"
-    assert outputs[0].payload["messages"] == [
-        {"type": "text", "text": "Builder: выбран проект test05_recipes."}
-    ]
-    assert outputs[0].payload["options"] == {"reply_to": 55}
-    assert outputs[0].payload["_protocol"]["operation_key"].startswith(
-        "tg-dialog:sn-test:main-bot:42:"
-    )
+    if legacy_focus:
+        final = conversation_store.get_message(conversation_inference._reply_id(source_message_id))
+        assert final and final["conversation_id"] == conversation_links.builder_conversation_id(webspace_id)
+        assert final["text"] == "Builder: выбран проект test05_recipes."
+        assert outputs == []  # The worker owns delivery to this verified route.
+    else:
+        assert len(outputs) == 1
+        assert outputs[0].type == "tg.output.main-bot.chat.42"
+        assert outputs[0].payload["messages"] == [
+            {"type": "text", "text": "Builder: выбран проект test05_recipes."}
+        ]
+        assert outputs[0].payload["options"] == {"reply_to": 55}
+        assert outputs[0].payload["_protocol"]["operation_key"].startswith(
+            "tg-dialog:sn-test:main-bot:42:"
+        )
     state = dialog_runtime.get_active_channel(webspace_id, scope_meta=calls[0][2]["_meta"])
     assert state is not None and state.channel_id == "builder"
     assert state.route_id == "telegram"

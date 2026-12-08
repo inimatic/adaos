@@ -1436,6 +1436,10 @@ class RouterService:
                     agent["owner"] = str(meta.get("conversation_owner") or owner or agent.get("owner") or "")
                 if not owner:
                     owner = str(agent.get("owner") or f"channel:{channel_id}")
+                if channel_id == BUILDER_DIALOG_CHANNEL_ID and owner == conversation_links.BUILDER_OWNER:
+                    # Previously stored messenger focus can still carry a per-desktop alias.
+                    # Journal the human turn at the same address used to materialize its reply.
+                    conversation_id = conversation_links.builder_conversation_id(ws, conversation_id)
             if not conversation_id:
                 conversation_id = _general_conversation_id(ws) if channel_id == GENERAL_DIALOG_CHANNEL_ID else f"conv.{channel_id}.{ws}"
             route_id = str(meta.get("route_id") or meta.get("route") or msg.get("route_id") or "voice_chat").strip() or "voice_chat"
