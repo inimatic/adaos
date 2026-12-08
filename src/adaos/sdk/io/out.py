@@ -17,6 +17,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from adaos.domain import has_invocation_ref_claim
 from adaos.sdk.core.decorators import tool
 from adaos.sdk.core._service_event_bridge import publish as _publish_service_event
 from adaos.sdk.data.context import get_current_skill
@@ -31,6 +32,8 @@ __all__ = ["chat_append", "chat_message_receipt", "say", "media_route", "telegra
 
 
 def _publish(topic: str, payload: dict, *, source: str) -> None:
+    if has_invocation_ref_claim(payload.get("_meta")):
+        raise ValueError("invocation_ref_is_core_owned")
     try:
         ctx = get_ctx()
         bus = getattr(ctx, "bus", None)

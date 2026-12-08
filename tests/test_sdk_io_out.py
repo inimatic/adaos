@@ -11,6 +11,34 @@ from adaos.services.eventbus import LocalEventBus
 from adaos.services.webspace_id import coerce_webspace_id
 
 
+@pytest.mark.parametrize("metadata_source", ["explicit", "ambient"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}},
+        {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}},
+    ],
+)
+def test_sdk_io_rejects_producer_supplied_invocation_ref(
+    monkeypatch, metadata_source, metadata
+) -> None:
+    bus = LocalEventBus()
+    seen = []
+    bus.subscribe("io.out.stream.publish", lambda event: seen.append(event))
+    monkeypatch.setattr(out, "get_ctx", lambda: SimpleNamespace(bus=bus))
+    monkeypatch.setattr(out, "load_config", lambda: SimpleNamespace(node_id="member-01"))
+
+    if metadata_source == "ambient":
+        with io_meta(metadata):
+            with pytest.raises(ValueError, match="invocation_ref_is_core_owned"):
+                out.stream_publish("test.stream", {"value": 1})
+    else:
+        with pytest.raises(ValueError, match="invocation_ref_is_core_owned"):
+            out.stream_publish("test.stream", {"value": 1}, _meta=metadata)
+
+    assert seen == []
+
+
 def test_durable_chat_survives_missing_router_and_projection_replay(monkeypatch):
     from adaos.services import conversation_store
 
