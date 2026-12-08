@@ -137,6 +137,7 @@ class DistributedServiceMembershipSupervisor:
         self.ctx = ctx
         self._lock = threading.RLock()
         self._states: dict[str, dict[str, Any]] = {}
+        self._missing_activation_wait: dict[str, tuple[tuple[Any, ...], Any, float, int]] = {}
         self._next_expiry_reconcile_at = 0.0
         self._principal = DistributedPrincipal.create(
             actor_ref="core:service_membership_supervisor",
@@ -184,6 +185,17 @@ class DistributedServiceMembershipSupervisor:
     ) -> dict[str, Any]:
         skill = str(skill_name or "").strip()
         effective_node_id = str(node_id or self.ctx.config.node_id).strip()
+        state_key = skill if effective_node_id == str(self.ctx.config.node_id) else f"{skill}@{effective_node_id}"
+        prerequisite = (spec.group_id, spec.protocol_version)
+        now = time.monotonic()
+        with self._lock:
+            wait = self._missing_activation_wait.get(state_key)
+            previous_receipt = dict(self._states.get(state_key) or {})
+        if wait and wait[0] == prerequisite and now < wait[2]:
+            revision = self._activation_inventory_revision()
+            if revision == wait[1]:
+                return {**previous_receipt, "state": "waiting", "blocked_on": "activation",
+                        "retry_after_s": round(max(0.0, wait[2] - now), 3), "deferred": True}
         try:
             if node_id is None and self._is_member_node():
                 receipt = self._report_to_authority(
@@ -211,20 +223,39 @@ class DistributedServiceMembershipSupervisor:
                 "error": f"{type(exc).__name__}: {exc}"[:500],
                 "observed_at": utc_now(),
             }
+            if isinstance(exc, RuntimeError) and str(exc) == "service_membership_activation_missing":
+                # The expensive activation inventory scan cannot make a
+                # missing prerequisite appear. Back off until the next
+                # bounded retry or observed inventory generation change.
+                revision = self._activation_inventory_revision()
+                attempts = (wait[3] + 1) if wait and wait[0] == prerequisite and wait[1] == revision else 1
+                delay = min(120.0, 30.0 * (2 ** min(attempts - 1, 2)))
+                with self._lock:
+                    self._missing_activation_wait[state_key] = (prerequisite, revision, time.monotonic() + delay, attempts)
+                receipt.update(blocked_on="activation", retry_after_s=delay)
+            else:
+                with self._lock:
+                    self._missing_activation_wait.pop(state_key, None)
             _LOG.warning(
                 "distributed service membership reconcile failed skill=%s group=%s error=%s",
                 skill,
                 spec.group_id,
                 receipt["error"],
             )
-        state_key = (
-            skill
-            if effective_node_id == str(self.ctx.config.node_id)
-            else f"{skill}@{effective_node_id}"
-        )
         with self._lock:
+            if receipt.get("ok"):
+                self._missing_activation_wait.pop(state_key, None)
             self._states[state_key] = dict(receipt)
         return receipt
+
+    @staticmethod
+    def _activation_inventory_revision() -> Any:
+        try:
+            store = get_distributed_runtime().deployment_store
+            observe = getattr(store, "activation_inventory_revision", None)
+            return observe() if callable(observe) else None
+        except Exception:
+            return None
 
     def _is_member_node(self) -> bool:
         role = getattr(self.ctx.config, "role", "")

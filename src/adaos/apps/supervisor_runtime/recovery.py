@@ -32,6 +32,8 @@ class RuntimeRecoveryFacts:
     api_restart_timeout_sec: float
     boot_readiness_state: str | None = None
     boot_ready_grace_sec: float = 0.0
+    initial_boot_pending: bool = False
+    boot_progress_phase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,8 +110,12 @@ class RuntimeRecoveryPolicy:
         # Keep its original absolute deadline across missed probes: busy hosts
         # may temporarily fail even a health request while progressing startup.
         # An explicit terminal state or a successful ready probe ends the grace.
-        booting = facts.boot_readiness_state in {"initializing", "starting"} or (
-            facts.unhealthy_kind == "booting" and facts.boot_readiness_state is None
+        terminal_boot = (facts.boot_readiness_state in {"failed", "cancelled"}
+                         or facts.boot_progress_phase in {"failed", "cancelled"})
+        booting = not terminal_boot and (
+            facts.initial_boot_pending
+            or facts.boot_readiness_state in {"initializing", "starting"}
+            or (facts.unhealthy_kind == "booting" and facts.boot_readiness_state is None)
         )
         if booting and facts.last_start_at is not None and facts.boot_ready_grace_sec > 0:
             since = (
@@ -134,6 +140,7 @@ class RuntimeRecoveryPolicy:
                     "listener_running": facts.listener_running,
                     "runtime_api_ready": False,
                     "timeout_sec": facts.boot_ready_grace_sec,
+                    "boot_phase": facts.boot_progress_phase,
                 },
             )
 

@@ -190,6 +190,12 @@ jobs:
         tests/test_desktop_access_ingress.py
         tests/test_supervisor_checkout.py
         tests/test_supervisor_recovery_component.py
+        tests/test_process_resource_policy.py
+        tests/test_access_link_format_transition.py
+        tests/test_desktop_revocation_batch.py
+        tests/test_realtime_binding_observation.py
+        tests/test_incident_registry.py
+        tests/test_distributed_membership_supervisor.py
         tests/test_autostart.py
         tests/test_cli_app.py
         tests/test_realtime_profile.py

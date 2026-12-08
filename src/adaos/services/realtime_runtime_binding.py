@@ -1,4 +1,4 @@
-"""Fresh, bounded Supervisor observation of the actual admitted Core writer."""
+"""Fresh Supervisor observations, with route admission separate from transport."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ SCHEMA = "adaos.realtime.active-binding.v1"
 MAX_AGE_S = 8.0
 
 
-def read_active_binding(
+def read_runtime_binding_observation(
     path: Path, *, now: float | None = None
 ) -> dict[str, Any] | None:
     try:
@@ -25,9 +25,7 @@ def read_active_binding(
         instance = binding.get("runtime_instance_id")
         if (
             binding.get("schema") != SCHEMA
-            or binding.get("ready") is not True
             or binding.get("transition_role") != "active"
-            or binding.get("shared_state_write_authorized") is not True
             or not isinstance(instance, str)
             or not 0 < len(instance) <= 128
             or type(port) is not int
@@ -37,6 +35,17 @@ def read_active_binding(
             or not 0 <= (time.time() if now is None else now) - observed <= MAX_AGE_S
         ):
             return None
+        ready = binding.get("ready") is True
+        serving_state = binding.get("serving_state") or ("ready" if ready else "unavailable")
+        authority_state = binding.get("authority_state") or ("verified" if ready else "unverified")
+        if serving_state not in {"ready", "starting", "recovering", "unavailable"}:
+            return None
+        if authority_state not in {"verified", "last_verified", "unverified"}:
+            return None
+        admitted = (
+            ready and serving_state == "ready" and authority_state == "verified"
+            and binding.get("shared_state_write_authorized") is True
+        )
         return {
             "source": "supervisor_active_runtime",
             "runtime_instance_id": instance,
@@ -44,6 +53,20 @@ def read_active_binding(
             "runtime_port": port,
             "runtime_host": binding["runtime_host"],
             "observed_at": observed,
+            "serving_state": serving_state,
+            "authority_state": authority_state,
+            "route_admitted": admitted,
         }
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+
+
+def read_active_binding(path: Path, *, now: float | None = None) -> dict[str, Any] | None:
+    """Only a fresh, explicitly ready and currently verified writer may admit."""
+    observation = read_runtime_binding_observation(path, now=now)
+    if observation is None or not observation["route_admitted"]:
+        return None
+    return {k: observation[k] for k in (
+        "source", "runtime_instance_id", "transition_role", "runtime_port",
+        "runtime_host", "observed_at",
+    )}

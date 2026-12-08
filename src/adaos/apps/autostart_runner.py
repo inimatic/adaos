@@ -17,6 +17,11 @@ from string import Formatter
 from typing import Any, Callable
 from urllib.parse import quote
 
+if __name__ == "__main__":
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
+    publish_runtime_boot_phase("entrypoint")
+
 import requests
 import uvicorn
 
@@ -1239,6 +1244,9 @@ def _launch_active_slot_if_needed(args: argparse.Namespace, *, host: str, port: 
 
 def main() -> None:
     args = _parse_args()
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
+    publish_runtime_boot_phase("context")
     token = _resolved_token(args.token)
     authoritative_runtime = runtime_transition_role() != "candidate"
     phase = "init"
@@ -1447,6 +1455,7 @@ def main() -> None:
 
         phase = "uvicorn.run"
         try:
+            publish_runtime_boot_phase("api_start")
             uvicorn.run(
                 server_app,
                 host=host,
@@ -1475,4 +1484,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    from adaos.services.process_resource_policy import ensure_protected_process_priority
+
+    ensure_protected_process_priority("core")
     main()

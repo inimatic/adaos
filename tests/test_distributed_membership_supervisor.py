@@ -455,3 +455,33 @@ def test_service_supervisor_resolves_membership_declaration(tmp_path) -> None:
     assert spec.startup_ready_timeout_s == 300.0
     assert spec.distributed_membership is not None
     assert spec.distributed_membership.group_id == "media-library-home"
+
+
+def test_missing_activation_uses_backoff_and_rechecks_on_inventory_change(monkeypatch):
+    runtime = _Runtime()
+    original = runtime.deployment_store.list_activations
+    calls = []
+    generation = [0]
+
+    def activations(**kwargs):
+        calls.append(generation[0])
+        return ((), None) if generation[0] == 0 else original(**kwargs)
+
+    monkeypatch.setattr(runtime.deployment_store, "list_activations", activations)
+    monkeypatch.setattr(runtime.deployment_store, "activation_inventory_revision",
+                        lambda: generation[0], raising=False)
+    monkeypatch.setattr(membership_module, "get_distributed_runtime", lambda: runtime)
+    supervisor = DistributedServiceMembershipSupervisor(SimpleNamespace(config=SimpleNamespace(node_id="node-a")))
+
+    def reconcile():
+        return supervisor.reconcile("media_library_agent", _spec(), readiness=True,
+                                    health={"status": "passing"}, pressure={"state": "normal"})
+
+    first = reconcile()
+    assert first["blocked_on"] == "activation" and first["retry_after_s"] == 30.0
+    assert reconcile()["deferred"] is True
+    assert reconcile()["deferred"] is True
+    assert calls == [0]
+    generation[0] = 1
+    assert reconcile()["ok"] is True
+    assert calls == [0, 1]

@@ -66,6 +66,7 @@ from adaos.apps.supervisor_runtime.source import (
     RuntimeOwnershipConflict, same_node_source_profile,
 )
 from adaos.services.agent_context import get_ctx
+from adaos.services.process_resource_policy import protected_creationflags, ensure_protected_process_priority
 from adaos.services.bootstrap_update import SIDECAR_CONTROLLED_PATHS
 from adaos.services.bounded_io import bounded_jsonl_tail, bounded_text_tail_lines, path_size_snapshot
 from adaos.services.core_slots import (
@@ -2497,6 +2498,7 @@ class SupervisorManager:
         self._managed_runtime_api_identity_verified = False
         self._managed_runtime_api_identity_observed_at: float | None = None
         self._managed_runtime_api_identity: dict[str, Any] = {}
+        self._managed_runtime_boot_pending = False
         self._last_stop_reason: str | None = None
         self._candidate_slot: str | None = None
         self._candidate_runtime_instance_id: str | None = None
@@ -6506,7 +6508,8 @@ class SupervisorManager:
                 existing.get("runtime_instance_id") != payload.get("runtime_instance_id")
                 or existing.get("runtime_port") != payload.get("runtime_port")
                 or payload.get("desired_running") is not True
-                or payload.get("runtime_api_ready") is not True
+                or payload.get("managed_alive") is False
+                or payload.get("stopping") is True
                 or payload.get("transition_role") != "active"
             ):
                 _write_json(binding_path, {
@@ -6583,6 +6586,7 @@ class SupervisorManager:
             "transition_role": reported_role,
             "runtime_instance_id": reported_instance_id,
             "shared_state_write_authorized": identity.get("shared_state_write_authorized") is True,
+            "runtime_port": identity.get("runtime_port"),
             "source": dict(identity["source"]) if isinstance(identity.get("source"), dict) else {},
         }
         if self.uses_checkout:
@@ -7280,10 +7284,29 @@ class SupervisorManager:
         if self._verified_adopted_runtime_matches_active_slot(current_slot=current_slot):
             managed_matches_active_slot = True
         identity = api_probe.get("runtime") or {}
-        binding_ready = (
-            api_ready and api_identity_matches is True
+        identity_current = (
+            api_identity_matches is True
             and identity.get("shared_state_write_authorized") is True
             and identity.get("runtime_port") == runtime_port
+        )
+        binding_ready = bool(api_ready and identity_current)
+        if binding_ready:
+            self._managed_runtime_boot_pending = False
+        last_identity = self._managed_runtime_api_identity
+        previously_verified = bool(
+            api_probe.get("error_type")
+            and listener_running
+            and self._managed_runtime_api_identity_verified
+            and managed_matches_active_slot is not False
+            and last_identity.get("runtime_instance_id") == self._managed_runtime_instance_id
+            and last_identity.get("transition_role") == "active"
+            and last_identity.get("runtime_port") == runtime_port
+            and last_identity.get("shared_state_write_authorized") is True
+        )
+        authority_state = "verified" if identity_current else ("last_verified" if previously_verified else "unverified")
+        serving_state = (
+            "ready" if binding_ready else "starting" if self._managed_runtime_boot_pending
+            else "recovering" if previously_verified or identity_current else "unavailable"
         )
         with contextlib.suppress(Exception):
             _write_json(_supervisor_state_dir() / "realtime-binding.json", {
@@ -7292,8 +7315,15 @@ class SupervisorManager:
                 "runtime_instance_id": self._managed_runtime_instance_id,
                 "transition_role": self._managed_transition_role, "runtime_port": runtime_port,
                 "runtime_host": self.runtime_host, "shared_state_write_authorized": binding_ready,
+                "authority_state": authority_state, "serving_state": serving_state,
             })
         current_time = time.time() if now is None else float(now)
+        from adaos.services.runtime_boot_progress import read_runtime_boot_progress
+
+        progress = read_runtime_boot_progress(
+            _supervisor_state_dir().parent, instance=self._managed_runtime_instance_id,
+            start_at=self._last_start_at,
+        ) if self._managed_runtime_boot_pending else None
         evaluation = self._recovery_policy.evaluate(
             RuntimeRecoveryFacts(
                 process_running=bool(proc is not None and proc.poll() is None),
@@ -7321,6 +7351,8 @@ class SupervisorManager:
                 api_restart_timeout_sec=_runtime_api_restart_timeout_sec(),
                 boot_readiness_state=api_probe.get("readiness_state") if api_identity_matches is True else None,
                 boot_ready_grace_sec=_RUNTIME_CONFIG.runtime_boot_ready_grace_sec(),
+                initial_boot_pending=self._managed_runtime_boot_pending,
+                boot_progress_phase=progress.get("phase") if progress else None,
             )
         )
         decision = self._recovery_policy.record_evaluation(evaluation)
@@ -7339,6 +7371,9 @@ class SupervisorManager:
                 "listener_running": listener_running,
                 "runtime_api_ready": api_ready,
                 "runtime_state": runtime_state,
+                "runtime_serving_state": serving_state,
+                "runtime_authority_state": authority_state,
+                "runtime_boot_progress": progress,
                 "managed_executable": managed_executable,
                 "managed_cwd": managed_cwd,
                 "expected_managed_executable": expected_executable,
@@ -7412,6 +7447,7 @@ class SupervisorManager:
             profile_mode=profile_mode,
             profile_session_id=profile_session_id,
         )
+        await asyncio.to_thread(self._prepare_access_link_runtime_format, env, cwd, passive=False)
         proc = await asyncio.to_thread(
             subprocess.Popen,
             argv or command or [],
@@ -7422,7 +7458,7 @@ class SupervisorManager:
             stdout=None,
             stderr=None,
             start_new_session=(os.name != "nt"),
-            creationflags=(int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0),
+            creationflags=(int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | protected_creationflags() if os.name == "nt" else 0),
         )
         self._process_supervisor.track_active(proc)
         proc._adaos_runtime_instance_id = runtime_instance_id
@@ -7442,6 +7478,7 @@ class SupervisorManager:
         self._managed_runtime_api_identity_verified = False
         self._managed_runtime_api_identity_observed_at = None
         self._managed_runtime_api_identity = {}
+        self._managed_runtime_boot_pending = True
         self._memory_profile_mode = profile_mode
         self._memory_profile_current_trigger_source = str(profile_trigger_source or "").strip().lower() or None
         self._reset_memory_baseline_scope(managed_pid=getattr(proc, "pid", None))
@@ -7454,6 +7491,68 @@ class SupervisorManager:
         elif self._memory_profile_finalizing_session_id:
             self._memory_profile_finalizing_session_id = None
         self._persist_runtime_state()
+
+    def _prepare_access_link_runtime_format(self, env: dict[str, str], cwd: str | None, *, passive: bool) -> None:
+        """Select one access-store layout before a verified runtime launch.
+
+        Do not advertise compatibility with an unqualified older supervisor
+        or dual-write the old registry. A downgrade is an offline format
+        transition of the current facts, never a stale snapshot restore.
+        """
+        from adaos.adapters.db.access_link_store import (
+            ACCESS_LINK_FORMAT_ENV,
+            ACCESS_LINK_FORMAT_INDEXED, indexed_access_link_store_active,
+            export_legacy_registry_for_offline_rollback,
+        )
+
+        env.pop(ACCESS_LINK_FORMAT_ENV, None)
+        slot = str(env.get("ADAOS_ACTIVE_CORE_SLOT_DIR") or "").strip()
+        root = Path(cwd).resolve() if cwd else (
+            (Path(slot) / "repo").resolve() if slot else Path(__file__).resolve().parents[3]
+        )
+        target = self._access_link_target_format(root)
+        sql = get_ctx().sql
+        indexed = indexed_access_link_store_active(sql)
+        if target == ACCESS_LINK_FORMAT_INDEXED:
+            if not indexed:
+                if passive or (self._candidate_proc is not None and self._candidate_proc.poll() is None):
+                    raise RuntimeError("access_link_store_requires_cold_transition")
+                if self._proc is not None and self._proc.poll() is None:
+                    raise RuntimeError("access_link_store_current_writer_still_running")
+            env[ACCESS_LINK_FORMAT_ENV] = ACCESS_LINK_FORMAT_INDEXED
+            return
+        if not indexed:
+            return
+        if not (root / "src" / "adaos").is_dir():
+            raise RuntimeError("access_link_store_target_source_unverified")
+        if passive or (self._candidate_proc is not None and self._candidate_proc.poll() is None):
+            raise RuntimeError("access_link_store_requires_cold_rollback")
+        if self._proc is not None and self._proc.poll() is None:
+            raise RuntimeError("access_link_store_current_writer_still_running")
+        export_legacy_registry_for_offline_rollback(sql)
+
+    @staticmethod
+    def _access_link_target_format(root: Path) -> str:
+        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_MARKER, ACCESS_LINK_FORMAT_INDEXED
+
+        marker = root / ACCESS_LINK_FORMAT_MARKER
+        if not marker.is_file():
+            return "legacy-v0"
+        if json.loads(marker.read_text(encoding="utf-8")) != {"format": ACCESS_LINK_FORMAT_INDEXED}:
+            raise RuntimeError("access_link_store_target_format_unsupported")
+        return ACCESS_LINK_FORMAT_INDEXED
+
+    def _planned_access_link_format_transition(self, target_slot: str) -> str | None:
+        """Detect a format change from the prepared, verified slot source."""
+        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_INDEXED, indexed_access_link_store_active
+
+        manifest = read_slot_manifest(target_slot) or {}
+        source = str(manifest.get("repo_dir") or "").strip()
+        if not source or not (Path(source) / "src" / "adaos").is_dir():
+            return None
+        target = self._access_link_target_format(Path(source))
+        current = ACCESS_LINK_FORMAT_INDEXED if indexed_access_link_store_active(get_ctx().sql) else "legacy-v0"
+        return f"{current} -> {target}" if current != target else None
 
     async def _spawn_sidecar_locked(self, *, reason: str = "supervisor.sidecar.start") -> None:
         proc = self._sidecar_proc
@@ -7550,6 +7649,7 @@ class SupervisorManager:
             profile_trigger=None,
             skip_pending_update=True,
         )
+        await asyncio.to_thread(self._prepare_access_link_runtime_format, env, cwd, passive=True)
         proc = await asyncio.to_thread(
             subprocess.Popen,
             argv or command or [],
@@ -7560,7 +7660,7 @@ class SupervisorManager:
             stdout=None,
             stderr=None,
             start_new_session=(os.name != "nt"),
-            creationflags=(int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0),
+            creationflags=(int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | protected_creationflags() if os.name == "nt" else 0),
         )
         self._process_supervisor.track_candidate(proc)
         proc._adaos_runtime_instance_id = runtime_instance_id
@@ -8473,6 +8573,17 @@ class SupervisorManager:
                 "message": "candidate prewarm skipped: target slot is unavailable",
             }
 
+        format_transition = await asyncio.to_thread(self._planned_access_link_format_transition, resolved_target)
+        if format_transition:
+            # This is a declared storage-format boundary, not an unexpected
+            # failed warm switch. Use the normal countdown/drain, then let
+            # the new controller launch the sole active format writer.
+            return {
+                "attempted": False,
+                "state": "format_transition_cold",
+                "message": f"planned cold access-link format transition: {format_transition}",
+            }
+
         runtime_snapshot = await asyncio.to_thread(self.status)
         candidate_slot = str(runtime_snapshot.get("candidate_slot") or "").strip().upper()
         transition_mode = str(runtime_snapshot.get("transition_mode") or "").strip().lower()
@@ -8719,6 +8830,7 @@ class SupervisorManager:
         self._managed_runtime_api_identity_verified = False
         self._managed_runtime_api_identity_observed_at = None
         self._managed_runtime_api_identity = {}
+        self._managed_runtime_boot_pending = False
         self._process_supervisor.track_candidate(None)
         self._candidate_slot = None
         self._candidate_runtime_instance_id = None
@@ -10146,4 +10258,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    ensure_protected_process_priority("supervisor")
     main()

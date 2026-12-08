@@ -7,6 +7,9 @@ SUPERVISOR_BOOTSTRAP_PATHS: tuple[str, ...] = (
     "pyproject.toml",
     "src/adaos/build_info.py",
     "src/adaos/apps/supervisor.py",
+    "src/adaos/services/process_resource_policy.py",
+    "src/adaos/services/runtime_boot_progress.py",
+    "src/adaos/adapters/db/access_link_store.py",
     "src/adaos/apps/supervisor_runtime/__init__.py",
     "src/adaos/apps/supervisor_runtime/api.py",
     "src/adaos/apps/supervisor_runtime/config.py",
@@ -83,6 +86,7 @@ SUPERVISOR_BOOTSTRAP_PATHS: tuple[str, ...] = (
 )
 
 SIDECAR_CONTROLLED_PATHS: tuple[str, ...] = (
+    "src/adaos/services/process_resource_policy.py",
     "src/adaos/services/realtime_sidecar.py",
     "src/adaos/services/realtime_rtc.py",
     "src/adaos/services/realtime_root_route.py",

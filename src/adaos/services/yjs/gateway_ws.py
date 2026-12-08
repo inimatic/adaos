@@ -2187,6 +2187,18 @@ class DiagnosticYRoom(YRoom):
                             update, sync_mode = encode_server_sync_update(
                                 self.ydoc, inbound_payload or b"\x00", replay_budget=replay_budget,
                             )
+                            replay_evidence = None
+                            if sync_mode.endswith("_full"):
+                                from adaos.services.runtime_identity import runtime_instance_id
+
+                                replay_evidence = {
+                                    "webspace_id": self._diag_room_id(),
+                                    "mode": sync_mode,
+                                    "yws_attempt_id": _CURRENT_YWS_ATTEMPT_ID.get(),
+                                    "runtime_instance_id": runtime_instance_id(),
+                                    **replay_budget.evidence(),
+                                }
+                                _ylog.warning("yws document-state mismatch evidence=%s", replay_evidence)
                             if update is None:
                                 _ylog.warning("yws projection replay circuit open webspace=%s mode=%s", self._diag_room_id(), sync_mode)
                                 from adaos.services.incident_registry import record_incident
@@ -2196,7 +2208,7 @@ class DiagnosticYRoom(YRoom):
                                     domain="core.yjs", component="sync_protocol", source="gateway_ws",
                                     summary="Yjs closed a connection with a repeated document-state mismatch.",
                                     fingerprint_parts=("yjs_document_state", self._diag_room_id(), sync_mode),
-                                    evidence={"webspace_id": self._diag_room_id(), "mode": sync_mode},
+                                    evidence=replay_evidence or {"webspace_id": self._diag_room_id(), "mode": sync_mode},
                                     tags=("sync", "document_recovery"),
                                 )
                                 close = getattr(websocket, "aclose", None) or getattr(websocket, "close", None)

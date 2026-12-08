@@ -7,6 +7,11 @@ import os
 from pathlib import Path
 import socket
 
+if __name__ == "__main__":
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
+    publish_runtime_boot_phase("entrypoint")
+
 import uvicorn
 
 
@@ -36,6 +41,10 @@ def run(host: str, port: int, *, isolated: bool = False) -> None:
         raise RuntimeError("checkout_child_requires_supervisor_identity")
 
     _assert_bind_free(host, port)
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
+    if not isolated:
+        publish_runtime_boot_phase("context")
     from adaos.apps.bootstrap import init_ctx
     from adaos.apps.cli.commands.api import (
         _advertise_base, _cleanup_pidfile, _configure_runtime_endpoint_env,
@@ -74,6 +83,8 @@ def run(host: str, port: int, *, isolated: bool = False) -> None:
         register_active_runtime_memory_profile(profile)
         restore_handlers = _install_runtime_profile_signal_handlers(profile)
         try:
+            if not isolated:
+                publish_runtime_boot_phase("api_start")
             uvicorn.run(
                 app, host=host, port=port, loop=_uvicorn_loop_mode(), reload=False,
                 workers=1, access_log=False, log_config=None, ws_per_message_deflate=False,
@@ -93,6 +104,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8777)
     parser.add_argument("--isolated", action="store_true")
     args = parser.parse_args()
+    if not args.isolated:
+        from adaos.services.process_resource_policy import ensure_protected_process_priority
+
+        ensure_protected_process_priority("core")
     run(args.host, args.port, isolated=args.isolated)
 
 

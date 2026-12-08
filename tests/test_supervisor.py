@@ -3141,9 +3141,10 @@ def test_prepare_worker_fails_after_candidate_prewarm_deferrals_are_exhausted(
     assert cleanup_calls == [("supervisor.candidate.defer_not_ready", "B")]
 
 
-def test_prepare_worker_uses_cold_transition_when_warm_switch_is_disabled(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("format_transition", [False, True])
+def test_prepare_worker_uses_planned_cold_transition(monkeypatch, tmp_path, format_transition) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
-    monkeypatch.setenv("ADAOS_SUPERVISOR_WARM_SWITCH_ENABLED", "0")
+    monkeypatch.setenv("ADAOS_SUPERVISOR_WARM_SWITCH_ENABLED", "1" if format_transition else "0")
     monkeypatch.delenv("ADAOS_SUPERVISOR_COLD_CUTOVER_FALLBACK", raising=False)
     monkeypatch.setattr(
         supervisor,
@@ -3173,8 +3174,8 @@ def test_prepare_worker_uses_cold_transition_when_warm_switch_is_disabled(monkey
     async def _candidate_prewarm(*, target_slot: str | None):
         return {
             "attempted": False,
-            "state": "skipped",
-            "message": "warm switch is disabled",
+            "state": "format_transition_cold" if format_transition else "skipped",
+            "message": "declared format transition" if format_transition else "warm switch is disabled",
         }
 
     monkeypatch.setattr(manager, "_request_runtime_shutdown", _shutdown)
@@ -3200,7 +3201,7 @@ def test_prepare_worker_uses_cold_transition_when_warm_switch_is_disabled(monkey
     assert status["state"] == "restarting"
     assert status["phase"] == "launch"
     assert status["target_slot"] == "B"
-    assert status["candidate_prewarm_state"] == "skipped"
+    assert status["candidate_prewarm_state"] == ("format_transition_cold" if format_transition else "skipped")
     assert lifecycle_calls == ["shutdown", "stopped"]
     assert activated_slots == ["B"]
 

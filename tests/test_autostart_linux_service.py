@@ -43,6 +43,9 @@ def test_linux_autostart_service_restarts_after_clean_exit(monkeypatch, tmp_path
     assert "StartLimitIntervalSec=300" in text
     assert "StartLimitBurst=10" in text
     assert "MemoryMax=" not in text
+    assert "Nice=0" in text
+    assert "IOSchedulingClass=best-effort" in text
+    assert "IOSchedulingPriority=4" in text
 
 
 def test_linux_system_service_sets_memory_limits(tmp_path: Path) -> None:
@@ -88,6 +91,9 @@ def test_linux_handoff_unit_migration_adds_process_kill_mode(monkeypatch, tmp_pa
     assert result["ok"] is True
     assert result["changed"] is True
     assert "KillMode=process" in service_path.read_text(encoding="utf-8")
+    assert "Nice=0" in service_path.read_text(encoding="utf-8")
+    assert calls == [["systemctl", "daemon-reload"]]
+    assert autostart.ensure_linux_process_handoff_unit()["changed"] is False
     assert calls == [["systemctl", "daemon-reload"]]
 
 
