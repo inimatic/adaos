@@ -156,6 +156,30 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
     assert runtime_selection.selected_application(ctx, "other", "scenario", "helper", workspace_is_dev=False) is None
 
 
+@pytest.mark.parametrize(
+    ("lookup", "source"),
+    [
+        ("application_ids_for_entrypoint", "definition_candidates"),
+        ("runtime_application_ids_for_entrypoint", "runtime_candidates"),
+    ],
+)
+def test_unprepared_entrypoint_compatibility_scan_reports_slow_source(registry, monkeypatch, lookup, source):
+    r = registry
+    warnings = []
+    clock_values = iter((1.0, 1.3))
+    monkeypatch.setattr(r.store, "_navigation_projection", lambda: SimpleNamespace(
+        lookup=lambda *_args, **_kwargs: None,
+    ))
+    monkeypatch.setattr(r.store, "_entrypoint_index_for_paths", lambda *_args: ("sample",))
+    monkeypatch.setattr(store_module.time, "perf_counter", lambda: next(clock_values))
+    monkeypatch.setattr(store_module._log, "warning", lambda message, *args: warnings.append(message % args))
+
+    assert getattr(r.store, lookup)("scenario:editor") == ("sample",)
+    assert len(warnings) == 1
+    assert f"source={source}" in warnings[0]
+    assert "candidate_paths=1" in warnings[0]
+
+
 def test_selected_release_and_installation_edges_follow_owner_changes(registry):
     r = registry
     stable = release(r.app, "stable_screen", version="0.9.0")

@@ -6,6 +6,7 @@ import copy
 from functools import lru_cache
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -23,6 +24,10 @@ from adaos.domain.application import (
 )
 from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+
+
+_log = logging.getLogger(__name__)
+_SLOW_ENTRYPOINT_COMPATIBILITY_SCAN_MS = 250.0
 
 
 class ApplicationStoreError(RuntimeError):
@@ -244,8 +249,10 @@ class ApplicationStore:
         # Compatibility only for a not-yet-prepared profile (old/runtime
         # startup/standalone store). A dirty current projection never falls
         # through to an unrelated definition scan.
-        return self._entrypoint_index_for_paths(
-            presentation_ref, (self.root / "definitions").glob("*/current.json")
+        return self._entrypoint_compatibility_lookup(
+            presentation_ref,
+            (self.root / "definitions").glob("*/current.json"),
+            source="definition_candidates",
         )
 
     def runtime_application_ids_for_entrypoint(self, presentation_ref: str) -> tuple[str, ...]:
@@ -266,15 +273,38 @@ class ApplicationStore:
             raise RuntimeChannelConflict(str(exc)) from exc
         if projected is not None:
             return projected
+        fallback_started = time.perf_counter()
         root = self.root
         keys = {path.stem for path in (root / "runtime_channels").glob("*.sqlite3")}
         keys.update(
             _key(selection.application_id)
             for selection in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
         )
-        return self._entrypoint_index_for_paths(
-            presentation_ref, (root / "definitions" / key / "current.json" for key in keys)
+        return self._entrypoint_compatibility_lookup(
+            presentation_ref,
+            (root / "definitions" / key / "current.json" for key in keys),
+            source="runtime_candidates",
+            started_at=fallback_started,
         )
+
+    def _entrypoint_compatibility_lookup(
+        self, presentation_ref: str, paths: Iterable[Path], *, source: str,
+        started_at: float | None = None,
+    ) -> tuple[str, ...]:
+        """Measure the legacy path used only before profile readiness."""
+        started = started_at if started_at is not None else time.perf_counter()
+        candidates = tuple(paths)
+        result = self._entrypoint_index_for_paths(presentation_ref, candidates)
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        if duration_ms >= _SLOW_ENTRYPOINT_COMPATIBILITY_SCAN_MS:
+            _log.warning(
+                "application entrypoint compatibility scan slow source=%s "
+                "candidate_paths=%d duration_ms=%.3f",
+                source,
+                len(candidates),
+                duration_ms,
+            )
+        return result
 
     @staticmethod
     def _entrypoint_index_for_paths(
