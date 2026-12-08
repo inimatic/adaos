@@ -240,6 +240,16 @@ def authoring_contract():
                                  "with reason_code. Never fabricate a receipt. A duplicate returns the recorded outcome without calling apply. "
                                  "read_confirmed_action(response_id) is the corresponding read-only check. Only ready allows handling. "
                                  "handled, in_progress, reconciliation_required and unavailable require no repeated effect.",
+                     "reviewed_draft_intake": "A signed builder.project.create creates a private draft. Keep its original "
+                                  "input_text as the Change request and source_message_id as the author's provenance. "
+                                  "If recording the completed creation as a Change issue, use the governed Issue contract: "
+                                  "status='resolved', kind='process_constraint', lane='prototype', an actual observable "
+                                  "nonempty acceptance_criteria list, the owner-issued draft identity in source_ref, "
+                                  "and source_message_ids containing the original message. A completed procedural check "
+                                  "is excluded from subsequent product work. Do not turn the author's brief into multiple "
+                                  "open requirements. Additional product checks come from separately reviewed additions. "
+                                  "Keep chat provenance in the scoped draft session and governed Change. The portable "
+                                  "Project manifest accepts only its declared development fields, such as domain_packs.",
                      "prototype_edit": "For builder.prototype.edit inside handle_confirmed_action use the component in "
                                 "choice.project_ref, the signed input_text and source webspace. Use prototype.submit_request "
                                 "with source_kind='chat', expected_ui_revision=choice.prototype_revision, the reviewed "
