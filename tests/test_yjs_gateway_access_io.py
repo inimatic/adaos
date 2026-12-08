@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -88,6 +89,25 @@ async def test_browser_control_overload_is_retriable_not_access_denied_or_allowe
 
 
 @pytest.mark.asyncio
+async def test_unavailable_access_facts_are_retryable_not_positive_admission(monkeypatch):
+    from adaos.services import access_links
+
+    def unavailable(*_args):
+        raise OSError("fixture store unavailable")
+
+    monkeypatch.setattr(access_links, "authorize_link", unavailable)
+    monkeypatch.setattr(gateway_ws, "_browser_env_rejected_reason", lambda *_args: None)
+    monkeypatch.setattr(gateway_ws, "_development_webspace_access_denied", lambda *_args, **_kwargs: False)
+    with pytest.raises(HTTPException) as error:
+        await gateway_ws.browser_session_authorize(
+            request=None, dev="fixture-browser", ws="desktop",
+            x_adaos_route_authenticated=None, x_adaos_development_access=None,
+        )
+    assert error.value.status_code == 503
+    assert error.value.detail == "browser_control_busy"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('desktop_id', [None, 'dev2'])
 async def test_idle_desktop_revocation_watcher_constructs_policy_off_loop(monkeypatch, desktop_id):
     owner = threading.get_ident()
@@ -102,6 +122,7 @@ async def test_idle_desktop_revocation_watcher_constructs_policy_off_loop(monkey
             assert threading.get_ident() != owner
             entered.set()
             assert release.wait(2)
+            self.access = SimpleNamespace(read_batch=nullcontext)
 
         def require(self, actor, space, *, administer=False):
             assert threading.get_ident() != owner
