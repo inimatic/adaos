@@ -17,7 +17,8 @@ def observe(connection, source_id, channel):
     turn = connection.execute(
         """SELECT t.job_id, t.delivery_done, t.delivery_outcome, t.external_id, t.web_revision,
                   json_extract(t.route_json, '$.io_type') AS transport,
-                  f.message_id IS NOT NULL AS final_present
+                  f.message_id IS NOT NULL AS final_present,
+                  json_extract(f.meta_json, '$.dialog_error_class') IS NOT NULL AS dialog_failed
            FROM conversation_messages h JOIN conversation_inference_turns t ON t.source_id=h.message_id
            LEFT JOIN conversation_messages f ON f.message_id=t.reply_id
                AND f.conversation_id=h.conversation_id AND f.thread_id IS h.thread_id
@@ -30,6 +31,8 @@ def observe(connection, source_id, channel):
     if not turn or (turn["transport"] or "web") != channel or not turn["job_id"]:
         return {"channel": channel, "status": "accepted_turn_not_observed"}
     report = {"channel": channel, "status": "awaiting_final", "final_in_history": bool(turn["final_present"])}
+    if turn["final_present"]:
+        report["dialog_error"] = bool(turn["dialog_failed"])
     if not turn["delivery_done"]:
         return report
     expected_outcome = "web" if channel == "web" else "delivered"
@@ -88,6 +91,7 @@ def main():
     parser.add_argument("--channel", choices=("web", "telegram", "max"), required=True)
     parser.add_argument("--source-message-id", required=True)
     parser.add_argument("--require-edit", action="store_true", help="Require a provider-confirmed edit of the first status")
+    parser.add_argument("--require-no-dialog-error", action="store_true", help="Reject a delivered Router error message")
     args = parser.parse_args()
     if args.require_edit and args.channel == "web":
         parser.error("--require-edit applies to a messenger")
@@ -102,7 +106,7 @@ def main():
     accepted = {"original_message_edited"} if args.require_edit else {
         "reply_recorded", "original_message_edited", "final_sent_once",
     }
-    return 0 if result["status"] in accepted else 1
+    return 0 if result["status"] in accepted and (not args.require_no_dialog_error or result.get("dialog_error") is False) else 1
 
 
 if __name__ == "__main__":

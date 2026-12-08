@@ -87,6 +87,20 @@ def observe_stand_turn(source, channel):
         return observe(con, source, channel)["status"]
 
 
+def test_stand_distinguishes_a_delivered_router_error_from_a_reply(turn):
+    source, address = turn
+    wait.record(source, "job", 1, "processing", "en", "user:alice")
+    conversation_response.materialize_response(
+        {"content": [{"type": "text", "text": "The request failed"}]}, **address,
+        source="router.voice_chat", meta={"source_message_id": source, "dialog_error_class": "tool_non_ok"},
+        route_id="voice_chat", request_id=source, publish_chat_event=False)
+    delivery.reconcile_once(SimpleNamespace(publish=lambda _: None), now=time.time() + 1)
+    stand = Path(__file__).resolve().parents[1] / "e2e/stand/observe-builder-channel-turn.py"
+    with get_ctx().sql.connect(read_only=True) as con:
+        result = runpy.run_path(str(stand))["observe"](con, source, "web")
+    assert result["status"] == "reply_recorded" and result["dialog_error"]
+
+
 def outbound_command(transport, events):
     if transport == "telegram":
         body = next(
