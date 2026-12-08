@@ -1,0 +1,168 @@
+"""Provisional internal read contract for domain-owned resource registries.
+
+This is an adapter design seam, not a registered runtime provider, SDK export,
+wire ABI, authorization mechanism or universal resource store. Existing domain
+schemas, authorities and commands remain authoritative. Qualify the first
+Application projection adapter and a second provider before stabilizing it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Generic, Literal, Mapping, Protocol, TypeVar
+
+from adaos.domain.personalization_access import ActorContext, ScopeRef
+
+
+ResourceRevision = str | int
+RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
+RegistryReadStatus = Literal[
+    "ready", "stale", "partial", "unknown", "unavailable", "invalid",
+    "not_found", "denied", "unsupported", "resync_required",
+]
+T_co = TypeVar("T_co", covariant=True)
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryCut:
+    """Opaque owner-issued collection checkpoint, not a resource revision.
+
+    The issuing provider binds the token to source epoch, scope, normalized
+    query/view and verified caller context. Never compare tokens from different
+    sources or infer permissions from one. A provider validates continuity.
+    """
+
+    authority_ref: str
+    collection_ref: str
+    token: str
+
+    def __post_init__(self) -> None:
+        for value in (self.authority_ref, self.collection_ref, self.token):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("registry cut requires owner, collection and token")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryReadConstraint:
+    """A requested guarantee; an adapter must not silently relax it."""
+
+    mode: RegistryReadMode = "current"
+    cut: RegistryCut | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("current", "at_least", "exact", "last_known"):
+            raise ValueError("unsupported registry read mode")
+        if (self.mode in ("at_least", "exact")) != (self.cut is not None):
+            raise ValueError("at_least/exact require a cut; other modes do not")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryRecord(Generic[T_co]):
+    """An authorized, detached domain representation and its own revision."""
+
+    resource_ref: str
+    revision: ResourceRevision
+    value: T_co
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryPage(Generic[T_co]):
+    """Bounded query result. A ready empty page differs from unavailable data.
+
+    Payloads retain domain types/provenance. The provider authorizes rows,
+    fields, related refs and cursors at every page, including exact snapshots.
+    A stale or partial page is not authority for executing a command. A ready
+    change-aware page supplies its initial cut; continuation tokens preserve
+    the same query, ordering and cut or demand resynchronization.
+    """
+
+    status: RegistryReadStatus
+    cut: RegistryCut | None = None
+    records: tuple[RegistryRecord[T_co], ...] = ()
+    next_cursor: str | None = None
+    reason_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in (
+            "ready", "stale", "partial", "unknown", "unavailable", "invalid",
+            "not_found", "denied", "unsupported", "resync_required",
+        ):
+            raise ValueError("unsupported registry read status")
+        if self.status not in ("ready", "stale", "partial") and (
+            self.records or self.next_cursor is not None
+        ):
+            raise ValueError("failed/resync read cannot expose records or continuation")
+        if self.next_cursor is not None and self.cut is None:
+            raise ValueError("page continuation requires a collection cut")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryChange:
+    """Authorized invalidation/tombstone, never a grant or a domain command.
+
+    A removal may also mean loss of visibility; do not reveal private owner
+    facts in that case. The event reference must support safe deduplication.
+    """
+
+    event_ref: str
+    resource_ref: str
+    kind: Literal["upsert", "remove"]
+    revision: ResourceRevision | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryChangeBatch:
+    """Ordered, bounded changes since one cut, or an explicit resync/failure.
+
+    No total ordering across owners is implied. Persist the new checkpoint
+    only after successful consumer application. Even an empty batch can
+    advance a provider-issued cut after authorized filtering/checkpointing.
+    """
+
+    status: Literal["ready", "resync_required", "unavailable", "denied", "unsupported"]
+    after: RegistryCut
+    next_cut: RegistryCut | None = None
+    changes: tuple[RegistryChange, ...] = ()
+    has_more: bool = False
+    reason_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in ("ready", "resync_required", "unavailable", "denied", "unsupported"):
+            raise ValueError("unsupported registry change status")
+        if self.status == "ready":
+            if self.next_cut is None:
+                raise ValueError("ready change batch requires a checkpoint")
+            if (self.after.authority_ref, self.after.collection_ref) != (
+                self.next_cut.authority_ref, self.next_cut.collection_ref
+            ):
+                raise ValueError("change batch cannot cross registry owners/collections")
+        elif self.next_cut is not None or self.changes or self.has_more:
+            raise ValueError("failed/resync batch cannot advance or expose changes")
+
+
+class RegistryReadPort(Protocol[T_co]):
+    """Optional get/query/change profile behind trusted Core ingress.
+
+    Each adapter delegates to an existing domain owner/read model, applies its
+    policy and bounds work. ``actor`` is the verified Core context, not an
+    untrusted actor supplied in a request. Reject conflicting wire claims.
+    Requests use the owning resource.query/domain schema; this port does not
+    define an arbitrary query language or mutation API. Providers without a
+    change/consistency profile return explicit unsupported results.
+    """
+
+    def get(
+        self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, view: str = "summary",
+    ) -> RegistryPage[T_co]:
+        """Exact lookup: at most one visible record, or a typed non-ready result."""
+        ...
+
+    def query(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint,
+    ) -> RegistryPage[T_co]: ...
+
+    def changes(
+        self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef, limit: int,
+    ) -> RegistryChangeBatch: ...

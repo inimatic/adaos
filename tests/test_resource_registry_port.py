@@ -1,0 +1,64 @@
+"""Shape-level checks only; provider integration and access remain open."""
+
+import pytest
+
+from adaos.ports.resource_registry import (
+    RegistryChange,
+    RegistryChangeBatch,
+    RegistryCut,
+    RegistryPage,
+    RegistryRecord,
+    RegistryReadConstraint,
+)
+
+
+def test_registry_cut_is_owner_and_collection_scoped():
+    with pytest.raises(ValueError):
+        RegistryCut("", "applications", "token")
+    before = RegistryCut("hub:owner", "applications", "first")
+    after = RegistryCut("hub:owner", "applications", "next")
+    assert RegistryChangeBatch("ready", before, after).next_cut == after
+    for other in (
+        RegistryCut("hub:other", before.collection_ref, "next"),
+        RegistryCut(before.authority_ref, "devices", "next"),
+    ):
+        with pytest.raises(ValueError, match="cannot cross"):
+            RegistryChangeBatch("ready", before, other)
+
+
+def test_requested_read_consistency_is_explicit():
+    cut = RegistryCut("hub:owner", "applications", "first")
+    assert RegistryReadConstraint("exact", cut).cut == cut
+    assert RegistryReadConstraint("at_least", cut).mode == "at_least"
+    assert RegistryReadConstraint().mode == "current"
+    assert RegistryReadConstraint("last_known").cut is None
+    for mode in ("exact", "at_least"):
+        with pytest.raises(ValueError):
+            RegistryReadConstraint(mode)
+    with pytest.raises(ValueError):
+        RegistryReadConstraint("current", cut)
+
+
+def test_resync_does_not_advance_checkpoint_or_expose_changes():
+    cut = RegistryCut("hub:owner", "applications", "first")
+    change = RegistryChange("event:opaque", "application:demo", "remove")
+    assert RegistryChangeBatch("resync_required", cut).next_cut is None
+    with pytest.raises(ValueError):
+        RegistryChangeBatch("resync_required", cut, next_cut=cut)
+    with pytest.raises(ValueError):
+        RegistryChangeBatch("denied", cut, changes=(change,))
+    with pytest.raises(ValueError):
+        RegistryChangeBatch("ready", cut)
+
+
+def test_ready_empty_and_unavailable_are_not_the_same_read():
+    cut = RegistryCut("hub:owner", "applications", "first")
+    assert RegistryPage("ready", cut).records == ()
+    assert RegistryPage("ready", cut) != RegistryPage("unavailable")
+    record = RegistryRecord("application:demo", 1, {"title": "Demo"})
+    with pytest.raises(ValueError, match="cannot expose"):
+        RegistryPage("denied", records=(record,))
+    with pytest.raises(ValueError, match="cannot expose"):
+        RegistryPage("resync_required", cut, next_cursor="old")
+    with pytest.raises(ValueError, match="requires a collection cut"):
+        RegistryPage("ready", next_cursor="unbound")
