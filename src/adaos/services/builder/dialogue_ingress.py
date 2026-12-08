@@ -261,6 +261,20 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
     return requested
 
 
+def _turn_locale(meta, user_id):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.personalization_runtime import current_user_profile_service
+
+    language = meta.get("locale") or meta.get("language_code") or meta.get("language")
+    if not language:
+        try:
+            profile = current_user_profile_service().get_profile(user_id, actor=SubjectRef("user", user_id))
+            language = profile.language or profile.locale
+        except PermissionError:
+            pass
+    return normalize_builder_locale(language)
+
+
 def current_turn() -> dict:
     from adaos.sdk.io.context import get_current_meta
     invocation = current_invocation() or {}
@@ -278,14 +292,14 @@ def current_turn() -> dict:
         plans = development_tickets._publisher_plans("applications.develop")
     except PermissionError:
         return _unavailable("development_access_required", "request_development_access")
+    meta = get_current_meta()
     with router_topic_context(source_id=source):
         turn = conversation_store.owned_user_turn(source, webspace_id=workspace, channel_id=conversation_links.BUILDER_CHANNEL_ID,
                                                   owner=conversation_links.BUILDER_OWNER)
-    if not turn:
-        return _unavailable("source_message_unavailable", "reopen_original_topic")
+        if not turn:
+            return _unavailable("source_message_unavailable", "reopen_original_topic")
+        locale = _turn_locale(meta, user["id"])
     thread = turn["thread_id"]
-    meta = get_current_meta()
-    locale = normalize_builder_locale(meta.get("locale") or meta.get("language_code") or meta.get("language"))
     base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],
             "webspace_id": workspace, "focus_ref": invocation.get("conversation_focus_ref") or actor, "locale": locale}
     if actor.startswith(("transport:telegram:", "transport:max:")):

@@ -14,6 +14,15 @@ from test_notification_runtime import notification_runtime
 
 
 def test_current_turn_binds_persisted_message_and_primary_project(monkeypatch):
+    from adaos.sdk.io.context import io_meta
+    from adaos.services import personalization_runtime
+
+    def profile(uid, *, actor):
+        assert uid == actor.id == "alice"
+        return SimpleNamespace(language="ru", locale="en-US")
+
+    monkeypatch.setattr(personalization_runtime, "current_user_profile_service",
+                        lambda: SimpleNamespace(get_profile=profile))
     ws = "turn-" + uuid4().hex
     address = {"conversation_id": "chat." + ws, "webspace_id": ws, "owner": links.BUILDER_OWNER}
     store.upsert_conversation(**address)
@@ -43,6 +52,9 @@ def test_current_turn_binds_persisted_message_and_primary_project(monkeypatch):
         message(source, thread, "Which project is open?")
         message("later-" + ws, thread, "later")
         turn = current_turn()
+        assert turn["locale"] == "ru"
+        with io_meta({"language_code": "en-GB"}):
+            assert current_turn()["locale"] == "en"
         assert (turn["actor_ref"], turn["scope"], turn["application_id"], turn["thread_id"]) == (
             "user:alice", "application", "app-edited", thread)
         assert turn["text"] == "Which project is open?"
