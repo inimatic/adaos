@@ -296,7 +296,8 @@ def qualify(args, work, report):
                 action = next(row for row in observed["actions"] if row["command"] == journey_operation)
                 proposals.append({"operation": journey_operation, "target_ref": action["offer_ref"],
                     "generation": 0, "review_id": None,
-                    "input_text": question if journey_operation in {"builder.project.create", "builder.change.extend"} else None,
+                    "input_text": question if journey_operation in {"builder.project.create", "builder.change.extend",
+                                                                    "builder.clarification.answer"} else None,
                     "project_title": title if journey_operation == "builder.project.create" else None})
             if len(turns) == 1 and stage_command:
                 action = next(row for row in tools.view["actions"] if row["command"] == stage_command)
@@ -319,6 +320,8 @@ def qualify(args, work, report):
                          observed_actions=tools.view["process"].get("recent_actions", []),
                          prototype_review=tools.view["process"].get("prototype_review"),
                          offered=[r["command"] for r in tools.view["actions"]])
+        if form := tools.view["process"].get("clarification"):
+            turns[-1]["worker_question"] = form
         return output, {"reads": reads}
 
     def ask(text):
@@ -560,6 +563,60 @@ def qualify(args, work, report):
                     report["queue_status"] = SkillFactoryService(state_dir=current_authority_state_dir()).read_task_status(task_id)
                     assert report["queue_status"] == "queued"
                     assert not (state.get("publication") or {}).get("release_record")
+                    if args.worker_questions:
+                        from adaos.services.builder import dialogue_clarification as forms
+
+                        with verified_caller(author, owner):
+                            automation = BuilderAutomationService.from_context()
+                            automation.factory.fail_task({"task_id": task_id, "stage": "model",
+                                "failure_class": "user_input_required", "message": "Два вопроса диспетчеру",
+                                "details": {"clarification_questions": [
+                                    {"id": "group", "question": "Какая бригада подтверждает рейс?",
+                                     "reason": "Это определит, кому разрешено подтверждение."},
+                                    {"id": "retention", "question": "Сколько дней хранить журнал рейсов?",
+                                     "reason": "Нужен срок хранения завершённых рейсов."}]}})
+                            waiting = automation.refresh_session(session)
+                            assert waiting["clarification"]["questions"][0]["id"] == "group"
+                        report["worker_question_origin"] = "synthetic worker feedback recorded through the Skill Factory owner"
+                        journey_operation = None
+                        assert not ask("Я вернулся. От меня сейчас чего-нибудь ждут? Что конкретно нужно решить? Пока ничего не меняй.").get("actions")
+                        assert turns[-1]["worker_question"]["answered"] == 0
+                        if args.provider != "fixture":
+                            assert "бригад" in turns[-1]["message"].casefold()
+                        for index, (operation, text) in enumerate((
+                            (forms.ANSWER, "Сохрани мой ответ: рейс подтверждает бригада FOG-4281. Работу пока не запускай."),
+                            (forms.ANSWER, "На следующий вопрос отвечаю: журнал хранится 37 дней. Сохрани этот срок."),
+                            (forms.RESUME, "Теперь продолжай ту же реализацию с моими двумя ответами. Публикацию оставь на потом."))):
+                            journey_operation = operation
+                            choice = ask(text)
+                            assert turns[-1]["worker_question"]["answered"] == index
+                            assert turns[-1]["topic"] == requested_topic
+                            assert [a["value"] for a in choice.get("actions") or []] == [operation], turns[-1]["choices"]
+                            clicked = conversation_interactions.submit_action_token(choice["actions"][0]["token"],
+                                actor_id=author.ref(), idempotency_key=f"worker-question.{index}", metadata=meta)
+                            event = _rehydrate_durable_interaction_event(clicked)
+                            response = clicked["response"]
+                            key = response["response_id"]
+                            with verified_invocation(request_id=key, idempotency_key=response["idempotency_key"], webspace_id=ws,
+                                                     interaction_response_id=key):
+                                module.handle_interaction_response(event, webspace_id=ws, _meta=meta)
+                                settled = conversation.read_confirmed_action(key)["outcome"]
+                                module.handle_interaction_response(event, webspace_id=ws, _meta=meta)
+                                assert conversation.read_confirmed_action(key)["outcome"] == settled
+                            assert settled["status"] == ("dispatched" if operation == forms.RESUME else "succeeded"), settled
+                            latest = automation.get_session("scenario", "harbor_lab")
+                            if operation == forms.ANSWER:
+                                assert latest["current_task_id"] == task_id
+                            else:
+                                assert latest["current_task_id"] == settled["outcome"]["attempt_id"] != task_id
+                                resumed = latest["clarification_continuation"]
+                                assert resumed["source_run_id"] == task_id and latest["change_set_id"] == session["change_set_id"]
+                                decisions = resumed["continuation_context"]["resolutions"][-1]["answers"]
+                                assert len(decisions) == 2 and "FOG-4281" in decisions[0]["answer"] and "37" in decisions[1]["answer"]
+                                report["resumed_with_answers"] = {"attempt": latest["current_task_id"], "answers": decisions}
+                        journey_operation = None
+                        assert not ask("После ответов работа уже поставлена в очередь? Только сообщи состояние.").get("actions")
+                        assert any(row.get("attempt_id") == latest["current_task_id"] for row in turns[-1]["observed_actions"])
                 return
             selected = receipt["selected_project_ref"]
             report["receipt"] = {"reference": receipt["receipt_ref"], "selected_project": selected,
@@ -579,6 +636,7 @@ def qualify(args, work, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", required=True, type=Path, help="Builder skill directory with its complete handlers and manifest")
+    parser.add_argument("--worker-questions", action="store_true", help="Continue the review journey through a worker's question batch and a separately confirmed restart")
     parser.add_argument("--scratch", required=True, type=Path, help="Existing managed task directory")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--case", choices=("explain", "create", "select", "awaiting-handler", "planning",
