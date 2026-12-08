@@ -169,13 +169,15 @@ def test_slow_reply_coalesces_wait_edits_and_reconciles_the_original_copy_after_
     ]
 
 
+@pytest.mark.parametrize("reason", ["subscription", "provider_verification"])
 def test_web_shared_projection_and_private_viewer_reconnect_never_add_wait_text_to_history(
     turn,
+    reason,
 ):
     source, address = turn
     timeline = store.list_messages(address["conversation_id"])
     assert wait.overlays(timeline) == timeline
-    wait.record(source, "job", 0, "subscription", "en", "user:alice")
+    wait.record(source, "job", 0, reason, "en", "user:alice")
     assert wait.overlays(timeline, now=time.time() - 0.1) == timeline
     public = wait.overlays(timeline, now=time.time() + 1)
     key = public[-1]["id"]
@@ -190,7 +192,7 @@ def test_web_shared_projection_and_private_viewer_reconnect_never_add_wait_text_
     for who in ("alice", "bob"):
         with verified_caller(SubjectRef("user", who)):
             expected = (
-                {key: wait.notice("subscription", "en", personal=True)}
+                {key: wait.notice(reason, "en", personal=True)}
                 if who == "alice"
                 else {}
             )
@@ -201,6 +203,36 @@ def test_web_shared_projection_and_private_viewer_reconnect_never_add_wait_text_
     assert len(wait.overlays(store.list_messages(address["conversation_id"]))) == 2
     with verified_caller(SubjectRef("user", "alice")):
         assert not wait.personal_notices("desk", [key])
+
+
+def test_observer_offers_verification_only_for_the_held_personal_connection():
+    from adaos.services.ai.wait_status import admission_observer
+
+    changes = []
+    observe = admission_observer(lambda job, reason: changes.append((job, reason)))
+    record = {"job_id": "job", "status": "queued", "wait_reason": "provider"}
+    observe(record)
+    observe(
+        {
+            **record,
+            "funding_source": "managed",
+            "resume_action": "verify_personal_access",
+        }
+    )
+    observe({**record, "funding_source": "personal_subscription"})
+    observe(
+        {
+            **record,
+            "funding_source": "personal_subscription",
+            "resume_action": "verify_personal_access",
+        }
+    )
+    observe({**record, "status": "running"})
+    assert changes == [
+        ("job", "provider"),
+        ("job", "provider_verification"),
+        ("job", "processing"),
+    ]
 
 
 def test_lost_worker_emits_one_truthful_final_without_dispatching_inference(turn):

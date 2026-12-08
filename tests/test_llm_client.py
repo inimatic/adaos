@@ -490,6 +490,7 @@ def test_viewer_submit_never_downgrades_and_reuses_the_executing_root(monkeypatc
 @pytest.mark.parametrize("endpoint,jobs,allowed", [
     ("https://custom.invalid/v1/llm/response", None, True),
     ("https://custom.invalid/v1/llm/response", "https://custom.invalid/v1/llm/jobs", True),
+    ("https://custom.invalid/v1/hub/llm/response", "https://CUSTOM.invalid:443/v1/hub/llm/jobs", True),
     ("http://[::1]:8777/v1/llm/response", None, True),
     ("http://custom.invalid/v1/llm/response", None, False),
     ("https://custom.invalid/something-else", None, False),
@@ -509,7 +510,7 @@ def test_private_legacy_origin_retains_the_original_funding_destination(monkeypa
         if allowed:
             assert not llm._legacy_http_enabled()
             assert llm._root_llm_base_urls(SimpleNamespace(base_url="https://default.invalid")) == [
-                endpoint.removesuffix("/v1/llm/response")
+                endpoint.partition("/v1/")[0]
             ]
         else:
             with pytest.raises(llm.RootHttpError) as outcome:

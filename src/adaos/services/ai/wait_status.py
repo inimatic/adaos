@@ -5,6 +5,21 @@ from __future__ import annotations
 import logging
 
 
+def display_reason(record):
+    reason = record.get("wait_reason") if record.get("status") == "queued" else None
+    if (
+        reason == "provider"
+        and record.get("funding_source") == "personal_subscription"
+        and record.get("resume_action") == "verify_personal_access"
+    ):
+        return "provider_verification"
+    return (
+        reason
+        if reason in ("subscription", "provider", "service_demand")
+        else "processing"
+    )
+
+
 def admission_observer(consume):
     """Deliver only changes of state for an identified, durable job."""
     previous = None
@@ -19,9 +34,7 @@ def admission_observer(consume):
             or status not in ("queued", "running")
         ):
             return
-        reason = record.get("wait_reason") if status == "queued" else None
-        if reason not in ("subscription", "provider", "service_demand"):
-            reason = "processing"
+        reason = display_reason(record)
         marker = (job_id, status, reason)
         if previous == marker:
             return

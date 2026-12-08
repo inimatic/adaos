@@ -33,11 +33,17 @@ TEXT = {
         "Запрос ожидает доступности выбранного провайдера.",
         "Your request is waiting for the selected provider to become available.",
     ),
+    "provider_verification": (
+        "ChatGPT сообщил об исчерпании лимита. Когда доступ восстановится, откройте Subscription и нажмите «Verify access». Успешная проверка возобновит этот запрос.",
+        "ChatGPT reported that your allowance is exhausted. When access returns, open Subscription and choose Verify access. A successful check resumes this request.",
+    ),
 }
 
 
 def notice(reason, language, *, personal=False):
-    if reason not in TEXT or (reason in ("subscription", "provider") and not personal):
+    if reason not in TEXT or (
+        reason in ("subscription", "provider", "provider_verification") and not personal
+    ):
         reason = "processing"
     return TEXT[reason][0 if language == "ru" else 1]
 
@@ -263,7 +269,9 @@ def recover_failed_invocation(source, workspace, conversation, thread):
 
         notify_delivery_ready()
         return True
-    key = reply_for(source, workspace, conversation, "skill:builder_skill", thread=thread)
+    key = reply_for(
+        source, workspace, conversation, "skill:builder_skill", thread=thread
+    )
     return bool(key and store.get_message(key))
 
 

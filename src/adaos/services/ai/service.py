@@ -142,7 +142,7 @@ class AIService:
             if previous:
                 if previous['digest'] != fingerprint:
                     raise ValueError('ai_idempotency_conflict')
-                return self._snapshot(previous)
+                return self._snapshot(previous, db)
         if request['expected_binding'] != self.provider.binding_ref():
             raise AccountError('ai_connection_changed')
         toolset = None
@@ -182,7 +182,7 @@ class AIService:
             if previous:
                 if previous['digest'] != fingerprint:
                     raise ValueError('ai_idempotency_conflict')
-                return self._snapshot(previous)
+                return self._snapshot(previous, db)
             if request['expected_binding'] != self.provider.binding_ref():
                 raise AccountError('ai_connection_changed')
             from adaos.services.runtime_lifecycle import is_draining
@@ -285,8 +285,14 @@ class AIService:
             self._pump()
 
     @staticmethod
-    def _snapshot(row):
-        return {'job_id': row['id'], 'status': row['status'], 'wait_reason':row['wait_reason'] if row['status']=='queued' else None,
+    def _snapshot(row, db):
+        wait_reason = row['wait_reason'] if row['status'] == 'queued' else None
+        resume = {}
+        if wait_reason == 'provider' and db.execute(
+            'SELECT 1 FROM provider_windows WHERE binding=? AND reset IS NULL', (row['binding'],)
+        ).fetchone():
+            resume['resume_action'] = 'verify_personal_access'
+        return {**resume, 'job_id': row['id'], 'status': row['status'], 'wait_reason': wait_reason,
                 'output_text': row['output'],
                 'citations': json.loads(row['citations']), 'usage': json.loads(row['usage']),
                 'error': row['error'], 'input_digest': row['digest'], 'binding_ref': row['binding'],
@@ -299,9 +305,9 @@ class AIService:
         with self.store.db() as db:
             row = db.execute('SELECT * FROM attempts WHERE id=? AND principal=? AND consumer=?',
                              (job_id, principal, consumer)).fetchone()
-        if row is None:
-            raise KeyError('ai_attempt_not_found')
-        return self._snapshot(row)
+            if row is None:
+                raise KeyError('ai_attempt_not_found')
+            return self._snapshot(row, db)
 
     def execution_snapshot(self, principal, consumer, job_id):
         """Observe the anchor's exact consumer/owner cohort, not a closed turn."""

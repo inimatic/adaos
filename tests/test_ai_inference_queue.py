@@ -147,6 +147,8 @@ def test_confirmed_exhaustion_holds_only_this_binding_until_reset_or_owner_check
     provider.reject = None
     queued = submit(service, "two")
     assert queued["status"] == "queued" and queued["wait_reason"] == "provider"
+    assert queued["resume_action"] == "verify_personal_access"
+    assert submit(service, "two")["resume_action"] == "verify_personal_access"
     assert len(provider.calls) == 1
     service.store.clear_provider_window("different-account")
     service._pump()
@@ -161,6 +163,7 @@ def test_confirmed_exhaustion_holds_only_this_binding_until_reset_or_owner_check
     service._pump()
     assert settled(service, first)["status"] == "completed"
     assert settled(service, queued["job_id"])["status"] == "completed"
+    assert "resume_action" not in service.job("user:alice", "skill:chat", first)
     assert sorted(provider.calls) == [
         "private text independent",
         "private text one",

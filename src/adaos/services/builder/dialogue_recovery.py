@@ -6,6 +6,7 @@ import json
 
 from jsonschema import ValidationError
 
+from adaos.services.ai.wait_status import display_reason
 from adaos.services.builder import dialogue
 from adaos.services.builder.surface import builder_turn_decision
 
@@ -38,12 +39,7 @@ def read_accepted(row):
 
     status = record.get("status")
     if status in {"queued", "running"}:
-        reason = record.get("wait_reason") if status == "queued" else None
-        return {
-            "reason": reason
-            if reason in {"subscription", "provider", "service_demand"}
-            else "processing"
-        }
+        return {"reason": display_reason(record)}
     error = record.get("error")
     code = error.get("error") if isinstance(error, dict) else error
     if status in {"cancelled", "canceled"} or code == "llm_cancelled":

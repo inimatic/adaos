@@ -115,7 +115,7 @@ def _private_legacy_origin() -> str | None:
     viewer = current_caller()
     if viewer is None or viewer.kind != "user":
         return None
-    def origin(value: str, expected_path: str) -> str:
+    def origin(value: str, operation: str) -> str:
         parts = urlsplit(value)
         hostname = parts.hostname or ""
         try:
@@ -125,15 +125,19 @@ def _private_legacy_origin() -> str | None:
         if (
             hostname and (parts.scheme == "https" or (parts.scheme == "http" and loopback))
             and parts.username is None and parts.password is None
-            and not parts.query and not parts.fragment and parts.path.rstrip("/") == expected_path
+            and not parts.query and not parts.fragment
+            and parts.path.rstrip("/") in {f"/v1/llm/{operation}", f"/v1/hub/llm/{operation}"}
         ):
-            return f"{parts.scheme}://{parts.netloc}"
+            host = f"[{hostname}]" if ":" in hostname else hostname
+            port = parts.port
+            authority = f"{host}:{port}" if port is not None and port != (443 if parts.scheme == "https" else 80) else host
+            return f"{parts.scheme}://{authority}"
         raise ValueError("invalid private Root endpoint")
 
     try:
-        base = origin(endpoint, "/v1/llm/response")
+        base = origin(endpoint, "response")
         jobs = os.getenv("ADAOS_LLM_JOBS_ENDPOINT")
-        if jobs and origin(jobs, "/v1/llm/jobs") != base:
+        if jobs and origin(jobs, "jobs") != base:
             raise ValueError("private Root endpoints have different origins")
         return base
     except ValueError as exc:
