@@ -82,6 +82,10 @@ def _telegram_text_chunks(text: str, *, limit: int = 3500) -> list[str]:
     return chunks
 
 
+def dialog_operation_key(hub_id: str, bot_id: str, chat_id: str, correlation: str) -> str:
+    return f"tg-dialog:{hub_id or 'hub'}:{bot_id}:{chat_id}:{correlation}"
+
+
 def _telegram_output_projection(
     payload: Mapping[str, Any],
     meta: Mapping[str, Any],
@@ -141,7 +145,7 @@ def _telegram_output_projection(
         correlation = hashlib.sha256(
             f"{chat_id}:{text}:{payload.get('ts') or ''}".encode("utf-8")
         ).hexdigest()[:24]
-    operation_key = f"tg-dialog:{hub_id or 'hub'}:{bot_id}:{chat_id}:{correlation}"
+    operation_key = dialog_operation_key(hub_id, bot_id, chat_id, correlation)
     delivery_attempt = _claim_response_delivery(
         payload=payload,
         meta=meta,

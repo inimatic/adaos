@@ -40,6 +40,15 @@ def messages_for(payload: Mapping[str, Any]) -> list[dict]:
     return messages
 
 
+def dialog_target(meta: Mapping[str, Any]) -> dict:
+    return {k: meta.get(k) for k in ('hub_id', 'bot_id', 'chat_id', 'user_id', 'binding_id', 'webspace_id')}
+
+
+def dialog_operation_key(target: Mapping[str, Any], correlation: str, text: str) -> str:
+    digest = hashlib.sha256((correlation + ':' + text).encode()).hexdigest()
+    return 'max-dialog:' + hashlib.sha256(str(target).encode()).hexdigest()[:16] + ':' + digest
+
+
 def project(payload: Mapping[str, Any], meta: Mapping[str, Any], *, connection=None, operation_key: str | None = None,
             source_message_id: str | None = None) -> bool:
     if meta.get('io_type') != 'max' or meta.get('max_delivery_handled') or meta.get('output_delivery_owned'):
@@ -47,11 +56,10 @@ def project(payload: Mapping[str, Any], meta: Mapping[str, Any], *, connection=N
     text = str(payload.get('text') or '').strip()
     if not text or str(payload.get('from') or 'hub') in {'human', 'user'}:
         return False
-    target = {k: meta.get(k) for k in ('hub_id', 'bot_id', 'chat_id', 'user_id', 'binding_id', 'webspace_id')}
+    target = dialog_target(meta)
     messages = messages_for(payload)
     correlation = str(payload.get('id') or meta.get('request_id') or meta.get('update_id') or '')
-    digest = hashlib.sha256((correlation + ':' + text).encode()).hexdigest()
-    key = 'max-dialog:' + hashlib.sha256(str(target).encode()).hexdigest()[:16] + ':' + digest
-    max_delivery.queue(operation_key=operation_key or key, target=target, messages=messages, connection=connection,
+    max_delivery.queue(operation_key=operation_key or dialog_operation_key(target, correlation, text),
+                       target=target, messages=messages, connection=connection,
                        source_message_id=source_message_id)
     return True

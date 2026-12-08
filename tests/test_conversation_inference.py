@@ -239,6 +239,34 @@ def test_recovery_edits_the_original_wait_for_an_already_recorded_alias_reply(tu
     assert observe_stand_turn(source, "max") == "historical_reply_reconciled"
 
 
+@pytest.mark.parametrize("transport", ["max", "telegram"])
+def test_stand_rejects_an_extra_messenger_send_for_the_same_reply(turn, transport):
+    from adaos.services.router import max_projection, telegram_projection
+
+    source, _ = turn
+    route = private_route(transport)
+    wait.record(source, "accepted", 0, "processing", "en", "user:alice", route)
+    reply = answer(turn)
+    events = []
+    bus = SimpleNamespace(publish=events.append)
+    now = time.time() + 1
+    assert delivery.reconcile_once(bus, now=now)
+    _, protocol = outbound_command(transport, events)
+    acknowledge(transport, protocol, "101")
+    assert delivery.reconcile_once(bus, now=now + 5)
+    assert observe_stand_turn(source, transport) == "final_sent_once"
+
+    if transport == "max":
+        assert max_projection.project(reply, route)
+        _, standalone = outbound_command("max", events)
+    else:
+        _, output = telegram_projection._telegram_output_projection(reply, route)
+        standalone = output["_protocol"]
+    assert observe_stand_turn(source, transport) == "separate_dialog_attempt"
+    acknowledge(transport, standalone, "102")
+    assert observe_stand_turn(source, transport) == "duplicate_final_observed"
+
+
 @pytest.mark.parametrize("reason", ["subscription", "provider_verification"])
 def test_web_shared_projection_and_private_viewer_reconnect_never_add_wait_text_to_history(
     turn,

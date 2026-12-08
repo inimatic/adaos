@@ -9,6 +9,16 @@ import json
 import sqlite3
 
 from adaos.services.conversation_interaction_updates import edit_address_digest
+from adaos.services.router import max_projection, telegram_projection
+
+
+def _receipt_ids(row, channel):
+    receipt = json.loads(row["receipt"] or "{}")
+    if (receipt.get("transport") == channel and receipt.get("delivered") is True
+            and receipt.get("operation_key") == row["operation_key"]
+            and receipt.get("delivery_attempt_id") == row["attempt_id"]):
+        return receipt.get("external_message_ids") or []
+    return []
 
 
 def observe(connection, source_id, channel):
@@ -16,6 +26,7 @@ def observe(connection, source_id, channel):
     reply_id = "m.inference." + hashlib.sha256(source_id.encode()).hexdigest()
     turn = connection.execute(
         """SELECT t.job_id, t.reply_id, t.delivery_done, t.delivery_outcome, t.external_id, t.web_revision,
+                  t.route_json, f.meta_json AS reply_meta, f.text AS reply_text,
                   json_extract(t.route_json, '$.io_type') AS transport,
                   f.message_id IS NOT NULL AS final_present,
                   json_extract(f.meta_json, '$.dialog_error_class') IS NOT NULL AS dialog_failed
@@ -46,11 +57,25 @@ def observe(connection, source_id, channel):
     if channel == "web":
         return {**report, "status": "reply_recorded"}
 
+    route = {**json.loads(turn["route_json"] or "{}"), **json.loads(turn["reply_meta"] or "{}")}
     if channel == "telegram":
-        query = """SELECT attempt_id, operation_key, json_extract(payload_json, '$.receipt') AS receipt
+        query = """SELECT attempt_id, operation_key, status, json_extract(payload_json, '$.receipt') AS receipt
                    FROM telegram_outbound_attempts"""
+        dialog_key = telegram_projection.dialog_operation_key(
+            str(route.get("hub_id") or "hub"), str(route.get("bot_id") or "main-bot"),
+            str(route.get("chat_id") or ""), turn["reply_id"])
     else:
-        query = """SELECT attempt_id, operation_key, receipt_json AS receipt FROM max_outbound_attempts"""
+        query = """SELECT attempt_id, operation_key, status, receipt_json AS receipt FROM max_outbound_attempts"""
+        dialog_key = max_projection.dialog_operation_key(
+            max_projection.dialog_target(route), turn["reply_id"], turn["reply_text"].strip())
+    separate = connection.execute(query + " WHERE operation_key=?", (dialog_key,)).fetchone()
+    report["separate_dialog_sends"] = 0
+    if separate:
+        if separate["status"] != "delivered":
+            return {**report, "status": "separate_dialog_attempt", "separate_state": separate["status"]}
+        if not _receipt_ids(separate, channel):
+            return {**report, "status": "unverified_receipt"}
+        report["separate_dialog_sends"] = 1
     attempts = connection.execute(
         query + """ WHERE status='delivered' AND (operation_key GLOB ? OR operation_key GLOB ?)""",
         (f"inference:{reply_id}:*", f"inference-edit:{reply_id}.*"),
@@ -60,11 +85,8 @@ def observe(connection, source_id, channel):
     waits, final_edits, direct_finals = 0, 0, 0
     for row in attempts:
         key = row["operation_key"]
-        receipt = json.loads(row["receipt"] or "{}")
-        identifiers = receipt.get("external_message_ids") or []
-        if (receipt.get("transport") != channel or receipt.get("delivered") is not True
-                or receipt.get("operation_key") != key or receipt.get("delivery_attempt_id") != row["attempt_id"]
-                or not identifiers):
+        identifiers = _receipt_ids(row, channel)
+        if not identifiers:
             return {**report, "status": "unverified_receipt"}
         if key.endswith(":tail"):
             continue
@@ -83,6 +105,8 @@ def observe(connection, source_id, channel):
             return {**report, "status": "replacement_or_unrecognized_send"}
 
     report.update(initial_wait_sends=waits, final_edits=final_edits, direct_final_sends=direct_finals)
+    if separate and turn["reply_id"] == reply_id:
+        return {**report, "status": "duplicate_final_observed"}
     if (waits, final_edits, direct_finals) == (1, 1, 0):
         if turn["reply_id"] != reply_id:
             return {**report, "status": "historical_reply_reconciled"}
