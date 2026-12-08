@@ -51,6 +51,19 @@ def test_resync_does_not_advance_checkpoint_or_expose_changes():
         RegistryChangeBatch("ready", cut)
 
 
+def test_registry_changes_require_stable_refs_and_supported_scalar_revision():
+    assert RegistryChange("event:opaque", "application:demo", "upsert", 2).revision == 2
+    for args in (
+        ("", "application:demo", "upsert", 2),
+        ("event:opaque", " ", "remove", None),
+        ("event:opaque", "application:demo", "update", 2),
+        ("event:opaque", "application:demo", "upsert", True),
+        ("event:opaque", "application:demo", "upsert", " "),
+    ):
+        with pytest.raises(ValueError):
+            RegistryChange(*args)
+
+
 def test_ready_empty_and_unavailable_are_not_the_same_read():
     cut = RegistryCut("hub:owner", "applications", "first")
     assert RegistryPage("ready", cut).records == ()

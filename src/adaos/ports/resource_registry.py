@@ -117,6 +117,19 @@ class RegistryChange:
     kind: Literal["upsert", "remove"]
     revision: ResourceRevision | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.event_ref, str) or not self.event_ref.strip():
+            raise ValueError("registry change requires a stable event reference")
+        if not isinstance(self.resource_ref, str) or not self.resource_ref.strip():
+            raise ValueError("registry change requires a resource reference")
+        if self.kind not in ("upsert", "remove"):
+            raise ValueError("unsupported registry change kind")
+        if self.revision is not None and (
+            type(self.revision) not in (str, int)
+            or (isinstance(self.revision, str) and not self.revision.strip())
+        ):
+            raise ValueError("invalid registry resource revision")
+
 
 @dataclass(frozen=True, slots=True)
 class RegistryChangeBatch:
