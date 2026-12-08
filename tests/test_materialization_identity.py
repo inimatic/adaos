@@ -246,6 +246,67 @@ def test_workspace_materialization_identity_tracks_launcher_authority(
     assert any("runtime_authority_source=compatibility_global_scan" in item for item in slow_logs)
 
 
+def test_prepared_materialization_without_selection_reports_addressed_profile(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    from adaos.services import application_registry_projection
+
+    slow_logs = []
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(webspace_runtime, "_elapsed_ms", lambda _started: 300.0)
+    monkeypatch.setattr(
+        webspace_runtime._log,
+        "warning",
+        lambda message, *args: slow_logs.append(message % args),
+    )
+    monkeypatch.setattr(
+        application_registry_projection,
+        "ApplicationRegistryProjection",
+        lambda _state: SimpleNamespace(
+            navigation=SimpleNamespace(current_generation=lambda: 1),
+        ),
+    )
+    monkeypatch.setattr(
+        webspace_runtime,
+        "_skill_sources_fingerprint_for_materialization",
+        lambda *_args, **_kwargs: "skills",
+    )
+    monkeypatch.setattr(
+        webspace_runtime,
+        "_scenario_source_fingerprint_for_materialization",
+        lambda *_args, **_kwargs: "workspace:scenario",
+    )
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {})
+    monkeypatch.setattr(
+        webspace_runtime.WebspaceScenarioRuntime,
+        "_list_desktop_scenarios",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(runtime_selection, "selected_application", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        runtime_selection,
+        "addressed_runtime_authority_fingerprint",
+        lambda *_args, **_kwargs: "addressed-empty-selection",
+    )
+    monkeypatch.setattr(
+        runtime_selection,
+        "runtime_authority_fingerprint",
+        lambda *_args: pytest.fail("prepared profile used the compatibility scan"),
+    )
+
+    identity = webspace_runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop",
+        scenario_id="scenario",
+        source_mode="workspace",
+    )
+
+    assert identity is not None
+    assert any("runtime_authority_source=addressed_profile_no_selection" in item for item in slow_logs)
+
+
 @pytest.mark.parametrize(
     ("application_id", "application_release_digest"),
     [("mail_focus_reader", None), (None, "sha256:first")],
