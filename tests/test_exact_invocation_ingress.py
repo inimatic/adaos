@@ -1,9 +1,11 @@
 ﻿"""Joined local vertical slice: real owner stores, slot, handler, HTTP and SDK."""
 from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import time
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +100,14 @@ def executor(world, desktop_authority, monkeypatch):
                       tool_bridge.upload_tool_attachment, methods=["PUT"], dependencies=[Depends(require_tool_caller)])
     app.add_api_route("/api/tools/{skill_name}/{read_tool}/attachments/{logical_name}/{digest}/{filename}",
                       tool_bridge.download_tool_attachment, methods=["GET"], dependencies=[Depends(require_tool_caller)])
+    from adaos.apps.api.desktop_access import require_desktop_caller
+    from adaos.apps.api.node_api import (
+        node_yjs_webspace_invocation_observe, node_yjs_webspace_invocation_cancel,
+    )
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/observe",
+                      node_yjs_webspace_invocation_observe, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/cancel",
+                      node_yjs_webspace_invocation_cancel, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
     with TestClient(app) as client:
         yield SimpleNamespace(
             world=world, ctx=ctx, manager=manager, env=env, slot=slot, resolved=resolved,
@@ -340,6 +350,105 @@ def test_idempotent_result_cannot_bypass_current_revoked_grant(executor):
     assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
 
 
+def test_durable_completion_and_redacted_status_survive_response_buffer_loss(executor, monkeypatch):
+    from adaos.services import invocation_journal
+
+    ref = issue_modal(executor.world).ref
+    first = call(executor, ref, tool="write", args={"value": "private fixture value"}, request_id="durable-write")
+    assert first.status_code == 200, first.text
+    identity = first.json()["invocation"]["invocation_id"]
+    # A restart loses only the bounded response delivery buffer, not the
+    # authoritative intent reservation/acceptance/result digest.
+    monkeypatch.setattr(invocation_journal, "invocation_responses", invocation_journal.InvocationResponseBuffer())
+    monkeypatch.setattr(tool_bridge, "_TOOL_CALL_IDEMPOTENCY_CACHE", {})
+    refreshed = issue_modal(executor.world).ref
+    repeated = call(executor, refreshed, tool="write", args={"value": "private fixture value"}, request_id="durable-write")
+    assert repeated.status_code == 409, repeated.text
+    detail = repeated.json()["detail"]
+    assert detail["code"] == "result_unavailable"
+    assert detail["invocation_id"] == identity
+    assert detail["observation"]["status"] == "completed"
+    assert detail["observation"]["result_digest"] == first.json()["attempt"]["result_digest"]
+    assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+    path = "/api/node/yjs/webspaces/desktop/invocations/observe"
+    status = executor.client.post(path, headers=owner_headers(), json={"idempotency_key": "durable-write"})
+    assert status.status_code == 200, status.text
+    assert status.headers["Cache-Control"] == "private, no-store"
+    observation = status.json()
+    assert observation["invocation"]["invocation_id"] == identity
+    assert observation["status"] == "completed" and observation["result_payload_retained"] is False
+    assert "private fixture value" not in status.text and "grant_ref" not in status.text and "principal" not in status.text
+    # A different attached user cannot observe this person's receipt.
+    guest = SubjectRef("user", "other-receipt-user")
+    executor.desktop_authority.share(DesktopPrincipal(SubjectRef("user", "owner")), "desktop", guest)
+    other_headers = {"X-AdaOS-Desktop-Credential": credential(executor.desktop_authority, guest)}
+    hidden = executor.client.post(path, headers=other_headers, json={"invocation_id": identity})
+    assert hidden.status_code == 404, hidden.text
+    # A verified human can inspect their own redacted operation from a
+    # renewed Desktop session; the current grant is still required to replay.
+    owner = SubjectRef("user", "owner")
+    session_headers = {"X-AdaOS-Desktop-Credential": credential(executor.desktop_authority, owner)}
+    renewed = executor.client.post(path, headers=session_headers, json={"invocation_id": identity})
+    assert renewed.status_code == 200, renewed.text
+    assert renewed.json()["status"] == "completed"
+    session_ref = issue_modal(executor.world, principal("owner", "session-owner")).ref
+    same_human = call(executor, session_ref, tool="write", args={"value": "private fixture value"},
+                      request_id="durable-write", headers=session_headers)
+    assert same_human.status_code == 409, same_human.text
+    assert same_human.json()["detail"]["code"] == "result_unavailable"
+    assert same_human.json()["detail"]["invocation_id"] == identity
+    assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+
+
+def test_concurrent_exact_mutation_delivery_reuses_one_durable_acceptance(executor):
+    ref = issue_modal(executor.world).ref
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: call(executor, ref, tool="write",
+                            args={"delay": 0.3}, request_id="concurrent-write"), range(2)))
+    assert all(item.status_code == 200 for item in results), [item.text for item in results]
+    assert results[0].json()["invocation"] == results[1].json()["invocation"]
+    assert all(item.json()["result"]["count"] == 1 for item in results)
+    assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+
+
+def test_cancel_a_durable_reservation_before_worker_acceptance(executor, monkeypatch):
+    ref = issue_modal(executor.world).ref
+    actual = executor.manager.run_tool
+    entered, resume = threading.Event(), threading.Event()
+
+    def hold_before_accept(*args, **kwargs):
+        entered.set()
+        assert resume.wait(8), "fixture did not release queued worker"
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(executor.manager, "run_tool", hold_before_accept)
+    base = "/api/node/yjs/webspaces/desktop/invocations"
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(call, executor, ref, tool="write", request_id="queued-mutation")
+        try:
+            assert entered.wait(8)
+            observed = executor.client.post(base + "/observe", headers=owner_headers(), json={"idempotency_key": "queued-mutation"})
+            assert observed.status_code == 200, observed.text
+            before = observed.json()
+            assert before["status"] == "in_progress" and before["attempt"]["accepted"] is False
+            identity = before["invocation"]["invocation_id"]
+            cancelled = executor.client.post(base + "/cancel", headers=owner_headers(), json={"invocation_id": identity})
+            assert cancelled.status_code == 200, cancelled.text
+            assert cancelled.json()["cancel_applied"] is True
+        finally:
+            resume.set()
+        blocked = future.result(12)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["detail"]["attempt"]["accepted"] is False
+    assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
+    monkeypatch.setattr(executor.manager, "run_tool", actual)
+    retry = call(executor, ref, tool="write", request_id="queued-mutation")
+    assert retry.status_code == 200, retry.text
+    current = executor.client.post(base + "/observe", headers=owner_headers(), json={"idempotency_key": "queued-mutation"})
+    assert current.json()["supersedes_invocation_id"] == identity
+    assert current.json()["status"] == "completed"
+
+
 def test_revocation_between_gate_and_actual_worker_prevents_acceptance(executor, monkeypatch):
     ref = issue_modal(executor.world).ref
     actual = executor.manager.run_tool
@@ -357,6 +466,25 @@ def test_revocation_between_gate_and_actual_worker_prevents_acceptance(executor,
     assert detail["attempt"]["accepted"] is False
     assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
     assert not tool_bridge._TOOL_CALL_IDEMPOTENCY_CACHE
+
+
+def test_current_grant_is_rechecked_after_durable_acceptance_before_effect(executor, monkeypatch):
+    from adaos.services.invocation_journal import InvocationJournal
+
+    ref = issue_modal(executor.world).ref
+    actual = InvocationJournal.accept
+
+    def accept_then_revoke(journal, *args, **kwargs):
+        actual(journal, *args, **kwargs)
+        executor.access.revoke_access(executor.grant.grant_id, expected_revision=executor.grant.revision,
+                                      issuer_ref="user:owner")
+
+    monkeypatch.setattr(InvocationJournal, "accept", accept_then_revoke)
+    result = call(executor, ref, tool="write", request_id="accepted-then-revoked")
+    assert result.status_code == 409, result.text
+    assert result.json()["detail"]["code"] == "outcome_unknown"
+    assert result.json()["detail"]["attempt"]["accepted"] is True
+    assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
 
 
 def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch):

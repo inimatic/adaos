@@ -7,6 +7,7 @@ import time
 from uuid import uuid4
 
 from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt, InvocationEnvelope
+from adaos.services.invocation_journal import InvocationJournal
 
 
 class LocalInvocationAttempt:
@@ -17,8 +18,9 @@ class LocalInvocationAttempt:
     already-running handler stopped. That is an outcome-unknown receipt.
     """
 
-    def __init__(self, envelope: InvocationEnvelope):
+    def __init__(self, envelope: InvocationEnvelope, *, journal: InvocationJournal | None = None):
         self.envelope = envelope
+        self.journal = journal
         self._lock = Lock()
         self._cancel_requested = False
         self._attempt = InvocationAttempt(
@@ -37,7 +39,17 @@ class LocalInvocationAttempt:
             deadline = self.envelope.control.deadline_at
             if deadline is not None and now >= deadline:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_acceptance")
-            self._attempt = replace(self._attempt, accepted_at=now, outcome="accepted")
+            accepted = replace(self._attempt, accepted_at=now, outcome="accepted")
+            if self.journal is not None:
+                # The durable compare-and-set *precedes* any actual handler
+                # effect. A cancelled/reclaimed reservation cannot execute.
+                self.journal.accept(self.envelope, accepted)
+            self._attempt = accepted
+            if deadline is not None and time.time() >= deadline:
+                # Persistence itself can consume the remaining budget. The
+                # durable reservation is now conservatively accepted, but
+                # the handler must not begin after its deadline.
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_after_acceptance_fence")
 
     def cancel(self) -> bool:
         """Request cancellation; return whether effects may already have begun."""
@@ -49,13 +61,17 @@ class LocalInvocationAttempt:
         with self._lock:
             return self._attempt.accepted_at is not None
 
-    def finish(self, outcome: str, *, failure_code: str | None = None, result_digest: str | None = None) -> InvocationAttempt:
+    def finish(self, outcome: str, *, failure_code: str | None = None, result_digest: str | None = None,
+               reason: str | None = None, persist: bool = True) -> InvocationAttempt:
         with self._lock:
             if self._attempt.finished_at is None:
-                self._attempt = replace(
+                terminal = replace(
                     self._attempt, outcome=outcome, finished_at=time.time(),
                     failure_code=failure_code, result_digest=result_digest,
                 )
+                if persist and self.journal is not None:
+                    terminal = self.journal.finish(self.envelope, terminal, reason=reason)
+                self._attempt = terminal
             return self._attempt
 
     def snapshot(self) -> InvocationAttempt:

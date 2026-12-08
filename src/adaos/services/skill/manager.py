@@ -3991,7 +3991,15 @@ class SkillManager:
                     verify_component_binding(self, envelope.binding)
                     verify_current_invocation_access(ctx, envelope)
                     self._load_runtime_data_projections(data, skill_name=name)
-                    mark_invocation_accepted()
+                    durable_acceptance = mark_invocation_accepted()
+                    if durable_acceptance:
+                        # The journal's fsync may have waited behind another
+                        # writer. Recheck current policy at the actual effect
+                        # boundary rather than treat durable acceptance as
+                        # a reusable allow decision.
+                        verify_current_invocation_access(ctx, envelope)
+                    if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
+                        raise InvocationAdmissionError("deadline_exceeded", "deadline_before_handler")
                 step_started = time.perf_counter()
                 result = execute_tool(
                     skill_dir,

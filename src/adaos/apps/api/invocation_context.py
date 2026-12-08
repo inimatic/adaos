@@ -5,10 +5,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from adaos.domain.invocation import InvocationAdmissionError, InvocationPrincipal
-from adaos.domain.personalization_access import SubjectRef
+from adaos.domain.invocation import InvocationAdmissionError, InvocationPrincipal, normalize_idempotency_key
+from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.services.applications.invocation_context import InvocationContextService
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.policy.caller import CallerAccessDenied
@@ -30,6 +30,21 @@ class BrowserInvocationContextRequest(BaseModel):
     application_release_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
 
 
+class BrowserInvocationObservationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invocation_id: str | None = Field(default=None, pattern=r"^inv:[0-9a-f]{32}$")
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=512)
+
+    @model_validator(mode="after")
+    def one_selector(self):
+        if (self.invocation_id is None) == (self.idempotency_key is None):
+            raise ValueError("one invocation observation selector required")
+        if self.idempotency_key is not None and not normalize_idempotency_key(self.idempotency_key):
+            raise ValueError("idempotency key is empty")
+        return self
+
+
 def invocation_failure_http(exc: InvocationAdmissionError) -> HTTPException:
     status = {
         "context_missing": 409,
@@ -43,6 +58,7 @@ def invocation_failure_http(exc: InvocationAdmissionError) -> HTTPException:
         "cancelled": 409,
         "idempotency_conflict": 409,
         "outcome_unknown": 409,
+        "result_unavailable": 409,
         "execution_failed": 500,
     }[exc.code]
     return HTTPException(status_code=status, detail=exc.to_dict())
@@ -94,6 +110,44 @@ async def issue_browser_invocation_context(
 
     try:
         return await run_runtime_browser_control(issue)
+    except InvocationAdmissionError as exc:
+        raise invocation_failure_http(exc) from exc
+    except BrowserControlBusy as exc:
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
+
+
+async def observe_browser_invocation(
+    request: Request, ctx: Any, webspace_id: str, body: BrowserInvocationObservationRequest, *,
+    cancel_unaccepted: bool = False,
+) -> dict[str, Any]:
+    """Observe a human's own redacted durable receipt, not an execution grant."""
+    from adaos.services.invocation_journal import InvocationJournal, invocation_responses
+
+    def observe():
+        principal, _ = verified_browser_invocation_principal(request, ctx, webspace_id)
+        scope = ScopeRef("webspace", webspace_id)
+        journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
+        if cancel_unaccepted:
+            if body.invocation_id is None:
+                raise InvocationAdmissionError("authority_invalid", "invocation_cancel_address_required")
+            observed = journal.cancel_unaccepted(principal, scope, body.invocation_id)
+        else:
+            observed = journal.observe(
+                principal, scope, invocation_id=body.invocation_id,
+                key=normalize_idempotency_key(body.idempotency_key) if body.idempotency_key is not None else None,
+            )
+        if observed is None:
+            # Unknown and someone else's invocation are indistinguishable.
+            raise HTTPException(status_code=404, detail={"code": "invocation_not_found"})
+        result = observed.projection(response_retained=invocation_responses.retains(
+            journal, observed.attempt.invocation_id,
+        ))
+        if cancel_unaccepted:
+            result["cancel_applied"] = observed.attempt.outcome == "cancelled" and observed.attempt.accepted_at is None
+        return result
+
+    try:
+        return await run_runtime_browser_control(observe)
     except InvocationAdmissionError as exc:
         raise invocation_failure_http(exc) from exc
     except BrowserControlBusy as exc:

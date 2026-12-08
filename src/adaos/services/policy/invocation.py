@@ -78,13 +78,14 @@ def invocation_execution_scope() -> Iterator[None]:
         _INVOCATION.reset(marker)
 
 
-def mark_invocation_accepted() -> None:
+def mark_invocation_accepted() -> bool:
     value = _INVOCATION.get()
     if value is None or value.envelope is None:
-        return
+        return False
     if not value.executing or value.attempt is None:
         raise InvocationAdmissionError("authority_invalid", "invocation_attempt_missing")
     value.attempt.accept()
+    return getattr(value.attempt, "journal", None) is not None
 
 
 @contextmanager

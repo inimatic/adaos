@@ -8,6 +8,7 @@ operation, binding and current policy must be admitted on every invocation.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import math
 import re
 from typing import Any, Literal
@@ -26,7 +27,7 @@ FailureCode = Literal[
     "context_missing", "context_stale", "context_ambiguous",
     "authority_invalid", "not_authorized", "binding_unavailable",
     "binding_mismatch", "deadline_exceeded", "cancelled",
-    "idempotency_conflict", "outcome_unknown", "execution_failed",
+    "idempotency_conflict", "outcome_unknown", "result_unavailable", "execution_failed",
 ]
 
 
@@ -48,6 +49,18 @@ class InvocationAdmissionError(RuntimeError):
 
     def to_dict(self) -> dict[str, str]:
         return {"code": self.code, "reason": self.reason}
+
+
+def normalize_idempotency_key(value: str | None) -> str:
+    """One local transport/address normalization, also used for observation."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    token = "".join(ch if ch.isalnum() or ch in "._:-" else "_" for ch in raw)
+    if len(token) <= 180:
+        return token
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return f"{token[:140]}.{digest[:32]}"
 
 
 def _text(value: str, field: str, maximum: int = 256) -> str:

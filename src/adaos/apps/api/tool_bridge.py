@@ -29,7 +29,7 @@ from adaos.apps.api.invocation_context import (
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
-    InvocationPrincipal, RuntimeClosureProviderIdentity,
+    InvocationPrincipal, RuntimeClosureProviderIdentity, normalize_idempotency_key,
 )
 from adaos.domain.personalization_access import ScopeRef
 from adaos.domain.node_identity import node_identities_match, node_identity_token
@@ -625,13 +625,7 @@ def _tool_call_idempotency_key(body: "ToolCall", request: Request) -> str:
         request.headers.get("Idempotency-Key") if hasattr(request, "headers") else "",
         request.headers.get("X-Idempotency-Key") if hasattr(request, "headers") else "",
     )
-    if not raw:
-        return ""
-    token = "".join(ch if ch.isalnum() or ch in "._:-" else "_" for ch in raw.strip())
-    if len(token) <= 180:
-        return token
-    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    return f"{token[:140]}.{digest[:32]}"
+    return normalize_idempotency_key(raw)
 
 
 def _tool_call_idempotency_fingerprint(body: "ToolCall") -> str:
@@ -4127,6 +4121,7 @@ def _enforce_preview_data_binding_access(
 
 
 def _exact_idempotency_fingerprint(envelope: InvocationEnvelope, payload: Mapping[str, Any]) -> str:
+    from adaos.services.invocation_journal import intent_actor
     # A renewal of the same launch is not a new business operation. The
     # current grant is rechecked before *every* replay, but its revision and
     # the transport request/trace ids are not part of semantic input identity.
@@ -4145,7 +4140,7 @@ def _exact_idempotency_fingerprint(envelope: InvocationEnvelope, payload: Mappin
     }
     return canonical_payload_digest({
         "schema": "adaos.invocation.idempotency.v1",
-        "actor": envelope.principal.actor.ref(), "subject": envelope.principal.subject.ref(),
+        "actor": intent_actor(envelope.principal), "subject": envelope.principal.subject.ref(),
         "authority": authority, "binding": private["binding"], "input": semantic,
     })
 
@@ -4171,6 +4166,45 @@ def _remember_exact_execution(request: Request, response: Response, envelope: In
     response.headers["X-AdaOS-Package-Digest"] = envelope.binding.package_digest
 
 
+async def _durable_invocation_replay(journal, observation, response: Response, *, deadline: float | None):
+    """Resume delivery/status, never execute an accepted business mutation."""
+    from adaos.services.invocation_journal import invocation_responses
+
+    invocation_id = observation.attempt.invocation_id
+    # Same-process callers can wait for the original response. Across a
+    # restart/process boundary only durable status is known; don't suspend
+    # a new interactive request indefinitely behind an absent waiter.
+    while invocation_responses.active(journal, invocation_id):
+        if observation.attempt.outcome not in {"started", "accepted", "completed"}:
+            break
+        if observation.attempt.outcome == "completed" and invocation_responses.get(journal, invocation_id) is not None:
+            break
+        if deadline is not None and time.time() >= deadline:
+            break
+        await asyncio.sleep(0.05)
+        observation = await anyio.to_thread.run_sync(journal.current, invocation_id) or observation
+    observation = await anyio.to_thread.run_sync(journal.current, invocation_id) or observation
+    attempt = observation.attempt
+    result = invocation_responses.get(journal, invocation_id) if attempt.outcome == "completed" else None
+    response.headers["X-AdaOS-Idempotency-Replay"] = "1"
+    if result is not None:
+        return result
+    if attempt.outcome == "completed":
+        failure = InvocationAdmissionError("result_unavailable", "completed_result_not_retained")
+    elif attempt.accepted_at is not None:
+        failure = InvocationAdmissionError("outcome_unknown", observation.failure_reason or "accepted_invocation_result_pending")
+    elif attempt.outcome == "cancelled":
+        failure = InvocationAdmissionError("cancelled", observation.failure_reason or "invocation_cancelled_before_acceptance")
+    else:
+        failure = InvocationAdmissionError("binding_unavailable", observation.failure_reason or "invocation_reservation_pending")
+    error = invocation_failure_http(failure)
+    error.detail = {**error.detail, "invocation_id": invocation_id,
+                    "attempt": attempt.projection(), "observation": observation.projection()}
+    error.headers = {"X-AdaOS-Idempotency-Replay": "1",
+                     "X-AdaOS-Invocation-Id": invocation_id, "X-AdaOS-Attempt-Id": attempt.attempt_id}
+    raise error
+
+
 async def _execute_exact_local_invocation(
     body: ToolCall, request: Request, response: Response, ctx: AgentContext,
     manager: Any, prepared: PreparedInvocation, *,
@@ -4182,6 +4216,7 @@ async def _execute_exact_local_invocation(
     from adaos.services.applications.invocation_attempt import LocalInvocationAttempt
     from adaos.services.applications.invocation_execution import verify_current_invocation_access
     from adaos.services.applications.runtime_selection import application_execution
+    from adaos.services.invocation_journal import InvocationJournal, invocation_responses
     from adaos.services.policy.invocation import admitted_invocation
     from adaos.services.tool_continuations import admitted_tool
     from adaos.sdk.data.preview_binding import _bind_preview_data_binding
@@ -4228,28 +4263,59 @@ async def _execute_exact_local_invocation(
         admitted_by="node:" + (node_identity_token(getattr(getattr(ctx, "config", None), "node_id", "")) or "local"),
         grant_revision=int(verified["grant_revision"]), grant_set_digest=str(verified["grant_set_digest"]),
     )
-    mode, idempotency_key, entry = _tool_call_idempotency_begin(
-        body, request, admitted_fingerprint=_exact_idempotency_fingerprint(envelope, payload),
-    )
-    if idempotency_key:
-        response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
     skill, _, public_tool = body.tool.partition(":")
+    fingerprint = _exact_idempotency_fingerprint(envelope, payload)
+    journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
+    durable = journal if mutating else None
+    attempt = LocalInvocationAttempt(envelope, journal=durable)
 
     def remaining() -> float | None:
         deadline = envelope.control.deadline_at
         return None if deadline is None else deadline - time.time()
+
+    def fence_replay():
+        with use_ctx(manager.ctx), application_execution(manager.ctx, skill):
+            verify_component_binding(manager, envelope.binding)
+            verify_current_invocation_access(manager.ctx, envelope)
+
+    if durable is not None:
+        # Do not share a second, process-local acceptance authority with
+        # the durable mutation journal. A live legacy/read reservation of
+        # the same namespace also cannot be turned into a fresh mutation.
+        with _TOOL_CALL_IDEMPOTENCY_LOCK:
+            _tool_call_idempotency_cleanup(time.time())
+            if (principal.actor.ref(), envelope.effective_scope.ref(), key) in _TOOL_CALL_IDEMPOTENCY_CACHE:
+                raise InvocationAdmissionError("idempotency_conflict", "ephemeral_intent_already_exists")
+        def reserve():
+            reservation = durable.reserve(envelope, attempt.snapshot(), fingerprint)
+            if reservation.owner:
+                invocation_responses.active(durable, envelope.invocation_id, True)
+            return reservation
+        reservation = await anyio.to_thread.run_sync(reserve)
+        mode, idempotency_key, entry = "durable_owner", key, None
+        if not reservation.owner:
+            result = await _durable_invocation_replay(durable, reservation.observation, response,
+                                                       deadline=envelope.control.deadline_at)
+            with admitted_invocation(envelope):
+                await anyio.to_thread.run_sync(fence_replay)
+            if idempotency_key:
+                response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
+            _remember_exact_execution(request, response, envelope, manager, result)
+            return result
+    else:
+        if key and await anyio.to_thread.run_sync(journal.has_intent, principal, envelope.effective_scope, key):
+            raise InvocationAdmissionError("idempotency_conflict", "durable_intent_already_exists")
+        mode, idempotency_key, entry = _tool_call_idempotency_begin(
+            body, request, admitted_fingerprint=fingerprint,
+        )
+    if idempotency_key:
+        response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
 
     if mode in {"cached", "wait"} and entry is not None:
         result = (
             _tool_call_idempotency_replay(entry, response)
             if mode == "cached" else await _tool_call_idempotency_wait(entry, response, timeout_s=remaining())
         )
-
-        def fence_replay():
-            with use_ctx(manager.ctx), application_execution(manager.ctx, skill):
-                verify_component_binding(manager, envelope.binding)
-                verify_current_invocation_access(manager.ctx, envelope)
-
         # A waiting result is not a grant. Revocation or cutover while the
         # original accepted operation ran must prevent delivering it here.
         with admitted_invocation(envelope):
@@ -4257,7 +4323,6 @@ async def _execute_exact_local_invocation(
         _remember_exact_execution(request, response, envelope, manager, result)
         return result
 
-    attempt = LocalInvocationAttempt(envelope)
     dispatch_started = time.perf_counter()
 
     def run_local():
@@ -4286,11 +4351,15 @@ async def _execute_exact_local_invocation(
         from fastapi.encoders import jsonable_encoder
         result_value = jsonable_encoder(result_value)
         result_digest = canonical_payload_digest({"result": result_value})
-        observed = attempt.finish("completed", result_digest=result_digest)
+        observed = (await anyio.to_thread.run_sync(
+            lambda: attempt.finish("completed", result_digest=result_digest),
+        ) if durable is not None else attempt.finish("completed", result_digest=result_digest))
         result = {
             "ok": True, "result": result_value, "trace_id": trace,
             "invocation": envelope.projection(), "attempt": observed.projection(),
         }
+        if durable is not None:
+            invocation_responses.put(durable, envelope.invocation_id, result)
     except BaseException as exc:
         accepted = attempt.cancel()
         if accepted and mutating:
@@ -4317,7 +4386,23 @@ async def _execute_exact_local_invocation(
                 "local_executor_failed",
             )
             outcome = "failed"
-        observed = attempt.finish(outcome, failure_code=failure.code)
+        try:
+            if durable is not None:
+                # Even a cancelled HTTP waiter must preserve the terminal
+                # observation if the owner journal remains available.
+                with anyio.CancelScope(shield=True):
+                    observed = await anyio.to_thread.run_sync(
+                        lambda: attempt.finish(outcome, failure_code=failure.code, reason=failure.reason),
+                    )
+            else:
+                observed = attempt.finish(outcome, failure_code=failure.code)
+        except InvocationAdmissionError as journal_failure:
+            # Acceptance is already durable if effects began. Failure to
+            # commit a terminal result must never become success or replay.
+            failure = (InvocationAdmissionError("outcome_unknown", "invocation_terminal_receipt_unavailable")
+                       if accepted else journal_failure)
+            observed = attempt.finish("outcome_unknown" if accepted else "failed",
+                                      failure_code=failure.code, persist=False)
         _log.warning(
             "admitted invocation failed invocation=%s attempt=%s accepted=%s failure=%s reason=%s exception=%s",
             envelope.invocation_id, observed.attempt_id, accepted, failure.code, failure.reason, type(exc).__name__,
@@ -4335,6 +4420,9 @@ async def _execute_exact_local_invocation(
         if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
             raise
         raise error from exc
+    finally:
+        if durable is not None:
+            invocation_responses.active(durable, envelope.invocation_id, False)
     if mode == "owner" and entry is not None:
         _tool_call_idempotency_store_result(entry, result)
     _remember_exact_execution(request, response, envelope, manager, result)
