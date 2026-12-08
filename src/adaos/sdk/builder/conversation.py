@@ -98,6 +98,8 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     except RootHttpError as exc:
         if exc.status_code in {401, 403}:
             return unavailable("dialogue_api_access")
+        if (exc.error_code or str(exc)) == "llm_execution_capacity_exhausted":
+            return unavailable("dialogue_capacity_busy")
         return unavailable("dialogue_rate_limit" if exc.status_code == 429 else "dialogue_provider_unavailable")
     except AccountError as exc:
         rejection = exc.provider_rejection or {}

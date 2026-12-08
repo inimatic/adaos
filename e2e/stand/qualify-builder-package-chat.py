@@ -399,6 +399,11 @@ def qualify(args, work, report):
                 turns[-1]["provider_rejection"] = inferred["provider_rejection"]
                 raise AccountError("ai_job_failed", provider_rejection=inferred["provider_rejection"])
             if "error" in inferred:
+                if "root_http_status" in inferred:
+                    from adaos.services.root.client import RootHttpError
+                    turns[-1]["root_rejection"] = inferred.get("root_error_code") or inferred["root_http_status"]
+                    raise RootHttpError(inferred["error"], status_code=inferred["root_http_status"],
+                                        error_code=inferred.get("root_error_code"))
                 raise RuntimeError(inferred["error"])
             output, reads = inferred["answer"], inferred["reads"]
             if inferred.get("usage"):
@@ -459,7 +464,7 @@ def qualify(args, work, report):
             visible = result.get("message") or "\n".join(str(part.get("text") or "") for part in envelope.get("content") or [])
             turns[-1].update(message=visible[:1000],
                              choices=[a["value"] for a in envelope.get("actions") or []])
-            if "personal_job" not in turns[-1]:
+            if "personal_job" not in turns[-1] and "root_rejection" not in turns[-1]:
                 assert "reads" in turns[-1], "The ordinary package entry bypassed the selected model"
             if visible:
                 conversation_store.append_message(**base, thread_id=topic, channel_id="builder", role="assistant",
@@ -983,8 +988,12 @@ if __name__ == "__main__":
             infer(Path(sys.argv[2]), Path(sys.argv[3]))
         except Exception as exc:
             from adaos.services.log_redaction import redact_log_text
-            Path(sys.argv[3]).write_text(json.dumps({"error": type(exc).__name__ + ": " +
-                redact_log_text(str(exc)).splitlines()[0][:260]}), encoding="utf-8")
+            from adaos.services.root.client import RootHttpError
+            message = redact_log_text(str(exc)).splitlines()[0][:260]
+            failure = {"error": type(exc).__name__ + ": " + message}
+            if isinstance(exc, RootHttpError):
+                failure.update(error=message, root_http_status=exc.status_code, root_error_code=exc.error_code)
+            Path(sys.argv[3]).write_text(json.dumps(failure), encoding="utf-8")
             sys.exit(1)
     else:
         raise SystemExit(main())

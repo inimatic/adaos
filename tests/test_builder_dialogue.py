@@ -290,6 +290,7 @@ def test_personal_model_follows_a_reference_then_answers_open_question(monkeypat
 
 
 @pytest.mark.parametrize("route,status,reason", [("root", 429, "dialogue_rate_limit"), ("root", 403, "dialogue_api_access"),
+                                                ("root", "capacity", "dialogue_capacity_busy"),
                                                 ("personal", None, "dialogue_reconnect"),
                                                 ("personal", "quota", "dialogue_personal_limit"),
                                                 ("personal", "provider_unavailable", "dialogue_personal_unavailable")])
@@ -306,6 +307,8 @@ def test_unavailable_model_returns_recovery_in_original_topic_without_funding_sw
         raise AccountError("ai_connection_changed")
     def api(*args, **kwargs):
         assert route == "root"
+        if status == "capacity":
+            raise RootHttpError("temporarily busy", status_code=503, error_code="llm_execution_capacity_exhausted")
         raise RootHttpError("model unavailable", status_code=status)
     monkeypatch.setattr(ai, "stream", personal)
     monkeypatch.setattr(conversation, "_root_dialogue", api)

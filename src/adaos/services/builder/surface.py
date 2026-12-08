@@ -106,6 +106,8 @@ _TURN_DECISIONS = {
                               "ru": "Выберите разговорную модель и аккаунт в разделе «Разработка», затем повторите запрос здесь."},
     "dialogue_rate_limit": {"en": "The API model reached its request limit. Wait a little and repeat this message.",
                             "ru": "Достигнут лимит запросов к API-модели. Немного подождите и повторите сообщение."},
+    "dialogue_capacity_busy": {"en": "The dialogue service is busy processing other requests. Wait a little and repeat this message in the same chat.",
+                               "ru": "Сервис диалога сейчас обрабатывает другие запросы. Немного подождите и повторите сообщение в этом чате."},
     "dialogue_api_access": {"en": "Root denied access to the selected API model. Check the API connection and model access in Development, then repeat your message here.",
                             "ru": "Root отклонил запрос к выбранной API-модели. Проверьте подключение API и доступ к модели в настройках разработки, затем повторите сообщение здесь."},
     "dialogue_reconnect": {"en": "Open Subscriptions and verify the ChatGPT connection, then repeat your request here.",
