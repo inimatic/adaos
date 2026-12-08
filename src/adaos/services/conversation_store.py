@@ -4409,12 +4409,15 @@ def set_active_dialog_channel(
     status: str = "active",
     meta: Mapping[str, Any] | None = None,
     ts: float | None = None,
+    snapshot_at: float | None = None,
+    explicit_selection: bool = False,
 ) -> bool:
+    """Keep the latest selection when an asynchronous desktop projection arrives late."""
     if not ensure_schema():
         return False
     ws = str(webspace_id or "").strip() or "default"
     cid = str(channel_id or "").strip() or "general"
-    now = float(ts or time.time())
+    now = float(snapshot_at if snapshot_at is not None else (ts or time.time()))
     normalized_conversation_id = str(conversation_id or "").strip() or None
     normalized_agent_id = str(active_agent_id or "").strip() or None
     normalized_status = str(status or "active").strip() or "active"
@@ -4430,7 +4433,7 @@ def set_active_dialog_channel(
             """,
             (ws,),
         ).fetchone()
-        if current is not None:
+        if current is not None and not explicit_selection:
             current_meta = _json_load(current["meta_json"], {})
             comparable_current_meta = (
                 dict(current_meta) if isinstance(current_meta, Mapping) else {}
@@ -4472,6 +4475,11 @@ def set_active_dialog_channel(
                 status=excluded.status,
                 updated_at=excluded.updated_at,
                 meta_json=excluded.meta_json
+            WHERE ? OR excluded.updated_at > conversation_active_dialog_channels.updated_at
+                OR (excluded.updated_at = conversation_active_dialog_channels.updated_at
+                    AND excluded.channel_id = conversation_active_dialog_channels.channel_id
+                    AND excluded.active_agent_id IS conversation_active_dialog_channels.active_agent_id
+                    AND excluded.conversation_id IS conversation_active_dialog_channels.conversation_id)
             """,
             (
                 ws,
@@ -4481,6 +4489,7 @@ def set_active_dialog_channel(
                 normalized_status,
                 now,
                 meta_json,
+                snapshot_at is None,
             ),
         )
         con.commit()

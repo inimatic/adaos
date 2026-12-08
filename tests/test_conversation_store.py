@@ -1216,6 +1216,20 @@ def test_conversation_store_persists_active_dialog_channel() -> None:
     assert active["meta"]["event"] == "agent_addressed"
 
 
+def test_late_dialog_snapshot_keeps_the_explicit_agent_selection() -> None:
+    ws = f"chat-selection-{uuid4().hex}"
+    general = {"webspace_id": ws, "channel_id": "general", "active_agent_id": "agent:core:general"}
+    companion = {"webspace_id": ws, "channel_id": "companion", "active_agent_id": "agent:companion"}
+    conversation_store.set_active_dialog_channel(**general, ts=10, explicit_selection=True)
+    conversation_store.set_active_dialog_channel(**general, ts=30, explicit_selection=True)
+    conversation_store.set_active_dialog_channel(**companion, snapshot_at=20)
+    conversation_store.set_active_dialog_channel(**companion, snapshot_at=30)
+    selected = conversation_store.get_active_dialog_channel(ws)
+    assert (selected["channel_id"], selected["updated_at"]) == ("general", 30)
+    conversation_store.set_active_dialog_channel(**companion, snapshot_at=40)
+    assert conversation_store.get_active_dialog_channel(ws)["channel_id"] == "companion"
+
+
 def test_unchanged_conversation_and_channel_upserts_do_not_advance_write_clock() -> None:
     suffix = uuid4().hex
     conversation_id = f"conv.noop.{suffix}"

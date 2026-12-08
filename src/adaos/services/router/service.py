@@ -1181,8 +1181,7 @@ class RouterService:
                     exc_info=True,
                 )
 
-        def _restore_active_dialog_channel_from_store(webspace_id: str) -> dialog_runtime.DialogChannelState | None:
-            ws = str(webspace_id or "default").strip() or "default"
+        def _read_saved_dialog_channel(ws: str) -> dict[str, Any] | None:
             try:
                 active_row = conversation_store.get_active_dialog_channel(ws)
             except Exception:
@@ -1192,6 +1191,11 @@ class RouterService:
                     active_row = conversation_store.latest_dialog_channel_for_webspace(ws)
                 except Exception:
                     active_row = None
+            return active_row
+
+        def _restore_active_dialog_channel_from_store(webspace_id: str) -> dialog_runtime.DialogChannelState | None:
+            ws = str(webspace_id or "default").strip() or "default"
+            active_row = _read_saved_dialog_channel(ws)
             if not isinstance(active_row, dict):
                 return None
             channel_id = str(active_row.get("channel_id") or active_row.get("id") or "").strip() or GENERAL_DIALOG_CHANNEL_ID
@@ -1232,8 +1236,9 @@ class RouterService:
                 or (_skill_conversation_id(default_skill, ws) if default_skill else f"conv.{channel_id}.{ws}")
             ).strip()
             try:
-                return dialog_runtime.activate_channel(
+                return dialog_runtime.restore_channel_if_current(
                     webspace_id=ws,
+                    selection_is_current=lambda: _read_saved_dialog_channel(ws) == active_row,
                     channel_id=channel_id,
                     owner=owner or f"channel:{channel_id}",
                     default_skill=default_skill,
@@ -1294,6 +1299,7 @@ class RouterService:
             active_channel: dict[str, Any],
             *,
             event: str,
+            snapshot_at: float | None = None,
         ) -> None:
             if active_channel.get("focus_scope_ref"):
                 return
@@ -1307,6 +1313,8 @@ class RouterService:
                     or (_general_conversation_id(ws) if cid == GENERAL_DIALOG_CHANNEL_ID else None),
                     active_agent_id=str(active_channel.get("active_agent_id") or "").strip()
                     or (GENERAL_DIALOG_AGENT_ID if cid == GENERAL_DIALOG_CHANNEL_ID else None),
+                    snapshot_at=snapshot_at,
+                    explicit_selection=snapshot_at is None,
                     meta={
                         "event": event,
                         "owner": active_channel.get("owner"),
@@ -1738,6 +1746,7 @@ class RouterService:
 
         def _dialog_channel_snapshot(webspace_id: str, *, event: str = "snapshot") -> dict[str, Any]:
             ws = str(webspace_id or "default").strip() or "default"
+            snapshot_at = time.time()
             active = dialog_runtime.get_active_channel(ws)
             if active is None:
                 active = _restore_active_dialog_channel_from_store(ws)
@@ -1897,7 +1906,10 @@ class RouterService:
                 active_dict.setdefault("active_agent_avatar_ref", active_agent.get("avatar_ref"))
             for channel in channels:
                 _store_dialog_channel_projection(ws, channel)
-            _persist_active_dialog_channel(ws, active_id, active_dict, event=event)
+            # A background render may finish after the author selected another agent.
+            if active is not None and active.updated_at:
+                snapshot_at = min(snapshot_at, active.updated_at)
+            _persist_active_dialog_channel(ws, active_id, active_dict, event=event, snapshot_at=snapshot_at)
             memory_owner = str(active_dict.get("owner") or active_agent.get("owner") or "core").strip() or "core"
             agent_owner = str(active_agent.get("owner") or memory_owner).strip() or memory_owner
             active_conversation_id = str(active_dict.get("conversation_id") or "").strip()
