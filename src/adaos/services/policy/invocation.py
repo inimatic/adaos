@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import hashlib
+import json
 from typing import Any, Iterator
 
 
@@ -25,6 +27,17 @@ def current_invocation() -> dict[str, Any] | None:
     return dict(value) if value is not None else None
 
 
+def dialog_source_message_id(webspace_id: str) -> str | None:
+    """Address a human message by the authenticated transport event, including its scope."""
+    invocation = current_invocation() or {}
+    actor = invocation.get("conversation_actor_id")
+    event = invocation.get("idempotency_key") or invocation.get("request_id")
+    if not actor or not event or not webspace_id or invocation.get("webspace_id") != webspace_id:
+        return None
+    address = json.dumps([webspace_id, actor, event], ensure_ascii=True, separators=(",", ":"))
+    return "m.dialog." + hashlib.sha256(address.encode()).hexdigest()
+
+
 @contextmanager
 def verified_invocation(
     *,
@@ -32,6 +45,8 @@ def verified_invocation(
     idempotency_key: str | None,
     webspace_id: str | None = None,
     conversation_actor_id: str | None = None,
+    conversation_focus_ref: str | None = None,
+    interaction_response_id: str | None = None,
 ) -> Iterator[None]:
     """Bind request identity and addressed webspace at trusted ingress."""
 
@@ -42,8 +57,12 @@ def verified_invocation(
     bound_webspace = str(webspace_id or "").strip()
     if bound_webspace:
         value["webspace_id"] = bound_webspace
+    if interaction_response_id:
+        value["interaction_response_id"] = interaction_response_id
     if conversation_actor_id:
         value["conversation_actor_id"] = conversation_actor_id
+        if conversation_focus_ref:
+            value["conversation_focus_ref"] = conversation_focus_ref
     marker = _INVOCATION.set(value)
     try:
         yield

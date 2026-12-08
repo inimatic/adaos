@@ -84,29 +84,78 @@ def _rows(rows, keys, limit):
     return [_fields(row, keys) for row in rows]
 
 
+def chat_action_available(operation, prototype_review, phase=None):
+    if operation == "builder.prototype.approve":
+        return prototype_review not in {"no_revision", "scaffold_only", "browser_evidence_required"}
+    if operation == "builder.preview.link" and phase == "prototype" and prototype_review in {"no_revision", "scaffold_only"}:
+        return False
+    return operation != "builder.preview.prototype" or prototype_review not in {"no_revision", "scaffold_only"}
+
+
 def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=None, project_matches=None):
     """Project the channel's already authorized frame, search results and review references.
 
     An empty frame supports project intake. Action tokens, prompts, arbitrary metadata,
     links and source files never form part of this view.
     """
-    focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus"))
+    focus = _fields(frame.get("context", {}), ("project_ref", "change_ref", "conversation_focus",
+                                                "track", "revision", "prototype_revision", "prototype_review_ref", "edition", "candidate_id", "portfolio_total"))
     generation = frame.get("generation")
     if generation is not None and (type(generation) is not int or generation < 0):
         raise ValueError("Invalid Builder frame generation")
     visible = _rows(projects, ("project_ref", "name"), 32)
+    if project_matches is None:
+        project_matches = frame.get("context", {}).get("project_matches")
     if project_matches is not None:
         refs = {r.get("project_ref") for r in visible}
         if (not isinstance(project_matches, (list, tuple)) or len(project_matches) > 32
                 or any(not isinstance(ref, str) or ref not in refs for ref in project_matches)):
             raise ValueError("Project resolution must refer to the visible shortlist")
         focus["project_matches"] = list(dict.fromkeys(project_matches))
-    state = _fields(frame.get("status", {}), ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation"))
+    status = frame.get("status", {})
+    state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation", "prototype_review",
+                             "development_route", "requirement_count", "change_brief", "review_feedback", "publication_status",
+                             "last_published_version", "prototype_behavior_checks", "prototype_visual_checks"))
+    if "requirements" in status:
+        state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
+    if "prototype_runs" in status:
+        state["prototype_runs"] = _rows(status["prototype_runs"], ("run_id", "activity", "status", "revision",
+                                                                   "started_at", "completed_at"), 4)
+    if (run or {}).get("recent_actions"):
+        state["recent_actions"] = _rows(run["recent_actions"], (
+            "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input", "change_ref", "base_revision"), 3)
+    if (run or {}).get("clarification"):
+        form = run["clarification"]
+        row = _fields(form, ("total", "answered", "can_resume", "question", "reason"))
+        options = form.get("options", [])
+        if not isinstance(options, list) or len(options) > 4 or any(
+                not isinstance(text, str) or len(text) > 240 for text in options):
+            raise ValueError("Invalid Builder clarification options")
+        state["clarification"] = {**row, "options": list(options)}
+    planning = (run or {}).get("planning")
+    if planning is not None:
+        rows = _rows(planning, ("track", "revision", "draft_goal", "draft_count", "iteration_count"), 2)
+        for track, row in zip(planning, rows):
+            row["draft_cards"] = _rows(track["draft_cards"], ("ticket_id", "outcome"), 3)
+            row["iterations"] = _rows(track["iterations"], ("iteration_id", "state", "goal", "autostart", "package_count"), 2)
+            for source, item in zip(track["iterations"], row["iterations"]):
+                item["packages"] = _rows(source["packages"], ("package_id", "dispatch", "reason", "waiting_for_change",
+                                                              "trial_version", "task_id"), 3)
+        state["planning"] = rows
+    browser = (run or {}).get("browser_verification")
+    if browser is not None:
+        state["browser_verification"] = _fields(browser, ("status", "attribution"))
+        if "viewports" in browser:
+            state["browser_verification"]["viewports"] = _rows(browser["viewports"], (
+                "layout", "recorded_checks", "target_observed", "runtime_connection_refusals"), 2)
     return {"project": {**focus, "generation": generation, **_fields({"route": route}, ("route",)),
                         **_fields(reply_to or {}, ("reply_review_id", "reply_review_generation"))},
             "projects": visible,
-            "process": {**state, **_fields(run or {}, ("run_id", "status", "last_result", "checkpoint"))},
-            "actions": _rows(frame.get("actions", []), ("command", "label", "risk", "workflow_command",
+            "process": {**state, **_fields(run or {}, ("run_id", "status", "stage", "observed_at", "last_result",
+                                                       "checkpoint", "failure_stage", "failure_class", "retryable",
+                                                       "validation_timeout_seconds"))},
+            "actions": _rows([row for row in frame.get("actions", []) if chat_action_available(
+                                row.get("command"), status.get("prototype_review"), status.get("phase"))], ("command", "label", "risk", "workflow_command",
                               "expected_generation", "workflow_generation", "target_ref"), 64),
             "reviews": _rows(reviews, ("review_id", "project_ref", "generation", "status", "prompt"), 16)}
 
@@ -134,6 +183,12 @@ class TurnTools:
         if len(raw) > 48 * 1024:
             raise ValueError("Narrow the Builder turn before interpretation")
         self.digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        # Heartbeats and read-only plans on either track can change independently
+        # of the project, workflow or review decision that was offered.
+        decision = {**self.view, "process": {key: value for key, value in self.view["process"].items()
+                                             if key not in {"observed_at", "planning", "prototype_runs"}}}
+        self.decision_digest = "sha256:" + hashlib.sha256(
+            json.dumps(decision, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def execute(self, name, arguments):
         if name != READ["name"]:

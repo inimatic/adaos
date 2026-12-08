@@ -152,6 +152,7 @@ class WebspaceRebuildService:
             and target_scenario
         ):
             stage_started = time.perf_counter()
+            identity_phases: dict[str, float] = {}
             try:
                 def _resolve_materialization_identity() -> Any:
                     source_mode_started = time.perf_counter()
@@ -162,11 +163,13 @@ class WebspaceRebuildService:
                     source_mode_ms = (
                         time.perf_counter() - source_mode_started
                     ) * 1000.0
+                    identity_phases["source_mode"] = round(source_mode_ms, 3)
                     identity_started = time.perf_counter()
                     result = operations.scenario_switch_materialization_identity(
                         webspace_id=webspace_id,
                         scenario_id=target_scenario,
                         source_mode=source_mode_for_identity,
+                        timing_sink=identity_phases,
                     )
                     identity_ms = (time.perf_counter() - identity_started) * 1000.0
                     if source_mode_ms >= 250.0 or identity_ms >= 250.0:
@@ -200,6 +203,10 @@ class WebspaceRebuildService:
                     exc_info=True,
                 )
             operations.record_timing(timings_ms, "resolve_materialization_identity", stage_started)
+            timings_ms.update({
+                f"resolve_materialization_identity.{key}": duration
+                for key, duration in identity_phases.items()
+            })
         running_materialization = operations.pending_materialization_snapshot(
             webspace_id,
             scenario_id=target_scenario,

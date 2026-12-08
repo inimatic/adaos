@@ -1508,6 +1508,9 @@ def _set_workspace_current_scenario_overlay(
             if busy_timeout_ms is not None:
                 bounded_timeout_ms = max(25, min(1_000, int(busy_timeout_ms)))
                 con.execute(f"PRAGMA busy_timeout={bounded_timeout_ms}")
+                set_gate_timeout = getattr(con, "set_write_gate_timeout", None)
+                if callable(set_gate_timeout):
+                    set_gate_timeout(bounded_timeout_ms / 1000.0)
             con.execute(
                 "UPDATE y_workspaces SET ui_overlay_json=? WHERE workspace_id=?",
                 (encoded_overlay, workspace_id),

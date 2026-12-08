@@ -226,10 +226,13 @@ entrypoint. Supporting scenarios, such as Prompt IDE, remain part of the
 application's navigation. Creating a scenario with `type: desktop` does not
 publish a separate launcher; declare it as an application's primary entrypoint.
 
-Desktop launchers follow the selected release. A temporary Trial appears only
-on its admitted desktops, while an installed local Beta can be opened on another
-desktop through the normal runtime admission checks. A scenario missing from
-that release does not appear through an older installation or a saved pin.
+Desktop launchers follow the selected release. Both a temporary Beta Trial and
+an installed local Beta can be pinned on any authorized non-development
+desktop. Opening a Beta on a new desktop attaches it to the same selected
+release and working data; pinning alone does not create a runtime placement.
+The Trial's original expiry and application access checks still apply. A
+scenario missing from the selected release does not appear through an older
+installation or a saved pin.
 
 In Management, open desktop settings to review **Pinned applications**. The
 checklist shows installed applications available to the current participant.

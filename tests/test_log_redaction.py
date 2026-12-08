@@ -8,6 +8,8 @@ from adaos.sdk.core.logging import JsonFormatter as SdkJsonFormatter
 
 
 def test_redaction_preserves_routing_and_usage_evidence():
+    assert "private-probe" not in redact_log_text("  - X-AdaOS-Token: private-probe\n")
+    assert redact_log_value({"X-AdaOS-Token": "private-probe"}) == {"X-AdaOS-Token": "[redacted]"}
     value = {"url": "wss://host/yws?token=private-value&webspace_id=desktop&%61pi_key=private-key",
              "headers": {"Authorization": "Bearer private-auth", "Cookie": "session=private-cookie"},
              "error": 'failed {"refresh_token": "private-refresh"}',

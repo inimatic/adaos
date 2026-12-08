@@ -137,7 +137,7 @@ def cancel(job_id: str) -> dict:
 
 
 def stream(*, model, inputs, instructions='', expected_binding, cancelled=None,
-           request_id=None, on_citations=None, **options) -> Iterator[str]:
+           request_id=None, on_citations=None, on_tool_telemetry=None, **options) -> Iterator[str]:
     """Observe text deltas from one Core attempt; reuse request_id on transport retry."""
     cancelled = cancelled or threading.Event()
     record = submit(request_id=request_id or uuid4().hex, model=model, inputs=inputs,
@@ -153,9 +153,14 @@ def stream(*, model, inputs, instructions='', expected_binding, cancelled=None,
             offset = len(output)
         if record['status'] in TERMINAL:
             if record['status'] != 'completed':
-                raise AccountError(record.get('error') or 'ai_request_' + record['status'])
+                raise AccountError(record.get('error') or 'ai_request_' + record['status'],
+                    provider_rejection=(record.get('tool_telemetry') or {}).get('provider_rejection'))
             if on_citations:
                 on_citations(record.get('citations') or [])
+            if on_tool_telemetry:
+                telemetry = record.get('tool_telemetry') or {}
+                on_tool_telemetry({key: telemetry[key] for key in ('provider_calls', 'tool_calls', 'toolset')
+                                   if key in telemetry})
             return
         cancelled.wait(.15)
         record = job(record['job_id'])

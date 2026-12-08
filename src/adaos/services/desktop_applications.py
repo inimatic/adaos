@@ -66,7 +66,7 @@ def _application_available(store, release, principal, policy, webspace_id: str) 
 
 
 def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
-    from adaos.services.applications.lifecycle import observe_runtime_admission
+    from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
     from adaos.services.applications.presentation import primary_scenario_entrypoint
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.workspaces.index import get_workspace
@@ -82,11 +82,15 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
     pins = set(row.pinned_applications_overlay if row.has_pinned_applications_overlay
                else (row.installed_overlay or {}).get('apps', []))
     selections = store.list_runtime_selections()
+    installed = {item.application_id: item for item in store.list_installations()
+                 if item.status in {'active', 'updating', 'degraded'}}
+    # A first local Beta may not have a Stable installation at all. Its
+    # selected immutable edition is already a normal application to pin.
+    application_ids = set(installed) | {item.application_id for item in selections if item.source == 'local_trial'}
     items = []
-    for installation in store.list_installations():
-        if installation.status not in {'active', 'updating', 'degraded'}:
-            continue
-        app = store.get_application(installation.application_id)
+    for application_id in sorted(application_ids):
+        installation = installed.get(application_id)
+        app = store.get_application(application_id)
         if app.lifecycle != 'active' or app.kind != 'application':
             continue
         selected = next((item for item in selections if item.application_id == app.application_id
@@ -96,9 +100,10 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
                              and item.source == 'local_trial'), None)
         if selected is not None and selected.source == 'local_trial':
             admission = observe_runtime_admission(state, selected, store=store)
-            if admission.get('admission') not in {'admitted', 'expiring'} or (
-                    selected.webspace_id != webspace_id and admission.get('admission_kind') != 'installed_local_beta'):
+            if trial_launcher_blocker(admission):
                 continue
+        if selected is None and installation is None:
+            continue
         digest = selected.release_digest if selected is not None else installation.installed_release_digest
         release = store.get_release(app.application_id, digest)
         if not _application_available(store, release, principal, policy, webspace_id):

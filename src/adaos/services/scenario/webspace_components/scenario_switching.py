@@ -66,6 +66,7 @@ class ScenarioSwitchOperations:
     async_get_ydoc: Callable[..., Any]
     mutate_live_room: Callable[..., Any]
     prepare_scenario_runtime: Callable[..., bool] | None = None
+    read_switch_snapshot: Callable[..., Any] | None = None
 
 
 class WebspaceScenarioSwitchingService:
@@ -230,7 +231,7 @@ class WebspaceScenarioSwitchingService:
                 webspace_id
             )
 
-        return await asyncio.to_thread(_read_or_create)
+        return await run_runtime_interactive(_read_or_create)
 
     @staticmethod
     async def _set_home_scenario(
@@ -238,7 +239,7 @@ class WebspaceScenarioSwitchingService:
         webspace_id: str,
         scenario_id: str,
     ) -> Any:
-        return await asyncio.to_thread(
+        return await run_runtime_interactive(
             operations.workspace_index.set_workspace_manifest,
             webspace_id,
             home_scenario=scenario_id,
@@ -331,15 +332,21 @@ class WebspaceScenarioSwitchingService:
         switch_started = time.perf_counter()
         timings_ms: dict[str, float] = {}
         stage_started = time.perf_counter()
-        state_before = await operations.describe_operational_state(webspace_id)
-        assert_current_navigation()
-        operations.record_timing(timings_ms, "describe_state_before", stage_started)
-
-        stage_started = time.perf_counter()
-        row = await self._workspace_row(operations, webspace_id)
-        assert_current_navigation()
+        snapshot_reader = getattr(operations, "read_switch_snapshot", None)
+        if snapshot_reader is not None:
+            state_before, row = await snapshot_reader(webspace_id)
+            assert_current_navigation()
+            operations.record_timing(timings_ms, "describe_state_before", stage_started)
+            timings_ms["resolve_manifest_policy"] = 0.0  # same committed manifest observation
+        else:
+            state_before = await operations.describe_operational_state(webspace_id)
+            assert_current_navigation()
+            operations.record_timing(timings_ms, "describe_state_before", stage_started)
+            stage_started = time.perf_counter()
+            row = await self._workspace_row(operations, webspace_id)
+            assert_current_navigation()
+            operations.record_timing(timings_ms, "resolve_manifest_policy", stage_started)
         resolved_set_home = request.set_home
-        operations.record_timing(timings_ms, "resolve_manifest_policy", stage_started)
         from adaos.services.applications.runtime_channel import RuntimeChannelConflict
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
@@ -506,7 +513,7 @@ class WebspaceScenarioSwitchingService:
         try:
             if placement_error is not None:
                 raise placement_error
-            scenario_exists = await asyncio.to_thread(
+            scenario_exists = await run_runtime_interactive(
                 operations.scenario_exists_for_switch,
                 scenario_id,
                 space=loader_space,
@@ -558,6 +565,7 @@ class WebspaceScenarioSwitchingService:
                 ),
             }
 
+        persisted_row = None
         try:
             if atomic_selector_commit:
                 timings_ms["defer_switch_pointer"] = 0.0
@@ -596,7 +604,7 @@ class WebspaceScenarioSwitchingService:
 
             stage_started = time.perf_counter()
             try:
-                await asyncio.to_thread(
+                persisted_row = await run_runtime_interactive(
                     operations.workspace_index.set_workspace_current_scenario_overlay,
                     webspace_id,
                     scenario_id,
@@ -606,7 +614,7 @@ class WebspaceScenarioSwitchingService:
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc).lower():
                     raise
-                overlay_persistence = await asyncio.to_thread(
+                overlay_persistence = await run_runtime_interactive(
                     operations.workspace_index.defer_workspace_current_scenario_overlay,
                     webspace_id,
                     scenario_id,
@@ -682,7 +690,12 @@ class WebspaceScenarioSwitchingService:
             operations.log.debug("failed to publish authoritative current_scenario lease", exc_info=True)
 
         stage_started = time.perf_counter()
-        row = await self._workspace_row(operations, webspace_id)
+        # The durable overlay transaction already returns the resulting
+        # manifest. Do not reopen the shared database just to read it again.
+        if getattr(persisted_row, "workspace_id", None) == webspace_id:
+            row = persisted_row
+        else:
+            row = await self._workspace_row(operations, webspace_id)
         assert_current_navigation()
         operations.record_timing(timings_ms, "refresh_manifest_row", stage_started)
         if resolved_set_home:

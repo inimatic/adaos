@@ -7,6 +7,17 @@ from adaos.services.mutation_lock import MutationLockTimeout
 import pytest
 
 
+def test_retry_preserves_original_request_without_starting_a_replacement(monkeypatch):
+    observed = []
+    monkeypatch.setattr(lifecycle.automation, "retry_failed", lambda **kw: observed.append(kw) or {"status": "resumed"})
+    monkeypatch.setattr(lifecycle.automation, "submit", lambda *args, **kw: pytest.fail("A retry submitted new instructions"))
+    result = lifecycle.invoke_activity_command("retry_automation", "scenario", "recipes", actor="user:test",
+        idempotency_key="resume.original", metadata={"webspace_id": "desktop", "conversation_id": "chat.1"})
+    assert result["status"] == "resumed"
+    assert observed == [{"object_type": "scenario", "object_id": "recipes", "webspace_id": "desktop",
+                         "conversation_id": "chat.1"}]
+
+
 @pytest.fixture(autouse=True)
 def production_host(monkeypatch):
     from adaos.services.workspaces.relations import WebspaceRelationshipRegistry

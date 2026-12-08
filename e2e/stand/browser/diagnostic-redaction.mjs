@@ -1,7 +1,8 @@
-const sensitiveKey = /^(?:authorization|cookie|setcookie|password|passwd|secret|clientsecret|token|accesstoken|refreshtoken|idtoken|authtoken|sessiontoken|apikey|signature)$/i
+const sensitiveKey = /^(?:authorization|cookie|setcookie|password|passwd|secret|clientsecret|token|xadaostoken|accesstoken|refreshtoken|idtoken|authtoken|sessiontoken|apikey|signature)$/i
 
 export function redactDiagnosticText(value) {
   return String(value)
+    .replace(/(\bX-AdaOS-Token\s*:\s*)[^\s,;'"]+/gi, '$1[redacted]')
     .replace(/([?&](?:token|access_token|refresh_token|id_token|auth_token|api_key|key|signature)=)[^&#\s"'<>]*/gi, '$1[redacted]')
     .replace(/(\bBearer\s+)[^\s"'<>]+/gi, '$1[redacted]')
     .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[redacted]@')

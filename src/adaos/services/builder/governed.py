@@ -222,6 +222,10 @@ def legacy_action_for_command(command: str) -> str | None:
     if command.startswith("supersede_from_"):
         return "supersede_change"
     mapping = {
+        "plan_prototype_change": "plan_change_set",
+        "plan_automation_change": "plan_change_set",
+        "extend_with_prototype_issues": "change_issues_added",
+        "extend_with_automation_issues": "change_issues_added",
         "record_prototype_revision": "prototype_revision_recorded",
         "request_prototype_review": "request_prototype_review",
         "revise_prototype": "revise_prototype",

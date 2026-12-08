@@ -144,6 +144,53 @@ def verified_operations(operations, monkeypatch):
     return operations
 
 
+@pytest.mark.parametrize("change", ["none", "additional_placement", "changed_placement", "promotion_journal"])
+def test_legacy_publication_error_can_only_release_proven_preflight_fence(verified_operations, monkeypatch, change):
+    from adaos.services.applications.finalization_recovery import settle_recovered_finalization
+    from adaos.services.applications.transition_observation import operation_task_action, operation_task
+
+    ops, subnet, _, candidate = verified_operations
+    planned = plan(ops, subnet, "promote_stable")
+    operation = ops.store.get_operation(planned["operation_id"])
+    confirmation = {"confirmed": True, "plan_digest": operation.plan_digest,
+                    "actor_ref": operation.actor_ref, "subnet_ref": operation.subnet_ref}
+    applying = ops.service._transition_operation(operation, "applying", result={"confirmation": confirmation})
+    blocked = ops.service._transition_operation(applying, "unknown", recovery_reason="PublicationError", result={
+        "confirmation": confirmation, "execution": {"status": "blocked", "attempts": 1,
+                                                    "failure": {"code": "FinalizationBlocked"}}})
+    action = operation_task_action(blocked.to_dict())
+    assert action == {"type": "recover_lifecycle", "operation_id": operation.operation_id,
+                      "plan_digest": operation.plan_digest, "idempotency_key": operation.idempotency_key}
+    assert operation_task_action({**blocked.to_dict(), "result": {"execution": blocked.result["execution"]}}) is None
+    assert operation_task_action({**blocked.to_dict(), "status": "applying"}) is None
+    selected = ops.store.get_runtime_selection("desktop", "example")
+    if change == "additional_placement":
+        ops.store.save_runtime_selection(replace(selected, webspace_id="extra", revision=1), expected_revision=0,
+                                         join_existing=True)
+    elif change == "changed_placement":
+        ops.store.save_runtime_selection(replace(selected, revision=selected.revision + 1), expected_revision=selected.revision)
+    elif change == "promotion_journal":
+        path = ops.state / "artifact_pipeline/promotions" / CandidateStore(ops.state / "artifact_pipeline/candidates").path(candidate.candidate_id).name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+    placements = ops.store.list_application_runtime_selections("example")
+    channels = ops.store.get_channels("example")
+    monkeypatch.setattr(ops, "_effect", lambda *_: pytest.fail("preflight settlement must not execute publication"))
+    if change in {"none", "additional_placement"}:
+        result = ops.apply(operation.operation_id, plan_digest=operation.plan_digest, actor_ref="user:owner",
+                           subnet_ref=subnet, capability="applications.recover", recover=True)
+        assert result["status"] == "failed"
+        assert result["recovery_reason"] == "PublicationPreflightRejected"
+        assert result["result"]["execution"]["effects_started"] is False
+        assert "retained Beta can be reviewed again" in operation_task(result)["error"]
+        assert operation_task_action(result) is None
+    else:
+        assert settle_recovered_finalization(ops, blocked) is None
+        assert ops.store.get_operation(operation.operation_id).status == "unknown"
+    assert ops.store.list_application_runtime_selections("example") == placements
+    assert ops.store.get_channels("example") == channels
+
+
 def test_installed_local_beta_does_not_edit_trial_lease_or_publish(operations):
     ops, subnet, activations, candidate = operations
     before = activations.load(candidate.candidate_id)
@@ -160,15 +207,17 @@ def test_installed_local_beta_does_not_edit_trial_lease_or_publish(operations):
     assert NativeTrialRuntime.resolve(ops.owner, candidate.candidate_id, candidate.release_digest)
 
 
-def test_healthy_temporary_beta_can_be_managed_but_not_opened_from_another_webspace(operations):
+def test_healthy_temporary_beta_can_be_opened_from_another_webspace_without_read_side_effects(operations):
     ops, _, _, candidate = operations
     here = ops.observer.snapshot("example", webspace_id="desktop", runtime_revisions={"status": "aligned"})
     remote = ops.observer.snapshot("example", webspace_id="root-desktop", runtime_revisions={"status": "aligned"})
     assert here["actions"]["open"]["eligible"]
     assert remote["runtime"]["release_digest"] == candidate.release_digest
     assert remote["runtime"]["admission"] == "admitted"
-    assert not remote["actions"]["open"]["eligible"]
-    assert remote["actions"]["open"]["reason"] == "TrialPlacedInAnotherWebspace"
+    assert remote["actions"]["open"]["eligible"]
+    assert remote["actions"]["open"]["reason"] == here["actions"]["open"]["reason"]
+    assert remote["runtime"]["webspace_ids"] == ["desktop"]
+    assert [item.webspace_id for item in ops.store.list_application_runtime_selections("example")] == ["desktop"]
     assert remote["actions"]["promote_stable"] == here["actions"]["promote_stable"]
 
 

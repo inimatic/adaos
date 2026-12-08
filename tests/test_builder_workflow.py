@@ -759,6 +759,11 @@ def test_interaction_frame_projects_risk_actions_and_independent_context(
     assert frame["context"]["conversation_focus"] == "change:CH-recipes-layout"
     assert frame["context"]["inspected_ref"] == "run:RUN-layout"
     assert frame["context"]["preview_target"] == "prototype:recipes:001"
+    assert frame["context"]["prototype_revision"] == "001"
+    assert frame["status"]["development_route"] == "prototype_first"
+    assert frame["status"]["requirements"] == [{
+        "issue_id": "heading-label", "lane": "prototype", "status": "open", "title": "Rename the recipe heading",
+        "acceptance": "The heading uses the approved label."}]
     assert all(
         item["expected_generation"] == frame["generation"] for item in frame["actions"]
     )
@@ -1418,9 +1423,7 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
     )
     planned = saved["workflow"]
 
-    accepted = service.accept_prototype(
-        "scenario",
-        "recipes",
+    browser_report = dict(
         reviewer={"id": "agent:codex", "kind": "agent", "delegated_by": "user:owner"},
         behavior_checks=[
             {
@@ -1445,6 +1448,26 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
         ],
         expected_generation=planned["generation"],
     )
+    from adaos.services.context_control import ContextControlService
+    from adaos.services.resources.prototype import prototype_webui_digest
+
+    identity = {"expected_change_id": "CH-strict-prototype", "expected_revision": "001",
+                "expected_webui_digest": prototype_webui_digest(webui)}
+    with pytest.raises(BuilderWorkflowError, match="another prototype"):
+        service.stage_prototype_review_evidence("scenario", "recipes", **browser_report,
+            **{**identity, "expected_webui_digest": "sha256:" + "0" * 64})
+    proof = service.stage_prototype_review_evidence("scenario", "recipes", **browser_report, **identity)
+    assert service.stage_prototype_review_evidence("scenario", "recipes", **browser_report, **identity) == proof
+    awaiting = service.describe("scenario", "recipes")
+    assert not awaiting["prototype"].get("acceptance") and not awaiting["prototype"]["stable"]
+    stored = ContextControlService(state_dir=service.state_dir).get_artifact(proof["ref"])
+    assert stored["reviewer"]["kind"] == "agent" and "decision" not in stored and "accepted_at" not in stored
+    assert service._current_prototype_review("scenario", "recipes", awaiting)["ref"] == proof["ref"]
+    with pytest.raises(BuilderWorkflowError, match="evidence changed"):
+        service.accept_prototype("scenario", "recipes", **browser_report, review_evidence_ref="artifact://other")
+    accepted = service.accept_prototype("scenario", "recipes", **{**browser_report, "reviewer": {"kind": "human", "id": "user:owner"}},
+        review_evidence_ref=proof["ref"])
+    assert accepted["acceptance"]["reviewer"]["id"] == "user:owner"
 
     workflow = accepted["workflow"]
     assert workflow["prototype"]["acceptance"]["revision"] == "001"

@@ -11,7 +11,7 @@
   "properties": {
     "schema": { "const": "adaos.workflow.invocation.v1" },
     "invocation_id": { "type": "string", "minLength": 1, "maxLength": 240 },
-    "source": { "enum": ["web", "telegram", "text", "intent", "sdk", "system"] },
+    "source": { "enum": ["web", "telegram", "max", "text", "intent", "sdk", "system"] },
     "conversation_id": { "type": ["string", "null"], "maxLength": 240 },
     "interaction_ref": { "oneOf": [{ "$ref": "#/$defs/ref" }, { "type": "null" }] },
     "response_ref": { "oneOf": [{ "$ref": "#/$defs/ref" }, { "type": "null" }] },

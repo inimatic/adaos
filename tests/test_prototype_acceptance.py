@@ -11,6 +11,21 @@ from adaos.services.builder.prototype_acceptance import (
 from adaos.services.builder.workflow import BuilderWorkflowError
 
 
+def test_shipped_canvas_becomes_reviewable_when_the_author_changes_its_content():
+    import json
+    from pathlib import Path
+    from adaos.services.builder.prototype_stage import is_initial_canvas
+
+    template = Path(__file__).resolve().parents[1] / "src/adaos/scenario_templates/scenario_default/webui.json"
+    webui = json.loads(template.read_text(encoding="utf-8"))
+    assert is_initial_canvas(webui)
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+    page["meta"]["builder"].pop("empty_canvas", None)
+    assert is_initial_canvas(webui)
+    page["widgets"][0]["inputs"]["fields"][0]["content"] = "Today's voyage is HAR-017."
+    assert not is_initial_canvas(webui)
+
+
 def _webui() -> dict:
     return {
         "schema": "adaos.webui.v1",

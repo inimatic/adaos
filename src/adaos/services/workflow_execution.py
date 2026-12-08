@@ -463,15 +463,9 @@ def _authoritative_interaction_response(
     return stored_interaction, stored_response
 
 
-def prepare_interaction_invocation(
-    response: Mapping[str, Any],
-    *,
-    source: str | None = None,
-    now: str | None = None,
-) -> dict[str, Any]:
-    """Convert any channel's durable response into one WorkflowCommand."""
-
-    interaction, stored_response = _authoritative_interaction_response(response)
+def admitted_interaction_action(interaction: Mapping[str, Any], stored_response: Mapping[str, Any],
+                                *, now: str | None = None) -> tuple[dict, dict, dict]:
+    """Verify a choice from durable owner records, including choices made before a workflow exists."""
     from adaos.services.conversation_interactions import interaction_semantic_digest
 
     expected_semantic_digest = str(
@@ -505,14 +499,6 @@ def prepare_interaction_invocation(
         raise WorkflowExecutionError("interaction response has no durable dispatch obligation")
     if str(dispatch.get("command_digest") or "") != _digest(consumed):
         raise WorkflowExecutionError("interaction dispatch command digest does not match response")
-    workflow = _ref(interaction.get("workflow_ref"), fallback_kind="workflow")
-    if workflow is None or not workflow.get("version"):
-        raise WorkflowExecutionError("interaction is not bound to an exact workflow definition")
-    if workflow.get("generation") is None:
-        raise WorkflowExecutionError("interaction is not bound to a workflow generation")
-    expected_generation = int(consumed.get("expected_generation") or 0)
-    if expected_generation != int(workflow["generation"]):
-        raise WorkflowExecutionError("interaction command workflow generation is inconsistent")
     values = copy.deepcopy(dict(stored_response.get("values") or {}))
     action_id = str(values.get("action_id") or "").strip()
     action = next(
@@ -532,6 +518,28 @@ def prepare_interaction_invocation(
     confirmation_required = bool(consumed.get("confirmation_required"))
     if confirmation_required and values.get("confirmed") is not True:
         raise WorkflowExecutionError("workflow command requires an explicit confirmed response")
+    return action, consumed, dispatch
+
+
+def prepare_interaction_invocation(
+    response: Mapping[str, Any],
+    *,
+    source: str | None = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Convert any channel's durable response into one WorkflowCommand."""
+    interaction, stored_response = _authoritative_interaction_response(response)
+    action, consumed, dispatch = admitted_interaction_action(interaction, stored_response, now=now)
+    workflow = _ref(interaction.get("workflow_ref"), fallback_kind="workflow")
+    if workflow is None or not workflow.get("version"):
+        raise WorkflowExecutionError("interaction is not bound to an exact workflow definition")
+    if workflow.get("generation") is None:
+        raise WorkflowExecutionError("interaction is not bound to a workflow generation")
+    expected_generation = int(consumed.get("expected_generation") or 0)
+    if expected_generation != int(workflow["generation"]):
+        raise WorkflowExecutionError("interaction command workflow generation is inconsistent")
+    values = copy.deepcopy(dict(stored_response.get("values") or {}))
+    confirmation_required = bool(consumed.get("confirmation_required"))
     command_input = values.get("command_input")
     if isinstance(command_input, Mapping):
         input_value = copy.deepcopy(dict(command_input))
@@ -582,7 +590,7 @@ def prepare_interaction_invocation(
     selected_source = str(source or source_meta.get("io_type") or stored_response.get("source") or "system").strip().lower()
     if selected_source == "action":
         selected_source = "web"
-    if selected_source not in {"web", "telegram", "text", "intent", "sdk", "system"}:
+    if selected_source not in {"web", "telegram", "max", "text", "intent", "sdk", "system"}:
         selected_source = "system"
     record = {
         "schema": WORKFLOW_INVOCATION_SCHEMA,

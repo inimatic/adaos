@@ -66,6 +66,16 @@ def _key(value: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def application_definition_record_path(state_dir: Path, application_id: str) -> Path:
+    """Path of the mutable definition used by the catalog read projection."""
+    return Path(state_dir) / "applications" / "definitions" / _key(application_id) / "current.json"
+
+
+def application_release_record_path(state_dir: Path, application_id: str, release_digest: str) -> Path:
+    digest = str(release_digest or "").split(":", 1)[-1]
+    return Path(state_dir) / "applications" / "releases" / _key(application_id) / f"{digest}.json"
+
+
 def _read(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -216,8 +226,35 @@ class ApplicationStore:
 
     def application_ids_for_entrypoint(self, presentation_ref: str) -> tuple[str, ...]:
         """Find candidate Applications from definitions, independently of live channels."""
+        return self._entrypoint_index_for_paths(
+            presentation_ref, (self.root / "definitions").glob("*/current.json")
+        )
+
+    def runtime_application_ids_for_entrypoint(self, presentation_ref: str) -> tuple[str, ...]:
+        """Find candidate owners with a channel or legacy runtime selection.
+
+        Channel filenames and definition directories use the same identity
+        hash. Look at those definitions, not every historical/uninstalled
+        Application, and do not open unrelated SQLite channels just to find
+        an entrypoint. The caller must still read the matching channel and
+        verify exact release membership and admission.
+        """
+        root = self.root
+        keys = {path.stem for path in (root / "runtime_channels").glob("*.sqlite3")}
+        keys.update(
+            _key(selection.application_id)
+            for selection in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
+        )
+        return self._entrypoint_index_for_paths(
+            presentation_ref, (root / "definitions" / key / "current.json" for key in keys)
+        )
+
+    @staticmethod
+    def _entrypoint_index_for_paths(
+        presentation_ref: str, paths: Iterable[Path],
+    ) -> tuple[str, ...]:
         definitions = []
-        for path in sorted((self.root / "definitions").glob("*/current.json")):
+        for path in sorted(paths):
             try:
                 stat = path.stat()
             except FileNotFoundError:
@@ -350,8 +387,7 @@ class ApplicationStore:
             }
 
     def _release_path(self, application_id: str, release_digest: str) -> Path:
-        digest = str(release_digest or "").split(":", 1)[-1]
-        return self.root / "releases" / _key(application_id) / f"{digest}.json"
+        return application_release_record_path(self.state_dir, application_id, release_digest)
 
     def put_release(self, value: ApplicationRelease) -> ApplicationRelease:
         application = self.get_application(value.application_id)

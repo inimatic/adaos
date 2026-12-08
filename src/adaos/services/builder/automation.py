@@ -36,12 +36,15 @@ from adaos.services.builder.workflow import (
     remaining_change_issue_capacity,
     ui_spatial_target_refs,
 )
-from adaos.services.builder.environment_recovery import environment_interruption
+from adaos.services.builder.environment_recovery import (
+    BrowserEnvironmentInterruption, browser_environment_interruption,
+    environment_interruption, retained_browser_environment_failure,
+)
 from adaos.services.context_control import ContextControlService
 from adaos.services.builder_context import automation_core_projection, context_strategy
 from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.runtime_paths import current_repo_root, current_state_dir
-from adaos.services.skill_factory import SkillFactoryService, task_execution_stages
+from adaos.services.skill_factory import DEFAULT_TASK_TIMEOUT_SECONDS, SkillFactoryService, task_execution_stages
 from adaos.services.skill_factory_sources import (
     is_ephemeral_workfile,
     SourceSnapshotError,
@@ -63,7 +66,7 @@ from adaos.services.skill_factory_worker import (
 
 
 AUTOMATION_SESSION_SCHEMA = "adaos.builder.automation_session.v1"
-STANDARD_PROMPT_VERSION = "adaos-skill-realization/0.18.4"
+STANDARD_PROMPT_VERSION = "adaos-skill-realization/0.18.5"
 DESCRIPTOR_DISCOVERY_PROFILE_VERSION = "adaos-descriptor-search/1.1"
 FINALIZATION_HEARTBEAT_SECONDS = 10.0
 TRIAL_PREPARATION_RECOVERY_GRACE_SECONDS = 300.0
@@ -228,6 +231,51 @@ def _admitted_execution_budget(
     # billable guard still caps aggregate provider usage.
     budget.setdefault("token_budget_metric", "fresh_plus_output")
     return with_effective_billable_token_limit(budget)
+
+
+def _continuation_execution_budget(execution_budget, session):
+    """Use the admitted wall time when a publisher iteration specifies only a token budget."""
+    previous = session.get("execution_budget") or {}
+    task = session.get("task") or {}
+    timeout = task.get("timeout_seconds") if task.get("task_id") == session.get("current_task_id") else None
+    inherited_wall = previous.get("max_wall_seconds", timeout or DEFAULT_TASK_TIMEOUT_SECONDS)
+    next_budget = _admitted_execution_budget(execution_budget) or {}
+    try:
+        max_model_tokens = int(
+            next_budget.get("max_model_tokens")
+            or next_budget.get("max_tokens")
+            or 0
+        )
+        max_wall_seconds = int(next_budget.get("max_wall_seconds", inherited_wall))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "execution budget limits must be integers"
+        ) from exc
+    if max_model_tokens and max_model_tokens < 1024:
+        raise ValueError(
+            "execution budget max_model_tokens must be at least 1024"
+        )
+    if not 60 <= max_wall_seconds <= 86_400:
+        raise ValueError(
+            "execution budget max_wall_seconds must be between 60 and 86400"
+        )
+    next_budget.update(
+        {
+            "schema": "adaos.builder.execution_budget.v1",
+            "source": str(
+                next_budget.get("source") or "builder.continuation"
+            ).strip()
+            or "builder.continuation",
+            "max_wall_seconds": max_wall_seconds,
+        }
+    )
+    if max_model_tokens:
+        next_budget["max_model_tokens"] = max_model_tokens
+    else:
+        next_budget.pop("max_model_tokens", None)
+        next_budget.pop("max_tokens", None)
+        next_budget.pop("max_billable_tokens", None)
+    return next_budget
 
 
 def _prototype_execution_budget(
@@ -1824,6 +1872,37 @@ def _pending_trial_permission_ticket(state_dir, session):
     return None
 
 
+def _same_revalidated_package(state_dir, target, worker, link, history):
+    """Verify legacy task handoffs against both immutable assignments when the source came from another iteration."""
+    task_ids = (link["task_id"], worker.get("task_id"))
+    if not history or history[-1] != task_ids[1] or task_ids[0] not in history[:-1]:
+        return False
+    expected = worker["links"]
+    if not expected.get("builder_repair_id"):
+        return False
+    for task_id in task_ids:
+        if not isinstance(task_id, str) or task_id in {"", ".", ".."} or _safe_token(task_id) != task_id:
+            return False
+        path = Path(state_dir) / "skill_factory" / "local_runs" / task_id / "input" / "assignment.json"
+        try:
+            assignment = read_atomic_json(path)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(assignment, Mapping):
+            return False
+        request, owner = assignment.get("realize_request"), assignment.get("target")
+        if not isinstance(request, Mapping) or not isinstance(owner, Mapping):
+            return False
+        links = request.get("links")
+        if not isinstance(links, Mapping):
+            return False
+        if (assignment.get("task_id") != task_id or (owner.get("type"), owner.get("id")) != tuple(target)
+                or links.get("automation_session_id") != link["session_id"]
+                or any(links.get(k) != expected.get(k) for k in ("builder_repair_id", "builder_package_id"))):
+            return False
+    return True
+
+
 def observe_planned_task(state_dir, target, package_id, link):
     """Read the saved worker phase only when the package, task and reused session all match."""
     if not link.get("task_id") or not link.get("session_id"):
@@ -1838,7 +1917,9 @@ def observe_planned_task(state_dir, target, package_id, link):
         return None
     sources = worker.get("revalidation_source_tasks") or []
     if worker.get("task_id") != link["task_id"] and link["task_id"] not in sources:
-        return None
+        history = ((result.get("session") or {}).get("task_history") or {}).get("latest")
+        if not sources or not _same_revalidated_package(state_dir, target, worker, link, history):
+            return None
     observed = {key: worker.get(key) for key in ("task_id", "status", "phase", "updated_at")}
     if stage := _planned_result_stage(worker, worker.get("task_id")):
         observed["result_stage"] = stage
@@ -2063,6 +2144,29 @@ class BuilderAutomationService:
             },
         )
 
+    def prepare_installed_iteration(self, *, object_type, object_id, application_id, basis_ref, package_id,
+                                    goal, cards, actor, expected_generation, predecessor) -> bool:
+        """Bind an approved implementation package to its installed Application and predecessor."""
+        from .release_basis import require_current
+
+        workflow = self._workflow()
+        basis = require_current(workflow.state_dir, basis_ref)["basis"]
+        installation = basis.get("installation") or {}
+        if (basis["application_id"] != application_id or installation.get("status") not in {"active", "degraded"}
+                or not installation.get("release_digest")):
+            return False
+        issues = [{"issue_id": card["ticket_id"], "title": card["outcome"][:240], "lane": "automation",
+                   "status": "open", "acceptance_criteria": card["checks"], "source_message_ids": [card["ticket_id"]]}
+                  for card in cards]
+        workflow.transition(object_type, object_id, "plan_change_set", actor=actor,
+                            reason="Start the approved iteration on the installed Application",
+                            expected_generation=expected_generation, metadata={
+                                "change_set_id": f"CH-{package_id}", "supersedes_change_set_id": predecessor,
+                                "request": goal, "issues": issues, "input_refs": [basis_ref],
+                                "source_message_ids": [package_id], "idempotency_key": f"work-plan-change:{package_id}",
+                            })
+        return True
+
     def current_workflow_head(
         self,
         *,
@@ -2132,6 +2236,7 @@ class BuilderAutomationService:
             "prototype_accepted": bool(
                 prototype_acceptance.get("decision") == "accepted"
             ),
+            "prototype_acceptance_required": bool(prototype.get("acceptance_required")),
             "source_message_ids": source_message_ids,
         }
 
@@ -4102,6 +4207,11 @@ class BuilderAutomationService:
             session["updated_at"] = _now_iso()
             self._save_session(session)
 
+        if (session.get("last_failure") or {}).get("failure_class") == "environment_interruption":
+            result = self.retry_failed(object_type=kind, object_id=project_id,
+                webspace_id=webspace_id, conversation_id=conversation_id)
+            result["resumed_failed_dev_ticket"] = True
+            return result
         result = self.submit_turn(
             # Keep the qualified repair envelope authoritative for context
             # projection. A generic resume message would downgrade this turn to
@@ -4161,6 +4271,8 @@ class BuilderAutomationService:
                 raise ValueError(
                     "Core-blocked Automation session belongs to another Dev Ticket"
                 )
+            if execution_budget is not None:
+                execution_budget = _continuation_execution_budget(execution_budget, session)
             session["implementation_brief"] = brief
             session["links"] = {**current_links, **dict(links)}
             session["webspace_id"] = str(
@@ -6485,42 +6597,7 @@ class BuilderAutomationService:
                     if isinstance(session.get("execution_budget"), Mapping)
                     else {}
                 )
-                next_budget = _admitted_execution_budget(execution_budget) or {}
-                try:
-                    max_model_tokens = int(
-                        next_budget.get("max_model_tokens")
-                        or next_budget.get("max_tokens")
-                        or 0
-                    )
-                    max_wall_seconds = int(next_budget.get("max_wall_seconds") or 0)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "execution budget limits must be integers"
-                    ) from exc
-                if max_model_tokens and max_model_tokens < 1024:
-                    raise ValueError(
-                        "execution budget max_model_tokens must be at least 1024"
-                    )
-                if not 60 <= max_wall_seconds <= 86_400:
-                    raise ValueError(
-                        "execution budget max_wall_seconds must be between 60 and 86400"
-                    )
-                next_budget.update(
-                    {
-                        "schema": "adaos.builder.execution_budget.v1",
-                        "source": str(
-                            next_budget.get("source") or "builder.continuation"
-                        ).strip()
-                        or "builder.continuation",
-                        "max_wall_seconds": max_wall_seconds,
-                    }
-                )
-                if max_model_tokens:
-                    next_budget["max_model_tokens"] = max_model_tokens
-                else:
-                    next_budget.pop("max_model_tokens", None)
-                    next_budget.pop("max_tokens", None)
-                    next_budget.pop("max_billable_tokens", None)
+                next_budget = _continuation_execution_budget(execution_budget, session)
                 history = [
                     dict(item)
                     for item in session.get("execution_budget_history") or []
@@ -6843,6 +6920,8 @@ class BuilderAutomationService:
                 history.append(
                     {
                         **continuation_checkpoint,
+                        "replaced_task_id": session.get("current_task_id"),
+                        "builder_package_id": (session.get("links") or {}).get("builder_package_id"),
                         "resumed_by_task_id": submitted["task"]["task_id"],
                     }
                 )
@@ -10132,7 +10211,8 @@ class BuilderAutomationService:
             if (identity.get('object_type') == str(object_type)
                     and identity.get('object_id') == str(object_id)
                     and isinstance((cached or {}).get('automation'), Mapping)
-                    and 'model_activity' in cached['automation']):
+                    and 'model_activity' in cached['automation']
+                    and cached['automation'].get('error') != 'RuntimeError: Browser feedback infrastructure failed; no UI repair was queued'):
                 return dict(cached)
         session = (
             self.get_session(str(object_type), str(object_id))
@@ -10518,6 +10598,8 @@ class BuilderAutomationService:
             "failure_id": str(failure.get("failure_id") or "").strip() or None,
             "failure_stage": str(failure.get("stage") or "").strip() or None,
             "retryable": bool(failure.get("retryable")) if failure else None,
+            "recovery": copy.deepcopy(failure.get("details"))
+                if failure.get("failure_class") == "environment_interruption" else None,
             "links": dict(session.get("links"))
             if isinstance(session.get("links"), Mapping)
             else {},
@@ -11436,11 +11518,12 @@ class BuilderAutomationService:
             raw = read_atomic_json(path)
         except (FileNotFoundError, json.JSONDecodeError):
             return None
-        return (
-            self._hydrate_session_compatibility(raw)
-            if isinstance(raw, Mapping)
-            else None
-        )
+        if not isinstance(raw, Mapping):
+            return None
+        session = self._hydrate_session_compatibility(raw)
+        if failure := retained_browser_environment_failure(session):
+            session["last_failure"] = failure
+        return session
 
     def diagnostics(
         self,
@@ -14865,6 +14948,9 @@ class BuilderAutomationService:
                                         readiness["materialization"]
                                     )
                                 )
+                            # Restoration is a separate successful operation;
+                            # a failed observation must not be attributed to it.
+                            readiness["stage"] = "browser_feedback"
                     feedback = readiness["browser_feedback"]
                     history = [
                         copy.deepcopy(dict(item))
@@ -14874,6 +14960,8 @@ class BuilderAutomationService:
                     history.append(copy.deepcopy(dict(feedback)))
                     current["browser_feedback_history"] = history[-10:]
                     if not bool(feedback.get("ok")):
+                        if interruption := browser_environment_interruption(feedback):
+                            raise BrowserEnvironmentInterruption(interruption)
                         deferred_gate = self._defer_browser_feedback_until_trial(
                             current, feedback
                         )
@@ -15486,6 +15574,7 @@ class BuilderAutomationService:
                 current["progress"]["message"] = message
                 current["last_failure"].update(failure_class="environment_interruption", retryable=True,
                     message=message, details={"reason": reason, "errno": environment_reason["errno"],
+                        **({"targets": environment_reason["targets"]} if environment_reason.get("targets") else {}),
                         "requires_user_action": True, "preserved_task_id": current.get("current_task_id"),
                         "recovery_command": "recover_validated_result", "model_rerun_required": False})
             current["updated_at"] = readiness["completed_at"]
@@ -17952,6 +18041,10 @@ class BuilderAutomationService:
             if (task and checkpoint.get("resumed_by_task_id") == task
                     and checkpoint.get("mode") == "validate_preserved_candidate" and checkpoint.get("model_policy") == "forbid"):
                 task = checkpoint.get("source_task_id")
+                replaced = checkpoint.get("replaced_task_id")
+                if (replaced and replaced != task and checkpoint.get("builder_package_id")
+                        and checkpoint["builder_package_id"] == (worker.get("links") or {}).get("builder_package_id")):
+                    sources.append(replaced)
                 if task:
                     sources.append(task)
         if sources:

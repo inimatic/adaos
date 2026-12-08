@@ -542,12 +542,18 @@ def _admit_skill_tool_yjs_work(
         return {"allowed": True, "governed": False, "reason": "owner_guard_unavailable"}
 
 
-def _resolve_runtime_tool_name(requested_tool: str | None, default_tool: str | None, tools: Mapping[str, Any]) -> str:
+def _resolve_runtime_tool_name(requested_tool: str | tuple[str, ...] | None, default_tool: str | None,
+                               tools: Mapping[str, Any], *, snapshot_alias: bool = True) -> str:
+    if isinstance(requested_tool, tuple):
+        if not requested_tool or any(not isinstance(item, str) or not item for item in requested_tool):
+            raise ValueError("Provide at least one named package entry point")
+        # Select once from this exact slot. An execution error never invokes the next entry.
+        return next((item for item in requested_tool if item in tools), requested_tool[0])
     target_tool = str(requested_tool or default_tool or "").strip()
     if target_tool in tools:
         return target_tool
     fallback_tool = str(default_tool or "").strip()
-    if target_tool == "get_snapshot" and fallback_tool and fallback_tool in tools:
+    if snapshot_alias and target_tool == "get_snapshot" and fallback_tool and fallback_tool in tools:
         return fallback_tool
     return target_tool
 
@@ -3751,7 +3757,7 @@ class SkillManager:
     def run_tool(
         self,
         name: str,
-        tool: str | None,
+        tool: str | tuple[str, ...] | None,
         payload: Mapping[str, Any],
         *,
         timeout: float | None = None,
@@ -4065,7 +4071,7 @@ class SkillManager:
     def run_dev_tool(
         self,
         name: str,
-        tool: str | None,
+        tool: str | tuple[str, ...] | None,
         payload: Mapping[str, Any],
         *,
         timeout: float | None = None,
@@ -4116,10 +4122,7 @@ class SkillManager:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         self._load_runtime_data_projections(data, skill_name=name)
         tools = data.get("tools") or {}
-        if tool:
-            target_tool = tool
-        else:
-            target_tool = data.get("default_tool")
+        target_tool = _resolve_runtime_tool_name(tool, data.get("default_tool"), tools, snapshot_alias=False)
         if not target_tool:
             raise KeyError("tool name not provided and no default tool defined")
         tool_spec = tools.get(target_tool)

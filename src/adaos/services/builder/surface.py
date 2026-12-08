@@ -16,6 +16,8 @@ BUILDER_SURFACE_DEFAULT_LOCALE = "en"
 BUILDER_SURFACE_LOCALES = ("en", "ru")
 
 _ACTION_LABELS: dict[str, dict[str, str]] = {
+    "builder.project.create": {"en": "Create an application draft", "ru": "Создать черновик приложения"},
+    "builder.project.select": {"en": "Continue project", "ru": "Продолжить проект"},
     "builder.process.inspect": {"en": "Show process", "ru": "Показать процесс"},
     "builder.change.plan": {"en": "Refine project", "ru": "Доработать проект"},
     "builder.change.extend": {"en": "Add requirement", "ru": "Добавить требование"},
@@ -43,6 +45,10 @@ _ACTION_LABELS: dict[str, dict[str, str]] = {
 }
 
 _INPUT_PROMPTS: dict[str, dict[str, str]] = {
+    "builder.project.create": {
+        "en": "What would you like the new application to do, and what shall we call it?",
+        "ru": "Что должно делать новое приложение и как его назвать?",
+    },
     "builder.change.plan": {
         "en": "Describe what should be changed. Builder will turn the request into Issues and a Change.",
         "ru": "Опишите, что нужно изменить. Строитель разложит запрос на Issues и Change.",
@@ -59,6 +65,10 @@ _INPUT_PROMPTS: dict[str, dict[str, str]] = {
         "en": "Describe what should be corrected in the current implementation.",
         "ru": "Опишите, что нужно исправить в текущей реализации.",
     },
+    "builder.trial.reject": {
+        "en": "What did you observe in this Trial, and what should change? I'll include your feedback in the review.",
+        "ru": "Что вы увидели при проверке Trial и что нужно исправить? Я приложу ваше замечание к решению.",
+    },
     "builder.publication.place": {
         "en": "Enter the target Workspace Webspace id for the published project.",
         "ru": "Укажите id целевого Workspace Webspace для опубликованного проекта.",
@@ -72,6 +82,10 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "dialogue_personal_limit": {"en": "Your personal ChatGPT plan has reached a usage limit. Check usage in ChatGPT and repeat this message when usage becomes available.",
+                               "ru": "Личный план ChatGPT достиг лимита. Проверьте расход в ChatGPT и повторите сообщение, когда лимит обновится."},
+    "dialogue_personal_unavailable": {"en": "Your personal ChatGPT plan is temporarily unavailable for this request. Return to this chat and repeat the message later.",
+                                     "ru": "Личный план ChatGPT сейчас недоступен для этого запроса. Вернитесь в этот чат и повторите сообщение позже."},
     "draft_plan": {"en": "The proposed plan is ready to review.", "ru": "Предложенный план готов к просмотру."},
     "draft_project": {"en": "Review the proposed project.", "ru": "Проверьте предложение о создании проекта."},
     "draft_selection": {"en": "Review the project selection.", "ru": "Проверьте выбор проекта."},
@@ -88,6 +102,20 @@ _TURN_DECISIONS = {
                 "ru": "Проверьте предложенное действие перед подтверждением."},
     "unavailable": {"en": "Read the current process status and available actions.",
                     "ru": "Откройте текущее состояние процесса и доступные действия."},
+    "select_dialogue_model": {"en": "Select the conversation model and account in Development, then repeat your request here.",
+                              "ru": "Выберите разговорную модель и аккаунт в разделе «Разработка», затем повторите запрос здесь."},
+    "dialogue_rate_limit": {"en": "The API model reached its request limit. Wait a little and repeat this message.",
+                            "ru": "Достигнут лимит запросов к API-модели. Немного подождите и повторите сообщение."},
+    "dialogue_capacity_busy": {"en": "The dialogue service is busy processing other requests. Wait a little and repeat this message in the same chat.",
+                               "ru": "Сервис диалога сейчас обрабатывает другие запросы. Немного подождите и повторите сообщение в этом чате."},
+    "dialogue_api_access": {"en": "Root denied access to the selected API model. Check the API connection and model access in Development, then repeat your message here.",
+                            "ru": "Root отклонил запрос к выбранной API-модели. Проверьте подключение API и доступ к модели в настройках разработки, затем повторите сообщение здесь."},
+    "dialogue_reconnect": {"en": "Open Subscriptions and verify the ChatGPT connection, then repeat your request here.",
+                          "ru": "Откройте «Подписки» и проверьте подключение ChatGPT, затем повторите запрос здесь."},
+    "dialogue_provider_unavailable": {"en": "The selected model is temporarily unavailable. Repeat the message in this conversation.",
+                                      "ru": "Выбранная модель временно недоступна. Повторите сообщение в этом диалоге."},
+    "dialogue_invalid_response": {"en": "Builder could not verify the model's answer. Open the project status or repeat the question.",
+                                 "ru": "Builder не смог проверить ответ модели. Откройте состояние проекта или повторите вопрос."},
 }
 
 

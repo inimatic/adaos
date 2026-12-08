@@ -4354,3 +4354,28 @@ def test_sdk_understanding_signal_links_to_project_ticket(tmp_path: Path) -> Non
     assert ticket["component_ref"] == "sdk:ui.modal.actions"
     assert ticket["relation_refs"][0]["ticket_id"] == project_ticket["ticket_id"]
     assert service.list_tickets(owner_area="sdk")[0]["ticket_id"] == ticket["ticket_id"]
+@pytest.mark.parametrize("observed_task,observed_ticket", [("task.old", "dticket.local"), ("task.new", "dticket.local"), ("task.old", "dticket.other")])
+def test_selected_ticket_progress_observes_only_correlated_automation(monkeypatch, observed_task, observed_ticket):
+    from types import SimpleNamespace
+    from adaos.apps.api import development_tickets as api
+
+    ticket = {"ticket_id": "dticket.local", "revision": 7, "status": "in_builder", "builder_refs": [{
+        "automation_session_id": "automation.scenario.example", "automation_task_id": "task.old",
+        "automation": {"session_id": "automation.scenario.example", "task_id": "task.old", "status": "queued"}}]}
+    observed = {"session_id": "automation.scenario.example", "task_id": observed_task,
+                "status": "failed", "terminal": True, "error": "Reconnect account",
+                "links": {"development_ticket_id": observed_ticket},
+                "progress": {"task_id": observed_task, "message": "Failure", "private": "not part of the projection"},
+                "recovery": {"reason": "account_not_connected", "preserved_task_id": observed_task,
+                             "model_rerun_required": False}}
+    monkeypatch.setattr(api, "_get_automation_service", lambda: SimpleNamespace(projection=lambda **_: {"automation": observed}))
+    result = api._ticket_work_progress(ticket)
+    assert result["revision"] == 7 and result["ticket_id"] == "dticket.local"
+    automation = result["automation"]
+    if (observed_task, observed_ticket) == ("task.old", "dticket.local"):
+        assert automation["status"] == "failed" and automation["error"] == "Reconnect account"
+        assert automation["recovery"]["reason"] == "account_not_connected"
+        assert "links" not in automation and "private" not in automation["progress"]
+    else:
+        assert automation["status"] == "queued" and "error" not in automation
+    assert ticket["builder_refs"][0]["automation"]["status"] == "queued"

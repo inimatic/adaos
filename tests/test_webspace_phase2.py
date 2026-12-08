@@ -4281,7 +4281,7 @@ def test_prepare_materialization_external_sources_tolerates_legacy_resolution(mo
     assert requested_scopes == [("workspace", "desktop")]
 
 
-def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
+def test_desktop_launcher_caches_admitted_trial_metadata_on_each_desktop(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -4391,10 +4391,9 @@ def test_desktop_launcher_includes_only_trials_selected_for_target_webspace(
     registry_wal.write_bytes(b"committed catalogue changes")
     runtime._list_desktop_scenarios("workspace", webspace_id="desktop")
     assert len(release_reads) == 3, "A nonempty WAL remains a catalogue invalidation input"
-    assert (
-        runtime._list_desktop_scenarios("workspace", webspace_id="another-desktop")
-        == []
-    )
+    assert runtime._list_desktop_scenarios("workspace", webspace_id="another-desktop") == [
+        ("site_studio", "Site Studio", "color-wand-outline", "", "site_studio")
+    ]
 
     selections.clear()
     selection_record.unlink()

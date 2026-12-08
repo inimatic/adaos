@@ -88,6 +88,18 @@ def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | Non
     return fact
 
 
+def trial_launcher_blocker(admission: dict[str, Any]) -> str | None:
+    """Admission belongs to the selected edition, not to desktop placement.
+
+    The existing Application channel, expiry, binding and transition fences
+    still apply. Desktop placements are materialized on open; pins alone do
+    not create runtime state.
+    """
+    if admission.get("admission") not in {"admitted", "expiring"}:
+        return str(admission.get("reason") or "TrialAdmissionUnavailable")
+    return None
+
+
 def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                                         store=None) -> dict[str, Any]:
     observed = now or datetime.now(timezone.utc)
@@ -358,8 +370,6 @@ class ApplicationLifecycleService:
         removable = bool((application.protection or {}).get("active_installation_removable", not protected))
         exact = bool(candidate and candidate_reason == "ExactCandidate")
         usable = admission in {"admitted", "expiring"}
-        trial_in_another_webspace = (is_beta and admission_fact["admission_kind"] == "temporary_trial"
-                                     and selected.webspace_id != webspace_id)
         reviewable_beta = (is_beta and exact and candidate.status in {"trial", "accepted"}
             and transition is None and admission in {"expired", "expiring", "admitted"}
             and (activation.get("health_evidence") or {}).get("status") == "passed"
@@ -392,8 +402,7 @@ class ApplicationLifecycleService:
         else:
             promote_reason = publication_blocker["error"] if publication_blocker else "ExactHealthyCandidateRequired"
         actions = {
-            "open": _action(usable and not trial_in_another_webspace,
-                "TrialPlacedInAnotherWebspace" if usable and trial_in_another_webspace else reason, "applications.read"),
+            "open": _action(usable, reason, "applications.read"),
             "renew_beta": _action(reviewable_beta and not installed_beta
                 and admission in {"expiring", "expired"},
                 "BetaRenewalNotDue" if reviewable_beta and not installed_beta and admission == "admitted"

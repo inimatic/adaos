@@ -186,6 +186,36 @@ def test_publisher_and_supported_stable_admission(planning, tmp_path):
     assert plans.board("app_recipes")["tracks"]["maintenance"]["draft"]["cards"] == []
 
 
+def test_conversation_reads_draft_and_queued_work_from_the_owner_without_dispatching(planning, monkeypatch):
+    from adaos.services.builder.conversation_turn import turn_view
+    from adaos.services.builder.dialogue import DialogueTools, READ
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 40000, "goal": "Check BERTH-72"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check PIER-930"})
+    assert plans.conversation_tracks("app_recipes")[0]["draft_cards"] == [
+        {"ticket_id": ids[0], "outcome": "Check PIER-930"}]
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration})
+    command(plans, "add", 4, {"ticket_id": ids[1], "outcome": "Check PIER-931"})
+    before = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]
+    _, path = plans._scope("app_recipes", "development")
+    plans._dispatch_status(path, before["packages"][0]["package_id"], "waiting", reason="review_current_trial",
+                           change_id="CH-original", review={"version": "0.12.3"})
+    monkeypatch.setattr(plans, "public_pointer", lambda *_: pytest.fail("Conversation should not contact the registry"))
+    monkeypatch.setattr(type(plans.repairs), "list", lambda *_, **kw: pytest.fail("Conversation should not enumerate workers"))
+    journals = plans.conversation_tracks("app_recipes")
+    tools = DialogueTools(turn_view({}, run={"planning": journals}), {"available": True, "messages": []})
+    assert "planning" not in tools.execute(READ["name"], {"sections": ["project"]})["process"]
+    observed = tools.execute(READ["name"], {"sections": ["planning"]})["planning"]
+    dev, stable = observed["tracks"]
+    assert observed["available"] and stable["track"] == "maintenance" and stable["iteration_count"] == 0
+    assert dev["draft_cards"][0]["ticket_id"] == ids[1]
+    queued, = dev["iterations"]
+    assert queued["iteration_id"] == iteration and queued["state"] == "queued" and not queued["autostart"]
+    assert queued["packages"][0]["trial_version"] == "0.12.3" and queued["packages"][0]["reason"] == "review_current_trial"
+    assert "task_id" not in queued["packages"][0]
+
+
 @pytest.mark.parametrize("other", [None, "task", "session", "package"])
 def test_board_reads_exact_worker_phase_without_writing_the_repair(planning, other):
     from adaos.services.artifact_pipeline.storage import atomic_write_json
@@ -287,6 +317,52 @@ def test_board_follows_only_recorded_model_free_descendants_of_the_linked_task(t
     assert observe_planned_task(tmp_path, ["skill", "a"], "p", link) is None
 
 
+def test_board_identifies_the_replaced_job_of_a_package_revalidated_from_another_source(tmp_path):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.builder.automation import BuilderAutomationService, observe_planned_task
+
+    service = BuilderAutomationService(tmp_path, tmp_path, tmp_path, tmp_path)
+    link = {"session_id": "automation.skill.a", "task_id": "first"}
+    links = {"builder_repair_id": "repair.a", "builder_package_id": "p"}
+    point = {"mode": "validate_preserved_candidate", "model_policy": "forbid", "source_task_id": "retained",
+             "resumed_by_task_id": "next", "replaced_task_id": "first", "builder_package_id": "p"}
+    session = {"session_id": link["session_id"], "object_type": "skill", "object_id": "a",
+               "current_task_id": "next", "task_history": ["retained", "first", "next"],
+               "links": links, "status": "tests_running", "continuation_history": [point]}
+    path = tmp_path / "builder/automation/skill.a.summary.json"
+
+    def observe():
+        atomic_write_json(path, service._compact_status_payload(session))
+        return observe_planned_task(tmp_path, ("skill", "a"), "p", link)
+
+    assert observe()["task_id"] == "next"
+    point["builder_package_id"] = "previous.package"
+    assert observe() is None
+    del point["builder_package_id"], point["replaced_task_id"]
+    assert observe() is None
+
+    def assignment(task_id, **changes):
+        data = {"task_id": task_id, "target": {"type": "skill", "id": "a"},
+                "realize_request": {"links": {**links, "automation_session_id": link["session_id"]}}}
+        atomic_write_json(tmp_path / "skill_factory/local_runs" / task_id / "input/assignment.json", {**data, **changes})
+
+    assignment("first")
+    assignment("next")
+    assert observe()["model_free_recheck"] is True
+    for different in ({"builder_repair_id": "repair.other"}, {"automation_session_id": "other"}, {"builder_package_id": "q"}):
+        assignment("first", realize_request={"links": {**links, "automation_session_id": link["session_id"], **different}})
+        assert observe() is None
+    assignment("first")
+    assignment("next", target={"type": "scenario", "id": "a"})
+    assert observe() is None
+    assignment("next")
+    session["task_history"] = ["retained", "next"]
+    assert observe() is None
+    session["task_history"].insert(1, "first")
+    point["model_policy"] = "allow"
+    assert observe() is None
+
+
 def test_board_exposes_only_the_owner_decision_for_this_worker_and_preserves_verification(tmp_path, monkeypatch):
     from adaos.services.artifact_pipeline.storage import atomic_write_json
     from adaos.services.builder.automation import BuilderAutomationService, observe_planned_task
@@ -332,6 +408,90 @@ def test_active_preserved_validation_keeps_the_approved_lane_until_review(planni
     command(plans, "add", 4, {"ticket_id": ids[1], "outcome": "Review the next change"})
     with pytest.raises(ValueError, match="already has an approved iteration"):
         command(plans, "approve", 5, {})
+
+
+def test_verified_core_action_resumes_only_the_same_task_and_approved_iteration(planning, monkeypatch):
+    from adaos.services import agent_context, trial_permission_actions
+    from adaos.services.builder.automation import BuilderAutomationService
+    from adaos.services.development_tickets import CORE_CAPABILITY_PENDING_ACTION_KIND, DevelopmentTicketService
+    plans, ids = planning
+    command(plans, "add", 0, {"ticket_id": ids[0], "outcome": "Keep metric history"})
+    command(plans, "configure", 1, {"goal": "Update metrics", "max_tokens": 50000})
+    row = command(plans, "approve", 2, {})
+    command(plans, "enqueue", 3, {"iteration_id": row["iteration_id"], "autostart": True})
+    item = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]
+    package_id = item["package_id"]
+    continuation = {"package_id": package_id, "task_id": "original"}
+    session = {"links": {"builder_package_id": package_id}, "status": "waiting_for_core", "current_task_id": "original"}
+    automation = SimpleNamespace(get_session=lambda *_: session)
+    monkeypatch.setattr(BuilderAutomationService, "from_context", lambda: automation)
+    scoped_ticket = plans.tickets.get_ticket(ids[0])
+    notice = {"id": "pa.core", "kind": CORE_CAPABILITY_PENDING_ACTION_KIND, "core_ticket_id": "core",
+              "webspace_id": "desktop", "continuation": continuation, "verified_at": "revision"}
+    ticket = {**scoped_ticket, "pending_action_refs": [notice], "status": "ready_for_builder",
+              "metadata": {**scoped_ticket["metadata"], "core_capability": {
+                  "core_ticket_id": "core", "stage": "verified", "updated_at": "revision"}}}
+    get_ticket = DevelopmentTicketService.get_ticket
+    monkeypatch.setattr(DevelopmentTicketService, "get_ticket",
+                        lambda service, key: ticket if service is plans.tickets else get_ticket(service, key))
+    monkeypatch.setattr(DevelopmentTicketService, "_core_repair_continuation", staticmethod(lambda _: continuation))
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: None)
+    monkeypatch.setattr(trial_permission_actions, "owner_ref", lambda _: "user:owner")
+    calls = []
+    def start(self, pid, **kwargs):
+        assert kwargs["_queued_iteration"] == row["iteration_id"] and kwargs["automation_service"] is automation
+        calls.append(pid)
+        session.update(status="queued", current_task_id="successor")
+        return {"ok": True, "started": True}
+    monkeypatch.setattr(DevelopmentTicketService, "start_autonomous_package", start)
+    def reply():
+        return plans.tickets.handle_core_capability_response(ids[0], "core", "pa.core", "start_autonomous_repair",
+                                                            {"verified": True, "actor": "user:owner"})
+    assert reply()["started"]
+    assert reply()["status"] == "continuation_no_longer_current" and calls == [package_id]
+
+
+def test_approved_repair_retains_previous_prototype_and_recovers_its_own_plan(planning, monkeypatch):
+    from adaos.domain.application import ApplicationInstallation
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    plans, ids = planning
+    app = "app_recipes"
+    plans.applications.save_installation(ApplicationInstallation(
+        installation_id="install.recipes", application_id=app, installed_release_digest=DIGEST_A,
+        component_refs=({"component_ref": "skill:demo_metrics_skill", "lifecycle": "bound", "package_digest": DIGEST_B},),
+        data_policy="retain", status="active", revision=1), expected_revision=0)
+    command(plans, "add", 0, {"ticket_id": ids[0], "outcome": "Keep metric history"})
+    command(plans, "configure", 1, {"goal": "Update the metric reader", "max_tokens": 50000})
+    row = command(plans, "approve", 2, {})
+    command(plans, "enqueue", 3, {"iteration_id": row["iteration_id"], "autostart": True})
+    package = plans.board(app)["tracks"]["development"]["iterations"][0]["packages"][0]
+    head = {"change_set_id": "previous", "change_set_status": "superseded", "workflow_generation": 30,
+            "prototype_revision": "012", "prototype_accepted": False, "prototype_acceptance_required": True}
+    automation = _FakeBuilderAutomation()
+    automation.current_workflow_head = lambda **_: dict(head)
+    assert plans.dispatch_next(app, "development", automation)["reason"] == "review_current_prototype"
+    assert not automation.calls
+    head["prototype_acceptance_required"] = False
+
+    def transition(kind, identity, action, *, actor, reason, expected_generation, metadata):
+        assert (kind, identity, action, expected_generation) == ("skill", "demo_metrics_skill", "plan_change_set", 30)
+        assert metadata["source_message_ids"] == [package["package_id"]]
+        assert metadata["issues"][0]["issue_id"] == ids[0]
+        assert metadata["input_refs"][0].startswith("implementation_basis:")
+        assert metadata["supersedes_change_set_id"] == "previous"
+        head.update(change_set_id=metadata["change_set_id"], state="automation_ready", change_set_status="planned",
+                    source_message_ids=metadata["source_message_ids"])
+        raise TimeoutError("Core restarted after saving the approved Change")
+
+    positive = SimpleNamespace(_workflow=lambda: SimpleNamespace(state_dir=plans.state_dir, transition=transition))
+    automation.prepare_installed_iteration = lambda **kw: BuilderAutomationService.prepare_installed_iteration(positive, **kw)
+    with pytest.raises(TimeoutError, match="restarted"):
+        plans.dispatch_next(app, "development", automation)
+    assert not automation.calls
+    assert plans.dispatch_next(app, "development", automation)["status"] == "acknowledged"
+    assert plans.dispatch_next(app, "development", automation)["status"] == "acknowledged"
+    assert len(automation.calls) == 1
 
 
 def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement(planning, monkeypatch):

@@ -6,6 +6,315 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from adaos.services.builder.dialogue_ingress import with_dialogue_reader as _with_dialogue_reader
+
+
+def _dialog_model(project):
+    import os
+    from adaos.sdk.developer import prompt_context
+    from adaos.services.ai.conversation_defaults import project_selection
+
+    state = prompt_context.get(*project) if project else project_selection({})
+    model = (state.get("builder_llm_model") or state.get("llm_profile_id")
+             or os.getenv("ADAOS_BUILDER_LLM_MODEL") or os.getenv("ADAOS_LLM_MODEL"))
+    profile = state.get("llm_profile") or {}
+    if profile.get("resource_ref"):
+        from adaos.sdk import ai
+        if (profile["resource_ref"] != ai.RESOURCE_REF or not profile.get("binding_ref")
+                or profile.get("subscription_output_policy") != "provider_default" or not model):
+            raise ValueError("Select and confirm the ChatGPT account in Development")
+    return model, profile, state.get("builder_llm_selection_source")
+
+
+@_with_dialogue_reader
+def current_turn() -> dict[str, Any]:
+    """Read this authenticated Builder message and its bounded history from the owning topic.
+
+    With status=ready, scope is application or projectless. Use the returned text,
+    source_message_id, conversation_id, thread_id and conversation_context for the model.
+    No identity or project selector is accepted. An unavailable turn carries reason and next_action.
+    """
+    from adaos.services.builder.dialogue_ingress import current_turn as read
+    return read()
+
+
+@_with_dialogue_reader
+def respond(text: str, *, frame, request_id: str, project=None, projects=(), reviews=(),
+            run=None, route=None, reply_to=None, project_matches=None, evidence=(), conversation_context=None,
+            conversation_id=None, thread_id=None, locale=None, cancelled=None,
+            spend_scope=None, spend_run_id=None) -> dict[str, Any]:
+    """Answer free language using the selected model, authorized MCP facts and scoped history.
+
+    Pass the current owner frame and the Router's ledger packet for this topic. The message
+    is usable on its own. Optional proposals are bound to owner actions at this generation.
+    Only the owning application may present/execute them. This call cannot change the project.
+    """
+    from adaos.services.builder import dialogue, dialogue_ingress
+    from adaos.services.builder.conversation_turn import turn_view
+    from adaos.services.builder.surface import builder_turn_decision
+    from adaos.services.ai.chatgpt import AccountError
+    from adaos.services.root.client import RootHttpError
+    from httpx import TransportError
+    from jsonschema import ValidationError
+
+    if not isinstance(text, str) or not text.strip() or len(text) > 8000 or not isinstance(request_id, str) or not 1 <= len(request_id) <= 180:
+        raise ValueError("A bounded user turn and stable source message ID are required")
+    observed = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
+    view = turn_view(frame, projects=projects, reviews=reviews, run={**(run or {}), "recent_actions": observed}, route=route,
+                     reply_to=reply_to, project_matches=project_matches)
+    history = dialogue.previous_exchange(conversation_context, conversation_id=conversation_id,
+                                         thread_id=thread_id, source_id=request_id)
+    tools = dialogue.DialogueTools(view, history, evidence)
+    language = locale or (frame.get("locale_context") or {}).get("locale")
+    model = transport = source = None
+    receipt = {}
+    def unavailable(reason):
+        return {"ok": False, "disposition": "model_unavailable", "reason": reason, "source_message_id": request_id,
+                "message": builder_turn_decision(reason, language), "transport": transport, "model": model,
+                "selection_source": source, "context_digest": tools.digest, "context_read": receipt,
+                "effects": [], "proposals": []}
+    try:
+        model, profile, source = _dialog_model(project)
+    except ValueError:
+        return unavailable("select_dialogue_model")
+    transport = "personal" if profile.get("resource_ref") else "root"
+    messages = [{"role": "user", "content": text}]
+    try:
+        if transport == "personal":
+            from adaos.sdk import ai
+            output = "".join(ai.stream(model=model, inputs=messages, instructions=dialogue.INSTRUCTIONS,
+                                       expected_binding=profile["binding_ref"], text=tools.reply_format(),
+                                       cancelled=cancelled, request_id=request_id,
+                                       toolset={"id": dialogue.TOOLSET, "view": tools.view, "history": tools.history, "evidence": tools.evidence},
+                                       on_tool_telemetry=receipt.update))
+            receipt["reads"] = [{key: entry[key] for key in ("name", "sections", "project_ref") if key in entry}
+                                for entry in receipt.get("tool_calls", ())]
+        else:
+            output, receipt = _root_dialogue(messages, model=model, tools=tools, request_id=request_id,
+                                             cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError("Builder dialogue cancelled")
+        result = dialogue.inspect_reply(output, tools, locale=language)
+    except RootHttpError as exc:
+        if exc.status_code in {401, 403}:
+            return unavailable("dialogue_api_access")
+        if (exc.error_code or str(exc)) == "llm_execution_capacity_exhausted":
+            return unavailable("dialogue_capacity_busy")
+        return unavailable("dialogue_rate_limit" if exc.status_code == 429 else "dialogue_provider_unavailable")
+    except AccountError as exc:
+        rejection = exc.provider_rejection or {}
+        if rejection.get("kind") == "quota":
+            return unavailable("dialogue_personal_limit")
+        if rejection.get("code") == "subscription_sharing_usage_unavailable":
+            return unavailable("dialogue_personal_unavailable")
+        connection = str(exc) in {"ai_connection_changed", "ai_connection_not_enabled"}
+        return unavailable("dialogue_reconnect" if connection else "dialogue_provider_unavailable")
+    except (TimeoutError, TransportError):
+        return unavailable("dialogue_provider_unavailable")
+    except (ValueError, ValidationError):
+        return unavailable("dialogue_invalid_response")
+    return {**result, "source_message_id": request_id, "transport": transport, "model": model,
+            "selection_source": source, "context_read": receipt}
+
+
+@_with_dialogue_reader
+def respond_in_application(text: str, *, application_id: str, request_id: str, locale: str = "en",
+                           conversation_context=None, conversation_id=None, thread_id=None,
+                           cancelled=None, spend_scope=None, spend_run_id=None) -> dict[str, Any]:
+    """Answer in an existing publisher-owned project using its current interaction frame.
+
+    The application ID comes from the verified topic. The publisher service resolves
+    the primary component and the model selection follows that component. A proposed
+    operation and a current job receipt are rechecked after inference.
+    """
+    from adaos.sdk.builder.applications import get_conversation_context
+    from adaos.services.builder.surface import builder_turn_decision
+    from adaos.services.policy.invocation import current_invocation
+
+    turn = current_turn() if (current_invocation() or {}).get("conversation_actor_id") else {}
+    scoped = (turn.get("scope") == "application" and turn.get("application_id") == application_id
+              and turn.get("source_message_id") == request_id)
+    references = [row["project_ref"] for row in turn.get("addressed_projects", ())] if scoped else []
+    selection = {"reference_projects": references} if references else {}
+    snapshot = get_conversation_context(application_id, locale, **selection)
+    view = snapshot["view"]
+    focus = view["project"]
+    kind, _, identity = focus["project_ref"].partition(":")
+    frame = {"context": focus, "generation": focus["generation"], "status": view["process"], "actions": view["actions"]}
+    projects = view["projects"]
+    if scoped and turn.get("project_ref") == focus["project_ref"]:
+        navigation = turn["portfolio_frame"]
+        frame["context"] = {**focus, **navigation["context"]}
+        frame["actions"] = [*frame["actions"], *({**row, "expected_generation": focus["generation"]}
+                                                 for row in navigation["actions"])]
+    result = respond(text, frame=frame, project=(kind, identity), projects=projects, run=view["process"],
+                     reviews=view["reviews"], route=focus.get("route"), reply_to=focus, locale=locale,
+                     evidence=snapshot.get("evidence", ()),
+                     project_matches=frame["context"].get("project_matches"), request_id=request_id,
+                     conversation_context=conversation_context, conversation_id=conversation_id, thread_id=thread_id,
+                     cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
+    result["owner_context_digest"] = snapshot["context_digest"]
+    if result.get("observation_ref"):
+        from adaos.services.builder import dialogue, dialogue_ingress
+
+        current = get_conversation_context(application_id, locale, **selection)["view"]
+        recent = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
+        observation = dialogue.prototype_submission(current["project"], {**current["process"], "recent_actions": recent})
+        if not observation or observation["observation_ref"] != result["observation_ref"]:
+            result.pop("observation_ref")
+            latest = current["project"]
+            revision = latest.get("prototype_revision")
+            if (latest.get("project_ref") == focus["project_ref"] and latest.get("change_ref") == focus.get("change_ref")
+                    and revision and revision != focus.get("prototype_revision")
+                    and current["process"].get("prototype_review") in {"awaiting_decision", "browser_evidence_required", "accepted"}):
+                result["message"] = (f"Пока готовился ответ, Builder сохранил ревизию {revision}. Вы можете попросить показать её в этом чате."
+                                     if locale == "ru" else f"While I was replying, Builder saved revision {revision}. You can ask to see it here.")
+            else:
+                result.update(message=builder_turn_decision("unavailable", locale), disposition="context_changed")
+    elif result["proposals"]:
+        current = get_conversation_context(application_id, locale, **selection)
+        if current.get("decision_digest", current["context_digest"]) != snapshot.get("decision_digest", snapshot["context_digest"]):
+            result.pop("proposal_text", None)
+            result.update(message=builder_turn_decision("unavailable", locale), proposals=[], disposition="context_changed")
+    return result
+
+
+def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Return one Router reply for this verified Builder message. Never invoke a proposed action.
+
+    Ordinary answers keep their message. Choices are checked against the current owner and carry
+    a response_envelope for the originating chat. Read a consumed choice using read_confirmed_action.
+    """
+    from adaos.sdk.io.context import get_current_meta
+    from adaos.services.builder import dialogue_choices, dialogue_ingress
+
+    if not result.get("proposals"):
+        if not isinstance(result.get("message"), str) or not result["message"].strip():
+            raise ValueError("A Builder dialogue reply needs a message")
+        # A provider or scope error is still a valid answer to deliver in the user's topic.
+        message = result["message"]
+        if result.get("disposition") == "choose_project":
+            message += "".join(f"\n{i}. {r['name']} ({r['project_ref']})" for i, r in enumerate(result["choices"], 1))
+        elif result.get("disposition") == "choose_review":
+            turn = current_turn()
+            if (turn.get("scope") != "application" or not turn.get("application_id")
+                    or turn.get("source_message_id") != result.get("source_message_id")):
+                return dialogue_choices.unavailable(turn.get("locale"), "changed_review")
+            from adaos.sdk.builder.applications import get_conversation_context
+            with dialogue_ingress.bind_messenger_user("builder_skill", "chat", get_current_meta()):
+                snapshot = get_conversation_context(turn["application_id"], turn["locale"])
+            bound = {(r["review_id"], r["generation"], r["project_ref"]) for r in result["choices"]}
+            current = [r for r in snapshot["view"]["reviews"] if r.get("status") == "awaiting_input"
+                       and (r["review_id"], r["generation"], r["project_ref"]) in bound]
+            if not current:
+                return dialogue_choices.unavailable(turn["locale"], "changed_review")
+            result = {**result, "choices": current}
+            links = snapshot.get("review_destinations") or {}
+            for i, row in enumerate(current, 1):
+                message += f"\n{i}. {row['prompt']}"
+                if links.get(row["review_id"]):
+                    message += "\n" + links[row["review_id"]]
+        return {**result, "message": message, "ok": True}
+    turn = current_turn()
+    if turn.get("status") != "ready" or result.get("source_message_id") != turn.get("source_message_id"):
+        return dialogue_choices.unavailable(turn.get("locale"))
+    meta = get_current_meta()
+    review = None
+    if any(p.get("disposition") == "present_review" for p in result["proposals"]) and turn.get("application_id"):
+        from adaos.sdk.builder.applications import get_conversation_context
+        with dialogue_ingress.bind_messenger_user("builder_skill", "chat", meta):
+            review = get_conversation_context(turn["application_id"], turn["locale"])
+    actor = turn["actor_ref"].split(":", 2)
+    transport = actor[1] if len(actor) == 3 and actor[0] == "transport" and actor[1] in {"telegram", "max"} else "web"
+    return dialogue_choices.present(turn, result, transport=transport, review_snapshot=review)
+
+
+def read_confirmed_action(response_id: str) -> dict[str, Any]:
+    """Read the exact decision from the current authenticated Builder receiver. Takes no caller-supplied scope.
+
+    ready returns operation, command, target_ref, input_text, project_title, actor_ref, focus_ref, project_ref, change_ref,
+    frame_generation, candidate_id, prototype_revision, locale and the original topic. For creation use the signed
+    project_title for the display name and input_text for the brief. Historical choices can lack project_title.
+    Use response_id for idempotency.
+    handled or in_progress returns the durable outcome. unavailable carries a reason. Only ready admits handling.
+    """
+    from adaos.services.builder import dialogue_decisions
+    return dialogue_decisions.read_confirmed_action(response_id)
+
+
+def handle_confirmed_action(response_id: str, apply) -> dict[str, Any]:
+    """Dispatch one scoped choice to an application-owned callback; repeats return its durable receipt.
+
+    apply(choice) returns status=succeeded with a durable receipt_ref, dispatched with an attempt_id,
+    or input_required/rejected with a reason_code. The callback admits work and returns its receipt promptly.
+    A callback fault yields outcome_unknown. Inspect the receipt before any new action.
+    """
+    from adaos.services.builder import dialogue_decisions
+    return dialogue_decisions.handle_confirmed_action(response_id, apply)
+
+
+def select_confirmed_project(response_id: str) -> dict[str, Any]:
+    """Restore the selected project topic for this person after a signed builder.project.select choice.
+
+    Supply the response_id delivered to the verified Builder receiver. On success the outcome
+    contains receipt_ref, selected_project_ref and destination_thread_id. A later turn from this
+    participant continues there, including after restart. Preview and other participants have their own selection.
+    """
+    from adaos.services.builder import dialogue_decisions
+    return dialogue_decisions.select_confirmed_project(response_id)
+
+
+def invoke_confirmed_workflow(response_id: str) -> dict[str, Any]:
+    """Deliver a signed stage command once, in its owning project, and return the durable outcome.
+
+    Use for a ready application choice whose command differs from its surface operation. The SDK
+    loads the exact response, actor, project, reviewed inputs and target. target_ref is a mapping
+    describing the Change, Candidate or other object acted on; project_ref selects the workflow.
+    """
+    from adaos.services.builder import dialogue_decisions
+
+    return dialogue_decisions.invoke_confirmed_workflow(response_id)
+
+
+def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id):
+    import json
+    from adaos.sdk.llm.llm_client import send_response
+    from adaos.services.builder import dialogue
+
+    history = [{"role": "developer", "content": dialogue.INSTRUCTIONS}, *messages]
+    reads = []
+    seen = set()
+    for step in range(tools.max_provider_calls):
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError("Builder dialogue cancelled")
+        may_read = step + 1 < tools.max_provider_calls and len(reads) < tools.max_tool_calls
+        definitions = tools.first_definitions if step == 0 else tools.definitions
+        choice = "required" if step == 0 else ("auto" if may_read else "none")
+        result = send_response(history, model=model, profile_scope="development",
+                               max_tokens=1700, timeout=60, request_id=f"{request_id}.dialogue.{step}",
+                               spend_scope=spend_scope, spend_run_id=spend_run_id, text=tools.reply_format(),
+                               tools=definitions, tool_choice=choice, parallel_tool_calls=False)
+        output = (result.get("response") or result).get("output") or []
+        calls = [item for item in output if item.get("type") == "function_call"]
+        if not calls:
+            if any(row["name"] == dialogue.READ["name"] for row in reads) and result.get("output_text"):
+                return result["output_text"], {"provider_calls": step + 1, "reads": reads}
+            raise ValueError("Builder did not read the current context or return a reply")
+        if not may_read or len(calls) != 1:
+            raise ValueError("Builder exceeded its context read budget")
+        call = calls[0]
+        identity = call.get("call_id")
+        if not isinstance(identity, str) or not identity or identity in seen or call.get("name") not in {d["name"] for d in definitions}:
+            raise ValueError("Invalid Builder context read ID")
+        seen.add(identity)
+        arguments = json.loads(call["arguments"])
+        facts = tools.execute(call["name"], arguments)
+        reads.append({"name": call["name"], **arguments})
+        history.extend(output)
+        history.append({"type": "function_call_output", "call_id": identity,
+                        "output": json.dumps(facts, ensure_ascii=False)})
+    raise ValueError("Builder dialogue did not finish")
+
 
 def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=(), reviews=(),
                    run=None, route=None, reply_to=None, project_matches=None, cancelled=None,
@@ -17,26 +326,16 @@ def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=
     New conversations inherit the verified user's model before a project exists.
     Pass the enclosing Run's API spend scope to charge both observations to it.
     """
-    import os
-    from adaos.sdk.developer import prompt_context
-    from adaos.services.ai.conversation_defaults import project_selection
     from adaos.services.builder.conversation_turn import FORMAT, INSTRUCTIONS, TOOLSET, TurnTools, inspect_proposal, turn_view
 
     if not isinstance(text, str) or not text.strip() or len(text) > 8000 or not request_id or len(request_id) > 180:
         raise ValueError("A bounded user turn and stable source message ID are required")
-    state = prompt_context.get(*project) if project else project_selection({})
     tools = TurnTools(turn_view(frame, projects=projects, reviews=reviews, run=run, route=route,
                                reply_to=reply_to, project_matches=project_matches))
-    model = (state.get("builder_llm_model") or state.get("llm_profile_id")
-             or os.getenv("ADAOS_BUILDER_LLM_MODEL") or os.getenv("ADAOS_LLM_MODEL"))
-    selection = state.get("llm_profile") or {}
-    source = state.get("builder_llm_selection_source")
+    model, selection, source = _dialog_model(project)
     messages = [{"role": "user", "content": text}]
     if selection.get("resource_ref"):
         from adaos.sdk import ai
-        if (selection["resource_ref"] != ai.RESOURCE_REF or not selection.get("binding_ref")
-                or selection.get("subscription_output_policy") != "provider_default" or not model):
-            raise ValueError("Select and confirm the ChatGPT account in Development")
         output = "".join(ai.stream(model=model, inputs=messages, instructions=INSTRUCTIONS,
                                    expected_binding=selection["binding_ref"], text=FORMAT, cancelled=cancelled,
                                    request_id=request_id, toolset={"id": TOOLSET, "view": tools.view}))
@@ -159,4 +458,5 @@ def promote_teacher_candidate(
     )
 
 
-__all__ = ["emit_intent_proposal", "interpret_turn", "promote_teacher_candidate", "semantic_output"]
+__all__ = ["current_turn", "emit_intent_proposal", "handle_confirmed_action", "interpret_turn", "invoke_confirmed_workflow", "prepare_reply", "read_confirmed_action", "select_confirmed_project", "promote_teacher_candidate", "respond",
+           "respond_in_application", "semantic_output"]

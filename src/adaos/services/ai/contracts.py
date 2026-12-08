@@ -11,7 +11,7 @@ def _object(properties=None, required=()):
             'additionalProperties': False}
 
 
-def operation_schemas(version='1.3.0'):
+def operation_schemas(version='1.4.0'):
     """Portable SDK operation shapes; no account/token or consumer authority input."""
     job_id = {'type': 'string', 'minLength': 1}
     submission = _object({
@@ -36,12 +36,29 @@ def operation_schemas(version='1.3.0'):
     if version == '1.0.0':
         submission['properties'].pop('toolset')
         attempt['properties'].pop('tool_telemetry')
-    elif version in {'1.2.0', '1.3.0'}:
+    elif version in {'1.2.0', '1.3.0', '1.4.0'}:
         submission['properties']['toolset']['properties']['required_fragment_ids'] = {
             'type': 'array', 'maxItems': 32, 'uniqueItems': True,
             'items': {'type': 'string', 'pattern': '^[a-z][a-z0-9_.]{0,63}$'}}
     elif version != '1.1.0':
         raise ValueError('unsupported AI contract version')
+    if version == '1.4.0':
+        view = _object({'project': {'type': 'object'}, 'process': {'type': 'object'},
+            **{name: {'type': 'array', 'maxItems': limit, 'items': {'type': 'object'}}
+               for name, limit in [('projects', 32), ('actions', 64), ('reviews', 16)]}},
+            ('project', 'process', 'projects', 'actions', 'reviews'))
+        history = _object({'available': {'type': 'boolean'}, 'messages': {'type': 'array', 'maxItems': 6,
+            'items': _object({'role': {'enum': ['user', 'assistant']}, 'text': {'type': 'string', 'maxLength': 768}},
+                             ('role', 'text'))}}, ('available', 'messages'))
+        props = submission['properties']
+        props['toolset'] = {'oneOf': [props['toolset'],
+            _object({'id': {'const': 'builder.conversation.turn'}, 'view': view}, ('id', 'view')),
+            _object({'id': {'const': 'builder.conversation.dialogue'}, 'view': view, 'history': history,
+                     'evidence': {'type': 'array', 'maxItems': 16, 'items': _object(
+                         {k: {'type': 'string', 'minLength': 1, 'maxLength': n} for k, n in
+                          [('project_ref', 180), ('source_ref', 256), ('revision', 180), ('summary', 768)]},
+                         ('project_ref', 'revision', 'source_ref', 'summary'))}},
+                    ('id', 'view', 'history', 'evidence'))]}
     operations = {
         'models': (_object({'refresh': {'type': 'boolean'}}),
                    _object({'models': {'type': 'array', 'items': {'type': 'object'}}}, ('models',))),
@@ -49,7 +66,7 @@ def operation_schemas(version='1.3.0'):
         'observe': (_object({'job_id': job_id}, ('job_id',)), attempt),
         'cancel': (_object({'job_id': job_id}, ('job_id',)), attempt),
     }
-    if version == '1.3.0':
+    if version in {'1.3.0', '1.4.0'}:
         observation = _object({
             'job_id': job_id, 'request_id': {'type': 'string'},
             'input_digest': {'type': 'string'}, 'status': attempt['properties']['status'],
@@ -70,7 +87,7 @@ def operation_schemas(version='1.3.0'):
     return operations
 
 
-def inference_contract(version='1.3.0'):
+def inference_contract(version='1.4.0'):
     return CapabilityContract.create(capability_ref='capability:ai.inference', version=version,
         title='Personal AI inference', operations=tuple({'operation_id': op,
             'input_schema': schemas[0], 'output_schema': schemas[1],
@@ -82,7 +99,7 @@ def inference_contract(version='1.3.0'):
         conformance_refs=('ai-personal-foreground-v1',))
 
 
-def chatgpt_binding(version='1.3.0'):
+def chatgpt_binding(version='1.4.0'):
     contract = inference_contract(version)
     return BindingDefinition.create(binding_definition_ref='binding-definition:ai.inference.openai-chatgpt',
         version=version, capability_ref=contract.capability_ref, capability_version=contract.version,
@@ -101,7 +118,7 @@ def install_contracts(state_dir):
     from pathlib import Path
     from adaos.services.capability_binding_state.catalog import PortableContractCatalog
     catalog = PortableContractCatalog(Path(state_dir) / 'capability-binding-state' / 'portable')
-    catalog.put_many(tuple(record for version in ('1.0.0', '1.1.0', '1.2.0', '1.3.0')
+    catalog.put_many(tuple(record for version in ('1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0')
         for record in (inference_contract(version), chatgpt_binding(version))))
 
 
@@ -149,6 +166,7 @@ def describe_capability():
         'required_skill_capabilities': ['ai.inference'],
         'project_requirement': 'capability:ai.inference@^1.0.0',
         'execution_snapshot_requirement': 'capability:ai.inference@^1.3.0',
+        'builder_dialogue_requirement': 'capability:ai.inference@^1.4.0',
         'cbs_intent': {'schema': 'adaos.builder.cbs_intent.v1', 'requirements': [{
             'id': 'personal-ai', 'capability_ref': 'capability:ai.inference',
             'contract_range': '^1.0.0', 'origin': 'human_explicit', 'locality': 'local_only',

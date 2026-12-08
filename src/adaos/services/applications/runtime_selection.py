@@ -17,6 +17,7 @@ from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialR
 
 
 _SELECTED_TRIAL_CACHE_LOCK = threading.Lock()
+_PLACEMENT_OBSERVATION_GENERATION = 0
 _SELECTED_TRIAL_CACHE: dict[
     tuple[object, ...],
     tuple[tuple[tuple[str, int, int], ...], NativeTrialRuntime | None, float | None],
@@ -69,6 +70,29 @@ _TRIAL_LAUNCHER_ICON_CACHE: dict[str, dict] = {}
 _TRIAL_LAUNCHER_ICON_CACHE_MAX = 64
 
 
+def invalidate_placement_observation(state_dir: Path, webspace_id: str, application_id: str) -> None:
+    """A committed lazy placement must be visible to the immediately following open.
+
+    Do not wait for the short first-paint fingerprint collapse window to
+    expire: a previously unplaced desktop may have cached the old Stable
+    compatibility result (or absence of a Trial).
+    """
+    global _PLACEMENT_OBSERVATION_GENERATION
+    state_key = str(Path(os.path.abspath(os.fspath(Path(state_dir).expanduser()))))
+    with _SELECTED_TRIAL_CACHE_LOCK:
+        _PLACEMENT_OBSERVATION_GENERATION += 1
+        _TRIAL_SELECTION_FINGERPRINT_CACHE.pop(state_key, None)
+        for cache in (_SELECTED_APPLICATION_CACHE, _SELECTED_TRIAL_CACHE):
+            for key in [key for key in cache if key[2:4] == (state_key, webspace_id)]:
+                cache.pop(key, None)
+        for key in [key for key in _APPLICATION_AUTHORITY_INDEX_CACHE if key[2] == state_key]:
+            _APPLICATION_AUTHORITY_INDEX_CACHE.pop(key, None)
+    with _EXACT_TRIAL_CACHE_LOCK:
+        for cache in (_EXACT_TRIAL_CACHE, _EXACT_TRIAL_SELECTION_FINGERPRINT_CACHE, _EXACT_TRIAL_SELECTION_EXPIRES_AT):
+            for key in [key for key in cache if key[3:6] == (state_key, webspace_id, application_id)]:
+                cache.pop(key, None)
+
+
 def _trial_selection_fingerprint(state_dir: Path) -> tuple[tuple[str, int, int], ...]:
     """Return a cheap invalidation token for the mutable runtime authority.
 
@@ -79,26 +103,69 @@ def _trial_selection_fingerprint(state_dir: Path) -> tuple[tuple[str, int, int],
     """
 
     root = Path(state_dir) / "applications"
-    paths = [
-        *root.glob("runtime_channels/*.sqlite3"),
-        *root.glob("runtime_selections/*/current.json"),
-        *root.glob("installations/*/current.json"),
-        *root.glob("local_beta_admissions/*.json"),
-    ]
     rows: list[tuple[str, int, int]] = []
-    for path in sorted(paths, key=lambda item: str(item)):
+
+    def add(path: str, get_stat) -> None:
         try:
-            stat = path.stat()
+            stat = get_stat()
         except OSError:
-            continue
+            return
         rows.append((str(path), int(stat.st_mtime_ns), int(stat.st_size)))
-    return tuple(rows)
+
+    def scan(directory):
+        try:
+            with os.scandir(directory) as entries:
+                return list(entries)
+        except OSError:
+            return []
+
+    # Directory iteration on Windows supplies metadata for regular files.
+    # Preserve the stamp without a second per-file pathname walk.
+    for name, suffix in (("runtime_channels", ".sqlite3"), ("local_beta_admissions", ".json")):
+        for entry in scan(root / name):
+            if entry.name.endswith(suffix):
+                add(entry.path, entry.stat)
+    for name in ("runtime_selections", "installations"):
+        for child in scan(root / name):
+            if child.is_dir():
+                for entry in scan(child.path):
+                    if entry.name == "current.json":
+                        add(entry.path, entry.stat)
+    return tuple(sorted(rows))
+
+
+def _selection_observation_is_current_locked(state_key, fingerprint, generation) -> bool:
+    entry = _TRIAL_SELECTION_FINGERPRINT_CACHE.get(state_key)
+    return (_PLACEMENT_OBSERVATION_GENERATION == generation
+            and entry is not None and entry[1] == fingerprint)
+
+
+def _observe_selection_fingerprint(state_dir: Path, *, refresh: bool = False):
+    """Collapse one authority read without holding a cache map lock over I/O."""
+    state_key = str(state_dir)
+    with _exact_trial_flight(("selection-fingerprint", state_key)):
+        while True:
+            with _SELECTED_TRIAL_CACHE_LOCK:
+                generation = _PLACEMENT_OBSERVATION_GENERATION
+                entry = _TRIAL_SELECTION_FINGERPRINT_CACHE.get(state_key)
+                now = time.monotonic()
+                if not refresh and entry is not None and now - entry[0] <= _TRIAL_SELECTION_FINGERPRINT_TTL_SECONDS:
+                    return entry[1], generation
+            fingerprint = _trial_selection_fingerprint(state_dir)
+            with _SELECTED_TRIAL_CACHE_LOCK:
+                if generation != _PLACEMENT_OBSERVATION_GENERATION:
+                    continue
+                _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (time.monotonic(), fingerprint)
+                return fingerprint, generation
 
 
 def runtime_authority_fingerprint(state_dir: Path) -> str:
     """Fingerprint mutable Application selections used by UI materialization."""
 
-    rows = _trial_selection_fingerprint(Path(state_dir))
+    state = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
+    # Materialization always takes a fresh observation, and its subsequent
+    # authority lookups can reuse this just-observed token.
+    rows, _generation = _observe_selection_fingerprint(state, refresh=True)
     return hashlib.sha256(
         json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -206,135 +273,134 @@ def selected_application(
         str(component_id or "").strip(),
         bool(installed_compatibility),
     )
-    with _SELECTED_TRIAL_CACHE_LOCK:
-        state_key = str(state_dir)
-        now = time.monotonic()
-        fingerprint_entry = _TRIAL_SELECTION_FINGERPRINT_CACHE.get(state_key)
-        if (
-            fingerprint_entry is not None
-            and now - fingerprint_entry[0] <= _TRIAL_SELECTION_FINGERPRINT_TTL_SECONDS
-        ):
-            fingerprint = fingerprint_entry[1]
-        else:
-            fingerprint = _trial_selection_fingerprint(state_dir)
-            _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (now, fingerprint)
-        cached = _SELECTED_APPLICATION_CACHE.get(cache_key)
-        if cached is not None and cached[0] == fingerprint:
-            return cached[1]
-
-        index_key = (id(ctx), id(ApplicationStore), str(state_dir))
-        authority_index = _APPLICATION_AUTHORITY_INDEX_CACHE.get(index_key)
-        if authority_index is None or authority_index[0] != fingerprint:
-            store = ApplicationStore(state_dir)
-            mutable: dict[tuple[str, str, str], list[object]] = {}
-            components_by_release = {}
-            for selection in store.list_runtime_selections():
-                release_key = (selection.application_id, selection.release_digest)
-                components = components_by_release.get(release_key)
-                if components is None:
-                    component_keys = getattr(store, "release_component_keys", None)
-                    components = (component_keys(*release_key) if callable(component_keys) else tuple(
-                        (item.kind, item.artifact_id) for item in store.get_release(*release_key).project_release.components))
-                    components_by_release[release_key] = components
-                selection_webspace = str(selection.webspace_id or "").strip()
-                for component_kind, artifact_id in components:
-                    component_kind = str(component_kind or "").strip()
-                    artifact_id = str(artifact_id or "").strip()
-                    if not component_kind or not artifact_id:
-                        continue
-                    mutable.setdefault(
-                        (selection_webspace, component_kind, artifact_id), []
-                    ).append(selection)
-
-            installed_mutable: dict[tuple[str, str], list[tuple[str, str]]] = {}
-            list_installations = getattr(store, "list_installations", None)
-            installations = list_installations() if callable(list_installations) else ()
-            for installation in installations:
-                if installation.status != "active":
+    state_key = str(state_dir)
+    index_key = (id(ctx), id(ApplicationStore), state_key)
+    # A cold shared index has one producer per state/context. Exact Trial
+    # lookups and legacy component discovery use different flights; they do
+    # not hold this navigation behind an unrelated package verification.
+    with _exact_trial_flight(("application-authority-index", *index_key)):
+        while True:
+            fingerprint, generation = _observe_selection_fingerprint(state_dir)
+            with _SELECTED_TRIAL_CACHE_LOCK:
+                if not _selection_observation_is_current_locked(state_key, fingerprint, generation):
                     continue
-                for item in installation.component_refs:
-                    component_ref = str(item.get("component_ref") or "").strip()
-                    component_kind, separator, artifact_id = component_ref.partition(":")
-                    if not separator or not component_kind or not artifact_id:
-                        continue
-                    installed_mutable.setdefault(
-                        (component_kind, artifact_id), []
-                    ).append(
-                        (
-                            str(installation.application_id or "").strip(),
-                            str(installation.installed_release_digest or "").strip(),
-                        )
-                    )
-            selection_index = {
-                key: tuple(value) for key, value in mutable.items()
-            }
-            installation_index = {
-                key: tuple(value) for key, value in installed_mutable.items()
-            }
-            if len(_APPLICATION_AUTHORITY_INDEX_CACHE) >= _APPLICATION_AUTHORITY_INDEX_CACHE_MAX:
-                _APPLICATION_AUTHORITY_INDEX_CACHE.pop(
-                    next(iter(_APPLICATION_AUTHORITY_INDEX_CACHE))
-                )
-            authority_index = (fingerprint, selection_index, installation_index)
-            _APPLICATION_AUTHORITY_INDEX_CACHE[index_key] = authority_index
-        else:
-            selection_index = authority_index[1]
-            installation_index = authority_index[2]
+                cached = _SELECTED_APPLICATION_CACHE.get(cache_key)
+                if cached is not None and cached[0] == fingerprint:
+                    return cached[1]
+                authority_index = _APPLICATION_AUTHORITY_INDEX_CACHE.get(index_key)
 
-        if target_webspace:
-            matches = list(
-                selection_index.get(
-                    (target_webspace, str(kind or "").strip(), str(component_id or "").strip()),
-                    (),
-                )
-            )
-        else:
-            matches = [
-                selection
-                for (selection_webspace, component_kind, artifact_id), selections in selection_index.items()
-                if component_kind == str(kind or "").strip()
-                and artifact_id == str(component_id or "").strip()
-                for selection in selections
-            ]
-        if len(matches) > 1:
-            raise TrialRuntimeUnavailable(
-                "Ambiguous Application runtime selection for component"
-            )
-        if matches:
-            resolved: object | None = matches[0]
-        elif installed_compatibility:
-            # Stable compatibility installs intentionally do not require a
-            # per-Webspace RuntimeSelection. They still have exact Application
-            # and release authority in ApplicationInstallation.
-            installed = [
-                    InstalledApplicationAuthority(
-                        application_id=application_id,
-                        release_digest=release_digest,
-                        webspace_id=target_webspace,
+            rebuild_index = authority_index is None or authority_index[0] != fingerprint
+            if rebuild_index:
+                store = ApplicationStore(state_dir)
+                mutable: dict[tuple[str, str, str], list[object]] = {}
+                components_by_release = {}
+                for selection in store.list_runtime_selections():
+                    release_key = (selection.application_id, selection.release_digest)
+                    components = components_by_release.get(release_key)
+                    if components is None:
+                        component_keys = getattr(store, "release_component_keys", None)
+                        components = (component_keys(*release_key) if callable(component_keys) else tuple(
+                            (item.kind, item.artifact_id) for item in store.get_release(*release_key).project_release.components))
+                        components_by_release[release_key] = components
+                    selection_webspace = str(selection.webspace_id or "").strip()
+                    for component_kind, artifact_id in components:
+                        component_kind = str(component_kind or "").strip()
+                        artifact_id = str(artifact_id or "").strip()
+                        if not component_kind or not artifact_id:
+                            continue
+                        mutable.setdefault(
+                            (selection_webspace, component_kind, artifact_id), []
+                        ).append(selection)
+
+                installed_mutable: dict[tuple[str, str], list[tuple[str, str]]] = {}
+                list_installations = getattr(store, "list_installations", None)
+                installations = list_installations() if callable(list_installations) else ()
+                for installation in installations:
+                    if installation.status != "active":
+                        continue
+                    for item in installation.component_refs:
+                        component_ref = str(item.get("component_ref") or "").strip()
+                        component_kind, separator, artifact_id = component_ref.partition(":")
+                        if not separator or not component_kind or not artifact_id:
+                            continue
+                        installed_mutable.setdefault(
+                            (component_kind, artifact_id), []
+                        ).append(
+                            (
+                                str(installation.application_id or "").strip(),
+                                str(installation.installed_release_digest or "").strip(),
+                            )
+                        )
+                selection_index = {
+                    key: tuple(value) for key, value in mutable.items()
+                }
+                installation_index = {
+                    key: tuple(value) for key, value in installed_mutable.items()
+                }
+                authority_index = (fingerprint, selection_index, installation_index)
+            else:
+                selection_index = authority_index[1]
+                installation_index = authority_index[2]
+
+            if target_webspace:
+                matches = list(
+                    selection_index.get(
+                        (target_webspace, str(kind or "").strip(), str(component_id or "").strip()),
+                        (),
                     )
-                for application_id, release_digest in installation_index.get(
-                    (str(kind or "").strip(), str(component_id or "").strip()),
-                    (),
                 )
-            ]
-            if len(installed) > 1:
+            else:
+                matches = [
+                    selection
+                    for (selection_webspace, component_kind, artifact_id), selections in selection_index.items()
+                    if component_kind == str(kind or "").strip()
+                    and artifact_id == str(component_id or "").strip()
+                    for selection in selections
+                ]
+            if len(matches) > 1:
                 raise TrialRuntimeUnavailable(
-                    "Ambiguous installed Application authority for component"
+                    "Ambiguous Application runtime selection for component"
                 )
-            resolved = installed[0] if installed else None
-        else:
-            # UI already has the Workspace declaration. Only an explicit
-            # host-selected channel may override it; dependencies reused by
-            # several legacy installs are not several selected UI providers.
-            resolved = None
-        if len(_SELECTED_APPLICATION_CACHE) >= _SELECTED_TRIAL_CACHE_MAX:
-            _SELECTED_APPLICATION_CACHE.pop(next(iter(_SELECTED_APPLICATION_CACHE)))
-        _SELECTED_APPLICATION_CACHE[cache_key] = (fingerprint, resolved)
-        _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (
-            time.monotonic(),
-            fingerprint,
-        )
-        return resolved
+            if matches:
+                resolved: object | None = matches[0]
+            elif installed_compatibility:
+                # Stable compatibility installs intentionally do not require a
+                # per-Webspace RuntimeSelection. They still have exact Application
+                # and release authority in ApplicationInstallation.
+                installed = [
+                        InstalledApplicationAuthority(
+                            application_id=application_id,
+                            release_digest=release_digest,
+                            webspace_id=target_webspace,
+                        )
+                    for application_id, release_digest in installation_index.get(
+                        (str(kind or "").strip(), str(component_id or "").strip()),
+                        (),
+                    )
+                ]
+                if len(installed) > 1:
+                    raise TrialRuntimeUnavailable(
+                        "Ambiguous installed Application authority for component"
+                    )
+                resolved = installed[0] if installed else None
+            else:
+                # UI already has the Workspace declaration. Only an explicit
+                # host-selected channel may override it; dependencies reused by
+                # several legacy installs are not several selected UI providers.
+                resolved = None
+            with _SELECTED_TRIAL_CACHE_LOCK:
+                # A placement may commit while the index was reading files.
+                # Never resurrect the prior observation after its invalidation.
+                if not _selection_observation_is_current_locked(state_key, fingerprint, generation):
+                    continue
+                if rebuild_index:
+                    if len(_APPLICATION_AUTHORITY_INDEX_CACHE) >= _APPLICATION_AUTHORITY_INDEX_CACHE_MAX:
+                        _APPLICATION_AUTHORITY_INDEX_CACHE.pop(next(iter(_APPLICATION_AUTHORITY_INDEX_CACHE)))
+                    _APPLICATION_AUTHORITY_INDEX_CACHE[index_key] = authority_index
+                if len(_SELECTED_APPLICATION_CACHE) >= _SELECTED_TRIAL_CACHE_MAX:
+                    _SELECTED_APPLICATION_CACHE.pop(next(iter(_SELECTED_APPLICATION_CACHE)))
+                _SELECTED_APPLICATION_CACHE[cache_key] = (fingerprint, resolved)
+                return resolved
 
 
 def _selected_trial_uncached(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
@@ -384,36 +450,30 @@ def selected_trial(ctx: AgentContext, webspace_id: str, kind: str, component_id:
         str(kind or "").strip(),
         str(component_id or "").strip(),
     )
-    # Keep the lock through the cold resolution. Page startup asks for several
-    # projections concurrently; single-flight here turns N identical catalog
-    # scans into one without blocking the asyncio owner thread (callers invoke
-    # this function through asyncio.to_thread).
-    with _SELECTED_TRIAL_CACHE_LOCK:
-        state_key = str(state_dir)
-        now = time.monotonic()
-        fingerprint_entry = _TRIAL_SELECTION_FINGERPRINT_CACHE.get(state_key)
-        if (
-            fingerprint_entry is not None
-            and now - fingerprint_entry[0] <= _TRIAL_SELECTION_FINGERPRINT_TTL_SECONDS
-        ):
-            fingerprint = fingerprint_entry[1]
-        else:
-            fingerprint = _trial_selection_fingerprint(state_dir)
-            _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (now, fingerprint)
-        cached = _SELECTED_TRIAL_CACHE.get(cache_key)
-        if cached is not None:
-            cached_fingerprint, runtime, expires_at = cached
-            if cached_fingerprint == fingerprint and (expires_at is None or time.time() < expires_at):
-                return runtime
-        resolved = _selected_trial_uncached(ctx, webspace_id, kind, component_id)
-        expires_at = _trial_expiry_timestamp(state_dir, resolved)
-        if cache_key not in _SELECTED_TRIAL_CACHE and len(_SELECTED_TRIAL_CACHE) >= _SELECTED_TRIAL_CACHE_MAX:
-            _SELECTED_TRIAL_CACHE.pop(next(iter(_SELECTED_TRIAL_CACHE)))
-        _SELECTED_TRIAL_CACHE[cache_key] = (fingerprint, resolved, expires_at)
-        # Start the short collapse window after the expensive cold resolution,
-        # so callers waiting on the single-flight lock reuse the same result.
-        _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (time.monotonic(), fingerprint)
-        return resolved
+    state_key = str(state_dir)
+    # Coalesce duplicate lookups for the same component, not the entire node.
+    # The result can be expensive to verify; other app switches and cache hits
+    # must proceed while an unrelated Trial is resolving.
+    with _exact_trial_flight(("legacy-trial", *cache_key)):
+        while True:
+            fingerprint, generation = _observe_selection_fingerprint(state_dir)
+            with _SELECTED_TRIAL_CACHE_LOCK:
+                if not _selection_observation_is_current_locked(state_key, fingerprint, generation):
+                    continue
+                cached = _SELECTED_TRIAL_CACHE.get(cache_key)
+                if cached is not None:
+                    cached_fingerprint, runtime, expires_at = cached
+                    if cached_fingerprint == fingerprint and (expires_at is None or time.time() < expires_at):
+                        return runtime
+            resolved = _selected_trial_uncached(ctx, webspace_id, kind, component_id)
+            expires_at = _trial_expiry_timestamp(state_dir, resolved)
+            with _SELECTED_TRIAL_CACHE_LOCK:
+                if not _selection_observation_is_current_locked(state_key, fingerprint, generation):
+                    continue
+                if cache_key not in _SELECTED_TRIAL_CACHE and len(_SELECTED_TRIAL_CACHE) >= _SELECTED_TRIAL_CACHE_MAX:
+                    _SELECTED_TRIAL_CACHE.pop(next(iter(_SELECTED_TRIAL_CACHE)))
+                _SELECTED_TRIAL_CACHE[cache_key] = (fingerprint, resolved, expires_at)
+                return resolved
 
 
 def selected_trial_exact(

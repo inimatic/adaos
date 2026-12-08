@@ -84,7 +84,6 @@ def _is_control_flow_base_exception(exc: BaseException) -> bool:
     return isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit))
 _RESOLVED_WEBSPACE_CACHE_LIMIT = 16
 _MATERIALIZED_WEBSPACE_CACHE_LIMIT = 8
-_DESKTOP_SCENARIOS_CACHE_TTL_S = 30.0
 _LOCAL_NODE_DISPLAY_CACHE_TTL_S = 2.0
 _LOCAL_NODE_DISPLAY_CONFIG_ID = 0
 
@@ -3685,8 +3684,10 @@ def _load_scenario_switch_content(scenario_id: str, *, space: str) -> Dict[str, 
 
 
 def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: str | None = None,
-                                require_admission: bool = False) -> bool:
-    if webspace_id:
+                                require_admission: bool = False, workspace_is_dev: bool | None = None) -> bool:
+    # The switch transaction has already classified the manifest. DEV uses
+    # mutable development sources and need not rediscover production channels.
+    if webspace_id and workspace_is_dev is not True:
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
         from adaos.services.applications.runtime_selection import (
             selected_application,
@@ -3695,9 +3696,8 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
 
         try:
             ctx = get_ctx()
-            application = selected_application(
-                ctx, webspace_id, "scenario", scenario_id
-            )
+            classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
+            application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
             runtime_root_ref = str(
                 getattr(application, "runtime_root_ref", "") or ""
             ).strip()
@@ -3958,19 +3958,14 @@ def _scenario_switch_materialization_identity(
     webspace_id: str,
     scenario_id: str,
     source_mode: str,
+    timing_sink: dict[str, float] | None = None,
 ) -> dict[str, Any] | None:
     started = time.perf_counter()
-    phases_ms: dict[str, float] = {}
+    phases_ms = timing_sink if timing_sink is not None else {}
     target_webspace = str(webspace_id or "").strip()
     target_scenario = str(scenario_id or "").strip()
     if not target_webspace or not target_scenario:
         return None
-    phase_started = time.perf_counter()
-    source_fingerprint = _scenario_source_fingerprint_for_materialization(
-        target_scenario,
-        source_mode=source_mode,
-    )
-    phases_ms["scenario_source"] = _elapsed_ms(phase_started)
     phase_started = time.perf_counter()
     skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode)
     phases_ms["skill_sources"] = _elapsed_ms(phase_started)
@@ -4001,22 +3996,29 @@ def _scenario_switch_materialization_identity(
             space=source_mode,
             webspace_id=target_webspace,
         )
+        phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
+        phase_started = time.perf_counter()
+        runtime_authority = runtime_authority_fingerprint(Path(ctx.paths.state_dir()))
+        phases_ms["runtime_authority"] = _elapsed_ms(phase_started)
+        phase_started = time.perf_counter()
+        desktop_overlay = describe_webspace_overlay_state(target_webspace)
+        phases_ms["desktop_overlay"] = _elapsed_ms(phase_started)
+        phase_started = time.perf_counter()
         dependencies_fingerprint = _fingerprint_json_like(
             {
                 "desktop_scenarios": desktop_scenarios,
-                "runtime_authority": runtime_authority_fingerprint(
-                    Path(ctx.paths.state_dir())
-                ),
-                "desktop_overlay": describe_webspace_overlay_state(target_webspace),
+                "runtime_authority": runtime_authority,
+                "desktop_overlay": desktop_overlay,
             }
         )
-        phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
+        phases_ms["dependencies_fingerprint"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
         application = selected_application(
             ctx,
             target_webspace,
             "scenario",
             target_scenario,
+            workspace_is_dev=False,
         )
         phases_ms["selected_application"] = _elapsed_ms(phase_started)
         runtime_root_ref = str(
@@ -4035,6 +4037,7 @@ def _scenario_switch_materialization_identity(
             selected = None
     if selected is not None:
         source_fingerprint = f"trial:{selected.release_digest}"
+        phases_ms["scenario_source"] = 0.0  # immutable release, no Workspace source walk
         # The selected immutable Trial is itself the exact page authority.  A
         # RuntimeSelection created before per-Webspace binding may not be found
         # by ``selected_application`` even though ``selected_trial`` admitted
@@ -4044,6 +4047,11 @@ def _scenario_switch_materialization_identity(
         application_id = selected.project_id
         application_release_digest = selected.release_digest
     else:
+        phase_started = time.perf_counter()
+        source_fingerprint = _scenario_source_fingerprint_for_materialization(
+            target_scenario, source_mode=source_mode,
+        )
+        phases_ms["scenario_source"] = _elapsed_ms(phase_started)
         application_id = application.application_id if application is not None else None
         application_release_digest = (
             application.release_digest if application is not None else None
@@ -5497,6 +5505,13 @@ class WebspaceScenarioRuntime:
     def _desktop_catalog_source_stamp(
         self, root: Path, state: Path, *, space: str,
     ) -> tuple[tuple[str, int, int], ...]:
+        """Discovery inputs from which a new current launcher can appear.
+
+        Definitions, releases and activation receipts are read dependencies of
+        particular selected/installed Applications, not discovery collections.
+        Enumerating all of those directories made every cache hit proportional
+        to the entire development and release history of the node.
+        """
         applications = state / "applications"
         rows: list[tuple[str, int, int]] = []
 
@@ -5521,21 +5536,23 @@ class WebspaceScenarioRuntime:
         manifest_roots = [root]
         if space == "dev":
             manifest_roots.append(Path(self.ctx.paths.dev_scenarios_dir()))
+        from adaos.services.workspace_registry import workspace_registry_path
+
         for parent in manifest_roots:
+            registry_path = workspace_registry_path(parent.parent)
+            add(str(registry_path), registry_path.stat)
             for child in scan(parent):
                 if child.is_dir():
                     for entry in scan(child.path):
                         if entry.name in {"scenario.yaml", "scenario.json"}:
                             add(entry.path, entry.stat)
-        for collection in ("definitions", "installations", "runtime_selections"):
+        for collection in ("installations", "runtime_selections"):
             for child in scan(applications / collection):
                 if child.is_dir():
                     current = Path(child.path) / "current.json"
                     add(str(current), current.stat)
         for directory, suffixes in (
             (applications / "runtime_channels", (".sqlite3", ".sqlite3-wal")),
-            (applications / "local_beta_admissions", (".json",)),
-            (state / "artifact_pipeline/trial-activations", (".json",)),
         ):
             for entry in scan(directory):
                 if entry.name.endswith(suffixes):
@@ -5544,6 +5561,15 @@ class WebspaceScenarioRuntime:
             path = applications / name
             add(str(path), path.stat)
         return tuple(sorted(rows))
+
+    @staticmethod
+    def _desktop_catalog_dependency_stamp(path: str | Path) -> tuple[str, int, int, int]:
+        path = Path(path)
+        try:
+            stamp = path.stat()
+        except FileNotFoundError:
+            return (str(path), -1, -1, -1)
+        return (str(path), stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_size)
 
     def _list_desktop_scenarios(
         self,
@@ -5567,15 +5593,36 @@ class WebspaceScenarioRuntime:
             root = Path(self.ctx.paths.scenarios_dir())
             state_dir = Path(self.ctx.paths.state_dir())
             now = time.time()
-            expires_at = now + _DESKTOP_SCENARIOS_CACHE_TTL_S
+            # An unchanged source snapshot remains reusable. Only the selected
+            # Trial's real expiry (not a timer on the catalog itself) requires
+            # reconsideration in the absence of an authority/source mutation.
+            expires_at = float("inf")
             target_webspace = str(webspace_id or "").strip()
             cache_key = f"{space}:{root}:{state_dir}:{target_webspace or '*'}"
-            stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space)
+            catalog_generation = _RUNTIME.cache.desktop_scenarios_generation()
             cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
-            if cached is not None and cached[0] <= now < cached[1] and cached[2] == stamp:
-                return list(cached[3])
+            stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space)
+            if (
+                cached is not None
+                and cached.cached_at <= now < cached.expires_at
+                and cached.discovery_stamp == stamp
+                and all(self._desktop_catalog_dependency_stamp(row[0]) == row
+                        for row in cached.dependencies)
+                and catalog_generation == _RUNTIME.cache.desktop_scenarios_generation()
+            ):
+                return list(cached.entries)
             children = [child for child in root.iterdir() if child.is_dir()] if root.is_dir() else []
             cacheable = True
+            dependencies: dict[str, tuple[str, int, int, int]] = {}
+
+            def observe_dependency(path: Path) -> None:
+                # Register the first observation before reading any bytes.
+                # Re-check after building so concurrent changes never publish
+                # an old projection under a newer dependency stamp.
+                key = str(path)
+                if key not in dependencies:
+                    dependencies[key] = self._desktop_catalog_dependency_stamp(path)
+
             project_rows: list[tuple[int, dict[str, Any]]] = []
             selected_releases: list[tuple[str, str, int]] = []
             immutable_scenarios: set[str] = set()
@@ -5586,7 +5633,10 @@ class WebspaceScenarioRuntime:
             # authority; materializing Home must not require copying Beta code
             # into the mutable Workspace.
             try:
-                from adaos.services.applications.store import ApplicationStore
+                from adaos.services.applications.store import (
+                    ApplicationStore, application_definition_record_path,
+                    application_release_record_path,
+                )
 
                 application_store = ApplicationStore(state_dir)
                 installations = application_store.list_installations()
@@ -5607,6 +5657,7 @@ class WebspaceScenarioRuntime:
                 if application_id in application_records or application_store is None:
                     return
                 try:
+                    observe_dependency(application_definition_record_path(state_dir, application_id))
                     application = application_store.get_application(application_id)
                     application_records[application_id] = application
                     authoritative_applications.add(str(getattr(application, "legacy_project_id", "")))
@@ -5633,6 +5684,7 @@ class WebspaceScenarioRuntime:
                     kind, _, component_id = str((primary or {}).get("presentation_ref") or "").partition(":")
                     if kind != "scenario" or not component_id:
                         return
+                    observe_dependency(application_release_record_path(state_dir, application_id, release_digest))
                     release = application_store.get_verified_release_projection(
                         application_id, release_digest, include_components=True
                     )
@@ -5670,9 +5722,18 @@ class WebspaceScenarioRuntime:
             } if space != "dev" else {}
             for application_id, selection in trials_by_application.items():
                 reserve_application(application_id)
-                from adaos.services.applications.lifecycle import observe_runtime_admission
+                from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
+                from adaos.services.applications.local_beta_admission import admission_path
+                from adaos.services.artifact_pipeline.candidates import CandidateStore
+                from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
                 try:
+                    runtime_root = str(getattr(selection, "runtime_root_ref", "") or "")
+                    if runtime_root.startswith("trial:"):
+                        candidate_id = runtime_root.removeprefix("trial:")
+                        observe_dependency(TrialActivationStore(state_dir / "artifact_pipeline/trial-activations").path(candidate_id))
+                        observe_dependency(admission_path(state_dir, candidate_id))
+                        observe_dependency(CandidateStore(state_dir / "artifact_pipeline/candidates").path(candidate_id))
                     admission = observe_runtime_admission(
                         state_dir, selection, store=application_store,
                     )
@@ -5680,10 +5741,7 @@ class WebspaceScenarioRuntime:
                     cacheable = False
                     admission = {"admission": "unavailable"}
                     _log.debug("unavailable Application launcher admission application=%s", application_id, exc_info=True)
-                placed = any(item.application_id == application_id and item.webspace_id == target_webspace
-                             for item in runtime_selections)
-                admitted = (admission.get("admission") in {"admitted", "expiring"}
-                            and (placed or admission.get("admission_kind") == "installed_local_beta"))
+                admitted = trial_launcher_blocker(admission) is None
                 if admitted:
                     selected_releases.append((application_id, selection.release_digest, 3))
                     remaining = admission.get("remaining_seconds")
@@ -5788,8 +5846,17 @@ class WebspaceScenarioRuntime:
                     entries.append((scenario_id, title, icon, "", str(project["id"])))
             # A concurrent installation or Trial change invalidates the read as
             # a reusable snapshot even if this request completed successfully.
-            if cacheable and stamp == self._desktop_catalog_source_stamp(root, state_dir, space=space):
-                _RUNTIME.cache.put_desktop_scenarios(cache_key, now, expires_at, stamp, entries)
+            if (
+                cacheable
+                and stamp == self._desktop_catalog_source_stamp(root, state_dir, space=space)
+                and all(self._desktop_catalog_dependency_stamp(row[0]) == row
+                        for row in dependencies.values())
+            ):
+                _RUNTIME.cache.put_desktop_scenarios(
+                    cache_key, now, expires_at, stamp, entries,
+                    dependencies=tuple(sorted(dependencies.values())),
+                    expected_generation=catalog_generation,
+                )
         except Exception:
             _log.debug("failed to list desktop scenarios", exc_info=True)
         return entries
@@ -7089,9 +7156,9 @@ async def describe_webspace_operational_state(webspace_id: str) -> WebspaceOpera
     )
 
 
-def _describe_webspace_switch_state_sync(
+def _read_webspace_switch_snapshot_sync(
     target_webspace_id: str,
-) -> WebspaceOperationalState:
+) -> tuple[WebspaceOperationalState, Any]:
     """Read only state required to decide a navigation transaction.
 
     The full operational-state read validates home and current scenarios and is
@@ -7103,7 +7170,7 @@ def _describe_webspace_switch_state_sync(
     row = workspace_index.get_workspace(target_webspace_id) or workspace_index.ensure_workspace(
         target_webspace_id
     )
-    return WebspaceOperationalState(
+    state = WebspaceOperationalState(
         webspace_id=target_webspace_id,
         title=str(getattr(row, "title", "") or target_webspace_id),
         kind=str(getattr(row, "effective_kind", "") or "workspace"),
@@ -7124,11 +7191,21 @@ def _describe_webspace_switch_state_sync(
         validation_reason=None,
         recommended_action=None,
     )
+    return state, row
+
+
+def _describe_webspace_switch_state_sync(target_webspace_id: str) -> WebspaceOperationalState:
+    return _read_webspace_switch_snapshot_sync(target_webspace_id)[0]
+
+
+async def _read_webspace_switch_snapshot(webspace_id: str) -> tuple[WebspaceOperationalState, Any]:
+    target = str(webspace_id or "").strip() or default_webspace_id()
+    return await run_runtime_interactive(_read_webspace_switch_snapshot_sync, target)
 
 
 async def _describe_webspace_switch_state(webspace_id: str) -> WebspaceOperationalState:
     target_webspace_id = str(webspace_id or "").strip() or default_webspace_id()
-    return await asyncio.to_thread(
+    return await run_runtime_interactive(
         _describe_webspace_switch_state_sync,
         target_webspace_id,
     )
@@ -8910,7 +8987,8 @@ def _scenario_switch_operations(
         derive_phase_timings=_derive_phase_timings,
         finalize_timing_map=_finalize_timing_map,
         scenario_exists_for_switch=lambda scenario_id, *, space: _scenario_exists_in_webspace(
-            scenario_id, space=space, webspace_id=webspace_id, require_admission=True),
+            scenario_id, space=space, webspace_id=webspace_id, require_admission=True,
+            workspace_is_dev=(space == "dev")),
         set_rebuild_status=_set_webspace_rebuild_status,
         set_rebuild_status_if_current=_set_webspace_rebuild_status_if_current,
         sync_webspace_listing_target=_sync_webspace_listing_target,
@@ -8923,6 +9001,7 @@ def _scenario_switch_operations(
         prepare_scenario_runtime=lambda target, scenario, *, workspace: attach_scenario_runtime(
             get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
         ),
+        read_switch_snapshot=_read_webspace_switch_snapshot,
     )
 
 
@@ -8956,9 +9035,11 @@ async def go_home_webspace(
     request_id: str | None = None,
     request_source: str | None = None,
 ) -> dict[str, Any]:
+    import sqlite3
     from uuid import uuid4
 
     from adaos.services.yjs.projection_convergence import NavigationSuperseded, claim_navigation, navigation_is_current
+    from .webspace_components.scenario_switching import _scenario_overlay_busy_timeout_ms
 
     webspace_id = str(webspace_id or "").strip()
     if not webspace_id:
@@ -8966,8 +9047,8 @@ async def go_home_webspace(
     request_id = str(request_id or "").strip() or f"nav:core:{uuid4().hex}"
     if not claim_navigation(webspace_id, request_id):
         raise NavigationSuperseded()
-    state = await describe_webspace_operational_state(webspace_id)
-    scenario_id, scenario_resolution, preflight = await asyncio.to_thread(
+    state = await _describe_webspace_switch_state(webspace_id)
+    scenario_id, scenario_resolution, preflight = await run_runtime_interactive(
         _preflight_validated_scenario,
         state.effective_home_scenario,
         source_mode=state.source_mode,
@@ -8998,11 +9079,20 @@ async def go_home_webspace(
     )
     if bool(result.get("accepted")) and navigation_is_current(webspace_id, request_id):
         try:
-            workspace_index.set_workspace_current_scenario_overlay(webspace_id, None)
+            await run_runtime_interactive(
+                workspace_index.set_workspace_current_scenario_overlay, webspace_id, None,
+                busy_timeout_ms=_scenario_overlay_busy_timeout_ms(), navigation_id=request_id,
+            )
             result["current_scenario_overlay_cleared"] = True
-        except Exception:
+        except Exception as exc:
             result["current_scenario_overlay_cleared"] = False
-            _log.debug("failed to clear current scenario overlay after go_home webspace=%s", webspace_id, exc_info=True)
+            if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+                result["current_scenario_overlay_persistence"] = await run_runtime_interactive(
+                    workspace_index.defer_workspace_current_scenario_overlay, webspace_id, None,
+                    reason="go_home.sqlite_locked", navigation_id=request_id,
+                )
+            else:
+                _log.debug("failed to clear current scenario overlay after go_home webspace=%s", webspace_id, exc_info=True)
     result["action"] = "go_home"
     result["source_of_truth"] = "manifest_home_scenario"
     result["scenario_resolution"] = scenario_resolution

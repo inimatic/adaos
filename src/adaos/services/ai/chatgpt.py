@@ -618,8 +618,12 @@ class ChatGPTAccount:
                     elif event.get('type') in ('response.failed', 'response.incomplete', 'error'):
                         error = (event.get('response') or {}).get('error') or event.get('error') or {}
                         code = str(error.get('code') or 'request_failed')
-                        if code in ('subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable'):
-                            raise AccountError('Доступные ресурсы плана исчерпаны. Откройте управление расходом в ChatGPT.')
+                        if code == 'subscription_sharing_usage_limit_exceeded':
+                            raise AccountError('Достигнут лимит личного плана. Откройте управление расходом в ChatGPT.',
+                                provider_rejection={'kind': 'quota', 'code': code, 'http_status': response.status_code})
+                        if code == 'subscription_sharing_usage_unavailable':
+                            raise AccountError('Ресурс личного плана сейчас недоступен. Повторите запрос позже.',
+                                provider_rejection={'kind': 'provider_unavailable', 'code': code, 'http_status': response.status_code})
                         if web_search and code in ('unsupported_tool', 'invalid_tool', 'tool_not_supported', 'invalid_request_error'):
                             raise AccountError('Веб-поиск недоступен для этой модели или аккаунта. Выберите другую модель или выключите поиск в меню «+».')
                         raise AccountError('Запрос OpenAI не завершён. Попробуйте повторить его.')

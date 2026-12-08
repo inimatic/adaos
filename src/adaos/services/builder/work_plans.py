@@ -48,6 +48,17 @@ def _draft() -> dict:
     return {"goal": "", "max_tokens": 0, "cards": []}
 
 
+def _observed_dispatch(iteration, package):
+    dispatch = package.get("dispatch") or {}
+    receipt = iteration.get("trial_rework") or {}
+    if (dispatch.get("reason") == "review_current_trial" and receipt.get("package_id") == package["package_id"]
+            and receipt.get("status") in {"requested", "recorded"}):
+        return {"status": "waiting", "reason": receipt.get("retry_reason") or
+                ("trial_handoff_pending" if receipt["status"] == "requested" else "trial_handoff_complete"),
+                "updated_at": receipt.get("recorded_at") or receipt["requested_at"]}
+    return dispatch
+
+
 def _worker_finished_with_failure(item: Mapping[str, Any]) -> bool:
     worker = (item.get("context") or {}).get("automation") or {}
     return bool(item.get("work_status") == "failed" and worker.get("status") == "failed"
@@ -83,12 +94,15 @@ class BuilderWorkPlans:
         self.repairs = BuilderRepairService(self.state_dir)
         self.public_pointer = public_pointer
 
+    def publisher_applications(self):
+        owned = (app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref)
+        return sorted(owned, key=lambda app: (app.updated_at, app.application_id), reverse=True)
+
     def list_applications(self, *, offset: int = 0, limit: int = 100) -> dict:
         """List the publisher's plan targets using only Application definitions."""
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Invalid work plan page")
-        owned = [app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref]
-        owned.sort(key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        owned = self.publisher_applications()
         rows = [{"application": {"application_id": app.application_id, "legacy_project_id": app.legacy_project_id,
                                  "display": {"title": app.display.get("title") or app.application_id}}}
                 for app in owned[offset:offset + limit]]
@@ -519,6 +533,37 @@ class BuilderWorkPlans:
                     return self._dispatch_package(app, track, path, iteration, package, item, automation)
         return None
 
+    def resume_core_package(self, plan, package_id, *, task_id, actor, webspace_id, automation):
+        """Resume the owner's exact queued package after its verified Core dependency."""
+        app, path = self._scope(plan["application_id"], plan["track"])
+        if plan["track"] != "development":
+            raise ValueError("This continuation requires the development writer")
+        with mutation_lock(path.parent / "dispatch.lock", timeout_s=30):
+            state = self._read(path)
+            row = next((item for item in state["iterations"] if item["iteration_id"] == plan["iteration_id"]), None)
+            package = next((p for p in (row or {}).get("packages", []) if p["package_id"] == package_id), None)
+            if not package or row["state"] != "queued":
+                return {"ok": True, "started": False, "status": "iteration_no_longer_queued"}
+            kind, identity = package["target"]
+            session = automation.get_session(kind, identity) or {}
+            if ((session.get("links") or {}).get("builder_package_id") != package_id
+                    or session.get("current_task_id") != task_id or session.get("status") != "waiting_for_core"):
+                return {"ok": True, "started": False, "status": "continuation_no_longer_current"}
+            rework = row.get("trial_rework") or {}
+            basis = rework.get("successor_basis") if rework.get("status") == "recorded" else None
+            if self._basis(app, "development") != (basis or row["basis"]) or any(
+                _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]
+            ):
+                return {"ok": True, "started": False, **self._dispatch_status(path, package_id, "input_required",
+                        reason="review_changed_iteration_inputs", next_action="return_to_draft")}
+            with admit_runtime_work("builder.work_plan", package_id) as admitted:
+                if not admitted:
+                    return {"ok": True, "started": False, "status": "draining"}
+                return self.tickets.start_autonomous_package(
+                    package_id, actor=actor, webspace_id=webspace_id, repair_service=self.repairs,
+                    automation_service=automation, confirmed_technical_application_id=app.legacy_project_id,
+                    _queued_iteration=row["iteration_id"])
+
     def _dispatch_status(self, path, pid, status, **details):
         with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
             state = self._read(path)
@@ -720,7 +765,11 @@ class BuilderWorkPlans:
             return dispatch
         head = automation.current_workflow_head(**target)
         predecessor = None
-        if head.get("change_set_id") and head.get("change_set_status") not in {"published", "rejected", "superseded"}:
+        planned_id = f"CH-{pid}"
+        owns_plan = (head.get("change_set_id") == planned_id and head.get("state") == "automation_ready"
+                     and pid in (head.get("source_message_ids") or ()))
+        terminal = head.get("change_set_status") in {"published", "rejected", "superseded"}
+        if head.get("change_set_id") and not terminal and not owns_plan:
             predecessor = self._failed_predecessor(item, session, head)
             if not predecessor:
                 if review := self._current_trial_review(app, head, session):
@@ -742,6 +791,23 @@ class BuilderWorkPlans:
             )
             reason = "previous_attempt_superseded" if retired else "current_builder_change"
             return self._dispatch_status(path, pid, "waiting", reason=reason, change_id=head["change_set_id"])
+        hints = (context.get("package") or {}).get("repair_hints") or {}
+        if (terminal and track == "development" and hints.get("execution_route") == "bounded_patch_agent"
+                and head.get("prototype_revision") and not head.get("prototype_accepted")):
+            if head.get("prototype_acceptance_required") is not False:
+                return self._dispatch_status(path, pid, "waiting", reason="review_current_prototype",
+                                             revision=head["prototype_revision"], next_action="open_builder")
+            # A completed Change can leave a working UI revision in history. Bind
+            # the new writer to its own approved release before Automation checks its gates.
+            basis = approved_basis or iteration["basis"]
+            prepared = automation.prepare_installed_iteration(
+                **target, application_id=app.application_id, basis_ref=basis["ref"], package_id=pid,
+                goal=iteration["goal"], cards=package["cards"], actor=iteration["enqueued_by"],
+                expected_generation=head["workflow_generation"], predecessor=head["change_set_id"],
+            )
+            if not prepared:
+                return self._dispatch_status(path, pid, "waiting", reason="installed_release_required",
+                                             next_action="review_application")
         self._dispatch_status(path, pid, "starting")
         try:
             result = self.tickets.start_autonomous_package(
@@ -777,6 +843,32 @@ class BuilderWorkPlans:
         app, _ = self._scope(application_id, "development")
         sync = RootDeveloperService(ctx=get_ctx()).project_source_sync()
         return read_edition_source(self.applications, app, release_digest, component_ref, entry_name, start_line, line_count, sync=sync)
+
+    def conversation_tracks(self, application_id: str) -> list[dict]:
+        """Read the selected publisher's two plan journals without enumerating tickets or contacting the registry."""
+        tracks = []
+        for track in TRACKS:
+            _, path = self._scope(application_id, track)
+            state = self._read(path)
+            draft = state["draft"]
+            iterations = []
+            for item in reversed(state["iterations"][-2:]):
+                packages = []
+                for package in item["packages"][:3]:
+                    dispatch = _observed_dispatch(item, package)
+                    review = dispatch.get("review") or {}
+                    packages.append({"package_id": package.get("package_id"), "dispatch": dispatch.get("status"),
+                                     "reason": dispatch.get("reason"), "waiting_for_change": dispatch.get("change_id"),
+                                     "trial_version": review.get("version"), "task_id": dispatch.get("task_id")})
+                iterations.append({"iteration_id": item["iteration_id"], "state": item["state"], "goal": item["goal"][:240],
+                                   "autostart": bool(item.get("autostart")), "package_count": len(item["packages"]),
+                                   "packages": packages})
+            tracks.append({"track": track, "revision": state["revision"], "draft_goal": draft["goal"][:240],
+                           "draft_count": len(draft["cards"]), "iteration_count": len(state["iterations"]),
+                           "draft_cards": [{"ticket_id": card["ticket_id"], "outcome": card["outcome"][:240]}
+                                           for card in draft["cards"][:3]],
+                           "iterations": iterations})
+        return tracks
 
     def edition_tracks(self, application_id: str) -> tuple[dict, dict]:
         """Relate exact worker Changes to their approved iteration on either publisher track."""
@@ -839,14 +931,8 @@ class BuilderWorkPlans:
                     item = items.get(package["package_id"])
                     partially_enqueued |= bool(package["package_id"])
                     dispatch = package.get("dispatch") or {}
-                    receipt = iteration.get("trial_rework") or {}
-                    if (dispatch.get("reason") == "review_current_trial" and receipt.get("package_id") == package["package_id"]
-                            and receipt.get("status") in {"requested", "recorded"}):
-                        # The observed predecessor still exists while the worker is finishing the handoff.
-                        # Surface the saved verdict instead of prompting for it again.
-                        package["dispatch"] = {"status": "waiting", "reason": receipt.get("retry_reason") or
-                                               ("trial_handoff_pending" if receipt["status"] == "requested" else "trial_handoff_complete"),
-                                               "updated_at": receipt.get("recorded_at") or receipt["requested_at"]}
+                    if dispatch:
+                        package["dispatch"] = _observed_dispatch(iteration, package)
                     can_return &= (not item or item["work_status"] == "planned") and (
                         dispatch.get("status") in {None, "waiting"} or
                         dispatch.get("status") == "input_required" and dispatch.get("reason") == "review_changed_iteration_inputs"

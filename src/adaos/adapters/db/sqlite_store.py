@@ -207,8 +207,15 @@ class _WriteGate:
                 pass
         return None
 
-    def acquire(self) -> None:
-        self._thread_lock.acquire()
+    def acquire(self, *, timeout_s: float | None = None) -> None:
+        # A navigation's bounded SQLite busy_timeout must also bound the
+        # application's own writer gate, including the in-process FIFO wait.
+        # Other durability paths retain their existing wait/serialization rules.
+        deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+        if deadline is None:
+            self._thread_lock.acquire()
+        elif not self._thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise sqlite3.OperationalError("database is locked: timed out waiting for the AdaOS thread write gate")
         handle = None
         waiter_path = None
         try:
@@ -230,9 +237,13 @@ class _WriteGate:
             # cross-process FIFO before contenders enter the kernel lock.
             waiter_path = self._waiter_path()
             waiter_path.touch(exist_ok=False)
-            timeout_s = _sqlite_process_write_gate_timeout_s()
-            deadline = time.monotonic() + timeout_s
+            process_timeout_s = _sqlite_process_write_gate_timeout_s()
+            process_deadline = time.monotonic() + process_timeout_s
+            if deadline is not None:
+                process_deadline = min(process_deadline, deadline)
             while True:
+                if deadline is not None and time.monotonic() >= process_deadline:
+                    raise sqlite3.OperationalError("database is locked: timed out waiting for the bounded AdaOS write gate")
                 first_waiter = self._first_live_waiter()
                 if first_waiter == waiter_path:
                     try:
@@ -249,10 +260,10 @@ class _WriteGate:
                         self._depth = 1
                         self._handle = handle
                         return
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= process_deadline:
                     raise sqlite3.OperationalError(
                         "database is locked: timed out waiting for the AdaOS process write gate "
-                        f"after {timeout_s:.1f} seconds"
+                        f"after {process_timeout_s:.1f} seconds"
                     )
                 time.sleep(0.025)
         except BaseException:
@@ -503,6 +514,11 @@ def sqlite_connection_diagnostics_snapshot() -> dict[str, Any]:
 class _ClosingConnection(sqlite3.Connection):
     _adaos_write_gate: _WriteGate | None = None
     _adaos_write_gate_acquired = False
+    _adaos_write_gate_timeout_s: float | None = None
+
+    def set_write_gate_timeout(self, timeout_s: float) -> None:
+        """Opt one secondary-persistence connection into bounded admission."""
+        self._adaos_write_gate_timeout_s = max(0.0, float(timeout_s))
 
     def _acquire_write_gate(self, statement: Any) -> None:
         kind = _statement_kind(statement)
@@ -512,7 +528,7 @@ class _ClosingConnection(sqlite3.Connection):
         _record_write_gate_wait_start(self, kind=kind)
         started_at = time.monotonic()
         try:
-            gate.acquire()
+            gate.acquire(timeout_s=self._adaos_write_gate_timeout_s)
         except BaseException as exc:
             _record_statement_finish(self, statement, error=exc)
             raise

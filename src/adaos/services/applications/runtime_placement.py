@@ -1,4 +1,4 @@
-"""Attach a desktop to an already installed Application channel on explicit open."""
+"""Attach a desktop to an admitted Application channel on explicit open."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -7,7 +7,7 @@ from adaos.domain.application import utc_now
 from adaos.services.agent_context import use_ctx
 from adaos.services.workspaces.index import WebspaceManifest, get_workspace
 
-from .lifecycle import observe_runtime_admission
+from .lifecycle import observe_runtime_admission, trial_launcher_blocker
 from .runtime_channel import RuntimeChannelConflict
 from .store import ApplicationRevisionConflict, ApplicationStore
 from .trial_runtime import TrialRuntimeUnavailable
@@ -21,11 +21,12 @@ def attach_scenario_runtime(
     home_navigation: bool = False,
     workspace: WebspaceManifest | None = None,
 ) -> bool:
-    """Join the same installed Beta; never select another edition or copy data.
+    """Join the same admitted Beta; never select another edition or copy data.
 
     Home pinning is a presentation operation. Opening its launcher is the point
     at which a previously unused desktop needs an exact runtime placement.
-    Temporary Trials remain confined to their explicitly admitted placements.
+    Both temporary and installed local Betas use the same placement rule;
+    a temporary Trial's original expiry and security grants remain unchanged.
     """
     if workspace is None:
         with use_ctx(ctx):
@@ -44,7 +45,7 @@ def attach_scenario_runtime(
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)
     owners = []
-    for application_id in store.application_ids_for_entrypoint(f"scenario:{scenario_id}"):
+    for application_id in store.runtime_application_ids_for_entrypoint(f"scenario:{scenario_id}"):
         placements = store.list_application_runtime_selections(application_id)
         if placements and store.release_has_component(
             application_id, placements[0].release_digest, kind="scenario", artifact_id=scenario_id,
@@ -68,12 +69,10 @@ def attach_scenario_runtime(
             and home_ref.keys() <= {"application_id", "scenario_id", "title"}
             and admission.get("admission_kind") == "temporary_trial"):
         # The old Management reference has no edition binding. Home can use
-        # the built-in desktop here while the temporary Trial stays confined.
+        # the built-in desktop here. It is not an explicit Application launch.
         return False
-    if admission.get("admission") not in {"admitted", "expiring"}:
-        raise TrialRuntimeUnavailable(str(admission.get("reason") or "TrialAdmissionUnavailable"))
-    if admission.get("admission_kind") != "installed_local_beta":
-        raise TrialRuntimeUnavailable("Open the temporary Trial in its admitted desktop")
+    if blocker := trial_launcher_blocker(admission):
+        raise TrialRuntimeUnavailable(blocker)
     target = replace(selected, webspace_id=webspace_id, revision=1, updated_at=utc_now())
     try:
         # The channel's transaction rejects a concurrent cutover: joining a
@@ -86,5 +85,7 @@ def attach_scenario_runtime(
             raise RuntimeChannelConflict("Application channel changed while opening the desktop")
         # Both callers observed a previously unbound desktop. Its old page
         # still needs rebuilding even when the other opener won the CAS.
-        return True
+    from .runtime_selection import invalidate_placement_observation
+
+    invalidate_placement_observation(state, webspace_id, selected.application_id)
     return True

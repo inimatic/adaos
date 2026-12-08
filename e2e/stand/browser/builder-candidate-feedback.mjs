@@ -525,14 +525,19 @@ try {
       if (row) { row.duration_ms=Date.now()-row.startedAt; delete row.startedAt }
     })
     report.samples.push(sample)
-    const runtimeStatus = await context.request.get(`${hub}/api/status`, {
-      headers: {'X-AdaOS-Token': token}, timeout: interactionTimeoutMs,
-    })
-    if (runtimeStatus.ok()) {
-      const status = await runtimeStatus.json()
+    // Collect the Hub identity alongside browser startup. A failed probe belongs to this
+    // viewport's report; it must not discard the preceding viewport's evidence.
+    const identityProbe = context.request.get(`${hub}/api/status`, {
+      headers: {'X-AdaOS-Token': token}, timeout: startupTimeoutMs,
+    }).then(async response => {
+      if (!response.ok()) throw new Error(`HTTP ${response.status()}`)
+      const status = await response.json()
       sample.runtime_identity = {core: status.adaos, runtime: status.runtime}
-    }
-    const responseDiagnosticTasks = []
+    }).catch(error => {
+      sample.runtime_identity_failure = {path: '/api/status', error: error.name}
+      sample.hard_failures.push('The Hub identity could not be observed for this viewport')
+    })
+    const responseDiagnosticTasks = [identityProbe]
     const toolRequestStartedAt = new WeakMap()
     page.on('request', request => {
       try {

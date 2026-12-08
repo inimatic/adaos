@@ -126,6 +126,22 @@ def test_submit_request_carries_an_accepted_interface_context() -> None:
     assert result["sdk"]["brief"]["interface_context"] == interface_context
 
 
+def test_confirmed_chat_prototype_keeps_the_author_turn_as_its_source():
+    from adaos.services.builder.task_pipeline import admit_task_source
+
+    port = FakePrototypeExecution()
+    instruction = "Add the dispatcher field to the existing prototype."
+    submit_request(port, instruction, webspace_id="desktop", locale="en", source_kind="chat", metadata={
+        "message_id": "response.signed-decision", "source_message_id": "m.dialog.author",
+        "builder_selected_target": {"object_type": "scenario", "object_id": "harbor"},
+        "builder_change_ref": "change:harbor-edit"})
+    meta = port.turns[0][0]["_meta"]
+    intent = admit_task_source(instruction, metadata=meta)["intent"]
+    assert intent["source"] == {"kind": "chat", "ref": "m.dialog.author"}
+    assert intent["scope"] == {"project_ref": "scenario:harbor", "change_ref": "change:harbor-edit"}
+    assert meta["message_id"] == "response.signed-decision"
+
+
 def test_candidate_status_keeps_backend_addressing_below_service() -> None:
     port = FakePrototypeExecution()
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,18 @@ from typing import Any
 
 
 MATERIALIZED_WEBSPACE_DISK_CACHE_SCHEMA = "adaos.webspace.materialized_worker_cache.v1"
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopScenariosSnapshot:
+    cached_at: float
+    expires_at: float
+    discovery_stamp: tuple[tuple[str, int, int], ...]
+    entries: tuple[tuple[str, ...], ...]
+    # Missing exact records are dependencies too: creating an admission receipt
+    # or restoring a Candidate must invalidate a previously hidden launcher.
+    dependencies: tuple[tuple[str, int, int, int], ...] = ()
+
 
 
 def _source_cache_locked(function):
@@ -166,10 +179,8 @@ class WebspaceCacheState:
         self._resolved_webspaces: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._materialized_webspaces: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._materialized_lock = threading.RLock()
-        self._desktop_scenarios: dict[
-            str,
-            tuple[float, float, tuple[tuple[str, int, int], ...], list[tuple[str, ...]]],
-        ] = {}
+        self._desktop_scenarios: OrderedDict[str, DesktopScenariosSnapshot] = OrderedDict()
+        self._desktop_scenarios_generation = 0
         self._local_node_display: tuple[float, dict[str, Any]] = (0.0, {})
 
     def get_local_node_display(self) -> tuple[float, dict[str, Any]]:
@@ -262,11 +273,14 @@ class WebspaceCacheState:
         if skills:
             self.clear_skill_source_fingerprints()
         desktop = 0
-        for key, (_at, stamp, entries) in tuple(self._desktop_scenarios.items()):
+        if scenarios:
+            # A concurrent cold builder must not republish a pre-event view.
+            self._desktop_scenarios_generation += 1
+        for key, snapshot in tuple(self._desktop_scenarios.items()):
             # The file/directory stamp checked before every cache hit also
             # detects newly installed or removed scenarios. These entries are
             # the explicit current metadata dependencies of this snapshot.
-            if scenarios.intersection(str(entry[0]) for entry in entries):
+            if scenarios.intersection(str(entry[0]) for entry in snapshot.entries):
                 self._desktop_scenarios.pop(key, None)
                 desktop += 1
         return {"scope": "artifact_dependencies", "skill_declarations": removed,
@@ -293,8 +307,15 @@ class WebspaceCacheState:
     def get_desktop_scenarios(
         self,
         key: str,
-    ) -> tuple[float, float, tuple[tuple[str, int, int], ...], list[tuple[str, ...]]] | None:
-        return self._desktop_scenarios.get(key)
+    ) -> DesktopScenariosSnapshot | None:
+        snapshot = self._desktop_scenarios.get(key)
+        if snapshot is not None:
+            self._desktop_scenarios.move_to_end(key)
+        return snapshot
+
+    @_source_cache_locked
+    def desktop_scenarios_generation(self) -> int:
+        return self._desktop_scenarios_generation
 
     @_source_cache_locked
     def put_desktop_scenarios(
@@ -304,12 +325,24 @@ class WebspaceCacheState:
         expires_at: float,
         stamp: tuple[tuple[str, int, int], ...],
         entries: list[tuple[str, ...]],
-    ) -> None:
-        self._desktop_scenarios[key] = (cached_at, expires_at, stamp, list(entries))
+        *,
+        dependencies: tuple[tuple[str, int, int, int], ...] = (),
+        expected_generation: int | None = None,
+    ) -> bool:
+        if expected_generation is not None and expected_generation != self._desktop_scenarios_generation:
+            return False
+        self._desktop_scenarios[key] = DesktopScenariosSnapshot(
+            cached_at, expires_at, stamp, tuple(entries), dependencies,
+        )
+        self._desktop_scenarios.move_to_end(key)
+        while len(self._desktop_scenarios) > 64:
+            self._desktop_scenarios.popitem(last=False)
+        return True
 
     @_source_cache_locked
     def clear_desktop_scenarios(self) -> int:
         total = len(self._desktop_scenarios)
+        self._desktop_scenarios_generation += 1
         self._desktop_scenarios.clear()
         return total
 

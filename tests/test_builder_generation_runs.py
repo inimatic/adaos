@@ -73,6 +73,12 @@ def test_generation_reservation_is_canonical_but_has_no_authoring_or_billing_cla
     assert row["run_id"] == result["binding"]["run_id"]
     assert row["status"] == "queued" and row["completed_at"] is None
     assert row["activity"] == "prototype_generation_prepared"
+    from adaos.services.builder.conversation_turn import TurnTools, turn_view
+    frame = service.interaction_frame("scenario", "recipes")
+    readings = TurnTools(turn_view(frame)).execute("read_builder_turn", {"sections": ["process"]})
+    stages = readings["process"]["prototype_runs"]
+    assert stages[0]["run_id"] == row["run_id"] and stages[0]["status"] == "queued"
+    assert stages[0]["activity"] == "prototype_generation_prepared" and "completed_at" not in stages[0]
     assert row["execution_metrics"]["pipeline_stage"] == "generation"
     assert (
         not {"llm_calls", "provider_calls", "cost_usd", "source_refs"}

@@ -18,7 +18,8 @@
         "next_action": {"oneOf": [
           {"type": "null"},
           {"type": "object", "required": ["type","ticket_id"], "properties": {"type": {"const": "open_dev_ticket"}, "ticket_id": {"type": "string"}}},
-          {"type": "object", "required": ["type","operation_id"], "properties": {"type": {"const": "continue_publication"}, "operation_id": {"type":"string"}}}
+          {"type": "object", "required": ["type","operation_id"], "properties": {"type": {"const": "continue_publication"}, "operation_id": {"type":"string"}}},
+          {"type": "object", "required": ["type","operation_id","plan_digest","idempotency_key"], "properties": {"type": {"const": "recover_lifecycle"}, "operation_id": {"type":"string","pattern":"^applifecycle\\.[0-9a-f]{32}$"}, "plan_digest": {"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}, "idempotency_key": {"type":"string","minLength":1}}}
         ]}
       }
     }}}

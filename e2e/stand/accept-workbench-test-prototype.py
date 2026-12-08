@@ -47,6 +47,7 @@ def main():
     parser.add_argument("--visual", required=True, type=Path)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--additional-interactions", action="append", type=Path, default=[])
+    parser.add_argument("--prepare-for-owner", action="store_true", help="Retain browser evidence for the author's decision in chat")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     load_dotenv()
@@ -101,10 +102,20 @@ def main():
               for kind in ["render.ready", "resource.query", "resource.filter", "resource.create", "resource.update", "resource.delete"]]
     next(row for row in checks if row["id"] == "resource.update")["evidence_refs"].extend(
         str(path.resolve()) for path in args.additional_interactions)
-    result = workflow.accept_prototype("scenario", identifier, reviewer=reviewer, behavior_checks=checks,
-        visual_checks=visuals, actor=reviewer["id"], expected_generation=current.get("generation"),
-        acceptance_id=f"acceptance:workbench:{identifier}:{args.revision}")
-    _write_json(output, {"scope": "delegated acceptance of this TEST prototype, not human or Automation acceptance",
+    if args.prepare_for_owner:
+        from adaos.services.builder.workflow import BuilderWorkflowService
+
+        result = BuilderWorkflowService.from_context().stage_prototype_review_evidence("scenario", identifier,
+            reviewer=reviewer, behavior_checks=checks, visual_checks=visuals, expected_generation=current["generation"],
+            expected_change_id=current["change"]["change_id"], expected_revision=args.revision,
+            expected_webui_digest=prototype_webui_digest(json.loads(raw)))
+        scope = "Independent browser checks retained for the author's prototype review"
+    else:
+        result = workflow.accept_prototype("scenario", identifier, reviewer=reviewer, behavior_checks=checks,
+            visual_checks=visuals, actor=reviewer["id"], expected_generation=current.get("generation"),
+            acceptance_id=f"acceptance:workbench:{identifier}:{args.revision}")
+        scope = "Delegated acceptance of this TEST prototype"
+    _write_json(output, {"scope": scope,
                          "webui_digest": prototype_webui_digest(json.loads(raw)), "result": result})
     print(json.dumps({"ok": True, "scenario": identifier, "revision": args.revision}, ensure_ascii=False))
 

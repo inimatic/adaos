@@ -557,7 +557,10 @@ def decide_trial(
     idempotency_key: str,
     expected_candidate_id: str | None = None,
     expected_candidate_digest: str | None = None,
+    review_feedback: str | None = None,
 ) -> dict[str, Any]:
+    if review_feedback is not None and (not isinstance(review_feedback, str) or not 1 <= len(review_feedback.strip()) <= 2000):
+        raise ValueError("A Trial review note must have between 1 and 2000 characters")
     state = workflow.get_state(object_type, object_id)
     candidate_id, candidate_digest = _candidate_identity(state)
     if (expected_candidate_id is not None or expected_candidate_digest is not None) and (
@@ -586,6 +589,7 @@ def decide_trial(
                     else "changes_requested",
                     "idempotency_key": idempotency_key,
                     "evidence_refs": evidence_refs,
+                    **({"review_feedback": review_feedback.strip()} if review_feedback is not None else {}),
                 }
             ],
         )
@@ -864,11 +868,11 @@ def invoke_activity_command(
             or None,
         )
     if token == "retry_automation":
+        if not str(details.get("implementation_brief") or "").strip():
+            return automation.retry_failed(object_type=object_type, object_id=object_id,
+                webspace_id=webspace_id, conversation_id=conversation_id)
         return automation.submit(
-            str(
-                details.get("implementation_brief")
-                or "Continue the active Builder Change and resolve the remaining acceptance criteria."
-            ),
+            str(details["implementation_brief"]),
             object_type=object_type,
             object_id=object_id,
             webspace_id=webspace_id,
@@ -933,6 +937,7 @@ def invoke_activity_command(
             idempotency_key=idempotency_key,
             expected_candidate_id=details.get("expected_candidate_id"),
             expected_candidate_digest=details.get("expected_candidate_digest"),
+            review_feedback=details.get("review_feedback"),
         )
     return publish_candidate(
         object_type,

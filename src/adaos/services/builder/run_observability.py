@@ -165,6 +165,26 @@ def execution_metrics_from_llm(result: Mapping, *, reasoning_effort=None):
     return validate_execution_metrics(metrics)
 
 
+def prototype_run_summaries(change):
+    """Show up to four current Change runs, preferring in-flight prototype work."""
+    active, terminal = [], []
+    for run in reversed((change or {}).get("runs") or []):
+        activity = run["activity"]
+        if not (activity.startswith(("prototype_generation_", "prototype_interpretation_", "prototype_semantic_model_"))
+                or activity == "prototype_revision_recorded"):
+            continue
+        group = active if run["status"] in {"queued", "running"} else terminal
+        if len(group) < 4:
+            row = {key: run[key] for key in ("run_id", "activity", "status", "started_at", "completed_at") if run.get(key)}
+            revision = next((ref.removeprefix("ui_revision:") for ref in run.get("output_refs") or [] if ref.startswith("ui_revision:")), None)
+            if revision:
+                row["revision"] = revision
+            group.append(row)
+        if len(active) == 4:
+            break
+    return (active + terminal)[:4]
+
+
 def project_run(value: Mapping, *, request=None, source_message_ids=()):
     row = copy.deepcopy(dict(value))
     activity = str(row.get('activity') or 'workflow')

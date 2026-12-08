@@ -77,14 +77,15 @@ def get_work_plan(application_id: str) -> dict[str, Any]:
     return development_tickets.get_work_plan(application_id)
 
 
-def get_conversation_context(application_id: str, locale: str = "en") -> dict[str, Any]:
+def get_conversation_context(application_id: str, locale: str = "en", *, reference_projects=()) -> dict[str, Any]:
     """Publisher-scoped process observation for interpreting a turn in the active Builder project."""
     from adaos.sdk import development_tickets
     from adaos.sdk.builder import workflow
     from adaos.sdk.developer import compositions
-    from adaos.services.builder.conversation_turn import TurnTools, turn_view
+    from adaos.services.builder.dialogue_observation import observe
 
-    app = development_tickets._publisher_plans("applications.develop").publisher_application(application_id)
+    plans = development_tickets._publisher_plans("applications.develop")
+    app = plans.publisher_application(application_id)
     project = compositions.get(app.legacy_project_id)
     primary = [r["ref"] for r in project.get("components", {}).get("owned", ())
                if r.get("role") == "primary" and r.get("ref")]
@@ -94,10 +95,9 @@ def get_conversation_context(application_id: str, locale: str = "en") -> dict[st
     if kind not in {"skill", "scenario"} or not identity:
         raise ValueError("Unsupported primary Builder component")
     frame = workflow.get_interaction_frame(kind, identity, locale=locale)
-    current_project = {"project_ref": primary[0], "name": app.display["title"]}
-    tools = TurnTools(turn_view(frame, projects=[current_project]))
-    return {"application_id": app.application_id, "project_id": app.legacy_project_id,
-            "context_digest": tools.digest, "view": tools.view}
+    if not isinstance(reference_projects, (list, tuple)) or len(reference_projects) > 8:
+        raise ValueError("Select up to eight reference projects for the current conversation")
+    return observe(plans, app, frame, kind, identity, reference_projects=reference_projects)
 
 
 def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,
@@ -1163,6 +1163,13 @@ def create_application(
     expected_revision: int,
     idempotency_key: str,
 ) -> dict[str, Any]:
+    """Create a publisher-owned Application with the supplied title, brief and visibility.
+
+    The returned durable operation has operation_id and status. On success decision_receipt has
+    status=succeeded, receipt_ref=operation_id and selected_project_ref from the persisted
+    result.application.legacy_project_id. Use the reviewed title and visibility='private' for a chat draft.
+    A component ID or proposed slug alone is insufficient to identify its owning Project.
+    """
     publisher = publisher_context()
     if subnet_ref != publisher["publisher_ref"]:
         raise ValueError("Builder subnet does not match the local publisher identity")
@@ -1197,7 +1204,7 @@ def create_application(
             protection=protection,
         )
 
-    return _execute_development(
+    operation = _execute_development(
         "create",
         application_id,
         actor_ref=actor_ref,
@@ -1208,6 +1215,12 @@ def create_application(
         intent=intent,
         callback=execute,
     )
+    saved = (operation.get("result") or {}).get("application") or {}
+    if (operation.get("status") == "succeeded" and operation.get("operation_id")
+            and saved.get("application_id") == application_id and saved.get("legacy_project_id")):
+        return {**operation, "decision_receipt": {"status": "succeeded", "receipt_ref": operation["operation_id"],
+                                                 "selected_project_ref": "project:" + saved["legacy_project_id"]}}
+    return operation
 
 
 def _delete_application_development_effect(

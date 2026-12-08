@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
+from jsonschema.exceptions import best_match
 
 from adaos.domain.personalization_access import CAPABILITY_VOCABULARY, validate_capability
 from adaos.services.agent_context import AgentContext, get_ctx
@@ -256,7 +257,9 @@ def validate_webui_file_contract(
             ):
                 issues.append(Issue(issue.level, issue.code, issue.message, issue.where))
     except ValidationError as e:
-        issues.append(Issue("error", "webui.schema.invalid", f"webui.json schema violation: {e.message}", "webui.json"))
+        cause = best_match([e])
+        location = "/".join(map(str, cause.absolute_path)) or "<root>"
+        issues.append(Issue("error", "webui.schema.invalid", f"webui.json schema violation at {location}: {cause.message}", "webui.json"))
     except Exception as e:
         issues.append(Issue("error", "webui.read.failed", f"failed to read/parse webui.json: {e}", "webui.json"))
     return issues

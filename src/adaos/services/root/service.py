@@ -3095,12 +3095,16 @@ class RootDeveloperService:
         accepted: bool,
         observations: tuple[Mapping[str, Any], ...] = (),
     ) -> dict[str, Any]:
-        cfg = self._load_config()
-        candidate = self._artifact_publication_service(cfg).decide_candidate(
-            candidate_id,
-            accepted=accepted,
-            observations=observations,
-        )
+        from adaos.services.artifact_pipeline.candidate_decisions import LocalCandidateDecisionError, LocalCandidateDecisionService
+        from adaos.services.artifact_pipeline.publication import PublicationError
+        from adaos.services.artifact_pipeline.trial_activation import TrialActivationError
+
+        service = LocalCandidateDecisionService(state_root=Path(self.ctx.paths.state_dir()) / "artifact_pipeline",
+                                                workspace_root=Path(self.ctx.paths.workspace_dir()))
+        try:
+            candidate = service.decide_candidate(candidate_id, accepted=accepted, observations=observations)
+        except (LocalCandidateDecisionError, TrialActivationError) as exc:
+            raise PublicationError(str(exc)) from exc
         return {
             "ok": True,
             "lifecycle_phase": "beta" if accepted else "changes_requested",
@@ -3108,13 +3112,21 @@ class RootDeveloperService:
         }
 
     def get_artifact_candidate(self, candidate_id: str) -> dict[str, Any]:
-        cfg = self._load_config()
+        from adaos.services.artifact_pipeline.candidates import CandidateStore
+        from adaos.services.artifact_pipeline.publication import PublicationError, read_candidate_promotion
+        from adaos.services.artifact_pipeline.trial_activation import TrialActivationError, TrialActivationStore
+
         token = str(candidate_id or "").strip()
-        # Observing one Candidate must not migrate every historical Trial.
-        # Mutating entry points retain their normal legacy-layout preparation.
-        publication = self._artifact_publication_service(cfg, migrate_legacy_layouts=False)
-        candidate = publication.get_candidate(token)
-        promotion = publication.load_promotion(token)
+        if not token:
+            raise PublicationError("candidate_id is required")
+        state = Path(self.ctx.paths.state_dir()) / "artifact_pipeline"
+        store = CandidateStore(state / "candidates")
+        candidate = store.load(token)
+        promotion = read_candidate_promotion(state / "promotions" / store.path(token).name, token)
+        try:
+            activation = TrialActivationStore(state / "trial-activations").load(token)
+        except TrialActivationError as exc:
+            raise PublicationError(str(exc)) from exc
         promotion_receipts = (
             promotion.get("receipts")
             if isinstance(promotion, Mapping)
@@ -3139,7 +3151,7 @@ class RootDeveloperService:
             "lifecycle_phase": lifecycle_phase,
             "candidate": candidate.to_dict(),
             "trial_workspace": str(trial_workspace),
-            "trial_activation": publication.get_trial_activation(token),
+            "trial_activation": activation,
             "promotion": dict(promotion) if isinstance(promotion, Mapping) else None,
         }
 
@@ -4413,6 +4425,10 @@ class RootDeveloperService:
             if candidate.exists():
                 prototype_value = template if template else "default"
                 return candidate, prototype_value
+
+        if kind == "scenarios" and template == "empty" and (builtin_dir / default_name).is_dir():
+            # Published Application SDKs request this name for the built-in empty desktop canvas.
+            return builtin_dir / default_name, "default"
 
         available_user = self._collect_templates(workspace_dir)
         available_builtin = self._collect_templates(builtin_dir)
