@@ -25,6 +25,23 @@ def _ensure_bus(ctx: Any):
     return publish
 
 
+def _reject_untrusted_invocation_ref(
+    payload: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+) -> None:
+    """SDK producers may publish facts, but Core owns invocation correlation."""
+    if "invocation_ref" in meta:
+        raise ValueError("invocation_ref_is_core_owned")
+    payload_meta = payload.get("_meta") if isinstance(payload, Mapping) else None
+    if not isinstance(payload_meta, Mapping):
+        return
+    event_meta = payload_meta.get("event")
+    if "invocation_ref" in payload_meta or (
+        isinstance(event_meta, Mapping) and "invocation_ref" in event_meta
+    ):
+        raise ValueError("invocation_ref_is_core_owned")
+
+
 def publish(topic: str, payload: Mapping[str, Any] | None = None, **meta: Any) -> Any:
     """Publish an event via the runtime event bus."""
     origin = get_current_meta() if topic == "ui.notify" else {}
@@ -33,6 +50,7 @@ def publish(topic: str, payload: Mapping[str, Any] | None = None, **meta: Any) -
         # like SDK IO output. Domain events keep their independent envelope.
         payload = dict(payload or {})
         payload["_meta"] = {**origin, **dict(payload.get("_meta") or {})}
+    _reject_untrusted_invocation_ref(payload, meta)
     data = enrich_event_payload(
         payload,
         event_id=meta.get("event_id"),
