@@ -7,6 +7,7 @@ import hashlib
 import logging
 
 from adaos.services import conversation_interactions as interactions
+from adaos.services.builder.dialogue_ingress import router_topic_context
 from adaos.services.conversation_links import BUILDER_CHANNEL_ID, BUILDER_OWNER
 
 
@@ -63,19 +64,25 @@ def _choice_still_offered(decision, action, original):
 
 
 def read_confirmed_action(response_id):
-    from adaos.sdk import access, workflow
-    from adaos.services import conversation_store
     from adaos.services.agent_context import get_ctx
-    from adaos.services.builder.workflow import BuilderWorkflowError
-    from adaos.sdk.developer.compositions import ProjectOwnershipAmbiguous
     from adaos.services.policy.invocation import current_invocation
-    from adaos.services.workflow_execution import admitted_interaction_action, WorkflowExecutionError
 
     unavailable = {"status": "unavailable", "reason": "verified_builder_callback_required"}
     invocation = current_invocation() or {}
     if (not response_id or invocation.get("interaction_response_id") != response_id
             or getattr(get_ctx().skill_ctx.get(), "name", None) != BUILDER_OWNER.removeprefix("skill:")):
         return unavailable
+    with router_topic_context(response_id=response_id):
+        return _read_decision(response_id, invocation, unavailable)
+
+
+def _read_decision(response_id, invocation, unavailable):
+    from adaos.sdk import access, workflow
+    from adaos.services import conversation_store
+    from adaos.services.builder.workflow import BuilderWorkflowError
+    from adaos.sdk.developer.compositions import ProjectOwnershipAmbiguous
+    from adaos.services.workflow_execution import admitted_interaction_action, WorkflowExecutionError
+
     response = interactions.get_response(response_id)
     if not response:
         return unavailable
@@ -226,7 +233,8 @@ def invoke_confirmed_workflow(response_id):
             from . import dialogue_clarification
             return dialogue_clarification.execute(verified)
         kind, _, identity = verified["project_ref"].partition(":")
-        response = conversation_store.get_interaction_response(response_id)
+        with router_topic_context(response_id=response_id):
+            response = conversation_store.get_interaction_response(response_id)
         result = workflow.invoke_interaction_response(kind, identity, response, actor=verified["actor_ref"],
                                                       metadata={"webspace_id": verified["webspace_id"]})
         return result["decision_receipt"]
@@ -242,8 +250,9 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
 
     choice = read_confirmed_action(response_id)
     if choice.get("reason") == "choice_changed":
-        conversation_store.reject_interaction_dispatch_if_pending(response_id, reason_code="choice_changed",
-                                                                   now_iso=datetime.now(timezone.utc).isoformat())
+        with router_topic_context(response_id=response_id):
+            conversation_store.reject_interaction_dispatch_if_pending(response_id, reason_code="choice_changed",
+                                                                      now_iso=datetime.now(timezone.utc).isoformat())
         return read_confirmed_action(response_id)
     if choice["status"] != "ready":
         return choice
@@ -251,7 +260,8 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         return {"status": "unavailable", "reason": "another_confirmed_operation"}
     worker = "builder.dialogue:" + response_id
     try:
-        dispatch = conversation_store.claim_interaction_dispatch(response_id, lease_owner=worker)
+        with router_topic_context(response_id=response_id):
+            dispatch = conversation_store.claim_interaction_dispatch(response_id, lease_owner=worker)
     except ValueError:
         observed = read_confirmed_action(response_id)
         if observed["status"] != "ready":
@@ -289,13 +299,14 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         status, outcome = "outcome_unknown", {"reason_code": "inspect_builder_owner_receipt",
                                                "operation": choice["operation"], "target_ref": choice["target_ref"]}
     from adaos.services.conversation_action_semantics import ActionSemanticsError
-    try:
-        conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker,
-                                                          status=status, outcome=outcome)
-    except ActionSemanticsError:
-        # The owner may have changed state before returning an incomplete effect assertion.
-        conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker, status="outcome_unknown",
-            outcome={"reason_code": "inspect_builder_owner_receipt", "operation": choice["operation"],
-                     "target_ref": choice["target_ref"]})
-    durable = workflow.get_interaction_outcome(response_id, actor_id=choice["actor_ref"])
+    with router_topic_context(response_id=response_id):
+        try:
+            conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker,
+                                                              status=status, outcome=outcome)
+        except ActionSemanticsError:
+            # The owner may have changed state before returning an incomplete effect assertion.
+            conversation_store.complete_interaction_dispatch(dispatch["dispatch_id"], lease_owner=worker, status="outcome_unknown",
+                outcome={"reason_code": "inspect_builder_owner_receipt", "operation": choice["operation"],
+                         "target_ref": choice["target_ref"]})
+        durable = workflow.get_interaction_outcome(response_id, actor_id=choice["actor_ref"])
     return {**choice, "status": "handled" if durable["terminal"] else "in_progress", "outcome": durable}

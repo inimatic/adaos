@@ -104,7 +104,37 @@ def interpretation_provider_failure_text(rejection, *, locale="en", status=None)
     return explanation + suffix
 
 
+_TOPIC_REFUSALS = {
+    "source_message_unavailable": (
+        "Builder не нашёл сообщение в открытой теме. Откройте эту тему в чате Builder и отправьте вопрос ещё раз.",
+        "Builder could not find the message in this topic. Reopen this Builder conversation and send your question again."),
+    "verified_builder_message_required": (
+        "Откройте чат со Строителем и отправьте вопрос из нужной темы.",
+        "Open the Builder chat and send your question from the topic you want to use."),
+    "verified_user_required": (
+        "Войдите в AdaOS или привяжите личный чат мессенджера к своей учётной записи, затем повторите вопрос.",
+        "Sign in to AdaOS or link your personal messenger chat to your account, then send your question again."),
+    "development_access_required": (
+        "Для просмотра проекта нужны права на разработку. Запросите у владельца подсети доступ к Builder.",
+        "You need development access to view the project. Ask the subnet owner for access to Builder."),
+    "project_topic_unresolved": (
+        "Builder не нашёл проект для этой темы. Откройте нужный проект в Builder и продолжите в его чате.",
+        "Builder could not find the project for this topic. Open the project in Builder and continue in its chat."),
+}
+
+
+def topic_refusal_reason(result):
+    if isinstance(result, Mapping) and result.get("status") == "builder_turn_unavailable":
+        reason = result.get("reason")
+        if isinstance(reason, str) and reason in _TOPIC_REFUSALS:
+            return reason
+    return None
+
+
 def interpretation_refusal_text(result, *, locale="en"):
+    reason = topic_refusal_reason(result)
+    if reason:
+        return _TOPIC_REFUSALS[reason][0 if str(locale).lower().startswith("ru") else 1]
     # The rolling native async handler retains the full typed refusal under
     # llm_job and copies only its error/detail onto the submit wrapper. Unwrap
     # this one known envelope, never arbitrary nested prose or another error.

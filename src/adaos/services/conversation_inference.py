@@ -61,7 +61,8 @@ def observer(
     source, *, step=0, locale=None, dialogue_transport=None, context_read=False
 ):
     """Only the verified human turn and its admitted owner may attach a job."""
-    from adaos.services.agent_context import get_ctx
+    from adaos.services.agent_context import get_ctx, use_ctx
+    from adaos.services.builder.dialogue_ingress import router_topic_context
     from adaos.services.policy.caller import current_caller
     from adaos.services.policy.invocation import (
         current_invocation,
@@ -85,11 +86,6 @@ def observer(
         return None
     if getattr(get_ctx().skill_ctx.get(), "name", None) != BUILDER_SKILL:
         return None
-    human = store.owned_user_turn(
-        source, webspace_id=ws, channel_id=BUILDER_CHANNEL_ID, owner=BUILDER_OWNER
-    )
-    if not human:
-        return None
     from adaos.sdk.io.context import get_current_meta
     from adaos.services.notifications.endpoints import EndpointService
 
@@ -110,6 +106,12 @@ def observer(
         route.update(webspace_id=ws, io_type=transport)
     elif actor != person.ref():
         return None
+    with router_topic_context(source_id=source):
+        if not store.owned_user_turn(
+            source, webspace_id=ws, channel_id=BUILDER_CHANNEL_ID, owner=BUILDER_OWNER
+        ):
+            return None
+        ledger_ctx = get_ctx()
     language = (
         "ru"
         if str(locale or meta.get("language_code") or meta.get("locale"))
@@ -118,11 +120,11 @@ def observer(
         else "en"
     )
     recovery = None
-    observe_change = admission_observer(
-        lambda job, reason: record(
-            source, job, step, reason, language, person.ref(), route, recovery=recovery
-        )
-    )
+    def record_change(job, reason):
+        with use_ctx(ledger_ctx):
+            record(source, job, step, reason, language, person.ref(), route, recovery=recovery)
+
+    observe_change = admission_observer(record_change)
 
     def observe(job):
         nonlocal recovery
@@ -209,6 +211,7 @@ def reply_for(source, workspace, conversation, owner, *, thread=None):
 
 def release_observer(source, job_id):
     """Hand off an already accepted job after this verified foreground read timed out."""
+    from adaos.services.builder.dialogue_ingress import router_topic_context
     from adaos.services.policy.caller import current_caller
     from adaos.services.policy.invocation import (
         current_invocation,
@@ -221,8 +224,14 @@ def release_observer(source, job_id):
         not ws
         or not principal
         or dialog_source_message_id(ws) != source
-        or not store.ensure_schema()
     ):
+        return False
+    with router_topic_context(source_id=source):
+        return _release_job(source, job_id, principal.ref())
+
+
+def _release_job(source, job_id, principal):
+    if not store.ensure_schema():
         return False
     with store._sql().connect() as con:
         now = time.time()
@@ -236,7 +245,7 @@ def release_observer(source, job_id):
                 job_id,
                 os.getpid(),
                 process_birth(os.getpid()),
-                principal.ref(),
+                principal,
             ),
         )
         con.commit()

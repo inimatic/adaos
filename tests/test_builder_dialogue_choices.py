@@ -16,6 +16,81 @@ from adaos.services.policy.invocation import verified_invocation
 from test_builder_workflow import workflow_project
 
 
+def test_native_trial_uses_router_topic_and_keeps_model_and_callback_in_trial(tmp_path, monkeypatch, request):
+    from adaos.adapters.sdk.inproc_skill_context import _current_skill
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services import conversation_inference
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.conversation_links import builder_intake_thread
+    from adaos.services.policy.caller import verified_caller
+    from adaos.services.policy.invocation import dialog_source_message_id
+    from test_sdk_trial_authoring import _contexts
+
+    owner, trial = _contexts(tmp_path)
+    ws = "trial-" + uuid4().hex
+    address = {"conversation_id": "chat:" + ws, "webspace_id": ws, "owner": "skill:builder_skill"}
+    actor = SubjectRef("user", "author")
+    thread = builder_intake_thread(ws, actor.ref())
+    with use_ctx(owner):
+        conversation_store.upsert_conversation(**address)
+    skill_dir = tmp_path / "builder_skill"
+    skill_dir.mkdir()
+    (skill_dir / "skill.yaml").write_text("capabilities: [applications.develop, workspace.read]", encoding="utf-8")
+    token = _current_skill.set(None)
+    request.addfinalizer(lambda: _current_skill.reset(token))
+    trial.skill_ctx.set_loaded("builder_skill", skill_dir)
+    monkeypatch.setattr(dialogue_ingress.access, "require", lambda capability: True)
+    monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans",
+                        lambda capability: SimpleNamespace(publisher_applications=lambda: []))
+    with verified_caller(actor), verified_invocation(request_id="question", idempotency_key="question",
+                                                     webspace_id=ws, conversation_actor_id=actor.ref()):
+        source = dialog_source_message_id(ws)
+        with use_ctx(owner):
+            conversation_store.append_message(**address, thread_id=thread, channel_id="builder", role="user",
+                                              text="Create a draft", payload={"id": source})
+        with use_ctx(trial):
+            # A different database, with no copy of the human message.
+            assert conversation_store.owned_user_turn(source, webspace_id=ws, channel_id="builder",
+                                                     owner=address["owner"]) is None
+            with verified_caller(SubjectRef("user", "other")):
+                assert conversation.current_turn()["reason"] == "verified_user_required"
+                assert conversation_inference.observer(source) is None
+            turn = conversation.current_turn()
+            assert (turn["source_message_id"], turn["text"], turn["scope"]) == (source, "Create a draft", "projectless")
+
+            def provider(*args, **kwargs):
+                assert get_ctx() is trial
+                assert conversation_inference.observer("foreign-source") is None
+                observe = conversation_inference.observer(source, dialogue_transport="root", context_read=True)
+                observe({"job_id": "original", "status": "queued", "_client": {"base_url": "http://localhost:9000"}})
+                assert conversation_inference.release_observer(source, "original")
+                return '{"reply":"Ready","proposals":[]}', {}
+
+            monkeypatch.setattr(conversation, "_dialog_model", lambda project: ("configured", {}, "user"))
+            monkeypatch.setattr(conversation, "_root_dialogue", provider)
+            assert conversation.respond(turn["text"], frame=turn["frame"], request_id=source)["message"] == "Ready"
+            proposal = _proposal(turn, turn["frame"], "builder.project.create", "Create a draft", title="Draft")
+            envelope = conversation.prepare_reply(proposal)["response_envelope"]
+            interaction_id = envelope["interaction"]["interaction_id"]
+            assert not conversation_store.get_interaction(interaction_id)
+        with use_ctx(owner):
+            assert conversation_inference.reply_for(source, ws, address["conversation_id"], address["owner"], thread=thread)
+            response = interactions.submit_response(interaction_id, actor_id=actor.ref(), expected_generation=0,
+                action_token=envelope["actions"][0]["token"], idempotency_key="approve")["response"]
+    ran = []
+    def apply(choice):
+        ran.append(get_ctx())
+        assert get_ctx() is trial
+        return {"status": "succeeded", "receipt_ref": "project:test-draft"}
+
+    response_id = response["response_id"]
+    with use_ctx(trial), _callback(turn, response_id):
+        assert conversation.read_confirmed_action(response_id + "-foreign")["status"] == "unavailable"
+        for _ in range(2):
+            assert conversation.handle_confirmed_action(response_id, apply)["outcome"]["status"] == "succeeded"
+        assert ran == [trial] and get_ctx() is trial
+
+
 def _proposal(turn, frame, command, argument=None, target=None, *, title=None, requirements=None):
     row = next(r for r in frame["actions"] if r["command"] == command and (not target or target == r["target_ref"]))
     data = {"reply": "Готово", "proposals": [{"operation": command, "target_ref": row["target_ref"],

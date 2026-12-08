@@ -6066,9 +6066,10 @@ class RouterService:
             failure: Mapping[str, Any] | None = None,
         ) -> None:
             label = str(meta.get("active_agent_label") or _dialog_channel_label(channel_id)).strip() or "Dialog"
-            from adaos.services.builder.task_diagnostics import interpretation_refusal_text
-            language = meta.get('locale') or ('ru' if re.search('[а-яА-Я]', label) else 'en')
+            from adaos.services.builder.task_diagnostics import interpretation_refusal_text, topic_refusal_reason
+            language = meta.get('locale') or meta.get('language_code') or ('ru' if re.search('[а-яА-Я]', label) else 'en')
             refusal = interpretation_refusal_text(failure, locale=language) if channel_id == 'builder' else None
+            reason = topic_refusal_reason(failure) if channel_id == 'builder' else None
             response = {
                 "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
@@ -6079,7 +6080,8 @@ class RouterService:
                 "ts": time.time(),
                 "active_agent_id": str(meta.get("active_agent_id") or "").strip() or None,
                 "active_agent_label": label,
-                "_meta": {**dict(meta), "dialog_error_class": error_class},
+                "_meta": {**dict(meta), "dialog_error_class": error_class,
+                          **({"dialog_error_reason": reason} if reason else {})},
             }
             await _append_voice_chat_message(webspace_id, response, target_node_id)
             if str(meta.get("io_type") or "").strip().lower() in {"telegram", "max"}:

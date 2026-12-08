@@ -264,7 +264,8 @@ def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
             review = get_conversation_context(turn["application_id"], turn["locale"])
     actor = turn["actor_ref"].split(":", 2)
     transport = actor[1] if len(actor) == 3 and actor[0] == "transport" and actor[1] in {"telegram", "max"} else "web"
-    return dialogue_choices.present(turn, result, transport=transport, review_snapshot=review)
+    with dialogue_ingress.bind_messenger_user("builder_skill", "chat", meta), dialogue_ingress.router_topic_context(source_id=turn["source_message_id"]):
+        return dialogue_choices.present(turn, result, transport=transport, review_snapshot=review)
 
 
 def read_confirmed_action(response_id: str) -> dict[str, Any]:

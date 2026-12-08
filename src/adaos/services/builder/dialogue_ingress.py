@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 import hashlib
 import json
@@ -11,13 +11,39 @@ import re
 from adaos.sdk import access, development_tickets
 from adaos.sdk.developer import compositions
 from adaos.services import conversation_links, conversation_store
-from adaos.services.agent_context import get_ctx
+from adaos.services.agent_context import get_ctx, use_ctx
 from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
 from adaos.services.builder.surface import builder_action_label, normalize_builder_locale
 
 
 def _unavailable(reason: str, next_action: str) -> dict:
     return {"status": "unavailable", "reason": reason, "next_action": next_action}
+
+
+def router_topic_context(*, source_id=None, response_id=None):
+    """Address the Router's ledger for one verified Builder turn or callback.
+
+    Only Core reads, presentations and receipts run here. Inference and
+    application callbacks keep the invoking package's execution context.
+    """
+    ctx = get_ctx()
+    owner = getattr(ctx, "authority_context", None)
+    if owner is None:
+        return nullcontext()
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.policy.skill_capabilities import require_skill_capability
+
+    invocation = current_invocation() or {}
+    workspace = invocation.get("webspace_id")
+    skill = ctx.skill_ctx.get()
+    turn = source_id and dialog_source_message_id(workspace) == source_id
+    callback = response_id and invocation.get("interaction_response_id") == response_id
+    if (not workspace or not (turn or callback) or owner is ctx
+            or getattr(skill, "name", None) != conversation_links.BUILDER_SKILL
+            or owner.skill_ctx.get() is not skill):
+        raise CallerAccessDenied("verified_builder_topic_required")
+    require_skill_capability(ctx, "applications.develop")
+    return use_ctx(owner)
 
 
 def _words(text):
@@ -158,10 +184,11 @@ def recent_actions(source, conversation_id, thread_id):
         access.require("applications.develop")
     except PermissionError:
         return []
-    return conversation_store.read_topic_action_outcomes(
-        source, conversation_id=conversation_id, thread_id=thread_id, webspace_id=workspace,
-        channel_id=conversation_links.BUILDER_CHANNEL_ID, owner=conversation_links.BUILDER_OWNER,
-        actor_id=actor, user_ref="user:" + user["id"], focus_ref=invocation.get("conversation_focus_ref") or actor)
+    with router_topic_context(source_id=source):
+        return conversation_store.read_topic_action_outcomes(
+            source, conversation_id=conversation_id, thread_id=thread_id, webspace_id=workspace,
+            channel_id=conversation_links.BUILDER_CHANNEL_ID, owner=conversation_links.BUILDER_OWNER,
+            actor_id=actor, user_ref="user:" + user["id"], focus_ref=invocation.get("conversation_focus_ref") or actor)
 
 
 def route_thread(workspace, conversation_id, requested_thread, metadata):
@@ -228,8 +255,9 @@ def current_turn() -> dict:
         plans = development_tickets._publisher_plans("applications.develop")
     except PermissionError:
         return _unavailable("development_access_required", "request_development_access")
-    turn = conversation_store.owned_user_turn(source, webspace_id=workspace, channel_id=conversation_links.BUILDER_CHANNEL_ID,
-                                              owner=conversation_links.BUILDER_OWNER)
+    with router_topic_context(source_id=source):
+        turn = conversation_store.owned_user_turn(source, webspace_id=workspace, channel_id=conversation_links.BUILDER_CHANNEL_ID,
+                                                  owner=conversation_links.BUILDER_OWNER)
     if not turn:
         return _unavailable("source_message_unavailable", "reopen_original_topic")
     thread = turn["thread_id"]

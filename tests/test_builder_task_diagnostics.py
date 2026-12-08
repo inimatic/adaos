@@ -5,6 +5,18 @@ from adaos.services.builder.task_diagnostics import interpretation_refusal_text
 from adaos.services.builder.task_interpretation import TaskInterpretationRejected
 
 
+def test_missing_builder_turn_offers_a_localized_remedy_and_retains_only_a_known_reason():
+    from adaos.services.builder.task_diagnostics import topic_refusal_reason
+
+    failure = {"status": "builder_turn_unavailable", "reason": "source_message_unavailable",
+               "message": "private text from application", "next_action": "untrusted action"}
+    assert topic_refusal_reason(failure) == "source_message_unavailable"
+    assert "Откройте эту тему" in interpretation_refusal_text(failure, locale="ru-RU")
+    assert "Reopen this Builder conversation" in interpretation_refusal_text(failure, locale="en")
+    assert interpretation_refusal_text({**failure, "reason": ["invalid"]}) is None
+    assert topic_refusal_reason({**failure, "status": "another_failure"}) is None
+
+
 @pytest.mark.parametrize(
     "locale,expected", [("ru", "Прототип не изменён"), ("en", "Prototype is unchanged")]
 )
