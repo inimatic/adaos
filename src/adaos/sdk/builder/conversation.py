@@ -103,8 +103,10 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
         return unavailable("dialogue_rate_limit" if exc.status_code == 429 else "dialogue_provider_unavailable")
     except AccountError as exc:
         rejection = exc.provider_rejection or {}
-        if rejection.get("kind") == "quota":
+        if rejection.get("code") == "subscription_sharing_usage_limit_exceeded":
             return unavailable("dialogue_personal_limit")
+        if rejection.get("http_status") == 429:
+            return unavailable("dialogue_personal_unavailable")
         if rejection.get("code") == "subscription_sharing_usage_unavailable":
             return unavailable("dialogue_personal_unavailable")
         connection = str(exc) in {"ai_connection_changed", "ai_connection_not_enabled"}

@@ -344,6 +344,10 @@ def _identity_headers(ctx: Any | None = None, cfg: Any | None = None) -> Dict[st
     headers: Dict[str, str] = {}
     if subnet_id:
         headers["X-AdaOS-Subnet-Id"] = subnet_id
+        from adaos.services.ai.queue_visibility import viewer_tag
+        tag = viewer_tag(subnet_id)
+        if tag:
+            headers["X-AdaOS-Inference-Viewer"] = tag
     if node_id:
         headers["X-AdaOS-Node-Id"] = node_id
     return headers

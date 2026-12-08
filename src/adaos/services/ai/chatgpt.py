@@ -77,6 +77,11 @@ class KeyringVault:
                                connection_state='session_key_missing')
         return key.encode('ascii')
 
+    def queue_cipher(self):
+        # Separate the short-lived request envelopes from the OAuth credential.
+        key = hmac.digest(self._key(), b'AdaOS personal inference queue v1', 'sha256')
+        return Fernet(base64.urlsafe_b64encode(key))
+
     def read(self):
         try:
             if not self.path.exists():
@@ -261,6 +266,8 @@ class ChatGPTAccount:
                 if generation != self.generation:
                     return
                 self.probe = result
+                if result['status'] == 'completed':
+                    self.store.clear_provider_window(self.binding_ref())
             self.notify_connection_changed()
         threading.Thread(target=work, daemon=True, name='context-chat-account-check').start()
         return {'ok': True}
@@ -538,6 +545,12 @@ class ChatGPTAccount:
                     from .provider_rejection import response_rejection
                     rejection = response_rejection(response, web_search=web_search,
                         output_schema=(text or {}).get('format', {}).get('schema'))
+                    if response.status_code in (429, 503):
+                        from .provider_rejection import retry_at
+                        rejection['before_output'] = True
+                        deadline = retry_at(response.headers.get('Retry-After'))
+                        if deadline is not None:
+                            rejection['retry_at'] = deadline
                     self.store.set_setting('model_rejection:'+model,{**rejection,'observed_at':time.time(),
                         'registration':registration,'effort':reasoning_effort,'web_search':web_search,'reason':'provider_rejected_request'})
                     if response.status_code == 401:

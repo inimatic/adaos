@@ -13,6 +13,8 @@ import time
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
+import psutil
+from cryptography.fernet import Fernet, InvalidToken
 
 from adaos.ports.ai import AIProvider
 from .chatgpt import AccountError, ChatGPTAccount
@@ -24,8 +26,24 @@ _SERVICES = {}
 _LOCK = threading.Lock()
 
 
+class _Cancellation(threading.Event):
+    """Observe cancellation from another Hub worker without polling on each token."""
+    def __init__(self, store, job_id):
+        super().__init__()
+        self.store, self.job_id, self.next_check = store, job_id, 0.0
+
+    def is_set(self):
+        if not super().is_set() and time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + .25
+            with self.store.db() as db:
+                row = db.execute("SELECT cancel_requested FROM attempts WHERE id=?", (self.job_id,)).fetchone()
+            if row and row[0]:
+                self.set()
+        return super().is_set()
+
+
 class AIService:
-    def __init__(self, root: Path, owner_ref: str, *, provider: AIProvider | None = None, bus=None):
+    def __init__(self, root: Path, owner_ref: str, *, provider: AIProvider | None = None, bus=None, queue_cipher=None):
         self.owner_ref = owner_ref
         self.store = AIStore(root)
         from adaos.services.eventbus import emit
@@ -33,9 +51,28 @@ class AIService:
         self.provider = provider or ChatGPTAccount(self.store, on_connection_changed=notify)
         self.lock = threading.RLock()
         self.running = {}
-        # Do not replay an ambiguous provider request after Core restarts.
+        self.timer = None
+        self.worker_birth = int(psutil.Process().create_time() * 1000)
+        vault = getattr(self.provider, 'vault', None)
+        self._get_cipher = getattr(vault, 'queue_cipher', None)
+        if self._get_cipher is None:
+            # Injected provider adapters can supply a durable test/adapter key.
+            cipher = queue_cipher or Fernet(Fernet.generate_key())
+            self._get_cipher = lambda: cipher
         with self.store.db() as db:
-            db.execute("UPDATE attempts SET status='interrupted',error='core_restarted_no_automatic_retry' WHERE status IN ('queued','running')")
+            db.execute('BEGIN IMMEDIATE')
+            for row in db.execute("SELECT id,worker_pid,worker_birth FROM attempts WHERE status='running'"):
+                try:
+                    alive = row['worker_pid'] and int(psutil.Process(row['worker_pid']).create_time()*1000) == row['worker_birth']
+                except psutil.NoSuchProcess:
+                    alive = False
+                except psutil.AccessDenied:
+                    alive = True
+                if not alive:
+                    db.execute("UPDATE attempts SET status='interrupted',error='core_restarted_no_automatic_retry' WHERE id=?", (row['id'],))
+            db.execute("UPDATE attempts SET status='interrupted',error='ai_queued_input_unavailable' WHERE status='queued' AND id NOT IN (SELECT id FROM waiting_inputs)")
+            db.execute("DELETE FROM waiting_inputs WHERE id IN (SELECT id FROM attempts WHERE status NOT IN ('running','queued'))")
+        self._pump()
 
     def authorize(self, principal: str):
         if principal != self.owner_ref:
@@ -43,7 +80,12 @@ class AIService:
 
     def status(self, principal: str):
         self.authorize(principal)
-        return {**self.provider.status(), 'resource_ref': RESOURCE_REF,
+        status = self.provider.status()
+        with self.store.db() as db:
+            window = db.execute('SELECT reset FROM provider_windows WHERE binding=? AND (reset IS NULL OR reset>?)',
+                                (status.get('binding_ref'), time.time())).fetchone()
+        return {**status, 'provider_window': {'state':'exhausted','retry_at':window['reset']} if window else None,
+                'resource_ref': RESOURCE_REF,
                 'credential_owner': self.owner_ref, 'funding_source': 'personal_subscription',
                 'provider': 'openai.chatgpt', 'sharing': 'owner_only',
                 'legacy_migration_available': bool(getattr(self, 'legacy_root', None)
@@ -101,7 +143,7 @@ class AIService:
         tool_budget = {}
         if consumer == 'skill:builder_skill':
             from adaos.services.policy.invocation import current_invocation
-            invocation_id = current_invocation().get('request_id')
+            invocation_id = (current_invocation() or {}).get('request_id')
             if 'provider_call_limit' in request and not invocation_id:
                 raise ValueError('ai_builder_verified_invocation_required')
             if invocation_id:
@@ -116,7 +158,7 @@ class AIService:
                 raise ValueError('ai_toolset_cannot_mix_web_search')
             from .tool_loop import prepare_toolset
             from adaos.services.policy.invocation import current_invocation
-            invocation_id = current_invocation().get('request_id')
+            invocation_id = (current_invocation() or {}).get('request_id')
             if not invocation_id:
                 raise ValueError('ai_toolset_verified_invocation_required')
             toolset = prepare_toolset(request['toolset'], consumer)
@@ -128,6 +170,7 @@ class AIService:
                 'reserved_provider_calls': toolset.max_provider_calls,
                 'provider_call_limit': tool_budget.get('provider_call_limit', toolset.max_provider_calls)}
         with self.lock, self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT * FROM attempts WHERE principal=? AND consumer=? AND request_id=?',
                                   (principal, consumer, request_id)).fetchone()
             if previous:
@@ -136,8 +179,11 @@ class AIService:
                 return self._snapshot(previous)
             if request['expected_binding'] != self.provider.binding_ref():
                 raise AccountError('ai_connection_changed')
-            if len(self.running) >= 4:
-                raise ValueError('ai_concurrency_limit')
+            from adaos.services.runtime_lifecycle import is_draining
+            if is_draining():
+                raise ValueError('ai_draining')
+            if db.execute("SELECT count(*) FROM attempts WHERE status IN ('queued','running')").fetchone()[0] >= 32:
+                raise ValueError('ai_queue_capacity_exhausted')
             if db.execute('SELECT count(*) FROM attempts').fetchone()[0] >= 5000:
                 raise ValueError('ai_attempt_retention_capacity_exceeded')
             if tool_budget:
@@ -150,18 +196,90 @@ class AIService:
                 if reserved + tool_budget['reserved_provider_calls'] > limit:
                     raise ValueError('ai_toolset_turn_budget_exhausted' if toolset else 'ai_builder_turn_budget_exhausted')
             job_id = 'ai-' + uuid4().hex
-            event = threading.Event()
             db.execute('INSERT INTO attempts(id,principal,consumer,request_id,digest,binding,status,created,telemetry) VALUES (?,?,?,?,?,?,?,?,?)',
                        (job_id, principal, consumer, request_id, fingerprint, request['expected_binding'], 'queued', time.time(), json.dumps(tool_budget)))
-            db.commit()
-            self.running[job_id] = event
-            threading.Thread(target=self._work, args=(job_id, request, event, toolset, tool_budget), daemon=True,
-                             name='core-ai-inference').start()
+            db.execute('INSERT INTO waiting_inputs(id,envelope) VALUES (?,?)', (job_id, self._get_cipher().encrypt(encoded)))
+        self._pump()
         return self.job(principal, consumer, job_id)
+
+    def _pump(self):
+        from adaos.services.runtime_lifecycle import is_draining
+        if is_draining():
+            return
+        with self.lock, self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            now = time.time()
+            db.execute('DELETE FROM provider_windows WHERE reset IS NOT NULL AND reset<=?', (now,))
+            db.execute("""UPDATE attempts SET wait_reason=CASE WHEN binding IN (SELECT binding FROM provider_windows)
+                OR id IN (SELECT id FROM waiting_inputs WHERE eligible>?) THEN 'provider' ELSE 'processing' END WHERE status='queued'""", (now,))
+            active = db.execute("SELECT count(*) FROM attempts WHERE status='running'").fetchone()[0]
+            eligible = db.execute("""SELECT a.*,q.envelope FROM attempts a JOIN waiting_inputs q ON q.id=a.id
+                WHERE a.status='queued' AND a.principal=? AND q.eligible<=? AND
+                NOT EXISTS (SELECT 1 FROM provider_windows w WHERE w.binding=a.binding)
+                ORDER BY a.created,a.rowid LIMIT ?""", (self.owner_ref,now,max(0,4-active))).fetchall()
+            workers = []
+            for row in eligible:
+                try:
+                    raw = self._get_cipher().decrypt(row['envelope'])
+                    if hashlib.sha256(raw).hexdigest() != row['digest']:
+                        raise InvalidToken
+                    request = json.loads(raw)
+                    if request['expected_binding'] != self.provider.binding_ref():
+                        raise AccountError('ai_connection_changed')
+                    from .tool_loop import prepare_toolset
+                    tools = prepare_toolset(request['toolset'], row['consumer']) if 'toolset' in request else None
+                except (InvalidToken, ValueError, KeyError):
+                    db.execute("UPDATE attempts SET status='interrupted',error='ai_queued_input_or_binding_changed',wait_reason=NULL WHERE id=?", (row['id'],))
+                    db.execute('DELETE FROM waiting_inputs WHERE id=?',(row['id'],))
+                    continue
+                event = _Cancellation(self.store, row['id'])
+                db.execute("UPDATE attempts SET status='running',worker_pid=?,worker_birth=?,wait_reason=NULL WHERE id=?",
+                           (os.getpid(), self.worker_birth, row['id']))
+                workers.append((row['id'],request,event,tools,json.loads(row['telemetry'])))
+            pending = db.execute("SELECT 1 FROM attempts WHERE status='queued' LIMIT 1").fetchone()
+            db.commit()
+            for args in workers:
+                self.running[args[0]] = args[2]
+                threading.Thread(target=self._admitted_work, args=args, daemon=True, name='core-ai-inference').start()
+            if pending and self.timer is None:
+                def wake():
+                    with self.lock:
+                        self.timer = None
+                    self._pump()
+                self.timer = threading.Timer(2, wake)
+                self.timer.daemon = True
+                self.timer.start()
+            elif not pending and self.timer is not None:
+                self.timer.cancel()
+                self.timer = None
+
+    def _admitted_work(self, job_id, request, event, toolset, tool_budget):
+        from adaos.services.runtime_lifecycle import admit_runtime_work
+        retry_at = None
+        admitted = False
+        try:
+            with admit_runtime_work('ai.personal_inference', job_id) as admitted:
+                if admitted:
+                    retry_at = self._work(job_id, request, event, toolset, tool_budget)
+        finally:
+            # Release the drain lease before another worker can admit this ID.
+            with self.lock, self.store.db() as db:
+                if not admitted or retry_at is not None:
+                    eligible = retry_at if retry_at is not None else time.time() + 2
+                    db.execute('UPDATE waiting_inputs SET eligible=?,retries=retries+? WHERE id=?',
+                               (eligible, int(retry_at is not None), job_id))
+                    db.execute("""UPDATE attempts SET status=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'queued' END,
+                        wait_reason=?,worker_pid=NULL,worker_birth=NULL WHERE id=? AND status='running'""",
+                               ('provider' if retry_at is not None else 'processing', job_id))
+                db.execute("""DELETE FROM waiting_inputs WHERE id=? AND id IN
+                    (SELECT id FROM attempts WHERE status NOT IN ('running','queued'))""", (job_id,))
+                self.running.pop(job_id, None)
+            self._pump()
 
     @staticmethod
     def _snapshot(row):
-        return {'job_id': row['id'], 'status': row['status'], 'output_text': row['output'],
+        return {'job_id': row['id'], 'status': row['status'], 'wait_reason':row['wait_reason'] if row['status']=='queued' else None,
+                'output_text': row['output'],
                 'citations': json.loads(row['citations']), 'usage': json.loads(row['usage']),
                 'error': row['error'], 'input_digest': row['digest'], 'binding_ref': row['binding'],
                 'resource_ref': RESOURCE_REF, 'funding_source': 'personal_subscription',
@@ -189,7 +307,12 @@ class AIService:
 
     def cancel(self, principal, consumer, job_id):
         self.job(principal, consumer, job_id)
-        with self.lock:
+        with self.lock, self.store.db() as db:
+            updated=db.execute("UPDATE attempts SET status='cancelled',wait_reason=NULL WHERE id=? AND status='queued'",(job_id,))
+            if updated.rowcount:
+                db.execute('DELETE FROM waiting_inputs WHERE id=?',(job_id,))
+            else:
+                db.execute("UPDATE attempts SET cancel_requested=1 WHERE id=? AND status='running'",(job_id,))
             event = self.running.get(job_id)
             if event:
                 event.set()
@@ -200,6 +323,11 @@ class AIService:
         with self.lock:
             for event in self.running.values():
                 event.set()
+            with self.store.db() as db:
+                db.execute("DELETE FROM waiting_inputs WHERE id IN (SELECT id FROM attempts WHERE status='queued')")
+                db.execute("UPDATE attempts SET status='cancelled',wait_reason=NULL WHERE status='queued'")
+                db.execute("UPDATE attempts SET cancel_requested=1 WHERE status='running'")
+                db.execute("DELETE FROM provider_windows")
             return self.provider.disconnect()
 
     def _update(self, job_id, **fields):
@@ -212,7 +340,6 @@ class AIService:
             if event.is_set():
                 self._update(job_id, status='cancelled')
                 return
-            self._update(job_id, status='running')
             if toolset is not None:
                 from .tool_loop import run_tool_loop
                 output = run_tool_loop(self.provider, request, event, toolset,
@@ -242,28 +369,35 @@ class AIService:
             rejection = safe_rejection(getattr(exc, 'provider_rejection', None))
             if rejection:
                 with self.store.db() as db:
-                    row = db.execute('SELECT telemetry FROM attempts WHERE id=?', (job_id,)).fetchone()
+                    row = db.execute('SELECT telemetry,output FROM attempts WHERE id=?', (job_id,)).fetchone()
                     telemetry = json.loads(row['telemetry']) if row else {}
                     telemetry['provider_rejection'] = rejection
                     db.execute('UPDATE attempts SET telemetry=? WHERE id=?', (json.dumps(telemetry), job_id))
+                    if not event.is_set() and rejection.get('code') == 'subscription_sharing_usage_limit_exceeded':
+                        db.execute('INSERT OR REPLACE INTO provider_windows(binding,reset) VALUES (?,?)',
+                                   (request['expected_binding'], rejection.get('retry_at')))
+                    elif (not event.is_set() and rejection.get('before_output') and rejection['http_status'] in (429,503)
+                          and not row['output'] and telemetry.get('provider_calls',1)<=1 and not telemetry.get('tool_calls')):
+                        retries = db.execute('SELECT retries FROM waiting_inputs WHERE id=?',(job_id,)).fetchone()
+                        if retries and retries[0] < 2:
+                            return rejection.get('retry_at') or time.time() + 2 ** (retries[0] + 1)
             self._update(job_id, status='cancelled' if event.is_set() else 'failed', error=error)
-        finally:
-            with self.lock:
-                self.running.pop(job_id, None)
 
 
-def ai_service(ctx):
+def ai_service(ctx, *, existing_only=False):
     from adaos.services.personalization_runtime import current_user_id
     authority = getattr(ctx, 'authority_context', None) or ctx
     state = Path(getattr(authority, 'authority_state_dir', None) or authority.paths.state_dir()).resolve()
     owner_ref = 'user:' + current_user_id(authority)
     key = (str(state), owner_ref)
+    root = state / 'ai' / hashlib.sha256(owner_ref.encode()).hexdigest()
     with _LOCK:
         if key not in _SERVICES:
+            if existing_only and not (root / 'ai.sqlite3').is_file():
+                return None
             from .contracts import install_contracts
             install_contracts(state)
-            _SERVICES[key] = AIService(state / 'ai' / hashlib.sha256(owner_ref.encode()).hexdigest(),
-                                       owner_ref, bus=getattr(authority, 'bus', None))
+            _SERVICES[key] = AIService(root, owner_ref, bus=getattr(authority, 'bus', None))
         return _SERVICES[key]
 
 

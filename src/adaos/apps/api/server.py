@@ -2393,6 +2393,21 @@ async def _runtime_context(app: FastAPI):
 
     _schedule_startup_tail(_dispatch_work_plans(), name="runtime-builder-work-plans")
 
+    async def _recover_personal_inference() -> None:
+        from adaos.services.ai.service import ai_service
+        await _wait_for_runtime_boot_task()
+        ctx = get_ctx()
+        if ctx.config.role != "hub":
+            return
+        # A standby must leave the active slot's durable queue with its owner.
+        while not is_draining():
+            if runtime_shared_state_write_authorized():
+                await asyncio.to_thread(ai_service, ctx, existing_only=True)
+                return
+            await asyncio.sleep(5)
+
+    _schedule_startup_tail(_recover_personal_inference(), name="runtime-personal-inference-recovery")
+
     async def _recover_builder_reviews() -> None:
         from adaos.services.component_updates import ComponentUpdateService
         await _wait_for_runtime_boot_task()

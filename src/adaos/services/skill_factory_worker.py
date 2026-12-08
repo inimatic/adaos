@@ -622,6 +622,7 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.resources.operate",
     "adaos.sdk.resources.query",
     "adaos.sdk.subscriptions.get_codex_usage_snapshot",
+    "adaos.sdk.subscriptions.get_inference_queue_snapshot",
     "adaos.sdk.system.get_operational_snapshot",
     "adaos.sdk.system.get_runtime_controls",
     "adaos.sdk.system.request_core_update",
@@ -1294,6 +1295,11 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                     "derive a bounded percent only when limit_tokens is positive; otherwise "
                     "render unavailable. Label it AI usage; preserve stale data and updated_at."
                 ),
+            },
+            "inference_queue": {
+                "methods": ["adaos.sdk.subscriptions.get_inference_queue_snapshot"],
+                "input": "No arguments. Core resolves the authenticated viewer.",
+                "binding": "Use a private on-demand response for the current viewer. The owner may also see subscription totals. Missing counters are unknown. Never project these values into a shared Webspace, message or model context.",
             },
             "published_agents": {
                 "methods": ["adaos.sdk.conversation.list_published_agents"],
