@@ -5902,6 +5902,16 @@ async def node_skill_event_publish(payload: SkillEventPublishRequest) -> dict[st
     if isinstance(payload.meta, dict):
         for key, value in payload.meta.items():
             meta.setdefault(key, value)
+    event_meta = meta.get("event")
+    if "invocation_ref" in meta or (
+        isinstance(event_meta, dict) and "invocation_ref" in event_meta
+    ):
+        # A node API token authorizes event publication, not a Core-admitted
+        # invocation identity. Only the local admitted context may project one.
+        raise HTTPException(
+            status_code=403,
+            detail="node_event_invocation_ref_untrusted",
+        )
     meta.setdefault("webspace_id", target_webspace_id)
     target_node_id = str(
         event_payload.get("target_node_id")

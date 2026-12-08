@@ -1131,6 +1131,52 @@ def test_node_skill_event_publish_endpoint_publishes_generic_event(monkeypatch) 
     assert payload["_meta"]["trace_id"] == "trace-1"
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}},
+        {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}},
+    ],
+)
+@pytest.mark.parametrize("metadata_source", ["payload", "request"])
+def test_node_skill_event_publish_rejects_unverified_invocation_reference(
+    monkeypatch, metadata, metadata_source
+) -> None:
+    published: list[object] = []
+
+    class _FakeBus:
+        def publish(self, event) -> None:
+            published.append(event)
+
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(
+        node_api_module,
+        "get_ctx",
+        lambda: SimpleNamespace(bus=_FakeBus()),
+    )
+    event_payload = {"city": "Berlin"}
+    request = {
+        "event_type": "custom.location.requested",
+        "payload": event_payload,
+        "webspace_id": "default",
+    }
+    if metadata_source == "payload":
+        event_payload["_meta"] = metadata
+    else:
+        request["_meta"] = metadata
+
+    with pytest.raises(node_api_module.HTTPException) as rejected:
+        asyncio.run(
+            node_api_module.node_skill_event_publish(
+                node_api_module.SkillEventPublishRequest(**request)
+            )
+        )
+
+    assert rejected.value.status_code == 403
+    assert rejected.value.detail == "node_event_invocation_ref_untrusted"
+    assert published == []
+
+
 def test_node_infrastate_action_marketplace_install_returns_fast_operation_ack(monkeypatch) -> None:
     published: list[object] = []
     wait_calls: list[float] = []
