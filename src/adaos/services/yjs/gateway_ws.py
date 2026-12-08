@@ -73,7 +73,7 @@ from adaos.services.yjs.update_origin import consume_backend_room_update, mark_b
 from adaos.services.yjs.webspace import default_webspace_id
 from adaos.services.scheduler import get_scheduler
 from adaos.services.webio_snapshot_demand import request_snapshot_event, snapshot_demand_snapshot
-from adaos.domain import Event as DomainEvent
+from adaos.domain import Event as DomainEvent, has_invocation_ref_claim
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
 from adaos.services.runtime_executor import (
@@ -11031,6 +11031,16 @@ async def _process_events_command_impl(
         return None
     except CallerAccessDenied as exc:
         await _ack(False, error=str(exc))
+        return None
+
+    nested_event_payload = payload.get("payload")
+    nested_event_meta = (
+        nested_event_payload.get("_meta")
+        if kind == "skill.event.publish" and isinstance(nested_event_payload, Mapping)
+        else None
+    )
+    if has_invocation_ref_claim(payload.get("_meta")) or has_invocation_ref_claim(nested_event_meta):
+        await _ack(False, error="invocation_ref_is_core_owned")
         return None
 
     # The browser sends explicit WebIO control commands over the events

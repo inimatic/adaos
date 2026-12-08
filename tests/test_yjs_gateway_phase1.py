@@ -4474,6 +4474,56 @@ def test_process_events_command_publishes_generic_skill_event(monkeypatch) -> No
     assert responses[-1]["data"] == {"event_type": "custom.location.requested"}
 
 
+@pytest.mark.parametrize(
+    ("metadata_source", "metadata"),
+    [
+        ("command", {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}),
+        ("command", {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}}),
+        ("event", {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}),
+        ("event", {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}}),
+    ],
+)
+def test_process_events_command_rejects_unverified_invocation_reference(
+    monkeypatch, metadata_source, metadata
+) -> None:
+    published: list[object] = []
+    responses: list[dict[str, object]] = []
+
+    class _Bus:
+        def publish(self, event: object) -> None:
+            published.append(event)
+
+    monkeypatch.setattr(gateway_module, "get_agent_ctx", lambda: SimpleNamespace(bus=_Bus()))
+
+    async def _send_response(msg: dict[str, object]) -> None:
+        responses.append(msg)
+
+    payload: dict[str, object] = {
+        "event_type": "custom.location.requested",
+        "payload": {"city": "Berlin"},
+        "webspace_id": "desktop",
+    }
+    if metadata_source == "command":
+        payload["_meta"] = metadata
+    else:
+        payload["payload"] = {"city": "Berlin", "_meta": metadata}
+
+    asyncio.run(
+        gateway_module.process_events_command(
+            kind="skill.event.publish",
+            cmd_id="cmd-skill-event-untrusted-ref",
+            payload=payload,
+            device_id="dev-1",
+            webspace_id="desktop",
+            send_response=_send_response,
+        )
+    )
+
+    assert published == []
+    assert responses[-1]["ok"] is False
+    assert responses[-1]["error"] == "invocation_ref_is_core_owned"
+
+
 def test_process_events_command_routes_subscribed_skill_update_through_coordinator(monkeypatch) -> None:
     from adaos.services import agent_context as agent_context_module
     from adaos.services import artifact_subscription_update as update_service_module
