@@ -67,6 +67,7 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
     "adaos.sdk.developer.documents",
     "adaos.sdk.research",
     "adaos.sdk.resources",
+    "adaos.sdk.root.management",
     "adaos.sdk.site_studio",
     "adaos.sdk.status",
     "adaos.sdk.subscriptions",
@@ -75,6 +76,7 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
     "adaos.sdk.workflow",
 )
 _PUBLIC_FACADE_SUMMARIES: dict[str, str] = {
+    "adaos.sdk.root.management": "Configure the Global Root LLM scheduler using an authenticated Root operator client.",
     "adaos.sdk.builder.conversation": "Answer a free Builder turn using the selected model, scoped project evidence and the current conversation. Proposed actions require the owner's admission.",
     "adaos.sdk.builder.preview": "Select an owned project and resolve its Preview destination, including the exact revision associated with an Alpha review.",
     "adaos.sdk.developer.prompt_context": "Read project development preferences, select a conversation model or restore the desktop default.",

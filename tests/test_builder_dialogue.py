@@ -289,6 +289,25 @@ def test_personal_model_follows_a_reference_then_answers_open_question(monkeypat
                                                {"name": "read_builder_evidence", "project_ref": "project:q"}]
 
 
+@pytest.mark.parametrize("code,payload,expected", [
+    ("llm_queue_capacity_exhausted", {}, "dialogue_capacity_busy"),
+    ("llm_proxy_failed", {"detail": "llm_execution_capacity_exhausted"}, "dialogue_capacity_busy"),
+    ("rate_limit_exceeded", {"upstream": {"json": {"error": "llm_proxy_failed", "detail": "llm_execution_capacity_exhausted"}}}, "dialogue_capacity_busy"),
+    ("rate_limit_exceeded", {"upstream": {"json": {"error": {"code": "rate_limit_exceeded"}}}}, "dialogue_rate_limit"),
+])
+def test_root_queue_and_real_provider_rate_limit_have_distinct_messages(monkeypatch, code, payload, expected):
+    from adaos.services.root.client import RootHttpError
+
+    def rejected(*args, **kwargs):
+        raise RootHttpError("counterexample", status_code=429, error_code=code, payload=payload)
+
+    monkeypatch.setattr(conversation, "_dialog_model", lambda _: ("chosen", {}, "user"))
+    monkeypatch.setattr(conversation, "_root_dialogue", rejected)
+    result = conversation.respond("Продолжим?", request_id="msg", frame=FRAME, locale="ru")
+    assert result["reason"] == expected
+    assert result["effects"] == []
+
+
 @pytest.mark.parametrize("route,status,reason", [("root", 429, "dialogue_rate_limit"), ("root", 403, "dialogue_api_access"),
                                                 ("root", "capacity", "dialogue_capacity_busy"),
                                                 ("personal", None, "dialogue_reconnect"),

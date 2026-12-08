@@ -98,7 +98,7 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     except RootHttpError as exc:
         if exc.status_code in {401, 403}:
             return unavailable("dialogue_api_access")
-        if (exc.error_code or str(exc)) == "llm_execution_capacity_exhausted":
+        if _root_capacity_refusal(exc):
             return unavailable("dialogue_capacity_busy")
         return unavailable("dialogue_rate_limit" if exc.status_code == 429 else "dialogue_provider_unavailable")
     except AccountError as exc:
@@ -115,6 +115,25 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
         return unavailable("dialogue_invalid_response")
     return {**result, "source_message_id": request_id, "transport": transport, "model": model,
             "selection_source": source, "context_read": receipt}
+
+
+def _root_capacity_refusal(error) -> bool:
+    if error.status_code not in {429, 503}:
+        return False
+    codes = {"llm_execution_capacity_exhausted", "llm_queue_capacity_exhausted",
+             "llm_http_capacity_exhausted", "llm_relay_capacity_exhausted", "redis_capacity_exhausted"}
+    if (error.error_code or str(error)) in codes:
+        return True
+    # Older zone relays wrap the Global Root response in upstream.json.
+    payload = error.payload
+    for _ in range(3):
+        if not isinstance(payload, Mapping):
+            break
+        if any(isinstance(value, str) and value in codes for value in (payload.get("error"), payload.get("detail"))):
+            return True
+        upstream = payload.get("upstream")
+        payload = upstream.get("json") if isinstance(upstream, Mapping) else None
+    return False
 
 
 @_with_dialogue_reader
