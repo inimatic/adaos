@@ -3,9 +3,37 @@ from __future__ import annotations
 import asyncio
 import logging
 
+import pytest
+
 from adaos.sdk.data import bus
 from adaos.services.agent_context import get_ctx
 from adaos.services.logging import attach_event_logger
+
+
+@pytest.mark.parametrize(
+    ("payload", "metadata"),
+    [
+        ({"value": 1}, {"invocation_ref": None}),
+        ({"value": 1}, {"event": {"invocation_ref": None}}),
+        ({"_meta": {"invocation_ref": None}}, {}),
+        ({"_meta": {"event": {"invocation_ref": None}}}, {}),
+    ],
+)
+def test_bus_emit_rejects_producer_supplied_invocation_ref(
+    monkeypatch, payload, metadata
+) -> None:
+    published: list[object] = []
+
+    class _FakeBus:
+        def publish(self, event) -> None:
+            published.append(event)
+
+    monkeypatch.setattr(bus, "_bus", _FakeBus)
+
+    with pytest.raises(ValueError, match="invocation_ref_is_core_owned"):
+        asyncio.run(bus.emit("custom.event", payload, **metadata))
+
+    assert published == []
 
 
 async def _run_bus_flow(seen: dict) -> None:
