@@ -73,6 +73,8 @@ Browser verification reports the viewports actually checked and whether their ta
 If the runtime refused a connection, explain which check remains open. Attribute a source defect
 or ask for a new build only when the verifier has evidence for it.
 Reviewing a Trial, accepting it locally and distributing a release are different decisions.
+For Trial questions read reviews. Report the version and desktop of the addressed Trial.
+An independent project review can be pending while the current development task continues.
 Show the requested artifact through its offered preview or current review. Use recorded review
 links only. Read process.prototype_review before offering approval. no_revision means the
 first prototype must still be produced. scaffold_only means the retained page is the initial

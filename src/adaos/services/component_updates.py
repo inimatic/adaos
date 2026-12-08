@@ -328,6 +328,32 @@ class ComponentUpdateService:
         notice = state["notices"].get(review_notice_id(source))
         return current_review(self.root.parent, notice, source) if notice else None
 
+    def conversation_reviews(self, application_id: str, *, reviewer_ref: str,
+                             candidate_id: str | None, change_set_id: str | None) -> list[dict]:
+        """Find current owner-addressed Project Trials and the active change's own Trial."""
+        from adaos.services.builder.trial_reviews import current_review
+
+        state = self._read()
+        sources = state.get("review_sources") or {}
+        reviews = []
+        for notice in state["notices"].values():
+            if (notice.get("review_state") != "pending" or notice.get("status") != "active"
+                    or (notice.get("runtime_selection") or {}).get("application_id") != application_id):
+                continue
+            cid = (notice.get("candidate") or {}).get("id")
+            source = sources.get(cid)
+            if not source or notice["notice_id"] != review_notice_id(source):
+                continue
+            if source.get("source_operation_id"):
+                if source.get("reviewer_ref") != reviewer_ref:
+                    continue
+            elif not change_set_id or cid != candidate_id or source.get("change_set_id") != change_set_id:
+                continue
+            review = current_review(self.root.parent, notice, source)
+            if review:
+                reviews.append(review)
+        return reviews
+
     def trial_review_page(self, notice_id: str, *, actor: str, subnet_id: str, include_outcome: bool = False) -> dict | None:
         """Read the addressed owner's review and the same notice from one retained snapshot."""
         from adaos.services.builder.trial_reviews import current_review, review_outcome
@@ -337,7 +363,8 @@ class ComponentUpdateService:
         if not notice:
             return None
         source = (state.get("review_sources") or {}).get((notice.get("candidate") or {}).get("id"))
-        if not source or source["target"].get("subnet_id") != subnet_id:
+        if (not source or source["target"].get("subnet_id") != subnet_id
+                or source.get("source_operation_id") and source.get("reviewer_ref") != actor):
             return None
         target = source["target"]
         if notice_id != review_notice_id(source):

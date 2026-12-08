@@ -85,29 +85,40 @@ def _recorded_run(session, task_id, *, runs_root=None):
     return run
 
 
-def _trial_reviews(app, project_ref, session, candidate_id):
+def _trial_reviews(plans, app, project_ref, candidate_id, change_set_id):
     from adaos.sdk import access
     from adaos.sdk.data import pending_actions
+    from adaos.services.builder.dialogue_ingress import router_topic_context
     from adaos.services.builder.trial_review_actions import OWNER, review_url
     from adaos.services.component_updates import ComponentUpdateService
     from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
 
-    if not candidate_id or not access.caller():
+    caller = access.caller()
+    if not caller or caller.get("kind") != "user" or not caller.get("id"):
         return []
-    service = ComponentUpdateService()
-    review = service.trial_review_for_candidate(candidate_id)
-    if (not review or review["application_id"] != app.application_id
-            or review["change_set_id"] != session["change_set_id"]):
+    service = ComponentUpdateService(plans.state_dir)
+    reviews = service.conversation_reviews(app.application_id, reviewer_ref="user:" + caller["id"],
+                                         candidate_id=candidate_id, change_set_id=change_set_id)
+    if not reviews:
         return []
+    source_id = dialog_source_message_id((current_invocation() or {}).get("webspace_id"))
+    rows = []
     try:
-        page = pending_actions.list_pending_interactions(conversation_id="builder-review:" + review["notice_id"],
-                                                        owners=[OWNER], limit=16)
+        with router_topic_context(source_id=source_id):
+            for review in reviews:
+                page = pending_actions.list_pending_interactions(conversation_id="builder-review:" + review["notice_id"],
+                                                                owners=[OWNER], limit=16)
+                for item in page["items"]:
+                    if item.get("status") == "awaiting_input":
+                        prompt = f"{review['title']} {review['version']}\n{item['prompt']}"
+                        rows.append({"review_id": item["interaction_id"], "generation": item["generation"],
+                                     "status": "awaiting_input", "prompt": prompt[:768], "project_ref": project_ref,
+                                     "version": review["version"], "webspace_id": review["target"]["webspace_id"],
+                                     "url": review_url(review)})
     except CallerAccessDenied:
         return []
-    return [{"review_id": item["interaction_id"], "generation": item["generation"], "status": "awaiting_input",
-             "prompt": item["prompt"][:768], "project_ref": project_ref,
-             **({"url": review_url(review)} if review.get("target") else {})}
-            for item in page["items"] if item.get("status") == "awaiting_input"]
+    return rows
 
 
 def observe(plans, app, frame, kind, identity, *, reference_projects=()):
@@ -129,7 +140,7 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     focus = frame.get("context") or {}
     automation = BuilderAutomationService.from_context() if focus.get("change_ref") else None
     session = automation.get_session(kind, identity) if automation else None
-    run, reviews = {}, []
+    run, candidate_id = {}, None
     change_id = (session or {}).get("canonical_change_id") or (session or {}).get("change_set_id")
     if (change_id and focus["change_ref"] == "change:" + change_id
             and focus.get("project_ref") == project_ref and (task_id := session.get("current_task_id"))):
@@ -150,7 +161,7 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
         if ready.get("task_id") == task_id:
             trial = (ready.get("aprobation") or {}).get("trial") or {}
             if trial.get("status") == "trial" and not trial.get("decision"):
-                reviews = _trial_reviews(app, project_ref, session, trial.get("candidate_id"))
+                candidate_id = trial.get("candidate_id")
             for ticket_id in (ready.get("core_ticket_ids") or [])[:4]:
                 ticket = plans.tickets.get_ticket(ticket_id)
                 if ticket and ticket.get("owner_area") == "core" and ticket.get("summary"):
@@ -161,6 +172,8 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
                         run["last_result"] = f"{run['last_result']} · {fact}"[:768]
         if (frame.get("status") or {}).get("workflow_state") == "automation_waiting":
             frame = {**frame, "status": {**frame["status"], "reason": run.get("last_result")}}
+    reviews = (_trial_reviews(plans, app, project_ref, candidate_id, (session or {}).get("change_set_id"))
+               if focus.get("project_ref") == project_ref else [])
     run["planning"] = plans.conversation_tracks(app.application_id)
     tools = TurnTools(turn_view(frame, projects=projects, run=run, reviews=reviews))
     return {"application_id": app.application_id, "project_id": app.legacy_project_id,

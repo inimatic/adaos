@@ -32,6 +32,8 @@ different operation does not turn the first one into a plan. The owner will
 report execution separately. Use the conditional or future tense for proposals.
 Keep target_ref as the observed project reference. Run, change and review
 identifiers belong to the process or decision within that project.
+For a question about a Trial or what the owner must review, read reviews. A review names
+the version and desktop of its own Trial, which can run alongside the current development task.
 For a short reply inspect reviews. If there is exactly one matching awaiting_input review,
 use a review act to show that specific decision. With multiple current reviews and no bound
 reply, ask which decision the user means. A superseded or absent review needs clarification.
@@ -157,7 +159,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
             "actions": _rows([row for row in frame.get("actions", []) if chat_action_available(
                                 row.get("command"), status.get("prototype_review"), status.get("phase"))], ("command", "label", "risk", "workflow_command",
                               "expected_generation", "workflow_generation", "target_ref"), 64),
-            "reviews": _rows(reviews, ("review_id", "project_ref", "generation", "status", "prompt"), 16)}
+            "reviews": _rows(reviews, ("review_id", "project_ref", "generation", "status", "prompt", "version", "webspace_id"), 16)}
 
 
 class TurnTools:

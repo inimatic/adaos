@@ -75,6 +75,7 @@ def test_frozen_trial_owner_notification_survives_restart_and_binds_decision_to_
     assert set(review["rework_targets"]) == {"project:music", "skill:scanner"}
     assert navigation.parse_url(trial_review_actions.review_url(review))["trial_review_id"] == nid
     assert restored.trial_review_page(nid, actor=actor, subnet_id="other") is None
+    assert restored.trial_review_page(nid, actor="user:another", subnet_id=trial.subnet) is None
     # A changed activation on the same host cannot inherit this decision.
     trial.activation["target"] = {**trial.activation["target"], "webspace_id": "another"}
     assert restored.trial_review(nid) is None
@@ -107,6 +108,7 @@ def test_frozen_trial_owner_notification_survives_restart_and_binds_decision_to_
     assert not restored.reconcile_trial_reviews(ctx, recover=True)
     page = restored.trial_review_page(nid, actor=actor, subnet_id=trial.subnet, include_outcome=True)
     assert page["review"] is None and page["outcome"]["state"] == expected
+    assert restored.trial_review_page(nid, actor="user:another", subnet_id=trial.subnet, include_outcome=True) is None
     assert not page["notice"]["transition"]["requires_user_decision"]
     identity = "trial-review." + hashlib.sha256(f"{actor}|{nid}".encode()).hexdigest()[:36]
     assert conversation_store.get_interaction(identity)["metadata"]["domain_verdict"] == verdict
@@ -127,3 +129,47 @@ def test_unqualified_operation_cannot_create_review(trial, path, value):
         part = part[key]
     part[path[-1]] = value
     assert completed_checkpoint(operation) == {}
+
+
+def test_project_chat_observes_the_addressed_checkpoint_trial_without_a_current_change(trial, monkeypatch):
+    from adaos.sdk import access
+    from adaos.sdk.data import pending_actions
+    from adaos.services.builder.dialogue_observation import observe
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    ctx = get_ctx()
+    actor = owner_ref(ctx)
+    trial.service.reconcile_trial_reviews(ctx, recover=True)
+    caller = {"kind": "user", "id": actor.removeprefix("user:")}
+    monkeypatch.setattr(access, "caller", lambda: caller)
+    interaction = "trial-review." + hashlib.sha256(f"{actor}|{trial.notice}".encode()).hexdigest()[:36]
+    def visible(**kwargs):
+        assert kwargs["owners"] == [trial_review_actions.OWNER]
+        assert kwargs["conversation_id"] == "builder-review:" + trial.notice
+        return {"items": [{"interaction_id": interaction, "generation": 2, "status": "awaiting_input", "prompt": "Review the Trial."}]}
+    monkeypatch.setattr(pending_actions, "list_pending_interactions", visible)
+    app = SimpleNamespace(application_id="music", legacy_project_id="music", display={"title": "Music"}, revision=1)
+    frame = {"generation": 3, "context": {"project_ref": "scenario:player"}, "status": {"phase": "prototype"}}
+    plans = SimpleNamespace(state_dir=trial.service.state_dir, publisher_applications=lambda: [app], conversation_tracks=lambda _: [])
+    def read():
+        return observe(plans, app, frame, "scenario", "player")
+    result = read()
+    assert result["view"]["reviews"] == [{"review_id": interaction, "generation": 2, "status": "awaiting_input",
+        "prompt": trial.service.trial_review(trial.notice)["title"] + " 1.2\nReview the Trial.",
+        "project_ref": "scenario:player", "version": "1.2", "webspace_id": "desk"}]
+    assert result["view"]["process"]["phase"] == "prototype"
+    assert navigation.parse_url(result["review_destinations"][interaction])["trial_review_id"] == trial.notice
+    assert "https://" not in str(result["view"])
+    caller["id"] = "different-owner"
+    assert read()["view"]["reviews"] == []
+    caller["id"] = actor.removeprefix("user:")
+    app.application_id = "unrelated"
+    assert read()["view"]["reviews"] == []
+    app.application_id = "music"
+    trial.selection["source"] = "stable_installation"
+    assert read()["view"]["reviews"] == []
+    trial.selection["source"] = "local_trial"
+    def deny(**kwargs):
+        raise CallerAccessDenied("denied")
+    monkeypatch.setattr(pending_actions, "list_pending_interactions", deny)
+    assert not read()["review_destinations"]

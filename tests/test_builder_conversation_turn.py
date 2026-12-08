@@ -154,7 +154,7 @@ def test_publisher_read_correlates_task_checkpoint_dependency_and_visible_trial(
     other = SimpleNamespace(application_id="maps", legacy_project_id="maps-src",
                             display={"title": "Maps", "summary": "A reference map."}, revision=3)
     ticket = {"owner_area": "core", "revision": 2, "summary": "Export the missing contract", "status": "accepted"}
-    plans = SimpleNamespace(publisher_applications=lambda: [other, app], tickets=SimpleNamespace(get_ticket=lambda key: ticket),
+    plans = SimpleNamespace(state_dir=None, publisher_applications=lambda: [other, app], tickets=SimpleNamespace(get_ticket=lambda key: ticket),
                             conversation_tracks=lambda _: [])
     frame = {"generation": 4, "context": {"project_ref": "scenario:atlas", "change_ref": "change:one"},
              "status": {"workflow_state": "automation_waiting", "reason": "generic source message"}}
@@ -179,16 +179,19 @@ def test_publisher_read_correlates_task_checkpoint_dependency_and_visible_trial(
     session.update(status="completed", change_set_id="one")
     ready.update(outcome="completed", core_ticket_ids=[], aprobation={"trial": {"status": "trial", "candidate_id": "c1"}})
     monkeypatch.setattr(access, "caller", lambda: {"kind": "user", "id": "owner"})
-    review = {"application_id": "atlas", "change_set_id": "one", "notice_id": "n1"}
-    monkeypatch.setattr(ComponentUpdateService, "__init__", lambda self: None)
-    monkeypatch.setattr(ComponentUpdateService, "trial_review_for_candidate", lambda self, key: review if key == "c1" else None)
+    review = {"application_id": "atlas", "change_set_id": "one", "notice_id": "cupdate." + "a" * 26, "title": "Atlas", "version": "2",
+              "target": {"webspace_id": "desk", "subnet_id": "sn_atlas", "zone": "ru", "scenario_id": "atlas"}}
+    def reviews(self, app_id, *, reviewer_ref, candidate_id, change_set_id):
+        assert (app_id, reviewer_ref, candidate_id, change_set_id) == ("atlas", "user:owner", "c1", "one")
+        return [review] if review["change_set_id"] == change_set_id else []
+    monkeypatch.setattr(ComponentUpdateService, "conversation_reviews", reviews)
     def decision(**kwargs):
-        assert kwargs["owners"] == ["core:builder-review"] and kwargs["conversation_id"] == "builder-review:n1"
+        assert kwargs["owners"] == ["core:builder-review"] and kwargs["conversation_id"] == "builder-review:" + review["notice_id"]
         return {"items": [{"interaction_id": "d1", "generation": 6, "status": "awaiting_input", "prompt": "Review"},
                           {"interaction_id": "old", "generation": 5, "status": "completed", "prompt": "Obsolete"}]}
     monkeypatch.setattr(pending_actions, "list_pending_interactions", decision)
     assert observe()["view"]["reviews"] == [{"review_id": "d1", "generation": 6, "project_ref": "scenario:atlas",
-                                             "prompt": "Review", "status": "awaiting_input"}]
+                                             "prompt": "Atlas 2\nReview", "status": "awaiting_input", "version": "2", "webspace_id": "desk"}]
     review["change_set_id"] = "old"
     assert observe()["view"]["reviews"] == []
 
