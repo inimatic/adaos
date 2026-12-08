@@ -31,6 +31,17 @@ def test_legacy_vhost_api_template_does_not_toggle_mtls_per_location() -> None:
     assert "ssl_verify_client off;" not in content
 
 
+@pytest.mark.parametrize("directory", ["vhost", "vhost.d"])
+def test_private_inference_routes_share_ingress_limits_and_certificate_verification(directory: str) -> None:
+    content = (INFRA_ROOT / directory / "api.inimatic.com").read_text(encoding="utf-8")
+    for operation in ("response", "jobs", "jobs/lookup"):
+        block = content.split(f"location ~ ^/v1/(?:hub/)?llm/{operation}$ {{", 1)[1].split("}", 1)[0]
+        assert "proxy_read_timeout 180s" in block
+        assert "api.inimatic.com_location" in block
+        if operation.startswith("jobs"):
+            assert "client_max_body_size 17m" in block
+
+
 def test_vhost_d_media_timeout_does_not_preempt_backend_relay_cleanup() -> None:
     content = _read("src/adaos/integrations/infra-inimatic/vhost.d/api.inimatic.com")
     media_location = content.index("location ~ ^/hubs/[^/]+/media/.*$")

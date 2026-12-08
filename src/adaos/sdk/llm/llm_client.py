@@ -6,11 +6,13 @@ from typing import Any, Callable, Dict, Iterable, Iterator, Mapping, Optional
 import json
 import base64
 import io
+from ipaddress import ip_address
 import logging
 import os
 import re
 import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 from adaos.services.agent_context import get_ctx
@@ -104,11 +106,49 @@ def _current_node_config(ctx: Any | None) -> Any | None:
         return None
 
 
+def _private_legacy_origin() -> str | None:
+    endpoint = os.getenv("ADAOS_LLM_ENDPOINT")
+    if not endpoint:
+        return None
+    from adaos.services.policy.caller import current_caller
+
+    viewer = current_caller()
+    if viewer is None or viewer.kind != "user":
+        return None
+    def origin(value: str, expected_path: str) -> str:
+        parts = urlsplit(value)
+        hostname = parts.hostname or ""
+        try:
+            loopback = ip_address(hostname).is_loopback
+        except ValueError:
+            loopback = hostname == "localhost"
+        if (
+            hostname and (parts.scheme == "https" or (parts.scheme == "http" and loopback))
+            and parts.username is None and parts.password is None
+            and not parts.query and not parts.fragment and parts.path.rstrip("/") == expected_path
+        ):
+            return f"{parts.scheme}://{parts.netloc}"
+        raise ValueError("invalid private Root endpoint")
+
+    try:
+        base = origin(endpoint, "/v1/llm/response")
+        jobs = os.getenv("ADAOS_LLM_JOBS_ENDPOINT")
+        if jobs and origin(jobs, "/v1/llm/jobs") != base:
+            raise ValueError("private Root endpoints have different origins")
+        return base
+    except ValueError as exc:
+        raise RootHttpError(
+            "Private inference requires one configured Root origin",
+            status_code=421, error_code="llm_viewer_executing_root_required",
+        ) from exc
+
+
 def _root_base_url_for_ctx(ctx: Any | None, cfg: Any | None = None) -> str:
     root_settings = getattr(cfg, "root_settings", None) if cfg is not None else None
     settings = getattr(ctx, "settings", None) if ctx is not None else None
     base = str(
-        os.getenv("ADAOS_ROOT_LLM_BASE_URL")
+        _private_legacy_origin()
+        or os.getenv("ADAOS_ROOT_LLM_BASE_URL")
         or os.getenv("ADAOS_LLM_ROOT_BASE_URL")
         or getattr(root_settings, "base_url", None)
         or getattr(settings, "api_base", None)
@@ -118,6 +158,9 @@ def _root_base_url_for_ctx(ctx: Any | None, cfg: Any | None = None) -> str:
 
 
 def _root_llm_base_urls(primary: RootHttpClient, *, prefer_global: bool = False) -> list[str]:
+    private_origin = _private_legacy_origin()
+    if private_origin:
+        return [private_origin]
     urls: list[str] = []
 
     def add(value: str | None) -> None:
@@ -378,6 +421,8 @@ def _should_retry_llm_proxy(exc: Exception) -> bool:
     if int(getattr(exc, "status_code", 0) or 0) in {0, 502, 503, 504}:
         return True
     code = _root_http_error_code(exc)
+    if exc.status_code == 421 and code == "llm_viewer_executing_root_required":
+        return True
     if code in {"llm_proxy_upstream_failed", "openai_api_key_missing", "unsupported_country_region_territory"}:
         return True
     text = str(exc)
@@ -389,7 +434,25 @@ def _should_retry_llm_proxy(exc: Exception) -> bool:
 
 
 def _legacy_http_enabled() -> bool:
-    return bool(os.getenv("ADAOS_LLM_ENDPOINT"))
+    return bool(os.getenv("ADAOS_LLM_ENDPOINT")) and not _private_legacy_origin()
+
+
+def _inference_route(operation: str, headers: Mapping[str, str]) -> str:
+    if headers.get("X-AdaOS-Inference-Viewer"):
+        return f"/v1/hub/llm/{operation}"
+    from adaos.services.policy.caller import current_caller
+
+    viewer = current_caller()
+    if viewer is not None and viewer.kind == "user":
+        raise RootHttpError("The Hub could not bind the inference request to its viewer",
+                            status_code=403, error_code="verified_hub_viewer_required")
+    return f"/v1/llm/{operation}"
+
+
+def _check_job_origin(primary: RootHttpClient, origin: str, headers: Mapping[str, str]) -> None:
+    if headers.get("X-AdaOS-Inference-Viewer") and origin not in _root_llm_base_urls(primary):
+        raise RootHttpError("The job belongs to a Root outside this Hub's configured routes",
+                            status_code=421, error_code="llm_viewer_executing_root_required")
 
 
 def list_llm_models(*, timeout: float | None = None, scope: str | None = None) -> Dict[str, Any]:
@@ -838,7 +901,7 @@ def send_response(
         try:
             raw = http.request(
                 "POST",
-                "/v1/llm/response",
+                _inference_route("response", headers),
                 json=root_payload,
                 headers=headers or None,
                 timeout=timeout or 45,
@@ -1020,7 +1083,7 @@ def lookup_image_job(*, request_id: str, model: str, prompt: str,
     for index, base in enumerate(bases):
         http = _root_http_for_base(primary, primary_base, base, index)
         try:
-            raw = http.request("POST", "/v1/llm/jobs/lookup", json=payload,
+            raw = http.request("POST", _inference_route("jobs/lookup", headers), json=payload,
                                headers=headers or None, timeout=timeout)
         except Exception as exc:
             if isinstance(exc, RootHttpError) and getattr(exc, "status_code", None) == 404:
@@ -1264,7 +1327,7 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
             attempt_started = time.perf_counter()
             raw = http.request(
                 "POST",
-                "/v1/llm/jobs",
+                _inference_route("jobs", headers),
                 json=root_payload,
                 headers=headers or None,
                 timeout=timeout or 15,
@@ -1312,6 +1375,12 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
             else:
                 error_label = type(exc).__name__
             attempts.append({"base_url": base_url, "error": error_label})
+            if isinstance(exc, RootHttpError) and exc.status_code == 421 and error_label == "llm_viewer_executing_root_required":
+                # The relay attested that it refused this request before admission.
+                # A configured executing Root can accept the same viewer and request.
+                if index + 1 < len(base_urls):
+                    continue
+                raise
             if index + 1 < len(base_urls) and _should_retry_llm_proxy(exc):
                 _mark_root_llm_submit_unhealthy(base_url, str(exc))
             trace_attempts.append(
@@ -1341,7 +1410,7 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
                     try:
                         raw_recovered = http.request(
                             "POST",
-                            "/v1/llm/jobs/lookup",
+                            _inference_route("jobs/lookup", headers),
                             json=root_payload,
                             headers=headers or None,
                             timeout=recovery_timeout,
@@ -1429,8 +1498,8 @@ def get_response_job(
     when available so polling stays on the root that owns the job.
     """
     job_id = str(job_id or "").strip()
-    if not job_id:
-        raise ValueError("job_id is required")
+    if not re.fullmatch(r"[a-zA-Z0-9._:-]{1,150}", job_id) or job_id in {".", ".."}:
+        raise ValueError("A valid inference job ID is required")
     if _legacy_http_enabled() and not base_url and _poll_http is None:
         resp = requests.get(_llm_job_endpoint(job_id), headers=_auth_headers(), timeout=timeout or 15)
         resp.raise_for_status()
@@ -1445,6 +1514,8 @@ def get_response_job(
         primary, cfg = _poll_http, _poll_cfg
     headers = _identity_headers(ctx, cfg)
     primary_base_url = _normalize_root_base_url(getattr(primary, "base_url", None))
+    if base_url:
+        _check_job_origin(primary, _normalize_root_base_url(base_url), headers)
     base_urls = [_normalize_root_base_url(base_url)] if base_url else _root_llm_base_urls(primary)
     base_urls = [item for item in base_urls if item]
     last_exc: Exception | None = None
@@ -1454,7 +1525,7 @@ def get_response_job(
         try:
             raw = http.request(
                 "GET",
-                f"/v1/llm/jobs/{job_id}",
+                _inference_route(f"jobs/{job_id}", headers),
                 headers=headers or None,
                 timeout=timeout or 15,
             )
@@ -1485,15 +1556,17 @@ def get_response_job(
 
 def cancel_response_job(job_id: str, *, base_url: str | None = None, timeout: float = 6) -> Dict[str, Any]:
     """Cancel the queued job at its executing Root. A dispatched job reports a conflict."""
-    if not isinstance(job_id, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,150}", job_id):
+    if not isinstance(job_id, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,150}", job_id) or job_id in {".", ".."}:
         raise ValueError("A valid inference job ID is required")
     ctx = _current_ctx()
     primary, cfg = _root_http_client(ctx)
     home = _normalize_root_base_url(primary.base_url)
     target = _normalize_root_base_url(base_url) if base_url else home
+    headers = _identity_headers(ctx, cfg)
+    _check_job_origin(primary, target, headers)
     http = _root_http_for_base(primary, home, target, 0)
-    return http.request("POST", f"/v1/llm/jobs/{job_id}/cancel", json={},
-                        headers=_identity_headers(ctx, cfg), timeout=timeout)
+    return http.request("POST", _inference_route(f"jobs/{job_id}/cancel", headers), json={},
+                        headers=headers, timeout=timeout)
 
 
 @contextmanager
@@ -1509,6 +1582,7 @@ def _response_job_poll_session(
     primary, cfg = _root_http_client(ctx)
     primary_base_url = _normalize_root_base_url(getattr(primary, "base_url", None))
     target_base_url = _normalize_root_base_url(base_url)
+    _check_job_origin(primary, target_base_url, _identity_headers(ctx, cfg))
     http = _root_http_for_base(primary, primary_base_url, target_base_url, 0)
     session = getattr(http, "session", None)
     if not callable(session):

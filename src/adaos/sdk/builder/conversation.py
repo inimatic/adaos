@@ -101,6 +101,8 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     except InterruptedError:
         return unavailable("dialogue_cancelled")
     except RootHttpError as exc:
+        if exc.error_code in {"verified_hub_viewer_required", "llm_viewer_executing_root_required"}:
+            return unavailable("dialogue_private_route")
         if exc.error_code == "llm_outcome_unknown":
             return unavailable("dialogue_outcome_unknown")
         if exc.status_code == 409 and exc.error_code == "llm_job_already_dispatched":

@@ -241,6 +241,32 @@ def release_observer(source, job_id):
     return bool(written.rowcount)
 
 
+def recover_failed_invocation(source, workspace, conversation, thread):
+    """Router observed this exact Builder invocation unwind after admission."""
+    if not all((source, workspace, conversation, thread)) or not store.ensure_schema():
+        return False
+    with store._sql().connect() as con:
+        written = con.execute(
+            """UPDATE conversation_inference_turns SET pid=0,abandoned_since=0,next_at=?
+            WHERE source_id=? AND recovery_json IS NOT NULL AND delivery_done=0
+            AND EXISTS (SELECT 1 FROM conversation_messages m JOIN conversation_conversations c
+                USING(conversation_id) WHERE m.message_id=source_id AND m.webspace_id=?
+                AND m.conversation_id=? AND m.thread_id=? AND m.channel_id='builder'
+                AND m.role='user' AND m.redaction_state='active'
+                AND m.owner='skill:builder_skill' AND c.owner=m.owner)
+            AND NOT EXISTS (SELECT 1 FROM conversation_messages WHERE message_id=reply_id)""",
+            (time.time(), source, workspace, conversation, thread),
+        )
+        con.commit()
+    if written.rowcount:
+        from adaos.services.conversation_delivery import notify_delivery_ready
+
+        notify_delivery_ready()
+        return True
+    key = reply_for(source, workspace, conversation, "skill:builder_skill", thread=thread)
+    return bool(key and store.get_message(key))
+
+
 def overlays(messages, *, now=None, principal=None):
     """Only decorate source turns already present in this authorized UI projection."""
     sources = {

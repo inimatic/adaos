@@ -5285,6 +5285,14 @@ class RouterService:
                 # misleading "runtime unavailable" message.
                 if not materialized_chat_appends:
                     try:
+                        if channel_id == "builder" and skill == "builder_skill" and tool == "chat":
+                            from adaos.services.conversation_inference import recover_failed_invocation
+
+                            if recover_failed_invocation(
+                                action_meta.get("source_message_id"), webspace_id,
+                                conversation_id, action_meta.get("thread_id"),
+                            ):
+                                return True
                         if _dialog_runtime_failure_is_unavailable(exc):
                             await _append_dialog_tool_unavailable(webspace_id, channel_id, action_meta, target_node_id)
                         else:

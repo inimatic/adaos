@@ -477,7 +477,7 @@ def test_restarted_hub_follows_the_original_managed_job_to_a_validated_reply(
             acknowledge(transport, final, mid)
             assert delivery.reconcile_once(bus, now=now + 50)
         assert len(reads) == 2 and reads[0] == reads[1]
-        assert reads[0][0] == "/v1/llm/jobs/" + job
+        assert reads[0][0] == "/v1/hub/llm/jobs/" + job
         import hashlib
 
         assert reads[0][1] == hashlib.sha256(b"subnet-1\0user:alice").hexdigest()
@@ -545,3 +545,131 @@ def test_personal_recovery_verifies_connection_read_and_actions_before_presentin
         )
         is None
     )
+
+
+def test_router_handoff_after_skill_failure_rechecks_the_exact_source_and_topic(turn):
+    source, address = turn
+    job = "accepted-job"
+    wait.record(
+        source,
+        job,
+        0,
+        "processing",
+        "en",
+        "user:alice",
+        recovery={
+            "transport": "root",
+            "origin": "http://localhost:9000",
+            "context_read": True,
+        },
+    )
+    args = (
+        source,
+        address["webspace_id"],
+        address["conversation_id"],
+        address["thread_id"],
+    )
+    for column in range(len(args)):
+        wrong_scope = list(args)
+        wrong_scope[column] = "different"
+        assert not wait.recover_failed_invocation(*wrong_scope)
+    assert wait.recover_failed_invocation(*args)
+    with get_ctx().sql.connect() as con:
+        assert tuple(
+            con.execute(
+                "SELECT job_id,pid,abandoned_since FROM conversation_inference_turns WHERE source_id=?",
+                (source,),
+            ).fetchone()
+        ) == (job, 0, 0)
+    answer(turn)
+    assert wait.recover_failed_invocation(*args)
+    assert len(store.list_messages(address["conversation_id"])) == 2
+
+
+def test_builder_transfers_an_accepted_job_on_foreground_timeout(monkeypatch):
+    from adaos.sdk.builder import conversation
+    from adaos.sdk.llm.llm_client import LlmJobWaitTimeout
+    from adaos.services.policy.invocation import (
+        dialog_source_message_id,
+        verified_invocation,
+    )
+
+    workspace = "w-" + uuid4().hex
+    owner = "skill:builder_skill"
+    job = "root-job"
+    ctx = get_ctx()
+    monkeypatch.setattr(
+        type(ctx.skill_ctx), "get", lambda self: SimpleNamespace(name="builder_skill")
+    )
+    monkeypatch.setattr(
+        conversation, "_dialog_model", lambda _: ("managed", {}, "user")
+    )
+    with (
+        verified_invocation(
+            request_id=workspace,
+            idempotency_key=workspace,
+            webspace_id=workspace,
+            conversation_actor_id="user:alice",
+        ),
+        verified_caller(SubjectRef("user", "alice")),
+    ):
+        source = dialog_source_message_id(workspace)
+        store.upsert_conversation(
+            conversation_id=workspace, webspace_id=workspace, owner=owner
+        )
+        store.append_message(
+            conversation_id=workspace,
+            webspace_id=workspace,
+            thread_id="project",
+            owner=owner,
+            channel_id="builder",
+            role="user",
+            text="What needs review?",
+            payload={"id": source, "from": "user"},
+        )
+
+        def disconnected(messages, **opts):
+            observer = wait.observer(
+                opts["request_id"], dialogue_transport="root", context_read=True
+            )
+            observer(
+                {
+                    "job_id": job,
+                    "status": "queued",
+                    "_client": {"base_url": "http://localhost:9000"},
+                }
+            )
+            with verified_caller(SubjectRef("user", "bob")):
+                assert not wait.release_observer(source, job)
+            assert not wait.release_observer(source, "another-job")
+            raise LlmJobWaitTimeout(
+                dict(
+                    job_id=job,
+                    root_status="queued",
+                    reason="poll_unavailable",
+                    elapsed_ms=60000,
+                    last_poll_error="fixture",
+                )
+            )
+
+        monkeypatch.setattr(conversation, "_root_dialogue", disconnected)
+        result = conversation.respond(
+            "What needs review?",
+            frame={},
+            request_id=source,
+            locale="ru",
+            conversation_id=workspace,
+            thread_id="project",
+        )
+        assert (
+            result["status"] == "observing" and result["message_mode"] == "receipt_only"
+        )
+        assert conversation.prepare_reply(result)["message_mode"] == "receipt_only"
+        assert result["effects"] == []
+        with ctx.sql.connect() as con:
+            assert tuple(
+                con.execute(
+                    "SELECT job_id,pid,abandoned_since FROM conversation_inference_turns WHERE source_id=?",
+                    (source,),
+                ).fetchone()
+            ) == (job, 0, 0)

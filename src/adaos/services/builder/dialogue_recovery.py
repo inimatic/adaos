@@ -32,7 +32,7 @@ def read_accepted(row):
     except (PermissionError, KeyError, AccountError):
         return {"message": builder_turn_decision("dialogue_recovery_access", lang)}
     except RootHttpError as exc:
-        if exc.status_code in {401, 403, 404, 410}:
+        if exc.status_code in {401, 403, 404, 410, 421}:
             return {"message": builder_turn_decision("dialogue_recovery_access", lang)}
         return {"reason": "processing"}
 
@@ -88,19 +88,17 @@ def _managed(row, receipt):
     from adaos.sdk.llm import llm_client
     from adaos.services.policy.caller import verified_caller
 
-    ctx = llm_client._current_ctx()
-    http, config = llm_client._root_http_client(ctx)
     origin = receipt["origin"]
-    if origin not in llm_client._root_llm_base_urls(http) or not row[
-        "principal"
-    ].startswith("user:"):
+    if not row["principal"].startswith("user:"):
         raise PermissionError("admitted_root_unavailable")
     # Bind the original viewer only around GET. The Root also verifies the
     # certificate and its journal's subnet and viewer for this job.
     with verified_caller(SubjectRef("user", row["principal"].removeprefix("user:"))):
-        if not llm_client._identity_headers(ctx, config).get(
-            "X-AdaOS-Inference-Viewer"
-        ):
+        ctx = llm_client._current_ctx()
+        http, config = llm_client._root_http_client(ctx)
+        if origin not in llm_client._root_llm_base_urls(http):
+            raise PermissionError("admitted_root_unavailable")
+        if not llm_client._identity_headers(ctx, config).get("X-AdaOS-Inference-Viewer"):
             raise PermissionError("missing_admitted_viewer")
         record = llm_client.get_response_job(
             row["job_id"], base_url=origin, timeout=4, _poll_http=http, _poll_cfg=config

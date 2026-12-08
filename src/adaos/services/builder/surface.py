@@ -83,12 +83,16 @@ def normalize_builder_locale(value: Any) -> str:
 
 _TURN_DECISIONS = {
     "dialogue_cancelled": {"en": "This dialogue request was cancelled.", "ru": "Запрос в этом диалоге отменён."},
+    "dialogue_private_route": {
+        "en": "The Hub could not start this private request. Ask the Hub owner to check its certificate and its connection to the executing Root, then send your message again.",
+        "ru": "Hub не смог запустить личный запрос. Попросите владельца Hub проверить его сертификат и подключение к исполняющему Root, затем повторите сообщение.",
+    },
     "dialogue_recovery_access": {"en": "Builder could not read the original result with the current connection. Check the selected connection in Development.",
                                  "ru": "Builder не смог прочитать исходный результат с текущим подключением. Проверьте выбранное подключение в разделе «Разработка»."},
     "dialogue_recovery_context": {"en": "The saved model step is complete. Builder needs the current project context to continue. Send “Continue” in this conversation.",
                                   "ru": "Сохранённый шаг модели завершён. Для продолжения Builder нужен актуальный контекст проекта. Напишите «Продолжить» в этой теме."},
-    "dialogue_outcome_unknown": {"en": "The provider received the request, but its result could not be confirmed. Builder has stopped automatic retries.",
-                                 "ru": "Запрос был отправлен провайдеру. Подтверждение результата отсутствует. Builder остановил автоматические повторы."},
+    "dialogue_outcome_unknown": {"en": "Builder could not confirm the provider's final result. The original request is saved in this conversation. Starting a new attempt requires your decision.",
+                                 "ru": "Builder не получил подтверждения результата от провайдера. Исходный запрос сохранён в этой теме. Новая попытка требует вашего решения."},
     "dialogue_already_dispatched": {
         "en": "The provider had already started this request when you stopped waiting. Its usage may count toward your plan.",
         "ru": "Когда вы остановили ожидание, провайдер уже выполнял запрос. Расход может быть учтён в подписке.",
