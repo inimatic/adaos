@@ -766,6 +766,8 @@ def qualify(args, work, report):
                                  interaction_response_id=rid):
             admitted = conversation.read_confirmed_action(rid)
             assert admitted["status"] == "ready"
+            report["decision_binding"] = {key: admitted[key] for key in
+                ("operation", "project_ref", "target_ref", "prototype_revision", "webspace_id") if key in admitted}
             if args.case == "create":
                 assert admitted["project_title"] == title and "BERTH-92" in admitted["input_text"] and "CSV" in admitted["input_text"]
             module.handle_interaction_response(event, webspace_id=ws, _meta=meta)

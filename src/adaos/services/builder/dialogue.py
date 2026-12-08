@@ -260,8 +260,10 @@ def authoring_contract():
                                 "entry (personal uses prototype_chatgpt_edit). The normal chat handler interprets "
                                 "author messages. Report queued work only with its owner's persisted job ID, a changed "
                                 "revision only with its retained identity. A clarification is not an edit.",
-                     "preview": "For builder.preview.prototype inside handle_confirmed_action call "
-                                "preview.request_prototype_review(scenario_id, choice.prototype_revision, "
+                     "preview": "For builder.preview.prototype inside handle_confirmed_action verify the signed "
+                                "references together. For project_ref='scenario:harbor' and prototype_revision='017' "
+                                "the target_ref has kind='prototype' and id='harbor:017'. Pass the revision token "
+                                "from the verified choice to preview.request_prototype_review(scenario_id, choice.prototype_revision, "
                                 "source_webspace_id=choice.webspace_id). Map its persisted operation_id to attempt_id "
                                 "while preparing; when ready the presenter resolves the exact destination. "
                                 "For a prototype or Alpha review use the owner's destination for the reviewed revision. "
