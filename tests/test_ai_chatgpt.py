@@ -127,6 +127,21 @@ def test_concurrent_first_network_access_constructs_one_transport(tmp_path, monk
     assert constructed == [True]
 
 
+@pytest.mark.parametrize("code, kind", [
+    ("subscription_sharing_usage_limit_exceeded", "quota"),
+    ("subscription_sharing_usage_unavailable", "provider_unavailable"),
+])
+def test_streamed_subscription_limits_keep_the_provider_reason(tmp_path, code, kind):
+    event = {"type": "response.failed", "response": {"error": {"code": code}}}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text="data: " + json.dumps(event) + "\n\n"))
+    with httpx.Client(transport=transport) as http:
+        account = ChatGPTAccount(Store(tmp_path), Vault({"access_token": "fixture", "scope": PLAN_SCOPE,
+                                 "expires_at": time.time() + 3600}), http)
+        with pytest.raises(AccountError) as caught:
+            list(account.stream("selected", [], "", threading.Event()))
+    assert caught.value.provider_rejection == {"kind": kind, "http_status": 200, "code": code}
+
+
 def test_web_search_is_opt_in_and_persists_safe_citations(tmp_path):
     seen, citations = [], []
     output = 'Fresh fact [1]'

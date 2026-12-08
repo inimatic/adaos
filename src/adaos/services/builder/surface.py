@@ -82,6 +82,10 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "dialogue_personal_limit": {"en": "Your personal ChatGPT plan has reached a usage limit. Check usage in ChatGPT and repeat this message when usage becomes available.",
+                               "ru": "Личный план ChatGPT достиг лимита. Проверьте расход в ChatGPT и повторите сообщение, когда лимит обновится."},
+    "dialogue_personal_unavailable": {"en": "Your personal ChatGPT plan is temporarily unavailable for this request. Return to this chat and repeat the message later.",
+                                     "ru": "Личный план ChatGPT сейчас недоступен для этого запроса. Вернитесь в этот чат и повторите сообщение позже."},
     "draft_plan": {"en": "The proposed plan is ready to review.", "ru": "Предложенный план готов к просмотру."},
     "draft_project": {"en": "Review the proposed project.", "ru": "Проверьте предложение о создании проекта."},
     "draft_selection": {"en": "Review the project selection.", "ru": "Проверьте выбор проекта."},

@@ -228,7 +228,9 @@ def test_personal_model_follows_a_reference_then_answers_open_question(monkeypat
 
 
 @pytest.mark.parametrize("route,status,reason", [("root", 429, "dialogue_rate_limit"), ("root", 403, "dialogue_api_access"),
-                                                ("personal", None, "dialogue_reconnect")])
+                                                ("personal", None, "dialogue_reconnect"),
+                                                ("personal", "quota", "dialogue_personal_limit"),
+                                                ("personal", "provider_unavailable", "dialogue_personal_unavailable")])
 def test_unavailable_model_returns_recovery_in_original_topic_without_funding_switch(monkeypatch, route, status, reason):
     from adaos.services.ai.chatgpt import AccountError
     from adaos.services.root.client import RootHttpError
@@ -236,6 +238,9 @@ def test_unavailable_model_returns_recovery_in_original_topic_without_funding_sw
     monkeypatch.setattr(conversation, "_dialog_model", lambda _: ("chosen", profile if route == "personal" else {}, "user"))
     def personal(**kwargs):
         assert route == "personal"
+        if status:
+            raise AccountError("localized provider message", provider_rejection={"kind": status, "http_status": 200,
+                "code": "subscription_sharing_usage_unavailable" if status == "provider_unavailable" else "subscription_sharing_usage_limit_exceeded"})
         raise AccountError("ai_connection_changed")
     def api(*args, **kwargs):
         assert route == "root"

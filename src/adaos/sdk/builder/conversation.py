@@ -100,6 +100,11 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
             return unavailable("dialogue_api_access")
         return unavailable("dialogue_rate_limit" if exc.status_code == 429 else "dialogue_provider_unavailable")
     except AccountError as exc:
+        rejection = exc.provider_rejection or {}
+        if rejection.get("kind") == "quota":
+            return unavailable("dialogue_personal_limit")
+        if rejection.get("code") == "subscription_sharing_usage_unavailable":
+            return unavailable("dialogue_personal_unavailable")
         connection = str(exc) in {"ai_connection_changed", "ai_connection_not_enabled"}
         return unavailable("dialogue_reconnect" if connection else "dialogue_provider_unavailable")
     except (TimeoutError, TransportError):

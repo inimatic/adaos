@@ -14,6 +14,15 @@ def metadata():
         'builder_ai_expected_binding': 'frozen-binding'}
 
 
+def test_observing_a_failed_personal_job_preserves_its_typed_limit(monkeypatch):
+    rejection = {'kind': 'quota', 'http_status': 200, 'code': 'subscription_sharing_usage_limit_exceeded'}
+    monkeypatch.setattr(ai, 'submit', lambda **kwargs: {'status': 'failed', 'output_text': '',
+                        'error': 'plan limit', 'tool_telemetry': {'provider_rejection': rejection}})
+    with pytest.raises(ai.AccountError) as caught:
+        list(ai.stream(model='selected', inputs=[], expected_binding='frozen-binding'))
+    assert caught.value.provider_rejection == rejection
+
+
 def test_full_prototype_preserves_identity_and_never_forwards_root_only_options(monkeypatch):
     calls = []
     monkeypatch.setattr(ai, 'submit', lambda **kw: calls.append(kw) or {
