@@ -230,15 +230,17 @@ def _initial_proof(con, service, record, endpoint, route, envelope, token, clock
                 deadlines.append((int(current) // 60 + 1) * 60)
             if levels.index(notice["sensitivity"]) > levels.index(caps.get("maximum_sensitivity", "public")):
                 return deny("endpoint_sensitivity_denied")
-    reason, trial_deadline = _pending_trial_window(trials, clock)
-    if reason:
-        return deny(reason)
+    if trials:
+        reason, trial_deadline = _pending_trial_window(trials, clock)
+        if reason:
+            return deny(reason)
+        deadline = min(deadline, trial_deadline)
     if con.execute("PRAGMA data_version").fetchone()[0] != generation:
         return deny("source_check_pending")
     issued = clock()
     if min(deadlines) <= issued:
         return deny("expired")
-    deadline = min(deadline, trial_deadline, current + 1)
+    deadline = min(deadline, current + 1)
     if deadline <= issued:
         return deny("source_check_pending")
     return _proof(intent_id, {"expires_at": min(deadline, *deadlines)}, issued)
