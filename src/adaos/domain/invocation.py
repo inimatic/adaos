@@ -193,6 +193,31 @@ class InvocationLaunch:
 
 
 @dataclass(frozen=True, slots=True)
+class RuntimeClosureProviderIdentity:
+    """An exact dependency delivery in the invoking release's local closure.
+
+    A physical copy is not an Application authority or a Desktop placement.
+    The witness identifies the relevant committed WorkspaceLock path, rather
+    than its global revision (unrelated applications may update that lock).
+    """
+    consumer_application_id: str
+    consumer_release_digest: str
+    runtime_root_ref: str
+    binding_digest: str
+    kind: Literal["runtime_closure"] = "runtime_closure"
+
+    def __post_init__(self) -> None:
+        _text(self.consumer_application_id, "consumer application", 200)
+        _digest(self.consumer_release_digest, "consumer release")
+        _digest(self.binding_digest, "dependency binding")
+        _text(self.runtime_root_ref, "runtime root", 200)
+        if self.kind != "runtime_closure" or (
+            self.runtime_root_ref != "workspace" and not self.runtime_root_ref.startswith("trial:")
+        ):
+            raise InvocationContractError("invalid runtime closure provider")
+
+
+@dataclass(frozen=True, slots=True)
 class ComponentBinding:
     """Resolved exact local provider. The provider does not confer authority."""
     component_ref: str
@@ -201,7 +226,7 @@ class ComponentBinding:
     entry_point: str
     contract_digest: str
     runtime_slot_ref: str
-    provider: ApplicationExecutionIdentity
+    provider: ApplicationExecutionIdentity | RuntimeClosureProviderIdentity
     package_manifest_digest: str
     resolved_manifest_digest: str
 
@@ -214,6 +239,20 @@ class ComponentBinding:
             _text(getattr(self, name), name)
         if not self.entry_point.startswith(self.component_ref.removeprefix("skill:") + "."):
             raise InvocationContractError("entry point/component mismatch")
+        if not isinstance(self.provider, (ApplicationExecutionIdentity, RuntimeClosureProviderIdentity)):
+            raise InvocationContractError("invalid provider identity")
+
+    @property
+    def provider_kind(self) -> str:
+        return "selected_application" if isinstance(self.provider, ApplicationExecutionIdentity) else self.provider.kind
+
+    @property
+    def provider_application_id(self) -> str | None:
+        return self.provider.application_id if isinstance(self.provider, ApplicationExecutionIdentity) else None
+
+    @property
+    def provider_release_digest(self) -> str | None:
+        return self.provider.release_digest if isinstance(self.provider, ApplicationExecutionIdentity) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,7 +262,7 @@ class InvocationControl:
     deadline_at: float | None
 
     def __post_init__(self) -> None:
-        _text(self.request_id, "request id", 180)
+        _text(self.request_id, "request id", 200)
         _optional(self.idempotency_key, "idempotency key", 180)
         if self.deadline_at is not None:
             _timestamp(self.deadline_at, "deadline")
@@ -284,6 +323,13 @@ class InvocationEnvelope:
             raise InvocationContractError("Application scope mismatch")
         if self.origin.webspace_id != self.application.webspace_id:
             raise InvocationContractError("origin scope mismatch")
+        provider = self.binding.provider
+        if isinstance(provider, RuntimeClosureProviderIdentity) and (
+            provider.consumer_application_id != self.application.application_id
+            or provider.consumer_release_digest != self.application.release_digest
+            or provider.runtime_root_ref != self.application.runtime_root_ref
+        ):
+            raise InvocationContractError("dependency consumer authority mismatch")
         # A provider's Application-wide edition may be selected in a
         # different Webspace. That placement is not the caller's scope.
         if self.control.deadline_at is not None and self.control.deadline_at <= self.created_at:

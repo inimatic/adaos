@@ -50,7 +50,7 @@ from adaos.services.skill.declarations import (
     load_runtime_skill_declarations,
     runtime_skill_declarations_snapshot,
 )
-from adaos.services.skill.runtime_env import SkillRuntimeEnvironment, SkillSlotPaths
+from adaos.services.skill.runtime_env import SkillRuntimeEnvironment, SkillSlotPaths, runtime_mutation_lock_path
 from adaos.services.runtime_activation_observations import emit_runtime_activation_failure
 from adaos.services.skill.tests_runner import TestResult, run_tests as run_skill_tests
 from adaos.services.models.artifacts import (
@@ -165,8 +165,7 @@ def _serialize_runtime_mutation(*, dev: bool = False):
             skills_root = Path(
                 self.ctx.paths.dev_skills_dir() if dev else self.ctx.paths.skills_dir()
             )
-            identity = hashlib.sha256(str(name or "").encode("utf-8")).hexdigest()
-            lock_path = skills_root / ".runtime" / ".locks" / f"{identity}.lock"
+            lock_path = runtime_mutation_lock_path(skills_root, name)
             with mutation_lock(lock_path, timeout_s=300.0):
                 return function(self, name, *args, **kwargs)
 

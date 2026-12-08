@@ -97,13 +97,7 @@ def prepare_component_binding(
     manager: Any, requirement: ComponentRequirement, public_tool: str,
 ) -> tuple[ComponentBinding, dict[str, Any]]:
     skill_name = requirement.component_ref.removeprefix("skill:")
-    packages = [
-        package for package in requirement.provider.release.project_release.components
-        if package.key == requirement.component_ref and package.digest == requirement.package_digest
-    ]
-    if len(packages) != 1:
-        raise InvocationAdmissionError("binding_mismatch", "provider_package_not_declared")
-    package = packages[0]
+    package = requirement.package
     status, manifest = _active_manifest(manager, skill_name)
     slot_ref = _verify_runtime_identity(
         manager, skill_name, status=status, manifest=manifest,

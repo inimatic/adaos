@@ -4,16 +4,18 @@ import time
 
 import pytest
 
-from adaos.domain.artifact_release import ResolvedDependency
+from adaos.domain.artifact_release import DependencyBinding, ResolvedDependency, WorkspaceLock, WorkspaceSlot
 from adaos.domain.invocation import (
     ComponentBinding, InvocationAdmissionError, InvocationContractError,
     InvocationControl, InvocationEnvelope, InvocationLaunch, InvocationOrigin,
-    InvocationPrincipal,
+    InvocationPrincipal, RuntimeClosureProviderIdentity,
 )
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications.invocation_authority import ApplicationInvocationAuthority
 from adaos.services.applications.store import ApplicationStore
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.policy.application import bind_application, clear_application, current_application
 from adaos.services.policy.caller import CallerAccessDenied, current_caller_scope, verified_caller
 from adaos.services.policy.invocation import (
@@ -104,6 +106,61 @@ def test_exact_dependency_does_not_substitute_another_package(graph):
     host = authority.selected("desktop", app.application_id)
     with pytest.raises(InvocationAdmissionError, match="exact_provider_missing"):
         authority.component(host, "skill:worker")
+
+
+def test_committed_dependency_binding_does_not_depend_on_provider_placement(graph, tmp_path, monkeypatch):
+    store, authority, app, value, provider, provider_release = graph
+    host = authority.selected("desktop", app.application_id)
+    worker = next(p for p in provider_release.project_release.components if p.key == "skill:worker")
+    closure = WorkspaceLock(
+        lock_revision=1, updated_at="2026-12-08T00:00:00Z",
+        slots=(WorkspaceSlot("host", value.project_release.project_id, value.project_release.version,
+                             value.release_digest),),
+        components=(*value.project_release.components, worker),
+        bindings=(DependencyBinding("scenario:page", "skill:worker", worker.digest),),
+    )
+    root = tmp_path / "physical-workspace"
+    path = root / ".adaos/workspace.lock.json"
+    atomic_write_json(path, closure.to_dict())
+    # A committed closure is the binding owner; no global provider discovery.
+    monkeypatch.setattr(authority.navigation, "component_candidates", prohibit_scan)
+    requirement = authority.component(host, "skill:worker", workspace_root=root)
+    assert isinstance(requirement.provider.identity, RuntimeClosureProviderIdentity)
+    assert requirement.package == worker
+    assert requirement.provider.identity.consumer_application_id == app.application_id
+    assert requirement.provider.identity.runtime_root_ref == "workspace"
+
+    ApplicationRuntimeChannel(tmp_path, provider.application_id).retire()
+    assert authority.component(host, "skill:worker", workspace_root=root) == requirement
+    # Unrelated committed lock revisions must not invalidate this address.
+    other = provider_release.project_release.components[0]
+    revision = replace(closure, lock_revision=2, previous_lock_revision=1,
+                       components=(*closure.components, other))
+    atomic_write_json(path, revision.to_dict())
+    assert authority.component(host, "skill:worker", workspace_root=root) == requirement
+    # A real package without a dependency edge is not a binding.
+    atomic_write_json(path, replace(revision, lock_revision=3, previous_lock_revision=2, bindings=()).to_dict())
+    with pytest.raises(InvocationAdmissionError, match="runtime_closure_dependency_unbound"):
+        authority.component(host, "skill:worker", workspace_root=root)
+
+
+def test_committed_closure_never_falls_back_to_other_provider_on_package_change(graph, tmp_path):
+    store, authority, app, value, provider, provider_release = graph
+    host = authority.selected("desktop", app.application_id)
+    worker = next(p for p in provider_release.project_release.components if p.key == "skill:worker")
+    wrong = replace(worker, digest=digest("other-package"))
+    root = tmp_path / "physical-workspace"
+    atomic_write_json(root / ".adaos/workspace.lock.json", WorkspaceLock(
+        lock_revision=1, updated_at="2026-12-08T00:00:00Z",
+        slots=(WorkspaceSlot("host", value.project_release.project_id, value.project_release.version,
+                             value.release_digest),),
+        components=(*value.project_release.components, wrong),
+        bindings=(DependencyBinding("scenario:page", "skill:worker", wrong.digest),),
+    ).to_dict())
+    # The other selected provider still advertises the old expected package,
+    # but the actual committed delivery is different.
+    with pytest.raises(InvocationAdmissionError, match="runtime_closure_package_changed"):
+        authority.component(host, "skill:worker", workspace_root=root)
 
 
 def test_ambiguous_frozen_presentation_has_no_implicit_owner(graph):

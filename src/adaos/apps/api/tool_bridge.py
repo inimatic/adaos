@@ -29,7 +29,7 @@ from adaos.apps.api.invocation_context import (
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
-    InvocationPrincipal,
+    InvocationPrincipal, RuntimeClosureProviderIdentity,
 )
 from adaos.domain.personalization_access import ScopeRef
 from adaos.domain.node_identity import node_identities_match, node_identity_token
@@ -2944,8 +2944,9 @@ async def _authorize_application_tool_call(
     }
     if prepared_invocation is not None:
         verified.update({
-            "provider_application_id": prepared_invocation.binding.provider.application_id,
-            "provider_release_digest": prepared_invocation.binding.provider.release_digest,
+            "provider_kind": prepared_invocation.binding.provider_kind,
+            "provider_application_id": prepared_invocation.binding.provider_application_id,
+            "provider_release_digest": prepared_invocation.binding.provider_release_digest,
             "provider_runtime_root_ref": prepared_invocation.binding.provider.runtime_root_ref,
         })
     if decision.grant_id:
@@ -3720,7 +3721,9 @@ async def _call_tool_from_launch(
             claimed_application_id=context.get("application_id"),
             claimed_release_digest=context.get("application_release_digest"),
         )
-        requirement = service.authority.component(selected, f"skill:{skill}")
+        requirement = service.authority.component(
+            selected, f"skill:{skill}", workspace_root=Path(ctx.paths.workspace_dir()),
+        )
         return principal, launch, selected, requirement
 
     principal, launch, selected, requirement = await asyncio.to_thread(resolve_authority)
@@ -3728,11 +3731,19 @@ async def _call_tool_from_launch(
     trial_runtime = None
     try:
         if provider.runtime_root_ref != "workspace":
-            trial_runtime = await asyncio.to_thread(
-                selected_trial_exact, ctx, provider.webspace_id, provider.application_id,
-                provider.release_digest, "skill", skill, True, fresh=True,
-            )
-            if trial_runtime is None or trial_runtime.identity(skill).get("package_digest") != requirement.package_digest:
+            if isinstance(provider, RuntimeClosureProviderIdentity):
+                from adaos.services.applications.trial_runtime import NativeTrialRuntime
+
+                trial_runtime = await asyncio.to_thread(
+                    NativeTrialRuntime.resolve, ctx, provider.runtime_root_ref.removeprefix("trial:"),
+                    provider.consumer_release_digest,
+                )
+            else:
+                trial_runtime = await asyncio.to_thread(
+                    selected_trial_exact, ctx, provider.webspace_id, provider.application_id,
+                    provider.release_digest, "skill", skill, True, fresh=True,
+                )
+            if trial_runtime is None or trial_runtime.component("skill", skill) != requirement.package:
                 raise InvocationAdmissionError("binding_mismatch", "selected_provider_changed")
             manager = await _ready_trial_manager_singleflight(trial_runtime, skill)
         else:
@@ -4154,7 +4165,9 @@ def _remember_exact_execution(request: Request, response: Response, envelope: In
         "workspace" if envelope.binding.provider.runtime_root_ref == "workspace" else "trial"
     )
     response.headers["X-AdaOS-Release-Digest"] = envelope.application.release_digest
-    response.headers["X-AdaOS-Provider-Release-Digest"] = envelope.binding.provider.release_digest
+    response.headers["X-AdaOS-Provider-Kind"] = envelope.binding.provider_kind
+    if envelope.binding.provider_release_digest is not None:
+        response.headers["X-AdaOS-Provider-Release-Digest"] = envelope.binding.provider_release_digest
     response.headers["X-AdaOS-Package-Digest"] = envelope.binding.package_digest
 
 

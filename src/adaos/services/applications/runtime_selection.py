@@ -975,8 +975,10 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
 
     envelope = current_envelope()
     if envelope is not None:
-        from adaos.domain.invocation import InvocationAdmissionError
+        from adaos.domain.invocation import ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity
         from .invocation_authority import ApplicationInvocationAuthority
+        from adaos.services.mutation_lock import MutationLockTimeout, mutation_lock
+        from adaos.services.skill.runtime_env import runtime_mutation_lock_path
 
         binding = envelope.binding
         if (
@@ -988,10 +990,12 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         # Provider placement is only an address for its selection fence; the
         # caller's scoped Application authority is never reassigned to it.
         identities = {envelope.application.application_id: envelope.application}
-        other = identities.get(binding.provider.application_id)
-        if other is not None and other != binding.provider:
-            raise InvocationAdmissionError("binding_mismatch", "provider_selection_conflicts_with_host")
-        identities[binding.provider.application_id] = binding.provider
+        provider = binding.provider
+        if isinstance(provider, ApplicationExecutionIdentity):
+            other = identities.get(provider.application_id)
+            if other is not None and other != provider:
+                raise InvocationAdmissionError("binding_mismatch", "provider_selection_conflicts_with_host")
+            identities[provider.application_id] = provider
         mark_phase("application_identity_ms")
         authority = ApplicationInvocationAuthority(state_dir)
         try:
@@ -1001,14 +1005,44 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
                         identity.runtime_root_ref, identity.release_digest,
                         expected_selection=(identity.webspace_id, identity.selection_revision, identity.runtime_source),
                     ))
-                for identity in identities.values():
-                    authority.recheck(identity)
+                current = {identity.application_id: authority.recheck(identity) for identity in identities.values()}
                 mark_phase("application_channel_fence_ms")
+                if isinstance(provider, RuntimeClosureProviderIdentity):
+                    # This dependency belongs to the committed physical
+                    # closure, not to another selected Application channel.
+                    # Fence the actual slot using the existing SkillManager
+                    # lifecycle lock while the consumer's channel is leased.
+                    remaining = (envelope.control.deadline_at - time.time()
+                                 if envelope.control.deadline_at is not None else 1.0)
+                    if remaining <= 0:
+                        raise InvocationAdmissionError("deadline_exceeded", "deadline_before_execution")
+                    stack.enter_context(mutation_lock(
+                        runtime_mutation_lock_path(Path(ctx.paths.skills_dir()), skill_name),
+                        timeout_s=min(1.0, remaining),
+                    ))
+                if isinstance(provider, RuntimeClosureProviderIdentity) or provider != envelope.application:
+                    # Re-observe only the actual binding, not a complete
+                    # catalog or an installation owner's unrelated pins.
+                    owner = getattr(ctx, "authority_context", None) or ctx
+                    requirement = authority.component(
+                        current[envelope.application.application_id], binding.component_ref,
+                        workspace_root=Path(owner.paths.workspace_dir()),
+                    )
+                    if (
+                        requirement.provider.identity != provider
+                        or requirement.package_digest != binding.package_digest
+                        or requirement.version != binding.package_version
+                        or requirement.package.manifest_digest != binding.package_manifest_digest
+                    ):
+                        raise InvocationAdmissionError("binding_mismatch", "dependency_binding_changed")
+                    mark_phase("dependency_binding_fence_ms")
                 if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
                     raise InvocationAdmissionError("deadline_exceeded", "deadline_before_execution")
                 yield
         except RuntimeChannelConflict as exc:
             raise InvocationAdmissionError("context_stale", "runtime_channel_changed") from exc
+        except MutationLockTimeout as exc:
+            raise InvocationAdmissionError("binding_unavailable", "runtime_slot_busy") from exc
         return
     # Tool ingress has already resolved and authorized one exact Application
     # release before SkillManager enters this fence.  Reuse that trusted

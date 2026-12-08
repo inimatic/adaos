@@ -41,8 +41,9 @@ def current_application() -> dict[str, Any] | None:
             "session_ref": envelope.principal.session_ref,
             "webspace_id": identity.webspace_id,
             "invocation_id": envelope.invocation_id,
-            "provider_application_id": envelope.binding.provider.application_id,
-            "provider_release_digest": envelope.binding.provider.release_digest,
+            "provider_kind": envelope.binding.provider_kind,
+            "provider_application_id": envelope.binding.provider_application_id,
+            "provider_release_digest": envelope.binding.provider_release_digest,
             "provider_runtime_root_ref": envelope.binding.provider.runtime_root_ref,
         }
     return dict(value) if value is not None else None

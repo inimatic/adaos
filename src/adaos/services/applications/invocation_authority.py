@@ -13,9 +13,9 @@ import sqlite3
 from typing import Any, Mapping
 
 from adaos.domain.application import ApplicationRelease, RuntimeSelection
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import ArtifactPackageRef, canonical_payload_digest
 from adaos.domain.invocation import (
-    ApplicationExecutionIdentity, InvocationAdmissionError,
+    ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity,
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
 from .lifecycle import observe_runtime_admission
@@ -44,11 +44,26 @@ class SelectedAuthority:
 
 
 @dataclass(frozen=True, slots=True)
+class ClosureAuthority:
+    identity: RuntimeClosureProviderIdentity
+
+
+@dataclass(frozen=True, slots=True)
 class ComponentRequirement:
-    component_ref: str
-    package_digest: str
-    version: str
-    provider: SelectedAuthority
+    package: ArtifactPackageRef
+    provider: SelectedAuthority | ClosureAuthority
+
+    @property
+    def component_ref(self) -> str:
+        return self.package.key
+
+    @property
+    def package_digest(self) -> str:
+        return self.package.digest
+
+    @property
+    def version(self) -> str:
+        return self.package.version
 
 
 _OWNER_ERRORS = (
@@ -194,7 +209,20 @@ class ApplicationInvocationAuthority:
             )
         return candidates[0]
 
-    def component(self, selected: SelectedAuthority, component_ref: str) -> ComponentRequirement:
+    @staticmethod
+    def _owned_requirement(provider: SelectedAuthority, component_ref: str, expected: Mapping[str, Any]) -> ComponentRequirement:
+        packages = [
+            package for package in provider.release.project_release.components
+            if package.key == component_ref and package.digest == expected["package_digest"]
+            and package.version == expected["version"]
+        ]
+        if len(packages) != 1:
+            raise InvocationAdmissionError("binding_mismatch", "provider_package_not_declared")
+        return ComponentRequirement(packages[0], provider)
+
+    def component(
+        self, selected: SelectedAuthority, component_ref: str, *, workspace_root: Path | None = None,
+    ) -> ComponentRequirement:
         """Resolve an exact package from the invoking release closure.
 
         Shared provider selection is Application-wide (not a requirement that
@@ -206,11 +234,21 @@ class ApplicationInvocationAuthority:
         if owned and dependencies or len(owned) > 1 or len(dependencies) > 1:
             raise InvocationAdmissionError("binding_mismatch", "release_component_ambiguous")
         if owned:
-            item = owned[0]
-            return ComponentRequirement(component_ref, item["package_digest"], item["version"], selected)
+            return self._owned_requirement(selected, component_ref, owned[0])
         if not dependencies:
             raise InvocationAdmissionError("not_authorized", "component_outside_release")
         expected = dependencies[0]
+        if workspace_root is not None:
+            from .invocation_closure import observe_runtime_closure_dependency
+
+            closure = observe_runtime_closure_dependency(selected, component_ref, workspace_root)
+            if closure is not None:
+                provider, package = closure
+                return ComponentRequirement(package, ClosureAuthority(provider))
+        if selected.identity.runtime_root_ref != "workspace":
+            # A Trial must use its own admitted closure; never execute a
+            # production or other Trial copy just because it has the same id.
+            raise InvocationAdmissionError("binding_unavailable", "trial_dependency_binding_missing")
         try:
             indexed = self.navigation.component_candidates(component_ref, installed_compatibility=False)
         except _OWNER_ERRORS as exc:
@@ -222,6 +260,8 @@ class ApplicationInvocationAuthority:
         # preferring the caller's Webspace as the physical address.
         representatives: dict[str, RuntimeSelection] = {}
         for candidate in indexed.selections:
+            if candidate.runtime_root_ref != "workspace":
+                continue
             if (
                 candidate.application_id not in representatives
                 or candidate.webspace_id == selected.identity.webspace_id
@@ -244,9 +284,9 @@ class ApplicationInvocationAuthority:
             ):
                 providers.append(provider)
         if len(providers) != 1:
-            # Standalone Workspace dependency slots and remote execution are
-            # not silently selected by this first, managed local profile.
+            # The historical no-lock profile still requires a selected
+            # exact Workspace owner; an arbitrary unplaced slot is not proof.
             raise InvocationAdmissionError(
                 "binding_unavailable", "provider_ambiguous" if providers else "exact_provider_missing",
             )
-        return ComponentRequirement(component_ref, expected["package_digest"], expected["version"], providers[0])
+        return self._owned_requirement(providers[0], component_ref, expected)

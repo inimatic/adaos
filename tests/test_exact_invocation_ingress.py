@@ -14,12 +14,15 @@ from adaos.apps.api import tool_bridge
 from adaos.apps.api.auth import require_tool_caller
 from adaos.apps.api.invocation_context import CONTEXT_HEADER, WEBSPACE_HEADER
 from adaos.domain.application import ApplicationRelease
-from adaos.domain.artifact_release import ResolvedDependency, sha256_digest
+from adaos.domain.artifact_release import (
+    DependencyBinding, ResolvedDependency, WorkspaceLock, WorkspaceSlot, sha256_digest,
+)
 from adaos.domain.personalization_access import SubjectRef
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications import ApplicationAccessService, ApplicationService
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
 from adaos.services.artifact_pipeline import ContentAddressedPackageStore
+from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.desktop_access import DesktopPrincipal
 from adaos.services.scenario.webspace_runtime import canonical_materialization_identity
 from adaos.services.skill.manager import SkillManager
@@ -32,25 +35,12 @@ from test_invocation_context import (
 )
 
 
-@pytest.fixture
-def executor(world, desktop_authority, monkeypatch):
-    from adaos.services.scenario import webspace_runtime
-    from adaos.services.workspaces import index
-
-    ctx = get_ctx()
-    ctx.authority_state_dir = world.state
-    ctx.config = SimpleNamespace(node_id="local", role="hub")
-    monkeypatch.setattr(index, "get_workspace_kind", lambda _webspace: "workspace")
-    monkeypatch.setattr(tool_bridge, "is_accepting_new_work", lambda: True)
-    monkeypatch.setattr(tool_bridge, "invocation_context_service", lambda _ctx: world.service)
-    monkeypatch.setattr(tool_bridge, "_TOOL_CALL_IDEMPOTENCY_CACHE", {})
-    manager = SkillManager(git=ctx.git, paths=ctx.paths, caps=ctx.caps, settings=ctx.settings, bus=ctx.bus)
-    package = world.release.project_release.components[0]
-    env = SkillRuntimeEnvironment(skills_root=ctx.paths.skills_dir(), skill_name="worker")
+def prepare_worker_slot(manager, package, state):
+    env = SkillRuntimeEnvironment(skills_root=manager.ctx.paths.skills_dir(), skill_name="worker")
     env.prepare_version(package.version, activate_slot="A")
     slot = env.build_slot_paths(package.version, "A")
     source = slot.src_dir / "skills" / "worker"
-    ContentAddressedPackageStore(world.state / "artifact_pipeline/packages").materialize(package.digest, source)
+    ContentAddressedPackageStore(state / "artifact_pipeline/packages").materialize(package.digest, source)
     manifest = manager._load_manifest(source)
     resolved = manager._enrich_manifest(
         manifest=manifest, slot=slot, interpreter=Path(sys.executable), python_paths=[],
@@ -67,6 +57,24 @@ def executor(world, desktop_authority, monkeypatch):
     env.active_version_marker().write_text(package.version, encoding="utf-8")
     env.set_active_slot(package.version, "A")
     assert manager.runtime_status("worker")["package_digest"] == package.digest
+    return env, slot, resolved
+
+
+@pytest.fixture
+def executor(world, desktop_authority, monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.workspaces import index
+
+    ctx = get_ctx()
+    ctx.authority_state_dir = world.state
+    ctx.config = SimpleNamespace(node_id="local", role="hub")
+    monkeypatch.setattr(index, "get_workspace_kind", lambda _webspace: "workspace")
+    monkeypatch.setattr(tool_bridge, "is_accepting_new_work", lambda: True)
+    monkeypatch.setattr(tool_bridge, "invocation_context_service", lambda _ctx: world.service)
+    monkeypatch.setattr(tool_bridge, "_TOOL_CALL_IDEMPOTENCY_CACHE", {})
+    manager = SkillManager(git=ctx.git, paths=ctx.paths, caps=ctx.caps, settings=ctx.settings, bus=ctx.bus)
+    package = world.release.project_release.components[0]
+    env, slot, resolved = prepare_worker_slot(manager, package, world.state)
 
     async def actual_manager(_ctx):
         return manager
@@ -195,6 +203,122 @@ def test_shared_provider_placement_does_not_replace_caller_authority(executor, m
     assert result.json()["result"]["provider"] == "modal-app"
     assert result.headers["X-AdaOS-Release-Digest"] == value.release_digest
     assert result.headers["X-AdaOS-Provider-Release-Digest"] == world.release.release_digest
+
+
+def closure_consumer(executor, *, trial=False):
+    """Actual selected host and committed physical package binding."""
+    world = executor.world
+    package = world.release.project_release.components[0]
+    profile = operation_profile()
+    app = application("closure-consumer", "closure-page")
+    candidate = release(app, "closure-page", dependencies=(
+        ResolvedDependency("skill", "worker", package.version, package.digest),
+    ))
+    project = replace(candidate.project_release, permissions=profile.flat_permissions, release_digest=None).seal()
+    value = replace(candidate, project_release=project, permission_profile=profile,
+                    application_roles=operation_roles(profile))
+    world.store.save_application(app, expected_revision=0)
+    world.store.put_release(value)
+    if not trial:
+        world.store.save_installation(installation(value), expected_revision=0)
+    lock = WorkspaceLock(
+        lock_revision=1, updated_at="2026-12-08T00:00:00Z",
+        slots=(WorkspaceSlot("closure-consumer", project.project_id, project.version, project.release_digest),),
+        components=(*project.components, package),
+        bindings=(DependencyBinding("scenario:closure-page", package.key, package.digest),),
+    )
+    root = Path(executor.ctx.paths.workspace_dir())
+    if trial:
+        from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore, trial_workspace_root
+
+        root = trial_workspace_root(root, value.accepted_candidate_id)
+        atomic_write_json(root / ".adaos/releases" / (project.release_digest.split(":")[1] + ".json"), project.to_dict())
+        TrialActivationStore(world.state / "artifact_pipeline/trial-activations").save({
+            "schema": "adaos.trial.activation.v1", "status": "active", "data_mode": "empty",
+            "candidate_ref": {"candidate_id": value.accepted_candidate_id, "release_digest": value.release_digest},
+            "runtime_binding": {"authority": "immutable_candidate", "kind": "isolated_trial_workspace",
+                                "path": str(root), "workspace_lock_digest": lock.to_dict()["lock_digest"]},
+            "package_refs": [p.to_dict() for p in lock.components],
+        })
+    atomic_write_json(root / ".adaos/workspace.lock.json", lock.to_dict())
+    world.store.save_runtime_selection(selection(value, trial=trial), expected_revision=0)
+    executor.access.grant_access(
+        app.application_id, release_digest=value.release_digest, subject_ref="user:owner",
+        application_roles=("operator",), issuer_ref="user:owner", idempotency_key="closure-operation",
+        constraints={"platform_role": "owner"},
+    )
+    identity = canonical_materialization_identity(
+        webspace_id="desktop", scenario_id="closure-page", user_id="guest",
+        application_id=app.application_id, application_release_digest=value.release_digest,
+    )
+    convergence.publish("desktop", {
+        "scenario_id": "closure-page", "generation": "closure-generation",
+        "payload_hash": "closure-payload", "complete": True, "identity": identity,
+    }, launch_surfaces=[])
+    ref = world.service.issue(principal(), webspace_id="desktop", generation="closure-generation",
+                              scenario_id="closure-page").ref
+    return value, package, lock, root, ref
+
+
+def test_unplaced_committed_dependency_executes_without_a_provider_application(executor, monkeypatch):
+    world = executor.world
+    ApplicationRuntimeChannel(world.state, world.app.application_id).retire()
+    value, package, lock, root, ref = closure_consumer(executor)
+    monkeypatch.setattr(world.service.authority.navigation, "component_candidates", no_discovery)
+    reached = call(executor, ref, tool="read", args={"value": "closure"})
+    assert reached.status_code == 200, reached.text
+    assert reached.json()["result"]["application"] == value.application_id
+    assert reached.json()["result"]["provider"] is None
+    assert reached.headers["X-AdaOS-Provider-Kind"] == "runtime_closure"
+    assert reached.headers["X-AdaOS-Package-Digest"] == package.digest
+    assert "X-AdaOS-Provider-Release-Digest" not in reached.headers
+    # An unchanged package in a slot is insufficient after its actual
+    # dependency relation was removed, even with a still-valid launch ref.
+    atomic_write_json(root / ".adaos/workspace.lock.json", replace(
+        lock, lock_revision=2, previous_lock_revision=1, bindings=(),
+    ).to_dict())
+    denied = call(executor, ref, tool="write", request_id="unbound")
+    assert denied.status_code == 503, denied.text
+    assert denied.json()["detail"]["reason"] == "runtime_closure_dependency_unbound"
+    assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
+
+
+def test_trial_dependency_executes_its_own_isolated_copy_not_selected_workspace_provider(executor, monkeypatch):
+    from adaos.adapters.fs.path_provider import PathProvider
+    from adaos.services.applications.trial_runtime import NativeTrialRuntime
+    from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+
+    # The real native executor uses the owner's state and canonical paths.
+    # The fixture owner separates its private Application records only;
+    # align that state for the actual Candidate resolver.
+    state = executor.world.state
+
+    class OwnerPaths(PathProvider):
+        def state_dir(self):
+            return state
+
+    executor.ctx.paths = OwnerPaths(executor.ctx.settings)
+    executor.ctx.paths.ctx = executor.ctx
+    value, package, lock, root, ref = closure_consumer(executor, trial=True)
+    runtime = NativeTrialRuntime.resolve(executor.ctx, value.accepted_candidate_id, value.release_digest)
+    manager = runtime.manager()
+    prepare_worker_slot(manager, package, state)
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", no_discovery)
+    monkeypatch.setattr(executor.world.service.authority.navigation, "component_candidates", no_discovery)
+    answer = call(executor, ref, tool="write", args={"value": "trial"}, request_id="trial-bound")
+    assert answer.status_code == 200, answer.text
+    assert answer.headers["X-AdaOS-Runtime-Source"] == "trial"
+    assert answer.headers["X-AdaOS-Provider-Kind"] == "runtime_closure"
+    assert answer.headers["X-AdaOS-Package-Digest"] == package.digest
+    assert (manager.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+    assert not (state / "fixture-write-count.txt").exists()
+    # A still-selected Stable provider cannot rescue an expired isolated Trial.
+    TrialActivationStore(state / "artifact_pipeline/trial-activations").update(
+        value.accepted_candidate_id, expires_at="2000-01-01T00:00:00Z",
+    )
+    denied = call(executor, ref, tool="write", request_id="after-expiry")
+    assert denied.status_code in {403, 409}, denied.text
+    assert (manager.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
 
 
 def test_idempotent_result_cannot_bypass_current_revoked_grant(executor):

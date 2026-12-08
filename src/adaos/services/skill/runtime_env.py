@@ -46,6 +46,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import errno
+import hashlib
 import json
 import os
 import re
@@ -66,6 +67,12 @@ _SYMLINK_UNSUPPORTED_ERRNOS = {
     getattr(errno, "ENOTSUP", 95),
     getattr(errno, "EOPNOTSUPP", 95),
 }
+
+
+def runtime_mutation_lock_path(skills_root: Path, skill_name: str) -> Path:
+    """One physical skill lifecycle fence, outside the version/slot tree."""
+    identity = hashlib.sha256(str(skill_name or "").encode("utf-8")).hexdigest()
+    return Path(skills_root) / ".runtime" / ".locks" / f"{identity}.lock"
 
 
 def _version_sort_key(value: str) -> tuple[int, int, int, str]:
