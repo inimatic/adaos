@@ -374,6 +374,11 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 return
             # Some channels support exact label shortcuts. Builder reserves free
             # text for dialogue. Verified button callbacks were handled above.
+            if transport_verified:
+                # The relay can omit the workspace or use its historical "default"
+                # alias. Publish the same address that authorizes the invocation.
+                from adaos.services.yjs.webspace import coerce_webspace_id
+                webspace_id = coerce_webspace_id(webspace_id)
             conversation_id = _bound_conversation_id(webspace_id, meta)
             if conversation_id and bool(dict(meta.get("channel_capabilities") or {}).get("deterministic_actions")):
                 action_result = conversation_interactions.submit_exact_action_label(
@@ -416,8 +421,7 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
             if meta:
                 payload["_meta"] = meta
             from adaos.services import dialog_runtime
-            from adaos.services.yjs.webspace import coerce_webspace_id
-            addressed = coerce_webspace_id(webspace_id) if transport_verified else None
+            addressed = webspace_id if transport_verified else None
             try:
                 focus = dialog_runtime.transport_focus_scope(addressed, meta) if addressed else None
             except ValueError:

@@ -126,6 +126,31 @@ async def test_telegram_text_enters_canonical_dialog_with_utf8_and_route(monkeyp
     assert dispatched == ["transport:tg:bot:42:100"]
 
 
+@pytest.mark.parametrize("relay_space,expected", [(None, "desktop"), ("default", "desktop"), ("dev1-dev", "dev1-dev")])
+async def test_verified_telegram_turn_routes_to_the_workspace_in_its_invocation(monkeypatch, relay_space, expected):
+    from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
+    from adaos.services.yjs import webspace
+
+    monkeypatch.setattr(webspace, "_DEFAULT_WEBSPACE_ID", "desktop")
+    bus = LocalEventBus()
+    monkeypatch.setattr(nlu_bridge, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="sn-test"), bus=bus))
+    monkeypatch.setattr(nlu_bridge.conversation_store, "claim_transport_ingress", lambda **kw: {"claimed": True})
+    monkeypatch.setattr(nlu_bridge.conversation_store, "mark_transport_ingress_dispatched", lambda _: None)
+    observed = []
+    def receive(event):
+        routed = event.payload.get("webspace_id")
+        observed.append((routed, current_invocation()["webspace_id"], bool(dialog_source_message_id(routed))))
+    bus.subscribe("dialog.user_message", receive)
+    nlu_bridge.register_chat_nlu_bridge(bus)
+    envelope = _telegram_envelope()
+    envelope["payload"]["route"] = {"via": "alias", "dialog_channel_id": "builder"}
+    if relay_space is not None:
+        envelope["payload"]["route"]["webspace_id"] = relay_space
+    bus.publish(Event(type="tg.input.sn-test", source="io.nats", ts=1, payload=envelope))
+    assert await bus.wait_for_idle(timeout=1)
+    assert observed == [(expected, expected, True)]
+
+
 async def test_duplicate_telegram_update_is_not_dispatched_again(monkeypatch) -> None:
     bus = LocalEventBus()
     dialog_events: list[Event] = []
