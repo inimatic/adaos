@@ -43,7 +43,17 @@ def test_local_eventbus_stamps_current_invocation_ref_without_mutating_event(mon
     bus.subscribe("demo.event", lambda event: events.append(event))
     original = Event(
         type="demo.event",
-        payload={"value": 1, "_meta": {"event": {"invocation_ref": forged.to_dict()}}},
+        payload={
+            "value": 1,
+            "_meta": {
+                "event": {
+                    "event_id": "evt-child",
+                    "trace_id": "trace-current",
+                    "cause_event_id": "evt-parent",
+                    "invocation_ref": forged.to_dict(),
+                }
+            },
+        },
         source="test",
         ts=12.0,
     )
@@ -52,7 +62,11 @@ def test_local_eventbus_stamps_current_invocation_ref_without_mutating_event(mon
 
     assert original.payload["_meta"]["event"]["invocation_ref"] == forged.to_dict()
     assert events[0] is not original
-    assert normalize_event_envelope(events[0]).invocation_ref == admitted
+    observed = normalize_event_envelope(events[0])
+    assert observed.invocation_ref == admitted
+    assert observed.event_id == "evt-child"
+    assert observed.trace_id == "trace-current"
+    assert observed.cause_event_id == "evt-parent"
 
 
 def test_local_eventbus_preserves_external_ref_without_local_admission(monkeypatch) -> None:
