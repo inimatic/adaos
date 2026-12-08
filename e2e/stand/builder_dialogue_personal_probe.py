@@ -56,21 +56,26 @@ def respond_personal(text, *, model, scope, frame, conversation_context, request
     return {**result, "transport": "personal-codex", "model": model, "context_read": {"reads": reads}}
 
 
-def infer_personal(text, *, model, scope, tools):
-    """Run the read-only qualification transport with the caller's exact MCP context."""
+def _signed_in_codex():
     executable = shutil.which("codex")
     if not executable:
         raise RuntimeError("The personal qualification requires the Codex CLI")
     status = subprocess.run([executable, "login", "status"], capture_output=True, timeout=15)
     if status.returncode or b"chatgpt" not in (status.stdout + status.stderr).lower():
         raise RuntimeError("Sign in to Codex with the selected ChatGPT account")
+    return executable
+
+
+def infer_personal(text, *, model, scope, tools):
+    """Run the read-only qualification transport with the caller's exact MCP context."""
+    executable = _signed_in_codex()
     with TemporaryDirectory(prefix="dialogue-", dir=scope) as work:
         directory = Path(work).resolve()
         spec = directory / "view.json"
         spec.write_text(json.dumps({"view": tools.view, "history": tools.history, "evidence": tools.evidence},
                                    ensure_ascii=False), encoding="utf-8")
         schema = directory / "response.json"
-        schema.write_text(json.dumps(dialogue.RESPONSE), encoding="utf-8")
+        schema.write_text(json.dumps(tools.reply_format()["format"]["schema"]), encoding="utf-8")
         answer = directory / "answer.json"
         cli = [executable, "-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
                "--skip-git-repo-check", "-s", "read-only", "--disable", "shell_tool", "--disable", "apps",
@@ -86,6 +91,24 @@ def infer_personal(text, *, model, scope, tools):
             names = [entry["name"] for entry in reads]
             raise RuntimeError(f"Expected {dialogue.READ['name']} first and at most {tools.max_tool_calls} reads; got {names}")
         return answer.read_text(encoding="utf-8"), reads
+
+
+def generate_personal_prototype(request, *, directory):
+    """Qualify the native generation input independently with the signed-in Codex CLI."""
+    executable = _signed_in_codex()
+    directory.mkdir()
+    schema, answer = directory / "candidate-schema.json", directory / "candidate.json"
+    schema.write_text(json.dumps(request["text"]["format"]["schema"]), encoding="utf-8")
+    prompt = "\n\n".join([request.get("instructions") or "", *(part["content"] for part in request["inputs"])])
+    command = [executable, "-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+               "--skip-git-repo-check", "-s", "read-only", "--disable", "shell_tool", "--disable", "apps",
+               "--disable", "multi_agent", "-m", request["model"], "-c", 'model_reasoning_effort="low"',
+               "--output-schema", str(schema.resolve()), "-o", str(answer.resolve()), "-"]
+    run = subprocess.run(command, input=prompt.encode("utf-8"), cwd=directory, capture_output=True, timeout=300)
+    if run.returncode or not answer.is_file():
+        (directory / "provider.stderr").write_bytes(run.stderr)
+        raise RuntimeError(f"The independent subscription generation exited {run.returncode}")
+    return answer.read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":

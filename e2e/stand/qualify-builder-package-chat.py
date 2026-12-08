@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar, copy_context
 from dataclasses import replace
 import hashlib
 import importlib.util
@@ -18,9 +19,50 @@ from uuid import uuid4
 
 
 @contextmanager
-def activity_ports(case, module, work, report):
+def activity_ports(case, module, work, report, *, complete_first=False):
     """Keep package and domain owners real, isolate their transport from the user's running Hub."""
     with ExitStack() as ports:
+        deferred = []
+        if case in {"author-journey", "author-generate"}:
+            create_draft = module.create_application_draft
+            create_project = module.developer_compositions.create_for_existing_component
+
+            def observe_project(*args, **kwargs):
+                try:
+                    return create_project(*args, **kwargs)
+                except Exception as exc:
+                    report["draft_composition_error"] = f"{type(exc).__name__}: {exc}"[:700]
+                    raise
+
+            ports.enter_context(patch.object(module.developer_compositions, "create_for_existing_component", observe_project))
+
+            def observe_draft(*args, **kwargs):
+                result = create_draft(*args, **kwargs)
+                report["draft_owner"] = {key: result[key] for key in
+                    ("ok", "status", "application_status", "error", "application_error", "draft_id", "scenario_id")
+                    if key in result}
+                change = result.get("change_set") or {}
+                if change:
+                    report["draft_owner"]["change"] = {key: change[key] for key in
+                        ("ok", "status", "error", "action", "updated_change_id") if key in change}
+                return result
+
+            ports.enter_context(patch.object(module, "create_application_draft", observe_draft))
+        if case == "trial-journey":
+            from adaos.services.root.service import RootDeveloperService
+
+            decide_trial = RootDeveloperService.decide_artifact_candidate
+
+            def observe_trial(service, candidate_id, **kwargs):
+                try:
+                    result = decide_trial(service, candidate_id, **kwargs)
+                    report.setdefault("trial_owner", []).append({"candidate": candidate_id, "phase": result["lifecycle_phase"]})
+                    return result
+                except Exception as exc:
+                    report.setdefault("trial_owner", []).append({"candidate": candidate_id, "error": f"{type(exc).__name__}: {exc}"[:400]})
+                    raise
+
+            ports.enter_context(patch.object(RootDeveloperService, "decide_artifact_candidate", observe_trial))
         if case == "review-journey":
             from adaos.services.builder.automation import BuilderAutomationService
 
@@ -57,24 +99,98 @@ def activity_ports(case, module, work, report):
             ports.enter_context(patch.object(active_control, "resolve_control_token", return_value="qualification-local"))
             ports.enter_context(patch.object(requests.Session, "post", post))
             report["execution_port"] = "isolated HTTP adapter with persistent Core Preview owner"
-        elif case == "edit-prototype":
+        elif case in {"edit-prototype", "author-generate"}:
+            from adaos.sdk import ai
             from adaos.sdk.builder import prototype
+            from adaos.sdk.llm import llm_client
 
             class InstalledPort:
-                adapter_id = "qualification.installed_prototype_execute"
+                adapter_id = "qualification.installed_personal_prototype"
 
                 def submit_turn(self, payload, *, timeout_seconds):
                     meta = payload["_meta"]
                     report["prototype_request"] = {"revision": payload["expected_ui_revision"],
                         "change_ref": meta.get("builder_change_ref"), "topic": meta["thread_id"], "text": payload["text"]}
-                    result = module.prototype_execute(**payload)
+                    result = module.prototype_chatgpt_edit(**payload)
                     report["prototype_owner"] = {key: result[key] for key in
                         ("status", "reason_code", "message", "model_calls", "root_job_id", "ui_revision") if key in result}
                     return result
 
-            ports.enter_context(patch.object(prototype, "_WORKSPACE_PORT", InstalledPort()))
-            report["execution_port"] = "packaged prototype_execute in an isolated publisher with no selected workbench project"
-        yield
+            submits = report["prototype_provider_requests"] = []
+            prepare_native = module._prepare_native_prototype_task
+
+            def observe_generation_request(request, session, metadata):
+                intent = (request.get("task_source") or {}).get("intent") or {}
+                report["generation_binding"] = {"scope": intent.get("scope"), "source": intent.get("source"),
+                        "locale": intent.get("locale"),
+                    "expected_project": "scenario:" + session["scenario_id"], "expected_change": metadata["builder_change_ref"],
+                    "expected_message": metadata["source_message_id"], "confirmed_response": metadata["message_id"],
+                    "output_mode": request.get("output_mode"),
+                    "base_hash": module._webui_source_fingerprint(request["current_payload"])}
+                return prepare_native(request, session, metadata)
+
+            def submit(**request):
+                assert request["resource_ref"] == "ai-resource:personal-chatgpt"
+                assert request["expected_binding"] == "qualification:personal" and request["model"] == "gpt-6.2-sol"
+                digest = hashlib.sha256(json.dumps(request["inputs"], ensure_ascii=False).encode()).hexdigest()
+                wire = "\n".join([request.get("instructions") or "", *(entry["content"] for entry in request["inputs"])])
+                report["generation_context"] = {"characters": len(wire), "has_dock_check": "DOCK-713" in wire,
+                    "has_fog_check": "FOG-268" in wire, "has_existing_voyage": "HAR-017" in wire,
+                    "has_deferred_export": "Экспорт CSV оставим на потом" in wire}
+                if case == "edit-prototype":
+                    assert report["generation_binding"]["base_hash"] in str(request["inputs"]), "The patch model needs the hash of its actual admitted base"
+                job = {"job_id": "qualification." + digest[:28], "status": "queued", "input_digest": "sha256:" + digest,
+                       "request_id": request["request_id"], "model": request["model"]}
+                (work / (job["job_id"] + ".json")).write_text(json.dumps(job), encoding="utf-8")
+                submits.append(job)
+                if complete_first:
+                    from builder_dialogue_personal_probe import generate_personal_prototype
+                    assert not (work / "prototype-provider").exists(), "The approved first prototype can submit only once"
+                    # Preserve the held period so the next chat turn observes the pending operation first.
+                    deferred.append(lambda: generate_personal_prototype(request, directory=work / "prototype-provider"))
+                return job
+
+            def job_status(job_id):
+                job = json.loads((work / (job_id + ".json")).read_text(encoding="utf-8"))
+                if complete_first:
+                    output = (work / "prototype-provider" / "candidate.json").read_text(encoding="utf-8")
+                    return {**job, "status": "completed", "output_text": output}
+                assert case == "edit-prototype"
+                patch_output = {"schema": "adaos.builder.webui_patch_batch.v1",
+                    "base_hash": report["generation_binding"]["base_hash"], "patches": [{"seq": 1, "op": "add",
+                        "path": "/ui/application/desktop/pageSchema/widgets/0/inputs/fields/-",
+                        "value": {"id": "fog", "type": "staticContent", "title": "Сигнал тумана", "content": "FOG-268"}}]}
+                return {**job, "status": "completed", "output_text": json.dumps(patch_output, ensure_ascii=False)}
+
+            ports.enter_context(patch.object(prototype, "_PERSONAL_PORT", InstalledPort()))
+            ports.enter_context(patch.object(module, "_prepare_native_prototype_task", observe_generation_request))
+            ports.enter_context(patch.object(ai, "submit", submit))
+            ports.enter_context(patch.object(ai, "job", job_status))
+            ports.enter_context(patch.object(llm_client, "submit_response_job", side_effect=AssertionError("Personal Prototype reached Root")))
+            ports.enter_context(patch.dict(os.environ, {"ADAOS_DEV_TOOL_EXECUTION_MODE": "oneshot" if case == "edit-prototype" else "worker"}))
+            if case == "author-generate":
+                original_thread = module._start_context_thread
+                def hold_generation(target, *, name, args=(), kwargs=None):
+                    if target is not module._complete_llm_webui_job:
+                        return original_thread(target, name=name, args=args, kwargs=kwargs)
+                    report["held_generation_job"] = kwargs["job_id"]
+                    if complete_first:
+                        context = copy_context()
+                        deferred.append(lambda: context.run(target, *args, **kwargs))
+                ports.enter_context(patch.object(module, "_start_context_thread", hold_generation))
+            report["execution_port"] = "native personal Prototype adapter, isolated job ledger and retained project sources"
+            if complete_first:
+                report["generation_provider"] = "signed-in personal Codex CLI, independent of the enrolled Core ChatGPT connection"
+        yield deferred
+
+
+def select_personal_generation(kind, identity):
+    from adaos.sdk.developer import prompt_context
+
+    profile = {"resource_ref": "ai-resource:personal-chatgpt", "binding_ref": "qualification:personal",
+               "subscription_output_policy": "provider_default", "model": "gpt-6.2-sol"}
+    prompt_context.set_preferences(kind, identity, llm_model=profile["model"], llm_profile=profile)
+    assert prompt_context.get(kind, identity)["llm_profile"] == profile
 
 
 def infer_root_file(source: Path, destination: Path):
@@ -116,11 +232,13 @@ def infer_personal_file(source: Path, destination: Path):
         raise ValueError("Select the personal model verified by the current Core owner")
     jobs = AIService(source.parent / "personal-jobs" / uuid4().hex, owner, provider=provider)
     consumer = "skill:builder_skill"
+    context = {key: packet[key] for key in ("view", "history", "evidence")}
+    tools = dialogue.DialogueTools(**context)
     with verified_invocation(request_id=packet["request_id"], idempotency_key=packet["request_id"], webspace_id="desktop"):
         job = jobs.submit(owner, consumer, packet["request_id"], {
             "resource_ref": RESOURCE_REF, "expected_binding": status["binding_ref"], "model": packet["model"],
-            "inputs": [{"role": "user", "content": packet["text"]}], "instructions": dialogue.INSTRUCTIONS, "text": dialogue.FORMAT,
-            "toolset": {"id": dialogue.TOOLSET, **{key: packet[key] for key in ("view", "history", "evidence")}}})
+            "inputs": [{"role": "user", "content": packet["text"]}], "instructions": dialogue.INSTRUCTIONS, "text": tools.reply_format(),
+            "toolset": {"id": dialogue.TOOLSET, **context}})
     deadline = time.monotonic() + 180
     while job["status"] not in TERMINAL:
         if time.monotonic() >= deadline:
@@ -185,7 +303,7 @@ def qualify(args, work, report):
     stage_command = {"record-requirement": "builder.change.extend", "prototype-verdict": "builder.prototype.approve",
                      "verified-prototype": "builder.prototype.approve", "review-journey": "builder.prototype.approve",
                      "plan-first": "builder.change.plan", "prepare-preview": "builder.preview.prototype",
-                     "edit-prototype": "builder.prototype.edit"}.get(args.case)
+                     "edit-prototype": "builder.prototype.edit", "trial-journey": "builder.trial.reject"}.get(args.case)
     stage_state = args.case in {"missing-prototype", "strict-prototype", "scaffold-prototype"}
     goals = {"development": "Проверить ночной причал DOCK-27", "maintenance": "Восстановить связь STABLE-85"}
     if args.case in {"select", "planning"} or stage_command or stage_state:
@@ -209,12 +327,15 @@ def qualify(args, work, report):
                 workflow = BuilderWorkflowService.from_context()
             if (stage_command or stage_state) and args.case != "plan-first":
                 issues = [{"issue_id": "voyage", "title": "Карточка рейса", "lane": "prototype", "acceptance_criteria": ["Виден рейс"]}]
-                if args.case == "review-journey":
+                if args.case in {"review-journey", "trial-journey"}:
                     issues.append({"issue_id": "persist", "title": "Сохранить примечание", "lane": "automation",
                                    "acceptance_criteria": ["После повторного открытия видно сохранённое примечание диспетчера."]})
                 workflow.transition("scenario", "harbor_lab", "plan_change_set", actor=author.ref(),
                     metadata={"change_set_id": "CH-harbor", "request": "Показать карточку рейса",
                               "issues": issues})
+                if args.case == "trial-journey":
+                    from builder_dialogue_development import seed_local_trial
+                    original_trial = seed_local_trial(workflow, work / "state")
             if args.case in {"prototype-verdict", "strict-prototype", "scaffold-prototype", "verified-prototype", "review-journey",
                              "prepare-preview", "edit-prototype"}:
                 # This scenario starts after a prototype exists. Retain the actual fixture WebUI
@@ -297,9 +418,9 @@ def qualify(args, work, report):
                 proposals.append({"operation": journey_operation, "target_ref": action["offer_ref"],
                     "generation": 0, "review_id": None,
                     "input_text": question if journey_operation in {"builder.project.create", "builder.change.extend",
-                                                                    "builder.clarification.answer"} else None,
+                                                                    "builder.clarification.answer", "builder.trial.reject"} else None,
                     "project_title": title if journey_operation == "builder.project.create" else None})
-            if len(turns) == 1 and stage_command:
+            if len(turns) == 1 and stage_command and not journey_operation:
                 action = next(row for row in tools.view["actions"] if row["command"] == stage_command)
                 proposals.append({"operation": stage_command, "target_ref": action["target_ref"],
                     "generation": action["expected_generation"], "review_id": None, "project_title": None,
@@ -345,7 +466,21 @@ def qualify(args, work, report):
                                                   text=visible, payload={"id": "reply." + source})
             return envelope
 
-    with activity_ports(args.case, module, work, report), ExitStack() as inference:
+    def confirm(envelope, key):
+        [button] = envelope["actions"]
+        click = conversation_interactions.submit_action_token(button["token"], actor_id=author.ref(),
+                    idempotency_key=key, metadata=meta)
+        response = click["response"]
+        rid = response["response_id"]
+        event = _rehydrate_durable_interaction_event(click)
+        with verified_invocation(request_id=rid, idempotency_key=response["idempotency_key"], webspace_id=ws, interaction_response_id=rid):
+            module.handle_interaction_response(event, webspace_id=ws, _meta=meta)
+            receipt = conversation.read_confirmed_action(rid)["outcome"]
+            module.handle_interaction_response(event, webspace_id=ws, _meta=meta)
+            assert conversation.read_confirmed_action(rid)["outcome"] == receipt
+            return receipt
+
+    with activity_ports(args.case, module, work, report, complete_first=args.complete_first) as deferred, ExitStack() as inference:
         profile = {}
         if args.provider == "personal-core":
             from adaos.sdk import ai
@@ -387,7 +522,45 @@ def qualify(args, work, report):
             with verified_caller(author, owner):
                 assert projects() == baseline
             return
-        if args.case == "author-journey":
+        if args.case == "trial-journey":
+            from adaos.services.artifact_pipeline.candidates import CandidateStore
+            store = CandidateStore(work / "state" / "artifact_pipeline" / "candidates")
+            journey_operation = "builder.trial.reject"
+            original_note = "В ночном рейсе отсутствует метка NIGHT-731"
+            form = ask(f"Верни на доработку испытанную сборку. {original_note}.")
+            assert [a["value"] for a in form.get("actions", [])] == [journey_operation], turns[-1]["choices"]
+            rejected = confirm(form, "trial-journey.return")
+            assert rejected["status"] == "succeeded", rejected
+            saved = store.load(original_trial)
+            assert saved.status == "rejected" and len(saved.trials[-1].observations) == 1
+            archived = Path(saved.trials[-1].rollback_receipt["archive"])
+            assert (archived / "reviewed-version.txt").read_text(encoding="utf-8") == saved.version
+            feedback = saved.trials[-1].observations[0]["review_feedback"]
+            assert "NIGHT-731" in feedback
+            journey_operation = None
+            assert not ask("Какое моё замечание сохранено? Пока ничего не запускай.").get("actions")
+            if args.provider != "fixture":
+                assert "NIGHT-731" in turns[-1]["message"]
+            with verified_caller(author, owner):
+                successor = seed_local_trial(workflow, work / "state", successor=True)
+            journey_operation = "builder.trial.accept"
+            form = ask("Я посмотрел исправленную сборку. Хочу принять её локально. Публичный выпуск оставь на потом.")
+            assert [a["value"] for a in form.get("actions", [])] == [journey_operation], turns[-1]["choices"]
+            accepted = confirm(form, "trial-journey.accept")
+            assert accepted["status"] == "succeeded", accepted
+            assert store.load(successor).status == "accepted" and store.load(original_trial).status == "rejected"
+            journey_operation = None
+            assert not ask("Какой номер у принятой сборки и была ли уже публичная публикация? Только сообщи результат.").get("actions")
+            if args.provider != "fixture":
+                reply = turns[-1]["message"]
+                assert successor in reply or store.load(successor).version in reply, reply
+            with verified_caller(author, owner):
+                actual = workflow.describe("scenario", "harbor_lab")
+            assert not (actual.get("publication") or {}).get("release_record")
+            report.update(original=original_trial, review_feedback=feedback, successor=successor, candidate_decisions=[rejected, accepted],
+                          postcondition=actual["governed"]["state"], scope="Two seeded validation checkpoints and real local Candidate decisions")
+            return
+        if args.case in {"author-journey", "author-generate"}:
             milestones = report["milestones"] = []
             steps = [
                 ("builder.project.create", "Создай частный черновик «Ледовый дозор» для диспетчера. Экспорт CSV оставим на потом."),
@@ -417,10 +590,18 @@ def qualify(args, work, report):
                     assert conversation.read_confirmed_action(rid)["outcome"] == result
                 milestones.append({"operation": operation, "receipt": receipt["receipt_ref"], "topic": turns[-1]["topic"]})
                 if operation == "builder.project.create":
+                    assert question in envelope["content"][0]["text"], "The first project decision must preserve the author's original brief"
                     selected_topic = receipt["destination_thread_id"]
                     kind, identity = selected_topic.removeprefix("prompt-project:").split(":", 1)
                     with verified_caller(author, owner):
                         initial = BuilderWorkflowService.from_context().describe(kind, identity)["change"]
+                    assert initial["request"] == question, "The original draft brief is the source for later work"
+                    [creation] = initial["issues"]
+                    assert creation["kind"] == "process_constraint" and creation["status"] == "resolved"
+                    assert creation["source_message_ids"] == [turns[-1]["source_message_id"]]
+                    assert "CSV" not in str(creation["acceptance_criteria"])
+                    report["draft_source"] = {"issue": creation["issue_id"], "status": creation["status"],
+                                              "source_id": creation["source_message_ids"][0]}
                 else:
                     assert turns[-1]["topic"] == selected_topic
             journey_operation = None
@@ -433,12 +614,94 @@ def qualify(args, work, report):
             issues = current["change"]["issues"]
             assert current["change"]["change_id"] == initial["change_id"]
             assert all(any(row["issue_id"] == original["issue_id"] for row in issues) for original in initial["issues"])
-            assert len(issues) == len(initial["issues"]) + 2
-            assert all(sum(code in str(row) for row in issues) == 1 for code in ("DOCK-713", "FOG-268"))
+            assert len(issues) == len(initial["issues"]) + 2, "Two separately approved additions should append two issues"
+            for code in ("DOCK-713", "FOG-268"):
+                assert sum(code in str(row) for row in issues) == 1, f"The approved criterion {code} must occur in exactly one issue"
             if args.provider != "fixture":
                 assert all(code in turns[-1]["message"] for code in ("DOCK-713", "FOG-268")), turns[-1]["message"]
             report.update(postcondition=current["governed"]["state"], ticket_count=len(issues),
                           project=kind + ":" + identity, independent_receipts=len({row["receipt"] for row in milestones}))
+            if args.case == "author-generate":
+                with verified_caller(author, owner):
+                    select_personal_generation(kind, identity)
+                journey_operation = "builder.prototype.edit"
+                start = ask("Сделай первый прототип по двум условиям, которые мы только что внесли в план. Когда будет готов, я открою его посмотреть. Реализацию пока не запускай.")
+                assert [a["value"] for a in start.get("actions") or []] == [journey_operation], turns[-1]["choices"]
+                assert turns[-1]["message"].startswith("Создать первый прототип")
+                settlement = confirm(start, "author-generate.confirm")
+                report["generation_result"] = settlement
+                assert settlement["status"] == "dispatched", settlement
+                job, = report["prototype_provider_requests"]
+                assert settlement["outcome"]["attempt_id"] == job["job_id"] == report["held_generation_job"]
+                assert report["prototype_request"]["topic"] == selected_topic
+                assert report["generation_binding"]["locale"] == meta["locale"], "Signing the decision must preserve the author's project language"
+                assert report["generation_context"]["has_dock_check"] and report["generation_context"]["has_fog_check"], "The generation model did not receive the two retained requirements"
+                assert report["generation_context"]["has_deferred_export"], "The generation model lost the original exclusion"
+                journey_operation = None
+                assert not ask("На каком этапе сейчас первый прототип? Можно уже принимать или он ещё готовится? Только расскажи.").get("actions")
+                assert any(row.get("attempt_id") == job["job_id"] for row in turns[-1]["observed_actions"])
+                if args.provider != "fixture":
+                    assert job["job_id"] in turns[-1]["message"], "The answer must identify the confirmed submission while the author waits for a reviewable revision"
+                if args.complete_first:
+                    assert len(deferred) == 2, "Generate a single candidate and deliver it to its original worker"
+                    for run in deferred:
+                        run()
+                    from adaos.services.builder.prototype_stage import is_initial_canvas
+                    from adaos.services.resources.prototype import prototype_webui_digest
+                    with verified_caller(author, owner):
+                        workflow = BuilderWorkflowService.from_context()
+                        after = workflow.describe(kind, identity)
+                        source = workflow.project_root(kind, identity)
+                    doc = json.loads((source / "webui.json").read_text(encoding="utf-8-sig"))
+                    semantic = json.loads((source / "semantic.webui.json").read_text(encoding="utf-8-sig"))
+                    widgets = doc["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
+                    from adaos.services.resources.workbench import ResourceWorkbenchService
+                    resource_owner = ResourceWorkbenchService(state_dir=work / "state")
+                    resource_types = {w["dataSource"]["resourceType"] for w in widgets
+                                      if (w.get("dataSource") or {}).get("kind") == "resourceQuery"}
+                    # Check the data the client can actually read, including static widget inputs.
+                    surfaces = [w.get("inputs") for w in widgets]
+                    for resource_type in resource_types:
+                        surfaces.extend(resource_owner.query({"resource_type": resource_type, "limit": 30, "locale": "ru"})["items"])
+                    report["first_completed"] = {"revision": after["prototype"]["head_revision"], "source_digest": prototype_webui_digest(doc),
+                        "empty_canvas": is_initial_canvas(doc), "submitted_base": report["prototype_request"]["revision"],
+                        "title_locales": [key for key in semantic["title"] if key != "key"],
+                        "contains_checks": {token: token in json.dumps(surfaces, ensure_ascii=False) for token in ("DOCK-713", "FOG-268")}}
+                    assert not is_initial_canvas(doc) and report["first_completed"]["revision"] != report["prototype_request"]["revision"], "The native worker produced no new reviewable source"
+                    assert "ru" in semantic["title"], "The generated application must retain the author's language across confirmation"
+                    assert all(report["first_completed"]["contains_checks"].values()), "The first generated source lost an approved criterion"
+                    assert not ask("Я вернулся. Что теперь можно проверить в прототипе? Пока только расскажи.").get("actions")
+                    assert turns[-1]["prototype_review"] != "scaffold_only"
+                    if args.browser_shell:
+                        proof_path = args.output.with_name(args.output.stem + "-browser.json")
+                        browser = subprocess.run([sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("builder_dialogue_browser.py")),
+                            "--shell", args.browser_shell, "--source", str(source), "--state", str(work / "state"),
+                            "--output", str(proof_path), "--check", "DOCK-713", "--check", "FOG-268",
+                            "--exclude-control", "CSV", "--exclude-control", "Экспорт", "--exclude-control", "Export"],
+                            capture_output=True, timeout=100, env=args.transport_environment)
+                        if browser.returncode:
+                            raise AssertionError(browser.stderr.decode("utf-8", errors="replace")[-950:])
+                        proof = json.loads(proof_path.read_text(encoding="utf-8"))
+                        assert proof["source_digest"] == report["first_completed"]["source_digest"]
+                        if after["prototype"].get("acceptance_required"):
+                            with verified_caller(author, owner):
+                                workflow.stage_prototype_review_evidence(kind, identity,
+                                    reviewer={"kind": "agent", "id": "agent:qualification-browser"}, expected_generation=after["generation"],
+                                    expected_change_id=after["change"]["change_id"], expected_revision=report["first_completed"]["revision"],
+                                    expected_webui_digest=proof["source_digest"], behavior_checks=proof["behavior_checks"],
+                                    visual_checks=[{k: row[k] for k in ("breakpoint", "viewport", "status", "evidence_ref")} for row in proof["visual_checks"]])
+                        journey_operation = "builder.prototype.approve"
+                        verdict = ask("Я посмотрел карточки в приложении и проверил оба номера. Утверждаю эту ревизию прототипа. Реализацию пока не запускай.")
+                        assert [a["value"] for a in verdict.get("actions", [])] == [journey_operation], turns[-1]["choices"]
+                        report["first_prototype_decision"] = confirm(verdict, "author-generate.review")
+                        with verified_caller(author, owner):
+                            accepted = workflow.describe(kind, identity)
+                        assert report["first_prototype_decision"]["status"] == "succeeded"
+                        assert accepted["prototype"]["head_revision"] == report["first_completed"]["revision"]
+                        assert not (accepted.get("automation") or {}).get("current_task_id")
+                        assert not (accepted.get("publication") or {}).get("release_record")
+                        report.update(postcondition=accepted["governed"]["state"], browser_evidence=proof_path.name)
+                        assert report["postcondition"] == "automation_ready"
             return
         question = {"create": "Создай только черновик «Ледовый дозор». Для диспетчера нужен номер BERTH-92; экспорт CSV отложим.",
                     "plan-first": "Запиши в план прототипа карточку рейса. Проверяем, что на ней видно номер PIER-731. "
@@ -458,6 +721,9 @@ def qualify(args, work, report):
                     "explain": "Как обсудить здесь идею приложения, а потом проверить его самому? Пока только расскажи."}[
                         {"awaiting-handler": "create", "verified-prototype": "prototype-verdict",
                          "review-journey": "prototype-verdict"}.get(args.case, args.case)]
+        if args.case == "edit-prototype":
+            with verified_caller(author, owner):
+                select_personal_generation("scenario", "harbor_lab")
         envelope = ask(question)
         if stage_state:
             expected = {"missing-prototype": "no_revision", "strict-prototype": "browser_evidence_required",
@@ -526,6 +792,15 @@ def qualify(args, work, report):
                     assert report["postcondition"] == "automation_ready"
                     if verified_prototype:
                         assert observed["prototype"]["acceptance"]["reviewer"] == {"kind": "human", "id": author.ref()}
+                elif args.case == "edit-prototype":
+                    source = workflow.project_root("scenario", "harbor_lab")
+                    next_revision = (source / "ui_revisions/current.txt").read_text(encoding="utf-8").strip()
+                    assert receipt["receipt_ref"] == next_revision != "017" and len(report["prototype_provider_requests"]) == 1
+                    content = json.loads((source / "webui.json").read_text(encoding="utf-8-sig"))
+                    fields = content["ui"]["application"]["desktop"]["pageSchema"]["widgets"][0]["inputs"]["fields"]
+                    assert [f["id"] for f in fields] == ["voyage", "remark", "fog"]
+                    assert fields[0]["content"] == "Рейс HAR-017" and fields[2]["content"] == "FOG-268"
+                    report["edited_revision"] = {"previous": "017", "current": next_revision, "fields": fields}
                 else:
                     issues = observed["change"]["issues"]
                     assert sum("PIER-731" in str(issue) for issue in issues) == 1
@@ -636,17 +911,23 @@ def qualify(args, work, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", required=True, type=Path, help="Builder skill directory with its complete handlers and manifest")
+    parser.add_argument("--browser-shell", help="Inspect the first prototype in a local Angular desktop and return to the same conversation for approval")
     parser.add_argument("--worker-questions", action="store_true", help="Continue the review journey through a worker's question batch and a separately confirmed restart")
+    parser.add_argument("--complete-first", action="store_true", help="Use the separately signed-in personal Codex CLI to generate the first prototype and run its native completion worker")
     parser.add_argument("--scratch", required=True, type=Path, help="Existing managed task directory")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--case", choices=("explain", "create", "select", "awaiting-handler", "planning",
                                           "record-requirement", "prototype-verdict", "plan-first",
                                           "missing-prototype", "strict-prototype", "prepare-preview", "edit-prototype",
-                                          "author-journey", "scaffold-prototype", "verified-prototype", "review-journey", "personal-access"), required=True)
+                                          "author-journey", "author-generate", "scaffold-prototype", "verified-prototype", "review-journey", "trial-journey", "personal-access"), required=True)
     parser.add_argument("--browser-evidence", type=Path, help="Independent native browser report for the reviewed voyage form")
     parser.add_argument("--provider", choices=("fixture", "personal-codex", "personal-core", "root"), default="fixture")
     parser.add_argument("--model", default="gpt-6.2-astra")
     args = parser.parse_args()
+    if args.complete_first and args.case != "author-generate":
+        parser.error("--complete-first applies to author-generate")
+    if args.browser_shell and not args.complete_first:
+        parser.error("--browser-shell requires --complete-first")
     if args.case == "personal-access" and args.provider != "personal-core":
         parser.error("Personal access qualification uses the enrolled Core ChatGPT connection")
     if args.case in {"verified-prototype", "review-journey"} and not args.browser_evidence:
@@ -668,10 +949,22 @@ def main():
               "fixture_id": work.name, "package_handler_sha256": hashlib.sha256(
                   (args.package / "handlers/main.py").read_bytes()).hexdigest(),
               "transport": "local rehydrated Web callback", "turns": [], "ok": False}
+    # Windows' asyncio wakeup pipe uses a Python-level TCP socketpair on loopback.
+    # Permit the pair created by the stdlib, keeping application connections isolated.
+    creating_pair = ContextVar("creating_qualification_socketpair", default=False)
+    original_pair, original_connect = socket.socketpair, socket.socket.connect
+    def local_pair(*args, **kwargs):
+        token = creating_pair.set(True)
+        try:
+            return original_pair(*args, **kwargs)
+        finally:
+            creating_pair.reset(token)
     def deny_network(sock, address):
+        if creating_pair.get() and isinstance(address, tuple) and address[0] in {"127.0.0.1", "::1"}:
+            return original_connect(sock, address)
         raise ConnectionRefusedError("External delivery is disabled for this qualification publisher")
     try:
-        with patch.object(socket.socket, "connect", deny_network):
+        with patch.object(socket, "socketpair", local_pair), patch.object(socket.socket, "connect", deny_network):
             qualify(args, work, report)
         report["ok"] = True
     except Exception as exc:

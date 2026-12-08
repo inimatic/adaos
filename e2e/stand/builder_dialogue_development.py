@@ -7,6 +7,44 @@ from tempfile import TemporaryDirectory
 from adaos.services.builder.workflow import BuilderWorkflowService
 
 
+def seed_local_trial(workflow, state, *, successor=False):
+    """Provide an isolated, validated candidate at the boundary between the executor and the reviewer."""
+    from adaos.domain.application import utc_now
+    from adaos.domain.artifact_release import ArtifactSourceRef
+    from adaos.services.artifact_pipeline.candidates import CandidateRecord, CandidateStore, begin_trial
+    from adaos.services.artifact_pipeline.trial_activation import trial_workspace_root
+
+    project = "harbor_lab"
+    change = "CH-harbor"
+    serial = "94" if successor else "83"
+    task = "task.harbor." + serial
+    revision = ("c" if successor else "b") * 40
+    source = ArtifactSourceRef("git", "qualification/harbor", revision)
+    package = "sha256:" + ("6" if successor else "3") * 64
+    release = "sha256:" + ("5" if successor else "2") * 64
+    def record(action, **metadata):
+        workflow.transition("scenario", project, action, actor="qualification.executor", metadata=metadata)
+    if not successor:
+        record("stabilize_prototype", confirmed=True, revision="001")
+    record("automation_iteration_started" if successor else "automation_started", confirmed=True, task_id=task, change_id=change)
+    record("automation_completed", task_id=task, change_id=change)
+    record("checkpoint_recorded", confirmed=True, change_id=change, package_digest=package, source_revision=revision)
+    record("candidate_preparation_started", confirmed=True, activity_attempt_id="trial.harbor." + serial)
+    now = utc_now()
+    candidate = CandidateRecord(candidate_id="harbor-trial-" + serial, project_id=project, version="0.1." + serial,
+        source_ref=source, base_source_ref=source, base_release="0.1.0", base_release_digest="sha256:" + "1" * 64,
+        package_digest=package, release_digest=release, change_ids=(change,), created_at=now, updated_at=now, status="validated")
+    trial = begin_trial(candidate, trial_id="harbor-review-" + serial, audience="owner", data_mode="mock",
+        lock_digest=package, now=now, data_ref="fixture:harbor", isolation_evidence={"status": "verified"},
+        health_receipt={"status": "passed", "source": "isolated qualification fixture"})
+    CandidateStore(state / "artifact_pipeline" / "candidates").save(trial)
+    workspace = trial_workspace_root(state.parent / "workspace", trial.candidate_id)
+    workspace.mkdir(parents=True)
+    (workspace / "reviewed-version.txt").write_text(candidate.version, encoding="utf-8")
+    record("candidate_prepared", candidate_id=trial.candidate_id, release_digest=release, package_digest=package)
+    return trial.candidate_id
+
+
 def development_cases(scratch: Path):
     """Capture each stage before model inference. No provider or live workspace is used to advance it."""
     project = "dispatch_book"
