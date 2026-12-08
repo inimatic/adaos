@@ -11,11 +11,11 @@ import traceback
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Mapping
 
 import nats as _nats
 
-from adaos.domain import Event
+from adaos.domain import Event, has_invocation_ref_claim
 from adaos.services.core_update_policy import core_update_reactions_disabled_reason
 from adaos.services.bootstrap_runtime.nats_credentials import NatsCredentialService
 from adaos.services.bootstrap_runtime.route_tunnel_runtime import NatsRouteTunnelRuntime
@@ -73,6 +73,13 @@ from adaos.services.reliability import (
 from adaos.services.root.core_update_sync import reconcile_hub_core_update
 from adaos.services.runtime_identity import runtime_connect_name, runtime_identity_snapshot
 from adaos.services.subnet_alias import save_subnet_alias
+
+
+def _nats_ingress_has_untrusted_invocation_ref(payload: Any) -> bool:
+    """NATS input/receipt publishers cannot assert Core invocation identity."""
+
+    metadata = payload.get("_meta") if isinstance(payload, Mapping) else None
+    return has_invocation_ref_claim(metadata)
 
 
 def _sidecar_tail_log_each_enabled() -> bool:
@@ -2676,6 +2683,8 @@ async def _run_nats_root_transport(
                         data = _json.loads(msg.data.decode("utf-8"))
                     except Exception:
                         data = {}
+                    if _nats_ingress_has_untrusted_invocation_ref(data):
+                        return
                     try:
                         # Media fetch: if event includes telegram media, download to local cache and annotate path
                         p = (data or {}).get("payload") or {}
@@ -2757,7 +2766,10 @@ async def _run_nats_root_transport(
                             receipt_payload = _json.loads(msg.data.decode("utf-8"))
                         except Exception:
                             receipt_payload = {}
-                        if not isinstance(receipt_payload, dict):
+                        if (
+                            not isinstance(receipt_payload, dict)
+                            or _nats_ingress_has_untrusted_invocation_ref(receipt_payload)
+                        ):
                             return
                         try:
                             service.ctx.bus.publish(

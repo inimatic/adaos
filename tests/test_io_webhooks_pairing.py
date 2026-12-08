@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from adaos.apps.api import io_webhooks
 from adaos.adapters.db import sqlite as sqlite_db
@@ -98,6 +99,37 @@ def test_pair_create_retains_legacy_query_parameters(monkeypatch) -> None:
         "ttl_sec": 300,
     }
     assert result["pair_code"] == "XYZ789"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"invocation_ref": None},
+        {"event": {"invocation_ref": None}},
+    ],
+)
+def test_tg_input_bus_rejects_untrusted_invocation_ref(monkeypatch, metadata) -> None:
+    published: list[object] = []
+
+    class _Bus:
+        def publish(self, event) -> None:
+            published.append(event)
+
+    from adaos.services import agent_context
+
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: SimpleNamespace(bus=_Bus()))
+    app = FastAPI()
+    app.include_router(io_webhooks.router)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/io/bus/tg.input.test-hub",
+            json={"text": "hello", "_meta": metadata},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invocation_ref_is_core_owned"
+    assert published == []
 
 
 def test_pairing_schema_migrates_and_persists_webspace_route(monkeypatch, tmp_path) -> None:
