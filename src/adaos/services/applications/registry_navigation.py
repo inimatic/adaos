@@ -46,7 +46,7 @@ from .read_observation import read_phase
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 11
+NAVIGATION_PROFILE_VERSION = 12
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()

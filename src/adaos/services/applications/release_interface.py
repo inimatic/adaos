@@ -7,6 +7,7 @@ for an immutable release.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 from adaos.domain.application import ApplicationRelease
@@ -14,8 +15,14 @@ from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.artifact_release import ProjectRelease
 
 
-RELEASE_INTERFACE_COMPILER_VERSION = 3
+RELEASE_INTERFACE_COMPILER_VERSION = 4
 RELEASE_INTERFACE_SCHEMA = "adaos.application.prepared_release_interface.v1"
+_LAUNCHER_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+
+
+def is_launcher_ref(value: str) -> bool:
+    """A declared logical launcher id, distinct from a component address."""
+    return isinstance(value, str) and _LAUNCHER_REF.fullmatch(value) is not None
 
 
 def declared_release_entrypoints(
@@ -44,9 +51,13 @@ def declared_release_entrypoints(
             issues.add("duplicate_release_entrypoint")
             continue
         seen.add(entry_id)
-        # An entrypoint must be part of the exact frozen composition. A
-        # dependency or an unrelated mutable definition is not ownership.
-        if ref not in members:
+        # Scenario/component addresses must belong to the frozen
+        # composition. The existing modal Application format also declares
+        # a bare launcher ID (e.g. slideshow_skill_app). Its declaration is
+        # exact, but its component/operation binding still requires proof
+        # from the selected immutable package's actual WebUI launcher.
+        # Accepting that ID does not declare ownership of any other skill.
+        if ref not in members and not is_launcher_ref(ref):
             issues.add("entrypoint_not_in_release_composition")
             continue
         entries.append({

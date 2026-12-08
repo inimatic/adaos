@@ -9,12 +9,21 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 import hashlib
 import json
 from typing import Any, Iterator
 
+from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
 
-_INVOCATION: ContextVar[dict[str, str | None] | None] = ContextVar(
+
+@dataclass(frozen=True, slots=True)
+class _InvocationState:
+    ingress: dict[str, str | None]
+    envelope: InvocationEnvelope | None = None
+
+
+_INVOCATION: ContextVar[_InvocationState | None] = ContextVar(
     "adaos_verified_invocation",
     default=None,
 )
@@ -24,7 +33,49 @@ def current_invocation() -> dict[str, Any] | None:
     """Return a defensive copy of the current verified ingress identity."""
 
     value = _INVOCATION.get()
-    return dict(value) if value is not None else None
+    if value is None:
+        return None
+    if value.envelope is None:
+        return dict(value.ingress)
+    return {
+        **value.ingress, **value.envelope.projection(),
+        "request_id": value.envelope.control.request_id,
+        "idempotency_key": value.envelope.control.idempotency_key,
+    }
+
+
+def current_envelope() -> InvocationEnvelope | None:
+    """The admitted Core record, never reconstructed from SDK/transport args."""
+    value = _INVOCATION.get()
+    return value.envelope if value is not None else None
+
+
+@contextmanager
+def admitted_invocation(envelope: InvocationEnvelope) -> Iterator[None]:
+    """Promote the same trusted ingress to one immutable admitted identity.
+
+    Do not create a parallel ambient authority stack. A future child adapter
+    must explicitly attenuate its parent; re-entering a root scope is not a
+    child admission.
+    """
+    from adaos.services.policy.caller import current_caller, current_caller_scope
+
+    value = _INVOCATION.get()
+    scope = current_caller_scope()
+    if (
+        value is None or value.envelope is not None
+        or current_caller() != envelope.principal.actor
+        or scope is not None and scope != envelope.effective_scope
+        or value.ingress.get("request_id") not in {None, envelope.control.request_id}
+        or value.ingress.get("idempotency_key") != envelope.control.idempotency_key
+        or value.ingress.get("webspace_id") != envelope.origin.webspace_id
+    ):
+        raise InvocationAdmissionError("authority_invalid", "invocation_ingress_mismatch")
+    marker = _INVOCATION.set(_InvocationState(dict(value.ingress), envelope))
+    try:
+        yield
+    finally:
+        _INVOCATION.reset(marker)
 
 
 def dialog_source_message_id(webspace_id: str) -> str | None:
@@ -50,6 +101,8 @@ def verified_invocation(
 ) -> Iterator[None]:
     """Bind request identity and addressed webspace at trusted ingress."""
 
+    if current_envelope() is not None:
+        raise InvocationAdmissionError("authority_invalid", "nested_admission_required")
     value = {
         "request_id": str(request_id or "").strip() or None,
         "idempotency_key": str(idempotency_key or "").strip() or None,
@@ -63,11 +116,11 @@ def verified_invocation(
         value["conversation_actor_id"] = conversation_actor_id
         if conversation_focus_ref:
             value["conversation_focus_ref"] = conversation_focus_ref
-    marker = _INVOCATION.set(value)
+    marker = _INVOCATION.set(_InvocationState(value))
     try:
         yield
     finally:
         _INVOCATION.reset(marker)
 
 
-__all__ = ["current_invocation", "verified_invocation"]
+__all__ = ["admitted_invocation", "current_envelope", "current_invocation", "verified_invocation"]

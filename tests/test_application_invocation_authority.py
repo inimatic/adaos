@@ -1,0 +1,227 @@
+"""Exact selected-release invocation authority, using actual owner stores."""
+from dataclasses import FrozenInstanceError, replace
+import time
+
+import pytest
+
+from adaos.domain.artifact_release import ResolvedDependency
+from adaos.domain.invocation import (
+    ComponentBinding, InvocationAdmissionError, InvocationContractError,
+    InvocationControl, InvocationEnvelope, InvocationLaunch, InvocationOrigin,
+    InvocationPrincipal,
+)
+from adaos.domain.personalization_access import ScopeRef, SubjectRef
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications.invocation_authority import ApplicationInvocationAuthority
+from adaos.services.applications.store import ApplicationStore
+from adaos.services.policy.application import bind_application, clear_application, current_application
+from adaos.services.policy.caller import CallerAccessDenied, current_caller_scope, verified_caller
+from adaos.services.policy.invocation import (
+    admitted_invocation, current_envelope, current_invocation, verified_invocation,
+)
+from test_application_registry_navigation import application, digest, installation, release, selection
+
+
+def add_selected(store, app_id, *, presentation, supporting=(), dependencies=(),
+                 room="desktop", version="1.0.0", declared=True):
+    app = application(app_id, presentation)
+    value = release(app, presentation, supporting=supporting, dependencies=dependencies,
+                    version=version, declared=declared)
+    store.save_application(app, expected_revision=0)
+    store.put_release(value)
+    store.save_installation(installation(value), expected_revision=0)
+    store.save_runtime_selection(selection(value, room=room, trial=False), expected_revision=0)
+    return app, value
+
+
+@pytest.fixture
+def graph(tmp_path):
+    store = ApplicationStore(tmp_path)
+    provider, provider_release = add_selected(
+        store, "shared", presentation="provider", supporting=("skill:worker",), room="provider-room",
+    )
+    app, value = add_selected(
+        store, "host", presentation="page", supporting=("skill:local",),
+        dependencies=(ResolvedDependency("skill", "worker", "1.0.0", digest("skill:worker:1.0.0")),),
+    )
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
+    return store, ApplicationInvocationAuthority(tmp_path, store=store), app, value, provider, provider_release
+
+
+def prohibit_scan(*args, **kwargs):
+    pytest.fail("an addressed invocation must not enumerate unrelated owner records")
+
+
+def test_exact_launch_and_shared_binding_are_different_identities(graph, monkeypatch):
+    store, authority, app, value, provider, provider_release = graph
+    for name in ("list_applications", "list_installations", "list_runtime_selections",
+                 "runtime_selection_snapshot", "list_releases"):
+        monkeypatch.setattr(store, name, prohibit_scan)
+    host = authority.presentation("desktop", "scenario:page")
+    assert host.identity.application_id == app.application_id
+    assert host.identity.release_digest == value.release_digest
+    assert authority.recheck(host.identity).identity == host.identity
+    local = authority.component(host, "skill:local")
+    assert local.provider.identity == host.identity
+    shared = authority.component(host, "skill:worker")
+    assert shared.provider.identity.application_id == provider.application_id
+    assert shared.provider.identity.release_digest == provider_release.release_digest
+    assert shared.provider.identity.webspace_id == "provider-room"
+    assert shared.package_digest == digest("skill:worker:1.0.0")
+    with pytest.raises(InvocationAdmissionError, match="component_outside_release") as denied:
+        authority.component(host, "skill:unrelated")
+    assert denied.value.code == "not_authorized"
+
+
+def test_frozen_presentation_not_mutable_dev(graph):
+    store, authority, app, value, *_ = graph
+    store.save_application(replace(app, revision=2, entrypoints=(
+        {"entrypoint_id": "main", "presentation_ref": "scenario:other"},
+    )), expected_revision=1)
+    assert authority.presentation("desktop", "scenario:page").identity.release_digest == value.release_digest
+    with pytest.raises(InvocationAdmissionError, match="presentation_not_declared"):
+        authority.presentation(
+            "desktop", "scenario:other", materialized_application_id=app.application_id,
+            materialized_release_digest=value.release_digest,
+        )
+
+
+def test_addressed_recheck_refuses_changed_installation(graph):
+    store, authority, app, value, *_ = graph
+    identity = authority.selected("desktop", app.application_id).identity
+    store.save_installation(installation(value, revision=2), expected_revision=1)
+    with pytest.raises(InvocationAdmissionError, match="application_runtime_changed"):
+        authority.recheck(identity)
+
+
+def test_exact_dependency_does_not_substitute_another_package(graph):
+    store, authority, app, value, provider, provider_release = graph
+    new = release(provider, "provider", supporting=("skill:worker",), version="2.0.0")
+    store.put_release(new)
+    store.save_installation(installation(new, revision=2), expected_revision=1)
+    store.save_runtime_selection(selection(new, room="provider-room", revision=2, trial=False),
+                                 expected_revision=1)
+    host = authority.selected("desktop", app.application_id)
+    with pytest.raises(InvocationAdmissionError, match="exact_provider_missing"):
+        authority.component(host, "skill:worker")
+
+
+def test_ambiguous_frozen_presentation_has_no_implicit_owner(graph):
+    store, authority, *_ = graph
+    add_selected(store, "host2", presentation="page")
+    with pytest.raises(InvocationAdmissionError, match="presentation_owner_ambiguous") as error:
+        authority.presentation("desktop", "scenario:page")
+    assert error.value.code == "context_ambiguous"
+
+
+def test_legacy_release_is_not_a_frozen_launch_contract(tmp_path):
+    store = ApplicationStore(tmp_path)
+    app, value = add_selected(store, "legacy", presentation="legacy", declared=False)
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
+    authority = ApplicationInvocationAuthority(tmp_path)
+    with pytest.raises(InvocationAdmissionError, match="presentation_not_declared"):
+        authority.presentation("desktop", "scenario:legacy", materialized_application_id=app.application_id,
+                               materialized_release_digest=value.release_digest)
+
+
+def test_frozen_modal_launcher_id_is_not_a_component_address(tmp_path):
+    # This is the existing Slideshow release shape: the frozen entry is a
+    # logical launcher id, and the delivered skill owns the actual WebUI.
+    store = ApplicationStore(tmp_path)
+    app = application("modal-app", "unused")
+    app = replace(app, entrypoints=({"entrypoint_id": "main", "presentation_ref": "worker_app"},))
+    value = release(app, supporting=("skill:worker",), declared_ref="worker_app")
+    store.save_application(app, expected_revision=0)
+    store.put_release(value)
+    store.save_installation(installation(value), expected_revision=0)
+    store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
+    authority = ApplicationInvocationAuthority(tmp_path)
+    result = authority.presentation("desktop", "worker_app")
+    assert result.identity.application_id == "modal-app"
+    assert result.interface["entrypoint_status"] == "exact"
+    # Declaration is not proof of an actual rendered launcher. The launch
+    # issuer will additionally require exact package/launch-surface evidence.
+    assert authority.component(result, "skill:worker").provider.identity == result.identity
+    with pytest.raises(InvocationAdmissionError, match="component_outside_release"):
+        authority.component(result, "skill:other")
+
+
+def envelope_for(graph):
+    _, authority, app, value, *_ = graph
+    host = authority.selected("desktop", app.application_id)
+    provider = authority.component(host, "skill:worker")
+    actor = SubjectRef("user", "owner")
+    origin = InvocationOrigin("desktop", "page", "scenario:page", "generation-1",
+                              digest("payload"), "launch:1")
+    launch = InvocationLaunch(actor, actor, "desktop-session:one", host.identity, origin)
+    envelope = InvocationEnvelope(
+        invocation_id="inv:1", root_invocation_id="inv:1", parent_invocation_id=None,
+        created_at=time.time(), principal=InvocationPrincipal(actor, actor, launch.session_ref),
+        application=host.identity, origin=origin, effective_scope=ScopeRef("webspace", "desktop"),
+        permission_id="workspace.read", decision_digest=digest("decision"), grant_ref="grant:one",
+        approval_ref=None, binding=ComponentBinding(
+            "skill:worker", provider.package_digest, provider.version, "worker.read",
+            digest("contract"), "slot:one", provider.provider.identity,
+        ), input_digest=digest("input"), effect="read_only",
+        control=InvocationControl("request:1", "idempotency:1", time.time() + 30), admitted_by="node:one",
+    )
+    return envelope
+
+
+def test_envelope_is_immutable_and_projection_has_no_authority_secrets(graph):
+    envelope = envelope_for(graph)
+    before = envelope.digest
+    with pytest.raises(FrozenInstanceError):
+        envelope.application.application_id = "different"
+    detached = envelope.to_dict()
+    detached["authority"]["application_id"] = "different"
+    assert envelope.digest == before
+    assert detached["authority"]["kind"] == "application"
+    projection = envelope.projection()
+    assert projection["application_id"] == "host"
+    assert projection["component_ref"] == "skill:worker"
+    assert "principal" not in projection and "grant_ref" not in projection
+    assert "binding" not in projection and "input_digest" not in projection
+    with pytest.raises(InvocationContractError, match="scope mismatch"):
+        replace(envelope, effective_scope=ScopeRef("webspace", "different"))
+
+
+def test_existing_policy_stack_projects_and_resets_admitted_identity(graph):
+    envelope = envelope_for(graph)
+    actor = envelope.principal.actor
+    with verified_caller(actor), verified_invocation(
+        request_id="request:1", idempotency_key="idempotency:1", webspace_id="desktop",
+    ):
+        bind_application({"application_id": "host", "application_title": "Host"})
+        try:
+            with admitted_invocation(envelope):
+                assert current_envelope() is envelope
+                assert current_invocation()["invocation_id"] == "inv:1"
+                assert current_caller_scope() == ScopeRef("webspace", "desktop")
+                assert current_application()["application_id"] == "host"
+                assert current_application()["provider_application_id"] == "shared"
+                assert current_application()["tool_ref"] == "tool:worker:read"
+                with pytest.raises(InvocationAdmissionError, match="nested_admission_required"):
+                    with verified_invocation(request_id="request:2", idempotency_key=None):
+                        pass
+                with pytest.raises(CallerAccessDenied):
+                    with verified_caller(SubjectRef("user", "other")):
+                        pass
+            assert current_envelope() is None
+            assert current_caller_scope() is None
+            assert "invocation_id" not in current_invocation()
+        finally:
+            clear_application()
+    assert current_invocation() is None
+    assert current_application() is None
+
+
+def test_envelope_cannot_promote_a_different_verified_actor(graph):
+    envelope = envelope_for(graph)
+    with verified_caller(SubjectRef("user", "other")), verified_invocation(
+        request_id="request:1", idempotency_key="idempotency:1", webspace_id="desktop",
+    ):
+        with pytest.raises(InvocationAdmissionError, match="invocation_ingress_mismatch"):
+            with admitted_invocation(envelope):
+                pass

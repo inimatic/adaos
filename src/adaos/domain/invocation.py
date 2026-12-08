@@ -1,0 +1,317 @@
+"""Immutable identity of an admitted invocation.
+
+This is the Application/local execution profile of the common invocation
+spine. It does not represent a credential, a policy evaluator, or placement.
+In particular, a launch context is *not* an allow decision. The actual
+operation, binding and current policy must be admitted on every invocation.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import math
+import re
+from typing import Any, Literal
+
+from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.personalization_access import ScopeRef, SubjectRef
+
+
+ENVELOPE_SCHEMA = "adaos.invocation.envelope.v1"
+PROJECTION_SCHEMA = "adaos.invocation.context_projection.v1"
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_COMPONENT = re.compile(r"(?:skill|scenario):[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_LAUNCHER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+FailureCode = Literal[
+    "context_missing", "context_stale", "context_ambiguous",
+    "authority_invalid", "not_authorized", "binding_unavailable",
+    "binding_mismatch", "deadline_exceeded", "cancelled",
+    "idempotency_conflict", "outcome_unknown",
+]
+
+
+class InvocationContractError(ValueError):
+    """Malformed internal identity; never a partially admitted operation."""
+
+
+class InvocationAdmissionError(RuntimeError):
+    """Structured failure before accepting an invocation.
+
+    The public detail is deliberately a reason code, not an owner path,
+    credential, grant body or the identities of other candidate authorities.
+    """
+
+    def __init__(self, code: FailureCode, reason: str):
+        self.code = code
+        self.reason = _text(reason, "reason", 96)
+        super().__init__(f"{code}: {self.reason}")
+
+    def to_dict(self) -> dict[str, str]:
+        return {"code": self.code, "reason": self.reason}
+
+
+def _text(value: str, field: str, maximum: int = 256) -> str:
+    if (
+        not isinstance(value, str) or not value or len(value) > maximum
+        or value != value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value)
+    ):
+        raise InvocationContractError(f"invalid {field}")
+    return value
+
+
+def _optional(value: str | None, field: str, maximum: int = 256) -> None:
+    if value is not None:
+        _text(value, field, maximum)
+
+
+def _digest(value: str, field: str) -> None:
+    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
+        raise InvocationContractError(f"invalid {field} digest")
+
+
+def _revision(value: int | None, field: str) -> None:
+    if value is not None and (type(value) is not int or not 1 <= value <= 2**63 - 1):
+        raise InvocationContractError(f"invalid {field} revision")
+
+
+def _timestamp(value: float, field: str) -> None:
+    if type(value) not in {int, float} or not math.isfinite(value) or value <= 0:
+        raise InvocationContractError(f"invalid {field} timestamp")
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationPrincipal:
+    # Transport actor and policy subject need not be the same principal (a
+    # session can act for an explicitly bound user). Neither comes from args.
+    actor: SubjectRef
+    subject: SubjectRef
+    session_ref: str | None = None
+    holder_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.actor, SubjectRef) or not isinstance(self.subject, SubjectRef):
+            raise InvocationContractError("typed actor and subject required")
+        _text(self.actor.ref(), "actor")
+        _text(self.subject.ref(), "subject")
+        _optional(self.session_ref, "session")
+        _optional(self.holder_ref, "holder")
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationExecutionIdentity:
+    """Exact release and selected runtime, not a component owner's identity."""
+    application_id: str
+    release_digest: str
+    permission_profile_digest: str
+    release_interface_digest: str
+    webspace_id: str
+    runtime_root_ref: str
+    runtime_source: str
+    selection_revision: int
+    installation_id: str | None = None
+    installation_revision: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("application_id", "webspace_id", "runtime_root_ref"):
+            _text(getattr(self, name), name, 200)
+        for name in ("release_digest", "permission_profile_digest", "release_interface_digest"):
+            _digest(getattr(self, name), name)
+        if self.runtime_source not in {"stable_installation", "local_trial", "prerelease_trial"}:
+            raise InvocationContractError("invalid runtime source")
+        if (
+            self.runtime_source == "stable_installation" and self.runtime_root_ref != "workspace"
+            or self.runtime_source != "stable_installation" and not self.runtime_root_ref.startswith("trial:")
+        ):
+            raise InvocationContractError("runtime source/root mismatch")
+        _revision(self.selection_revision, "selection")
+        if self.selection_revision is None:
+            raise InvocationContractError("exact selection required")
+        _optional(self.installation_id, "installation")
+        _revision(self.installation_revision, "installation")
+        if (self.installation_id is None) != (self.installation_revision is None):
+            raise InvocationContractError("incomplete installation reference")
+        if self.runtime_source == "stable_installation" and self.installation_id is None:
+            raise InvocationContractError("Stable selection requires installation")
+
+    @property
+    def application_ref(self) -> str:
+        return f"application:{self.application_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationOrigin:
+    webspace_id: str
+    scenario_id: str
+    presentation_ref: str
+    materialization_generation: str
+    materialization_digest: str
+    launch_id: str
+    modal_ref: str | None = None
+    launcher_ref: str | None = None
+    channel: str = "web"
+
+    def __post_init__(self) -> None:
+        for name in ("webspace_id", "scenario_id", "materialization_generation", "launch_id"):
+            _text(getattr(self, name), name, 200)
+        if not (_COMPONENT.fullmatch(self.presentation_ref) or _LAUNCHER.fullmatch(self.presentation_ref)):
+            raise InvocationContractError("invalid presentation ref")
+        _digest(self.materialization_digest, "materialization")
+        _optional(self.modal_ref, "modal")
+        _optional(self.launcher_ref, "launcher")
+        if (self.modal_ref is None) != (self.launcher_ref is None):
+            raise InvocationContractError("incomplete modal launcher")
+        _text(self.channel, "channel", 32)
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationLaunch:
+    """Server-side launch receipt, before any operation is authorized.
+
+    The lookup credential is intentionally absent. The launch id can be used
+    for correlation without disclosing the opaque reference that finds it.
+    """
+    actor: SubjectRef
+    subject: SubjectRef
+    session_ref: str | None
+    application: ApplicationExecutionIdentity
+    origin: InvocationOrigin
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.actor, SubjectRef) or not isinstance(self.subject, SubjectRef):
+            raise InvocationContractError("typed actor and subject required")
+        _text(self.actor.ref(), "actor")
+        _text(self.subject.ref(), "subject")
+        _optional(self.session_ref, "session")
+        if self.origin.webspace_id != self.application.webspace_id:
+            raise InvocationContractError("launch scope mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentBinding:
+    """Resolved exact local provider. The provider does not confer authority."""
+    component_ref: str
+    package_digest: str
+    package_version: str
+    entry_point: str
+    contract_digest: str
+    runtime_slot_ref: str
+    provider: ApplicationExecutionIdentity
+
+    def __post_init__(self) -> None:
+        if not _COMPONENT.fullmatch(self.component_ref) or not self.component_ref.startswith("skill:"):
+            raise InvocationContractError("invalid skill component ref")
+        for name in ("package_digest", "contract_digest"):
+            _digest(getattr(self, name), name)
+        for name in ("package_version", "entry_point", "runtime_slot_ref"):
+            _text(getattr(self, name), name)
+        if not self.entry_point.startswith(self.component_ref.removeprefix("skill:") + "."):
+            raise InvocationContractError("entry point/component mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationControl:
+    request_id: str
+    idempotency_key: str | None
+    deadline_at: float | None
+
+    def __post_init__(self) -> None:
+        _text(self.request_id, "request id", 180)
+        _optional(self.idempotency_key, "idempotency key", 180)
+        if self.deadline_at is not None:
+            _timestamp(self.deadline_at, "deadline")
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationEnvelope:
+    """Canonical admitted identity, with no arguments or mutable dicts.
+
+    The current profile is intentionally limited to Application-originated
+    local calls. Other authority kinds, remote attempts and child admission
+    require their own owner adapters, not fabricated Application records.
+    """
+    invocation_id: str
+    root_invocation_id: str
+    parent_invocation_id: str | None
+    created_at: float
+    principal: InvocationPrincipal
+    application: ApplicationExecutionIdentity
+    origin: InvocationOrigin
+    effective_scope: ScopeRef
+    permission_id: str
+    decision_digest: str
+    grant_ref: str | None
+    approval_ref: str | None
+    binding: ComponentBinding
+    input_digest: str
+    effect: str
+    control: InvocationControl
+    admitted_by: str
+
+    def __post_init__(self) -> None:
+        for name in ("invocation_id", "root_invocation_id", "admitted_by", "permission_id", "effect"):
+            _text(getattr(self, name), name)
+        for name in ("parent_invocation_id", "grant_ref", "approval_ref"):
+            _optional(getattr(self, name), name)
+        if self.parent_invocation_id is None:
+            if self.root_invocation_id != self.invocation_id:
+                raise InvocationContractError("root identity mismatch")
+        elif self.parent_invocation_id == self.invocation_id or self.root_invocation_id == self.invocation_id:
+            raise InvocationContractError("invalid child identity")
+        _timestamp(self.created_at, "admitted at")
+        _digest(self.decision_digest, "decision")
+        _digest(self.input_digest, "input")
+        if not isinstance(self.effective_scope, ScopeRef) or self.effective_scope != ScopeRef(
+            "webspace", self.application.webspace_id
+        ):
+            raise InvocationContractError("Application scope mismatch")
+        if self.origin.webspace_id != self.application.webspace_id:
+            raise InvocationContractError("origin scope mismatch")
+        # A provider's Application-wide edition may be selected in a
+        # different Webspace. That placement is not the caller's scope.
+        if self.control.deadline_at is not None and self.control.deadline_at <= self.created_at:
+            raise InvocationContractError("deadline precedes admission")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Private evidence profile. Public consumers use projection()."""
+        return {
+            "schema": ENVELOPE_SCHEMA,
+            "invocation_id": self.invocation_id,
+            "root_invocation_id": self.root_invocation_id,
+            "parent_invocation_id": self.parent_invocation_id,
+            "created_at": self.created_at,
+            "principal": asdict(self.principal),
+            "authority": {
+                "kind": "application", **asdict(self.application),
+                "effective_scope": self.effective_scope.to_dict(),
+                "permission_id": self.permission_id,
+                "decision_digest": self.decision_digest,
+                "grant_ref": self.grant_ref,
+                "approval_ref": self.approval_ref,
+            },
+            "origin": asdict(self.origin),
+            "target": {"operation_ref": self.binding.entry_point, "input_digest": self.input_digest,
+                       "effect": self.effect},
+            "binding": asdict(self.binding),
+            "control": asdict(self.control),
+            "admission": {"admitted_by": self.admitted_by},
+        }
+
+    @property
+    def digest(self) -> str:
+        return canonical_payload_digest(self.to_dict())
+
+    def projection(self) -> dict[str, Any]:
+        """Correlation only; no subject, grants, credential or runtime path."""
+        return {
+            "schema": PROJECTION_SCHEMA,
+            "invocation_id": self.invocation_id,
+            "root_invocation_id": self.root_invocation_id,
+            "parent_invocation_id": self.parent_invocation_id,
+            "application_id": self.application.application_id,
+            "release_digest": self.application.release_digest,
+            "component_ref": self.binding.component_ref,
+            "package_digest": self.binding.package_digest,
+            "webspace_id": self.origin.webspace_id,
+            "scenario_id": self.origin.scenario_id,
+            "modal_ref": self.origin.modal_ref,
+            "materialization_generation": self.origin.materialization_generation,
+        }
