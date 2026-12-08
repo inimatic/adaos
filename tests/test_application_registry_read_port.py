@@ -1,0 +1,367 @@
+"""Current resource-registry provider and its actual trusted MCP consumer."""
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
+from adaos.ports.resource_registry import RegistryReadConstraint
+from adaos.sdk import applications as sdk
+from adaos.services.applications.registry_read import (
+    ApplicationRegistryReadProvider, RegistryCursorCodec, RegistryPolicyObservation,
+)
+from adaos.services.applications.trusted_metadata import MetadataSigner
+from adaos.services.root_mcp import opaque_cursor, service as mcp_service
+from adaos.services.root_mcp.registry_read import current_application_registry_reader
+from test_application_registry_catalog import catalog, ready  # synthetic owner fixture
+from test_application_registry_navigation import application
+
+
+@pytest.fixture
+def reader(catalog, monkeypatch):
+    store, projection, service = catalog
+    signer = MetadataSigner.generate("root")
+    monkeypatch.setattr(opaque_cursor, "_signer", lambda: signer)
+    actor = ActorContext(SubjectRef("external", "fixture-reader"))
+    scope = ScopeRef("subnet", "publisher")
+    policy = {"allowed": True, "revision": "visibility-1"}
+    calls = []
+    def authorize(requested_actor, requested_scope):
+        calls.append((requested_actor, requested_scope))
+        return RegistryPolicyObservation(
+            policy["allowed"] and requested_actor == actor and requested_scope == scope,
+            policy["revision"],
+        )
+    provider = ApplicationRegistryReadProvider(
+        authority_ref="subnet:publisher", authorize=authorize,
+        cursor_codec=RegistryCursorCodec(opaque_cursor.encode_opaque_cursor, opaque_cursor.decode_opaque_cursor,
+                                         opaque_cursor.decode_opaque_cursor_position),
+    )
+    return SimpleNamespace(store=store, projection=projection, provider=provider,
+                           actor=actor, scope=scope, policy=policy, calls=calls)
+
+
+def page(r, **request):
+    return r.provider.query({"limit": 1, **request}, actor=r.actor, scope=r.scope,
+                            read=RegistryReadConstraint())
+
+
+def test_current_scoped_cursor_and_resource_revision_are_distinct(reader):
+    r = reader
+    first = page(r)
+    assert first.status == "ready" and first.next_cursor and first.cut
+    assert first.records[0].resource_ref == "application:alpha"
+    assert first.records[0].revision == 1
+    assert first.cut.authority_ref == "subnet:publisher"
+    assert first.cut.collection_ref == "applications:catalog"
+    assert len(r.calls) == 2  # before and after the owner read
+    next_page = page(r, cursor=first.next_cursor)
+    assert next_page.status == "ready" and next_page.cut == first.cut
+    assert next_page.records[0].resource_ref != first.records[0].resource_ref
+    same = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
+                            read=RegistryReadConstraint("at_least", first.cut))
+    assert same.status == "ready" and same.cut == first.cut
+    # No retained full-payload claim or change stream is invented.
+    assert r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
+                            read=RegistryReadConstraint("exact", first.cut)).status == "unsupported"
+    assert r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=10).status == "unsupported"
+
+
+def test_cursor_resyncs_after_owner_commit_or_different_query(reader):
+    r = reader
+    first = page(r)
+    assert page(r, cursor=first.next_cursor, query="alpha").status == "resync_required"
+    assert page(r, cursor="invalid-cursor").status == "resync_required"
+    assert page(r, cursor=first.next_cursor, offset=1).status == "invalid"
+    app = r.store.get_application("alpha")
+    r.store.save_application(replace(app, revision=2), expected_revision=1)
+    result = page(r, cursor=first.next_cursor)
+    assert result.status == "resync_required" and not result.records and result.next_cursor is None
+    result = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
+                              read=RegistryReadConstraint("at_least", first.cut))
+    assert result.status == "resync_required" and not result.records
+
+
+def test_policy_is_checked_before_and_after_current_read(reader, monkeypatch):
+    r = reader
+    first = page(r)
+    r.policy["revision"] = "visibility-2"
+    assert page(r, cursor=first.next_cursor).status == "resync_required"
+    other = ActorContext(SubjectRef("external", "other-reader"))
+    with monkeypatch.context() as patch:
+        patch.setattr(r.provider, "read_page", lambda **_: pytest.fail("denied read touched source"))
+        denied = r.provider.query({"limit": 1}, actor=other, scope=r.scope, read=RegistryReadConstraint())
+        assert denied.status == "denied" and not denied.records
+        denied = r.provider.query({"limit": 1}, actor=r.actor, scope=ScopeRef("subnet", "other"), read=RegistryReadConstraint())
+        assert denied.status == "denied"
+    original = r.provider.read_page
+    def revoke(**kwargs):
+        result = original(**kwargs)
+        r.policy["allowed"] = False
+        return result
+    monkeypatch.setattr(r.provider, "read_page", revoke)
+    denied = page(r)
+    assert denied.status == "denied" and not denied.records and denied.cut is None
+
+
+def test_exact_application_get_is_addressed_and_current_pending_is_not_empty(reader, monkeypatch):
+    r = reader
+    app = r.store.get_application("beta")
+    r.projection.navigation.begin_definition("beta", replace(app, revision=2))
+    monkeypatch.setattr(r.store, "list_applications", lambda: pytest.fail("exact lookup scanned definitions"))
+    found = r.provider.get("application:alpha", actor=r.actor, scope=r.scope, read=RegistryReadConstraint())
+    assert found.status == "ready" and [x.resource_ref for x in found.records] == ["application:alpha"]
+    assert r.provider.get("application:beta", actor=r.actor, scope=r.scope, read=RegistryReadConstraint()).status == "unavailable"
+    assert page(r).status == "unavailable"
+    r.projection.navigation.recover_pending(r.store, older_than_seconds=0)
+    assert r.provider.get("application:absent", actor=r.actor, scope=r.scope, read=RegistryReadConstraint()).status == "not_found"
+    assert page(r, query="no matching fixture").status == "ready"
+    assert not page(r, query="no matching fixture").records
+    ready(r.projection, 0)
+    assert page(r).status == "unavailable"
+
+
+def test_cursor_does_not_survive_a_new_projection_epoch(reader):
+    r = reader
+    first = page(r)
+    r.projection.start_epoch(runtime_instance_id="new-fixture-runtime")
+    r.projection.navigation.rebuild(r.store)
+    result = page(r, cursor=first.next_cursor)
+    assert result.status == "resync_required" and not result.records
+
+
+def aggregate_page(r, *, read=RegistryReadConstraint(), **request):
+    return r.provider.query({"aggregate_only": True, "include_projects": True, "limit": 10, **request},
+                            actor=r.actor, scope=r.scope, read=read)
+
+
+def test_aggregate_snapshot_uses_signed_keyset_and_never_deep_offset(reader, monkeypatch):
+    r = reader
+    read_page = r.provider.read_page
+    calls = []
+
+    def observe(**request):
+        calls.append((request["offset"], request["after_application_id"]))
+        return read_page(**request)
+
+    monkeypatch.setattr(r.provider, "read_page", observe)
+    cursor, cut, found = None, None, []
+    for position in range(4):
+        result = aggregate_page(r, limit=1, cursor=cursor)
+        assert result.status == "ready" and result.position == position
+        if cut is None:
+            cut = result.cut
+        assert result.cut == cut
+        found.append(result.records[0].resource_ref)
+        cursor = result.next_cursor
+    assert cursor is None
+    assert found == ["application:alpha", "application:beta", "application:managed", "application:trial_app"]
+    assert calls == [(0, None), (0, "alpha"), (0, "beta"), (0, "managed")]
+    assert aggregate_page(r, offset=1).status == "invalid"
+
+
+def test_committed_aggregate_changes_are_ordered_bounded_and_resume_from_exact_cut(reader):
+    r = reader
+    first = aggregate_page(r)
+    assert first.status == "ready" and first.cut.collection_ref == "applications:aggregate_catalog"
+    assert all(record.resource_ref.startswith("application:") for record in first.records)
+    app = r.store.get_application("alpha")
+    r.store.save_application(replace(app, revision=2), expected_revision=1)
+    created = application("new_aggregate", "new_screen")
+    r.store.save_application(created, expected_revision=0)
+    r.store.delete_unpublished_application(created.application_id, expected_revision=1)
+    changes = r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=1)
+    assert changes.status == "ready" and changes.has_more
+    assert [(item.resource_ref, item.kind, item.revision) for item in changes.changes] == [("application:alpha", "upsert", 2)]
+    final = r.provider.changes(after=changes.next_cut, actor=r.actor, scope=r.scope, limit=10)
+    assert final.status == "ready" and not final.has_more
+    assert [(item.resource_ref, item.kind) for item in final.changes] == [
+        ("application:new_aggregate", "upsert"), ("application:new_aggregate", "remove"),
+    ]
+    assert len({item.event_ref for item in (*changes.changes, *final.changes)}) == 3
+    empty = r.provider.changes(after=final.next_cut, actor=r.actor, scope=r.scope, limit=10)
+    assert empty.status == "ready" and not empty.changes and empty.next_cut == final.next_cut
+    current = aggregate_page(r, read=RegistryReadConstraint("at_least", first.cut))
+    assert current.status == "ready" and current.cut == final.next_cut
+
+
+def test_change_obligation_before_effect_does_not_emit_a_false_event(reader):
+    r = reader
+    first = aggregate_page(r)
+    value = r.store.get_application("alpha")
+    r.projection.navigation.begin_definition("alpha", replace(value, revision=2))
+    pending = r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=4)
+    assert pending.status == "unavailable" and not pending.changes and pending.next_cut is None
+    assert r.projection.navigation.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    empty = r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=4)
+    assert empty.status == "ready" and not empty.changes and empty.next_cut == first.cut
+
+
+def test_change_and_projection_apply_share_one_commit_after_owner_effect(reader, monkeypatch):
+    from adaos.services.applications import registry_changes
+    from test_application_registry_operations import operation
+
+    r = reader
+    first = aggregate_page(r)
+    value = r.store.get_application("alpha")
+    with monkeypatch.context() as patch:
+        patch.setattr(registry_changes, "append_catalog_change",
+                      lambda *_: (_ for _ in ()).throw(RuntimeError("fixture interrupted projection append")))
+        assert r.store.save_application(replace(value, revision=2), expected_revision=1).revision == 2
+    assert r.store.get_application("alpha").revision == 2
+    assert r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=4).status == "unavailable"
+    assert r.projection.navigation.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    batch = r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=4)
+    assert batch.status == "ready" and [(item.resource_ref, item.revision) for item in batch.changes] == [("application:alpha", 2)]
+    # Operation status is a different owner observation, not catalog
+    # membership invalidation or a second acceptance effect.
+    r.store.put_operation(operation("fixture-operation", app_id="alpha", day=1))
+    empty = r.provider.changes(after=batch.next_cut, actor=r.actor, scope=r.scope, limit=4)
+    assert empty.status == "ready" and not empty.changes and empty.next_cut == batch.next_cut
+
+
+def test_change_retention_epoch_and_policy_require_resync_without_leaking_events(reader, monkeypatch):
+    from adaos.services.applications import registry_changes
+
+    r = reader
+    first = aggregate_page(r)
+    monkeypatch.setattr(registry_changes, "CHANGE_RETENTION", 2)
+    for revision in range(2, 5):
+        value = r.store.get_application("alpha")
+        r.store.save_application(replace(value, revision=revision), expected_revision=revision - 1)
+    expired = r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=10)
+    assert expired.status == "resync_required" and not expired.changes and expired.next_cut is None
+    current = aggregate_page(r)
+    r.policy["revision"] = "visibility-changed"
+    assert r.provider.changes(after=current.cut, actor=r.actor, scope=r.scope, limit=10).status == "resync_required"
+    r.policy["allowed"] = False
+    assert r.provider.changes(after=current.cut, actor=r.actor, scope=r.scope, limit=10).status == "denied"
+    r.policy["allowed"] = True
+    latest = aggregate_page(r)
+    r.projection.navigation.rebuild(r.store)
+    assert r.provider.changes(after=latest.cut, actor=r.actor, scope=r.scope, limit=10).status == "resync_required"
+    assert aggregate_page(r, query="alpha").status == "unsupported"
+
+
+def _mcp_fixture(catalog, monkeypatch):
+    signer = MetadataSigner.generate("root")
+    monkeypatch.setattr(opaque_cursor, "_signer", lambda: signer)
+    monkeypatch.setattr(mcp_service, "append_audit_event", lambda *_: None)
+    monkeypatch.setattr(sdk, "list_applications", lambda **_: pytest.fail("verified current MCP read used legacy adapter"))
+
+
+def test_real_mcp_dispatch_uses_verified_provider_and_refuses_wrong_scope(catalog, monkeypatch):
+    _mcp_fixture(catalog, monkeypatch)
+    auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
+    kwargs = {"actor": "owner:fixture", "auth_method": "owner_token", "auth_context": auth,
+              "arguments": {"view": "summary", "limit": 1}}
+    assert current_application_registry_reader() is None
+    allowed = mcp_service.invoke_tool("applications.list", scope={"subnet_id": "publisher"}, **kwargs)
+    assert allowed.ok, allowed.to_dict()
+    assert allowed.result["applications"][0]["application"]["application_id"] == "alpha"
+    assert allowed.result["page"]["has_more"]
+    assert current_application_registry_reader() is None
+    denied = mcp_service.invoke_tool("applications.list", scope={"subnet_id": "other"}, **kwargs)
+    assert not denied.ok and denied.error.code == "forbidden"
+    assert not denied.result
+
+
+def test_mcp_native_current_cursor_preserves_scope_cut_and_requires_resync(catalog, monkeypatch):
+    store, projection, _ = catalog
+    _mcp_fixture(catalog, monkeypatch)
+    def call(cursor, owner="fixture"):
+        actor = f"owner:{owner}"
+        return mcp_service.invoke_tool("applications.list", actor=actor, auth_method="owner_token",
+            auth_context={"method": "owner_token", "actor": actor, "owner_id": owner},
+            scope={"subnet_id": "publisher"}, arguments={"limit": 1, "cursor": cursor})
+    first = call("")
+    assert first.ok, first.to_dict()
+    page1 = first.result["page"]
+    assert page1["offset"] == 0 and page1["consistency"] == "current" and page1["next_cursor"]
+    second = call(page1["next_cursor"])
+    assert second.ok, second.to_dict()
+    assert second.result["page"]["offset"] == 1
+    assert second.result["page"]["cut"] == page1["cut"]
+    assert second.result["applications"][0]["application"]["application_id"] != "alpha"
+    different_actor = call(page1["next_cursor"], owner="other-reader")
+    assert not different_actor.ok and different_actor.error.code == "registry_resync_required"
+    app = store.get_application("alpha")
+    store.save_application(replace(app, revision=2), expected_revision=1)
+    changed = call(page1["next_cursor"])
+    assert not changed.ok and changed.error.code == "registry_resync_required" and not changed.result
+
+
+def test_mcp_native_change_tool_consumes_the_same_authorized_aggregate_cut(catalog, monkeypatch):
+    store, projection, _ = catalog
+    _mcp_fixture(catalog, monkeypatch)
+    auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
+    def call(tool, arguments):
+        return mcp_service.invoke_tool(tool, actor=auth["actor"], auth_method=auth["method"],
+            auth_context=auth, scope={"subnet_id": "publisher"}, arguments=arguments)
+    snapshot = call("applications.list", {"cursor": "", "aggregate_only": True, "include_projects": True, "limit": 100})
+    assert snapshot.ok, snapshot.to_dict()
+    cut = snapshot.result["page"]["cut"]
+    assert cut["collection_ref"] == "applications:aggregate_catalog"
+    assert not snapshot.result["page"]["has_more"]
+    app = store.get_application("alpha")
+    store.save_application(replace(app, revision=2), expected_revision=1)
+    batch = call("applications.changes", {"after": cut, "limit": 10})
+    assert batch.ok, batch.to_dict()
+    assert [(row["resource_ref"], row["kind"], row["revision"]) for row in batch.result["changes"]] == [
+        ("application:alpha", "upsert", 2),
+    ]
+    assert not batch.result["has_more"]
+    empty = call("applications.changes", {"after": batch.result["next_cut"], "limit": 10})
+    assert empty.ok and empty.result["changes"] == []
+    projection.navigation.rebuild(store)
+    stale = call("applications.changes", {"after": batch.result["next_cut"], "limit": 10})
+    assert not stale.ok and stale.error.code == "registry_resync_required"
+
+
+def test_mcp_and_sdk_exact_summary_get_use_addressed_current_aggregate(catalog, monkeypatch):
+    store, projection, _ = catalog
+    _mcp_fixture(catalog, monkeypatch)
+    auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
+    beta = store.get_application("beta")
+    projection.navigation.begin_definition("beta", replace(beta, revision=2))
+    monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("summary get scanned definitions"))
+
+    def call(identity, **options):
+        return mcp_service.invoke_tool("applications.show", actor=auth["actor"], auth_method=auth["method"],
+            auth_context=auth, scope={"subnet_id": "publisher"},
+            arguments={"application_id": identity, "view": "summary", **options})
+
+    result = call("alpha")
+    assert result.ok, result.to_dict()
+    assert result.result["application"]["view"] == "summary"
+    assert result.result["registry"]["resource_ref"] == "application:alpha"
+    assert result.result["registry"]["resource_revision"] == 1
+    assert result.result["application"] == sdk.get_application("alpha", view="summary")
+    pending = call("beta")
+    assert not pending.ok and pending.error.code == "application_registry_unavailable" and not pending.result
+    explicit_webspace = call("alpha", webspace_id="desktop")
+    assert not explicit_webspace.ok and explicit_webspace.error.code == "registry_read_unsupported"
+
+
+def test_issued_root_grant_revocation_during_hydration_does_not_return_records(catalog, monkeypatch):
+    from adaos.services.root_mcp import tokens
+
+    _mcp_fixture(catalog, monkeypatch)
+    expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    record = {"token_id": "fixture-token", "status": "active", "capabilities": ["applications.read"],
+              "expires_at": expires, "subnet_id": "publisher", "zone": "lo", "target_ids": []}
+    monkeypatch.setattr(tokens, "get_access_token_record", lambda _: dict(record))
+    auth = {"method": "mcp_access_token", "actor": "mcp_access_token:fixture-token", "verified": True,
+            "access_token_id": "fixture-token", "capabilities": ["applications.read"],
+            "subnet_id": "publisher", "zone": "lo", "grant_source": "issued_access_token"}
+    original = sdk._indexed_summary_page
+    def revoke(**kwargs):
+        result = original(**kwargs)
+        record["status"] = "revoked"
+        return result
+    monkeypatch.setattr(sdk, "_indexed_summary_page", revoke)
+    response = mcp_service.invoke_tool("applications.list", actor=auth["actor"], auth_method=auth["method"],
+        auth_context=auth, scope={"subnet_id": "publisher", "zone": "lo"}, arguments={"limit": 1})
+    assert not response.ok and response.error.code == "forbidden"
+    assert not response.result

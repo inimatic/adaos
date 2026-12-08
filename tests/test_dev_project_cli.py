@@ -47,6 +47,28 @@ def test_candidate_runtime_cannot_repair_shared_application_registry(monkeypatch
     assert "Shared Application repair denied" in result.output
 
 
+def test_registry_cli_exposes_separate_placement_observation_repair(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
+    from adaos.services.project_deployment.store import ProjectDeploymentStore
+
+    state = tmp_path / "state"
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state)))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+    runner = CliRunner()
+    denied = runner.invoke(dev_project.app, ["registry-rebuild", "--placement-profile", "--json"])
+    assert denied.exit_code != 0 and "Shared Application repair denied" in denied.output
+    index = ActivationObservationIndex(ProjectDeploymentStore(state_dir=state))
+    assert not index.path.exists()
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    result = runner.invoke(dev_project.app, ["registry-rebuild", "--placement-profile", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["placement_observation"] == {"status": "ready", "activation_refs": 0}
+    result = runner.invoke(dev_project.app, ["registry-diagnostics", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["placement_observation"]["status"] == "ready"
+
+
 def _source() -> dict[str, object]:
     return {
         "source_revision": "sha256:" + "a" * 64,

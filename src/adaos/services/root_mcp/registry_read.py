@@ -1,0 +1,193 @@
+"""Adapt the existing Root MCP capability admission to RegistryReadPort.
+
+The context is installed by the trusted tool dispatcher *after* its ordinary
+policy decision. Nothing in a tool's arguments can create this context. Root
+credentials retain their external principal identity; in particular, an MCP
+owner credential is not silently reinterpreted as a Personalization user.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Iterator
+
+from adaos.domain.application_access import canonical_payload_digest
+from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
+from adaos.services.applications.registry_read import (
+    ApplicationRegistryReadProvider, RegistryCursorCodec, RegistryPolicyObservation,
+)
+
+from .model import RootMcpToolContract
+from .policy import RootMcpPolicyDecision, evaluate_tool_access, has_capability
+
+
+@dataclass(frozen=True, slots=True)
+class _Ingress:
+    contract: RootMcpToolContract
+    actor_ref: str
+    auth_method: str
+    actor: ActorContext
+    arguments: dict[str, Any]
+    scope: dict[str, Any]
+    auth: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryReaderBinding:
+    provider: ApplicationRegistryReadProvider
+    actor: ActorContext
+    scope: ScopeRef
+
+
+_INGRESS: ContextVar[_Ingress | None] = ContextVar("root_mcp_application_registry_ingress", default=None)
+
+
+def _verified_principal(actor: str, method: str, auth: Mapping[str, Any]) -> ActorContext | None:
+    """Map only credential identities actually supplied by Root ingress."""
+    if str(auth.get("actor") or "") != actor or str(auth.get("method") or "") != method:
+        return None
+    if method == "owner_token":
+        identity = str(auth.get("owner_id") or "")
+        valid = bool(identity and actor == f"owner:{identity}")
+    elif method == "mcp_access_token":
+        identity = str(auth.get("access_token_id") or "")
+        valid = bool(auth.get("verified") is True and identity and actor == f"mcp_access_token:{identity}")
+    elif method == "mcp_session_lease":
+        identity = str(auth.get("mcp_session_id") or "")
+        valid = bool(auth.get("verified") is True and identity and actor == f"mcp_session_lease:{identity}")
+    elif method == "bearer":
+        identity = "root"
+        valid = auth.get("verified") is True and actor == "bearer:root"
+    else:
+        return None
+    if not valid:
+        return None
+    principal = canonical_payload_digest({"issuer": "root-mcp", "method": method, "identity": identity}).split(":", 1)[-1]
+    return ActorContext(actor=SubjectRef("external", "root-mcp." + principal),
+                        service=SubjectRef("service", "root-mcp"))
+
+
+@contextmanager
+def verified_application_registry_ingress(
+    contract: RootMcpToolContract, decision: RootMcpPolicyDecision, *,
+    actor: str, auth_method: str, arguments: Mapping[str, Any],
+    scope: Mapping[str, Any], auth_context: Mapping[str, Any] | None,
+) -> Iterator[None]:
+    bound = None
+    registry_query = contract.id in {"applications.list", "applications.changes"} or (
+        contract.id == "applications.show" and arguments.get("view") == "summary"
+    )
+    if registry_query and decision.allowed and contract.required_capability == "applications.read":
+        auth = dict(auth_context or {})
+        principal = _verified_principal(actor, auth_method, auth)
+        if principal is not None:
+            bound = _Ingress(contract, actor, auth_method, principal,
+                             {k: v for k, v in arguments.items() if k != "_mcp_context"}, dict(scope), auth)
+    marker = _INGRESS.set(bound)
+    try:
+        yield
+    finally:
+        _INGRESS.reset(marker)
+
+
+def _active_record(record: Mapping[str, Any] | None) -> bool:
+    if record is None or str(record.get("status") or "").lower() != "active":
+        return False
+    try:
+        expires = datetime.fromisoformat(str(record.get("expires_at") or ""))
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return False
+    return expires > datetime.now(timezone.utc)
+
+
+def _current_auth(ingress: _Ingress) -> dict[str, Any] | None:
+    """Observe the existing issued credential owner, without retaining secrets."""
+    auth = dict(ingress.auth)
+    if ingress.auth_method == "mcp_access_token":
+        from .tokens import get_access_token_record
+
+        record = get_access_token_record(str(auth["access_token_id"]))
+        identity = "token_id"
+        expected = auth["access_token_id"]
+    elif ingress.auth_method == "mcp_session_lease":
+        from .sessions import get_mcp_session_lease_record
+
+        record = get_mcp_session_lease_record(str(auth["mcp_session_id"]))
+        identity = "session_id"
+        expected = auth["mcp_session_id"]
+    else:
+        # Owner/static bearer authentication is repeated at actual Root
+        # ingress on every request. No raw credential is retained here.
+        return auth
+    if not _active_record(record) or record.get(identity) != expected:
+        return None
+    grants = list(record.get("capabilities") or ())
+    # An empty or changed issued grant must not fall through to the broad
+    # legacy default-capability compatibility rule.
+    if not has_capability(grants, "applications.read"):
+        return None
+    auth.update(capabilities=grants, subnet_id=record.get("subnet_id"), zone=record.get("zone"),
+                audience=record.get("audience"), allowed_target_ids=list(record.get("target_ids") or ()))
+    return auth
+
+
+def _subnet_id(value: Any) -> str:
+    return str(value or "").strip().removeprefix("subnet:")
+
+
+def current_application_registry_reader() -> RegistryReaderBinding | None:
+    """Return a local provider only for an actual verified Root MCP ingress."""
+    ingress = _INGRESS.get()
+    if ingress is None:
+        return None
+    from adaos.sdk.applications import _local_subnet_ref
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    from .opaque_cursor import decode_opaque_cursor, decode_opaque_cursor_position, encode_opaque_cursor
+
+    try:
+        local_id = _subnet_id(_local_subnet_ref())
+        scope = ScopeRef("subnet", local_id)
+    except (SdkRuntimeNotInitialized, ValueError):
+        return None
+    # This slice serves the local authority only. A remote/global Root
+    # compatibility scope is not silently interpreted as that authority.
+    observed_scopes = (_subnet_id(ingress.scope.get("subnet_id")), _subnet_id(ingress.auth.get("subnet_id")))
+    scope_matches = not any(value and value != local_id for value in observed_scopes)
+
+    def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
+        if not scope_matches or _INGRESS.get() is not ingress or actor != ingress.actor or requested_scope != scope:
+            return RegistryPolicyObservation(False)
+        auth = _current_auth(ingress)
+        if auth is None or _subnet_id(auth.get("subnet_id")) not in ("", local_id):
+            return RegistryPolicyObservation(False)
+        # Current issued scope/zone is itself part of the existing ingress
+        # policy. A changed zone cannot inherit its old verified scope.
+        scoped_zone = str(ingress.scope.get("zone") or "")
+        auth_zone = str(auth.get("zone") or "")
+        if scoped_zone and auth_zone and scoped_zone != auth_zone:
+            return RegistryPolicyObservation(False)
+        decision = evaluate_tool_access(ingress.contract, arguments=ingress.arguments,
+                                        actor=ingress.actor_ref, auth_method=ingress.auth_method,
+                                        scope=ingress.scope, auth_context=auth)
+        if not decision.allowed:
+            return RegistryPolicyObservation(False)
+        visibility = canonical_payload_digest({
+            "actor": ingress.actor.to_dict(), "scope": scope.to_dict(),
+            "request_scope": ingress.scope, "method": ingress.auth_method,
+            "grant_source": decision.grant_source,
+            "capabilities": sorted(decision.granted_capabilities),
+            "subnet": auth.get("subnet_id"), "zone": auth.get("zone"),
+            "audience": auth.get("audience"), "targets": sorted(auth.get("allowed_target_ids") or ()),
+        })
+        return RegistryPolicyObservation(True, visibility)
+
+    provider = ApplicationRegistryReadProvider(
+        authority_ref=f"subnet:{local_id}", authorize=authorize,
+        cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor, decode_opaque_cursor_position),
+    )
+    return RegistryReaderBinding(provider, ingress.actor, scope)

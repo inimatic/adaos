@@ -1,0 +1,312 @@
+"""Owner-local observation tests; no runtime, network or device mutation."""
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.domain.project_deployment import (
+    ComponentActivation, ComponentPlacementPolicy, ProjectDeployment,
+)
+from adaos.sdk import applications as sdk
+from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.project_deployment import store as deployment_store
+from adaos.services.project_deployment.activation_observation import (
+    ActivationObservationIndex, ActivationObservationUnavailable,
+    reconcile_activation_observation,
+)
+from adaos.services.project_deployment.store import ProjectDeploymentStore
+
+
+NOW = "2026-12-08T12:00:00Z"
+RELEASE = "sha256:" + "a" * 64
+PACKAGE = "sha256:" + "b" * 64
+
+
+def activation(identity, application="sample", *, node="node-a", generation=1, status="active"):
+    return ComponentActivation(
+        activation_id=identity, deployment_id=f"application-deployment:{application}",
+        component_ref="skill:sample", node_id=node, release_digest=RELEASE,
+        package_digest=PACKAGE, generation=generation, status=status,
+        created_at=NOW, updated_at=NOW,
+    )
+
+
+def desired(application):
+    return ProjectDeployment(
+        deployment_id=f"application-deployment:{application}", project_ref=f"project:{application}",
+        release_digest=RELEASE, subnet_id="home", revision=1, status="planned",
+        placements=(ComponentPlacementPolicy(component_ref="skill:sample", mode="all_matching",
+                                               min_instances=1, max_instances=4),),
+        created_at=NOW, updated_at=NOW,
+    )
+
+
+def fail_scan(*_args, **_kwargs):
+    pytest.fail("addressed observation scanned unrelated activation inventory")
+
+
+@pytest.fixture
+def observed(tmp_path):
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    first = store.put_activation(activation("first"))
+    second = store.put_activation(activation("second", node="node-b"))
+    for number in range(12):
+        store.put_activation(activation(f"unrelated-{number}", "other", generation=number + 1))
+    index = ActivationObservationIndex(store)
+    assert index.rebuild() == {"status": "ready", "activation_refs": 14}
+    return store, index, first, second
+
+
+def test_prepared_observation_reads_only_requested_refs_and_distinguishes_partial(observed, monkeypatch):
+    store, index, first, second = observed
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    exact = store.get_activation
+    reads = []
+
+    def get(identity):
+        reads.append(identity)
+        return exact(identity)
+
+    monkeypatch.setattr(store, "get_activation", get)
+    page = store.observe_activations((first.deployment_id, "absent"))
+    assert page.profile == "addressed"
+    assert page.records == {first.deployment_id: (first, second), "absent": ()}
+    assert reads == ["first", "second"] and not page.partial and not page.unavailable
+    reads.clear()
+    page = store.observe_activations((first.deployment_id,), limit_per_deployment=1)
+    assert page.records[first.deployment_id] == (first,)
+    assert page.partial == {first.deployment_id} and reads == ["first"]
+    assert index.work_state() == "ready"
+
+
+def test_mutations_update_addressed_relation_without_rebuilding(observed, monkeypatch):
+    store, index, first, second = observed
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    third = store.put_activation(activation("third", node="node-c"))
+    updated = store.put_activation(replace(first, status="inactive"))
+    assert index.work_state() == "ready"
+    page = store.observe_activations((first.deployment_id,))
+    assert page.records[first.deployment_id] == (updated, second, third)
+    assert not page.partial and not page.unavailable
+
+
+def test_failed_pre_effect_obligation_is_not_mistaken_for_current(observed, monkeypatch):
+    store, index, first, second = observed
+    third = activation("third")
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("synthetic before authority commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(deployment_store, "atomic_write_json", fail_write)
+        with pytest.raises(OSError):
+            store.put_activation(third)
+        with pytest.raises(FileNotFoundError):
+            store.get_activation(third.activation_id)
+        patch.setattr(store, "iter_authoritative_activations", fail_scan)
+        assert index.work_state() == "repair"
+        with pytest.raises(ActivationObservationUnavailable):
+            store.observe_activations((first.deployment_id,))
+    index.rebuild()
+    assert store.observe_activations((first.deployment_id,)).records[first.deployment_id] == (first, second)
+
+
+def test_failed_projection_commit_preserves_authoritative_effect_and_pending_repair(observed, monkeypatch):
+    store, index, first, second = observed
+    third = activation("third")
+    # Force the derived INSERT to fail after the real source file commits.
+    with index._write() as connection:
+        connection.execute("CREATE TRIGGER fixture_fail BEFORE INSERT ON activation_ref BEGIN SELECT RAISE(ABORT,'fixture'); END")
+    assert store.put_activation(third) == third
+    assert store.get_activation(third.activation_id) == third
+    assert index.work_state() == "repair"
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "iter_authoritative_activations", fail_scan)
+        with pytest.raises(ActivationObservationUnavailable):
+            store.observe_activations((third.deployment_id,))
+    with index._write() as connection:
+        connection.execute("DROP TRIGGER fixture_fail")
+    index.rebuild()
+    assert store.observe_activations((third.deployment_id,)).records[third.deployment_id] == (first, second, third)
+
+
+def test_external_atomic_replacement_invalidates_prepared_inventory(observed, monkeypatch):
+    store, index, first, second = observed
+    third = activation("third")
+    atomic_write_json(store.root / "activations" / f"{deployment_store._token(third.activation_id)}.json", third.to_dict())
+    assert index.work_state() == "repair"
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "iter_authoritative_activations", fail_scan)
+        with pytest.raises(ActivationObservationUnavailable):
+            store.observe_activations((third.deployment_id,))
+    index.rebuild()
+    assert store.observe_activations((third.deployment_id,)).records[third.deployment_id] == (first, second, third)
+
+
+def test_cut_changing_during_exact_source_hydration_is_unavailable(observed, monkeypatch):
+    store, index, first, second = observed
+    get = store.get_activation
+    changed = False
+
+    def get_and_change(identity):
+        nonlocal changed
+        result = get(identity)
+        if not changed:
+            changed = True
+            store.put_activation(replace(second, status="inactive"))
+        return result
+
+    monkeypatch.setattr(store, "get_activation", get_and_change)
+    with pytest.raises(ActivationObservationUnavailable, match="changed"):
+        store.observe_activations((first.deployment_id,))
+    assert index.work_state() == "ready"
+
+
+def test_unrelated_committed_activation_does_not_discard_the_addressed_cut(observed, monkeypatch):
+    store, index, first, second = observed
+    get = store.get_activation
+    changed = False
+
+    def get_and_change_unrelated(identity):
+        nonlocal changed
+        result = get(identity)
+        if not changed:
+            changed = True
+            store.put_activation(activation("unrelated-new", "other"))
+        return result
+
+    monkeypatch.setattr(store, "get_activation", get_and_change_unrelated)
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    assert store.observe_activations((first.deployment_id,)).records[first.deployment_id] == (first, second)
+    assert index.work_state() == "ready"
+
+
+def test_unprepared_compatibility_batch_scans_once_and_remains_explicit(tmp_path, monkeypatch):
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    first = store.put_activation(activation("first"))
+    second = store.put_activation(activation("second", "other"))
+    original = store.iter_authoritative_activations
+    scans = []
+
+    def scan():
+        scans.append(True)
+        return original()
+
+    monkeypatch.setattr(store, "iter_authoritative_activations", scan)
+    batch = store.observe_activations((first.deployment_id, second.deployment_id))
+    assert batch.profile == "legacy_unprepared" and scans == [True]
+    assert batch.records == {first.deployment_id: (first,), second.deployment_id: (second,)}
+    assert not ActivationObservationIndex(store).path.exists()
+
+
+def test_existing_reconciliation_rail_prepares_once_and_obeys_owner_write_admission(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    index = ActivationObservationIndex(store)
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+    assert reconcile_activation_observation(owner) == {"status": "deferred"}
+    assert not index.path.exists()
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    assert reconcile_activation_observation(owner)["status"] == "ready"
+    assert index.work_state() == "ready"
+    monkeypatch.setattr(ProjectDeploymentStore, "iter_authoritative_activations", fail_scan)
+    assert reconcile_activation_observation(owner) == {"status": "ready"}
+
+
+def test_background_repair_rechecks_after_owner_lock_and_can_resume_initial_schema(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    import sqlite3
+
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    index = ActivationObservationIndex(store)
+    index.path.parent.mkdir(parents=True)
+    # Simulate a process ending after SQLite file creation before its schema.
+    with sqlite3.connect(index.path):
+        pass
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    assert reconcile_activation_observation(owner)["status"] == "ready"
+    assert index.work_state() == "ready"
+    # A background tick saw a pending mutation, but the owner committed it
+    # before the repair could acquire the lock. Do not rebuild current refs.
+    states = iter(("repair", "ready"))
+    monkeypatch.setattr(ActivationObservationIndex, "work_state", lambda self: next(states))
+    monkeypatch.setattr(ProjectDeploymentStore, "iter_authoritative_activations", fail_scan)
+    assert reconcile_activation_observation(owner) == {"status": "ready"}
+
+
+def test_sdk_placement_batch_uses_exact_desired_ids_and_never_inventories_absent_apps(observed, tmp_path, monkeypatch):
+    store, _, first, second = observed
+    store.save_deployment(desired("sample"), expected_revision=0, actor_ref="fixture", reason="fixture")
+    monkeypatch.setattr(sdk, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(ProjectDeploymentStore, "list_deployments", fail_scan)
+    monkeypatch.setattr(ProjectDeploymentStore, "iter_authoritative_activations", fail_scan)
+    get_desired = ProjectDeploymentStore.get_deployment
+    get_activation = ProjectDeploymentStore.get_activation
+    desired_reads, activation_reads = [], []
+
+    def get(self, identity):
+        desired_reads.append(identity)
+        return get_desired(self, identity)
+
+    def get_observed(self, identity):
+        activation_reads.append(identity)
+        return get_activation(self, identity)
+
+    monkeypatch.setattr(ProjectDeploymentStore, "get_deployment", get)
+    monkeypatch.setattr(ProjectDeploymentStore, "get_activation", get_observed)
+    result = sdk._execution_placement_index(("missing", "sample"))
+    assert desired_reads == ["application-deployment:missing", "application-deployment:sample"]
+    assert activation_reads == [first.activation_id, second.activation_id]
+    assert result["missing"]["status"] == "not_materialized"
+    assert result["sample"]["observed_node_ids"] == ["node-a", "node-b"]
+    assert not result["sample"]["partial"]
+    with monkeypatch.context() as patch:
+        patch.setattr(ProjectDeploymentStore, "observe_activations", fail_scan)
+        assert sdk._execution_placement_index(("missing",))["missing"]["status"] == "not_materialized"
+
+
+def test_sdk_does_not_turn_unavailable_placement_into_absent_or_ready(observed, tmp_path, monkeypatch):
+    store, index, first, _ = observed
+    store.save_deployment(desired("sample"), expected_revision=0, actor_ref="fixture", reason="fixture")
+    monkeypatch.setattr(sdk, "_state_dir", lambda: tmp_path)
+    with index._write() as connection:
+        connection.execute("UPDATE observation_state SET ready=-1 WHERE singleton=1")
+    monkeypatch.setattr(ProjectDeploymentStore, "iter_authoritative_activations", fail_scan)
+    result = sdk._execution_placement_index(("missing", "sample"))
+    assert result["missing"]["status"] == "not_materialized"
+    assert result["sample"]["status"] == "unavailable" and result["sample"]["partial"]
+    assert result["sample"]["revision"] == 1 and result["sample"]["desired"]
+    assert sdk._execution_placement_read_model("sample", store=store)["status"] == "unavailable"
+
+
+def test_placement_observations_preserve_exact_release_and_activation_identity():
+    old = replace(activation("old"), release_digest="sha256:" + "c" * 64)
+    current = activation("current", node="node-b")
+    target = desired("sample")
+    status = sdk._execution_placement_payload(target, (old,), partial=False)
+    assert status["observed_active_count"] == 1 and status["observed_ready_component_count"] == 0
+    status = sdk._execution_placement_payload(target, (old, current), partial=False)
+    assert status["observed_ready_component_count"] == 1
+    rows = sdk._application_placement_rows({"execution_placement": status})
+    assert rows[0]["activation_id"] == "old" and rows[0]["sync_status"] == "degraded"
+    assert rows[1]["activation_id"] == "current" and rows[1]["sync_status"] == "synced"
+    assert rows[1]["release_digest"] == RELEASE
+
+
+def test_partial_observation_is_not_evidence_of_missing_runtime_instance():
+    target = replace(desired("sample"), placements=(ComponentPlacementPolicy(
+        component_ref="skill:sample", mode="selected_nodes", selected_node_ids=("node-a", "node-b"),
+        min_instances=2, max_instances=2),))
+    status = sdk._execution_placement_payload(target, (activation("first"),), partial=True)
+    rows = sdk._application_placement_rows({"execution_placement": status})
+    assert rows[0]["sync_status"] == "synced"
+    assert rows[1]["node_id"] == "node-b" and rows[1]["sync_status"] == "unknown"
+    from adaos.services.applications.conditions import application_condition_projection
+
+    condition = application_condition_projection({"application": {"application_id": "sample", "revision": 1},
+        "installed": True, "execution_placement": status, "installation": {"revision": 1, "status": "active"}})
+    ready = next(item for item in condition["conditions"] if item["type"] == "Ready")
+    assert ready["status"] == "Unknown" and ready["reason"] == "PlacementObservationPartial"

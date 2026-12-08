@@ -287,9 +287,14 @@ def application_condition_projection(model: Mapping[str, Any]) -> dict[str, Any]
             last_transition_time=str(placement.get("updated_at") or "").strip()
             or None,
         )
+    elif managed_placement and bool(placement.get("partial")):
+        ready = _condition(
+            "Ready", "Unknown", "PlacementObservationPartial",
+            "Only part of the execution placement is observed; runtime readiness is not established.",
+            observed_generation=int(placement.get("revision") or 0) or None,
+            last_transition_time=str(placement.get("updated_at") or "").strip() or None,
+        )
     elif managed_placement and (
-        bool(placement.get("partial"))
-        or (
             int(placement.get("desired_component_count") or 0) > 0
             and int(
                 placement.get(
@@ -298,7 +303,6 @@ def application_condition_projection(model: Mapping[str, Any]) -> dict[str, Any]
                 )
             )
             < int(placement.get("desired_component_count") or 0)
-        )
     ):
         ready = _condition(
             "Ready",

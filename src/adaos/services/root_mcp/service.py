@@ -6236,7 +6236,13 @@ def invoke_tool(
                                 "scope": scope_meta,
                                 "auth_context": dict(auth_context or {}),
                             }
-                            result = handler(handler_arguments, dry_run=bool(dry_run))
+                            from .registry_read import verified_application_registry_ingress
+
+                            with verified_application_registry_ingress(
+                                contract, policy_decision, actor=actor, auth_method=auth_method,
+                                arguments=payload_arguments, scope=scope_meta, auth_context=auth_context,
+                            ):
+                                result = handler(handler_arguments, dry_run=bool(dry_run))
                             if collection_request is not None:
                                 result = _bounded_collection_result(
                                     contract.id,
@@ -6260,7 +6266,13 @@ def invoke_tool(
                             "scope": scope_meta,
                             "auth_context": dict(auth_context or {}),
                         }
-                        result = handler(handler_arguments, dry_run=bool(dry_run))
+                        from .registry_read import verified_application_registry_ingress
+
+                        with verified_application_registry_ingress(
+                            contract, policy_decision, actor=actor, auth_method=auth_method,
+                            arguments=payload_arguments, scope=scope_meta, auth_context=auth_context,
+                        ):
+                            result = handler(handler_arguments, dry_run=bool(dry_run))
                         if collection_request is not None:
                             result = _bounded_collection_result(
                                 contract.id,

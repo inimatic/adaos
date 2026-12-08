@@ -752,6 +752,7 @@ def _application_contracts() -> dict[str, Any]:
             "Bounded catalog, selected Application, release, operation, report, component and placement reads.",
             {
                 "applications.list",
+                "applications.changes",
                 "applications.show",
                 "applications.list_components",
                 "applications.list_placements",

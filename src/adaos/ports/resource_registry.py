@@ -1,9 +1,10 @@
 """Provisional internal read contract for domain-owned resource registries.
 
-This is an adapter design seam, not a registered runtime provider, SDK export,
-wire ABI, authorization mechanism or universal resource store. Existing domain
-schemas, authorities and commands remain authoritative. Qualify the first
-Application projection adapter and a second provider before stabilizing it.
+The first Application provider implements the current summary and scoped
+aggregate change profile. This remains a provisional internal seam, not a
+universal wire ABI, authorization mechanism or resource store. Existing domain
+schemas, authorities and commands remain authoritative. Qualify a second
+provider and the remaining consistency/visibility profiles before stabilizing it.
 """
 
 from __future__ import annotations
@@ -81,6 +82,9 @@ class RegistryPage(Generic[T_co]):
     records: tuple[RegistryRecord[T_co], ...] = ()
     next_cursor: str | None = None
     reason_code: str | None = None
+    # Optional display position for existing offset-based consumers. This
+    # is not a continuation token, resource revision or authority witness.
+    position: int | None = None
 
     def __post_init__(self) -> None:
         if self.status not in (
@@ -94,6 +98,10 @@ class RegistryPage(Generic[T_co]):
             raise ValueError("failed/resync read cannot expose records or continuation")
         if self.next_cursor is not None and self.cut is None:
             raise ValueError("page continuation requires a collection cut")
+        if self.position is not None and (
+            type(self.position) is not int or self.position < 0 or self.status not in ("ready", "stale", "partial")
+        ):
+            raise ValueError("invalid display page position")
 
 
 @dataclass(frozen=True, slots=True)

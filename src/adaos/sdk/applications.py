@@ -880,7 +880,10 @@ def _execution_placement_payload(
     )
     active_instances_by_component: dict[str, int] = {}
     for activation in activations:
-        if activation.status != "active":
+        if activation.status != "active" or (
+            getattr(desired, "release_digest", None)
+            and getattr(activation, "release_digest", None) != desired.release_digest
+        ):
             continue
         active_instances_by_component[activation.component_ref] = (
             active_instances_by_component.get(activation.component_ref, 0) + 1
@@ -896,6 +899,7 @@ def _execution_placement_payload(
         "installation_scope": "subnet",
         "deployment_id": desired.deployment_id,
         "project_ref": desired.project_ref,
+        "release_digest": getattr(desired, "release_digest", None),
         "managed": True,
         "status": desired.status,
         "revision": desired.revision,
@@ -916,6 +920,8 @@ def _execution_placement_payload(
                 "status": item.status,
                 "generation": item.generation,
                 "updated_at": item.updated_at,
+                **({"activation_id": item.activation_id, "release_digest": item.release_digest,
+                    "package_digest": item.package_digest} if hasattr(item, "activation_id") else {}),
             }
             for item in activations
         ],
@@ -932,6 +938,12 @@ def _execution_placement_payload(
     }
 
 
+def _unavailable_activation_observations(desired: Any) -> dict[str, Any]:
+    # The desired revision was read exactly; a failed observation must not
+    # erase it or present a fictitious deployment revision zero to operators.
+    return {**_execution_placement_payload(desired, (), partial=True), "status": "unavailable"}
+
+
 def _execution_placement_read_model(
     application_id: str,
     *,
@@ -941,10 +953,6 @@ def _execution_placement_read_model(
     try:
         store = store or ProjectDeploymentStore(state_dir=_state_dir())
         desired = store.get_deployment(deployment_id)
-        activations, next_cursor = store.list_activations(
-            deployment_id=deployment_id,
-            limit=200,
-        )
     except FileNotFoundError:
         return _empty_execution_placement(
             application_id,
@@ -959,11 +967,16 @@ def _execution_placement_read_model(
             managed=True,
             partial=True,
         )
-    return _execution_placement_payload(
-        desired,
-        activations,
-        partial=next_cursor is not None,
-    )
+    try:
+        observations = store.observe_activations((deployment_id,), limit_per_deployment=200)
+        if deployment_id not in observations.unavailable:
+            return _execution_placement_payload(
+                desired, observations.records[deployment_id],
+                partial=deployment_id in observations.partial,
+            )
+    except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
+        pass
+    return _unavailable_activation_observations(desired)
 
 
 def _execution_placement_index(
@@ -976,30 +989,10 @@ def _execution_placement_index(
     }
     if not requested:
         return {}
+    result: dict[str, dict[str, Any]] = {}
+    deployments: dict[str, Any] = {}
     try:
         store = ProjectDeploymentStore(state_dir=_state_dir())
-        deployments: dict[str, Any] = {}
-        cursor: str | None = None
-        while True:
-            page, cursor = store.list_deployments(cursor=cursor, limit=1000)
-            deployments.update(
-                (item.deployment_id, item)
-                for item in page
-                if item.deployment_id in requested
-            )
-            if cursor is None:
-                break
-        activations_by_deployment: dict[str, list[Any]] = {}
-        cursor = None
-        while True:
-            page, cursor = store.list_activations(cursor=cursor, limit=1000)
-            for item in page:
-                if item.deployment_id in requested:
-                    activations_by_deployment.setdefault(item.deployment_id, []).append(
-                        item
-                    )
-            if cursor is None:
-                break
     except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
         return {
             application_id: _empty_execution_placement(
@@ -1010,23 +1003,35 @@ def _execution_placement_index(
             )
             for application_id in requested.values()
         }
-    return {
-        application_id: (
-            _execution_placement_payload(
-                deployments[deployment_id],
-                activations_by_deployment.get(deployment_id, ()),
-                partial=False,
+    for deployment_id, application_id in requested.items():
+        try:
+            deployments[deployment_id] = store.get_deployment(deployment_id)
+        except FileNotFoundError:
+            result[application_id] = _empty_execution_placement(
+                application_id, status="not_materialized", managed=False, partial=False,
             )
-            if deployment_id in deployments
-            else _empty_execution_placement(
-                application_id,
-                status="not_materialized",
-                managed=False,
-                partial=False,
+        except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
+            result[application_id] = _empty_execution_placement(
+                application_id, status="unavailable", managed=True, partial=True,
             )
-        )
-        for deployment_id, application_id in requested.items()
-    }
+    if not deployments:
+        # Most catalog rows have no desired deployment. Do not consult the
+        # activation inventory at all, even before its profile is prepared.
+        return result
+    try:
+        observations = store.observe_activations(tuple(deployments), limit_per_deployment=200)
+    except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
+        observations = None
+    for deployment_id, desired in deployments.items():
+        application_id = requested[deployment_id]
+        if observations is None or deployment_id in observations.unavailable:
+            result[application_id] = _unavailable_activation_observations(desired)
+        else:
+            result[application_id] = _execution_placement_payload(
+                desired, observations.records[deployment_id],
+                partial=deployment_id in observations.partial,
+            )
+    return result
 
 
 def _workspace_project_read_models(
@@ -1512,12 +1517,16 @@ def _application_models(
     return models
 
 
-def _indexed_summary_models(
+def _indexed_summary_page(
     *, installed_only: bool, catalog_only: bool, available_only: bool,
     include_projects: bool, owner_application_id: str | None, query: str | None,
-    offset: int, limit: int,
-) -> list[dict[str, Any]] | None:
-    """Page the current APREG headers before invoking existing model readers."""
+    offset: int, limit: int, webspace_id: str | None = None,
+    exact_application_id: str | None = None,
+    include_workspace_compatibility: bool = True,
+    after_application_id: str | None = None,
+):
+    """One current Application membership cut, reused by SDK and registry port."""
+    from adaos.services.applications.registry_catalog import CatalogSummaryPage
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.publisher_directory import PublisherDirectory
 
@@ -1533,6 +1542,9 @@ def _indexed_summary_models(
             owner_application_id=str(owner_application_id or "").strip().lower(),
             query=str(query or "").strip().casefold(),
             offset=offset, limit=limit, local_publisher_ref=local_ref,
+            exact_application_id=exact_application_id,
+            include_workspace_compatibility=include_workspace_compatibility,
+            after_application_id=after_application_id,
         )
         if page is None:
             return None  # unprepared migration/standalone compatibility only
@@ -1542,7 +1554,7 @@ def _indexed_summary_models(
                 release_summaries=page.release_summaries,
             )
         except FileNotFoundError as exc:
-            if not projection.catalog_cut_current(page.generation):
+            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
                 continue
             raise NavigationProjectionUnavailable("catalog_candidate_unavailable") from exc
         try:
@@ -1560,9 +1572,16 @@ def _indexed_summary_models(
             models.extend(_workspace_project_read_models(
                 models, projects=page.workspace_projects, local_publisher=local_publisher,
             ))
-        if projection.catalog_cut_current(page.generation):
-            return models
+        models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True) if models else []
+        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
+            return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
+                                      page.change_epoch_id, page.change_sequence)
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
+
+
+def _current_catalog_changes(*, after: int, limit: int):
+    """Private current aggregate change read for the authorized registry port."""
+    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(after=after, limit=limit)
 
 
 def _marketplace_listing(application: Mapping[str, Any]) -> dict[str, Any]:
@@ -1595,6 +1614,8 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
                 release_source = field
                 break
 
+    placement = model.get("execution_placement") or {}
+    observation_partial = bool(placement.get("partial")) or placement.get("status") == "unavailable"
     desired = {
         str(item.get("component_ref") or ""): dict(item)
         for item in (model.get("execution_placement") or {}).get("desired", ())
@@ -1618,6 +1639,9 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
         if not component_ref:
             component_ref = f"{kind}:{component_id}" if component_id else kind
         actual = observed.get(component_ref, [])
+        matching = [item for item in actual if not placement.get("release_digest")
+                    or item.get("release_digest") == placement["release_digest"]]
+        active = any(str(item.get("status") or "") == "active" for item in matching)
         plan = desired.get(component_ref, {})
         placement_mode = str(plan.get("mode") or "").strip() or None
         rows.append(
@@ -1634,7 +1658,9 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
                     "disabled"
                     if placement_mode == "disabled"
                     else "active"
-                    if any(str(item.get("status") or "") == "active" for item in actual)
+                    if active
+                    else "unknown"
+                    if observation_partial
                     else "desired"
                     if plan
                     else "not_placed"
@@ -1652,9 +1678,10 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
                 ),
                 "runtime_status": (
                     "active"
-                    if any(str(item.get("status") or "") == "active" for item in actual)
+                    if active
                     else str(
-                        (actual[0] if actual else {}).get("status") or "not_observed"
+                        (matching[0] if matching else {}).get("status")
+                        or ("unknown" if observation_partial else "not_observed")
                     )
                 ),
                 "deployment_revision": (model.get("execution_placement") or {}).get(
@@ -1987,16 +2014,14 @@ def list_applications(
         page_limit = max(1, int(limit))
         page_offset = max(0, int(offset))
         if page_limit <= 5000 and page_offset <= 2**63 - 1:
-            indexed = _indexed_summary_models(
+            indexed = _indexed_summary_page(
                 installed_only=installed_only, catalog_only=catalog_only,
                 available_only=available_only, include_projects=include_projects,
                 owner_application_id=owner_application_id, query=query,
-                offset=page_offset, limit=page_limit,
+                offset=page_offset, limit=page_limit, webspace_id=webspace_id,
             )
             if indexed is not None:
-                return _enrich_application_models(
-                    indexed, development={}, webspace_id=webspace_id, compact=True,
-                ) if indexed else []
+                return list(indexed.models)
     development = (
         _local_development_index()
         if include_development and (not compact or developed_only)
@@ -2488,8 +2513,22 @@ def get_application(
     application_id: str, *, webspace_id: str | None = None, view: str = "full"
 ) -> dict[str, Any]:
     token = str(application_id or "").strip()
-    if view not in {"full", "dashboard"}:
-        raise ValueError("view must be full or dashboard")
+    if view not in {"full", "dashboard", "summary"}:
+        raise ValueError("view must be full, dashboard or summary")
+    if view == "summary":
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+        page = _indexed_summary_page(
+            installed_only=False, catalog_only=False, available_only=False, include_projects=True,
+            owner_application_id=None, query=None, offset=0, limit=1,
+            webspace_id=webspace_id, exact_application_id=token,
+            include_workspace_compatibility=False,
+        )
+        if page is None:
+            raise NavigationProjectionUnavailable("registry_profile_unprepared")
+        if not page.models:
+            raise FileNotFoundError(f"Application not found: {token}")
+        return {**page.models[0], "view": "summary"}
     if view == "dashboard":
         models = _application_models(installed_only=False, application_id=token, summary=True)
         item = next((row for row in models if row["application"]["application_id"] == token), None)
@@ -2719,6 +2758,7 @@ def list_application_placements(
 def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Project one already observed placement; do not re-enter full app detail."""
     placement = model.get("execution_placement") or {}
+    observation_partial = bool(placement.get("partial")) or placement.get("status") == "unavailable"
     desired = {
         str(item.get("component_ref") or ""): dict(item)
         for item in placement.get("desired") or ()
@@ -2772,7 +2812,8 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                 not selected_nodes or node_id in selected_nodes
             )
             runtime_status = str(item.get("status") or "unknown").strip().lower()
-            if desired_here and runtime_status == "active":
+            release_matches = not placement.get("release_digest") or item.get("release_digest") == placement["release_digest"]
+            if desired_here and runtime_status == "active" and release_matches:
                 sync_status, icon, color = (
                     "synced",
                     "checkmark-circle-outline",
@@ -2805,12 +2846,15 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                         f"Desired and observed state are synchronized on {node_id}."
                         if sync_status == "synced"
                         else (
-                            f"Desired state is not ready on {node_id}."
+                            (f"Observed instance on {node_id} uses a different release."
+                             if not release_matches else f"Desired state is not ready on {node_id}.")
                             if desired_here
                             else f"Observed placement on {node_id} is not in desired state."
                         )
                     ),
                     "generation": item.get("generation"),
+                    **({"activation_id": item["activation_id"], "release_digest": item.get("release_digest"),
+                        "package_digest": item.get("package_digest")} if item.get("activation_id") else {}),
                     "updated_at": item.get("updated_at"),
                     "deployment_id": placement.get("deployment_id"),
                     "deployment_revision": placement.get("revision"),
@@ -2825,11 +2869,12 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                     "node_id": node_id,
                     "desired": True,
                     "desired_mode": mode,
-                    "runtime_status": "not_observed",
-                    "sync_status": "missing",
-                    "status_icon": "warning-outline",
-                    "status_color": "warning",
-                    "status_tooltip": f"Desired placement on {node_id} is not observed.",
+                    "runtime_status": "unknown" if observation_partial else "not_observed",
+                    "sync_status": "unknown" if observation_partial else "missing",
+                    "status_icon": "help-circle-outline" if observation_partial else "warning-outline",
+                    "status_color": "medium" if observation_partial else "warning",
+                    "status_tooltip": ("Placement observation is incomplete." if observation_partial
+                                       else f"Desired placement on {node_id} is not observed."),
                     "generation": None,
                     "updated_at": None,
                     "deployment_id": placement.get("deployment_id"),
@@ -2845,11 +2890,12 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                     "node_id": None,
                     "desired": True,
                     "desired_mode": mode,
-                    "runtime_status": "not_observed",
-                    "sync_status": "pending",
-                    "status_icon": "time-outline",
-                    "status_color": "warning",
-                    "status_tooltip": "Desired placement has no observed runtime instance.",
+                    "runtime_status": "unknown" if observation_partial else "not_observed",
+                    "sync_status": "unknown" if observation_partial else "pending",
+                    "status_icon": "help-circle-outline" if observation_partial else "time-outline",
+                    "status_color": "medium" if observation_partial else "warning",
+                    "status_tooltip": ("Placement observation is incomplete." if observation_partial
+                                       else "Desired placement has no observed runtime instance."),
                     "generation": None,
                     "updated_at": None,
                     "deployment_id": placement.get("deployment_id"),
@@ -2881,7 +2927,7 @@ def get_application_placement_options(
     selected_component = str(component_ref or "").strip() or None
     candidates: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
-    truncated = False
+    truncated = bool(placement.get("partial"))
     if selected_component:
         components = {
             str(item.get("component_ref") or ""): dict(item)
@@ -2920,7 +2966,7 @@ def get_application_placement_options(
             for item in recommendation.get("rejected") or ()
             if isinstance(item, Mapping) and str(item.get("node_id") or "").strip()
         ]
-        truncated = bool(recommendation.get("truncated"))
+        truncated = truncated or bool(recommendation.get("truncated"))
     return {
         "schema": "adaos.application.placement_options.v1",
         "application_id": str(application_id),

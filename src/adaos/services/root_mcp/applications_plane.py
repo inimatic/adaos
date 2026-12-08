@@ -19,6 +19,14 @@ def result_response(result_schema: Mapping[str, Any]) -> dict[str, Any]:
     return envelope
 
 
+def _registry_cut_schema() -> dict[str, Any]:
+    return schema_object(properties={
+        "authority_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+        "collection_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+        "token": {"type": "string", "minLength": 1, "maxLength": 4096},
+    }, required=["authority_ref", "collection_ref", "token"])
+
+
 def _sdk():
     from adaos.sdk import applications
 
@@ -971,7 +979,7 @@ def contracts() -> list[RootMcpToolContract]:
             "application": application_identity,
             "readme": {"type": "string", "maxLength": 32768,
                        "description": "Optional Application Markdown documentation. Empty when not provided."},
-            "view": {"enum": ["full", "dashboard"]},
+            "view": {"enum": ["full", "dashboard", "summary"]},
             "installed": {"type": "boolean"},
             "available": {"type": "boolean"},
             "update_available": {"type": "boolean"},
@@ -1671,7 +1679,7 @@ def contracts() -> list[RootMcpToolContract]:
             id="applications.list",
             title="List Applications",
             surface=RootMcpSurface.OPERATIONS,
-            summary="List bounded installed and Catalog Application models. A pending current registry is unavailable, not an empty list.",
+            summary="List bounded installed and Catalog Application models. Use an empty cursor to start a verified current summary traversal; reuse its filters and next_cursor. A changed cut requires resync, not a wider read.",
             input_schema=schema_object(
                 properties={
                     "installed_only": {"type": "boolean"},
@@ -1694,6 +1702,10 @@ def contracts() -> list[RootMcpToolContract]:
                     },
                     "query": {"type": "string", "maxLength": 200},
                     "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "cursor": {"type": "string", "maxLength": 4096,
+                               "description": "Optional current-summary cursor. Empty string starts a traversal. Do not combine with nonzero offset or change filters/page size."},
+                    "aggregate_only": {"type": "boolean", "default": False,
+                                       "description": "Unfiltered aggregate change profile: use with cursor and include_projects=true, without other filters or webspace_id."},
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -1717,6 +1729,9 @@ def contracts() -> list[RootMcpToolContract]:
                                 "limit": {"type": "integer", "minimum": 1},
                                 "returned": {"type": "integer", "minimum": 0},
                                 "has_more": {"type": "boolean"},
+                                "next_cursor": {"type": ["string", "null"]},
+                                "consistency": {"const": "current"},
+                                "cut": _registry_cut_schema(),
                             },
                             required=["offset", "limit", "returned", "has_more"],
                         ),
@@ -1737,21 +1752,46 @@ def contracts() -> list[RootMcpToolContract]:
             },
         ),
         RootMcpToolContract(
+            id="applications.changes", title="Observe committed Application changes",
+            surface=RootMcpSurface.OPERATIONS, stability="experimental",
+            summary="Read bounded ordered aggregate-catalog invalidations after the cut from applications.list (aggregate_only=true). Re-read upserts with applications.show (view=summary); this is not a lifecycle operation log. On resync, start a new snapshot.",
+            input_schema=schema_object(properties={
+                "after": _registry_cut_schema(),
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
+            }, required=["after"]),
+            output_schema=result_response(schema_object(properties={
+                "after": _registry_cut_schema(), "next_cut": _registry_cut_schema(),
+                "changes": {"type": "array", "maxItems": 1000, "items": schema_object(properties={
+                    "event_ref": {"type": "string"}, "resource_ref": {"type": "string"},
+                    "kind": {"enum": ["upsert", "remove"]}, "revision": {"type": "integer", "minimum": 1},
+                }, required=["event_ref", "resource_ref", "kind", "revision"])},
+                "has_more": {"type": "boolean"},
+            }, required=["after", "next_cut", "changes", "has_more"])),
+            required_capability="applications.read",
+            metadata={**published, "handler": "applications_changes", "read_profile": "aggregate_catalog_changes"},
+        ),
+        RootMcpToolContract(
             id="applications.show",
             title="Show Application",
             surface=RootMcpSurface.OPERATIONS,
-            summary="Read one Application with exact installation, channel, and operation state.",
+            summary="Read one Application. The current summary view uses addressed aggregate lookup with a registry cut; full and dashboard retain their existing detailed views.",
             input_schema=schema_object(
                 properties={
                     "application_id": {"type": "string"},
                     "webspace_id": {"type": "string", "minLength": 1, "maxLength": 160},
-                    "view": {"type": "string", "enum": ["full", "dashboard"], "default": "full"},
+                    "view": {"type": "string", "enum": ["full", "dashboard", "summary"], "default": "full",
+                             "description": "summary reads the current local aggregate through verified Root ingress without an explicit webspace_id."},
                 },
                 required=["application_id"],
             ),
             output_schema=result_response(
                 schema_object(
-                    properties={"application": application_record},
+                    properties={"application": application_record,
+                                "registry": schema_object(properties={
+                                    "resource_ref": {"type": "string"},
+                                    "resource_revision": {"type": "integer", "minimum": 1},
+                                    "cut": _registry_cut_schema(),
+                                }, required=["resource_ref", "resource_revision", "cut"])},
                     required=["application"],
                 )
             ),
@@ -3488,11 +3528,65 @@ def _read_application_registry(read: Callable[[], Any]) -> Any:
         ) from exc
 
 
+def _registry_cut_payload(cut) -> dict[str, str]:
+    return {"authority_ref": cut.authority_ref, "collection_ref": cut.collection_ref, "token": cut.token}
+
+
+def _registry_read_error(status: str, reason: str | None) -> RootMcpToolError:
+    code = {"denied": "forbidden", "resync_required": "registry_resync_required",
+            "unsupported": "registry_read_unsupported", "invalid": "invalid_request"}.get(
+                status, "application_registry_unavailable")
+    return RootMcpToolError(code, "Current Application registry read is not available for this request.",
+                            details={"reason_code": reason, "read_status": status,
+                                     "retryable": status == "unavailable" and reason in {
+                                         "catalog_projection_pending", "catalog_changed_during_read",
+                                         "registry_rebuilding", "registry_read_failed", "registry_profile_unprepared",
+                                     }})
+
+
 def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     view = str(arguments.get("view") or "summary")
     requested_limit = int(arguments.get("limit") or 100)
     limit = max(1, min(requested_limit, 20 if view == "full" else 100))
     offset = max(0, int(arguments.get("offset") or 0))
+    cursor_mode = "cursor" in arguments
+    aggregate_only = bool(arguments.get("aggregate_only", False))
+    if aggregate_only and (not cursor_mode or arguments.get("webspace_id")):
+        raise RootMcpToolError("registry_read_unsupported", "Aggregate change traversal requires a current cursor and no webspace-specific view.")
+    if cursor_mode and (view != "summary" or arguments.get("developed_only", False)):
+        raise RootMcpToolError("registry_read_unsupported", "Current cursor traversal supports the summary catalog view only.")
+    if cursor_mode and offset:
+        raise RootMcpToolError("invalid_request", "A current cursor cannot be combined with a nonzero offset.")
+    if view == "summary" and not arguments.get("developed_only", False):
+        from adaos.ports.resource_registry import RegistryReadConstraint
+        from .registry_read import current_application_registry_reader
+
+        binding = current_application_registry_reader()
+        if binding is not None:
+            request = {
+                "installed_only": bool(arguments.get("installed_only", False)),
+                "catalog_only": bool(arguments.get("catalog_only", False)),
+                "available_only": bool(arguments.get("available_only", False)),
+                "include_projects": bool(arguments.get("include_projects", False)),
+                "owner_application_id": str(arguments.get("owner_application_id") or "").strip() or None,
+                "query": str(arguments.get("query") or "").strip() or None,
+                "webspace_id": None if aggregate_only else _webspace_id(arguments), "limit": limit, "offset": offset,
+                "aggregate_only": aggregate_only,
+            }
+            if cursor_mode:
+                request["cursor"] = arguments.get("cursor")
+            page = binding.provider.query(request, actor=binding.actor, scope=binding.scope, read=RegistryReadConstraint())
+            if page.status == "ready":
+                page_payload = {"offset": page.position if page.position is not None else offset,
+                                "limit": limit, "returned": len(page.records), "has_more": page.next_cursor is not None}
+                if cursor_mode:
+                    page_payload.update(consistency="current", next_cursor=page.next_cursor, cut=_registry_cut_payload(page.cut))
+                return {"applications": [record.value for record in page.records], "page": page_payload}
+            # A verified local current read never falls through to the old
+            # wider finder because its profile or policy is unavailable.
+            raise _registry_read_error(page.status, page.reason_code)
+    if cursor_mode:
+        raise RootMcpToolError("registry_read_unsupported", "A current traversal requires a verified local RegistryReadPort authority.")
     applications = _read_application_registry(lambda: _sdk().list_applications(
         installed_only=bool(arguments.get("installed_only", False)),
         catalog_only=bool(arguments.get("catalog_only", False)),
@@ -3522,7 +3616,51 @@ def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     }
 
 
+def _handle_registry_changes(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from adaos.ports.resource_registry import RegistryCut
+    from .registry_read import current_application_registry_reader
+
+    binding = current_application_registry_reader()
+    if binding is None:
+        raise RootMcpToolError("registry_read_unsupported", "Application changes require a verified local registry authority.")
+    raw = arguments.get("after")
+    if not isinstance(raw, Mapping):
+        raise RootMcpToolError("invalid_request", "A collection checkpoint is required.")
+    try:
+        after = RegistryCut(str(raw["authority_ref"]), str(raw["collection_ref"]), str(raw["token"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RootMcpToolError("invalid_request", "Invalid collection checkpoint.") from exc
+    batch = binding.provider.changes(after=after, actor=binding.actor, scope=binding.scope,
+                                     limit=int(arguments.get("limit") or 100))
+    if batch.status != "ready":
+        raise _registry_read_error(batch.status, batch.reason_code)
+    return {"after": _registry_cut_payload(batch.after), "next_cut": _registry_cut_payload(batch.next_cut),
+            "changes": [{"event_ref": item.event_ref, "resource_ref": item.resource_ref,
+                         "kind": item.kind, "revision": item.revision} for item in batch.changes],
+            "has_more": batch.has_more}
+
+
 def _handle_show(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    if arguments.get("view") == "summary":
+        from adaos.ports.resource_registry import RegistryReadConstraint
+        from .registry_read import current_application_registry_reader
+
+        if arguments.get("webspace_id"):
+            raise RootMcpToolError("registry_read_unsupported", "Current aggregate get has no webspace-specific view.")
+        binding = current_application_registry_reader()
+        if binding is None:
+            raise RootMcpToolError("registry_read_unsupported", "Current aggregate get requires a verified local registry authority.")
+        identity = _application_id(arguments)
+        page = binding.provider.get(f"application:{identity}", actor=binding.actor,
+                                    scope=binding.scope, read=RegistryReadConstraint())
+        if page.status == "not_found":
+            raise FileNotFoundError(f"Application not found: {identity}")
+        if page.status != "ready":
+            raise _registry_read_error(page.status, page.reason_code)
+        record = page.records[0]
+        return {"application": {**record.value, "view": "summary"},
+                "registry": {"resource_ref": record.resource_ref, "resource_revision": record.revision,
+                             "cut": _registry_cut_payload(page.cut)}}
     options = {"view": str(arguments["view"])} if "view" in arguments else {}
     return {
         "application": _read_application_registry(lambda: _sdk().get_application(
@@ -5023,6 +5161,7 @@ def _handle_cancel_operation(arguments: dict[str, Any], *, dry_run: bool) -> dic
 def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
     return {
         "applications.list": _handle_list,
+        "applications.changes": _handle_registry_changes,
         "applications.show": _handle_show,
         "applications.lifecycle.show": _handle_lifecycle_show,
         "applications.lifecycle.source": _handle_lifecycle_source,

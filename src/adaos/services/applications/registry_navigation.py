@@ -46,7 +46,7 @@ from .read_observation import read_phase
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 9
+NAVIGATION_PROFILE_VERSION = 11
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -209,10 +209,12 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
         "ON application_installation_index(status,delivery_status,application_id)"
     )
     from .registry_catalog import ensure_catalog_schema
+    from .registry_changes import ensure_change_schema
     from .registry_operations import ensure_operations_schema
 
     ensure_catalog_schema(con)
     ensure_operations_schema(con)
+    ensure_change_schema(con)
     if not con.execute("SELECT 1 FROM application_navigation_state WHERE singleton=1").fetchone():
         con.execute(
             """INSERT OR IGNORE INTO application_navigation_state(
@@ -447,12 +449,17 @@ class ApplicationNavigationProjection:
                 if not self._owns_intent(con, intent):
                     return False
                 from .registry_catalog import advance_desktop_cut, application_launcher_witness
+                from .registry_changes import append_catalog_change, catalog_header_witness
 
                 launcher_fact = not intent.fact.startswith("operation:")
                 launcher_before = application_launcher_witness(con, intent.application_id) if launcher_fact else None
+                catalog_before = catalog_header_witness(con, intent.application_id) if launcher_fact else None
                 apply(con)
                 if launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
                     advance_desktop_cut(con)
+                if launcher_fact:
+                    append_catalog_change(con, intent.application_id, catalog_before,
+                                          catalog_header_witness(con, intent.application_id))
                 con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
                             (intent.application_id, intent.fact))
                 self._advance(con, intent.fact)
@@ -852,9 +859,12 @@ class ApplicationNavigationProjection:
                 if state is None:
                     outcome = "unprepared_fallback"
                     return None
+                exact_id = request.get("exact_application_id")
+                scope_clause = " AND application_id=?" if exact_id is not None else ""
                 if con.execute(
                     """SELECT 1 FROM application_navigation_intent
-                       WHERE fact IN ('definition','installation','selection','channels') LIMIT 1"""
+                       WHERE fact IN ('definition','installation','selection','channels')""" + scope_clause + " LIMIT 1",
+                    (exact_id,) if exact_id is not None else (),
                 ).fetchone():
                     raise NavigationProjectionUnavailable("catalog_projection_pending")
                 result = catalog_candidates(con, generation=int(state["generation"]), **request)
@@ -877,22 +887,40 @@ class ApplicationNavigationProjection:
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "indexed_records")] += len(summaries)
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "exact_fallback_records")] += len(result.release_refs) - len(summaries)
                 outcome = "indexed"
-                return replace(result, release_summaries=summaries)
+                return replace(result, release_summaries=summaries, epoch_id=str(state["epoch_id"] or ""),
+                               change_epoch_id=str(state["change_epoch_id"] or ""),
+                               change_sequence=int(state["change_sequence"]))
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise NavigationProjectionUnavailable("registry_catalog_read_failed") from exc
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "catalog", outcome)] += 1
 
-    def catalog_cut_current(self, generation: int) -> bool:
+    def catalog_cut_current(self, generation: int, *, epoch_id: str | None = None) -> bool:
         with self._read() as con:
             state = self._current_state(con)
-            return bool(state is not None and int(state["generation"]) == generation)
+            return bool(state is not None and int(state["generation"]) == generation
+                        and (epoch_id is None or state["epoch_id"] == epoch_id))
 
     def current_generation(self) -> int | None:
         with self._read() as con:
             state = self._current_state(con)
             return int(state["generation"]) if state is not None else None
+
+    def catalog_changes(self, *, after: int, limit: int):
+        """One bounded committed aggregate-catalog change slice."""
+        from .registry_changes import read_catalog_changes
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None:
+                return None
+            if con.execute(
+                """SELECT 1 FROM application_navigation_intent
+                   WHERE fact IN ('definition','installation','selection','channels') LIMIT 1"""
+            ).fetchone():
+                raise NavigationProjectionUnavailable("catalog_projection_pending")
+            return read_catalog_changes(con, state, after=after, limit=max(1, min(int(limit), 1000)))
 
     def desktop_catalog_cut(self, *, space: str) -> str | None:
         from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
@@ -1316,11 +1344,15 @@ class ApplicationNavigationProjection:
                 # under its authority barrier, including every pending
                 # release's exact immutable witness (not its history).
                 con.execute("DELETE FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%'")
+                from .registry_changes import reset_change_epoch
+
+                reset_change_epoch(con)
                 con.execute(
                     """UPDATE application_navigation_state
                        SET profile_version=?,ready=1,generation=generation+1,
-                           desktop_generation=desktop_generation+1 WHERE singleton=1""",
-                    (NAVIGATION_PROFILE_VERSION,),
+                           desktop_generation=desktop_generation+1,
+                           epoch_id=COALESCE(epoch_id,?) WHERE singleton=1""",
+                    (NAVIGATION_PROFILE_VERSION, "apreg.catalog." + uuid.uuid4().hex),
                 )
                 cut = int(self._state(con)["generation"])
             return {
@@ -1581,5 +1613,7 @@ class ApplicationNavigationProjection:
                 "operation_generation": state["operation_generation"],
                 "desktop_generation": state["desktop_generation"],
                 "desktop_dev_generation": state["desktop_dev_generation"],
+                "change_epoch_id": state["change_epoch_id"],
+                "change_sequence": state["change_sequence"],
                 "process_lookup_counts": counts,
             }

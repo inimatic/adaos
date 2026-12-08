@@ -328,6 +328,25 @@ def test_opaque_cursor_is_bound_to_query_field_mask_digest_and_signature() -> No
         )
 
 
+def test_keyset_cursor_reuses_signer_but_requires_its_own_anchor_profile() -> None:
+    from adaos.services.root_mcp.opaque_cursor import (
+        decode_opaque_cursor, decode_opaque_cursor_position, encode_opaque_cursor,
+    )
+
+    bindings = {"namespace": "fixture-keyset", "query": {"scope": "fixture"},
+                "field_mask": "summary", "content_digest": "fixture-cut"}
+    anchored = encode_opaque_cursor(offset=100, anchor="app_0100", **bindings)
+    position = decode_opaque_cursor_position(anchored, **bindings)
+    assert (position.offset, position.anchor) == (100, "app_0100")
+    with pytest.raises(ValueError):
+        decode_opaque_cursor_position(anchored, **{**bindings, "content_digest": "different-cut"})
+    with pytest.raises(ValueError):
+        decode_opaque_cursor(anchored, **bindings)
+    legacy = encode_opaque_cursor(offset=100, **bindings)
+    with pytest.raises(ValueError):
+        decode_opaque_cursor_position(legacy, **bindings)
+
+
 def test_architecture_catalog_caches_only_bounded_neighborhoods() -> None:
     descriptor_registry._ARCHITECTURE_NEIGHBORHOOD_CACHE.clear()
 

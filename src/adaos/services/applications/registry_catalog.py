@@ -31,6 +31,20 @@ class CatalogCandidates:
     generation: int
     release_refs: tuple[tuple[str, str], ...] = ()
     release_summaries: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    epoch_id: str = ""
+    change_epoch_id: str = ""
+    change_sequence: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogSummaryPage:
+    """Current Application membership cut plus detached consumer models."""
+
+    models: tuple[dict[str, Any], ...]
+    epoch_id: str
+    generation: int
+    change_epoch_id: str = ""
+    change_sequence: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +255,9 @@ def catalog_candidates(
     catalog_only: bool, available_only: bool, include_projects: bool,
     owner_application_id: str, query: str, offset: int, limit: int,
     local_publisher_ref: str,
+    exact_application_id: str | None = None,
+    include_workspace_compatibility: bool = True,
+    after_application_id: str | None = None,
 ) -> CatalogCandidates:
     """Page membership in SQL, then decode only requested compatibility rows."""
     common = ["a.source_kind=?", "a.validation_status='valid'"]
@@ -249,6 +266,14 @@ def catalog_candidates(
         common.append("(a.installed=1 OR a.local_beta=1)")
     where = list(common)
     args = list(common_args)
+    if exact_application_id is not None:
+        where.append("a.application_id=?")
+        args.append(exact_application_id)
+    if after_application_id is not None:
+        if include_workspace_compatibility or offset or exact_application_id is not None:
+            raise ValueError("keyset anchor requires aggregate-only pagination")
+        where.append("a.application_id>?")
+        args.append(after_application_id)
     if owner_application_id:
         where.extend(("a.kind='project'", "a.owner_application_id=?"))
         args.append(owner_application_id)
@@ -281,7 +306,8 @@ def catalog_candidates(
     local_definition = None
     # The historical compatibility sequence follows aggregate models, and
     # is excluded by the catalog or managed-project filter.
-    if len(application_ids) < limit and not catalog_only and not owner_application_id:
+    if (include_workspace_compatibility and len(application_ids) < limit and not catalog_only
+            and not owner_application_id and exact_application_id is None):
         aggregate_count = con.execute(
             f"SELECT count(*) FROM application_index a WHERE {clause}", args,
         ).fetchone()[0]

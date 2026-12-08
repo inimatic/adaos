@@ -1,4 +1,4 @@
-"""Shape-level checks only; provider integration and access remain open."""
+"""Shape-level checks; the Application provider has separate integration tests."""
 
 import pytest
 
@@ -62,3 +62,8 @@ def test_ready_empty_and_unavailable_are_not_the_same_read():
         RegistryPage("resync_required", cut, next_cursor="old")
     with pytest.raises(ValueError, match="requires a collection cut"):
         RegistryPage("ready", next_cursor="unbound")
+    assert RegistryPage("ready", cut, position=12).position == 12
+    with pytest.raises(ValueError, match="display page position"):
+        RegistryPage("ready", cut, position=-1)
+    with pytest.raises(ValueError, match="display page position"):
+        RegistryPage("denied", position=0)

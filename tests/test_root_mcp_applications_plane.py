@@ -318,6 +318,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.lifecycle.recover",
         "applications.cancel_operation",
         "applications.list",
+        "applications.changes",
         "applications.show",
         "applications.assess_updates",
         "applications.plan_updates",
@@ -528,7 +529,10 @@ def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> 
         "dashboard": "response.result.application.dashboard",
         "dashboard_positions": "response.result.application.dashboard.positions",
     }
-    assert shown.input_schema['properties']['view']['enum']==['full','dashboard']
+    assert shown.input_schema['properties']['view']['enum']==['full','dashboard','summary']
+    assert shown.input_schema['properties']['view']['default'] == 'full'
+    registry = shown.output_schema["properties"]["result"]["properties"]["registry"]
+    assert registry["required"] == ["resource_ref", "resource_revision", "cut"]
     assert shown.metadata["webui_data_binding"]["record"] == {
         "identity_path": "application.application_id",
         "application_revision_path": "application.revision",
