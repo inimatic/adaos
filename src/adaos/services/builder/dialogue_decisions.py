@@ -153,26 +153,33 @@ def _read_decision(response_id, invocation, unavailable):
                                                   "prototype_revision", "candidate_id")}}
 
 
-def owned_project_topic(project_ref, user_ref):
-    from adaos.sdk import access, development_tickets
+def publisher_project_topic(project_ref):
+    """Resolve the current primary component in the admitted publisher's Projects."""
+    from adaos.sdk import development_tickets
     from adaos.sdk.developer import compositions
 
     kind, _, identity = project_ref.partition(":")
     if kind != "project" or not identity:
         raise ValueError("A canonical Builder project reference is required")
-    with _owner_caller(user_ref):
-        access.require("workspace.read")
-        owned = development_tickets._publisher_plans("applications.develop").publisher_applications()
-        if sum(app.legacy_project_id == identity for app in owned) != 1:
-            raise ValueError("The publisher no longer owns this project")
-        project = compositions.get(identity)
-        primary = [entry["ref"] for entry in project["components"]["owned"] if entry.get("role") == "primary"]
-        if len(primary) != 1 or not primary[0].startswith(("scenario:", "skill:")):
-            raise ValueError("The project has no addressable primary component")
-        owner = compositions.project_for_component(primary[0])
+    owned = development_tickets._publisher_plans("applications.develop").publisher_applications()
+    if sum(app.legacy_project_id == identity for app in owned) != 1:
+        raise ValueError("The publisher no longer owns this project")
+    project = compositions.get(identity)
+    primary = [entry["ref"] for entry in project["components"]["owned"] if entry.get("role") == "primary"]
+    if len(primary) != 1 or not primary[0].startswith(("scenario:", "skill:")):
+        raise ValueError("The project has no addressable primary component")
+    owner = compositions.project_for_component(primary[0])
     if not owner or owner.get("id") != identity or owner.get("primary_ref") != primary[0]:
         raise ValueError("The project topic no longer has the selected owner")
     return "prompt-project:" + primary[0]
+
+
+def owned_project_topic(project_ref, user_ref):
+    from adaos.sdk import access
+
+    with _owner_caller(user_ref):
+        access.require("workspace.read")
+        return publisher_project_topic(project_ref)
 
 
 def select_confirmed_project(response_id):

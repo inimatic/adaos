@@ -613,6 +613,36 @@ def test_confirmed_selection_restores_only_that_participants_topic(monkeypatch, 
     assert ordinary(event="stale-link", explicit=thread)[0] == intake
 
 
+def test_router_restores_the_confirmed_project_before_the_skill_is_dispatched(monkeypatch):
+    from adaos.services import conversation_links as links
+    from adaos.services.personalization_runtime import current_user_id
+    from adaos.domain.personalization_access import ScopeRef, SubjectRef
+    from adaos.services.policy.caller import verified_caller
+
+    ctx = get_ctx()
+    ws, cid = "desk-" + uuid4().hex, "builder"
+    owner = "user:" + current_user_id(ctx)
+    thread = "prompt-project:scenario:boats"
+    project = "project:pier"
+    monkeypatch.setattr(ctx.skill_ctx, "get", lambda: None)
+    monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans", lambda cap: SimpleNamespace(
+        publisher_applications=lambda: [SimpleNamespace(legacy_project_id="pier")]))
+    monkeypatch.setattr(dialogue_ingress.compositions, "get", lambda _: {"components": {"owned": [{"role": "primary", "ref": "scenario:boats"}]}})
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component", lambda ref: {"id": "pier", "primary_ref": ref})
+    def selection(**query):
+        assert query["actor_id"] == query["user_ref"] == query["focus_ref"]
+        return {"source_thread_id": links.builder_intake_thread(ws, query["actor_id"]), "thread_id": thread, "project_ref": project}
+    monkeypatch.setattr(conversation_store, "last_confirmed_topic", selection)
+    def route(actor):
+        event = uuid4().hex
+        with verified_invocation(request_id=event, idempotency_key=event, webspace_id=ws, conversation_actor_id=actor, conversation_focus_ref=actor):
+            return dialogue_ingress.route_thread(ws, cid, thread, {})
+    assert route(owner) == thread
+    assert route("user:unrelated") == links.builder_intake_thread(ws, "user:unrelated")
+    with verified_caller(SubjectRef("user", current_user_id(ctx)), ScopeRef("skill", "unrelated")):
+        assert route(owner) == links.builder_intake_thread(ws, owner)
+
+
 def test_switch_from_an_active_project_preserves_the_original_change_until_the_owner_receives_a_choice(workflow_project, monkeypatch):
     owner, _ = workflow_project
     monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)

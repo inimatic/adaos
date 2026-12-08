@@ -191,6 +191,30 @@ def recent_actions(source, conversation_id, thread_id):
             actor_id=actor, user_ref="user:" + user["id"], focus_ref=invocation.get("conversation_focus_ref") or actor)
 
 
+def _confirmed_project_topic(project_ref, user_ref):
+    """Recheck a saved destination before the Router dispatches the selected skill."""
+    from adaos.domain.personalization_access import ScopeRef, SubjectRef
+    from adaos.services.builder.dialogue_decisions import owned_project_topic, publisher_project_topic
+    from adaos.services.personalization_runtime import personalization_access_service
+    from adaos.services.policy.caller import CallerAccessDenied, current_caller, current_caller_scope
+    from adaos.services.policy.invocation import current_envelope
+
+    ctx = get_ctx()
+    if ctx.skill_ctx.get() is not None or current_envelope() is not None:
+        return owned_project_topic(project_ref, user_ref)
+    actor = SubjectRef("user", user_ref.removeprefix("user:"))
+    scope = ScopeRef("skill", conversation_links.BUILDER_SKILL)
+    if current_caller() not in (None, actor) or current_caller_scope() not in (None, scope):
+        raise CallerAccessDenied("builder_topic_principal_scope_mismatch")
+    policy = personalization_access_service(ctx)
+    for action in ("workspace.read", "applications.develop"):
+        decision = policy.evaluate(actor=actor, action=action, scope=scope, resource=conversation_links.BUILDER_OWNER,
+                                   audit_success=False)
+        if decision.decision != "allow":
+            raise CallerAccessDenied(decision.reason_code)
+    return publisher_project_topic(project_ref)
+
+
 def route_thread(workspace, conversation_id, requested_thread, metadata):
     """Resolve an ordinary Builder turn to a participant's last confirmed project topic."""
     invocation = current_invocation() or {}
@@ -229,9 +253,8 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
         conversation_id=conversation_id, webspace_id=workspace, owner=conversation_links.BUILDER_OWNER,
         actor_id=actor, user_ref=user, focus_ref=focus)
     if saved and requested in {intake, saved["source_thread_id"], saved["thread_id"]}:
-        from .dialogue_decisions import owned_project_topic
         try:
-            current = owned_project_topic(saved["project_ref"], user)
+            current = _confirmed_project_topic(saved["project_ref"], user)
         except (ValueError, PermissionError, FileNotFoundError, compositions.ProjectCompositionError):
             return intake
         return current if current == saved["thread_id"] else intake
