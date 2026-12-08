@@ -633,6 +633,35 @@ def test_manual_rework_keeps_autostart_off_and_reports_a_changed_head_after_drai
     assert "return_to_draft" in saved["available_actions"]
 
 
+def test_checkpoint_trial_uses_approved_component_iteration_and_its_own_verdict(planning, monkeypatch):
+    from adaos.services.component_updates import ComponentUpdateService
+
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check recovery"})
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": False})
+    package = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]
+    source = {"application_id": "app_recipes", "change_set_id": "frozen", "source_operation_id": "source.17",
+              "candidate_ref": {"candidate_id": "candidate-17", "package_digest": DIGEST_B, "release_digest": DIGEST_A},
+              "source_component": ["scenario", "primary"], "rework_targets": ["skill:unrelated"]}
+    monkeypatch.setattr(ComponentUpdateService, "trial_review", lambda *_: source)
+    receipts = []
+    monkeypatch.setattr(ComponentUpdateService, "request_checkpoint_rework", lambda _, subject, **values: receipts.append((subject, values)))
+    args = dict(application_id="app_recipes", track="development", iteration_id=iteration, notice_id="cupdate.17",
+                candidate_id="candidate-17", package_digest=DIGEST_B, expected_revision=4, actor="publisher")
+    with pytest.raises(ValueError, match="does not follow"):
+        plans.request_trial_changes(**args)
+    source["rework_targets"] = [":".join(package["target"])]
+    assert plans.request_trial_changes(**args)["status"] == "requested"
+    plans.dispatch_pending(SimpleNamespace(handoff_reviewed_trial=lambda **_: pytest.fail("unexpected mutable writer")))
+    receipt = plans.request_trial_changes(**args)
+    assert receipt["status"] == "recorded" and receipt["ticket_ids"] == [ids[0]]
+    assert receipts == [({"notice_id": "cupdate.17", "candidate_id": "candidate-17", "package_digest": DIGEST_B},
+                        {"operation_id": "source.17", "change_id": "frozen", "actor": "publisher",
+                         "iteration_id": iteration, "package_id": package["package_id"]})]
+
+
 def test_only_the_reviewed_rejected_change_releases_its_writer():
     from adaos.services.builder.automation import BuilderAutomationService
     calls = []

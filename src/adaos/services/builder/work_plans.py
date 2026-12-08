@@ -673,7 +673,9 @@ class BuilderWorkPlans:
                     if not package:
                         # Explicitly queued manual iterations have no auto-dispatch observation yet.
                         origin = review.get("source_component")
-                        package = next((p for p in iteration["packages"] if p["target"] == origin and not p.get("dispatch")), None)
+                        targets = review.get("rework_targets", ()) if review.get("source_operation_id") else ()
+                        package = next((p for p in iteration["packages"] if not p.get("dispatch")
+                                        and (p["target"] == origin or ":".join(p["target"]) in targets)), None)
                         if not package or track != "development":
                             raise ValueError("The chosen iteration does not follow this Trial")
                     iteration["trial_rework"] = {
@@ -681,6 +683,8 @@ class BuilderWorkPlans:
                         "requested_at": _now(), "change_id": review["change_set_id"], "package_id": package["package_id"],
                         "ticket_ids": [card["ticket_id"] for card in package["cards"]],
                     }
+                    if review.get("source_operation_id"):
+                        iteration["trial_rework"]["source_operation_id"] = review["source_operation_id"]
                     state["revision"] += 1
                     atomic_write_json(path, state)
         notify_work_plan_changed(self.state_dir)
@@ -700,12 +704,18 @@ class BuilderWorkPlans:
         kind, identifier = package["target"]
         subject = receipt["subject"]
         try:
-            automation.handoff_reviewed_trial(
-                object_type=kind, object_id=identifier, change_id=receipt["change_id"], actor=receipt["actor"],
-                candidate_id=subject["candidate_id"], package_digest=subject["package_digest"],
-                iteration_id=iteration["iteration_id"], successor_package_id=package["package_id"],
-                reason=iteration["goal"] + "\n" + "\n".join(card["ticket_id"] + " · " + card["outcome"] for card in package["cards"]),
-            )
+            if receipt.get("source_operation_id"):
+                from adaos.services.component_updates import ComponentUpdateService
+                ComponentUpdateService(self.state_dir).request_checkpoint_rework(subject,
+                    operation_id=receipt["source_operation_id"], change_id=receipt["change_id"], actor=receipt["actor"],
+                    iteration_id=iteration["iteration_id"], package_id=package["package_id"])
+            else:
+                automation.handoff_reviewed_trial(
+                    object_type=kind, object_id=identifier, change_id=receipt["change_id"], actor=receipt["actor"],
+                    candidate_id=subject["candidate_id"], package_digest=subject["package_digest"],
+                    iteration_id=iteration["iteration_id"], successor_package_id=package["package_id"],
+                    reason=iteration["goal"] + "\n" + "\n".join(card["ticket_id"] + " · " + card["outcome"] for card in package["cards"]),
+                )
         except OSError as exc:
             # The worker may have committed the exact decision before losing the response.
             # Retain its identity across retries and expose the delay to subscribed boards.

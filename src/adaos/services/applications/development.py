@@ -283,6 +283,24 @@ class ApplicationDevelopmentCoordinator:
             values.append(stat_bound_projection(path, self.root_path / 'publication-summary-cache' / path.name, project))
         return values
 
+    def source_trial_summaries(self, scopes: set[tuple[str, str]], *, subnet_id: str):
+        """Recover exact completed Trials for unresolved local review notices."""
+        from .read_cache import stat_bound_projection
+        from .source_trial_review import completed_checkpoint
+
+        applications = {app for app, _ in scopes}
+        for summary in self.summaries():
+            if (summary["action"] != "create_trial" or summary["status"] != "succeeded"
+                    or summary["subnet_ref"] != "subnet:" + subnet_id
+                    or summary["application_id"] not in applications):
+                continue
+            path = self._path(summary["operation_id"])
+            facts = stat_bound_projection(path, self.root_path / "source-review-cache" / path.name,
+                                          lambda: completed_checkpoint(self._read(path)))
+            if (facts and facts["subnet_id"] == subnet_id
+                    and (facts["application_id"], facts["activation_target"]["webspace_id"]) in scopes):
+                yield facts
+
     def find_idempotency(self, key: str) -> dict[str, Any] | None:
         path = self._idempotency_path(self._identity(key, "idempotency_key"))
         if not path.is_file():

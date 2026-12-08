@@ -172,6 +172,9 @@ class ComponentUpdateService:
             if (stage == "beta" and notice_status == "active" and review_state in {"pending", "publishing"}
                     and evidence.get("verdict") == "accept_result"):
                 review_state = "reviewed"
+            if (stage == "beta" and review_state == "pending" and evidence.get("source_operation_id")
+                    and evidence.get("verdict") == "revise"):
+                notice_status, review_state = "withdrawn", "changes_requested"
             previous = notices.get(notice_id)
             created_at = _text((previous or {}).get("created_at")) or _text(trial.get("started_at")) or now
             revision = int((previous or {}).get("revision") or 0) + 1
@@ -378,6 +381,8 @@ class ComponentUpdateService:
                     or not source or notice_id != review_notice_id(source)
                     or (notice.get("candidate") or {}).get("id") != candidate_id):
                 raise ValueError("The reviewed Trial changed. Reopen its changes.")
+            if source.get("source_operation_id") and actor != source.get("reviewer_ref"):
+                raise ValueError("This Trial is addressed to its publisher")
             if source.get("review_intent") == intent:
                 if source.get("review_receipt") == receipt:
                     return receipt
@@ -389,6 +394,10 @@ class ComponentUpdateService:
                     raise ValueError("A different decision has already been recorded")
             elif source.get("review_intent") or not current_review(self.root.parent, notice, source):
                 raise ValueError("This Trial is no longer available for review")
+            if source.get("source_operation_id"):
+                source.update(review_intent=intent, verdict="accept_result", review_receipt=receipt)
+                self._write(state)
+                return receipt
             kind, identifier = source.get("source_component") or (None, None)
             if kind not in {"skill", "scenario", "project"} or not identifier:
                 raise ValueError("The review has no originating Builder change")
@@ -410,10 +419,36 @@ class ComponentUpdateService:
             self._write(state)
         return receipt
 
+    def request_checkpoint_rework(self, subject: Mapping, *, operation_id: str, change_id: str, actor: str,
+                                  iteration_id: str, package_id: str) -> None:
+        from adaos.services.builder.trial_reviews import current_review
+        from adaos.services.builder.work_plans import TrialDecisionConflict
+
+        intent = {**subject, "iteration_id": iteration_id, "package_id": package_id, "actor": actor}
+        with mutation_lock(self.lock_path, timeout_s=30):
+            state = self._read()
+            source = state.get("review_sources", {}).get(subject["candidate_id"], {})
+            notice = state["notices"].get(subject["notice_id"], {})
+            if (not operation_id or source.get("source_operation_id") != operation_id
+                    or source.get("change_set_id") != change_id or source.get("reviewer_ref") != actor
+                    or source["candidate_ref"]["package_digest"] != subject["package_digest"]
+                    or review_notice_id(source) != subject["notice_id"]):
+                raise TrialDecisionConflict("The queued iteration no longer addresses this Project Trial")
+            if source.get("verdict") == "revise" and source.get("rework_intent") == intent:
+                return
+            if source.get("review_intent") or not notice or not current_review(self.root.parent, notice, source):
+                raise TrialDecisionConflict("This Project Trial is no longer awaiting a decision")
+            source.update(verdict="revise", rework_intent=intent)
+            notice.update(status="withdrawn", review_state="changes_requested", updated_at=_now(), revision=notice["revision"] + 1)
+            notice["transition"].update(state="changes_requested", requires_user_decision=False)
+            self._write(state)
+
     def reconcile_trial_reviews(self, ctx, *, recover: bool = False):
+        from adaos.services.builder import checkpoint_reviews
         from adaos.services.builder.trial_review_actions import reconcile
         if recover:
             self.reconcile_builder_sessions(review_sources_only=True)
+        checkpoint_reviews.reconcile(self, self._read(), ctx)
         state = self._read()
         sources = state.get("review_sources") or {}
         rooms = {source["target"]["webspace_id"] for source in sources.values()

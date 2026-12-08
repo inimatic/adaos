@@ -1,0 +1,129 @@
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import hashlib
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.sdk import navigation
+from adaos.services.agent_context import get_ctx
+from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+from adaos.services.applications.source_trial_review import completed_checkpoint
+from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.builder import trial_reviews, trial_review_actions
+from adaos.services.builder.work_plans import TrialDecisionConflict
+from adaos.services.component_updates import ComponentUpdateService
+from adaos.services.trial_permission_actions import owner_ref
+
+
+@pytest.fixture
+def trial(tmp_path, monkeypatch):
+    subnet = trial_review_actions.current_subnet_id(get_ctx())
+    target = dict(subnet_id=None, zone=None, webspace_id="desk", scenario_id="player", space_kind="workspace")
+    ref = dict(candidate_id="player-2", release_digest="sha256:" + "a" * 64, package_digest="sha256:" + "b" * 64)
+    activation = dict(status="active", audience="owner", candidate_ref=ref, target=target, project_ref={"kind": "scenario"},
+                      expires_at=(datetime.now(timezone.utc) + timedelta(days=5)).isoformat())
+    checkpoint = dict(change_id="scan", operation_id="forge-scan", source_snapshot_digest="sha256:" + "c" * 64)
+    candidate = dict(ref, project_id="music", version="1.2", source_ref={"revision": "d" * 40}, change_ids=["scan"])
+    release = dict(project_id="music", release_digest=ref["release_digest"], version="1.2", composition_lock={
+        "members": [{"ref": "skill:scanner", "lifecycle": "bound"}, {"ref": "skill:shared", "lifecycle": "shared"}]})
+    custody = dict(project_id="music", change_id="scan", operation_id="forge-scan", snapshot_digest=checkpoint["source_snapshot_digest"],
+                   commit=candidate["source_ref"]["revision"], state="remote_confirmed", subnet_id=subnet)
+    selection = dict(source="local_trial", application_id="music", webspace_id="desk", release_digest=ref["release_digest"],
+                     runtime_root_ref="trial:player-2")
+    operation = dict(schema="adaos.application.development_operation.v1", action="create_trial", status="succeeded",
+                     operation_id="appdevop.native", application_id="music", subnet_ref="subnet:" + subnet, created_at="2026-12-01",
+                     intent={"source_checkpoint": checkpoint, "source_webspace_id": "desk-dev"}, result={
+        "ok": True, "candidate": candidate, "release": release, "source_checkpoint": custody, "source_checkpoint_identity": dict(checkpoint),
+        "source_validation": {"receipt_digest": "verified"}, "placement": {"ok": True, "runtime_selection": selection,
+        "trial_activation": activation}})
+    coordinator = ApplicationDevelopmentCoordinator(tmp_path)
+    atomic_write_json(coordinator._path(operation["operation_id"]), operation)
+    monkeypatch.setattr(navigation, "runtime_scope", lambda: {"zone": "ru", "subnet_id": subnet})
+    monkeypatch.setattr(trial_reviews.TrialActivationStore, "load", lambda *_: activation)
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_application", lambda *_: SimpleNamespace(publisher_ref="subnet:" + subnet))
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_runtime_selection", lambda *_: SimpleNamespace(**selection))
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_release", lambda *_: SimpleNamespace(accepted_candidate_id="player-2"))
+    monkeypatch.setattr(trial_reviews.ApplicationStore, "get_verified_release_projection",
+                        lambda *_: {"accepted_candidate_id": "player-2", "version": "1.2"})
+    monkeypatch.setattr(trial_reviews.CandidateStore, "load", lambda *_: SimpleNamespace(**ref, status="trial"))
+    service = ComponentUpdateService(tmp_path)
+    payload = {"trial": {"candidate_id": ref["candidate_id"], "candidate_digest": ref["package_digest"], "version": "1.2",
+               "release_digest": ref["release_digest"], "status": "trial"}, "source_kind": "builder_local_trial", "runtime_selection": selection}
+    nid = service.record_aprobation(component_type="scenario", component_id="player", webspace_id="desk", aprobation=payload)["notice_id"]
+    return SimpleNamespace(service=service, operation=operation, notice=nid, ref=ref, activation=activation,
+                           subnet=subnet, selection=selection, payload=payload)
+
+
+@pytest.mark.parametrize("decision", ["accept", "rework"])
+def test_frozen_trial_owner_notification_survives_restart_and_binds_decision_to_original_candidate(trial, monkeypatch, decision):
+    from adaos.services.builder.automation import BuilderAutomationService
+    from adaos.services import conversation_store
+
+    ctx = get_ctx()
+    actor = owner_ref(ctx)
+    service, nid = trial.service, trial.notice
+    assert service.trial_review(nid) is None
+    notifications = service.reconcile_trial_reviews(ctx, recover=True)
+    assert len(notifications) == 1
+    restored = ComponentUpdateService(service.state_dir)
+    assert restored.reconcile_trial_reviews(ctx, recover=True) == notifications
+    page = restored.trial_review_page(nid, actor=actor, subnet_id=trial.subnet)
+    review = page["review"]
+    assert review["candidate_ref"] == trial.ref
+    assert review["target"] == {**trial.activation["target"], "zone": "ru", "subnet_id": trial.subnet}
+    assert set(review["rework_targets"]) == {"project:music", "skill:scanner"}
+    assert navigation.parse_url(trial_review_actions.review_url(review))["trial_review_id"] == nid
+    assert restored.trial_review_page(nid, actor=actor, subnet_id="other") is None
+    # A changed activation on the same host cannot inherit this decision.
+    trial.activation["target"] = {**trial.activation["target"], "webspace_id": "another"}
+    assert restored.trial_review(nid) is None
+    trial.activation["target"]["webspace_id"] = "desk"
+    monkeypatch.setattr(BuilderAutomationService, "from_context", lambda: pytest.fail("unrelated mutable Builder session"))
+    args = dict(candidate_id=trial.ref["candidate_id"], candidate_digest=trial.ref["package_digest"], webspace_id="desk", actor=actor)
+    subject = {"notice_id": nid, "candidate_id": args["candidate_id"], "package_digest": args["candidate_digest"]}
+    handoff = dict(operation_id="appdevop.native", change_id="scan", actor=actor, iteration_id="iteration.next", package_id="package.next")
+    with pytest.raises(ValueError):
+        restored.accept_review(nid, **dict(args, actor="another person"))
+    with pytest.raises(TrialDecisionConflict):
+        restored.request_checkpoint_rework(subject, **dict(handoff, operation_id="another"))
+    if decision == "accept":
+        receipt = restored.accept_review(nid, **args)
+        assert receipt["status"] == "reviewed" and receipt["workspace_committed"] is False
+        assert restored.accept_review(nid, **args) == receipt
+        with pytest.raises(TrialDecisionConflict):
+            restored.request_checkpoint_rework(subject, **handoff)
+        verdict, expected = "accept_result", "reviewed"
+    else:
+        restored.request_checkpoint_rework(subject, **handoff)
+        restored.request_checkpoint_rework(subject, **handoff)
+        with pytest.raises(TrialDecisionConflict):
+            restored.request_checkpoint_rework(subject, **dict(handoff, iteration_id="another"))
+        with pytest.raises(ValueError):
+            restored.accept_review(nid, **args)
+        verdict, expected = "revise", "changes_requested"
+    # A later local-placement refresh cannot put a completed decision back into the inbox.
+    restored.record_aprobation(component_type="scenario", component_id="player", webspace_id="desk", aprobation=trial.payload)
+    assert not restored.reconcile_trial_reviews(ctx, recover=True)
+    page = restored.trial_review_page(nid, actor=actor, subnet_id=trial.subnet, include_outcome=True)
+    assert page["review"] is None and page["outcome"]["state"] == expected
+    assert not page["notice"]["transition"]["requires_user_decision"]
+    identity = "trial-review." + hashlib.sha256(f"{actor}|{nid}".encode()).hexdigest()[:36]
+    assert conversation_store.get_interaction(identity)["metadata"]["domain_verdict"] == verdict
+    assert trial.selection["source"] == "local_trial"
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    (("status",), "applying"), (("result", "source_checkpoint_identity", "change_id"), "another"),
+    (("result", "source_checkpoint", "commit"), "f" * 40), (("result", "source_checkpoint", "subnet_id"), "another"),
+    (("result", "release", "release_digest"), "another"), (("result", "placement", "runtime_selection", "source"), "stable_installation"),
+    (("result", "placement", "trial_activation", "candidate_ref", "candidate_id"), "another"),
+    (("result", "placement", "trial_activation", "audience"), "public"),
+])
+def test_unqualified_operation_cannot_create_review(trial, path, value):
+    operation = deepcopy(trial.operation)
+    part = operation
+    for key in path[:-1]:
+        part = part[key]
+    part[path[-1]] = value
+    assert completed_checkpoint(operation) == {}
