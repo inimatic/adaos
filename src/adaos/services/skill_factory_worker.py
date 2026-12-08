@@ -15953,7 +15953,10 @@ Summarize behavior and checks. The worker records results, provenance and commit
             handler_path = skill_root / "handlers" / "main.py"
             if admitted_repair_paths is not None:
                 relative = f"skills/{skill_id}/skill.yaml"
-                if relative not in changed_paths or relative not in admitted_repair_paths:
+                handler = f"skills/{skill_id}/handlers/main.py"
+                if relative not in admitted_repair_paths or not (
+                    relative in changed_paths or (handler in changed_paths and handler in admitted_repair_paths)
+                ):
                     continue
             if not manifest_path.is_file() or not handler_path.is_file():
                 continue

@@ -8804,6 +8804,17 @@ def test_bounded_repair_validates_declared_activation_without_rewriting_manifest
 
     if assessment == "stale":
         owned_manifest = "skills/demo/skill.yaml"
+        # An authorized manifest can follow its edited handler even if the
+        # model touched only Python. The compiler owns the digest calculation.
+        result = worker._validate_builder_workspace(
+            {"constraints": {"mode": "dev_ticket_repair", "exact_changed_paths": [*changed, owned_manifest]}}, workspace,
+        )
+        assert result["ok"]
+        import re
+        compiled = manifest.read_bytes()
+        assert compiled != before
+        assert re.sub(rb"sha256:[0-9a-f]{64}", b"digest", compiled) == re.sub(
+            rb"sha256:[0-9a-f]{64}", b"digest", before)
         changed.add(owned_manifest)
         manifest.write_bytes(b"# retained formatting\n" + before)
         result = worker._validate_builder_workspace(
@@ -8812,7 +8823,6 @@ def test_bounded_repair_validates_declared_activation_without_rewriting_manifest
         assert result["ok"]
         updated = manifest.read_bytes()
         assert updated != b"# retained formatting\n" + before
-        import re
         assert re.sub(rb"sha256:[0-9a-f]{64}", b"digest", updated) == re.sub(
             rb"sha256:[0-9a-f]{64}", b"digest", b"# retained formatting\n" + before,
         )
