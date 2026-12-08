@@ -167,6 +167,11 @@ def present(turn, result, *, transport, review_snapshot=None):
         return {"ok": True, "disposition": "input_required", "effects": [], "proposals": [],
                 "message": ("Уточните проверяемые условия приёмки для этой доработки."
                             if locale == "ru" else "Which observable conditions should this change satisfy?")}
+    start_identity = None
+    if any(a["command"] == "start_automation" for a in actions):
+        start_identity = turn.get("technical_application_id")
+        if not start_identity:
+            return unavailable(locale)
     prompts = []
     lanes = {"prototype": "Прототип", "automation": "Реализация"} if locale == "ru" else {
         "prototype": "Prototype", "automation": "Implementation"}
@@ -183,9 +188,11 @@ def present(turn, result, *, transport, review_snapshot=None):
             details.append(f"{'Название' if locale == 'ru' else 'Title'} · {titles[action['action_id']]}")
         if action["confirmation_required"]:
             project = menu["metadata"].get("project_ref")
-            name = next((p["name"] for p in turn.get("projects", ()) if p["project_ref"] == project), None)
+            name = turn.get("project_title") or next((p["name"] for p in turn.get("projects", ()) if p["project_ref"] == project), None)
             if project:
                 details.append(f"{'Проект' if locale == 'ru' else 'Project'} · {name or project}")
+            if action["command"] == "start_automation":
+                details.append(f"{'Идентификатор приложения' if locale == 'ru' else 'Application ID'} · {start_identity}")
             target = action.get("target_ref") or {}
             if target.get("kind") == "candidate":
                 details.append(f"Trial · {menu['metadata'].get('candidate_id') or target['id']}")
@@ -204,10 +211,12 @@ def present(turn, result, *, transport, review_snapshot=None):
     identity = _digest([BUILDER_OWNER, turn["webspace_id"], turn["conversation_id"], turn["thread_id"],
                         turn["actor_ref"], turn["source_message_id"]])
     signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else []),
-                         *([signed_requirements] if signed_requirements else [])])
+                         *([signed_requirements] if signed_requirements else []), *([start_identity] if start_identity else [])])
     ws = turn["webspace_id"]
     decision = {key: menu["metadata"].get(key) for key in
                 ("project_ref", "change_ref", "candidate_id", "prototype_revision", "prototype_review_ref", "frame_generation", "workflow_type")}
+    if start_identity:
+        decision["confirmed_technical_application_id"] = start_identity
     decision.update(source_message_id=turn["source_message_id"], source_webspace_id=ws,
                     thread_id=turn["thread_id"], scope=turn["scope"], focus_ref=turn.get("focus_ref") or turn["actor_ref"],
                     user_ref=turn.get("user_ref") or turn["actor_ref"],

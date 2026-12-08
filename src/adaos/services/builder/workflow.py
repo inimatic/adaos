@@ -5713,6 +5713,11 @@ class BuilderWorkflowService:
             decision = meta["decision_context"]
             if decision.get("project_ref") != f"{object_type}:{object_id}":
                 raise BuilderWorkflowError("The reviewed choice belongs to another project")
+            if command["command_id"] == "start_automation":
+                identity = decision.get("confirmed_technical_application_id")
+                if not identity or not invocation["confirmation_required"]:
+                    raise BuilderWorkflowError("Starting implementation requires review of the target application")
+                command["input"]["confirmed_technical_application_id"] = identity
             if command["command_id"] in {"plan_prototype_change", "plan_automation_change",
                                           "extend_with_prototype_issues", "extend_with_automation_issues"}:
                 from adaos.services.builder.dialogue_decisions import reviewed_change_input

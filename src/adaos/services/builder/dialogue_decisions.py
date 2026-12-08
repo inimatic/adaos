@@ -35,6 +35,8 @@ def _choice_still_offered(decision, action, original):
         if (not project or project.get("primary_ref") != component
                 or not any(app.legacy_project_id == project["id"] for app in definitions)):
             return False
+        if action["command"] == "start_automation" and project["id"] != decision.get("confirmed_technical_application_id"):
+            return False
         kind, _, identity = component.partition(":")
         frame = BuilderWorkflowService.from_context().interaction_frame(kind, identity)
         from .conversation_turn import chat_action_available

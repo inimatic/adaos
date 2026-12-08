@@ -202,6 +202,40 @@ def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start
     assert after["generation"] == frame["generation"] + 1
 
 
+def test_chat_implementation_start_binds_the_reviewed_application_identity(workflow_project, monkeypatch):
+    owner, _ = workflow_project
+    owner.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": "CH-recipe", "request": "Сохранить рецепт", "issues": [
+            {"issue_id": "view", "title": "Карточка", "lane": "prototype", "acceptance_criteria": ["Виден рецепт"]},
+            {"issue_id": "save", "title": "Сохранить", "lane": "automation", "acceptance_criteria": ["Можно открыть рецепт"]}]})
+    owner.transition("scenario", "recipes", "stabilize_prototype", metadata={"confirmed": True, "revision": "001"})
+    frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": "scenario:recipes",
+            "actor_ref": "user:owner", "webspace_id": "desktop", "thread_id": "prompt-project:scenario:recipes",
+            "conversation_id": "chat:" + uuid4().hex, "source_message_id": "start:" + uuid4().hex,
+            "project_title": "Рецепты", "locale": "ru"}
+    _receiver(monkeypatch, turn, [{"project_ref": "project:p", "name": "Рецепты"},
+                                 {"project_ref": "project:other", "name": "Копия"}])
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    composition = {"id": "p", "primary_ref": "scenario:recipes"}
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component", lambda ref: composition)
+    proposal = _proposal(turn, frame, "builder.implementation.start")
+    assert conversation.prepare_reply(proposal)["disposition"] == "context_changed"
+    turn["technical_application_id"] = "p"
+    response = conversation.prepare_reply(proposal)["response_envelope"]
+    assert "Рецепты" in response["content"][0]["text"] and "Идентификатор приложения · p" in response["content"][0]["text"]
+    interaction_id = response["interaction"]["interaction_id"]
+    assert conversation_store.get_interaction(interaction_id)["metadata"]["decision_context"]["confirmed_technical_application_id"] == "p"
+    answered = interactions.submit_response(interaction_id, actor_id=turn["actor_ref"], expected_generation=0,
+        action_token=response["actions"][0]["token"], idempotency_key="confirmed-source")["response"]
+    with _callback(turn, answered["response_id"]):
+        assert conversation.read_confirmed_action(answered["response_id"])["status"] == "ready"
+        composition["id"] = "other"
+        assert conversation.read_confirmed_action(answered["response_id"])["status"] != "ready"
+    assert owner.interaction_frame("scenario", "recipes", locale="ru")["generation"] == frame["generation"]
+
+
 @pytest.mark.parametrize("lane", ["prototype", "automation"])
 def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(workflow_project, monkeypatch, lane):
     owner, _ = workflow_project

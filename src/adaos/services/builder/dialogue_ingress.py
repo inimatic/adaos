@@ -258,6 +258,7 @@ def current_turn() -> dict:
                 if len(apps) == 1:
                     others = [row for row in addressed if row["project_ref"] != "project:" + project["id"]]
                     return {**base, "scope": "application", "application_id": apps[0].application_id,
+                            "technical_application_id": project["id"], "project_title": apps[0].display.get("title"),
                             "project_ref": component, "addressed_projects": others,
                             "portfolio_frame": intake_frame(workspace, thread, others, locale,
                                 ambiguous=[p for p in ambiguous if any(r["project_ref"] == p for r in others)], total=total)}
