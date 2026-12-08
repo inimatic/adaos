@@ -94,6 +94,47 @@ def test_member_membership_report_uses_authenticated_link_identity(monkeypatch) 
     assert bus.events[0].payload["_meta"]["subnet_origin_node_id"] == "authenticated-node"
 
 
+def test_member_event_preserves_correlation_and_overwrites_claimed_origin(monkeypatch) -> None:
+    bus = _FakeBus()
+    monkeypatch.setattr(mod, "get_ctx", lambda: _FakeCtx(bus))
+    invocation_ref = {
+        "schema": "adaos.invocation.ref.v1",
+        "invocation_id": "inv-member-1",
+        "root_invocation_id": "inv-member-1",
+        "parent_invocation_id": None,
+        "attempt_id": "attempt-member-1",
+    }
+    inbound_payload = {
+        "text": "hello",
+        "_meta": {
+            "subnet_origin_node_id": "spoofed-node",
+            "trace_id": "trace-member-1",
+            "cause_event_id": "evt-request-1",
+            "event": {
+                "event_id": "evt-member-1",
+                "invocation_ref": invocation_ref,
+            },
+        },
+    }
+
+    asyncio.run(
+        mod.HubLinkManager.ingest_member_bus_event(
+            object(),
+            node_id="authenticated-node",
+            event={"type": "io.out.chat.append", "payload": inbound_payload},
+        )
+    )
+
+    metadata = bus.events[0].payload["_meta"]
+    assert metadata["subnet_origin_node_id"] == "authenticated-node"
+    assert metadata["trace_id"] == "trace-member-1"
+    assert metadata["cause_event_id"] == "evt-request-1"
+    assert metadata["event"] == {
+        "event_id": "evt-member-1",
+        "invocation_ref": invocation_ref,
+    }
+
+
 def test_member_node_local_status_does_not_replace_hub_status(monkeypatch) -> None:
     bus = _FakeBus()
     monkeypatch.setattr(mod, "get_ctx", lambda: _FakeCtx(bus))
@@ -1101,6 +1142,40 @@ def test_broadcast_event_sends_node_targeted_payload_only_to_matching_member() -
     assert member_1_ws.messages == []
     assert len(member_2_ws.messages) == 1
     assert member_2_ws.messages[0]["event"]["payload"]["target_node_id"] == "member-2"
+
+
+def test_broadcast_event_preserves_invocation_correlation() -> None:
+    manager = mod.HubLinkManager()
+    websocket = _FakeWebSocket()
+    manager._links["member-1"] = mod.HubMemberLink(node_id="member-1", websocket=websocket)
+    payload = {
+        "status": "ready",
+        "_meta": {
+            "trace_id": "trace-hub-1",
+            "cause_event_id": "evt-request-1",
+            "event": {
+                "event_id": "evt-hub-1",
+                "invocation_ref": {
+                    "schema": "adaos.invocation.ref.v1",
+                    "invocation_id": "inv-hub-1",
+                    "root_invocation_id": "inv-hub-1",
+                    "parent_invocation_id": None,
+                    "attempt_id": "attempt-hub-1",
+                },
+            },
+        },
+    }
+
+    result = asyncio.run(
+        manager.broadcast_event(
+            event_type="example.status.changed",
+            payload=payload,
+            source="hub.core",
+        )
+    )
+
+    assert result == {"sent": 1, "failed": 0}
+    assert websocket.messages[0]["event"]["payload"] == payload
 
 
 def test_broadcast_event_routes_canonical_target_to_matching_member() -> None:

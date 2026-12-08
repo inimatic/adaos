@@ -69,6 +69,11 @@ class _FakeManager:
         self._events.append(f"refresh:{node_id}:{reason}")
         return {"ok": True}
 
+    async def ingest_member_bus_event(
+        self, *, node_id: str, event: dict[str, object]
+    ) -> None:
+        self._events.append({"ingest_node_id": node_id, "event": event})
+
     async def unregister(self, node_id: str, **kwargs) -> dict[str, object]:  # noqa: ANN003
         assert kwargs.get("expected_link") is not None
         self._events.append(f"unregister:{node_id}")
@@ -152,6 +157,64 @@ async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch,
     ]
     assert access_threads
     assert all(thread_id != owner_thread for thread_id in access_threads)
+
+
+@pytest.mark.asyncio
+async def test_subnet_ws_binds_bus_event_to_authorized_member_identity(monkeypatch, tmp_path) -> None:
+    websocket = _FakeWebSocket()
+    event = {
+        "type": "io.out.chat.append",
+        "payload": {
+            "text": "hello",
+            "_meta": {
+                "event": {
+                    "event_id": "evt-member-1",
+                    "trace_id": "trace-member-1",
+                    "cause_event_id": "evt-request-1",
+                    "invocation_ref": {
+                        "schema": "adaos.invocation.ref.v1",
+                        "invocation_id": "inv-member-1",
+                        "root_invocation_id": "inv-member-1",
+                        "parent_invocation_id": None,
+                        "attempt_id": "attempt-member-1",
+                    },
+                }
+            },
+        },
+        "source": "skill:chat",
+        "ts": 123.0,
+    }
+    websocket._messages.append({"t": "bus.emit", "event": event})
+    events: list[object] = []
+    manager = _FakeManager(websocket, events)  # type: ignore[arg-type]
+    authorization: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        link_ws,
+        "get_ctx",
+        lambda: SimpleNamespace(
+            paths=SimpleNamespace(state_dir=lambda: tmp_path / "hub"),
+            config=SimpleNamespace(
+                role="hub",
+                token="dev-local-token",
+                node_id="hub-1",
+                subnet_id="subnet-1",
+            ),
+        ),
+    )
+    monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: manager)
+    monkeypatch.setattr(
+        access_links,
+        "authorize_link",
+        lambda kind, node_id: authorization.append((kind, node_id)) or (True, ""),
+    )
+    monkeypatch.setattr(access_links, "touch_member_link", lambda *args, **kwargs: None)
+
+    await link_ws.subnet_ws(websocket)  # type: ignore[arg-type]
+
+    ingested = next(item for item in events if isinstance(item, dict))
+    assert authorization == [("member", "member-1")]
+    assert ingested == {"ingest_node_id": "member-1", "event": event}
 
 
 @pytest.mark.asyncio

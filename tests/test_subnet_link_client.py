@@ -192,6 +192,64 @@ def test_mirrored_yjs_control_rejects_other_node_id(monkeypatch) -> None:
     clear_projection_demand()
 
 
+def test_mirrored_hub_event_preserves_invocation_correlation(monkeypatch) -> None:
+    published = []
+
+    class _Bus:
+        def publish(self, event) -> None:
+            published.append(event)
+
+    monkeypatch.setattr(
+        mod,
+        "get_ctx",
+        lambda: SimpleNamespace(
+            config=SimpleNamespace(node_id="member-01"),
+            bus=_Bus(),
+        ),
+    )
+    client = mod.MemberLinkClient()
+    client._hub_node_id = "hub-01"
+    invocation_ref = {
+        "schema": "adaos.invocation.ref.v1",
+        "invocation_id": "inv-hub-1",
+        "root_invocation_id": "inv-hub-1",
+        "parent_invocation_id": None,
+        "attempt_id": "attempt-hub-1",
+    }
+    payload = {
+        "status": "ready",
+        "_meta": {
+            "trace_id": "trace-hub-1",
+            "cause_event_id": "evt-request-1",
+            "event": {"event_id": "evt-hub-1", "invocation_ref": invocation_ref},
+        },
+    }
+
+    asyncio.run(
+        client._on_hub_event(
+            {
+                "event": {
+                    "type": "example.status.changed",
+                    "payload": payload,
+                    "source": "hub.core",
+                    "ts": 123.0,
+                }
+            }
+        )
+    )
+
+    assert len(published) == 1
+    mirrored_meta = published[0].payload["_meta"]
+    assert mirrored_meta["trace_id"] == "trace-hub-1"
+    assert mirrored_meta["cause_event_id"] == "evt-request-1"
+    assert mirrored_meta["event"] == {
+        "event_id": "evt-hub-1",
+        "invocation_ref": invocation_ref,
+    }
+    assert mirrored_meta["subnet_hub_mirrored"] is True
+    assert mirrored_meta["subnet_hub_node_id"] == "hub-01"
+
+
 def test_member_link_ws_compression_disabled_by_default(monkeypatch) -> None:
     monkeypatch.delenv("ADAOS_SUBNET_LINK_WS_COMPRESSION", raising=False)
 
