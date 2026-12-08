@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from io import BytesIO
 import json
 from pathlib import Path
-import re
 import secrets
 from threading import Lock
 import time
@@ -23,6 +22,7 @@ from zipfile import BadZipFile, ZipFile
 from adaos.domain.artifact_release import sha256_digest
 from adaos.domain.invocation import (
     InvocationAdmissionError, InvocationLaunch, InvocationOrigin, InvocationPrincipal,
+    valid_invocation_context_ref,
 )
 from adaos.services.artifact_pipeline.packages import (
     ContentAddressedPackageStore, PackageVerificationError,
@@ -33,7 +33,6 @@ from .invocation_authority import ApplicationInvocationAuthority, SelectedAuthor
 
 
 CONTEXT_SCHEMA = "adaos.invocation.context_ref.v1"
-_TOKEN = re.compile(r"ic\.v1\.[A-Za-z0-9_-]{43}\Z")
 _MAX_UI_BYTES = 4 * 1024 * 1024
 
 
@@ -103,7 +102,7 @@ class InvocationContextReferences:
         return IssuedInvocationContext(token, wall_now + ttl, launch)
 
     def lookup(self, token: str, namespace: str, principal: InvocationPrincipal) -> InvocationLaunch:
-        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+        if not valid_invocation_context_ref(token):
             raise InvocationAdmissionError("context_missing", "launch_reference_invalid")
         key = sha256_digest(token.encode("ascii"))
         with self._lock:

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import multiprocessing
 import os
+import sqlite3
 import time
 from uuid import uuid4
 
@@ -174,3 +175,20 @@ def test_acceptance_persistence_consuming_deadline_does_not_authorize_late_handl
         attempt.accept()
     assert attempt.accepted() is True
     assert journal.current(envelope.invocation_id).attempt.outcome == "accepted"
+
+
+def test_inconsistent_private_envelope_or_projection_is_not_a_receipt(graph, tmp_path):
+    envelope = fresh(envelope_for(graph))
+    journal = InvocationJournal(tmp_path)
+    attempt, _ = reserve(journal, envelope)
+    # Simulate a damaged decoded projection. A status read or actual
+    # acceptance must verify the private immutable record, never use it
+    # as a new grant or return the inconsistent projection.
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE invocation_records SET projection_json='{}' WHERE invocation_id=?",
+                   (envelope.invocation_id,))
+    with pytest.raises(InvocationAdmissionError, match="journal_inconsistent"):
+        journal.current(envelope.invocation_id)
+    with pytest.raises(InvocationAdmissionError, match="journal_inconsistent"):
+        attempt.accept()
+    assert not attempt.accepted()

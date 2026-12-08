@@ -7,19 +7,25 @@ operation, binding and current policy must be admitted on every invocation.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, fields
 import hashlib
+import json
 import math
 import re
-from typing import Any, Literal
+from typing import Any, Literal, Mapping, get_args
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 
 
 ENVELOPE_SCHEMA = "adaos.invocation.envelope.v1"
+REQUEST_SCHEMA = "adaos.invocation.request.v1"
 PROJECTION_SCHEMA = "adaos.invocation.context_projection.v1"
 ATTEMPT_SCHEMA = "adaos.invocation.attempt.v1"
+ATTEMPT_PROJECTION_SCHEMA = "adaos.invocation.attempt_projection.v1"
+_CONTEXT_REF = re.compile(r"ic\.v1\.[A-Za-z0-9_-]{43}\Z")
+_TOOL_REF = re.compile(r"tool:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_MAX_JSON_INPUT_BYTES = 32 * 1024 * 1024
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _COMPONENT = re.compile(r"(?:skill|scenario):[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _LAUNCHER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -29,6 +35,7 @@ FailureCode = Literal[
     "binding_mismatch", "deadline_exceeded", "cancelled",
     "idempotency_conflict", "outcome_unknown", "result_unavailable", "execution_failed",
 ]
+FAILURE_CODES = frozenset(get_args(FailureCode))
 
 
 class InvocationContractError(ValueError):
@@ -43,6 +50,8 @@ class InvocationAdmissionError(RuntimeError):
     """
 
     def __init__(self, code: FailureCode, reason: str):
+        if code not in FAILURE_CODES:
+            raise InvocationContractError("invalid invocation failure class")
         self.code = code
         self.reason = _text(reason, "reason", 96)
         super().__init__(f"{code}: {self.reason}")
@@ -61,6 +70,10 @@ def normalize_idempotency_key(value: str | None) -> str:
         return token
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     return f"{token[:140]}.{digest[:32]}"
+
+
+def valid_invocation_context_ref(value: Any) -> bool:
+    return isinstance(value, str) and _CONTEXT_REF.fullmatch(value) is not None
 
 
 def _text(value: str, field: str, maximum: int = 256) -> str:
@@ -90,6 +103,96 @@ def _revision(value: int | None, field: str) -> None:
 def _timestamp(value: float, field: str) -> None:
     if type(value) not in {int, float} or not math.isfinite(value) or value <= 0:
         raise InvocationContractError(f"invalid {field} timestamp")
+
+
+def _wire_fields(value: Any, expected: set[str], label: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping) or set(value) != expected:
+        raise InvocationContractError(f"invalid {label} fields")
+    return dict(value)
+
+
+def _dataclass_fields(value: Any, declaration: type, label: str) -> dict[str, Any]:
+    return _wire_fields(value, {item.name for item in fields(declaration)}, label)
+
+
+def _bounded_canonical_json_digest(value: Mapping[str, Any], *, maximum_bytes: int) -> tuple[str, int]:
+    """Hash canonical JSON incrementally so a bounded request needs no full copy."""
+    encoder = json.JSONEncoder(
+        allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    digest = hashlib.sha256()
+    size = 0
+    for chunk in encoder.iterencode(value):
+        encoded = chunk.encode("utf-8")
+        size += len(encoded)
+        if size > maximum_bytes:
+            raise InvocationContractError("request input exceeds size limit")
+        digest.update(encoded)
+    return "sha256:" + digest.hexdigest(), size
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationRequest:
+    """Normalized untrusted local browser request, not admitted authority.
+
+    The compatibility ToolCall supplies the actual JSON input separately.
+    This bounded request binds its bytes by digest; its opaque reference
+    is transport-only and deliberately excluded from repr/log projections.
+    """
+    operation_ref: str
+    input_digest: str
+    input_size_bytes: int
+    invocation_context_ref: str = field(repr=False)
+    webspace_id: str
+    scenario_id: str | None
+    projection_generation: str | None
+    application_id: str | None
+    application_release_digest: str | None
+    request_id: str | None
+    idempotency_key: str | None
+    intent: Literal["read", "mutation"] | None
+    deadline_at: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.operation_ref, str) or not _TOOL_REF.fullmatch(self.operation_ref):
+            raise InvocationContractError("invalid request operation")
+        _digest(self.input_digest, "request input")
+        if type(self.input_size_bytes) is not int or not 2 <= self.input_size_bytes <= _MAX_JSON_INPUT_BYTES:
+            raise InvocationContractError("invalid request input size")
+        if not valid_invocation_context_ref(self.invocation_context_ref):
+            raise InvocationContractError("invalid launch reference")
+        _text(self.webspace_id, "request Webspace", 200)
+        for name in ("scenario_id", "projection_generation", "application_id", "request_id"):
+            _optional(getattr(self, name), name, 200)
+        if self.application_release_digest is not None:
+            _digest(self.application_release_digest, "claimed release")
+        _optional(self.idempotency_key, "request idempotency", 180)
+        if self.intent not in {None, "read", "mutation"}:
+            raise InvocationContractError("invalid request intent")
+        _timestamp(self.deadline_at, "request deadline")
+
+    @classmethod
+    def bind(cls, *, arguments: Mapping[str, Any], **claims: Any) -> "InvocationRequest":
+        try:
+            input_digest, input_size_bytes = _bounded_canonical_json_digest(
+                dict(arguments), maximum_bytes=_MAX_JSON_INPUT_BYTES,
+            )
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            if isinstance(exc, InvocationContractError):
+                raise
+            raise InvocationContractError("request input is not canonical JSON") from exc
+        return cls(input_digest=input_digest, input_size_bytes=input_size_bytes, **claims)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Private transport shape; do not log or project its context ref."""
+        return {"schema": REQUEST_SCHEMA, **asdict(self)}
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationRequest":
+        document = _wire_fields(value, {"schema", *[item.name for item in fields(cls)]}, "request")
+        if document.pop("schema") != REQUEST_SCHEMA:
+            raise InvocationContractError("invalid request schema")
+        return cls(**document)
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,6 +414,14 @@ class InvocationEnvelope:
     grant_set_digest: str | None = None
 
     def __post_init__(self) -> None:
+        if (
+            not isinstance(self.principal, InvocationPrincipal)
+            or not isinstance(self.application, ApplicationExecutionIdentity)
+            or not isinstance(self.origin, InvocationOrigin)
+            or not isinstance(self.binding, ComponentBinding)
+            or not isinstance(self.control, InvocationControl)
+        ):
+            raise InvocationContractError("typed invocation envelope fields required")
         for name in ("invocation_id", "root_invocation_id", "admitted_by", "permission_id", "app_capability", "effect"):
             _text(getattr(self, name), name)
         for name in ("parent_invocation_id", "grant_ref", "approval_ref"):
@@ -326,10 +437,8 @@ class InvocationEnvelope:
         _revision(self.grant_revision, "grant")
         if self.grant_set_digest is not None:
             _digest(self.grant_set_digest, "grant set")
-        if self.grant_ref is not None and (
-            self.grant_revision is None or self.grant_set_digest is None
-        ):
-            raise InvocationContractError("grant witness required")
+        if self.grant_ref is None or self.grant_revision is None or self.grant_set_digest is None:
+            raise InvocationContractError("Application grant witness required")
         if not isinstance(self.effective_scope, ScopeRef) or self.effective_scope != ScopeRef(
             "webspace", self.application.webspace_id
         ):
@@ -376,6 +485,63 @@ class InvocationEnvelope:
             "admission": {"admitted_by": self.admitted_by},
         }
 
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationEnvelope":
+        """Strict private evidence decoding; never establishes admission."""
+        document = _wire_fields(value, {
+            "schema", "invocation_id", "root_invocation_id", "parent_invocation_id", "created_at",
+            "principal", "authority", "origin", "target", "binding", "control", "admission",
+        }, "envelope")
+        if document["schema"] != ENVELOPE_SCHEMA:
+            raise InvocationContractError("invalid envelope schema")
+        try:
+            principal = _dataclass_fields(document["principal"], InvocationPrincipal, "principal")
+            for name in ("actor", "subject"):
+                principal[name] = SubjectRef(**_dataclass_fields(principal[name], SubjectRef, name))
+            authority = _wire_fields(document["authority"], {
+                "kind", *[item.name for item in fields(ApplicationExecutionIdentity)],
+                "effective_scope", "permission_id", "app_capability", "decision_digest",
+                "grant_ref", "grant_revision", "grant_set_digest", "approval_ref",
+            }, "authority")
+            if authority["kind"] != "application":
+                raise InvocationContractError("unsupported local authority kind")
+            app = ApplicationExecutionIdentity(**{
+                item.name: authority[item.name] for item in fields(ApplicationExecutionIdentity)
+            })
+            origin = InvocationOrigin(**_dataclass_fields(document["origin"], InvocationOrigin, "origin"))
+            binding = _dataclass_fields(document["binding"], ComponentBinding, "binding")
+            provider = binding["provider"]
+            if isinstance(provider, Mapping) and provider.get("kind") == "runtime_closure":
+                binding["provider"] = RuntimeClosureProviderIdentity(**_dataclass_fields(
+                    provider, RuntimeClosureProviderIdentity, "closure provider",
+                ))
+            else:
+                binding["provider"] = ApplicationExecutionIdentity(**_dataclass_fields(
+                    provider, ApplicationExecutionIdentity, "selected provider",
+                ))
+            bound = ComponentBinding(**binding)
+            target = _wire_fields(document["target"], {"operation_ref", "input_digest", "effect"}, "target")
+            if target["operation_ref"] != bound.entry_point:
+                raise InvocationContractError("target/binding mismatch")
+            admission = _wire_fields(document["admission"], {"admitted_by"}, "admission")
+            return cls(
+                invocation_id=document["invocation_id"], root_invocation_id=document["root_invocation_id"],
+                parent_invocation_id=document["parent_invocation_id"], created_at=document["created_at"],
+                principal=InvocationPrincipal(**principal), application=app, origin=origin,
+                effective_scope=ScopeRef(**_dataclass_fields(authority["effective_scope"], ScopeRef, "scope")),
+                permission_id=authority["permission_id"], app_capability=authority["app_capability"],
+                decision_digest=authority["decision_digest"], grant_ref=authority["grant_ref"],
+                approval_ref=authority["approval_ref"], binding=bound, input_digest=target["input_digest"],
+                effect=target["effect"], control=InvocationControl(**_dataclass_fields(
+                    document["control"], InvocationControl, "control",
+                )), admitted_by=admission["admitted_by"], grant_revision=authority["grant_revision"],
+                grant_set_digest=authority["grant_set_digest"],
+            )
+        except InvocationContractError:
+            raise
+        except (TypeError, ValueError, KeyError) as exc:
+            raise InvocationContractError("invalid envelope identity") from exc
+
     @property
     def digest(self) -> str:
         return canonical_payload_digest(self.to_dict())
@@ -417,6 +583,8 @@ class InvocationAttempt:
         for name in ("attempt_id", "invocation_id", "node_ref", "runtime_root_ref"):
             _text(getattr(self, name), name)
         _revision(self.ordinal, "attempt ordinal")
+        if self.ordinal is None:
+            raise InvocationContractError("attempt ordinal required")
         _timestamp(self.started_at, "attempt start")
         for name in ("accepted_at", "finished_at"):
             value = getattr(self, name)
@@ -430,18 +598,38 @@ class InvocationAttempt:
             raise InvocationContractError("invalid attempt outcome")
         if self.outcome in {"accepted", "completed", "outcome_unknown"} and self.accepted_at is None:
             raise InvocationContractError("attempt acceptance required")
+        if self.outcome == "started" and self.accepted_at is not None:
+            raise InvocationContractError("started attempt cannot be accepted")
         if (self.finished_at is None) != (self.outcome in {"started", "accepted"}):
             raise InvocationContractError("attempt terminal time mismatch")
         _optional(self.failure_code, "failure code", 96)
+        if self.failure_code is not None and self.failure_code not in FAILURE_CODES:
+            raise InvocationContractError("invalid attempt failure class")
         if self.result_digest is not None:
             _digest(self.result_digest, "result")
+        if self.outcome == "completed":
+            if self.result_digest is None or self.failure_code is not None:
+                raise InvocationContractError("completed attempt result witness required")
+        elif self.result_digest is not None:
+            raise InvocationContractError("noncompleted attempt cannot have a result digest")
+        if self.outcome in {"failed", "cancelled", "outcome_unknown"} and self.failure_code is None:
+            raise InvocationContractError("terminal attempt failure class required")
+        if self.outcome in {"started", "accepted"} and self.failure_code is not None:
+            raise InvocationContractError("nonterminal attempt cannot report failure")
 
     def to_dict(self) -> dict[str, Any]:
         return {"schema": ATTEMPT_SCHEMA, **asdict(self)}
 
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationAttempt":
+        document = _wire_fields(value, {"schema", *[item.name for item in fields(cls)]}, "attempt")
+        if document.pop("schema") != ATTEMPT_SCHEMA:
+            raise InvocationContractError("invalid attempt schema")
+        return cls(**document)
+
     def projection(self) -> dict[str, Any]:
         return {
-            "schema": ATTEMPT_SCHEMA, "attempt_id": self.attempt_id,
+            "schema": ATTEMPT_PROJECTION_SCHEMA, "attempt_id": self.attempt_id,
             "invocation_id": self.invocation_id, "ordinal": self.ordinal,
             "accepted": self.accepted_at is not None, "outcome": self.outcome,
             "failure_code": self.failure_code, "result_digest": self.result_digest,

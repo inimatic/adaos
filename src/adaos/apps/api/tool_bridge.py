@@ -29,7 +29,8 @@ from adaos.apps.api.invocation_context import (
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
-    InvocationPrincipal, RuntimeClosureProviderIdentity, normalize_idempotency_key,
+    InvocationPrincipal, InvocationRequest, RuntimeClosureProviderIdentity, normalize_idempotency_key,
+    valid_invocation_context_ref,
 )
 from adaos.domain.personalization_access import ScopeRef
 from adaos.domain.node_identity import node_identities_match, node_identity_token
@@ -3697,6 +3698,8 @@ async def _call_tool_from_launch(
     skill, separator, public_tool = body.tool.partition(":")
     if not separator or not skill or not public_tool:
         raise InvocationAdmissionError("binding_unavailable", "tool_identity_invalid")
+    if not valid_invocation_context_ref(ref):
+        raise InvocationAdmissionError("context_missing", "launch_reference_invalid")
     from adaos.services.workspaces.index import get_workspace_kind
     try:
         workspace_kind = await asyncio.to_thread(get_workspace_kind, webspace)
@@ -3707,20 +3710,33 @@ async def _call_tool_from_launch(
 
     def resolve_authority():
         principal, _desktop = verified_browser_invocation_principal(request, ctx, webspace)
+        # Authenticate the caller before canonicalizing attacker-controlled
+        # tool arguments. The byte limit bounds this work; it is not an
+        # authorization check and must not run on the unauthenticated path.
+        normalized = InvocationRequest.bind(
+            arguments=arguments, operation_ref=f"tool:{skill}:{public_tool}",
+            invocation_context_ref=ref, webspace_id=webspace, scenario_id=context.get("scenario_id"),
+            projection_generation=context.get("projection_generation"),
+            application_id=context.get("application_id"),
+            application_release_digest=context.get("application_release_digest"),
+            request_id=_first_text(body.request_id) or None,
+            idempotency_key=_tool_call_idempotency_key(body, request) or None,
+            intent=body.intent, deadline_at=deadline_at,
+        )
         service = invocation_context_service(ctx)
         launch, selected = service.resolve(
-            ref, principal, webspace_id=webspace,
-            claimed_scenario_id=context.get("scenario_id"),
-            claimed_generation=context.get("projection_generation"),
-            claimed_application_id=context.get("application_id"),
-            claimed_release_digest=context.get("application_release_digest"),
+            normalized.invocation_context_ref, principal, webspace_id=normalized.webspace_id,
+            claimed_scenario_id=normalized.scenario_id,
+            claimed_generation=normalized.projection_generation,
+            claimed_application_id=normalized.application_id,
+            claimed_release_digest=normalized.application_release_digest,
         )
         requirement = service.authority.component(
             selected, f"skill:{skill}", workspace_root=Path(ctx.paths.workspace_dir()),
         )
-        return principal, launch, selected, requirement
+        return principal, normalized, launch, selected, requirement
 
-    principal, launch, selected, requirement = await asyncio.to_thread(resolve_authority)
+    principal, normalized_request, launch, selected, requirement = await asyncio.to_thread(resolve_authority)
     provider = requirement.provider.identity
     trial_runtime = None
     try:
@@ -3775,7 +3791,8 @@ async def _call_tool_from_launch(
     body = body.model_copy(update={
         "context": context, "arguments": arguments, "invocation_context_ref": ref,
     })
-    prepared = PreparedInvocation(launch, principal, selected, requirement, binding, contract, deadline_at)
+    prepared = PreparedInvocation(launch, principal, selected, requirement, binding, contract,
+                                  deadline_at, normalized_request)
     return await _call_tool_impl(
         body, request, response, ctx, trial_runtime=trial_runtime, resolved_manager=manager,
         implicit_dev_webspace=False, prepared_invocation=prepared,
@@ -4236,7 +4253,7 @@ async def _execute_exact_local_invocation(
     )
     effect = str(prepared.contract["side_effects"])
     mutating = _action_risk_may_mutate(action_risk) or not _declared_side_effects_are_read_only(effect)
-    key = _tool_call_idempotency_key(body, request) or None
+    key = prepared.request.idempotency_key
     if mutating and key is None:
         raise InvocationAdmissionError("authority_invalid", "mutation_idempotency_required")
     approval = _mapping(action_risk.get("approval"))
@@ -4258,7 +4275,7 @@ async def _execute_exact_local_invocation(
         grant_ref=str(decision["grant_id"]), approval_ref=approval_ref, binding=prepared.binding,
         input_digest=canonical_payload_digest(payload), effect=effect,
         control=InvocationControl(
-            _first_text(body.request_id) or "req:" + uuid4().hex, key, prepared.deadline_at,
+            prepared.request.request_id or "req:" + uuid4().hex, key, prepared.deadline_at,
         ),
         admitted_by="node:" + (node_identity_token(getattr(getattr(ctx, "config", None), "node_id", "")) or "local"),
         grant_revision=int(verified["grant_revision"]), grant_set_digest=str(verified["grant_set_digest"]),

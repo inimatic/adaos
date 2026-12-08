@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -19,9 +20,7 @@ from typing import Any, Iterator, Mapping
 from uuid import uuid4
 
 from adaos.domain.artifact_release import canonical_payload_digest
-from adaos.domain.invocation import (
-    ATTEMPT_SCHEMA, InvocationAdmissionError, InvocationAttempt, InvocationEnvelope, InvocationPrincipal,
-)
+from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt, InvocationEnvelope, InvocationPrincipal
 from adaos.domain.personalization_access import ScopeRef
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 
@@ -58,10 +57,7 @@ def intent_address(principal: InvocationPrincipal, scope: ScopeRef, key: str) ->
 
 
 def _attempt(raw: str) -> InvocationAttempt:
-    value = json.loads(raw)
-    if value.pop("schema", None) != ATTEMPT_SCHEMA:
-        raise ValueError("invocation attempt schema mismatch")
-    return InvocationAttempt(**value)
+    return InvocationAttempt.from_mapping(json.loads(raw))
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,8 +206,30 @@ class InvocationJournal:
 
     @staticmethod
     def _observation(row: sqlite3.Row) -> InvocationObservation:
-        return InvocationObservation(json.loads(row["projection_json"]), _attempt(row["attempt_json"]),
-                                     float(row["deadline_at"]), row["supersedes_invocation_id"], row["failure_reason"])
+        envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+        attempt = _attempt(row["attempt_json"])
+        projection = envelope.projection()
+        if (
+            envelope.digest != row["envelope_digest"] or envelope.invocation_id != row["invocation_id"]
+            or attempt.invocation_id != envelope.invocation_id
+            or attempt.runtime_root_ref != envelope.binding.provider.runtime_root_ref
+            or attempt.node_ref != envelope.admitted_by
+            or json.loads(row["projection_json"]) != projection
+            or envelope.control.deadline_at != row["deadline_at"]
+            or not envelope.control.idempotency_key
+            or row["actor_ref"] != intent_actor(envelope.principal)
+            or row["subject_ref"] != envelope.principal.subject.ref()
+            or row["scope_ref"] != envelope.effective_scope.ref()
+            or row["intent_address"] != intent_address(
+                envelope.principal, envelope.effective_scope, envelope.control.idempotency_key,
+            )
+        ):
+            raise InvocationAdmissionError("authority_invalid", "invocation_journal_inconsistent")
+        reason = row["failure_reason"]
+        if reason is not None and not re.fullmatch(r"[a-z0-9_]{1,96}", reason):
+            raise InvocationAdmissionError("authority_invalid", "invocation_failure_reason_invalid")
+        return InvocationObservation(projection, attempt, float(row["deadline_at"]),
+                                     row["supersedes_invocation_id"], reason)
 
     @staticmethod
     def _event(db: sqlite3.Connection, attempt: InvocationAttempt, phase: str, reason: str | None = None) -> None:
@@ -221,6 +239,9 @@ class InvocationJournal:
 
     @classmethod
     def _update(cls, db: sqlite3.Connection, attempt: InvocationAttempt, phase: str, reason: str | None = None) -> None:
+        if reason is not None and not re.fullmatch(r"[a-z0-9_]{1,96}", reason):
+            # A failure code is observation metadata, not an exception body.
+            reason = "invocation_failure"
         db.execute("UPDATE invocation_records SET attempt_json=?,failure_reason=? WHERE invocation_id=?",
                    (_json(attempt.to_dict()), reason, attempt.invocation_id))
         cls._event(db, attempt, phase, reason)
@@ -274,7 +295,7 @@ class InvocationJournal:
             row = self._row(db, envelope.invocation_id)
             if row is None or row["envelope_digest"] != envelope.digest:
                 raise InvocationAdmissionError("authority_invalid", "invocation_reservation_missing")
-            prior = _attempt(row["attempt_json"])
+            prior = self._observation(row).attempt
             current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
                                  (row["intent_address"],)).fetchone()
             if (
@@ -293,7 +314,7 @@ class InvocationJournal:
             row = self._row(db, envelope.invocation_id)
             if row is None or row["envelope_digest"] != envelope.digest:
                 raise InvocationAdmissionError("authority_invalid", "invocation_reservation_missing")
-            prior = _attempt(row["attempt_json"])
+            prior = self._observation(row).attempt
             if prior.attempt_id != attempt.attempt_id:
                 raise InvocationAdmissionError("authority_invalid", "invocation_attempt_mismatch")
             if prior.outcome in _TERMINAL:
@@ -343,7 +364,7 @@ class InvocationJournal:
                 intent_actor(principal), principal.subject.ref(), scope.ref(),
             ):
                 return None
-            attempt = _attempt(row["attempt_json"])
+            attempt = self._observation(row).attempt
             if attempt.outcome == "started":
                 cancelled = replace(attempt, outcome="cancelled", failure_code="cancelled",
                                     finished_at=max(self.now(), attempt.started_at))

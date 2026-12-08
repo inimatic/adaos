@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     ComponentBinding, InvocationAdmissionError, InvocationEnvelope, InvocationLaunch, InvocationPrincipal,
+    InvocationRequest,
 )
 from adaos.services.skill.tool_contract import tool_contract_from_manifest
 from .invocation_authority import ComponentRequirement, SelectedAuthority
@@ -32,6 +33,7 @@ class PreparedInvocation:
     binding: ComponentBinding
     contract: Mapping[str, Any]
     deadline_at: float | None
+    request: InvocationRequest
 
 
 def _active_manifest(manager: Any, skill_name: str) -> tuple[dict[str, Any], dict[str, Any]]:

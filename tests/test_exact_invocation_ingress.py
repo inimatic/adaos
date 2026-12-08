@@ -157,6 +157,47 @@ def test_actual_json_handler_observes_same_application_and_envelope(executor, mo
     assert call(executor, ref, context={"application_id": "desktop-host"}).status_code == 403
 
 
+def test_actual_toolcall_adapter_consumes_the_normalized_request_contract(executor, monkeypatch):
+    from adaos.domain.invocation import InvocationRequest
+    from adaos.domain.artifact_release import canonical_payload_digest
+
+    actual = InvocationRequest.bind
+    requests = []
+
+    def observed(_cls, **values):
+        normalized = actual(**values)
+        requests.append(normalized)
+        return normalized
+
+    monkeypatch.setattr(InvocationRequest, "bind", classmethod(observed))
+    ref = issue_modal(executor.world).ref
+    result = call(executor, ref, args={"value": "Тест"}, request_id="req:local-contract")
+    assert result.status_code == 200, result.text
+    assert len(requests) == 1
+    contract = requests[0]
+    assert contract.operation_ref == "tool:worker:read"
+    assert contract.webspace_id == "desktop"
+    assert contract.input_digest == canonical_payload_digest({"value": "Тест"})
+    assert contract.request_id == "req:local-contract"
+    assert ref not in repr(contract)
+    assert call(executor, ref, context={"projection_generation": 7}).status_code == 403
+
+
+def test_unverified_browser_identity_is_rejected_before_argument_canonicalization(executor, monkeypatch):
+    from adaos.domain.invocation import InvocationRequest
+
+    def forbidden_bind(*_args, **_kwargs):
+        pytest.fail("unverified caller reached bounded argument canonicalization")
+
+    monkeypatch.setattr(InvocationRequest, "bind", classmethod(forbidden_bind))
+    ref = issue_modal(executor.world).ref
+    result = call(
+        executor, ref, args={"value": "must-not-be-hashed"},
+        headers={"X-AdaOS-Desktop-Credential": "invalid-credential"},
+    )
+    assert result.status_code in {401, 403}, result.text
+
+
 def test_sdk_does_not_expand_admitted_read_to_ambient_write(executor):
     ref = issue_modal(executor.world).ref
     # The fixture grant contains both permissions. This operation was
