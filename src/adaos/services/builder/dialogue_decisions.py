@@ -45,6 +45,11 @@ def _choice_still_offered(decision, action, original):
         if any(frame["context"].get(key) != decision.get(key) for key in
                ("change_ref", "candidate_id", "prototype_revision", "prototype_review_ref")):
             return False
+        if action["value"] in {"builder.clarification.answer", "builder.clarification.resume", "builder.implementation.iterate"}:
+            from . import dialogue_clarification
+            record = dialogue_clarification.current(component, decision["change_ref"], decision["user_ref"])
+            if record:
+                frame = {**frame, "actions": [dialogue_clarification.offered(record, frame["generation"], "en")]}
         if action["value"] in {"builder.project.create", "builder.project.select"}:
             _, addressed, _, _ = turn_portfolio(definitions, original)
             targets = [row for row in addressed if row["project_ref"] != "project:" + project["id"]]
@@ -214,6 +219,9 @@ def invoke_confirmed_workflow(response_id):
         return {"status": "unavailable", "reason": "application_handler_required"}
 
     def invoke(verified):
+        if verified["operation"] in {"builder.clarification.answer", "builder.clarification.resume"}:
+            from . import dialogue_clarification
+            return dialogue_clarification.execute(verified)
         kind, _, identity = verified["project_ref"].partition(":")
         response = conversation_store.get_interaction_response(response_id)
         result = workflow.invoke_interaction_response(kind, identity, response, actor=verified["actor_ref"],
@@ -258,6 +266,9 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         if not isinstance(receipt.get(key), str) or not 1 <= len(receipt[key].strip()) <= 240:
             raise ValueError("A Builder action requires a bounded owner reference or reason")
         outcome = {key: receipt[key], "operation": choice["operation"], "target_ref": choice["target_ref"]}
+        question = receipt.get("message")
+        if status == "input_required" and isinstance(question, str) and question.strip():
+            outcome["requested_input"] = question.strip()[:1000]
         selected = receipt.get("selected_project_ref")
         if status == "succeeded" and selected is not None:
             if (choice["operation"] not in {"builder.project.create", "builder.project.select"}

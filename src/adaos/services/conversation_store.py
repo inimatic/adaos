@@ -5064,7 +5064,9 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
             """SELECT d.status, json_extract(r.payload_json, '$.consumed_command.value') AS operation,
                       json_extract(d.payload_json, '$.outcome.receipt_ref') AS receipt_ref,
                       json_extract(d.payload_json, '$.outcome.attempt_id') AS attempt_id,
-                      json_extract(d.payload_json, '$.outcome.reason_code') AS reason_code
+                      json_extract(d.payload_json, '$.outcome.reason_code') AS reason_code,
+                      CASE WHEN d.status='input_required' THEN json_extract(d.payload_json, '$.outcome.requested_input') END
+                        AS requested_input
                  FROM conversation_messages m
                  JOIN conversation_interactions i ON i.conversation_id=m.conversation_id AND i.owner=m.owner
                  JOIN conversation_interaction_responses r ON r.interaction_id=i.interaction_id AND r.actor_id=?
@@ -5086,7 +5088,8 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
                 ORDER BY r.created_at DESC, r.rowid DESC LIMIT 3""",
             (actor_id, message_id, conversation_id, thread_id, webspace_id, channel_id, owner, user_ref, focus_ref),
         ).fetchall()
-    return [{key: value for key, value in dict(row).items() if isinstance(value, str) and 0 < len(value) <= 240}
+    return [{key: value for key, value in dict(row).items()
+             if isinstance(value, str) and 0 < len(value) <= (1000 if key == "requested_input" else 240)}
             for row in rows if isinstance(row["operation"], str)]
 
 

@@ -31,6 +31,15 @@ Each entry is the owner's record for a confirmed choice in this conversation. pe
 was received and execution is awaiting the handler. dispatching means the handler claimed the choice.
 dispatched with an attempt_id means work was submitted. Only succeeded with a receipt proves that
 specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
+For input_required, the owner's requested_input is the actual question to put to the author.
+Use it to explain the wait in the author's language. When the author supplies the requested
+detail, carry it together with the original brief into the currently offered action for review.
+An earlier question from a completed or superseded attempt does not create a new obligation.
+When process.clarification has a question, tell the author what choice the worker needs and
+why. Its options are suggestions. If the author answers, offer builder.clarification.answer
+with their actual words in input_text. Record one current answer at a time. Once the owner
+shows can_resume, offer builder.clarification.resume only when asked to continue the paused
+work. Saving an answer and starting that continuation are separate decisions.
 When no receipt is available, state exactly what remains unverified. Read the current stage for
 what can happen next. A prior invitation to confirm is not a recorded confirmation.
 For questions about an iteration, a work queue, the next batch or a Stable fix, read planning.

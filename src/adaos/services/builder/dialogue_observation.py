@@ -130,9 +130,22 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     automation = BuilderAutomationService.from_context() if focus.get("change_ref") else None
     session = automation.get_session(kind, identity) if automation else None
     run, reviews = {}, []
-    if (session and session.get("change_set_id") and focus["change_ref"] == "change:" + session["change_set_id"]
+    change_id = (session or {}).get("canonical_change_id") or (session or {}).get("change_set_id")
+    if (change_id and focus["change_ref"] == "change:" + change_id
             and focus.get("project_ref") == project_ref and (task_id := session.get("current_task_id"))):
         run = _recorded_run(session, task_id, runs_root=getattr(automation, "runs_root", None))
+        if (session.get("last_failure") or {}).get("failure_class") == "user_input_required":
+            from adaos.services.policy.caller import current_caller
+            from . import dialogue_clarification
+
+            caller = current_caller()
+            form = dialogue_clarification.current(project_ref, focus["change_ref"], caller.ref() if caller else None,
+                                                 automation=automation, session=session)
+            if form:
+                run["clarification"] = form["facts"]
+                action = dialogue_clarification.offered(form, frame["generation"], (frame.get("locale_context") or {}).get("locale"))
+                available = [a for a in frame.get("actions", ()) if a.get("workflow_command") != "retry_automation"]
+                frame = {**frame, "actions": [*available, action]}
         ready = session.get("completion_readiness") or {}
         if ready.get("task_id") == task_id:
             trial = (ready.get("aprobation") or {}).get("trial") or {}

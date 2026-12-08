@@ -13,7 +13,7 @@ from adaos.services.builder.surface import builder_input_prompt, builder_surface
 
 
 INPUT_COMMANDS = {"builder.project.create", "builder.change.plan", "builder.change.extend", "builder.prototype.edit",
-                  "builder.implementation.iterate", "builder.publication.place", "builder.trial.reject"}
+                  "builder.implementation.iterate", "builder.publication.place", "builder.trial.reject", "builder.clarification.answer"}
 
 
 def _reference(token):
@@ -34,7 +34,7 @@ def _intake_menu(turn, frame):
     return {"metadata": {"frame_generation": frame["generation"]}, "actions": actions, "workflow_ref": None}
 
 
-def _current_menu(turn, requirements):
+def _current_menu(turn, requirements, *, clarification=False):
     if turn["scope"] == "projectless":
         return _intake_menu(turn, turn["frame"])
     from adaos.services.builder.workflow import BuilderWorkflowService
@@ -45,6 +45,17 @@ def _current_menu(turn, requirements):
         command_context_id=turn["thread_id"], locale=turn["locale"], persist=False, reviewed_requirements=requirements)
     if turn.get("portfolio_frame"):
         menu["actions"].extend(_intake_menu(turn, turn["portfolio_frame"])["actions"])
+    if clarification:
+        from . import dialogue_clarification
+        record = dialogue_clarification.current(turn["project_ref"], menu["metadata"].get("change_ref"),
+                                               turn.get("user_ref") or turn["actor_ref"])
+        if record:
+            generation = menu["metadata"]["frame_generation"]
+            offer = dialogue_clarification.offered(record, generation, turn["locale"])
+            action, = _intake_menu(turn, {"generation": generation, "actions": [offer]})["actions"]
+            menu["actions"] = [row for row in menu["actions"] if row["command"] != "retry_automation"]
+            menu["actions"].append({**action, "command": offer["workflow_command"]})
+            menu["metadata"]["clarification"] = record
     return menu
 
 
@@ -128,7 +139,9 @@ def present(turn, result, *, transport, review_snapshot=None):
                     or any(not item["title"].strip() or not all(c.strip() for c in item["acceptance_criteria"]) for item in items)):
                 return unavailable(locale)
             requirements[command] = items
-    menu = _current_menu(turn, requirements)
+    needs_form = any(p["binding"].get("command") in {
+        "builder.clarification.answer", "builder.clarification.resume", "builder.implementation.iterate"} for p in proposals)
+    menu = _current_menu(turn, requirements, clarification=needs_form)
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
@@ -160,7 +173,9 @@ def present(turn, result, *, transport, review_snapshot=None):
                     "proposals": [], "effects": []}
         if (action["value"] in INPUT_COMMANDS and action["command"] != "retry_automation"
                 and action["action_id"] not in inputs):
-            return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
+            prompt = (menu["metadata"]["clarification"]["facts"]["question"] if action["value"] == "builder.clarification.answer"
+                      else builder_input_prompt(action["value"], locale=locale))
+            return {"ok": True, "disposition": "input_required", "message": prompt,
                     "proposals": [], "effects": []}
     if any(a["value"] in {"builder.change.plan", "builder.change.extend"} and a["action_id"] not in signed_requirements
            and len(inputs.get(a["action_id"], "")) > 500 for a in actions):
@@ -198,6 +213,10 @@ def present(turn, result, *, transport, review_snapshot=None):
                 details.append(f"Trial · {menu['metadata'].get('candidate_id') or target['id']}")
             elif action["value"] == "builder.prototype.approve" and menu["metadata"].get("prototype_revision"):
                 details.append(f"{'Ревизия прототипа' if locale == 'ru' else 'Prototype revision'} · {menu['metadata']['prototype_revision']}")
+        if action["value"] == "builder.clarification.answer":
+            details.append(menu["metadata"]["clarification"]["facts"]["question"])
+        if action["value"] == "builder.clarification.resume":
+            details.append(f"{'Задание' if locale == 'ru' else 'Task'} · {menu['metadata']['clarification']['run_id']}")
         if value is not None:
             details.append(value)
         for issue in signed_requirements.get(action["action_id"], ()):

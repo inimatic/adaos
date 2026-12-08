@@ -371,7 +371,7 @@ def test_author_can_open_each_current_review_in_the_application_from_the_origina
     assert conversation.prepare_reply(result)["disposition"] == "context_changed"
 
 
-@pytest.mark.parametrize("event", ["project_withdrawn", "effect_unknown", "still_running"])
+@pytest.mark.parametrize("event", ["project_withdrawn", "effect_unknown", "still_running", "needs_input"])
 def test_callback_returns_the_observed_outcome_without_reapplying(monkeypatch, event):
     ws = "owner-" + uuid4().hex
     thread = "intake:" + ws
@@ -392,6 +392,9 @@ def test_callback_returns_the_observed_outcome_without_reapplying(monkeypatch, e
         assert conversation.read_confirmed_action(rid)["status"] == "in_progress"
         if event == "effect_unknown":
             raise RuntimeError("interrupted owner callback")
+        if event == "needs_input":
+            return {"status": "input_required", "reason_code": "project_details_required",
+                    "message": "Which pier should the dispatcher see first?"}
         return {"status": "dispatched", "attempt_id": "job.exact"}
     if event == "project_withdrawn":
         apps.clear()
@@ -400,8 +403,17 @@ def test_callback_returns_the_observed_outcome_without_reapplying(monkeypatch, e
         second = conversation.handle_confirmed_action(rid, select)["outcome"]
     assert first == second
     assert first["status"] == {"project_withdrawn": "rejected", "effect_unknown": "outcome_unknown",
-                               "still_running": "dispatched"}[event]
+                               "still_running": "dispatched", "needs_input": "input_required"}[event]
     assert invoked == ([] if event == "project_withdrawn" else ["pier"])
+    if event == "needs_input":
+        question = first["outcome"]["requested_input"]
+        address = {"conversation_id": turn["conversation_id"], "webspace_id": ws, "owner": "skill:builder_skill"}
+        followup = "message:" + uuid4().hex
+        conversation_store.append_message(**address, thread_id=thread, channel_id="builder", role="user",
+                                          text="Что от меня нужно?", payload={"id": followup})
+        observed = conversation_store.read_topic_action_outcomes(followup, **address, thread_id=thread,
+                    channel_id="builder", actor_id="user:owner", user_ref="user:owner", focus_ref="user:owner")
+        assert turn_view(frame, run={"recent_actions": observed})["process"]["recent_actions"][0]["requested_input"] == question
 
 
 @pytest.mark.parametrize(("session_status", "expected"), [

@@ -118,7 +118,15 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
         state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
     if (run or {}).get("recent_actions"):
         state["recent_actions"] = _rows(run["recent_actions"], (
-            "operation", "status", "receipt_ref", "attempt_id", "reason_code"), 3)
+            "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input"), 3)
+    if (run or {}).get("clarification"):
+        form = run["clarification"]
+        row = _fields(form, ("total", "answered", "can_resume", "question", "reason"))
+        options = form.get("options", [])
+        if not isinstance(options, list) or len(options) > 4 or any(
+                not isinstance(text, str) or len(text) > 240 for text in options):
+            raise ValueError("Invalid Builder clarification options")
+        state["clarification"] = {**row, "options": list(options)}
     planning = (run or {}).get("planning")
     if planning is not None:
         rows = _rows(planning, ("track", "revision", "draft_goal", "draft_count", "iteration_count"), 2)
