@@ -123,15 +123,20 @@ class AccessLinkTransaction:
         self._con.execute("DELETE FROM access_link_facts WHERE kind=? AND entry_id=?", (kind, entry_id))
 
 
+def require_indexed_access_controller() -> None:
+    """Refuse even passive startup under a pre-format-transition controller."""
+    if (str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").lower() in {"1", "true", "yes", "on"}
+            and os.getenv(ACCESS_LINK_FORMAT_ENV) != ACCESS_LINK_FORMAT_INDEXED):
+        raise RuntimeError("access_link_store_requires_qualified_supervisor")
+
+
 def initialize_access_link_store(sql=None) -> None:
     sql = sql if sql is not None else get_ctx().sql
     write_authorized = runtime_shared_state_write_authorized()
     # Every supervised indexed writer, not just the first migrator, must
     # have an owner that understands how to perform an offline downgrade.
-    if (write_authorized
-            and str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").lower() in {"1", "true", "yes", "on"}
-            and os.getenv(ACCESS_LINK_FORMAT_ENV) != ACCESS_LINK_FORMAT_INDEXED):
-        raise RuntimeError("access_link_store_requires_qualified_supervisor")
+    if write_authorized:
+        require_indexed_access_controller()
     with _INIT_LOCK:
         if sql in _INITIALIZED:
             return

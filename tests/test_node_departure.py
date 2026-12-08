@@ -74,10 +74,12 @@ async def test_standalone_deletion_has_separate_scope(departure_context, monkeyp
 
 def test_deleted_member_cannot_be_reactivated_by_stale_registry_or_adoption():
     access_links.upsert_link("member", "node-a", {"hostname": "same-pc"})
-    stale = access_links._load_registry()
+    stale = access_links.get_link("member", "node-a")
     receipt = access_links.delete_member_link("node-a", operation_id="operation-a", subnet_id="subnet-a")
     assert receipt["lifecycle_state"] == "deleted"
-    access_links._save_registry(stale)
+    from adaos.adapters.db.access_link_store import access_link_transaction
+    with access_link_transaction(write=True) as tx:
+        tx.put("member", "node-a", stale)
     access_links.touch_member_link("node-a", online=True, connection_state="connected")
     assert access_links.authorize_link("member", "node-a") == (False, "deleted")
     assert access_links.get_link("member", "node-a")["lifecycle_state"] == "deleted"

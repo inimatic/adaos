@@ -756,16 +756,6 @@ def test_set_browser_media_control_can_clear_audio_output_device(monkeypatch) ->
 
 
 def test_touch_browser_session_can_clear_selected_audio_output(monkeypatch) -> None:
-    store: dict[tuple[str, str], dict[str, object]] = {}
-
-    def _get(ns: str, key: str):
-        return dict(store.get((ns, key)) or {})
-
-    def _put(ns: str, key: str, value: dict[str, object]) -> None:
-        store[(ns, key)] = dict(value)
-
-    monkeypatch.setattr(access_links.sqlite_db, "durable_state_get", _get)
-    monkeypatch.setattr(access_links.sqlite_db, "durable_state_put", _put)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
 
     saved = access_links.touch_browser_session(

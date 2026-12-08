@@ -192,6 +192,9 @@ jobs:
         tests/test_supervisor_recovery_component.py
         tests/test_process_resource_policy.py
         tests/test_access_link_format_transition.py
+        tests/test_access_link_store.py
+        tests/test_access_links_named_entities.py
+        tests/test_node_departure.py
         tests/test_desktop_revocation_batch.py
         tests/test_realtime_binding_observation.py
         tests/test_incident_registry.py
