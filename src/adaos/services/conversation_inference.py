@@ -198,10 +198,11 @@ def reply_for(source, workspace, conversation, owner, *, thread=None):
     with store._sql().connect(read_only=True) as con:
         key = _reply_id(source)
         row = con.execute(
-            """SELECT ? FROM conversation_messages m WHERE m.message_id=? AND
+            """SELECT COALESCE(t.reply_id, ?) FROM conversation_messages m
+            LEFT JOIN conversation_inference_turns t ON t.source_id=m.message_id WHERE m.message_id=? AND
             m.webspace_id=? AND m.conversation_id=? AND m.owner=? AND m.role='user'
             AND m.redaction_state='active' AND (? IS NULL OR m.thread_id=?)
-            AND (EXISTS (SELECT 1 FROM conversation_inference_turns t WHERE t.source_id=m.message_id)
+            AND (t.source_id IS NOT NULL
               OR EXISTS (SELECT 1 FROM conversation_messages f WHERE f.message_id=?
                          AND f.conversation_id=m.conversation_id AND f.owner=m.owner))""",
             (key, source, workspace, conversation, owner, thread, thread, key),

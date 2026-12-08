@@ -15,7 +15,7 @@ def observe(connection, source_id, channel):
     connection.row_factory = sqlite3.Row
     reply_id = "m.inference." + hashlib.sha256(source_id.encode()).hexdigest()
     turn = connection.execute(
-        """SELECT t.job_id, t.delivery_done, t.delivery_outcome, t.external_id, t.web_revision,
+        """SELECT t.job_id, t.reply_id, t.delivery_done, t.delivery_outcome, t.external_id, t.web_revision,
                   json_extract(t.route_json, '$.io_type') AS transport,
                   f.message_id IS NOT NULL AS final_present,
                   json_extract(f.meta_json, '$.dialog_error_class') IS NOT NULL AS dialog_failed
@@ -24,7 +24,11 @@ def observe(connection, source_id, channel):
                AND f.conversation_id=h.conversation_id AND f.thread_id IS h.thread_id
                AND f.webspace_id=h.webspace_id AND f.channel_id=h.channel_id AND f.owner=h.owner
                AND f.role!='user' AND f.redaction_state='active'
-           WHERE h.message_id=? AND t.reply_id=? AND h.role='user' AND h.redaction_state='active'
+           WHERE h.message_id=? AND (t.reply_id=? OR
+                 (json_extract(h.payload_json,'$.conversation_id')=h.conversation_id||'.'||h.webspace_id
+                  AND f.turn_trace_id=h.turn_trace_id AND f.request_id=h.request_id
+                  AND json_extract(f.meta_json,'$.source_message_id')=h.message_id))
+               AND h.role='user' AND h.redaction_state='active'
                AND h.channel_id='builder' AND h.owner='skill:builder_skill'""",
         (source_id, reply_id),
     ).fetchone()
@@ -80,6 +84,8 @@ def observe(connection, source_id, channel):
 
     report.update(initial_wait_sends=waits, final_edits=final_edits, direct_final_sends=direct_finals)
     if (waits, final_edits, direct_finals) == (1, 1, 0):
+        if turn["reply_id"] != reply_id:
+            return {**report, "status": "historical_reply_reconciled"}
         return {**report, "status": "original_message_edited"}
     if (waits, final_edits, direct_finals) == (0, 0, 1):
         return {**report, "status": "final_sent_once"}

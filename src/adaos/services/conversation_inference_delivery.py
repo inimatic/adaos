@@ -23,10 +23,11 @@ RECEIPT_RETENTION_SECONDS = 7 * 86400
 
 def owns_copy(payload, meta):
     key = payload.get("id")
+    inference_id = isinstance(key, str) and key.startswith("m.inference.")
     if (
         meta.get("io_type") not in {"telegram", "max"}
         or not isinstance(key, str)
-        or not key.startswith("m.inference.")
+        or not (inference_id or (meta.get("dialog_channel_id") == "builder" and meta.get("source_message_id")))
         or not store.ensure_schema()
     ):
         return False
@@ -38,8 +39,8 @@ def owns_copy(payload, meta):
                 """SELECT 1 FROM conversation_messages m WHERE m.message_id=?
             AND m.owner='skill:builder_skill' AND m.channel_id='builder' AND
             (EXISTS (SELECT 1 FROM conversation_inference_turns t WHERE t.reply_id=m.message_id AND t.route_json IS NOT NULL)
-              OR json_extract(m.meta_json,'$.io_type') IN ('telegram','max'))""",
-                (key,),
+              OR (? AND json_extract(m.meta_json,'$.io_type') IN ('telegram','max')))""",
+                (key, inference_id),
             ).fetchone()
             is not None
         )
@@ -162,6 +163,35 @@ def _recovery_reply(row, human, message):
     )
 
 
+def _existing_alias_reply(human, message):
+    """Find a pre-migration Router answer to this exact verified turn, keeping its ledger ID."""
+    from adaos.services.conversation_links import BUILDER_CONVERSATION_ID
+    from adaos.services.conversation_response import _response_idempotency_key
+
+    meta = human.get("_meta") or {}
+    trace, request = human.get("turn_trace_id"), meta.get("request_id")
+    if not trace or not request or human["conversation_id"] != BUILDER_CONVERSATION_ID:
+        return None
+    response_key = _response_idempotency_key(meta={}, request_id=request, turn_trace_id=trace)
+    with store._sql().connect(read_only=True) as con:
+        found = con.execute(
+            """SELECT m.message_id FROM conversation_messages h JOIN conversation_messages m
+                   ON m.conversation_id=h.conversation_id AND m.idempotency_key=?
+               WHERE h.message_id=? AND h.role='user' AND h.redaction_state='active'
+                 AND json_extract(h.payload_json,'$.conversation_id')=h.conversation_id||'.'||h.webspace_id
+                 AND m.role='hub' AND m.owner=h.owner AND m.channel_id=h.channel_id
+                 AND h.owner='skill:builder_skill' AND h.channel_id='builder'
+                 AND m.webspace_id=h.webspace_id AND m.thread_id=h.thread_id
+                 AND m.request_id=h.request_id AND m.turn_trace_id=h.turn_trace_id
+                 AND json_extract(m.meta_json,'$.source_message_id')=h.message_id
+                 AND (m.redaction_state!='active' OR
+                     (m.text=? AND COALESCE(json_array_length(m.payload_json,'$.actions'),0)=0
+                       AND json_extract(m.payload_json,'$.interaction') IS NULL))""",
+            (response_key, human["id"], message),
+        ).fetchone()
+    return found[0] if found else None
+
+
 def reconcile_once(bus, *, now=None):
     now = time.time() if now is None else now
     if not store.ensure_schema():
@@ -248,7 +278,13 @@ def reconcile_once(bus, *, now=None):
                     return finish(
                         done=True, inflight_json=None, delivery_outcome="source_removed"
                     )
-                _recovery_reply(row, human, observation["message"])
+                existing_id = _existing_alias_reply(human, observation["message"])
+                if existing_id:
+                    if not update(reply_id=existing_id):
+                        return False
+                    row["reply_id"] = existing_id
+                else:
+                    _recovery_reply(row, human, observation["message"])
                 final = store.get_message(row["reply_id"])
             else:
                 fields = {"observe_after": now + 10}
@@ -322,7 +358,9 @@ def reconcile_once(bus, *, now=None):
             return False
 
     version = inflight["version"]
-    key = f"inference:{row['reply_id']}:{version}"
+    # Provider keys address the original wait even when a legacy reply already has a ledger ID.
+    presentation_id = inference._reply_id(source)
+    key = f"inference:{presentation_id}:{version}"
     # An edit addresses only the first provider message. Preserve long answers and controls.
     edit = inflight.get("edit")
     messages = inflight["messages"]
@@ -333,7 +371,7 @@ def reconcile_once(bus, *, now=None):
     elif edit:
         from adaos.services.conversation_interaction_updates import edit_address_digest
 
-        key = f"inference-edit:{row['reply_id']}.{version}:" + edit_address_digest(
+        key = f"inference-edit:{presentation_id}.{version}:" + edit_address_digest(
             route["io_type"], str(edit)
         )
     state, message_id = _deliver(bus, route, key, parts, None if tail else edit)

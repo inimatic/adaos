@@ -194,6 +194,51 @@ def test_slow_reply_coalesces_wait_edits_and_reconciles_the_original_copy_after_
     ]
 
 
+def test_recovery_edits_the_original_wait_for_an_already_recorded_alias_reply(turn, monkeypatch):
+    from adaos.services.builder import dialogue_recovery
+    from adaos.services.conversation_links import BUILDER_CONVERSATION_ID
+
+    source = "human." + uuid4().hex
+    trace, request = "trace." + source, "request." + source
+    addr = {**turn[1], "conversation_id": BUILDER_CONVERSATION_ID}
+    old = BUILDER_CONVERSATION_ID + "." + addr["webspace_id"]
+    route = private_route("max")
+    for cid in (old, addr["conversation_id"]):
+        store.upsert_conversation(conversation_id=cid, owner=addr["owner"], webspace_id=addr["webspace_id"])
+    store.append_message(**{**addr, "conversation_id": old}, role="user", text="Show status",
+                         payload={"id": source, "conversation_id": old}, meta={"request_id": request},
+                         request_id=request, turn_trace_id=trace)
+    wait.record(source, "original-job", 0, "processing", "en", "user:alice", route, recovery={"transport": "personal"})
+    now = time.time() + 1
+    events = []
+    bus = SimpleNamespace(publish=events.append)
+    assert delivery.reconcile_once(bus, now=now)
+    _, first = outbound_command("max", events)
+    acknowledge("max", first, "mid.123")
+    assert delivery.reconcile_once(bus, now=now + 5)
+
+    answer_text = "The original task is in review"
+    stored = conversation_response.materialize_response(
+        {"message": answer_text}, **addr, request_id=request, turn_trace_id=trace, source="router.voice_chat",
+        meta={"source_message_id": source, "io_type": "max", "request_id": request},
+        publish_chat_event=False)["stored_message"]
+    assert stored["id"] != wait._reply_id(source)
+    store.merge_conversations(source_conversation_id=old, target_conversation_id=addr["conversation_id"], expected_owner=addr["owner"])
+    assert delivery._existing_alias_reply(store.get_message(source), "Unrelated answer") is None
+    monkeypatch.setattr(dialogue_recovery, "read_accepted", lambda row: {"message": answer_text})
+    assert wait.recover_failed_invocation(source, addr["webspace_id"], addr["conversation_id"], addr["thread_id"])
+    assert delivery.reconcile_once(bus, now=now + 8)
+    edit, operation = outbound_command("max", events)
+    assert edit["options"]["edit_message_id"] == "mid.123"
+    assert operation["operation_key"].startswith("inference-edit:" + wait._reply_id(source) + ".-1:")
+    acknowledge("max", operation, "mid.123")
+    assert delivery.reconcile_once(bus, now=now + 12)
+    assert wait.reply_for(source, addr["webspace_id"], addr["conversation_id"], addr["owner"], thread=addr["thread_id"]) == stored["id"]
+    assert delivery.owns_copy(stored, stored["_meta"])
+    assert not store.get_message(wait._reply_id(source))
+    assert observe_stand_turn(source, "max") == "historical_reply_reconciled"
+
+
 @pytest.mark.parametrize("reason", ["subscription", "provider_verification"])
 def test_web_shared_projection_and_private_viewer_reconnect_never_add_wait_text_to_history(
     turn,
