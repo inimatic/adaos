@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -134,6 +135,45 @@ class ApplicationDevelopmentCoordinator:
         from .store import ApplicationStore
         ApplicationStore(self.state_dir).record_development_progress(operation)
         atomic_write_json(path, dict(operation))
+
+    def _execution_lease(self, operation_id: str):
+        identity = hashlib.sha256(self._identity(operation_id, "operation_id").encode()).hexdigest()
+        return mutation_lock(self.root_path / "execution-leases" / f"{identity}.lock", timeout_s=.25)
+
+    @contextmanager
+    def _observe_progress(self, operation: dict):
+        source_trial = operation["action"] == "create_trial" and operation["intent"].get("source_checkpoint")
+        if not (source_trial or operation.get("queued_for_core")):
+            yield
+            return
+        from adaos.services.artifact_pipeline.source_validation import observe_source_test_suites
+
+        def report(stage: str, suite: dict | None = None) -> None:
+            if operation.get("stage") == stage and operation.get("test_suite") == suite:
+                return
+            with mutation_lock(self.lock_path, timeout_s=30.0):
+                current = self.get(operation["operation_id"])
+                current.update(stage=stage, revision=current["revision"] + 1, updated_at=utc_now())
+                if suite:
+                    current["test_suite"] = suite
+                else:
+                    current.pop("test_suite", None)
+                if stage == "publishing":
+                    current["effects_started"] = True
+                self._persist(self._path(current["operation_id"]), current)
+                operation.clear()
+                operation.update(current)
+
+        def report_suite(ref: str, index: int, total: int) -> None:
+            if operation.get("stage") == "testing":
+                report("testing", {"ref": ref, "index": index, "total": total})
+
+        token = _PUBLICATION_PROGRESS.set(report)
+        try:
+            with observe_source_test_suites(report_suite):
+                yield
+        finally:
+            _PUBLICATION_PROGRESS.reset(token)
 
     @staticmethod
     def _read(path: Path) -> dict[str, Any]:
@@ -370,7 +410,9 @@ class ApplicationDevelopmentCoordinator:
             operation.update(status="applying", revision=2, updated_at=utc_now())
             self._persist(path, operation)
         try:
-            with reviewed_publication(operation):
+            source_trial = action_id == "create_trial" and bounded_intent.get("source_checkpoint")
+            lease = self._execution_lease(operation_id) if source_trial else nullcontext()
+            with lease, self._observe_progress(operation), reviewed_publication(operation):
                 result = dict(callback())
         except PublicationReviewRequired as exc:
             result = exc.result()
@@ -383,7 +425,7 @@ class ApplicationDevelopmentCoordinator:
                 operation.update(
                     status="failed" if rejection else "unknown",
                     recovery_reason=rejection['error']['code'] if rejection else f"outcome_unknown:{type(exc).__name__}:{exc}"[:1000],
-                    revision=3,
+                    revision=operation["revision"] + 1,
                     updated_at=utc_now(),
                 )
                 if rejection:
@@ -402,7 +444,7 @@ class ApplicationDevelopmentCoordinator:
                 status=terminal,
                 result=result,
                 recovery_reason=None if terminal == "succeeded" else str(result.get("error") or result.get("status") or "adapter_rejected"),
-                revision=3,
+                revision=operation["revision"] + 1,
                 updated_at=utc_now(),
             )
             self._persist(path, operation)
@@ -444,8 +486,7 @@ class ApplicationDevelopmentCoordinator:
         queued_only: bool = False,
     ) -> dict[str, Any]:
         """Retry one stored intent after its bounded adapter outcome became unknown."""
-        identity = hashlib.sha256(self._identity(operation_id, "operation_id").encode()).hexdigest()
-        with mutation_lock(self.root_path / "execution-leases" / f"{identity}.lock", timeout_s=.25):
+        with self._execution_lease(operation_id):
             return self._recover(operation_id, actor_ref=actor_ref, subnet_ref=subnet_ref,
                 capability=capability, callback=callback, queued_only=queued_only)
 
@@ -575,30 +616,8 @@ class ApplicationDevelopmentCoordinator:
                 updated_at=utc_now(),
             )
             self._persist(self._path(operation_id), operation)
-        def report(stage: str, suite: dict | None = None) -> None:
-            if operation.get("stage") == stage and operation.get("test_suite") == suite:
-                return
-            with mutation_lock(self.lock_path, timeout_s=30.0):
-                current = self.get(operation_id)
-                current.update(stage=stage, revision=current["revision"] + 1, updated_at=utc_now())
-                if suite:
-                    current["test_suite"] = suite
-                else:
-                    current.pop("test_suite", None)
-                if stage == "publishing":
-                    current["effects_started"] = True
-                self._persist(self._path(operation_id), current)
-                operation.clear()
-                operation.update(current)
-
-        def report_suite(ref: str, index: int, total: int) -> None:
-            if operation.get("stage") == "testing":
-                report("testing", {"ref": ref, "index": index, "total": total})
-
-        from adaos.services.artifact_pipeline.source_validation import observe_source_test_suites
-        progress = _PUBLICATION_PROGRESS.set(report if operation.get("queued_for_core") else None)
         try:
-            with reviewed_publication(operation), observe_source_test_suites(report_suite if operation.get("queued_for_core") else None):
+            with self._observe_progress(operation), reviewed_publication(operation):
                 result = dict(callback(operation))
         except PublicationReviewRequired as exc:
             result = exc.result()
@@ -636,8 +655,6 @@ class ApplicationDevelopmentCoordinator:
                 deliver_request(self.state_dir, rejection)
                 return current
             raise
-        finally:
-            _PUBLICATION_PROGRESS.reset(progress)
         terminal = "succeeded" if bool(result.get("ok", True)) and not result.get("error") else "failed"
         with mutation_lock(self.lock_path, timeout_s=30.0):
             current = self.get(operation_id)

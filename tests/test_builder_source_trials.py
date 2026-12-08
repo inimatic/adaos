@@ -36,8 +36,19 @@ def source_trial(tmp_path, monkeypatch):
     return coordinator, args, calls
 
 
-def test_source_trial_joins_frozen_preparation_access_and_native_placement_with_durable_progress(source_trial, tmp_path):
+def test_source_trial_joins_frozen_preparation_access_and_native_placement_with_durable_progress(source_trial, tmp_path, monkeypatch):
+    from adaos.services.artifact_pipeline.source_validation import _SUITE_OBSERVER
     coordinator, args, calls = source_trial
+    prepare = artifacts.prepare_project_candidate
+
+    def run_suite(**kwargs):
+        _SUITE_OBSERVER.get()("skill:mail", 1, 1)
+        operation = coordinator.find_idempotency(args["idempotency_key"])
+        assert operation["status"] == "applying" and operation["stage"] == "testing"
+        assert operation["test_suite"] == {"ref": "skill:mail", "index": 1, "total": 1}
+        return prepare(**kwargs)
+
+    monkeypatch.setattr(artifacts, "prepare_project_candidate", run_suite)
     result = applications.create_trial('mail', **args)
     assert result['status'] == 'succeeded'
     assert [kind for kind, _ in calls] == ['prepare', 'verify', 'place']
@@ -49,7 +60,10 @@ def test_source_trial_joins_frozen_preparation_access_and_native_placement_with_
     assert applications.create_trial('mail', **args) == result
     assert len(calls) == 3
     events, _ = ApplicationStore(tmp_path).list_operation_events(application_id='mail')
-    assert [e['status'] for e in events] == ['planned', 'applying', 'succeeded']
+    assert [(e['status'], e['operation'].get('stage')) for e in events] == [
+        ('planned', None), ('applying', None), ('applying', 'testing'), ('applying', 'testing'),
+        ('applying', 'verification'), ('applying', 'confirming'), ('succeeded', 'confirming')]
+    assert [e['operation']['revision'] for e in events] == list(range(1, len(events) + 1))
     assert events[-1]['operation']['source_checkpoint'] == args['source_checkpoint']
     # A repeated public request does not read a later mutable workflow or
     # require the original Application revision to remain current.

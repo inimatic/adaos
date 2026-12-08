@@ -103,6 +103,41 @@ def test_authoring_contract_describes_actual_publication_rows():
     validate({"items":[{"task":row}]}, contract["payload_schema"])
 
 
+def test_frozen_trials_catch_up_after_upgrade_and_share_only_operation_metadata(tmp_path):
+    from adaos.services.applications.store import ApplicationStore
+    owner = {"schema": "adaos.application.development_operation.v1", "operation_id": "trial.1",
+             "action": "create_trial", "application_id": "builder", "subnet_ref": "subnet:tenant",
+             "actor_ref": "user:private", "intent": {"source_webspace_id": "desktop",
+             "source_checkpoint": {"change_id": "private-change"}, "permission_decision": {"secret": "private"}},
+             "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-01T10:01:00Z"}
+    store = ApplicationStore(tmp_path)
+    member = OperationRegistry(tmp_path, "tenant", "member")
+    hub = OperationRegistry(tmp_path / "hub", "tenant", "hub")
+    for rev, stage in enumerate(("queued", "testing", "awaiting_permission"), 1):
+        store.record_development_progress({**owner, "revision": rev, "stage": stage,
+            "status": "failed" if stage == "awaiting_permission" else "applying"})
+    # The old registry reached the end of the journal before the upgrade.
+    with member.connect() as db, db:
+        member.advance(db, "applications", "", 3)
+    store.record_development_progress({**owner, "operation_id": "other", "action": "create_trial", "intent": {},
+                                      "revision": 1, "status": "planned"})
+    assert member.project_application_events(limit=1) == 1
+    assert not member.snapshot()["items"]
+    assert member.project_application_events(limit=2) == 2
+    assert member.project_application_events(limit=2) == 1
+    assert member.project_application_events() == 0
+    exchange(member, hub)
+    assert [(r["status"], r["stage"]) for r in hub.history("member", "trial.1")] == [
+        ("running", "applying"), ("running", "testing"), ("input_required", "waiting")]
+    row, = hub.snapshot(webspace_id="desktop")["items"]
+    assert row["kind"] == "workflow" and row["application_id"] == "builder"
+    assert "private" not in json.dumps(row)
+    store.record_development_progress({**owner, "revision": 4, "stage": "permission_denied", "status": "failed"})
+    assert member.project_application_events() == 1
+    exchange(member, hub)
+    assert hub.snapshot()["items"][0]["status"] == "cancelled"
+
+
 def test_existing_revision_replays_when_the_release_projection_gains_fields(tmp_path):
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.applications.development_journal import development_progress
