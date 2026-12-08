@@ -32,6 +32,7 @@ def authority(tmp_path, monkeypatch):
     monkeypatch.setattr(personalization, "current_user_id", lambda: "owner")
     monkeypatch.setattr(personalization, "current_subnet_id", lambda: "test-subnet")
     monkeypatch.setattr(index, "get_workspace", lambda target: SimpleNamespace(workspace_id=target))
+    monkeypatch.setattr(index, "workspace_exists", lambda target: target in {"allowed", "other"})
     monkeypatch.setenv("ADAOS_TOKEN", "test-owner-token")
     policy = DesktopAccessService(access)
     visitor = SubjectRef("user", "visitor")
