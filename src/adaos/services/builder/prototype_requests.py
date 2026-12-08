@@ -27,6 +27,32 @@ class PrototypeExecutionPort(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
+def _edit_outcome(
+    execution: Mapping[str, Any], *, scenario_id: str, previous_revision: str
+) -> dict[str, str]:
+    """Translate the addressed execution owner's evidence for a signed chat decision."""
+    if execution.get("ok") is not True:
+        return {"status": "input_required", "reason_code": "prototype_owner_unavailable"}
+    if execution.get("scenario_id") != scenario_id:
+        return {"status": "input_required", "reason_code": "prototype_target_mismatch"}
+
+    if execution.get("status") == "llm_pending":
+        job = execution.get("llm_job")
+        if isinstance(job, Mapping) and job.get("status") in ("queued", "running"):
+            job_id = job.get("job_id")
+            if isinstance(job_id, str) and job_id.strip():
+                return {"status": "dispatched", "attempt_id": job_id}
+    snapshot = execution.get("ui_revision")
+    patch = execution.get("patch")
+    if isinstance(snapshot, Mapping) and isinstance(patch, Mapping) and patch.get("status") == "applied":
+        revision = snapshot.get("revision")
+        if (isinstance(revision, str) and revision.strip() and revision != previous_revision
+                and patch.get("revision") == revision and execution.get("status") != "llm_pending"):
+            return {"status": "succeeded", "receipt_ref": revision}
+
+    return {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}
+
+
 def submit_request(
     port: PrototypeExecutionPort,
     statement: str,
@@ -113,15 +139,20 @@ def submit_request(
         execution = port.submit_turn(payload, timeout_seconds=max(0.1, timeout_seconds))
     if not isinstance(execution, Mapping):
         raise RuntimeError("Builder Prototype execution port returned a non-object")
+    receipt = {
+        "schema": "adaos.builder.prototype_request_receipt.v1",
+        "intent": intent,
+        "brief": brief,
+        "task_spec": task_spec,
+        "execution_adapter": str(port.adapter_id),
+    }
+    if source_kind == "chat" and target_ref and expected_ui_revision is not None:
+        receipt["decision_outcome"] = _edit_outcome(
+            execution, scenario_id=selected["object_id"], previous_revision=payload["expected_ui_revision"]
+        )
     return {
         **dict(execution),
-        "sdk": {
-            "schema": "adaos.builder.prototype_request_receipt.v1",
-            "intent": intent,
-            "brief": brief,
-            "task_spec": task_spec,
-            "execution_adapter": str(port.adapter_id),
-        },
+        "sdk": receipt,
     }
 
 

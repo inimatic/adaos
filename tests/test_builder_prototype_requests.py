@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import pytest
+
 from adaos.sdk.builder import prototype
 from adaos.services.builder.prototype_requests import candidate_status, submit_request
 
@@ -169,3 +171,32 @@ def test_public_prototype_sdk_uses_named_execution_port(monkeypatch) -> None:
 
     assert result["ok"] is True
     assert result["sdk"]["execution_adapter"] == "fake.prototype.v1"
+    assert "decision_outcome" not in result["sdk"]
+
+
+@pytest.mark.parametrize(("evidence", "outcome"), (
+    ({"ui_revision": {"revision": "018", "path": "/private/source"},
+      "patch": {"status": "applied", "revision": "018"}},
+     {"status": "succeeded", "receipt_ref": "018"}),
+    ({"status": "llm_pending", "llm_job": {"status": "queued", "job_id": "job.55"}},
+     {"status": "dispatched", "attempt_id": "job.55"}),
+    ({"status": "llm_pending", "llm_job": {"status": "queued"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"ui_revision": {"revision": "017"}, "patch": {"status": "applied", "revision": "017"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"ui_revision": {"revision": "018"}, "patch": {"status": "proposed", "revision": "018"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"ui_revision": {"revision": "018"}, "patch": {"status": "applied", "revision": "019"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"scenario_id": "other", "status": "llm_pending", "llm_job": {"status": "running", "job_id": "foreign"}},
+     {"status": "input_required", "reason_code": "prototype_target_mismatch"}),
+    ({"ok": False, "ui_revision": {"revision": "019"}},
+     {"status": "input_required", "reason_code": "prototype_owner_unavailable"}),
+))
+def test_chat_edit_receipt_requires_evidence_from_the_addressed_owner(monkeypatch, evidence, outcome):
+    port = FakePrototypeExecution()
+    monkeypatch.setattr(port, "submit_turn", lambda *args, **kwargs: {"ok": True, "scenario_id": "harbor", **evidence})
+    result = submit_request(port, "Change the existing field", webspace_id="desktop", locale="en",
+                            metadata={"builder_selected_target": {"object_type": "scenario", "object_id": "harbor"}},
+                            source_kind="chat", expected_ui_revision="017")
+    assert result["sdk"]["decision_outcome"] == outcome

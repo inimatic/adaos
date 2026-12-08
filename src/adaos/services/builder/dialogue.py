@@ -254,12 +254,14 @@ def authoring_contract():
                                 "choice.project_ref, the signed input_text and source webspace. Use prototype.submit_request "
                                 "with source_kind='chat', expected_ui_revision=choice.prototype_revision, the reviewed "
                                 "change, original conversation/thread and response_id as message_id. Read the owner's "
-                                "model selection via prompt_context.get. Carry a personal profile's resource_ref, "
+                                "model selection via adaos.sdk.developer.prompt_context.get. Carry a personal profile's resource_ref, "
                                 "binding_ref, subscription_output_policy and model; incomplete selection needs input. "
                                 "Dispatch explicit prototype work through the package's named prototype_execute "
                                 "entry (personal uses prototype_chatgpt_edit). The normal chat handler interprets "
-                                "author messages. Report queued work only with its owner's persisted job ID, a changed "
-                                "revision only with its retained identity. A clarification is not an edit.",
+                                "author messages. submit_request returns sdk.decision_outcome for the addressed chat edit. "
+                                "Return that outcome from apply. A queued job carries status='dispatched' and attempt_id, "
+                                "a saved new revision carries status='succeeded' and receipt_ref, and an unconfirmed "
+                                "result carries status='input_required' and reason_code. The receipt contains no filesystem path.",
                      "preview": "For builder.preview.prototype inside handle_confirmed_action verify the signed "
                                 "references together. For project_ref='scenario:harbor' and prototype_revision='017' "
                                 "the target_ref has kind='prototype' and id='harbor:017'. Pass the revision token "

@@ -214,6 +214,9 @@ def submit_request(
 ) -> dict[str, Any]:
     """Submit one Prototype turn through the public SDK contract.
 
+    For a chat edit addressing a scenario and retained revision, the
+    returned sdk.decision_outcome carries the confirmed owner revision
+    (receipt_ref), the admitted job (attempt_id), or an input_required reason.
     The current execution port is named in the receipt and remains a
     compatibility backend until generation ownership moves fully into Core.
     """
