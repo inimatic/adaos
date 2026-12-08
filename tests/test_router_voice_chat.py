@@ -5150,6 +5150,7 @@ async def test_builder_interaction_response_dispatches_to_authoritative_dev_runt
                 },
                 "response": {
                     "response_id": "response.builder",
+                    "idempotency_key": "fixture:response.builder",
                     "consumed_command": {
                         "action_id": "select-recipes",
                         "label": "Выбрать recipes",
@@ -5200,6 +5201,7 @@ async def test_builder_interaction_response_dispatches_to_authoritative_dev_runt
                 },
                 "response": {
                     "response_id": "response.builder.web",
+                    "idempotency_key": "fixture:response.builder.web",
                     "status": "answered",
                     "consumed_command": {
                         "action_id": "select-recipes",
