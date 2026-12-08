@@ -132,6 +132,31 @@ def test_tg_input_bus_rejects_untrusted_invocation_ref(monkeypatch, metadata) ->
     assert published == []
 
 
+@pytest.mark.parametrize("metadata", [None, {"trace_id": "trace-1"}])
+def test_tg_input_bus_accepts_payload_without_invocation_claim(monkeypatch, metadata) -> None:
+    published: list[object] = []
+
+    class _Bus:
+        def publish(self, event) -> None:
+            published.append(event)
+
+    from adaos.services import agent_context
+
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: SimpleNamespace(bus=_Bus()))
+    app = FastAPI()
+    app.include_router(io_webhooks.router)
+    body = {"text": "hello"}
+    if metadata is not None:
+        body["_meta"] = metadata
+
+    with TestClient(app) as client:
+        response = client.post("/io/bus/tg.input.test-hub", json=body)
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert len(published) == 1
+
+
 def test_pairing_schema_migrates_and_persists_webspace_route(monkeypatch, tmp_path) -> None:
     sql = _Sql(tmp_path / "pairing.sqlite3")
     with sql.connect() as con:
