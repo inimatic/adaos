@@ -52,6 +52,7 @@ class AIService:
         self.lock = threading.RLock()
         self.running = {}
         self.timer = None
+        self.next_worker_check = 0.0
         self.worker_birth = int(psutil.Process().create_time() * 1000)
         vault = getattr(self.provider, 'vault', None)
         self._get_cipher = getattr(vault, 'queue_cipher', None)
@@ -61,18 +62,23 @@ class AIService:
             self._get_cipher = lambda: cipher
         with self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            for row in db.execute("SELECT id,worker_pid,worker_birth FROM attempts WHERE status='running'"):
-                try:
-                    alive = row['worker_pid'] and int(psutil.Process(row['worker_pid']).create_time()*1000) == row['worker_birth']
-                except psutil.NoSuchProcess:
-                    alive = False
-                except psutil.AccessDenied:
-                    alive = True
-                if not alive:
-                    db.execute("UPDATE attempts SET status='interrupted',error='core_restarted_no_automatic_retry' WHERE id=?", (row['id'],))
+            self._recover_workers(db)
             db.execute("UPDATE attempts SET status='interrupted',error='ai_queued_input_unavailable' WHERE status='queued' AND id NOT IN (SELECT id FROM waiting_inputs)")
             db.execute("DELETE FROM waiting_inputs WHERE id IN (SELECT id FROM attempts WHERE status NOT IN ('running','queued'))")
         self._pump()
+
+    def _recover_workers(self, db):
+        for row in db.execute("SELECT id,worker_pid,worker_birth FROM attempts WHERE status='running'"):
+            try:
+                alive = row['worker_pid'] and int(psutil.Process(row['worker_pid']).create_time() * 1000) == row['worker_birth']
+            except psutil.NoSuchProcess:
+                alive = False
+            except psutil.AccessDenied:
+                continue
+            if not alive:
+                db.execute("UPDATE attempts SET status='interrupted',error='core_restarted_no_automatic_retry' WHERE id=?", (row['id'],))
+                db.execute("DELETE FROM waiting_inputs WHERE id=?", (row['id'],))
+        self.next_worker_check = time.monotonic() + 15
 
     def authorize(self, principal: str):
         if principal != self.owner_ref:
@@ -209,6 +215,8 @@ class AIService:
         with self.lock, self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
             now = time.time()
+            if time.monotonic() >= self.next_worker_check:
+                self._recover_workers(db)
             db.execute('DELETE FROM provider_windows WHERE reset IS NOT NULL AND reset<=?', (now,))
             db.execute("""UPDATE attempts SET wait_reason=CASE WHEN binding IN (SELECT binding FROM provider_windows)
                 OR id IN (SELECT id FROM waiting_inputs WHERE eligible>?) THEN 'provider' ELSE 'processing' END WHERE status='queued'""", (now,))
@@ -376,10 +384,14 @@ class AIService:
                     if not event.is_set() and rejection.get('code') == 'subscription_sharing_usage_limit_exceeded':
                         db.execute('INSERT OR REPLACE INTO provider_windows(binding,reset) VALUES (?,?)',
                                    (request['expected_binding'], rejection.get('retry_at')))
-                    elif (not event.is_set() and rejection.get('before_output') and rejection['http_status'] in (429,503)
-                          and not row['output'] and telemetry.get('provider_calls',1)<=1 and not telemetry.get('tool_calls')):
+                    if (not event.is_set() and rejection.get('before_output') and rejection['http_status'] in (429,503)
+                            and not row['output'] and telemetry.get('provider_calls', 1) <= 1 and not telemetry.get('tool_calls')):
                         retries = db.execute('SELECT retries FROM waiting_inputs WHERE id=?',(job_id,)).fetchone()
                         if retries and retries[0] < 2:
+                            if rejection.get('code') == 'subscription_sharing_usage_limit_exceeded':
+                                # The binding window itself gates dispatch. With no reset only a
+                                # successful account verification can wake this admitted request.
+                                return time.time()
                             return rejection.get('retry_at') or time.time() + 2 ** (retries[0] + 1)
             self._update(job_id, status='cancelled' if event.is_set() else 'failed', error=error)
 

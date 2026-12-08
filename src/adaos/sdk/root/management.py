@@ -3,7 +3,27 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-__all__ = ["set_llm_concurrency"]
+__all__ = ["require_operator", "set_llm_concurrency"]
+
+
+def require_operator() -> None:
+    """Require the authenticated owner on the Hub holding the Root operator connection.
+
+    Root independently validates the operator credential on every request.
+    Scheduling facts may be returned only to this private management invocation.
+    """
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.personalization_runtime import current_user_id
+    from adaos.services.policy.caller import CallerAccessDenied, current_caller
+    from adaos.services.policy.invocation import current_invocation
+
+    principal = current_caller()
+    if (principal is None or principal.kind != "user"
+            or (current_invocation() or {}).get("conversation_actor_id")):
+        raise CallerAccessDenied("root_operator_required")
+    ctx = get_ctx()
+    if principal.id != current_user_id(getattr(ctx, "authority_context", None) or ctx):
+        raise CallerAccessDenied("root_operator_required")
 
 
 class _OperatorClient(Protocol):

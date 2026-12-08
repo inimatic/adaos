@@ -3,6 +3,23 @@ import pytest
 from adaos.sdk.root.management import set_llm_concurrency
 
 
+def test_scheduling_operator_is_the_verified_private_owner(monkeypatch):
+    from types import SimpleNamespace
+    from adaos.sdk.root.management import require_operator
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.policy.caller import verified_caller
+    from adaos.services.policy.invocation import verified_invocation
+    monkeypatch.setattr("adaos.services.agent_context.get_ctx", lambda: SimpleNamespace(settings=SimpleNamespace(owner_id="alice")))
+    for who in (None, SubjectRef("user", "bob"), SubjectRef("session", "alice")):
+        with verified_caller(who), pytest.raises(PermissionError):
+            require_operator()
+    with verified_caller(SubjectRef("user", "alice")):
+        require_operator()
+        with verified_invocation(request_id="q", idempotency_key="q", webspace_id="w", conversation_actor_id="user:alice"):
+            with pytest.raises(PermissionError):
+                require_operator()
+
+
 class OperatorClient:
     def __init__(self, response):
         self.response = response
