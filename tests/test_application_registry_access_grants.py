@@ -1,0 +1,182 @@
+"""Owner-committed current grant references in the existing APREG profile."""
+from dataclasses import replace
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+from adaos.services.applications.store import ApplicationStoreError
+from adaos.services.artifact_pipeline.storage import atomic_write_json
+from test_application_access_service import _service
+
+
+@pytest.fixture
+def grants(tmp_path):
+    service, access, release_digest = _service(tmp_path)
+    store = service.store
+    created = {}
+    for subject in ("user:alice", "user:bob"):
+        created[subject] = access.grant_access(
+            "family_tasks", release_digest=release_digest, subject_ref=subject,
+            application_roles=("editor",), issuer_ref="user:owner",
+            idempotency_key=subject,
+        )
+    nav = ApplicationRegistryProjection(store.state_dir).navigation
+    nav.rebuild(store)
+    return SimpleNamespace(store=store, access=access, release_digest=release_digest,
+                           nav=nav, alice=created["user:alice"], bob=created["user:bob"])
+
+
+def addressed(grants, subject):
+    return grants.store.list_application_access_grants(
+        "family_tasks", subject_ref=subject, require_addressed=True,
+    )
+
+
+def test_current_addressed_grant_reads_only_matching_authority(grants, monkeypatch):
+    baseline = addressed(grants, "user:alice")
+    assert baseline == (grants.alice,)
+    calls = []
+    actual = grants.store.get_application_access_grant
+
+    def read(grant_id):
+        calls.append(grant_id)
+        return actual(grant_id)
+
+    monkeypatch.setattr(grants.store, "get_application_access_grant", read)
+    monkeypatch.setattr(grants.store, "_list_current",
+                        lambda *a, **kw: pytest.fail("prepared access must not enumerate all grants"))
+    assert addressed(grants, "user:alice") == baseline
+    assert addressed(grants, "user:unknown") == ()
+    assert calls == [grants.alice.grant_id]
+
+
+def test_access_change_does_not_invalidate_catalog_or_other_subject(grants):
+    nav = grants.nav
+    before = nav.diagnostics()
+    desktop_before = nav.desktop_catalog_cut(space="workspace")
+    grants.access.revoke_access(grants.alice.grant_id, expected_revision=1, issuer_ref="user:owner")
+    after = nav.diagnostics()
+    assert after["access_generation"] > before["access_generation"]
+    assert after["generation"] == before["generation"]
+    assert after["change_sequence"] == before["change_sequence"]
+    assert nav.desktop_catalog_cut(space="workspace") == desktop_before
+    assert addressed(grants, "user:alice")[0].status == "revoked"
+    assert addressed(grants, "user:bob") == (grants.bob,)
+
+
+@pytest.mark.parametrize("after_effect", [False, True])
+def test_process_crash_preserves_addressed_grant_obligation(grants, after_effect):
+    # Actual owner process crash at either side of its file commit. This
+    # subprocess owns only the synthetic fixture's grant record.
+    code = """
+from dataclasses import replace
+from pathlib import Path
+import os, sys
+from adaos.services.applications.store import ApplicationStore
+from adaos.services.applications import store as store_module
+from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+store = ApplicationStore(Path(sys.argv[1]))
+grant = store.get_application_access_grant(sys.argv[2])
+if sys.argv[3] == "after":
+    ApplicationNavigationProjection.finish_access_grant = lambda *args: os._exit(37)
+else:
+    write = store_module.atomic_write_json
+    def before(path, data):
+        if "application_access_grants" in path.parts and path.name == "current.json":
+            os._exit(37)
+        return write(path, data)
+    store_module.atomic_write_json = before
+store.save_application_access_grant(replace(grant,status="revoked",revision=grant.revision+1),
+                                    expected_revision=grant.revision)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(grants.store.state_dir), grants.alice.grant_id,
+         "after" if after_effect else "before"], check=False, timeout=30,
+    )
+    assert result.returncode == 37
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
+        addressed(grants, "user:alice")
+    assert addressed(grants, "user:bob") == (grants.bob,)
+    assert grants.nav.desktop_catalog_cut(space="workspace")
+    raw = grants.store.get_application_access_grant(grants.alice.grant_id)
+    assert raw.status == ("revoked" if after_effect else "active")
+    recovery = grants.nav.recover_pending(grants.store, older_than_seconds=0)
+    assert recovery["recovered"] == 1
+    assert addressed(grants, "user:alice") == (raw,)
+
+
+def test_membership_change_between_owner_reads_cannot_deliver_old_cut(grants, monkeypatch):
+    actual = grants.store.get_application_access_grant
+    inserted = False
+    extra = replace(grants.alice, grant_id="appgrant.additional-fixture", revision=1)
+
+    def read(grant_id):
+        nonlocal inserted
+        value = actual(grant_id)
+        if not inserted:
+            inserted = True
+            grants.store.save_application_access_grant(extra, expected_revision=0)
+        return value
+
+    monkeypatch.setattr(grants.store, "get_application_access_grant", read)
+    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_membership_changed"):
+        addressed(grants, "user:alice")
+    assert {item.grant_id for item in addressed(grants, "user:alice")} == {grants.alice.grant_id, extra.grant_id}
+
+
+def test_existing_reference_checks_actual_record_digest(grants):
+    changed = replace(grants.alice, status="revoked")
+    # Simulate an out-of-band owner-file inconsistency, not a normal update.
+    # The prepared reference must not prove a current grant despite the
+    # unchanged revision field.
+    path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
+    atomic_write_json(path, changed.to_dict())
+    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_changed"):
+        addressed(grants, "user:alice")
+    assert addressed(grants, "user:bob") == (grants.bob,)
+    grants.nav.rebuild(grants.store)
+    assert addressed(grants, "user:alice") == (changed,)
+
+
+def test_grant_identity_cannot_move_to_another_subject(grants):
+    with pytest.raises(ApplicationStoreError, match="identity is immutable"):
+        grants.store.save_application_access_grant(
+            replace(grants.alice, subject_ref="user:other", revision=2), expected_revision=1,
+        )
+    assert addressed(grants, "user:alice") == (grants.alice,)
+    assert addressed(grants, "user:other") == ()
+
+
+def test_unprepared_profile_is_not_a_false_empty_grant_set(tmp_path):
+    service, access, release_digest = _service(tmp_path)
+    store = service.store
+    grant = access.grant_access(
+        "family_tasks", release_digest=release_digest, subject_ref="user:alice",
+        application_roles=("editor",), issuer_ref="user:owner", idempotency_key="first",
+    )
+    assert store.list_application_access_grants("family_tasks", subject_ref="user:alice") == (grant,)
+    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_index_unprepared"):
+        store.list_application_access_grants("family_tasks", subject_ref="user:alice", require_addressed=True)
+    ApplicationRegistryProjection(store.state_dir).navigation.rebuild(store)
+    assert store.list_application_access_grants("family_tasks", subject_ref="user:alice", require_addressed=True) == (grant,)
+
+
+def test_same_policy_evaluator_uses_fresh_addressed_receipt(grants, monkeypatch):
+    monkeypatch.setattr(grants.store, "_list_current",
+                        lambda *a, **kw: pytest.fail("policy must hydrate only addressed grants"))
+    args = dict(
+        release_digest=grants.release_digest, subject_ref="user:alice",
+        permission_id="workspace.write", app_capability="app.write",
+        actor_chain={"user_ref": "user:alice", "webspace_id": "desktop", "component_ref": "skill:worker"},
+        component_capabilities=("workspace.write",),
+    )
+    first = grants.access.decide_observed("family_tasks", **args)
+    assert first.decision.decision == "allow" and first.grant == grants.alice
+    grants.access.revoke_access(grants.alice.grant_id, expected_revision=1, issuer_ref="user:owner")
+    second = grants.access.decide_observed("family_tasks", **args)
+    assert second.decision.decision == "deny" and second.decision.reason_code == "grant_revoked"
+    assert second.grant_set_digest != first.grant_set_digest

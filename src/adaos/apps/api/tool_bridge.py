@@ -2872,7 +2872,13 @@ async def _authorize_application_tool_call(
         )
 
     if prepared_invocation is not None:
-        access_receipt = await asyncio.to_thread(evaluate_current_access)
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+        from adaos.services.applications.store import ApplicationStoreError
+
+        try:
+            access_receipt = await asyncio.to_thread(evaluate_current_access)
+        except (NavigationProjectionUnavailable, ApplicationStoreError) as exc:
+            raise InvocationAdmissionError("authority_invalid", "application_grant_index_unavailable") from exc
         decision = access_receipt.decision
     else:
         access_receipt = None

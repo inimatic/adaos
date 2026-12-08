@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
 from adaos.domain.application import Application, ApplicationInstallation, ApplicationOperation, RuntimeSelection, utc_now
-from adaos.domain.application_access import canonical_payload_digest
+from adaos.domain.application_access import ApplicationAccessGrant, canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
 from adaos.services.application_registry_projection import (
@@ -43,10 +43,11 @@ from .release_interface import (
     valid_prepared_interface,
 )
 from .read_observation import read_phase
+from .registry_grants import AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 12
+NAVIGATION_PROFILE_VERSION = 13
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -215,6 +216,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
     ensure_catalog_schema(con)
     ensure_operations_schema(con)
     ensure_change_schema(con)
+    ensure_grant_schema(con)
     if not con.execute("SELECT 1 FROM application_navigation_state WHERE singleton=1").fetchone():
         con.execute(
             """INSERT OR IGNORE INTO application_navigation_state(
@@ -226,7 +228,8 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
         con.execute(
             """UPDATE application_navigation_state
                SET profile_version=?,ready=0,generation=generation+1,
-                   operations_ready=0,operation_generation=operation_generation+1
+                   operations_ready=0,operation_generation=operation_generation+1,
+                   access_generation=access_generation+1
                WHERE singleton=1 AND profile_version!=?""",
             (NAVIGATION_PROFILE_VERSION, NAVIGATION_PROFILE_VERSION),
         )
@@ -238,7 +241,8 @@ def reset_navigation_epoch(con: sqlite3.Connection, epoch_id: str) -> None:
     con.execute(
         """UPDATE application_navigation_state
            SET ready=0, epoch_id=?, generation=generation+1,
-               operations_ready=0, operation_generation=operation_generation+1 WHERE singleton=1""",
+               operations_ready=0, operation_generation=operation_generation+1,
+               access_generation=access_generation+1 WHERE singleton=1""",
         (epoch_id,),
     )
 
@@ -349,7 +353,11 @@ class ApplicationNavigationProjection:
     def _advance(con: sqlite3.Connection, fact: str) -> None:
         # Operation status ticks change an operation observation cut, not
         # the membership/ordering of the Application catalog.
-        column = "operation_generation" if fact.startswith("operation:") else "generation"
+        column = (
+            "operation_generation" if fact.startswith("operation:")
+            else "access_generation" if fact.startswith("grant:")
+            else "generation"
+        )
         con.execute(f"UPDATE application_navigation_state SET {column}={column}+1 WHERE singleton=1")
 
     @staticmethod
@@ -373,6 +381,7 @@ class ApplicationNavigationProjection:
         selected_components: set[str] | None = None, installed_components: set[str] | None = None,
         definition_relations: tuple[str | None, str | None] | None = None,
         delivery_refs: set[str] | None = None,
+        access_subject_ref: str | None = None,
     ) -> NavigationIntent:
         intent = NavigationIntent(application_id, fact, uuid.uuid4().hex)
         with self._write() as con:
@@ -381,6 +390,8 @@ class ApplicationNavigationProjection:
             # The old and proposed relevant reverse edges are dirty. A
             # different Application's unrelated entrypoints remain readable.
             affected: list[tuple[str, str]] = []
+            if access_subject_ref is not None:
+                affected.append(("access_grant_subject", access_subject_ref))
             if definition_refs is not None:
                 affected.extend(("definition", ref) for ref in current | definition_refs)
             if definition_relations is not None:
@@ -451,7 +462,7 @@ class ApplicationNavigationProjection:
                 from .registry_catalog import advance_desktop_cut, application_launcher_witness
                 from .registry_changes import append_catalog_change, catalog_header_witness
 
-                launcher_fact = not intent.fact.startswith("operation:")
+                launcher_fact = not intent.fact.startswith(("operation:", "grant:"))
                 launcher_before = application_launcher_witness(con, intent.application_id) if launcher_fact else None
                 catalog_before = catalog_header_witness(con, intent.application_id) if launcher_fact else None
                 apply(con)
@@ -813,6 +824,43 @@ class ApplicationNavigationProjection:
 
     def begin_operation(self, value: ApplicationOperation) -> NavigationIntent:
         return self._begin(value.application_id, "operation:" + value.operation_id)
+
+    def begin_access_grant(self, value: ApplicationAccessGrant) -> NavigationIntent:
+        return self._begin(
+            value.application_id, "grant:" + value.grant_id, access_subject_ref=value.subject_ref,
+        )
+
+    def finish_access_grant(self, intent: NavigationIntent, value: ApplicationAccessGrant) -> None:
+        self._finish(intent, lambda con: apply_grant_reference(con, value))
+
+    def access_grant_references(
+        self, application_id: str, subject_ref: str,
+    ) -> tuple[AccessGrantReference, ...] | None:
+        """One addressed read cut; empty is distinct from unprepared."""
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                if con is None:
+                    outcome = "unprepared_fallback"
+                    return None
+                state = self._state(con)
+                if state["ready"] == 0 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
+                    outcome = "unprepared_fallback"
+                    return None
+                if state["ready"] != 1:
+                    raise NavigationProjectionUnavailable("registry_rebuilding")
+                if con.execute(
+                    """SELECT 1 FROM application_navigation_dirty_ref
+                       WHERE application_id=? AND view='access_grant_subject'
+                         AND presentation_ref=? LIMIT 1""",
+                    (application_id, subject_ref),
+                ).fetchone():
+                    raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
+                outcome = "indexed"
+                return grant_references(con, application_id, subject_ref)
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1
 
     def finish_operation(self, intent: NavigationIntent, value: ApplicationOperation) -> None:
         from .registry_operations import apply_operation_summary, operation_summary_payload
@@ -1255,6 +1303,7 @@ class ApplicationNavigationProjection:
                 ]
             definitions = tuple(store.list_applications())
             installations = tuple(store.list_installations())
+            grants = tuple(store.list_application_access_grants())
             channel_sets = store.list_channel_sets()
             check_cancelled()
             by_id = {item.application_id: item for item in definitions}
@@ -1301,6 +1350,7 @@ class ApplicationNavigationProjection:
                 con.execute("DELETE FROM application_active_delivery_index")
                 con.execute("DELETE FROM application_selected_placement_index")
                 con.execute("DELETE FROM application_installation_index")
+                con.execute("DELETE FROM application_access_grant_ref")
                 con.execute(
                     "DELETE FROM application_component_index WHERE source_kind=?",
                     (APPLICATION_STORE_SOURCE_KIND,),
@@ -1325,6 +1375,9 @@ class ApplicationNavigationProjection:
                 for installation in installations:
                     check_cancelled()
                     self._apply_installation(con, installation, update_catalog=False)
+                for grant in grants:
+                    check_cancelled()
+                    apply_grant_reference(con, grant)
                 for app_id, selections in grouped.items():
                     check_cancelled()
                     self._apply_selection(con, app_id, selections, None, update_catalog=False)
@@ -1350,7 +1403,7 @@ class ApplicationNavigationProjection:
                 con.execute(
                     """UPDATE application_navigation_state
                        SET profile_version=?,ready=1,generation=generation+1,
-                           desktop_generation=desktop_generation+1,
+                           desktop_generation=desktop_generation+1,access_generation=access_generation+1,
                            epoch_id=COALESCE(epoch_id,?) WHERE singleton=1""",
                     (NAVIGATION_PROFILE_VERSION, "apreg.catalog." + uuid.uuid4().hex),
                 )
@@ -1359,6 +1412,7 @@ class ApplicationNavigationProjection:
                 "status": "ready", "generation": cut, "definitions": len(definitions),
                 "selected_applications": len(grouped),
                 "installations": len(installations),
+                "access_grants": len(grants),
                 "prepared_selected_releases": sum(
                     descriptors[(app_id, selections[0].release_digest)] is not None
                     for app_id, selections in grouped.items()
@@ -1479,6 +1533,19 @@ class ApplicationNavigationProjection:
                                 if operation.application_id != app_id:
                                     raise NavigationProjectionUnavailable("operation_identity_mismatch")
                                 apply_operation_summary(con, operation_summary_payload(operation.to_dict()))
+                    elif intent.fact.startswith("grant:"):
+                        grant_id = intent.fact.removeprefix("grant:")
+                        try:
+                            grant = store.get_application_access_grant(grant_id)
+                        except FileNotFoundError:
+                            grant = None
+                        def apply(con):
+                            if grant is None:
+                                con.execute("DELETE FROM application_access_grant_ref WHERE grant_id=?", (grant_id,))
+                            else:
+                                if grant.application_id != app_id:
+                                    raise NavigationProjectionUnavailable("grant_identity_mismatch")
+                                apply_grant_reference(con, grant)
                     elif intent.fact.startswith("release:"):
                         release_digest = intent.fact.removeprefix("release:")
                         if (not release_digest.startswith("sha256:") or len(release_digest) != 71
@@ -1611,6 +1678,8 @@ class ApplicationNavigationProjection:
                 "operations_ready": bool(state["operations_ready"]),
                 "latest_operations": con.execute("SELECT count(*) FROM application_latest_operation_index").fetchone()[0],
                 "operation_generation": state["operation_generation"],
+                "access_generation": state["access_generation"],
+                "access_grant_references": con.execute("SELECT count(*) FROM application_access_grant_ref").fetchone()[0],
                 "desktop_generation": state["desktop_generation"],
                 "desktop_dev_generation": state["desktop_dev_generation"],
                 "change_epoch_id": state["change_epoch_id"],

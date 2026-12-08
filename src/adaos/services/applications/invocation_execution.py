@@ -200,7 +200,7 @@ def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> 
                 ):
                     raise InvocationAdmissionError("not_authorized", "invocation_device_changed")
         grants = tuple(ApplicationStore(state).list_application_access_grants(
-            envelope.application.application_id, subject_ref=principal.subject.ref(),
+            envelope.application.application_id, subject_ref=principal.subject.ref(), require_addressed=True,
         ))
         if application_grant_set_digest(grants) != envelope.grant_set_digest:
             raise InvocationAdmissionError("not_authorized", "application_grant_set_changed")

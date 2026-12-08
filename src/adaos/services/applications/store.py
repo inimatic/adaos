@@ -889,13 +889,20 @@ class ApplicationStore:
                 raise ApplicationStoreError("record revision must advance by exactly one")
             if collection == "installations":
                 self._persist_installation(path, value)
-            else:
+            elif collection == "application_access_grants":
+                if current is not None and (
+                    current.application_id != value.application_id or current.subject_ref != value.subject_ref
+                ):
+                    raise ApplicationStoreError("Application access grant identity is immutable")
+                projection = self._navigation_projection()
+                # Publish the exact app/subject obligation *before* the
+                # authoritative file commit. A crash cannot leave a stale
+                # prepared allow or a false empty grant set.
+                intent = projection.begin_access_grant(value)
                 atomic_write_json(path, value.to_dict())
-            if collection == "application_access_grants":
                 # One bounded stat can now invalidate authorization input
-                # caches without walking every grant directory on every UI
-                # read. The marker is written under the same mutation lock as
-                # the grant, so another process observes a coherent epoch.
+                # caches for unprepared compatibility consumers. Prepared
+                # current reads use the addressed intent+reference cut.
                 atomic_write_json(
                     self.root / collection / ".collection-revision.json",
                     {
@@ -903,6 +910,9 @@ class ApplicationStore:
                         "changed_at_ns": time.time_ns(),
                     },
                 )
+                projection.finish_access_grant(intent, value)
+            else:
+                atomic_write_json(path, value.to_dict())
             return value
 
     def get_installation(self, application_id: str) -> ApplicationInstallation:
@@ -1344,13 +1354,47 @@ class ApplicationStore:
         application_id: str | None = None,
         *,
         subject_ref: str | None = None,
+        require_addressed: bool = False,
     ) -> tuple[ApplicationAccessGrant, ...]:
+        if application_id is not None and subject_ref is not None:
+            addressed = self.addressed_application_access_grants(application_id, subject_ref)
+            if addressed is not None:
+                return addressed
+        if require_addressed:
+            from .registry_navigation import NavigationProjectionUnavailable
+            raise NavigationProjectionUnavailable("access_grant_index_unprepared")
         values = self._list_current("application_access_grants", ApplicationAccessGrant.from_mapping)
         if application_id is not None:
             values = tuple(item for item in values if item.application_id == application_id)
         if subject_ref is not None:
             values = tuple(item for item in values if item.subject_ref == subject_ref)
         return tuple(sorted(values, key=lambda item: (item.updated_at, item.grant_id), reverse=True))
+
+    def addressed_application_access_grants(
+        self, application_id: str, subject_ref: str,
+    ) -> tuple[ApplicationAccessGrant, ...] | None:
+        """Hydrate the relevant current owner records between two addressed cuts.
+
+        None is the explicit unprepared compatibility state. A dirty or
+        changed prepared view fails closed rather than scanning unrelated
+        files or returning a previous grant decision.
+        """
+        from .registry_grants import AccessGrantReference
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        navigation = self._navigation_projection()
+        references = navigation.access_grant_references(application_id, subject_ref)
+        if references is None:
+            return None
+        try:
+            grants = tuple(self.get_application_access_grant(item.grant_id) for item in references)
+        except (FileNotFoundError, ApplicationStoreError, ValueError) as exc:
+            raise NavigationProjectionUnavailable("access_grant_source_unavailable") from exc
+        if tuple(AccessGrantReference.from_grant(grant) for grant in grants) != references:
+            raise NavigationProjectionUnavailable("access_grant_source_changed")
+        if navigation.access_grant_references(application_id, subject_ref) != references:
+            raise NavigationProjectionUnavailable("access_grant_membership_changed")
+        return tuple(sorted(grants, key=lambda item: (item.updated_at, item.grant_id), reverse=True))
 
     def save_application_access_grant(
         self,

@@ -89,6 +89,14 @@ def _decision_inputs(
 ) -> tuple[Any, tuple[Any, ...]]:
     """Reuse parsed immutable policy inputs while preserving stat invalidation."""
 
+    addressed_reader = getattr(store, "addressed_application_access_grants", None)
+    if callable(addressed_reader):
+        addressed = addressed_reader(application_id, subject_ref)
+        if addressed is not None:
+            # A prepared current grant set is verified by the owner at every
+            # read. Do not retain a collection-marker based allow input cache
+            # for it (the marker exists only for unprepared compatibility).
+            return store.get_release(application_id, release_digest), addressed
     if not hasattr(store, "root") or not callable(getattr(store, "_release_path", None)):
         return (
             store.get_release(application_id, release_digest),
@@ -823,7 +831,7 @@ class ApplicationAccessService:
             # not a time-windowed allow or a collection-marker cache hit.
             release = self.store.get_release(application_id, release_digest)
             subject_grants = tuple(self.store.list_application_access_grants(
-                application_id, subject_ref=subject_ref,
+                application_id, subject_ref=subject_ref, require_addressed=True,
             ))
         else:
             release, subject_grants = _decision_inputs(
