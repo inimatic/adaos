@@ -52,6 +52,7 @@ def submit_request(
     language = str(locale or "").strip().lower() or "en"
     meta = dict(metadata) if isinstance(metadata, Mapping) else {}
     meta.setdefault("message_id", f"m.builder.request.{uuid4().hex}")
+    source_ref = meta.get("source_message_id") if source_kind == "chat" else None
     from .task_spec import selected_target_ref
     project_ref = selected_target_ref(meta)
     intent = capture_intent(
@@ -61,7 +62,7 @@ def submit_request(
         change_ref=meta.get("builder_change_ref"),
         source={
             "kind": source_kind,
-            "ref": str(meta["message_id"]),
+            "ref": str(source_ref or meta["message_id"]),
         },
     )
     brief = compile_prototype_brief(
