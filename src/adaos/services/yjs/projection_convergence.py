@@ -10,7 +10,12 @@ import time
 import weakref
 from contextlib import contextmanager
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Mapping
+
+from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.invocation import InvocationAdmissionError
+from adaos.services.scenario.invocation_surfaces import MaterializedLauncher, MAX_LAUNCH_SURFACES
 
 _lock = threading.RLock()
 _projections: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -23,6 +28,7 @@ _MAX_NAVIGATION_REQUESTS = 1024
 _MAX_WEBSPACES = 256
 _MAX_CLIENTS = 32
 _navigation_gates: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_UNOBSERVED = object()
 
 
 class NavigationSuperseded(RuntimeError):
@@ -159,14 +165,56 @@ def current_navigation_projection(webspace: str) -> dict[str, Any]:
         }
 
 
-def publish(webspace: str, contract: Mapping[str, Any]) -> None:
+@dataclass(frozen=True, slots=True)
+class MaterializationLaunchObservation:
+    webspace_id: str
+    scenario_id: str
+    generation: str
+    materialization_digest: str
+    user_id: str
+    guest_shared: bool
+    application_id: str | None
+    application_release_digest: str | None
+    launcher: MaterializedLauncher | None
+
+
+def publish(
+    webspace: str, contract: Mapping[str, Any], *,
+    launch_surfaces: list[dict[str, str]] | None | object = _UNOBSERVED,
+) -> None:
     generation = str(contract.get("generation") or "")
     if not generation:
         return
     identity = _identity_snapshot(contract.get("identity"))
+    trusted_surfaces: tuple[MaterializedLauncher, ...] | None = None
+    if (
+        isinstance(launch_surfaces, list) and len(launch_surfaces) <= MAX_LAUNCH_SURFACES
+        and contract.get("complete") is True
+        and identity.get("schema") == "adaos.materialization.identity.v1"
+        and identity.get("webspace_id") == webspace
+        and identity.get("scenario_id") == contract.get("scenario_id")
+        and bool(contract.get("payload_hash"))
+    ):
+        try:
+            trusted_surfaces = tuple(MaterializedLauncher.from_mapping(item) for item in launch_surfaces)
+        except (TypeError, ValueError):
+            # A malformed private receipt cannot be promoted into an
+            # invocation authority. Ordinary projection publication remains.
+            trusted_surfaces = None
     with _lock:
         previous = _projections.get(webspace, {})
         clients = previous.get("clients", {}) if previous.get("generation") == generation else {}
+        same_receipt = (
+            previous.get("generation") == generation
+            and previous.get("scenario_id") == contract.get("scenario_id")
+            and previous.get("payload_hash") == contract.get("payload_hash")
+            and previous.get("navigation_id") == contract.get("navigation_id")
+            and previous.get("identity") == identity
+        )
+        # Persisted/browser room bootstrap may report the same committed
+        # receipt, but cannot mint new launch evidence from its YDoc values.
+        if launch_surfaces is _UNOBSERVED and same_receipt and contract.get("complete") is True:
+            trusted_surfaces = previous.get("_launch_surfaces")
         _projections[webspace] = {
             "generation": generation,
             "scenario_id": contract.get("scenario_id"),
@@ -175,6 +223,7 @@ def publish(webspace: str, contract: Mapping[str, Any]) -> None:
             "identity": identity,
             "published_at": previous.get("published_at", time.time()) if previous.get("generation") == generation else time.time(),
             "clients": clients,
+            "_launch_surfaces": trusted_surfaces,
         }
         _projections.move_to_end(webspace)
         while len(_projections) > _MAX_WEBSPACES:
@@ -200,9 +249,64 @@ def acknowledge(webspace: str, client: str, receipt: Mapping[str, Any]) -> dict[
 
 def snapshot(webspace: str) -> dict[str, Any]:
     with _lock:
-        value = copy.deepcopy(_projections.get(webspace, {}))
+        value = copy.deepcopy({
+            key: item for key, item in _projections.get(webspace, {}).items()
+            if key != "_launch_surfaces"
+        })
     value["state"] = "applied" if value.get("clients") else "awaiting_client" if value else "unpublished"
     return value
+
+
+def invocation_surface(
+    webspace: str, generation: str, scenario_id: str, *,
+    modal_id: str | None = None, launcher_id: str | None = None,
+) -> MaterializationLaunchObservation:
+    """Read one actual resolver publication, never browser/room metadata.
+
+    A persisted room without a Core resolver receipt remains explicitly
+    unqualified for launch admission. The caller must separately verify its
+    authenticated principal, actual Application owner and current policy.
+    """
+    with _lock:
+        current = _projections.get(webspace)
+        if current is None:
+            raise InvocationAdmissionError("context_missing", "materialization_unpublished")
+        if current.get("generation") != generation or current.get("scenario_id") != scenario_id:
+            raise InvocationAdmissionError("context_stale", "materialization_changed")
+        navigation = current_navigation_projection(webspace)
+        if not navigation["ready"] or navigation["scenario_id"] != scenario_id:
+            raise InvocationAdmissionError("context_stale", "navigation_pending")
+        surfaces = current.get("_launch_surfaces")
+        if surfaces is None:
+            raise InvocationAdmissionError("context_missing", "materialization_origin_unqualified")
+        identity = current["identity"]
+        launcher = None
+        if modal_id:
+            matches = [
+                item for item in surfaces if item.modal_id == modal_id
+                and (launcher_id is None or item.launcher_id == launcher_id)
+            ]
+            if len(matches) != 1:
+                raise InvocationAdmissionError(
+                    "context_ambiguous" if matches else "context_missing",
+                    "modal_launcher_ambiguous" if matches else "modal_launcher_missing",
+                )
+            launcher = matches[0]
+        elif launcher_id is not None:
+            raise InvocationAdmissionError("authority_invalid", "modal_identity_missing")
+        digest = canonical_payload_digest({
+            "generation": generation, "payload_hash": current["payload_hash"],
+            "identity": identity, "launcher": launcher.to_dict() if launcher else None,
+        })
+        user_id = str(identity.get("user_id") or "")
+        return MaterializationLaunchObservation(
+            webspace_id=webspace, scenario_id=scenario_id, generation=generation,
+            materialization_digest=digest, user_id=user_id,
+            guest_shared=user_id == "guest" and not identity.get("roles") and not identity.get("data_binding"),
+            application_id=identity.get("application_id"),
+            application_release_digest=identity.get("application_release_digest"),
+            launcher=launcher,
+        )
 
 
 def admit_repair(webspace: str, client: str, generation: str) -> bool:

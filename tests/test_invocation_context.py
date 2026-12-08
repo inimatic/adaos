@@ -1,0 +1,294 @@
+"""Core launch references are actual owner receipts, not Yjs/app hints."""
+from collections import OrderedDict
+from dataclasses import replace
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from adaos.domain.application import ApplicationRelease
+from adaos.domain.artifact_release import (
+    ArtifactSourceRef, ProjectCompositionLock, ProjectMemberLock, ProjectRelease, sha256_digest,
+)
+from adaos.domain.invocation import InvocationAdmissionError, InvocationPrincipal
+from adaos.domain.personalization_access import SubjectRef
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications.invocation_context import InvocationContextReferences, InvocationContextService
+from adaos.services.applications.store import ApplicationStore
+from adaos.services.artifact_pipeline import ContentAddressedPackageStore, build_artifact_package
+from adaos.services.scenario.invocation_surfaces import (
+    MaterializedLauncher, local_immutable_ui_source, resolved_launch_surfaces,
+)
+from adaos.services.scenario.webspace_runtime import canonical_materialization_identity
+from adaos.services.yjs import projection_convergence as convergence
+from test_application_invocation_authority import add_selected
+from test_application_registry_navigation import application, digest, installation, selection
+from test_desktop_access_ingress import authority as desktop_authority, credential
+
+
+@pytest.fixture(autouse=True)
+def isolated_projection(monkeypatch):
+    for name in ("_projections", "_navigations", "_navigation_requests", "_browser_navigation_sequences"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+
+
+def principal(user="owner", session=None):
+    subject = SubjectRef("user", user)
+    actor = SubjectRef("session", session) if session else subject
+    return InvocationPrincipal(actor, subject, f"session:{session}" if session else None)
+
+
+@pytest.fixture
+def world(tmp_path):
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
+    source = ArtifactSourceRef(
+        forge="github", repository="example/launcher", revision="a" * 40, path_scope=("skills/worker/",),
+    )
+    root = tmp_path / "worker"
+    root.mkdir()
+    (root / "skill.yaml").write_text("name: worker\nversion: 1.0.0\n", encoding="utf-8")
+    ui = {
+        "apps": [{"id": "worker_app", "title": "Worker", "launchModal": "worker_modal"}],
+        "registry": {"modals": {"worker_modal": {"title": "Worker", "schema": {"widgets": []}}}},
+    }
+    ui_source = json.dumps(ui, sort_keys=True).encode()
+    (root / "webui.json").write_bytes(ui_source)
+    built = build_artifact_package(root, kind="skill", source_ref=source)
+    ContentAddressedPackageStore(state / "artifact_pipeline/packages").put(built.archive_bytes)
+    package = built.ref
+    app = replace(application("modal-app", "unused"), entrypoints=(
+        {"entrypoint_id": "main", "presentation_ref": "worker_app"},
+    ))
+    lock = ProjectCompositionLock(
+        project_definition_digest=digest("modal-app-project"), profiles=("adaos.demo.v1",),
+        members=(ProjectMemberLock(package.key, package.digest, "primary", "application", "bound", ("presents",)),),
+        project_dependencies=(),
+        entrypoints=({"id": "main", "presentation": "worker_app", "default": True},),
+        compatibility={}, lifecycle={},
+    )
+    project = ProjectRelease(
+        project_id=app.legacy_project_id, version=package.version, source_ref=source,
+        components=(package,), composition_lock=lock,
+    ).seal()
+    release = ApplicationRelease(
+        application_id=app.application_id, publisher_ref=app.publisher_ref,
+        project_release=project, accepted_candidate_id="modal-candidate",
+        acceptance_evidence=({"status": "passed"},), provenance_refs=(project.release_digest,),
+    )
+    store.save_application(app, expected_revision=0)
+    store.put_release(release)
+    store.save_installation(installation(release), expected_revision=0)
+    store.save_runtime_selection(selection(release, trial=False), expected_revision=0)
+    ApplicationRegistryProjection(state).navigation.rebuild(store)
+    surface = MaterializedLauncher(
+        "worker_app", "worker_app", "node:local:worker_modal", "worker_modal",
+        "skill:worker", sha256_digest(ui_source),
+    )
+    identity = canonical_materialization_identity(
+        webspace_id="desktop", scenario_id="web_desktop", user_id="guest",
+        application_id=host.application_id, application_release_digest=host_release.release_digest,
+    )
+    contract = {
+        "scenario_id": "web_desktop", "generation": "g1", "payload_hash": "payload",
+        "complete": True, "identity": identity,
+    }
+    convergence.publish("desktop", contract, launch_surfaces=[surface.to_dict()])
+    service = InvocationContextService(
+        state, references=InvocationContextReferences(), observe=convergence.invocation_surface,
+    )
+    return SimpleNamespace(state=state, store=store, host=host, host_release=host_release,
+                           app=app, release=release, surface=surface, service=service,
+                           contract=contract, ui=ui, ui_source=ui_source, root=root)
+
+
+def issue_modal(world, who=None, **claims):
+    return world.service.issue(
+        who or principal(), webspace_id="desktop", generation="g1", scenario_id="web_desktop",
+        modal_id=world.surface.modal_id, launcher_id=world.surface.launcher_id, **claims,
+    )
+
+
+def test_actual_frozen_launcher_package_not_desktop_is_invoking_application(world, monkeypatch):
+    issued = issue_modal(world)
+    assert issued.launch.application.application_id == "modal-app"
+    assert issued.launch.origin.scenario_id == "web_desktop"
+    assert issued.launch.origin.presentation_ref == "worker_app"
+    assert issued.launch.origin.modal_ref == world.surface.modal_id
+    assert issued.launch.application.release_digest == world.release.release_digest
+    # The admitted context lookup is addressed; no second owner discovery.
+    monkeypatch.setattr(world.service.authority.navigation, "lookup",
+                        lambda *a, **kw: pytest.fail("launch ref must not reverse-discover owner"))
+    launch, selected = world.service.resolve(issued.ref, principal(), webspace_id="desktop")
+    assert launch == issued.launch and selected.identity == launch.application
+    assert "principal" not in issued.to_dict() and "grant" not in str(issued.to_dict())
+    assert "_launch_surfaces" not in convergence.snapshot("desktop")
+
+
+def test_page_context_and_modal_context_are_distinct(world):
+    page = world.service.issue(principal(), webspace_id="desktop", generation="g1", scenario_id="web_desktop")
+    modal = issue_modal(world)
+    assert page.launch.application.application_id == "desktop-host"
+    assert modal.launch.application.application_id == "modal-app"
+    assert page.launch.origin.materialization_digest != modal.launch.origin.materialization_digest
+    with pytest.raises(InvocationAdmissionError, match="application_claim_mismatch"):
+        issue_modal(world, claimed_application_id="desktop-host")
+    with pytest.raises(InvocationAdmissionError, match="application_claim_mismatch"):
+        world.service.resolve(modal.ref, principal(), webspace_id="desktop", claimed_application_id="desktop-host")
+
+
+def test_launch_reference_is_bound_to_actor_session_scope_and_subject(world):
+    issued = issue_modal(world, principal("owner", "s1"))
+    for other in (principal("owner", "s2"), principal("other", "s1"), principal("owner")):
+        with pytest.raises(InvocationAdmissionError, match="launch_principal_mismatch"):
+            world.service.resolve(issued.ref, other, webspace_id="desktop")
+    with pytest.raises(InvocationAdmissionError, match="launch_scope_mismatch"):
+        world.service.resolve(issued.ref, principal("owner", "s1"), webspace_id="other")
+    with pytest.raises(InvocationAdmissionError, match="launch_scope_mismatch"):
+        world.service.resolve(issued.ref, principal("owner", "s1"), webspace_id="desktop", claimed_generation="g2")
+    assert world.service.resolve(issued.ref, principal("owner", "s1"), webspace_id="desktop")[0] == issued.launch
+
+
+def test_private_materialization_cannot_issue_another_subjects_context(world):
+    private = {**world.contract, "identity": {**world.contract["identity"], "user_id": "owner"}}
+    convergence.publish("desktop", private, launch_surfaces=[world.surface.to_dict()])
+    with pytest.raises(InvocationAdmissionError, match="materialization_subject_mismatch"):
+        issue_modal(world, principal("other"))
+    assert issue_modal(world, principal("owner", "s")).launch.subject.id == "owner"
+
+
+def test_renderer_receipt_requires_actual_immutable_ui_package_bytes(world):
+    changed = replace(world.surface, ui_source_digest=digest("other-ui"))
+    convergence.publish("desktop", world.contract, launch_surfaces=[changed.to_dict()])
+    with pytest.raises(InvocationAdmissionError, match="launcher_ui_package_changed"):
+        issue_modal(world)
+    foreign = replace(world.surface, component_ref="skill:unrelated")
+    convergence.publish("desktop", world.contract, launch_surfaces=[foreign.to_dict()])
+    with pytest.raises(InvocationAdmissionError, match="launcher_component_not_owned"):
+        issue_modal(world)
+
+
+def test_raw_room_publication_cannot_mint_or_replace_core_origin(world):
+    issued = issue_modal(world)
+    convergence.publish("desktop", world.contract)  # exact trusted reuse
+    assert world.service.resolve(issued.ref, principal(), webspace_id="desktop")[0] == issued.launch
+    convergence.publish("desktop", {**world.contract, "payload_hash": "different"})
+    with pytest.raises(InvocationAdmissionError, match="materialization_origin_unqualified"):
+        issue_modal(world)
+
+
+def test_navigation_fence_and_current_installation_invalidate_reference(world):
+    issued = issue_modal(world)
+    convergence.claim_navigation("desktop", "next")
+    with pytest.raises(InvocationAdmissionError, match="navigation_pending"):
+        world.service.resolve(issued.ref, principal(), webspace_id="desktop")
+    assert convergence.complete_retained_navigation("desktop", "next", "web_desktop")
+    assert world.service.resolve(issued.ref, principal(), webspace_id="desktop")[0] == issued.launch
+    world.store.save_installation(installation(world.release, revision=2), expected_revision=1)
+    with pytest.raises(InvocationAdmissionError, match="application_runtime_changed"):
+        world.service.resolve(issued.ref, principal(), webspace_id="desktop")
+
+
+def test_reference_expiry_eviction_and_core_namespace_are_bounded(world):
+    now = [10.0]
+    refs = InvocationContextReferences(max_entries=1, ttl_seconds=10, monotonic=lambda: now[0], wall=lambda: 100.0)
+    refs1 = refs.issue("one", issue_modal(world).launch)
+    with pytest.raises(InvocationAdmissionError, match="launch_reference_unavailable"):
+        refs.lookup(refs1.ref, "two", principal())
+    refs2 = refs.issue("one", refs1.launch)
+    with pytest.raises(InvocationAdmissionError, match="launch_reference_unavailable"):
+        refs.lookup(refs1.ref, "one", principal())
+    now[0] += 10
+    with pytest.raises(InvocationAdmissionError, match="launch_reference_expired"):
+        refs.lookup(refs2.ref, "one", principal())
+
+
+def test_resolver_keeps_only_actual_winning_launcher_and_modal(world):
+    row = {"id": world.surface.launcher_id, "launchModal": world.surface.modal_id}
+    launch = [(row, world.surface)]
+    sources = {world.surface.modal_id: ("skill:worker", world.surface.ui_source_digest, "worker_modal")}
+    assert resolved_launch_surfaces(launch, [row], sources) == [world.surface.to_dict()]
+    assert resolved_launch_surfaces(launch, [dict(row)], sources) == []
+    assert resolved_launch_surfaces(launch, [row], {}) == []
+    decl = {"skill": "worker", "node_id": "local", "space": "default",
+            "source_authority": "active_runtime_slot", "ui_source_digest": world.surface.ui_source_digest}
+    assert local_immutable_ui_source(decl, "local") == ("skill:worker", world.surface.ui_source_digest)
+    assert local_immutable_ui_source({**decl, "space": "dev"}, "local") is None
+    assert local_immutable_ui_source({**decl, "node_id": "remote"}, "local") is None
+
+
+def test_actual_resolution_and_apply_preserve_private_launch_receipt(world, monkeypatch):
+    import y_py as Y
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.scenario import webspace_runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "_local_node_id", lambda: "local")
+    runtime = runtime_module.WebspaceScenarioRuntime(get_ctx())
+    declaration = runtime._load_webui(
+        "worker", "trial", root_override=world.root.parent,
+        source_authority_override="immutable_trial_workspace",
+    )
+    assert declaration["ui_source_digest"] == world.surface.ui_source_digest
+    inputs = runtime_module.WebspaceResolverInputs(
+        webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+        scenario_application={"desktop": {"pageSchema": {"id": "desktop", "widgets": []}}},
+        scenario_catalog={"apps": [], "widgets": []},
+        skill_decls=[declaration], desktop_scenarios=[],
+        metadata={"materialization": {**world.contract, "identity": world.contract["identity"]}},
+    )
+    resolved = runtime.resolve_webspace(inputs)
+    assert resolved.launch_surfaces == [world.surface.to_dict()]
+    # Cached/resolved-payload application must retain the same private
+    # evidence without placing any credential in a collaborative branch.
+    payload = runtime_module._resolved_outputs_to_materialized_payload(resolved, inputs=inputs)
+    restored = runtime_module._resolved_outputs_from_cache_payload(payload)
+    assert restored.launch_surfaces == resolved.launch_surfaces
+    doc = Y.YDoc()
+    runtime._apply_resolved_state_in_doc(doc, "desktop", restored, inputs=inputs)
+    generation = convergence.snapshot("desktop")["generation"]
+    observed = convergence.invocation_surface(
+        "desktop", generation, "web_desktop",
+        modal_id=world.surface.modal_id, launcher_id=world.surface.launcher_id,
+    )
+    assert observed.launcher == world.surface
+    assert "_launch_surfaces" not in doc.get_map("runtime").to_json()
+    assert "ui_source_digest" not in doc.get_map("runtime").to_json()
+    # A scenario-authored collision is not the actual package modal, even
+    # when it uses the same id and authors its own origin metadata.
+    collision = replace(inputs, scenario_application={
+        **inputs.scenario_application,
+        "modals": {world.surface.modal_id: {"_adaos": {"component": {"type": "skill", "id": "worker"}}}},
+    })
+    assert runtime.resolve_webspace(collision).launch_surfaces == []
+
+
+def test_authenticated_context_http_is_not_shared_snapshot_cache(world, desktop_authority, monkeypatch):
+    from adaos.apps.api import invocation_context as api, node_api
+    from adaos.apps.api.desktop_access import require_desktop_caller
+
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: world.state))
+    monkeypatch.setattr(node_api, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(api, "invocation_context_service", lambda ctx: world.service)
+    app = FastAPI()
+    path = "/api/node/yjs/webspaces/{webspace_id}/invocation-context"
+    app.add_api_route(path, node_api.node_yjs_webspace_invocation_context, methods=["POST"],
+                      dependencies=[Depends(require_desktop_caller)])
+    request = {
+        "projection_generation": "g1", "scenario_id": "web_desktop",
+        "modal_id": world.surface.modal_id, "launcher_id": world.surface.launcher_id,
+    }
+    client = TestClient(app)
+    url = path.replace("{webspace_id}", "desktop")
+    assert client.post(url, json=request).status_code == 401
+    guest = SubjectRef("user", "guest-user")
+    guest_token = credential(desktop_authority, guest)
+    assert client.post(url, json=request, headers={"X-AdaOS-Desktop-Credential": guest_token}).status_code == 403
+    result = client.post(url, json=request, headers={"X-AdaOS-Token": "owner-node-secret"})
+    assert result.status_code == 200, result.text
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json()["application_id"] == "modal-app"
+    assert world.service.resolve(result.json()["invocation_context_ref"], principal(), webspace_id="desktop")

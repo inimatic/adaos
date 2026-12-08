@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List
 
+from adaos.domain.artifact_release import sha256_digest
 from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
 
 
@@ -216,7 +217,8 @@ class WebspaceSkillCatalogService:
                 return cached[1]
         try:
             # Accept UTF-8 with BOM produced by some Windows/PowerShell editors.
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            ui_source = path.read_bytes()
+            raw = json.loads(ui_source.decode("utf-8-sig"))
         except Exception as exc:
             operations.logger.warning("failed to read webui.json for %s: %s", skill_name, exc)
             if stamp is not None:
@@ -250,6 +252,7 @@ class WebspaceSkillCatalogService:
 
         payload = {
             "skill": skill_name,
+            "ui_source_digest": sha256_digest(ui_source),
             "space": space,
             "source_path": str(path.parent.resolve()),
             "source_authority": source_authority,

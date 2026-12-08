@@ -1275,6 +1275,9 @@ class WebspaceResolverOutputs:
     webio: Dict[str, Any] = field(default_factory=dict)
     routing: Dict[str, Any] = field(default_factory=dict)
     skill_decls: List[Dict[str, Any]] = field(default_factory=list)
+    # Private resolver-origin receipts, never a Yjs branch or user token.
+    # None distinguishes legacy/persisted materializations without proof.
+    launch_surfaces: List[Dict[str, str]] | None = None
 
     def to_registry_entry(self) -> "WebUIRegistryEntry":
         return WebUIRegistryEntry(
@@ -2933,6 +2936,7 @@ def _resolved_outputs_to_cache_payload(resolved: WebspaceResolverOutputs) -> Dic
         "webio": _clone_json_like(resolved.webio),
         "routing": _clone_json_like(resolved.routing),
         "skill_decls": _materialized_ydoc_default_decls(resolved.skill_decls),
+        "launch_surfaces": _clone_json_like(resolved.launch_surfaces),
     }
     # This cache reconstructs resolver outputs only; its reader discards branch
     # fingerprints. Compute them once at the materialization/apply boundary.
@@ -2959,6 +2963,7 @@ def _resolved_outputs_to_materialized_payload(
         "webio": resolved.webio,
         "routing": resolved.routing,
         "skill_decls": _materialized_ydoc_default_decls(resolved.skill_decls),
+        "launch_surfaces": _clone_json_like(resolved.launch_surfaces),
     }
     _materialized_payload_branch_fingerprints(payload)
     payload["schema"] = "adaos.webspace.materialized_payload.v1"
@@ -2994,6 +2999,8 @@ def _resolved_outputs_from_cache_payload(payload: Mapping[str, Any]) -> Webspace
             for item in (payload.get("skill_decls") or [])
             if isinstance(item, Mapping)
         ],
+        launch_surfaces=_clone_json_like(payload.get("launch_surfaces"))
+        if isinstance(payload.get("launch_surfaces"), list) else None,
     )
 
 
@@ -3649,6 +3656,7 @@ def _apply_webspace_overlay_to_resolved(
         webio=_coerce_dict(_clone_json_like(core.webio)),
         routing=_coerce_dict(_clone_json_like(core.routing)),
         skill_decls=[dict(item) for item in core.skill_decls if isinstance(item, Mapping)],
+        launch_surfaces=_clone_json_like(core.launch_surfaces),
     )
 
 
@@ -5382,6 +5390,22 @@ def get_webspace_rebuild_materialized_payload(webspace_id: str) -> dict[str, Any
         return json.loads(json.dumps(dict(payload)))
     except Exception:
         return dict(payload)
+
+
+def observe_invocation_materialization(
+    webspace_id: str, generation: str, scenario_id: str, *,
+    modal_id: str | None = None, launcher_id: str | None = None,
+):
+    """Address the ready resolver receipt without cloning the UI payload."""
+    from adaos.domain.invocation import InvocationAdmissionError
+    from adaos.services.yjs.projection_convergence import invocation_surface
+
+    current = _RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, webspace_id)
+    if isinstance(current, Mapping) and (
+        current.get("pending") or current.get("status") not in {None, "ready"}
+    ):
+        raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
+    return invocation_surface(webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id)
 
 
 async def commit_cached_startup_materializations_after_promotion() -> dict[str, Any]:

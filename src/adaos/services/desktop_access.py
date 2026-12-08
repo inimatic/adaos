@@ -93,6 +93,16 @@ class DesktopAccessService:
                 raise CallerAccessDenied("desktop_session_device_inactive")
         return tuple(subjects)
 
+    def invocation_subject(self, principal: DesktopPrincipal) -> tuple[SubjectRef, str | None]:
+        """Resolve the *current* purpose-bound actor's policy subject.
+
+        Reuse Desktop's existing active-session, bound-subject and device
+        checks. The launch reference is not a replacement for any of them.
+        """
+        subjects = self._subjects(principal)
+        session_id = principal.session_id or (principal.actor.id if principal.actor.kind == "session" else None)
+        return subjects[-1], f"session:{session_id}" if session_id else None
+
     def _records(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None):
         keys = {subject.ref() for subject in subjects}
         for original in [*self.access.store.iter_grants(), *self.access.store.iter_memberships()]:

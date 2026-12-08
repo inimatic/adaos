@@ -20,6 +20,9 @@ from adaos.services.yjs.scenario_projection import (
     retained_projection_matches,
     write_projection_branch,
 )
+from adaos.services.scenario.invocation_surfaces import (
+    MaterializedLauncher, local_immutable_ui_source, resolved_launch_surfaces,
+)
 
 
 _SHARED_UI_CACHE_LOCK = RLock()
@@ -841,6 +844,8 @@ class WebspaceResolutionService:
         detached_remote_node_ids = operations.detached_member_node_ids()
         local_display = operations.node_display_from_config(operations.load_config())
 
+        launchers: list[tuple[dict[str, Any], MaterializedLauncher]] = []
+        local_launch_node = str(operations.local_node_id() or "")
         for decl in skill_decls:
             skill_name = decl.get("skill") or ""
             space = decl.get("space") or "default"
@@ -867,6 +872,7 @@ class WebspaceResolutionService:
             )
             reg = decl.get("registry") or {}
             modal_id_map = operations.node_scoped_modal_ids(reg, node_id=node_id) if node_owned else {}
+            launch_source = local_immutable_ui_source(decl, local_launch_node)
             for app in decl.get("apps") or []:
                 if isinstance(app, dict):
                     entry = operations.mark_entry(app, source=source, dev=dev_flag)
@@ -880,7 +886,22 @@ class WebspaceResolutionService:
                     )
                     if node_owned and node_id:
                         entry = operations.apply_node_context_to_ui(entry, decl_display, node_id=node_id, modal_id_map=modal_id_map)
-                    skill_apps.append(operations.apply_node_display_to_entry(entry, decl_display, node_id=node_id))
+                    rendered = operations.apply_node_display_to_entry(entry, decl_display, node_id=node_id)
+                    skill_apps.append(rendered)
+                    if launch_source and app.get("launchModal") and rendered.get("launchModal"):
+                        try:
+                            launchers.append((rendered, MaterializedLauncher(
+                                presentation_ref=str(app.get("id") or ""),
+                                launcher_id=str(rendered.get("id") or ""),
+                                modal_id=str(rendered.get("launchModal") or ""),
+                                declared_modal_id=str(app["launchModal"]),
+                                component_ref=launch_source[0],
+                                ui_source_digest=launch_source[1],
+                            )))
+                        except ValueError:
+                            # A malformed/nonstandard launcher can remain a
+                            # compatibility view, but cannot issue this receipt.
+                            pass
             for widget in decl.get("widgets") or []:
                 if isinstance(widget, dict):
                     entry = operations.mark_entry(widget, source=source, dev=dev_flag)
@@ -1094,6 +1115,7 @@ class WebspaceResolutionService:
         )
 
         merged_modals_map: Dict[str, Any] = {}
+        modal_sources: dict[str, tuple[str, str, str]] = {}
         base_modals_map = operations.coerce_dict(scenario_application.get("modals") or {})
         for key, value in base_modals_map.items():
             merged_modals_map[str(key)] = _strip_authored_review_candidate(value)
@@ -1114,10 +1136,13 @@ class WebspaceResolutionService:
             if not any(decl_display.values()):
                 decl_display = local_display
             modal_id_map = operations.node_scoped_modal_ids(reg, node_id=node_id) if node_owned else {}
+            launch_source = local_immutable_ui_source(decl, local_launch_node)
             for key, value in mod_spec.items():
                 raw_token = str(key)
                 token = modal_id_map.get(raw_token, raw_token)
                 if token and token not in merged_modals_map:
+                    if launch_source:
+                        modal_sources[token] = (*launch_source, raw_token)
                     modal_def = (
                         operations.apply_node_context_to_ui(value, decl_display, node_id=node_id, modal_id_map=modal_id_map)
                         if node_owned and node_id
@@ -1353,6 +1378,7 @@ class WebspaceResolutionService:
             webio=webio_dict,
             routing=routing_dict,
             skill_decls=skill_decls,
+            launch_surfaces=resolved_launch_surfaces(launchers, merged_apps, modal_sources),
         )
         return resolved
 
@@ -1596,7 +1622,9 @@ class WebspaceResolutionService:
         if not defaults_failed:
             from adaos.services.yjs.projection_convergence import publish
 
-            publish(webspace_id, materialization_contract)
+            publish(webspace_id, materialization_contract,
+                    launch_surfaces=getattr(resolved, "launch_surfaces", None)
+                    if str(resolved.source_mode).lower() != "dev" else None)
 
         runtime._last_apply_summary = {
             "branch_count": len(target_paths),

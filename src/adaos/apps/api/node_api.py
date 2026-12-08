@@ -30,6 +30,7 @@ from adaos.domain import Event, client_subscription_contract_snapshot, event_env
 from adaos.adapters.db import SqliteSkillRegistry
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
 from adaos.apps.api.desktop_access import current_desktop_principal, require_desktop_caller
+from adaos.apps.api.invocation_context import BrowserInvocationContextRequest, issue_browser_invocation_context
 from adaos.services.agent_context import get_ctx
 from adaos.services.bootstrap import (
     is_ready,
@@ -6567,6 +6568,18 @@ async def node_yjs_webspace_materialization_state(
             webspace_id=target_webspace_id,
         )
     return result
+
+
+@router.post("/yjs/webspaces/{webspace_id}/invocation-context", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_webspace_invocation_context(
+    webspace_id: str, payload: BrowserInvocationContextRequest, request: Request,
+) -> Any:
+    # A per-principal short-lived reference must never be attached to the
+    # shared encoded materialization HTTP cache or a Yjs document.
+    result = await issue_browser_invocation_context(
+        request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/yjs/webspaces/{webspace_id}/materialization/snapshot", dependencies=[Depends(require_desktop_caller)])
