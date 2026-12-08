@@ -9,15 +9,14 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
-import stat
 from typing import Any
 
 from adaos.domain.artifact_release import ArtifactPackageRef, canonical_payload_digest
 from adaos.domain.invocation import InvocationAdmissionError, RuntimeClosureProviderIdentity
-from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock, trial_workspace_root
+from adaos.services.artifact_pipeline.trial_activation import trial_workspace_root
+from adaos.services.artifact_pipeline.workspace_observation import observe_workspace_lock
 
 
-_MAX_LOCK_BYTES = 8 * 1024 * 1024
 _MAX_CLOSURE_MEMBERS = 2048
 
 
@@ -39,17 +38,11 @@ def observe_runtime_closure_dependency(
         if trial:
             root = trial_workspace_root(root, identity.runtime_root_ref.removeprefix("trial:"))
         path = root / ".adaos/workspace.lock.json"
-        try:
-            observed = path.stat()
-        except FileNotFoundError:
+        lock = observe_workspace_lock(path)
+        if lock is None:
             if trial:
                 raise InvocationAdmissionError("binding_unavailable", "trial_closure_missing")
             return None
-        if not stat.S_ISREG(observed.st_mode) or observed.st_size > _MAX_LOCK_BYTES:
-            raise InvocationAdmissionError("binding_unavailable", "runtime_closure_bounds")
-        lock = load_workspace_lock(path)
-        if lock is None:
-            raise InvocationAdmissionError("binding_unavailable", "runtime_closure_changed")
     except InvocationAdmissionError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
@@ -65,7 +58,7 @@ def observe_runtime_closure_dependency(
     expected.update(owned)
     if len(expected) > _MAX_CLOSURE_MEMBERS:
         raise InvocationAdmissionError("binding_unavailable", "runtime_closure_bounds")
-    actual = {item.key: item for item in lock.components}
+    actual = lock.packages
 
     def matches(ref: str) -> bool:
         package = actual.get(ref)

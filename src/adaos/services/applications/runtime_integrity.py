@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
+from adaos.services.artifact_pipeline.workspace_observation import observe_workspace_lock
 from adaos.services.yaml_documents import load_safe_yaml
 
 from .runtime_channel import selected_edition
@@ -31,10 +32,19 @@ def assert_managed_skill_activation(ctx: Any, skill_id: str, package_digest: str
 
     state = Path(ctx.paths.state_dir())
     workspace = Path(ctx.paths.workspace_dir())
-    lock = load_workspace_lock(workspace / ".adaos/workspace.lock.json")
+    lock = observe_workspace_lock(workspace / ".adaos/workspace.lock.json")
     key = f"skill:{skill_id}"
-    locked = next((item for item in lock.components if item.key == key), None) if lock else None
-    expected = {locked.digest} if locked else set()
+    locked = lock.packages.get(key) if lock else None
+    if locked is not None:
+        # The committed WorkspaceLock already owns this exact delivery.
+        # No active-Application enumeration can add authority to it.
+        if package_digest == locked.digest:
+            return
+        raise ManagedRuntimeConflict(
+            f"{ManagedRuntimeConflict.code}: {key}; activate the exact Application "
+            "release or an isolated Trial, not an independent skill package"
+        )
+    expected: set[str] = set()
     owners: list[str] = []
     # Do not bootstrap stores or infer ownership from a directory/version.
     if (state / "applications/installations").is_dir():
@@ -44,9 +54,8 @@ def assert_managed_skill_activation(ctx: Any, skill_id: str, package_digest: str
             for component in installation.component_refs:
                 if component.get("component_ref") == key:
                     owners.append(installation.application_id)
-                    if locked is None:
-                        expected.add(str(component.get("package_digest") or ""))
-    if (locked is not None or owners) and (
+                    expected.add(str(component.get("package_digest") or ""))
+    if owners and (
         not package_digest or expected != {package_digest}
     ):
         raise ManagedRuntimeConflict(

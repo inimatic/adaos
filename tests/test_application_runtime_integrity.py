@@ -69,8 +69,12 @@ def test_invalid_alpha_remains_observable_without_repair(tmp_path, monkeypatch, 
 
 def test_committed_lock_allows_only_its_exact_package(tmp_path, monkeypatch):
     locked = SimpleNamespace(key="skill:example", digest="sha256:desired")
-    monkeypatch.setattr(integrity, "load_workspace_lock", lambda _: SimpleNamespace(components=(locked,)))
+    monkeypatch.setattr(integrity, "observe_workspace_lock", lambda _: SimpleNamespace(packages={locked.key: locked}))
     ctx = _ctx(tmp_path)
+    (tmp_path / "state/applications/installations").mkdir(parents=True)
+    def no_collection_scan(*_args, **_kwargs):
+        pytest.fail("committed package is already the activation owner")
+    monkeypatch.setattr(integrity, "ApplicationStore", no_collection_scan)
     integrity.assert_managed_skill_activation(ctx, "example", "sha256:desired")
     for digest in (None, "sha256:other"):
         with pytest.raises(integrity.ManagedRuntimeConflict):
@@ -151,7 +155,7 @@ def test_manager_rejects_foreign_package_before_prepare_or_lifecycle(tmp_path, m
     monkeypatch.setattr(manager, "_resolve_runtime_update_source", lambda *args, **kwargs: (tmp_path / "absent", "workspace"))
     monkeypatch.setattr(manager, "_latest_prepared_version", lambda _: "1.0.0")
     locked = SimpleNamespace(key="skill:example", digest="sha256:exact")
-    monkeypatch.setattr(integrity, "load_workspace_lock", lambda _: SimpleNamespace(components=(locked,)))
+    monkeypatch.setattr(integrity, "observe_workspace_lock", lambda _: SimpleNamespace(packages={locked.key: locked}))
     monkeypatch.setattr(manager, "prepare_runtime", lambda *args, **kwargs: pytest.fail("must not prepare a foreign package"))
     with pytest.raises(integrity.ManagedRuntimeConflict):
         manager.activate_runtime("example", version="1.0.0", slot="B")

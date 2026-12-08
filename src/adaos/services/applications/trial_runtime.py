@@ -20,8 +20,9 @@ from adaos.domain.artifact_release import ArtifactPackageRef, ProjectRelease
 from adaos.services.agent_context import AgentContext, use_ctx
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.trial_activation import (
-    TrialActivationStore, load_workspace_lock, trial_workspace_root,
+    TrialActivationStore, trial_workspace_root,
 )
+from adaos.services.artifact_pipeline.workspace_observation import WorkspaceLockObservationError, observe_workspace_lock
 
 
 _READY_MANAGER_CACHE_LOCK = threading.Lock()
@@ -159,13 +160,16 @@ class NativeTrialRuntime:
                 or binding.get("kind") != "isolated_trial_workspace"
                 or Path(binding.get("path") or "").resolve() != root):
             raise TrialRuntimeUnavailable("Trial binding does not match the exact Candidate")
-        lock = load_workspace_lock(root / ".adaos/workspace.lock.json")
-        if lock is None or lock.to_dict()["lock_digest"] != binding.get("workspace_lock_digest"):
+        try:
+            lock = observe_workspace_lock(root / ".adaos/workspace.lock.json")
+        except WorkspaceLockObservationError as exc:
+            raise TrialRuntimeUnavailable("Trial WorkspaceLock is unavailable") from exc
+        if lock is None or lock.lock_digest != binding.get("workspace_lock_digest"):
             raise TrialRuntimeUnavailable("Trial WorkspaceLock is missing or changed")
         packages = tuple(ArtifactPackageRef.from_mapping(item) for item in record.get("package_refs", ()))
         if not packages:
             raise TrialRuntimeUnavailable("Trial has no packages")
-        if {item.key: item for item in packages} != {item.key: item for item in lock.components}:
+        if {item.key: item for item in packages} != lock.packages:
             raise TrialRuntimeUnavailable("Trial package references differ from WorkspaceLock")
         release_path = root / ".adaos/releases" / f"{release_digest.split(':')[-1]}.json"
         release = ProjectRelease.from_mapping(json.loads(release_path.read_text(encoding="utf-8"))).seal()
