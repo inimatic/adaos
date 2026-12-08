@@ -193,10 +193,13 @@ def _project_has_admitted_meaning(request,metadata,journal_dir):
     return False
 
 
-def _interpret(provider, task, intent, *, model, reasoning, prior_brief, journal_dir, timeout, run_observer=None, output_mode=None):
+def _interpret(provider, task, intent, *, model, reasoning, prior_brief, journal_dir, timeout, run_observer=None, output_mode=None,
+               reviewed_prototype_plan=None):
     from .interpretation_delivery import request_packet,decode_proposal
     packet=request_packet(task,previous_brief=prior_brief,output_mode=output_mode)
     messages,contract = packet['messages'],packet['wire_schema']
+    if reviewed_prototype_plan:
+        messages = [*messages, {"role": "user", "content": canonical({"reviewed_prototype_plan": reviewed_prototype_plan})}]
     options = {"model": model, "reasoning": reasoning, "text": {"format": {
         "type": "json_schema", "name": packet['wire_name'], "strict": True, "schema": contract}},
         "tools": [], "tool_choice": "none", "stream": False, "profile_scope": "development",
@@ -302,9 +305,46 @@ def _interpret(provider, task, intent, *, model, reasoning, prior_brief, journal
     return task, brief, receipt
 
 
+def _with_first_prototype_plan(request, metadata):
+    """Deliver approved prototype checks across the chat-to-generation handoff."""
+    from .issue_applicability import project_phase_issues
+    from .prototype_stage import is_initial_canvas
+    if not metadata.get("reviewed_native_edit") or not is_initial_canvas(request.get("current_payload") or {}):
+        return request
+    packet = metadata.get("builder_context_packet") or {}
+    if not packet and not metadata.get("builder_context_packet_digest"):
+        return request
+    change = packet.get("change") or {}
+    intent = (request.get("task_source") or {}).get("intent") or {}
+    scope = intent.get("scope") or {}
+    change_ref = "change:" + str(change.get("change_id") or "")
+    if (packet.get("schema") != "adaos.builder.context_packet.v1"
+            or packet.get("digest") != metadata.get("builder_context_packet_digest")
+            or packet.get("digest") != digest({k: v for k, v in packet.items() if k not in {"digest", "built_at"}})
+            or (packet.get("project") or {}).get("ref") != scope.get("project_ref")
+            or change_ref != scope.get("change_ref")
+            or (intent.get("source") or {}).get("ref") != metadata.get("source_message_id")):
+        raise ValueError("The reviewed project plan changed. Reopen the current prototype decision in its project conversation.")
+    phase = project_phase_issues(change.get("issues") or [], phase="prototype")
+    checks = [{k: row[k] for k in ("issue_id", "title", "acceptance_criteria", "effect") if row.get(k)}
+              for row in phase["issues"] if row.get("structural_status", "active") == "active"
+              and row.get("status") not in {"deferred", "resolved"}
+              and (row.get("lane") == "prototype" or "prototype" in (row.get("applicable_phases") or ())
+                   or (row.get("phase_dispositions") or {}).get("prototype", {}).get("action") == "retain")]
+    if not checks:
+        return request
+    plan = {"project_ref": scope["project_ref"], "change_ref": change_ref,
+            "role": "Criteria from earlier approved project decisions. Apply them within the current author's scope and deferrals. Keep their source distinct from the present message.",
+            "requirements": checks}
+    dynamic = {**request["dynamic_request"], "reviewed_prototype_plan": plan}
+    return {**request, "dynamic_request": dynamic, "base_request": {**request["base_request"], "reviewed_prototype_plan": plan},
+            "user_prompt": canonical({"builder_request": dynamic})}
+
+
 def prepare_generation_request(request, *, metadata, model, reasoning, provider,
                                journal_dir, previous_brief=None, timeout=540, run_observer=None,
                                generation_run_observer=None):
+    request = _with_first_prototype_plan(request, metadata)
     active=enabled(metadata)
     profile = metadata.get('builder_semantic_input_profile')
     interpretation_mode=metadata.get('builder_task_interpretation_mode','model_assisted')
@@ -415,10 +455,14 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     if not reuse and seed.get('task_contract'):
         raise TaskInterpretationRejected([{'code':'task.fresh_interpretation_seed_conflict','gate':'G3',
             'owner':'source_admission','detail':'Fresh interpretation requires unadmitted current source, not a supplied admitted seed'}])
-    replay = _exact_source_replay(intent, previous_brief, journal_dir, seed) if reuse and previous_brief else None
-    if reuse and not replay:
+    reviewed_plan = dynamic.get("reviewed_prototype_plan")
+    # Repeating the same wording against a different approved plan is a new task.
+    # The exact request still reuses its durable interpretation job in _interpret.
+    reuse_prior_source = reuse and not reviewed_plan
+    replay = _exact_source_replay(intent, previous_brief, journal_dir, seed) if reuse_prior_source and previous_brief else None
+    if reuse_prior_source and not replay:
         replay = _recover_admitted_interpretation(intent, previous_brief, journal_dir, seed)
-    if reuse and not replay:
+    if reuse_prior_source and not replay:
         from .interpretation_revalidation import recover_rejected_first_interpretation
         replay = recover_rejected_first_interpretation(intent,previous_brief=previous_brief,
             journal_dir=journal_dir,current_seed=seed,current_semantic=dynamic.get('current_semantic'),
@@ -457,7 +501,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     else:
         task, brief, receipt = _interpret(provider, task, intent, model=model, reasoning=reasoning,
             prior_brief=previous_brief, journal_dir=journal_dir, timeout=timeout,run_observer=run_observer,
-            output_mode=metadata.get('builder_interpretation_output_mode'))
+            output_mode=metadata.get('builder_interpretation_output_mode'),
+            **({"reviewed_prototype_plan": reviewed_plan} if reviewed_plan else {}))
         route = "two_stage"
     from adaos.services.ui_capabilities import selected_ui_capabilities
     selection = selected_ui_capabilities(instruction, intent=intent, prototype_brief=brief, limit=12)
@@ -472,6 +517,10 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     dynamic['output_locales'] = output_locales
     result['base_request']['output_locales'] = output_locales
     dynamic["prototype_brief"] = compile_prototype_model_context(brief, compact=True)
+    if reviewed_plan:
+        # The model Brief is digest-bound and also travels through repair and recovery.
+        dynamic["prototype_brief"]["reviewed_prototype_plan"] = dynamic.pop("reviewed_prototype_plan")
+        result["base_request"].pop("reviewed_prototype_plan", None)
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,

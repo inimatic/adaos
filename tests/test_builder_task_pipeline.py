@@ -42,6 +42,80 @@ def invocation(tmp_path, provider):
         model='exact-selected-model', reasoning={'effort': 'low'}, provider=provider, journal_dir=tmp_path)
 
 
+def _reviewed_first_draft():
+    from adaos.services.builder.prototype_stage import empty_canvas_widget
+    from adaos.services.builder_context import digest
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+    original, _, proposal = prepared()
+    intent = capture_intent(original["statement"], project_ref="project:qualification", change_ref="change:harbor",
+                            source={"kind": "chat", "ref": "m.author"})
+    proposal["source_digest"] = intent["digest"]
+    first = {"issue_id": "pier", "lane": "prototype", "title": "Показать причал", "acceptance_criteria": ["Виден DOCK-713"]}
+    change = {"change_id": "harbor", "issues": [first,
+        {**first, "issue_id": "fog", "lane": "automation", "applicable_phases": ["prototype", "automation"],
+         "acceptance_criteria": ["Виден FOG-268"]},
+        {**first, "issue_id": "later", "phase_dispositions": {"prototype": {"action": "discharge", "reason": "Позже"}}},
+        {**first, "issue_id": "only_automation", "lane": "automation"},
+        {**first, "issue_id": "external", "kind": "platform_obligation"}, {**first, "issue_id": "closed", "status": "resolved"}]}
+    packet = {"schema": "adaos.builder.context_packet.v1", "project": {"ref": "project:qualification"}, "change": change}
+    packet["digest"] = digest(packet)
+    canvas = {"ui": {"application": {"desktop": {"pageSchema": {"widgets": [empty_canvas_widget()]}}}}}
+    request = {"output_mode": "semantic_v2", "base_request": {}, "dynamic_request": {"instruction": original["statement"]},
+               "current_payload": canvas, "task_source": {"intent": intent, "brief": compile_prototype_brief(intent)}}
+    metadata = {"reviewed_native_edit": True, "source_message_id": "m.author", "builder_context_packet": packet,
+                "builder_context_packet_digest": packet["digest"]}
+    return request, metadata, proposal
+
+
+@pytest.mark.parametrize("advanced", [False, True])
+def test_reviewed_first_prototype_carries_only_its_active_checks_to_the_selected_provider(tmp_path, advanced):
+    from adaos.services.builder_context import digest
+    request, metadata, proposal = _reviewed_first_draft()
+    if advanced:
+        metadata["builder_task_pipeline"] = "1"
+    provider = Provider(proposal)
+    result = prepare_generation_request(request, metadata=metadata, model="selected", reasoning={"effort": "low"},
+                                        provider=provider, journal_dir=tmp_path)
+    wire = json.loads(result["user_prompt"])["builder_request"]
+    if advanced:
+        sent = provider.submissions[0][0]
+        plan = wire["prototype_brief"]["reviewed_prototype_plan"]
+        assert json.loads(sent[-1]["content"])["reviewed_prototype_plan"] == plan
+        assert result["generation_plan"]["model_context_digest"] == digest(wire["prototype_brief"])
+        repeat = prepare_generation_request(request, metadata=metadata, model="selected", reasoning={"effort": "low"},
+                                            provider=provider, journal_dir=tmp_path)
+        assert len(provider.submissions) == 1 and repeat["generation_plan"] == result["generation_plan"]
+    else:
+        assert not provider.submissions
+        plan = wire["reviewed_prototype_plan"]
+    assert [row["issue_id"] for row in plan["requirements"]] == ["pier", "fog"]
+    assert [row["acceptance_criteria"] for row in plan["requirements"]] == [["Виден DOCK-713"], ["Виден FOG-268"]]
+    assert plan["change_ref"] == "change:harbor" and plan["project_ref"] == "project:qualification"
+
+
+@pytest.mark.parametrize("alter", ["criteria", "empty", "project", "change", "author"])
+def test_first_prototype_refuses_changed_or_misaddressed_plan_before_model_use(tmp_path, alter):
+    from adaos.services.builder_context import digest
+    request, metadata, proposal = _reviewed_first_draft()
+    packet = metadata["builder_context_packet"]
+    if alter == "criteria":
+        packet["change"]["issues"][0]["acceptance_criteria"] = ["Подменено"]
+    elif alter == "empty":
+        packet["change"]["issues"] = []
+    elif alter == "author":
+        metadata["source_message_id"] = "m.someone_else"
+    else:
+        if alter == "project":
+            packet["project"]["ref"] = "project:another"
+        else:
+            packet["change"]["change_id"] = "other-change"
+        packet["digest"] = metadata["builder_context_packet_digest"] = digest({k: v for k, v in packet.items() if k != "digest"})
+    provider = Provider(proposal)
+    with pytest.raises(ValueError, match="reviewed project plan"):
+        prepare_generation_request(request, metadata=metadata, model="selected", reasoning={}, provider=provider, journal_dir=tmp_path)
+    assert not provider.submissions
+
+
 def test_semantic_input_preparation_pins_owner_local_output_before_generation(tmp_path):
     from adaos.services.builder_context import digest
     intent, _, proposal = prepared()
