@@ -65,6 +65,14 @@ class RegistryRecord(Generic[T_co]):
     revision: ResourceRevision
     value: T_co
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.resource_ref, str) or not self.resource_ref.strip():
+            raise ValueError("registry record requires a resource reference")
+        if type(self.revision) not in (str, int) or (
+            isinstance(self.revision, str) and not self.revision.strip()
+        ):
+            raise ValueError("invalid registry resource revision")
+
 
 @dataclass(frozen=True, slots=True)
 class RegistryPage(Generic[T_co]):

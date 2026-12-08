@@ -64,6 +64,17 @@ def test_registry_changes_require_stable_refs_and_supported_scalar_revision():
             RegistryChange(*args)
 
 
+def test_registry_records_require_nonblank_resource_ref_and_revision():
+    assert RegistryRecord("application:demo", "sha256:abc", {}).revision == "sha256:abc"
+    for resource_ref, revision in (
+        ("", 1),
+        ("application:demo", True),
+        ("application:demo", " "),
+    ):
+        with pytest.raises(ValueError):
+            RegistryRecord(resource_ref, revision, {})
+
+
 def test_ready_empty_and_unavailable_are_not_the_same_read():
     cut = RegistryCut("hub:owner", "applications", "first")
     assert RegistryPage("ready", cut).records == ()
