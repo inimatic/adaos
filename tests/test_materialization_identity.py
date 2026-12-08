@@ -191,7 +191,13 @@ def test_workspace_materialization_identity_tracks_launcher_authority(
     tmp_path,
 ) -> None:
     authority = ["first"]
+    slow_logs = []
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(
+        webspace_runtime._log,
+        "warning",
+        lambda message, *args: slow_logs.append(message % args),
+    )
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
     monkeypatch.setattr(
         webspace_runtime,
@@ -203,6 +209,7 @@ def test_workspace_materialization_identity_tracks_launcher_authority(
         "_skill_sources_fingerprint_for_materialization",
         lambda *_args, **_kwargs: "skills",
     )
+    monkeypatch.setattr(webspace_runtime, "_elapsed_ms", lambda _started: 300.0)
     monkeypatch.setattr(runtime_selection, "selected_application", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_args: None)
     monkeypatch.setattr(
@@ -236,6 +243,7 @@ def test_workspace_materialization_identity_tracks_launcher_authority(
     assert "timing_sink" not in first
     assert first["dependencies_fingerprint"] != second["dependencies_fingerprint"]
     assert first["key_hash"] != second["key_hash"]
+    assert any("runtime_authority_source=compatibility_global_scan" in item for item in slow_logs)
 
 
 @pytest.mark.parametrize(

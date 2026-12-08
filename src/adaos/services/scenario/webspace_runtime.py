@@ -3972,6 +3972,7 @@ def _scenario_switch_materialization_identity(
     phases_ms = timing_sink if timing_sink is not None else {}
     target_webspace = str(webspace_id or "").strip()
     target_scenario = str(scenario_id or "").strip()
+    runtime_authority_source = "not_applicable"
     if not target_webspace or not target_scenario:
         return None
     phase_started = time.perf_counter()
@@ -3997,6 +3998,7 @@ def _scenario_switch_materialization_identity(
     is_dev_source = _scenario_loader_space(source_mode) == "dev"
     trial_authority = None
     if is_dev_source:
+        runtime_authority_source = "dev_source"
         selected = None
         application = None
         dependencies_fingerprint = None
@@ -4057,7 +4059,10 @@ def _scenario_switch_materialization_identity(
             state_dir, application, selected, trial_authority=trial_authority,
         ) if addressed else None
         if runtime_authority is None:
+            runtime_authority_source = "compatibility_global_scan"
             runtime_authority = runtime_authority_fingerprint(state_dir)
+        else:
+            runtime_authority_source = "addressed_owner_witnesses"
         phases_ms["runtime_authority"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
         dependencies_fingerprint = _fingerprint_json_like(
@@ -4112,11 +4117,12 @@ def _scenario_switch_materialization_identity(
     if total_ms >= 250.0:
         _log.warning(
             "scenario materialization identity slow webspace=%s scenario=%s source_mode=%s "
-            "dev_source=%s total_ms=%.3f phases_ms=%s",
+            "dev_source=%s runtime_authority_source=%s total_ms=%.3f phases_ms=%s",
             target_webspace,
             target_scenario,
             source_mode,
             is_dev_source,
+            runtime_authority_source,
             total_ms,
             phases_ms,
         )

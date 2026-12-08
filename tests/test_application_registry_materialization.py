@@ -165,6 +165,7 @@ def test_addressed_materialization_fingerprint_changes_only_relevant_runtime_fac
 def test_exact_materialization_carries_application_not_legacy_project_identity(tmp_path, monkeypatch):
     store, nav, ctx, app, value = fixture_state(tmp_path, trial=True, alias=True)
     calls = []
+    slow_logs = []
     def exact(_ctx, room, application_id, release_digest, kind, component_id, **kwargs):
         calls.append((room, application_id, release_digest, kind, component_id))
         return SimpleNamespace(project_id=app.legacy_project_id, candidate_id=value.accepted_candidate_id,
@@ -174,7 +175,13 @@ def test_exact_materialization_carries_application_not_legacy_project_identity(t
     monkeypatch.setattr(runtime_selection, "runtime_authority_fingerprint",
                         lambda *_: pytest.fail("current materialization walked global runtime state"))
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(
+        webspace_runtime._log,
+        "warning",
+        lambda message, *args: slow_logs.append(message % args),
+    )
     monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_elapsed_ms", lambda _started: 300.0)
     monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {})
     monkeypatch.setattr(webspace_runtime.WebspaceScenarioRuntime, "_list_desktop_scenarios", lambda *a, **k: [])
     identity = webspace_runtime._scenario_switch_materialization_identity(
@@ -183,3 +190,4 @@ def test_exact_materialization_carries_application_not_legacy_project_identity(t
     assert calls == [("desktop", app.application_id, value.release_digest, "scenario", "editor")]
     assert identity["application_id"] == app.application_id
     assert identity["application_release_digest"] == value.release_digest
+    assert any("runtime_authority_source=addressed_owner_witnesses" in item for item in slow_logs)
