@@ -436,8 +436,8 @@ def test_response_job_submit_prefers_global_root_by_default(monkeypatch: pytest.
     ]
 
 
-@pytest.mark.parametrize("regional_status", [421, 404])
-def test_viewer_submit_never_downgrades_and_reuses_the_executing_root(monkeypatch, regional_status):
+@pytest.mark.parametrize(("regional_status", "missing_route"), [(421, False), (404, False), (404, True)])
+def test_viewer_submit_never_downgrades_and_reuses_the_executing_root(monkeypatch, regional_status, missing_route):
     from adaos.domain.personalization_access import SubjectRef
     from adaos.sdk.llm import llm_client as llm
     from adaos.services.ai.queue_visibility import viewer_tag
@@ -459,6 +459,9 @@ def test_viewer_submit_never_downgrades_and_reuses_the_executing_root(monkeypatc
         def request(self, method, path, *, headers, **options):
             calls.append((self.base_url, method, path, headers["X-AdaOS-Inference-Viewer"]))
             if self.base_url == regional:
+                if missing_route:
+                    body = "<html><body><pre>Cannot POST /v1/hub/llm/jobs</pre></body></html>"
+                    raise llm.RootHttpError(body, status_code=404, payload=body)
                 code = "llm_viewer_executing_root_required" if regional_status == 421 else "not_found"
                 raise llm.RootHttpError(code, status_code=regional_status, error_code=code)
             return {"job_id": "job:1", "request_id": "turn", "status": "queued"}
@@ -470,6 +473,7 @@ def test_viewer_submit_never_downgrades_and_reuses_the_executing_root(monkeypatc
             with pytest.raises(llm.RootHttpError) as outcome:
                 llm.submit_response_job([], request_id="turn")
             assert outcome.value.status_code == 404
+            assert outcome.value.error_code == ("llm_viewer_route_unavailable" if missing_route else "not_found")
             assert calls == [(regional, "POST", "/v1/hub/llm/jobs", viewer)]
             return
         job = llm.submit_response_job([], request_id="turn")

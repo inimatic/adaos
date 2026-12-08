@@ -76,7 +76,7 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     receipt = {}
     def unavailable(reason):
         message = builder_turn_decision(reason, language)
-        if reason == "dialogue_provider_unavailable" and source == "project" and model:
+        if reason in {"dialogue_provider_unavailable", "dialogue_root_upgrade"} and source == "project" and model:
             channel = "ChatGPT" if transport == "personal" else "API"
             hint = builder_turn_decision("dialogue_project_model", language)
             message += " " + hint.format(channel=channel, model=model)
@@ -112,6 +112,8 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     except RootHttpError as exc:
         _LOG.info("Builder dialogue API request failed turn=%s status=%s selection=%s",
                   hashlib.sha256(request_id.encode()).hexdigest()[:16], exc.status_code, source)
+        if exc.error_code == "llm_viewer_route_unavailable":
+            return unavailable("dialogue_root_upgrade")
         if exc.error_code in {"verified_hub_viewer_required", "llm_viewer_executing_root_required"}:
             return unavailable("dialogue_private_route")
         if exc.error_code == "llm_outcome_unknown":

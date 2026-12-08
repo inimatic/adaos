@@ -83,6 +83,10 @@ def normalize_builder_locale(value: Any) -> str:
 
 _TURN_DECISIONS = {
     "dialogue_cancelled": {"en": "This dialogue request was cancelled.", "ru": "Запрос в этом диалоге отменён."},
+    "dialogue_root_upgrade": {
+        "en": "The Root server needs an update to accept private API requests. Once its operator updates the service, send your question here again.",
+        "ru": "Чтобы обработать личный запрос к API, серверу Root нужно обновление. После обновления сервиса оператором повторите вопрос здесь.",
+    },
     "dialogue_private_route": {
         "en": "The Hub could not start this private request. Ask the Hub owner to check its certificate and its connection to the executing Root, then send your message again.",
         "ru": "Hub не смог запустить личный запрос. Попросите владельца Hub проверить его сертификат и подключение к исполняющему Root, затем повторите сообщение.",

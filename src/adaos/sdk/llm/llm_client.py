@@ -1407,6 +1407,12 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
                 error_label,
                 exc,
             )
+            if (isinstance(exc, RootHttpError) and exc.status_code == 404 and not exc.error_code
+                    and headers.get("X-AdaOS-Inference-Viewer") and isinstance(exc.payload, str)):
+                missing = "Cannot POST /v1/hub/llm/jobs"
+                if exc.payload.strip() == missing or f"<pre>{missing}</pre>" in exc.payload:
+                    raise RootHttpError("Root does not support private inference job submission",
+                                        status_code=404, error_code="llm_viewer_route_unavailable") from exc
             if _should_retry_llm_proxy(exc):
                 if request_id:
                     recovery_started = time.perf_counter()

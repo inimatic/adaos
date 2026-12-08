@@ -468,8 +468,10 @@ def test_author_can_open_each_current_review_in_the_application_from_the_origina
     assert conversation.prepare_reply(result)["disposition"] == "context_changed"
 
 
-def test_provider_failure_preserves_funding_guidance_and_an_authorized_review(monkeypatch):
+@pytest.mark.parametrize("missing_route", [False, True])
+def test_provider_failure_preserves_funding_guidance_and_an_authorized_review(monkeypatch, missing_route):
     from adaos.sdk.builder import applications
+    from adaos.services.root.client import RootHttpError
 
     frame = {"context": {"project_ref": "scenario:pier"}, "generation": 4, "status": {}, "actions": []}
     row = {"review_id": "review.1", "generation": 2, "project_ref": "scenario:pier", "status": "awaiting_input",
@@ -482,12 +484,17 @@ def test_provider_failure_preserves_funding_guidance_and_an_authorized_review(mo
     monkeypatch.setattr(applications, "get_conversation_context", lambda *args: snapshot)
     monkeypatch.setattr(conversation, "_dialog_model", lambda _: ("chosen", {}, "project"))
     def offline(*args, **kwargs):
+        if missing_route:
+            raise RootHttpError("missing route", status_code=404, error_code="llm_viewer_route_unavailable")
         raise TimeoutError("unused details")
     monkeypatch.setattr(conversation, "_root_dialogue", offline)
     with verified_invocation(request_id="msg", idempotency_key="msg", webspace_id="desktop", conversation_actor_id="user:author"):
         result = conversation.respond_in_application("Где проверить результат?", application_id="pier", request_id="msg", locale="ru")
         reply = conversation.prepare_reply(result)
-        assert reply["reason"] == "dialogue_provider_unavailable" and "chosen" in reply["message"]
+        assert reply["reason"] == ("dialogue_root_upgrade" if missing_route else "dialogue_provider_unavailable")
+        assert "chosen" in reply["message"]
+        if missing_route:
+            assert "обновление" in reply["message"] and "оператором" in reply["message"]
         assert "API" in reply["message"] and "проект" in reply["message"].lower()
         assert row["prompt"] in reply["message"] and url in reply["message"]
         assert not reply["effects"] and not reply["proposals"] and "response_envelope" not in reply
