@@ -29,7 +29,7 @@ async def test_async_ws_http_retries_share_cold_admission_without_cancelling_it(
     monkeypatch.setattr(service, "_switch_impl", admit)
     options = dict(wait_for_rebuild=False, request_id="nav:shared-receipt")
     primary = asyncio.create_task(service.switch(None, "isolated-shared", "chat", **options))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=10.0)
     retry = asyncio.create_task(service.switch(None, "isolated-shared", "chat", **options))
     await asyncio.sleep(0)
     assert calls == ["nav:shared-receipt"]
@@ -89,12 +89,12 @@ async def test_slow_home_resolution_cannot_supersede_a_newer_navigation(monkeypa
         return SimpleNamespace(effective_home_scenario="desktop", source_mode="workspace")
 
     switch = Mock()
-    monkeypatch.setattr(webspace_runtime, "describe_webspace_operational_state", describe)
+    monkeypatch.setattr(webspace_runtime, "_describe_webspace_switch_state", describe)
     monkeypatch.setattr(webspace_runtime, "_preflight_validated_scenario",
                         lambda *_args, **_kwargs: ("desktop", "manifest_home", {}))
     monkeypatch.setattr(webspace_runtime, "switch_webspace_scenario", switch)
     home = asyncio.create_task(webspace_runtime.go_home_webspace("isolated-home-fence", request_id="nav:home"))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=10.0)
     assert claim_navigation("isolated-home-fence", "nav:newer")
     finish.set()
     with pytest.raises(RuntimeError, match="navigation_superseded"):
@@ -134,7 +134,7 @@ async def test_synchronous_navigation_keeps_request_identity_and_rejects_slow_ol
         complete_scenario_switch_rebuild=rebuild,
     )
     old = asyncio.create_task(service.switch(operations, "isolated-atomic-admission", "old", request_id="nav:old"))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=10.0)
     result = await service.switch(operations, "isolated-atomic-admission", "new", request_id="nav:new")
     release.set()
     with pytest.raises(RuntimeError, match="navigation_superseded"):

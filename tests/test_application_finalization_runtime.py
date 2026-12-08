@@ -200,7 +200,7 @@ def test_exact_progress_ignores_a_transition_for_another_intent(tmp_path, monkey
     from types import SimpleNamespace
     from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition
     from adaos.services.applications.transition_observation import observed_finalization_task
-    operation = SimpleNamespace(operation_id='exact-operation', application_id='sample', status='applying',
+    operation = SimpleNamespace(operation_id='exact-operation', application_id='sample', status='applying', recovery_reason=None,
         revision=2, created_at='2026-11-16T10:00:00Z', updated_at='2026-11-16T10:00:01Z',
         result={'execution': {'status': 'running', 'effects_started': True}},
         plan={'candidate_id': 'candidate', 'release_digest': 'sha256:reviewed'})
@@ -223,7 +223,7 @@ def test_finalize_shows_channel_confirmation_after_workspace_cutover(tmp_path, m
     from adaos.services.applications.transition_observation import observed_finalization_task
 
     steps = ['protect_and_adopt_data', 'adopt_configuration', 'publish_verify']
-    operation = SimpleNamespace(operation_id='acceptance', application_id='sample', status='reconciling',
+    operation = SimpleNamespace(operation_id='acceptance', application_id='sample', status='reconciling', recovery_reason=None,
         revision=8, created_at='2026-11-30T10:00:00Z', updated_at='2026-12-01T10:00:01Z',
         result={'execution': {'status': 'running', 'effects_started': True, 'started_at': '2026-12-01T10:00:01Z'}},
         plan={'candidate_id': 'candidate', 'release_digest': 'sha256:reviewed'})

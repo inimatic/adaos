@@ -128,7 +128,7 @@ def test_scenario_navigation_preserves_admission_failure_without_workspace_fallb
     def expired(*args):
         raise TrialRuntimeUnavailable("Trial has expired")
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: object())
-    monkeypatch.setattr(runtime_selection, "selected_application", lambda *args: None)
+    monkeypatch.setattr(runtime_selection, "selected_application", lambda *args, **kwargs: None)
     monkeypatch.setattr(runtime_selection, "selected_trial", expired)
     monkeypatch.setattr(webspace_runtime, "_scenario_exists_for_switch", lambda *args, **kwargs:
         pytest.fail("Expired selected Trial cannot use Workspace"))
