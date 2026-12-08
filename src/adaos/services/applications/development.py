@@ -313,7 +313,7 @@ class ApplicationDevelopmentCoordinator:
                         and prior_error.get("code") == "trial_permission_approval_required"
                         and not prior_error.get("review") and not existing.get("queued_for_core")):
                     existing.update(status="planned", stage="queued", queued_for_core=True, effects_started=False,
-                                    revision=existing["revision"] + 1, updated_at=utc_now(), recovery_reason=None)
+                                    revision=existing["revision"] + 1, updated_at=utc_now(), recovery_reason=None, result={})
                     self._persist(path, existing)
                 if existing.get("queued_for_core") or existing["status"] in {"succeeded", "failed"}:
                     return existing

@@ -77,6 +77,7 @@ def test_retry_of_legacy_source_permission_failure_queues_its_original_intent_on
     assert original["status"] == "failed"
     queued = applications.create_trial("mail", **args)
     assert queued["status"] == "planned" and queued["operation_id"] == original["operation_id"]
+    assert queued["result"] == {}
     assert applications.create_trial("mail", **args)["revision"] == queued["revision"]
     assert not calls
 
