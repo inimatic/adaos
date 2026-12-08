@@ -2589,11 +2589,14 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
         application = _application(application_id, expected_revision)
         if action == 'create_trial' and intent.get('source_checkpoint') is not None:
             from .source_trials import prepare_source_trial
+            decision = intent.get('permission_decision')
+            if operation.get('source_trial_permission') and operation.get('source_trial_review'):
+                decision = {**operation['source_trial_permission'], **operation['source_trial_review']}
             return prepare_source_trial(application, source_checkpoint=intent['source_checkpoint'],
                 verification_evidence=intent.get('verification_evidence'),
                 source_webspace_id=str(intent.get('source_webspace_id') or 'desktop'),
                 actor_ref=actor_ref, idempotency_key=idempotency_key,
-                permission_decision=intent.get('permission_decision'))
+                permission_decision=decision)
         from . import lifecycle
         scenario_id = _primary_scenario(application)
         if action == "create_trial":

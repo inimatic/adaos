@@ -47,6 +47,14 @@ def test_denied_trial_permissions_cannot_publish_and_approved_retry_reuses_versi
     with pytest.raises(TrialPermissionReviewRequired) as rejected:
         service.prepare_project_candidate(**arguments, permission_decision=decision)
     assert 'workspace.read' in rejected.value.requirements
+    review = rejected.value.review
+    assert review['component_id'] == 'recipes' and review['release_digest'] and review['package_digest']
+    if decision is None:
+        scope = {'approved': True, 'reviewed_release_digest': review['release_digest'],
+                 'package_digest': review['package_digest'], 'reviewed_permissions': sorted(rejected.value.requirements)}
+        for field in ('reviewed_release_digest', 'package_digest', 'reviewed_permissions'):
+            with pytest.raises(TrialPermissionReviewRequired):
+                service.prepare_project_candidate(**arguments, permission_decision={**scope, field: 'other'})
     assert remote.archives == {}
     assert remote.channel_writes == 0
     assert remote.releases.release_digests_by_version('demo') == {}

@@ -9243,6 +9243,14 @@ class DevelopmentTicketService:
         from adaos.services.trial_permission_actions import active_request, matches_action, require_response_authority
 
         for ticket in self.list_tickets(status="accepted,waiting_for_user", source="builder_publication_gate"):
+            metadata = _mapping(ticket.get("metadata"))
+            if metadata.get("source_trial_operation_id") and metadata.get("publication_permission_decision"):
+                from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+                try:
+                    ApplicationDevelopmentCoordinator(self.state_dir or current_authority_state_dir()).apply_source_trial_permission(ticket["ticket_id"])
+                except (KeyError, OSError, RuntimeError, ValueError):
+                    _log.warning("Source Trial decision recovery failed ticket=%s", ticket["ticket_id"], exc_info=True)
+                continue
             if self.publication_permission_request(ticket) is None:
                 continue
             ticket_id = ticket["ticket_id"]
@@ -9378,7 +9386,11 @@ class DevelopmentTicketService:
             except Exception:
                 _log.warning("Could not wake Trial permission message delivery ticket=%s", ticket_id, exc_info=True)
         recovery = None
-        if approved and resume:
+        if resume and metadata.get("source_trial_operation_id"):
+            from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+            operation = ApplicationDevelopmentCoordinator(self.state_dir or current_authority_state_dir()).apply_source_trial_permission(ticket_id)
+            recovery = {"ok": True, "operation_id": operation["operation_id"], "status": operation["status"]}
+        elif approved and resume:
             from adaos.services.builder.automation import BuilderAutomationService
 
             recovery = BuilderAutomationService.from_context(

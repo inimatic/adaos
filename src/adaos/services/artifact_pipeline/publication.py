@@ -189,8 +189,9 @@ class TrialPermissionReviewRequired(PublicationError):
 
     code = "trial_permission_approval_required"
 
-    def __init__(self, introduced):
+    def __init__(self, introduced, *, review=None):
         self.requirements = tuple(introduced)
+        self.review = review
         super().__init__("Trial introduces permissions and requires an explicit approved permission decision")
 
 
@@ -2604,6 +2605,13 @@ class ArtifactPublicationService:
         # visible. Authorization failure must not consume a remote version.
         release_digest = plan.release.release_digest or plan.release.computed_digest()
         candidate_id = f"{project_id}-{plan.release.version.replace('.', '-')}-{release_digest[-12:]}"
+        composition = plan.release.composition_lock
+        primary_ref = next(
+            (member.ref for member in (composition.members if composition is not None else ()) if member.role == "primary"),
+            plan.release.components[0].key,
+        )
+        primary_package = next((package for package in plan.release.components if package.key == primary_ref),
+                               plan.release.components[0])
         trial_workspace = self._trial_workspace(candidate_id, release=plan.release)
         trial_manager = WorkspaceActivationManager(
             workspace_root=trial_workspace,
@@ -2618,10 +2626,19 @@ class ArtifactPublicationService:
             decision = permission_decision(dict(permission_plan)) if callable(permission_decision) else permission_decision
             if isinstance(decision, Mapping):
                 approved = decision.get("approved") is True or decision.get("allowed") is True
+                if "reviewed_release_digest" in decision:
+                    approved = (approved and decision["reviewed_release_digest"] == release_digest
+                                and decision.get("package_digest") == primary_package.digest
+                                and decision.get("reviewed_permissions") == sorted(permission_plan["introduced"]))
             else:
                 approved = decision is True
             if not approved:
-                raise TrialPermissionReviewRequired(permission_plan["introduced"])
+                raise TrialPermissionReviewRequired(permission_plan["introduced"], review={
+                    "project_id": project_id, "version": plan.release.version, "candidate_id": candidate_id,
+                    "release_digest": release_digest, "component_type": primary_package.kind,
+                    "component_id": primary_package.artifact_id, "package_digest": primary_package.digest,
+                    "package_version": primary_package.version,
+                })
             permission_decision = decision
 
         archives: dict[str, bytes] = {}
@@ -2633,23 +2650,6 @@ class ArtifactPublicationService:
                 self.package_store.put(archive, expected_digest=package.digest)
             archives[package.digest] = archive
         self.remote.put_release(plan, archives)
-        composition = plan.release.composition_lock
-        primary_ref = next(
-            (
-                member.ref
-                for member in (composition.members if composition is not None else ())
-                if member.role == "primary"
-            ),
-            plan.release.components[0].key,
-        )
-        primary_package = next(
-            (package for package in plan.release.components if package.key == primary_ref),
-            plan.release.components[0],
-        )
-        release_digest = plan.release.release_digest or plan.release.computed_digest()
-        candidate_id = (
-            f"{project_id}-{plan.release.version.replace('.', '-')}-{release_digest[-12:]}"
-        )
         try:
             existing_candidate = self.candidate_store.load(candidate_id)
         except FileNotFoundError:

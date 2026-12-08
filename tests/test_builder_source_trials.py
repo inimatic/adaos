@@ -66,6 +66,76 @@ def test_source_only_qualification_reuses_the_existing_access_report(source_tria
     assert calls[1][1]['evidence'] is None
 
 
+def test_retry_of_legacy_source_permission_failure_queues_its_original_intent_once(source_trial, monkeypatch):
+    from adaos.services.artifact_pipeline.publication import TrialPermissionReviewRequired
+    coordinator, args, calls = source_trial
+    args["permission_decision"] = None
+    def old_gate(**kwargs):
+        raise TrialPermissionReviewRequired(["workspace.read"])
+    monkeypatch.setattr(artifacts, "prepare_project_candidate", old_gate)
+    original = applications.create_trial("mail", **args)
+    assert original["status"] == "failed"
+    queued = applications.create_trial("mail", **args)
+    assert queued["status"] == "planned" and queued["operation_id"] == original["operation_id"]
+    assert applications.create_trial("mail", **args)["revision"] == queued["revision"]
+    assert not calls
+
+
+@pytest.mark.parametrize("choice", ["approve", "refuse"])
+def test_frozen_trial_resumes_its_own_durable_operation_after_owner_decides(source_trial, monkeypatch, choice):
+    from adaos.services import pending_actions
+    from adaos.services.artifact_pipeline.publication import TrialPermissionReviewRequired
+    from adaos.services.development_tickets import DevelopmentTicketService
+    from adaos.services.notifications import message_updates
+
+    coordinator, args, calls = source_trial
+    args["permission_decision"] = None
+    review = {"project_id": "mail", "version": "1.1.1", "candidate_id": "mail-1-1-1-tested",
+              "release_digest": "sha256:" + "d" * 64, "package_digest": "sha256:" + "e" * 64,
+              "component_type": "scenario", "component_id": "mail_ui", "package_version": "1.0.4"}
+    prepare = artifacts.prepare_project_candidate
+    def gate(**kwargs):
+        if not kwargs["permission_decision"]:
+            raise TrialPermissionReviewRequired(["workspace.read"], review=review)
+        assert kwargs["permission_decision"]["reviewed_release_digest"] == review["release_digest"]
+        assert kwargs["permission_decision"]["reviewed_permissions"] == ["workspace.read"]
+        assert kwargs["permission_decision"]["package_digest"] == review["package_digest"]
+        return prepare(**kwargs)
+
+    monkeypatch.setattr(artifacts, "prepare_project_candidate", gate)
+    monkeypatch.setattr(DevelopmentTicketService, "_announce_trial_permission_request", staticmethod(lambda *a: None))
+    monkeypatch.setattr(message_updates, "permission_response_committed", lambda *a, **k: None)
+    monkeypatch.setattr(pending_actions, "publish_pending_action", lambda **k: {
+        "id": "pa.test-source", "kind": k["kind"], "status": "pending", "webspace_id": k["webspace_id"]})
+    blocked = applications.create_trial("mail", **args)
+    tickets = DevelopmentTicketService(state_dir=coordinator.state_dir)
+    ticket_id = blocked["result"]["development_ticket_id"]
+    operation_id = blocked["operation_id"]
+    ticket = tickets.get_ticket(ticket_id)
+    assert ticket["pending_action_refs"][0]["id"] == "pa.test-source"
+    assert blocked["result"]["recovery"]["action"] == "review_trial_permissions"
+    # A restart can intervene between the PA commit and the Core queue commit.
+    tickets.handle_publication_permission_response(ticket_id=ticket_id, response_action_id=choice,
+        object_type="scenario", object_id="mail_ui", task_id=operation_id, package_digest=review["package_digest"],
+        pending_action_id="pa.test-source", responder={"actor": args["actor_ref"]}, resume=False)
+    tickets.restore_publication_permission_projections()
+    tickets.restore_publication_permission_projections()
+    result = coordinator.get(operation_id)
+    if choice == "refuse":
+        assert result["stage"] == "permission_denied"
+        assert not coordinator.queued_publications()
+        assert not calls
+        return
+    assert result["status"] == "planned"
+    assert [op["operation_id"] for op in coordinator.queued_publications()] == [operation_id]
+    restored = coordinator.recover(operation_id, actor_ref=args["actor_ref"], subnet_ref=args["subnet_ref"],
+        capability="applications.recover", callback=applications._replay_development_operation, queued_only=True)
+    assert restored["status"] == "succeeded"
+    assert [kind for kind, _ in calls] == ["prepare", "verify", "place"]
+    assert calls[0][1]["change_id"] == args["source_checkpoint"]["change_id"]
+    assert coordinator.apply_source_trial_permission(ticket_id)["status"] == "succeeded"
+
+
 def test_later_access_evidence_does_not_rebind_frozen_source_qualification(source_trial):
     _, args, calls = source_trial
     frozen = dict(args['verification_evidence'])
