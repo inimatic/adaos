@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -102,6 +103,7 @@ async def test_idle_desktop_revocation_watcher_constructs_policy_off_loop(monkey
             assert threading.get_ident() != owner
             entered.set()
             assert release.wait(2)
+            self.access = SimpleNamespace(read_batch=nullcontext)
 
         def require(self, actor, space, *, administer=False):
             assert threading.get_ident() != owner
