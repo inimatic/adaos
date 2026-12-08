@@ -17,6 +17,11 @@ from string import Formatter
 from typing import Any, Callable
 from urllib.parse import quote
 
+if __name__ == "__main__":
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
+    publish_runtime_boot_phase("entrypoint")
+
 import requests
 import uvicorn
 
@@ -26,7 +31,6 @@ from adaos.apps.cli.commands.api import (
     _cleanup_pidfile,
     _pidfile_path,
     _resolve_bind,
-    _stop_previous_server,
     _uvicorn_loop_mode,
     _write_pidfile,
 )
@@ -58,6 +62,7 @@ from adaos.services.runtime_memory_profile import (
     register_active_runtime_memory_profile,
 )
 from adaos.services.runtime_identity import runtime_transition_role
+from adaos.services.runtime_topology import runtime_graceful_shutdown_timeout_sec
 from adaos.services.runtime_paths import current_base_dir, current_logs_dir
 from adaos.services.root.client import RootHttpClient
 from adaos.services.root.core_update_sync import build_core_update_report
@@ -1239,6 +1244,9 @@ def _launch_active_slot_if_needed(args: argparse.Namespace, *, host: str, port: 
 
 def main() -> None:
     args = _parse_args()
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
+    publish_runtime_boot_phase("context")
     token = _resolved_token(args.token)
     authoritative_runtime = runtime_transition_role() != "candidate"
     phase = "init"
@@ -1396,16 +1404,9 @@ def main() -> None:
         os.environ["ADAOS_AUTOSTART_MODE"] = "1"
         os.environ["ADAOS_RUNTIME_LAUNCH_MODE"] = "autostart_runner"
         os.environ.setdefault("ADAOS_RUNTIME_PROCESS_STARTED_AT", str(time.time()))
-        if _supervisor_owns_runtime_lifecycle():
-            phase = "supervisor_owned_bind"
-            _LOG.info(
-                "supervisor owns runtime listener handoff; skipping self-directed takeover host=%s port=%s",
-                host,
-                port,
-            )
-        else:
-            phase = "stop_previous_server"
-            _stop_previous_server(host, port)
+        # A slot child never takes over another listener. In the managed
+        # profile the Supervisor owns both retirement and endpoint assignment.
+        phase = "supervisor_owned_bind"
         phase = "write_pidfile"
         pidfile = _pidfile_path(host, port)
         _write_pidfile(pidfile, host=host, port=port, advertised_base=advertised_base, owner="autostart")
@@ -1454,6 +1455,7 @@ def main() -> None:
 
         phase = "uvicorn.run"
         try:
+            publish_runtime_boot_phase("api_start")
             uvicorn.run(
                 server_app,
                 host=host,
@@ -1463,6 +1465,8 @@ def main() -> None:
                 workers=1,
                 access_log=False,
                 log_config=None,
+                ws_per_message_deflate=False,
+                timeout_graceful_shutdown=runtime_graceful_shutdown_timeout_sec(),
             )
         finally:
             restore_profile_signal_handlers()
@@ -1480,4 +1484,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    from adaos.services.process_resource_policy import ensure_protected_process_priority
+
+    ensure_protected_process_priority("core")
     main()

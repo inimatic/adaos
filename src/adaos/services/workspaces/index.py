@@ -981,6 +981,39 @@ def get_workspace_kind(workspace_id: str) -> str | None:
     return _infer_kind(workspace_id, row[0], row[1]) if row is not None else None
 
 
+def existing_workspace_ids(workspace_ids: Iterable[str]) -> set[str]:
+    """Cheap read-only existence observation, never materialize a desktop.
+
+    Admission does not need UI overlays, schema maintenance or manifest
+    normalization. Keep it independent of the workspace writer gate.
+    Return the requested identifiers whose normalized catalog IDs exist.
+    """
+    targets = {str(value): _normalize_workspace_id(value) for value in workspace_ids}
+    if not targets:
+        return set()
+    ids = tuple(dict.fromkeys(targets.values()))
+    found: set[str] = set()
+    with get_ctx().sql.connect(read_only=True) as con:
+        try:
+            for offset in range(0, len(ids), 128):
+                chunk = ids[offset:offset + 128]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"SELECT workspace_id FROM y_workspaces WHERE workspace_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                found.update(row[0] for row in rows)
+        except sqlite3.OperationalError as exc:
+            if "no such table: y_workspaces" not in str(exc).lower():
+                raise
+            return set()
+    return {original for original, normalized in targets.items() if normalized in found}
+
+
+def workspace_exists(workspace_id: str) -> bool:
+    return bool(existing_workspace_ids((workspace_id,)))
+
+
 def get_workspace(workspace_id: str) -> Optional[WebspaceManifest]:
     workspace_id = _normalize_workspace_id(workspace_id)
     sql = get_ctx().sql

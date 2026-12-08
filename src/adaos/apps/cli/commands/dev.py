@@ -118,24 +118,19 @@ def serve(
     ctx: typer.Context,
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8777, "--port"),
-    reload: bool = typer.Option(False, "--reload", help="Enable uvicorn autoreload"),
-    token: str | None = typer.Option(None, "--token", help="Override X-AdaOS-Token / ADAOS_TOKEN"),
+    token: str | None = typer.Option(None, "--token", help="Override local control token"),
+    foreground: bool = typer.Option(False, "--foreground", help="Attach the common Supervisor to this console"),
 ) -> None:
-    """Serve a local development AdaOS runtime.
+    """Start the checkout under the common node Supervisor; restart Core with api restart."""
+    from adaos.apps.cli.commands.api import serve_supervised_node
 
-    This is the developer-facing foreground entrypoint. Production and A/B slot
-    lifecycle stay under ``adaos autostart``.
-    """
-    from adaos.apps.cli.commands.api import run_api_runtime
-
-    run_api_runtime(
+    serve_supervised_node(
         ctx,
         host=host,
         port=port,
-        reload=reload,
         token=token,
-        launch_mode="dev_serve",
-        pidfile_owner="dev",
+        foreground=foreground,
+        checkout=True,
     )
 
 

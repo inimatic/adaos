@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -72,6 +73,7 @@ async def test_browser_control_overload_is_retriable_not_access_denied_or_allowe
         raise runtime_executor.BrowserControlBusy("browser_control_busy")
 
     monkeypatch.setattr(gateway_ws, "run_runtime_browser_control", busy)
+    monkeypatch.setattr(gateway_ws, "run_runtime_attachment_control", busy)
     with pytest.raises(HTTPException) as error:
         await gateway_ws.browser_session_authorize(
             request=None, dev="browser", ws="desktop",
@@ -101,6 +103,7 @@ async def test_idle_desktop_revocation_watcher_constructs_policy_off_loop(monkey
             assert threading.get_ident() != owner
             entered.set()
             assert release.wait(2)
+            self.access = SimpleNamespace(read_batch=nullcontext)
 
         def require(self, actor, space, *, administer=False):
             assert threading.get_ident() != owner

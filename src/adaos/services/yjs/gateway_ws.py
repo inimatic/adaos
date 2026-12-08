@@ -76,7 +76,9 @@ from adaos.services.webio_snapshot_demand import request_snapshot_event, snapsho
 from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
-from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+from adaos.services.runtime_executor import (
+    BrowserControlBusy, run_runtime_browser_control, run_runtime_attachment_control,
+)
 
 router = APIRouter()
 _log = logging.getLogger("adaos.events_ws")
@@ -2185,6 +2187,18 @@ class DiagnosticYRoom(YRoom):
                             update, sync_mode = encode_server_sync_update(
                                 self.ydoc, inbound_payload or b"\x00", replay_budget=replay_budget,
                             )
+                            replay_evidence = None
+                            if sync_mode.endswith("_full"):
+                                from adaos.services.runtime_identity import runtime_instance_id
+
+                                replay_evidence = {
+                                    "webspace_id": self._diag_room_id(),
+                                    "mode": sync_mode,
+                                    "yws_attempt_id": _CURRENT_YWS_ATTEMPT_ID.get(),
+                                    "runtime_instance_id": runtime_instance_id(),
+                                    **replay_budget.evidence(),
+                                }
+                                _ylog.warning("yws document-state mismatch evidence=%s", replay_evidence)
                             if update is None:
                                 _ylog.warning("yws projection replay circuit open webspace=%s mode=%s", self._diag_room_id(), sync_mode)
                                 from adaos.services.incident_registry import record_incident
@@ -2194,7 +2208,7 @@ class DiagnosticYRoom(YRoom):
                                     domain="core.yjs", component="sync_protocol", source="gateway_ws",
                                     summary="Yjs closed a connection with a repeated document-state mismatch.",
                                     fingerprint_parts=("yjs_document_state", self._diag_room_id(), sync_mode),
-                                    evidence={"webspace_id": self._diag_room_id(), "mode": sync_mode},
+                                    evidence=replay_evidence or {"webspace_id": self._diag_room_id(), "mode": sync_mode},
                                     tags=("sync", "document_recovery"),
                                 )
                                 close = getattr(websocket, "aclose", None) or getattr(websocket, "close", None)
@@ -9848,11 +9862,12 @@ async def _require_gateway_desktop_access(
         else:
             service.require(principal, webspace_id)
 
-    await run_runtime_browser_control(check)
+    lane = run_runtime_attachment_control if attachment else run_runtime_browser_control
+    await lane(check)
 
 
 async def _workspace_bootstrap_snapshot(webspace_id: str) -> dict[str, Any]:
-    return await run_runtime_browser_control(_workspace_bootstrap_snapshot_sync, webspace_id)
+    return await run_runtime_attachment_control(_workspace_bootstrap_snapshot_sync, webspace_id)
 
 
 async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = False) -> None:
@@ -10305,7 +10320,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     from adaos.services.desktop_access import watch_desktop_access
     from adaos.services.policy.caller import CallerAccessDenied
     try:
-        desktop_principal = await run_runtime_browser_control(connection_principal, websocket)
+        desktop_principal = await run_runtime_attachment_control(connection_principal, websocket)
         await _require_gateway_desktop_access(desktop_principal, webspace_id, attachment=True)
     except BrowserControlBusy:
         await _close_browser_control_busy(websocket)
@@ -10346,7 +10361,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     browser_metadata = _browser_session_metadata(params)
 
     try:
-        development_denied = await run_runtime_browser_control(
+        development_denied = await run_runtime_attachment_control(
             _development_webspace_access_denied,
             webspace_id,
             routed=str(params.get("adaos_routed") or "").strip() == "1",
@@ -10384,7 +10399,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         reason = _browser_env_rejected_reason(dev_id, browser_metadata)
         allowed = reason is None
         if allowed:
-            allowed, reason = await run_runtime_browser_control(authorize_link, "browser", dev_id)
+            allowed, reason = await run_runtime_attachment_control(authorize_link, "browser", dev_id)
         if not allowed:
             reason_token = str(reason or "denied").strip().lower() or "denied"
             try:
@@ -10780,7 +10795,7 @@ async def browser_session_authorize(
     if request is not None:
         from adaos.apps.api.desktop_access import connection_principal
         try:
-            principal = await run_runtime_browser_control(connection_principal, request)
+            principal = await run_runtime_attachment_control(connection_principal, request)
             await _require_gateway_desktop_access(principal, webspace_id, attachment=True)
         except BrowserControlBusy as exc:
             raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
@@ -10819,7 +10834,7 @@ async def browser_session_authorize(
             metadata_params[key] = value
     metadata = _browser_session_metadata(metadata_params)
     try:
-        development_denied = await run_runtime_browser_control(
+        development_denied = await run_runtime_attachment_control(
             _development_webspace_access_denied,
             webspace_id,
             routed=str(x_adaos_route_authenticated or "").strip() == "1",
@@ -10841,7 +10856,7 @@ async def browser_session_authorize(
         reason = _browser_env_rejected_reason(dev_id, metadata)
         allowed = reason is None
         if allowed:
-            allowed, reason = await run_runtime_browser_control(authorize_link, "browser", dev_id)
+            allowed, reason = await run_runtime_attachment_control(authorize_link, "browser", dev_id)
         if not allowed:
             try:
                 await asyncio.to_thread(
@@ -12117,7 +12132,7 @@ async def events_ws(websocket: WebSocket):
     if not await _accept_websocket(websocket, channel="events"):
         return
     try:
-        verified_owner = await run_runtime_browser_control(_events_verified_owner, websocket)
+        verified_owner = await run_runtime_attachment_control(_events_verified_owner, websocket)
     except BrowserControlBusy:
         await _close_browser_control_busy(websocket, accepted=True)
         return

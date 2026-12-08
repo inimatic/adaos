@@ -272,4 +272,7 @@ def main(command: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    from adaos.services.process_resource_policy import ensure_protected_process_priority
+
+    ensure_protected_process_priority("sidecar_companion")
     raise SystemExit(main(sys.argv[1:]))

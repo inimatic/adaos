@@ -440,6 +440,41 @@ def test_incident_registry_persists_and_loads_snapshot(tmp_path) -> None:
     assert snapshot["items"][0]["domain"] == "member:member-1"
 
 
+def test_incident_registry_preserves_typed_nested_process_evidence(tmp_path):
+    import json
+
+    target = tmp_path / "incidents.json"
+    incidents.record_incident(
+        incident_class="runtime_event_loop_stall", signal="fixture",
+        evidence={"process_activity_history": {"samples": [
+            {"ts": 10.0, "top_activity": [{"pid": 42, "priority": 32, "io_priority": 2,
+                                            "token": "private-fixture-value"}]},
+        ]}},
+    )
+    incidents.persist_incident_registry(path=target)
+    written = json.loads(target.read_text(encoding="utf-8"))
+    row = written["snapshot"]["items"][0]["latest_evidence"]["process_activity_history"]["samples"][0]["top_activity"][0]
+    assert row["pid"] == 42 and row["priority"] == 32 and row["io_priority"] == 2
+    assert row["token"] == "<redacted>"
+    assert "private-fixture-value" not in target.read_text(encoding="utf-8")
+    incidents.reset_incident_registry()
+    incidents.load_incident_registry(path=target, replace=True)
+    row = incidents.incident_registry_snapshot()["items"][0]["latest_evidence"]["process_activity_history"]["samples"][0]["top_activity"][0]
+    assert row["pid"] == 42
+
+
+def test_default_incident_path_belongs_to_node_authority_not_checkout(monkeypatch, tmp_path):
+    from adaos.services.runtime_paths import current_authority_state_dir
+
+    for key in ("ADAOS_INCIDENT_REGISTRY_PATH", "ADAOS_STATE_DIR", "ADAOS_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    expected = current_authority_state_dir() / "incident_registry.json"
+    checkout = tmp_path / "another-checkout"
+    checkout.mkdir()
+    monkeypatch.chdir(checkout)
+    assert incidents.default_incident_registry_path() == expected
+
+
 def test_passive_runtime_cannot_replace_the_active_incident_snapshot(monkeypatch, tmp_path) -> None:
     target = tmp_path / "incidents.json"
     monkeypatch.setenv("ADAOS_INCIDENT_REGISTRY_PATH", str(target))

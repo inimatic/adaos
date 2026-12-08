@@ -243,11 +243,12 @@ def slot_source_package_digest(manifest: dict) -> str | None:
 
 def runtime_source_identity() -> dict:
     """Describe this boot's source; saved slot history cannot redefine it."""
-    bound = _active_slot_manifest() or {}
+    checkout = os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") == "checkout"
+    bound = {} if checkout else (_active_slot_manifest() or {})
     managed = bool(bound and bound.get("git_commit") == BUILD_INFO.git_commit)
     return {"branch": BUILD_INFO.source_branch or None, "commit": BUILD_INFO.git_commit or None,
             "version": BUILD_INFO.version, "source_dirty": BUILD_INFO.source_dirty,
             "package_digest": slot_source_package_digest(bound) if managed else None,
             "slot": (os.getenv("ADAOS_ACTIVE_CORE_SLOT") or None) if managed else None,
-            "mode": "managed_slot" if managed else "checkout" if BUILD_INFO.source_branch else "package"}
+            "mode": "managed_slot" if managed else "checkout" if checkout or BUILD_INFO.source_branch else "package"}
 

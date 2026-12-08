@@ -77,3 +77,63 @@ def test_recovery_policy_owns_unhealthy_window_and_evidence() -> None:
     assert policy.last_evidence == {"pid": 42}
     policy.clear_unhealthy_window()
     assert policy.unhealthy_kind is None
+
+
+def test_verified_boot_has_one_absolute_deadline_even_when_health_probes_miss() -> None:
+    facts = _facts(
+        listener_running=True, now=145.0, last_start_at=100.0,
+        boot_readiness_state="starting", boot_ready_grace_sec=180.0,
+    )
+    first = RuntimeRecoveryPolicy.evaluate(facts)
+    assert first.unhealthy_kind == "booting"
+    assert first.decision is None
+    missing = replace(
+        facts, boot_readiness_state=None, unhealthy_kind=first.unhealthy_kind,
+        unhealthy_since=first.unhealthy_since, now=279.0,
+    )
+    assert RuntimeRecoveryPolicy.evaluate(missing).decision is None
+    expired = RuntimeRecoveryPolicy.evaluate(replace(missing, now=280.0))
+    assert expired.decision is not None
+    assert expired.decision["reason"] == "supervisor.runtime.startup_timeout"
+    assert expired.decision["timeout_sec"] == 180.0
+
+
+def test_boot_grace_does_not_change_steady_failure_or_source_fencing() -> None:
+    boot = _facts(
+        listener_running=True, now=200.0, last_start_at=100.0,
+        boot_readiness_state="starting", boot_ready_grace_sec=180.0,
+        unhealthy_kind="booting", unhealthy_since=130.0,
+    )
+    ready = RuntimeRecoveryPolicy.evaluate(replace(boot, runtime_api_ready=True, boot_readiness_state="ready"))
+    assert ready.unhealthy_kind is None
+    assert ready.decision is None
+    stalled = replace(
+        boot, boot_readiness_state=None, unhealthy_kind="api_unready",
+        unhealthy_since=201.0, now=261.0,
+    )
+    decision = RuntimeRecoveryPolicy.evaluate(stalled).decision
+    assert decision is not None
+    assert decision["reason"] == "supervisor.runtime.api_unready"
+    assert decision["timeout_sec"] == 60.0
+    failed = RuntimeRecoveryPolicy.evaluate(replace(boot, boot_readiness_state="failed"))
+    assert failed.unhealthy_kind == "api_unready"
+    mismatch = RuntimeRecoveryPolicy.evaluate(replace(boot, managed_matches_active_slot=False))
+    assert mismatch.decision["reason"] == "supervisor.runtime.slot_mismatch"
+
+
+def test_new_managed_process_has_boot_deadline_before_http_listener() -> None:
+    # RCA: the old 90s listener deadline cancelled a real boot at 90.1s.
+    boot = _facts(
+        listener_running=False, initial_boot_pending=True, last_start_at=100.0,
+        now=190.109, listener_startup_grace_sec=90.0,
+        boot_ready_grace_sec=180.0, boot_progress_phase="entrypoint",
+        unhealthy_kind="booting", unhealthy_since=101.0,
+    )
+    observation = RuntimeRecoveryPolicy.evaluate(boot)
+    assert observation.unhealthy_kind == "booting" and observation.decision is None
+    assert RuntimeRecoveryPolicy.evaluate(replace(boot, now=279.9, boot_progress_phase="api_start")).decision is None
+    expired = RuntimeRecoveryPolicy.evaluate(replace(boot, now=280.0, boot_progress_phase="boot_sequence"))
+    assert expired.decision["reason"] == "supervisor.runtime.startup_timeout"
+    assert expired.decision["boot_phase"] == "boot_sequence"
+    terminal = RuntimeRecoveryPolicy.evaluate(replace(boot, boot_progress_phase="failed"))
+    assert terminal.unhealthy_kind == "listener_lost"

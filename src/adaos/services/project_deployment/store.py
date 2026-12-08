@@ -329,6 +329,16 @@ class ProjectDeploymentStore:
             )
         return activation
 
+    def activation_inventory_revision(self) -> tuple[int, int] | None:
+        """Cheap generation observation: activation writes replace files atomically."""
+        try:
+            info = (self.root / "activations").stat()
+            return int(info.st_mtime_ns), int(info.st_ctime_ns)
+        except FileNotFoundError:
+            return (0, 0)
+        except OSError:
+            return None
+
     def list_activations(
         self,
         *,

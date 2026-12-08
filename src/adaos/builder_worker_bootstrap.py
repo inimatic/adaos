@@ -10,12 +10,27 @@ import runpy
 import sys
 
 
+def _apply_io_priority() -> str:
+    """Lower this worker's I/O scheduling priority before heavy imports."""
+    if os.name != "nt" or os.getenv("ADAOS_BUILDER_WORKER_LOW_IO") != "1":
+        return "inherited"
+    try:
+        import psutil
+        process = psutil.Process()
+        process.ionice(psutil.IOPRIO_LOW)
+        return "low" if process.ionice() == psutil.IOPRIO_LOW else "unconfirmed"
+    except Exception:
+        # The receipt distinguishes an actual OS observation from a request.
+        return "unavailable"
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser()
     parser.add_argument('--session-id', required=True)
     parser.add_argument('--recover-validated-result', action='store_true')
     args = parser.parse_args(arguments)
+    io_priority = _apply_io_priority()
     base = os.environ.get('ADAOS_BASE_DIR')
     if base:
         from adaos.services.builder.worker_identity import worker_core_identity, worker_runtime_identity
@@ -30,6 +45,7 @@ def main(argv=None):
             'schema': 'adaos.builder.automation_worker_ready.v1',
             'session_id': args.session_id, 'status': 'booting', 'pid': os.getpid(),
             'core_identity': identity, 'runtime_identity': worker_runtime_identity(),
+            'io_priority': io_priority,
             'recorded_at': datetime.now(timezone.utc).isoformat(),
         }) + '\n', encoding='utf-8')
     previous = sys.argv

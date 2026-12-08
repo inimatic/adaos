@@ -18,10 +18,12 @@ import psutil
 import requests
 
 from adaos.build_info import BUILD_INFO
+from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource, CHECKOUT_SOURCE_MODE, MANAGED_SLOT_SOURCE_MODE, SOURCE_MODE_ENV
 from adaos.adapters.fs.path_provider import PathProvider
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.core_slots import active_slot, activate_slot, read_slot_manifest, slot_dir
 from adaos.services.env_policy import truthy
+from adaos.services.process_resource_policy import WINDOWS_TASK_PRIORITY, LINUX_SERVICE_PRIORITY
 from adaos.services.runtime_paths import current_control_python, current_control_repo_root, current_state_dir, is_core_slot_path
 from adaos.services.runtime_topology import (
     DEFAULT_LOOPBACK_HOST,
@@ -70,6 +72,10 @@ _AUTOSTART_PASSTHROUGH_ENV_KEYS = (
     "ADAOS_CORE_UPDATE_ARCHIVE_TOKEN",
     "ADAOS_CORE_UPDATE_REPO_URL",
     "ADAOS_REALTIME_ENABLE",
+    "ADAOS_REALTIME_IMPLEMENTATION",
+    "ADAOS_REALTIME_GO_BINARY",
+    "ADAOS_REALTIME_RTC_OWNER",
+    "ADAOS_REALTIME_ROOT_ROUTE_V1",
     "HUB_REALTIME_ENABLE",
     "ADAOS_REALTIME_ROUTE_PROXY_ENABLE",
     "ADAOS_REALTIME_ALLOW_API_FALLBACK",
@@ -178,13 +184,14 @@ def default_spec(
     host: str = DEFAULT_LOOPBACK_HOST,
     port: int = DEFAULT_RUNTIME_PORT,
     token: str | None = None,
+    checkout: CheckoutRuntimeSource | None = None,
 ) -> AutostartSpec:
     service_settings = _service_settings(ctx)
     base_dir = service_settings.base_dir
     profile = getattr(service_settings, "profile", getattr(ctx.settings, "profile", "default"))
     shared_dotenv = _shared_dotenv_path(ctx)
-    repo_root = _repo_root(ctx, shared_dotenv=shared_dotenv)
-    control_python = current_control_python(repo_root)
+    repo_root = checkout.repo_root if checkout else _repo_root(ctx, shared_dotenv=shared_dotenv)
+    control_python = checkout.python if checkout else current_control_python(repo_root)
     argv = (
         str(control_python),
         "-m",
@@ -198,6 +205,7 @@ def default_spec(
         "ADAOS_BASE_DIR": str(base_dir),
         "ADAOS_PROFILE": str(profile),
         "ADAOS_AUTOSTART_MANAGED": "1",
+        SOURCE_MODE_ENV: CHECKOUT_SOURCE_MODE if checkout else MANAGED_SLOT_SOURCE_MODE,
     }
     if shared_dotenv:
         env["ADAOS_SHARED_DOTENV_PATH"] = str(shared_dotenv)
@@ -239,6 +247,10 @@ def default_spec(
     resolved_token = str(token or _default_control_token(ctx) or "").strip()
     if resolved_token:
         env["ADAOS_TOKEN"] = resolved_token
+    if checkout:
+        env = checkout.environment(env)
+        env["ADAOS_REALTIME_CODE_UPGRADE_POLICY"] = "maintenance"
+        argv += ("--checkout", str(checkout.repo_root), "--checkout-python", str(checkout.python))
     return AutostartSpec(name="adaos", argv=argv, env=env)
 
 
@@ -406,9 +418,25 @@ def _write_wrapper_windows(path: Path, *, argv: Sequence[str], env: Mapping[str,
     def _ps_quote(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
 
-    lines = []
+    # The Task Scheduler owns this persistent outer process. Every child
+    # launch reads the current, atomically refreshed script in a fresh
+    # process, so a managed Supervisor self-restart applies the new source
+    # and environment instead of reusing the old PowerShell variables.
+    lines = [
+        "param([switch]$AdaosLaunchOnce)",
+        "if (-not $AdaosLaunchOnce) {",
+        "  $launcher = $PSCommandPath",
+        "  while ($true) {",
+        "    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $launcher -AdaosLaunchOnce",
+        "    Start-Sleep -Seconds 2",
+        "  }",
+        "  exit",
+        "}",
+    ]
     for k, v in env.items():
         lines.append(f"$env:{k} = {_ps_quote(str(v))}")
+    if env.get(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE:
+        lines.append(f"Set-Location -LiteralPath {_ps_quote(str(env['ADAOS_ROOT_REPO_ROOT']))}")
     lines.append("$env:ADAOS_AUTOSTART_SELF_RESTART = '1'")
     py = str(argv[0])
     lines.append(f"$py = {_ps_quote(py)}")
@@ -416,11 +444,10 @@ def _write_wrapper_windows(path: Path, *, argv: Sequence[str], env: Mapping[str,
     for arg in argv[1:]:
         lines.append(f"  {_ps_quote(str(arg))}")
     lines.append(")")
-    lines.append("while ($true) {")
-    lines.append("  & $py @args")
-    lines.append("  Start-Sleep -Seconds 2")
-    lines.append("}")
-    _write_text(path, "\r\n".join(lines) + "\r\n")
+    lines.append("& $py @args")
+    lines.append("exit $LASTEXITCODE")
+    # Windows PowerShell 5.1 needs the BOM for non-ASCII checkout paths.
+    _write_executable_text_atomically(path, "\ufeff" + "\r\n".join(lines) + "\r\n")
 
 
 def _write_wrapper_sh(path: Path, *, argv: Sequence[str], env: Mapping[str, str]) -> None:
@@ -439,7 +466,10 @@ def _write_wrapper_sh(path: Path, *, argv: Sequence[str], env: Mapping[str, str]
         )
     for k, v in env.items():
         lines.append(f"export {k}={_sh_quote(str(v))}")
-    if "adaos.apps.supervisor" in {str(item) for item in argv}:
+    checkout = env.get(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE
+    if checkout:
+        lines.append(f"cd {_sh_quote(str(env['ADAOS_ROOT_REPO_ROOT']))}")
+    if not checkout and "adaos.apps.supervisor" in {str(item) for item in argv}:
         fallback_argv = " ".join(_sh_quote(str(x)) for x in argv[1:])
         import_smoke = (
             "import adaos.apps.supervisor,adaos.apps.cli.app,"
@@ -508,7 +538,7 @@ def _write_wrapper_sh(path: Path, *, argv: Sequence[str], env: Mapping[str, str]
         ]
     )
     quoted = " ".join(_sh_quote(str(x)) for x in argv)
-    if "adaos.apps.supervisor" in {str(item) for item in argv}:
+    if not checkout and "adaos.apps.supervisor" in {str(item) for item in argv}:
         lines.append('exec env PYTHONPATH="${root_repo}/src" ' + quoted)
     else:
         lines.append(f"exec {quoted}")
@@ -634,18 +664,39 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, **_text_subprocess_kwargs())
 
 
-def _configure_windows_task_reliability(task_name: str) -> dict[str, object]:
-    """Keep the managed runtime alive across battery and process failures."""
-    task_name_literal = "'" + str(task_name).replace("'", "''") + "'"
+def _register_windows_task(
+    task_name: str, *, wrapper: Path, working_directory: Path, force: bool,
+) -> dict[str, object]:
+    """Register one interactive, least-privilege task with its reliability policy.
+
+    The Task Scheduler registration API supports a current-user logon task
+    without requiring the administrator-only schtasks /Create path.
+    """
+    def quote(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    task_name_literal = quote(str(task_name))
+    action_arguments = quote(f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"')
+    directory_literal = quote(str(working_directory))
+    replace = " -Force" if force else ""
     script = (
         "$ErrorActionPreference = 'Stop'; "
+        "$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+        "$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
+        f"-Argument {action_arguments} -WorkingDirectory {directory_literal}; "
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; "
+        "$principal = New-ScheduledTaskPrincipal -UserId $user "
+        "-LogonType Interactive -RunLevel Limited; "
         "$settings = New-ScheduledTaskSettingsSet "
+        f"-Priority {WINDOWS_TASK_PRIORITY} "
         "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd "
         "-StartWhenAvailable "
+        "-MultipleInstances IgnoreNew "
         "-ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 "
         "-RestartInterval (New-TimeSpan -Minutes 1); "
-        f"Set-ScheduledTask -TaskName {task_name_literal} -Settings $settings | Out-Null; "
-        f"Enable-ScheduledTask -TaskName {task_name_literal} | Out-Null"
+        f"Register-ScheduledTask -TaskName {task_name_literal} -TaskPath '\\' "
+        "-Action $action -Trigger $trigger -Principal $principal -Settings $settings "
+        f"-Description 'AdaOS Supervisor for the current user'{replace} | Out-Null"
     )
     proc = _run(
         [
@@ -661,7 +712,7 @@ def _configure_windows_task_reliability(task_name: str) -> dict[str, object]:
             (
                 proc.stderr
                 or proc.stdout
-                or "failed to configure scheduled task reliability settings"
+                or "failed to register the current-user AdaOS scheduled task"
             ).strip()
         )
     return {
@@ -672,7 +723,41 @@ def _configure_windows_task_reliability(task_name: str) -> dict[str, object]:
         "execution_time_limit": "PT0S",
         "restart_count": 999,
         "restart_interval": "PT1M",
+        "logon_type": "interactive_current_user",
+        "run_level": "limited",
+        "priority": WINDOWS_TASK_PRIORITY,
+        "multiple_instances": "IgnoreNew",
         "enabled": True,
+    }
+
+
+def _ensure_windows_task_priority(task_name: str, *, wrapper: Path) -> dict[str, object]:
+    """Repair only our exact registered wrapper, without a stop/start."""
+    def quote(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    name = quote(str(task_name))
+    expected = quote(f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"')
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$t = Get-ScheduledTask -TaskName {name} -TaskPath '\\' -ErrorAction SilentlyContinue; "
+        "if (-not $t) { 'not_registered'; exit }; "
+        "if ($t.Actions.Count -ne 1 -or $t.Actions[0].Execute -ne 'powershell.exe' "
+        f"-or $t.Actions[0].Arguments -cne {expected}) {{ 'not_owned'; exit }}; "
+        f"if ($t.Settings.Priority -eq {WINDOWS_TASK_PRIORITY}) {{ 'unchanged'; exit }}; "
+        f"$t.Settings.Priority = {WINDOWS_TASK_PRIORITY}; "
+        f"Set-ScheduledTask -TaskName {name} -TaskPath '\\' -Settings $t.Settings | Out-Null; "
+        "'updated'"
+    )
+    proc = _run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
+    state = str(proc.stdout or "").strip()
+    return {
+        "ok": proc.returncode == 0 and state in {"updated", "unchanged", "not_registered"},
+        "changed": proc.returncode == 0 and state == "updated",
+        "state": state if proc.returncode == 0 and state in {
+            "updated", "unchanged", "not_registered", "not_owned",
+        } else "error",
+        "expected_priority": WINDOWS_TASK_PRIORITY,
     }
 
 
@@ -1547,6 +1632,9 @@ def _wrapper_control_plane_payload(wrapper: Path, *, base_dir: Path | str | None
     if not python_raw:
         return {}
     payload: dict[str, object] = {"wrapper_python": python_raw}
+    mode = _parse_wrapper_env(wrapper).get(SOURCE_MODE_ENV)
+    if mode:
+        payload["supervisor_source_mode"] = mode
     try:
         payload["wrapper_python_is_core_slot"] = is_core_slot_path(python_raw, base_dir=Path(base_dir).expanduser().resolve() if base_dir else None)
     except Exception:
@@ -1766,6 +1854,7 @@ def _linux_write_service_file(
         "Restart=always",
         "RestartSec=3",
         "Environment=PYTHONUNBUFFERED=1",
+        *LINUX_SERVICE_PRIORITY,
     ]
     if scope == "system":
         unit_lines += list(_LINUX_SYSTEM_SERVICE_RESOURCE_LIMITS)
@@ -1805,24 +1894,26 @@ def ensure_linux_process_handoff_unit() -> dict[str, object]:
             "scope": scope,
         }
     lines = text.splitlines()
-    changed = False
-    kill_mode_index = next((index for index, line in enumerate(lines) if line.strip().startswith("KillMode=")), None)
-    if kill_mode_index is not None:
-        if lines[kill_mode_index].strip() != "KillMode=process":
-            lines[kill_mode_index] = "KillMode=process"
-            changed = True
-    else:
-        service_index = next((index for index, line in enumerate(lines) if line.strip() == "[Service]"), None)
-        if service_index is None:
-            return {
-                "ok": False,
-                "changed": False,
-                "reason": "service_section_missing",
-                "path": str(path),
-                "scope": scope,
-            }
-        lines.insert(service_index + 1, "KillMode=process")
-        changed = True
+    service_index = next((index for index, line in enumerate(lines) if line.strip() == "[Service]"), None)
+    if service_index is None:
+        return {"ok": False, "changed": False, "reason": "service_section_missing",
+                "path": str(path), "scope": scope}
+    # Only rewrite the owned service's instructions; preserve other unit sections.
+    end = next((i for i in range(service_index + 1, len(lines))
+                if lines[i].strip().startswith("[")), len(lines))
+    required = {item.split("=", 1)[0]: item for item in ("KillMode=process", *LINUX_SERVICE_PRIORITY)}
+    current = lines[service_index + 1:end]
+    missing = dict(required)
+    new_section = []
+    for line in current:
+        key = line.strip().split("=", 1)[0]
+        if key not in required:
+            new_section.append(line)
+        elif key in missing:
+            new_section.append(missing.pop(key))
+    new_section = list(missing.values()) + new_section
+    changed = current != new_section
+    lines[service_index + 1:end] = new_section
     if changed:
         _write_text(path, "\n".join(lines) + "\n")
         command = _linux_systemctl_cmd(scope, "daemon-reload")
@@ -1913,35 +2004,73 @@ def enable(
         raise RuntimeError(f"invalid autostart scope: {scope!r} (expected auto|user|system)")
     scope = scope_norm  # type: ignore[assignment]
 
-    _bootstrap_core_slot(ctx, token=spec.env.get("ADAOS_TOKEN"))
+    # Reject an invalid service-user/path combination before inspecting any
+    # private state or allocating/preflighting a runtime source.
+    run_as_user = str(run_as or "").strip() or None
+    if (
+        _is_linux()
+        and run_as_user
+        and run_as_user != "root"
+        and _linux_should_prefer_system_scope(scope, run_as=run_as_user)
+        and shutil_which("systemctl")
+        and _linux_is_root()
+        and _linux_has_systemd_pid1()
+    ):
+        ok, hint = _linux_paths_safe_for_run_as(spec, run_as=run_as_user)
+        if not ok:
+            raise RuntimeError(hint)
+
     base_dir = _base_dir_from_spec(ctx, spec)
-    if _is_linux():
-        run_as_user = str(run_as or "").strip() or None
-        prefer_system_scope = _linux_should_prefer_system_scope(scope, run_as=run_as_user)
-        if (
-            prefer_system_scope
-            and shutil_which("systemctl")
-            and _linux_is_root()
-            and _linux_has_systemd_pid1()
-            and run_as_user
-            and run_as_user != "root"
-        ):
-            ok, hint = _linux_paths_safe_for_run_as(spec, run_as=run_as_user)
-            if not ok:
-                raise RuntimeError(hint)
+    from adaos.services.realtime_profile import validate_realtime_profile
+    from adaos.services.runtime_dotenv import runtime_dotenv_overrides
+
+    shared_dotenv = spec.env.get("ADAOS_SHARED_DOTENV_PATH")
+    effective_env = {**os.environ, **spec.env}
+    if shared_dotenv:
+        effective_env.update(runtime_dotenv_overrides(shared_dotenv))
+    try:
+        validate_realtime_profile(
+            effective_env.get("ADAOS_REALTIME_IMPLEMENTATION") or "python",
+            base_dir=base_dir, env=effective_env,
+        )
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from None
+    checkout = spec.env.get(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE
+    if checkout:
+        from adaos.services.runtime_paths import source_checkout_base_dir_conflict
+        if source_checkout_base_dir_conflict(base_dir):
+            raise RuntimeError("source checkout cannot be the autostart runtime base")
+        try:
+            source = CheckoutRuntimeSource.resolve(
+                spec.argv[spec.argv.index("--checkout") + 1],
+                spec.argv[spec.argv.index("--checkout-python") + 1],
+            )
+        except (IndexError, ValueError) as exc:
+            raise RuntimeError("invalid checkout autostart specification") from exc
+        existing = status(ctx)
+        wrapper = str(existing.get("wrapper") or "").strip()
+        expected_wrapper = _windows_wrapper_path(base_dir) if _is_windows() else base_dir / "bin/adaos-autostart.sh"
+        existing_env = _parse_wrapper_env(Path(wrapper)) if wrapper else {}
+        if existing.get("enabled") and (
+                not wrapper or Path(wrapper).resolve() != expected_wrapper.resolve()
+                or existing_env.get(SOURCE_MODE_ENV) != CHECKOUT_SOURCE_MODE
+                or existing_env.get("ADAOS_ROOT_REPO_ROOT") != str(source.repo_root)
+                or _parse_wrapper_python(Path(wrapper)) != str(source.python)):
+            raise RuntimeError("existing autostart belongs to another source profile; explicit operator migration required")
+        if not existing.get("enabled") and existing.get("listening"):
+            raise RuntimeError("an existing node owner is listening; stop it explicitly before registering checkout autostart")
+        source.preflight(base_dir=base_dir)
+    else:
+        _bootstrap_core_slot(ctx, token=spec.env.get("ADAOS_TOKEN"))
     if _is_windows():
         wrapper = _windows_wrapper_path(base_dir)
         _write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
         name = _windows_task_name()
-        task_cmd = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"'
-        args = ["schtasks", "/Create"]
-        if force:
-            args.append("/F")
-        args += ["/TN", name, "/TR", task_cmd, "/SC", "ONLOGON"]
-        proc = _run(args)
-        if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout or "failed to create scheduled task").strip())
-        reliability = _configure_windows_task_reliability(name)
+        reliability = _register_windows_task(
+            name, wrapper=wrapper,
+            working_directory=Path(spec.env.get("ADAOS_ROOT_REPO_ROOT") or wrapper.parent),
+            force=force,
+        )
         return {
             "ok": True,
             "platform": "windows",
@@ -1956,7 +2085,7 @@ def enable(
         prefer_system_scope = _linux_should_prefer_system_scope(scope, run_as=run_as_user)
         wrapper = (bin_dir / "adaos-autostart.sh").resolve()
         _write_wrapper_sh(wrapper, argv=spec.argv, env=spec.env)
-        cli_shim = _install_linux_cli_shim(spec) if _linux_is_root() else None
+        cli_shim = _install_linux_cli_shim(spec) if _linux_is_root() and not checkout else None
         user_service_path = _linux_service_path_user()
 
         if not prefer_system_scope:
@@ -2104,9 +2233,15 @@ def refresh_wrapper(ctx: AgentContext, spec: AutostartSpec) -> dict[str, object]
     else:
         wrapper = (base_dir / "bin" / "adaos-autostart.sh").resolve()
     before = _wrapper_control_plane_payload(wrapper, base_dir=base_dir)
+    if (_parse_wrapper_env(wrapper).get(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE
+            and spec.env.get(SOURCE_MODE_ENV) != CHECKOUT_SOURCE_MODE):
+        raise RuntimeError("managed-slot refresh cannot replace explicit checkout autostart")
     cli_shim_before = _linux_cli_shim_status(base_dir=base_dir) if _is_linux() and _linux_is_root() else None
+    task_priority = None
     if _is_windows():
         _write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
+        if info.get("enabled"):
+            task_priority = _ensure_windows_task_priority(_windows_task_name(), wrapper=wrapper)
     elif _is_linux() or _is_macos():
         _write_wrapper_sh(wrapper, argv=spec.argv, env=spec.env)
     else:
@@ -2130,6 +2265,9 @@ def refresh_wrapper(ctx: AgentContext, spec: AutostartSpec) -> dict[str, object]
             "after": cli_shim_after,
             "changed": cli_shim_before != cli_shim_after,
         }
+    if task_priority is not None:
+        result["task_priority"] = task_priority
+        result["changed"] = bool(result["changed"] or task_priority["changed"])
     return result
 
 

@@ -16,12 +16,8 @@ class SparseWorkspace:
     root: Path
 
     def ensure_initialized(self, *, cone: bool = False) -> None:
-        """Ensure sparse-checkout is initialised; ignore if already configured."""
-        try:
-            self.git.sparse_init(str(self.root), cone=cone)
-        except Exception:
-            # git returns a non-zero code if sparse-checkout is already initialised.
-            pass
+        """Initialize only the exact workspace; propagate an unavailable checkout."""
+        self.git.sparse_init(str(self.root), cone=cone)
 
     # Patterns -----------------------------------------------------------------
     @property

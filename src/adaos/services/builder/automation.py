@@ -1610,7 +1610,7 @@ def _automation_worker_resource_policy(
             {
                 "mode": "background",
                 "cpu_priority": "below_normal" if flag else "inherited_unavailable",
-                "io_priority": "inherited",
+                "io_priority": "low_requested_in_worker",
                 "inherited_by_children": True,
             },
         )
@@ -13146,6 +13146,10 @@ class BuilderAutomationService:
         )
         env = os.environ.copy()
         env["ADAOS_BASE_DIR"] = str(self.state_dir.parent.resolve())
+        if os.name == "nt" and resource_policy.get("mode") == "background":
+            env["ADAOS_BUILDER_WORKER_LOW_IO"] = "1"
+        else:
+            env.pop("ADAOS_BUILDER_WORKER_LOW_IO", None)
         env["ADAOS_DISABLE_ACTIVE_SLOT_PYTHON_REEXEC"] = "1"
         env["ADAOS_DISABLE_PREFERRED_PYTHON_REEXEC"] = "1"
         # repo_root is the mutable authoring/control checkout. After an A/B

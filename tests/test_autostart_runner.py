@@ -90,7 +90,6 @@ def test_autostart_runner_initializes_context_before_pidfile(monkeypatch) -> Non
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: calls.append("write_status"))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: calls.append("stop_previous"))
 
     def _pidfile(host, port):
         calls.append("pidfile")
@@ -103,7 +102,7 @@ def test_autostart_runner_initializes_context_before_pidfile(monkeypatch) -> Non
     except SystemExit:
         pass
 
-    assert calls[:3] == ["init_ctx", "write_status", "stop_previous"]
+    assert calls[:2] == ["init_ctx", "write_status"]
     assert "pidfile" in calls
 
 
@@ -121,7 +120,6 @@ def test_supervisor_managed_runtime_does_not_take_over_existing_listener(monkeyp
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: calls.append("write_status"))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: calls.append("stop_previous"))
 
     def _pidfile(host, port):
         calls.append("pidfile")
@@ -154,7 +152,6 @@ def test_autostart_runner_reconciles_root_promotion_restart_before_idle(monkeypa
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: captured.append(dict(payload)))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -547,7 +544,6 @@ def test_autostart_runner_preserves_plan_during_successful_apply_until_validatio
     monkeypatch.setattr(autostart_runner, "finalize_runtime_boot_status", lambda: (_ for _ in ()).throw(AssertionError("should skip boot finalization after apply")))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: calls.append("stop_previous"))
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -654,7 +650,6 @@ def test_autostart_runner_does_not_reapply_update_when_transition_already_reache
     monkeypatch.setattr(autostart_runner, "finalize_runtime_boot_status", lambda: (_ for _ in ()).throw(AssertionError("should skip boot finalization while resuming launch")))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: calls.append("stop_previous"))
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -710,7 +705,6 @@ def test_autostart_runner_prepared_restart_preserves_plan_until_validation(monke
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: calls.append(("write_status", dict(payload))))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -775,7 +769,6 @@ def test_autostart_runner_prepared_restart_waits_for_manifest(monkeypatch, tmp_p
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: calls.append(("write_status", dict(payload))))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -1202,7 +1195,6 @@ def test_autostart_runner_skips_pending_update_when_requested(monkeypatch, tmp_p
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: calls.append(("write_status", payload.get("state"))))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -1239,7 +1231,6 @@ def test_candidate_runtime_does_not_mutate_shared_update_or_hub_state(monkeypatc
     monkeypatch.setattr(autostart_runner, "save_config", lambda _conf: calls.append("save_config"))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda _conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(
         autostart_runner,
@@ -1293,7 +1284,6 @@ def test_autostart_runner_preserves_root_promotion_pending_status_on_boot(monkey
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: writes.append(dict(payload)))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -1336,7 +1326,6 @@ def test_autostart_runner_does_not_overwrite_supervisor_prepare_status(monkeypat
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: writes.append(dict(payload)))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(
         autostart_runner,
@@ -1378,7 +1367,6 @@ def test_autostart_runner_marks_interrupted_restarting_without_plan_failed(monke
     monkeypatch.setattr(autostart_runner, "write_status", lambda payload: captured.append(dict(payload)))
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(
@@ -1419,7 +1407,6 @@ def test_autostart_runner_preserves_idle_update_status_on_boot_exception(monkeyp
     )
     monkeypatch.setattr(autostart_runner, "_resolve_bind", lambda conf, host, port: (host, port))
     monkeypatch.setattr(autostart_runner, "_advertise_base", lambda host, port: f"http://{host}:{port}")
-    monkeypatch.setattr(autostart_runner, "_stop_previous_server", lambda host, port: None)
     monkeypatch.setattr(autostart_runner, "_pidfile_path", lambda host, port: tmp_path / "serve.json")
     monkeypatch.setattr(autostart_runner, "_write_pidfile", lambda path, **kwargs: path.write_text("{}", encoding="utf-8"))
     monkeypatch.setattr(

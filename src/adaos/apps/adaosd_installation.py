@@ -222,6 +222,10 @@ def generate_configuration(
     os.environ["ADAOS_REALTIME_IMPLEMENTATION"] = sidecar_implementation
     os.environ["ADAOS_REALTIME_GO_BINARY"] = str(adaosd)
 
+    from adaos.services.realtime_profile import validate_realtime_profile
+
+    validate_realtime_profile(sidecar_implementation, base_dir=base, env=os.environ)
+
     node_config = load_config()
     role = str(getattr(node_config, "role", "") or "").strip().lower()
     node_id = str(getattr(node_config, "node_id", "") or "").strip() or "unknown"
@@ -232,16 +236,12 @@ def generate_configuration(
     yjs_authority_webspaces = str(
         yjs_shadow_environment.get("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES") or ""
     ).strip()
-    if yjs_shadow_enabled and sidecar_implementation != "go":
-        raise ValueError("Yjs sidecar shadow requires the Go sidecar implementation")
     if yjs_shadow_enabled and not sidecar_managed:
         raise ValueError("Yjs sidecar shadow requires a managed realtime sidecar")
     if yjs_shadow_enabled and not yjs_shadow_environment.get("ADAOS_YJS_SIDECAR_SHADOW_WEBSPACES"):
         raise ValueError("Yjs sidecar shadow requires an explicit webspace allowlist")
     if yjs_authority_webspaces and not yjs_shadow_enabled:
         raise ValueError("Yjs sidecar authority requires the durable Yjs shadow")
-    if yjs_authority_webspaces and sidecar_implementation != "go":
-        raise ValueError("Yjs sidecar authority requires the Go sidecar implementation")
     if yjs_authority_webspaces:
         shadow_webspaces = {
             value.strip()
