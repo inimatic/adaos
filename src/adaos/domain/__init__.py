@@ -6,6 +6,7 @@ from .event_envelope import (
     InvocationRef,
     enrich_event_payload,
     event_envelope_contract_snapshot,
+    has_invocation_ref_claim,
     normalize_event_envelope,
 )
 from .projection_keys import (
@@ -274,6 +275,7 @@ __all__ = [
     "conversation_contract_snapshot",
     "enrich_event_payload",
     "event_envelope_contract_snapshot",
+    "has_invocation_ref_claim",
     "make_client_subscription_record",
     "make_projection_record",
     "make_projection_subscription",

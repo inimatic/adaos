@@ -9,6 +9,7 @@ from collections import deque
 from ipaddress import ip_address
 from typing import Any, Iterable, Mapping
 
+from adaos.domain import has_invocation_ref_claim
 from adaos.services.agent_context import get_ctx
 from adaos.services.eventbus import emit
 
@@ -85,10 +86,7 @@ def publish_service_event(
     if metadata is not None and not isinstance(metadata, Mapping):
         raise ServiceEventBridgeError("service_event_meta_invalid")
     normalized_meta = dict(metadata or {})
-    event_meta = normalized_meta.get("event")
-    if "invocation_ref" in normalized_meta or (
-        isinstance(event_meta, Mapping) and "invocation_ref" in event_meta
-    ):
+    if has_invocation_ref_claim(normalized_meta):
         # A service publish token authorizes declared topics, not a claim about
         # the caller's Core invocation. This process has no admitted invocation
         # context to vouch for a causal reference.

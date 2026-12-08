@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Mapping
 
-from adaos.domain import enrich_event_payload
+from adaos.domain import enrich_event_payload, has_invocation_ref_claim
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.core._service_event_bridge import publish as publish_service_event
 from adaos.sdk.io.context import get_current_meta
@@ -30,15 +30,8 @@ def _reject_untrusted_invocation_ref(
     meta: Mapping[str, Any],
 ) -> None:
     """SDK producers may publish facts, but Core owns invocation correlation."""
-    if "invocation_ref" in meta:
-        raise ValueError("invocation_ref_is_core_owned")
     payload_meta = payload.get("_meta") if isinstance(payload, Mapping) else None
-    if not isinstance(payload_meta, Mapping):
-        return
-    event_meta = payload_meta.get("event")
-    if "invocation_ref" in payload_meta or (
-        isinstance(event_meta, Mapping) and "invocation_ref" in event_meta
-    ):
+    if has_invocation_ref_claim(meta) or has_invocation_ref_claim(payload_meta):
         raise ValueError("invocation_ref_is_core_owned")
 
 

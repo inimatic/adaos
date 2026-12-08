@@ -24,6 +24,7 @@ EVENT_ENVELOPE_METADATA_FIELDS = (
 )
 
 INVOCATION_REF_SCHEMA = "adaos.invocation.ref.v1"
+INVOCATION_REF_META_KEY = "invocation_ref"
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +188,17 @@ def event_payload_meta(payload: Mapping[str, Any] | None) -> Mapping[str, Any]:
     """Return the payload metadata mapping without mutating the payload."""
 
     return _mapping(_mapping(payload).get("_meta"))
+
+
+def has_invocation_ref_claim(metadata: Mapping[str, Any] | None) -> bool:
+    """Return whether event metadata contains a producer-asserted invocation ref."""
+
+    normalized = _mapping(metadata)
+    event_meta = _mapping(normalized.get(EVENT_META_KEY))
+    return (
+        INVOCATION_REF_META_KEY in normalized
+        or INVOCATION_REF_META_KEY in event_meta
+    )
 
 
 def event_payload_envelope_meta(payload: Mapping[str, Any] | None) -> Mapping[str, Any]:

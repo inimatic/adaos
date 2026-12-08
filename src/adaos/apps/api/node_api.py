@@ -26,7 +26,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from adaos.domain import Event, client_subscription_contract_snapshot, event_envelope_contract_snapshot
+from adaos.domain import (
+    Event,
+    client_subscription_contract_snapshot,
+    event_envelope_contract_snapshot,
+    has_invocation_ref_claim,
+)
 from adaos.adapters.db import SqliteSkillRegistry
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
 from adaos.apps.api.desktop_access import current_desktop_principal, require_desktop_caller
@@ -5902,10 +5907,7 @@ async def node_skill_event_publish(payload: SkillEventPublishRequest) -> dict[st
     if isinstance(payload.meta, dict):
         for key, value in payload.meta.items():
             meta.setdefault(key, value)
-    event_meta = meta.get("event")
-    if "invocation_ref" in meta or (
-        isinstance(event_meta, dict) and "invocation_ref" in event_meta
-    ):
+    if has_invocation_ref_claim(meta):
         # A node API token authorizes event publication, not a Core-admitted
         # invocation identity. Only the local admitted context may project one.
         raise HTTPException(

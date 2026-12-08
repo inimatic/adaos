@@ -2,7 +2,30 @@ from __future__ import annotations
 
 import pytest
 
-from adaos.domain import Event, EventEnvelope, InvocationRef, enrich_event_payload, event_envelope_contract_snapshot, normalize_event_envelope
+from adaos.domain import (
+    Event,
+    EventEnvelope,
+    InvocationRef,
+    enrich_event_payload,
+    event_envelope_contract_snapshot,
+    has_invocation_ref_claim,
+    normalize_event_envelope,
+)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"invocation_ref": None}, True),
+        ({"event": {"invocation_ref": None}}, True),
+        ({"event": {"trace_id": "trace-1"}}, False),
+        (None, False),
+    ],
+)
+def test_has_invocation_ref_claim_checks_flat_and_nested_metadata(
+    metadata, expected
+) -> None:
+    assert has_invocation_ref_claim(metadata) is expected
 
 
 def test_normalize_event_envelope_accepts_legacy_event() -> None:
