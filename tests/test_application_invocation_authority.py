@@ -159,12 +159,15 @@ def envelope_for(graph):
         invocation_id="inv:1", root_invocation_id="inv:1", parent_invocation_id=None,
         created_at=time.time(), principal=InvocationPrincipal(actor, actor, launch.session_ref),
         application=host.identity, origin=origin, effective_scope=ScopeRef("webspace", "desktop"),
-        permission_id="workspace.read", decision_digest=digest("decision"), grant_ref="grant:one",
+        permission_id="workspace.read", app_capability="app.view",
+        decision_digest=digest("decision"), grant_ref="grant:one",
         approval_ref=None, binding=ComponentBinding(
             "skill:worker", provider.package_digest, provider.version, "worker.read",
             digest("contract"), "slot:one", provider.provider.identity,
+            digest("package-manifest"), digest("resolved-manifest"),
         ), input_digest=digest("input"), effect="read_only",
         control=InvocationControl("request:1", "idempotency:1", time.time() + 30), admitted_by="node:one",
+        grant_revision=1, grant_set_digest=digest("grants"),
     )
     return envelope
 

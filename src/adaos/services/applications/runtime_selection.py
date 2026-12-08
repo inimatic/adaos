@@ -648,6 +648,8 @@ def selected_trial_exact(
     kind: str,
     component_id: str,
     workspace_classified: bool = False,
+    *,
+    fresh: bool = False,
 ):
     """Resolve an exact Trial authority without scanning every Application.
 
@@ -662,6 +664,13 @@ def selected_trial_exact(
     if not target_webspace or not target_application or not target_release:
         raise TrialRuntimeUnavailable("Exact Application runtime identity is incomplete")
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
+    if fresh:
+        # A launch reference is not a cached execution lease. Re-read the
+        # actual selected Candidate before resolving its immutable executor.
+        return _selected_trial_exact_uncached(
+            ctx, state_dir, target_webspace, target_application, target_release,
+            kind, component_id, workspace_classified,
+        )
     cache_key = (
         "exact",
         id(ctx),
@@ -962,6 +971,45 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         phase_started = now
 
     state_dir = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
+    from adaos.services.policy.invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is not None:
+        from adaos.domain.invocation import InvocationAdmissionError
+        from .invocation_authority import ApplicationInvocationAuthority
+
+        binding = envelope.binding
+        if (
+            binding.component_ref != f"skill:{skill_name}"
+            or str(getattr(ctx.paths, "runtime_channel_ref", "workspace")) != binding.provider.runtime_root_ref
+        ):
+            raise InvocationAdmissionError("binding_mismatch", "executor_identity_mismatch")
+        # Acquire the actual host and provider read leases, in stable order.
+        # Provider placement is only an address for its selection fence; the
+        # caller's scoped Application authority is never reassigned to it.
+        identities = {envelope.application.application_id: envelope.application}
+        other = identities.get(binding.provider.application_id)
+        if other is not None and other != binding.provider:
+            raise InvocationAdmissionError("binding_mismatch", "provider_selection_conflicts_with_host")
+        identities[binding.provider.application_id] = binding.provider
+        mark_phase("application_identity_ms")
+        authority = ApplicationInvocationAuthority(state_dir)
+        try:
+            with ExitStack() as stack:
+                for application_id, identity in sorted(identities.items()):
+                    stack.enter_context(ApplicationRuntimeChannel(state_dir, application_id).execution(
+                        identity.runtime_root_ref, identity.release_digest,
+                        expected_selection=(identity.webspace_id, identity.selection_revision, identity.runtime_source),
+                    ))
+                for identity in identities.values():
+                    authority.recheck(identity)
+                mark_phase("application_channel_fence_ms")
+                if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
+                    raise InvocationAdmissionError("deadline_exceeded", "deadline_before_execution")
+                yield
+        except RuntimeChannelConflict as exc:
+            raise InvocationAdmissionError("context_stale", "runtime_channel_changed") from exc
+        return
     # Tool ingress has already resolved and authorized one exact Application
     # release before SkillManager enters this fence.  Reuse that trusted
     # identity instead of scanning every RuntimeSelection and deserializing

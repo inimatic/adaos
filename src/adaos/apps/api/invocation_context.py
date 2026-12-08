@@ -43,6 +43,7 @@ def invocation_failure_http(exc: InvocationAdmissionError) -> HTTPException:
         "cancelled": 409,
         "idempotency_conflict": 409,
         "outcome_unknown": 409,
+        "execution_failed": 500,
     }[exc.code]
     return HTTPException(status_code=status, detail=exc.to_dict())
 

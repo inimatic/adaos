@@ -18,6 +18,7 @@ from adaos.domain.personalization_access import ScopeRef, SubjectRef
 
 ENVELOPE_SCHEMA = "adaos.invocation.envelope.v1"
 PROJECTION_SCHEMA = "adaos.invocation.context_projection.v1"
+ATTEMPT_SCHEMA = "adaos.invocation.attempt.v1"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _COMPONENT = re.compile(r"(?:skill|scenario):[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _LAUNCHER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -25,7 +26,7 @@ FailureCode = Literal[
     "context_missing", "context_stale", "context_ambiguous",
     "authority_invalid", "not_authorized", "binding_unavailable",
     "binding_mismatch", "deadline_exceeded", "cancelled",
-    "idempotency_conflict", "outcome_unknown",
+    "idempotency_conflict", "outcome_unknown", "execution_failed",
 ]
 
 
@@ -86,6 +87,9 @@ class InvocationPrincipal:
     subject: SubjectRef
     session_ref: str | None = None
     holder_ref: str | None = None
+    device_ref: str | None = None
+    device_trusted: bool = False
+    session_trusted: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.actor, SubjectRef) or not isinstance(self.subject, SubjectRef):
@@ -94,6 +98,9 @@ class InvocationPrincipal:
         _text(self.subject.ref(), "subject")
         _optional(self.session_ref, "session")
         _optional(self.holder_ref, "holder")
+        _optional(self.device_ref, "device")
+        if type(self.device_trusted) is not bool or type(self.session_trusted) is not bool:
+            raise InvocationContractError("invalid principal trust flags")
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,11 +202,13 @@ class ComponentBinding:
     contract_digest: str
     runtime_slot_ref: str
     provider: ApplicationExecutionIdentity
+    package_manifest_digest: str
+    resolved_manifest_digest: str
 
     def __post_init__(self) -> None:
         if not _COMPONENT.fullmatch(self.component_ref) or not self.component_ref.startswith("skill:"):
             raise InvocationContractError("invalid skill component ref")
-        for name in ("package_digest", "contract_digest"):
+        for name in ("package_digest", "contract_digest", "package_manifest_digest", "resolved_manifest_digest"):
             _digest(getattr(self, name), name)
         for name in ("package_version", "entry_point", "runtime_slot_ref"):
             _text(getattr(self, name), name)
@@ -237,6 +246,7 @@ class InvocationEnvelope:
     origin: InvocationOrigin
     effective_scope: ScopeRef
     permission_id: str
+    app_capability: str
     decision_digest: str
     grant_ref: str | None
     approval_ref: str | None
@@ -245,9 +255,11 @@ class InvocationEnvelope:
     effect: str
     control: InvocationControl
     admitted_by: str
+    grant_revision: int | None = None
+    grant_set_digest: str | None = None
 
     def __post_init__(self) -> None:
-        for name in ("invocation_id", "root_invocation_id", "admitted_by", "permission_id", "effect"):
+        for name in ("invocation_id", "root_invocation_id", "admitted_by", "permission_id", "app_capability", "effect"):
             _text(getattr(self, name), name)
         for name in ("parent_invocation_id", "grant_ref", "approval_ref"):
             _optional(getattr(self, name), name)
@@ -259,6 +271,13 @@ class InvocationEnvelope:
         _timestamp(self.created_at, "admitted at")
         _digest(self.decision_digest, "decision")
         _digest(self.input_digest, "input")
+        _revision(self.grant_revision, "grant")
+        if self.grant_set_digest is not None:
+            _digest(self.grant_set_digest, "grant set")
+        if self.grant_ref is not None and (
+            self.grant_revision is None or self.grant_set_digest is None
+        ):
+            raise InvocationContractError("grant witness required")
         if not isinstance(self.effective_scope, ScopeRef) or self.effective_scope != ScopeRef(
             "webspace", self.application.webspace_id
         ):
@@ -283,8 +302,11 @@ class InvocationEnvelope:
                 "kind": "application", **asdict(self.application),
                 "effective_scope": self.effective_scope.to_dict(),
                 "permission_id": self.permission_id,
+                "app_capability": self.app_capability,
                 "decision_digest": self.decision_digest,
                 "grant_ref": self.grant_ref,
+                "grant_revision": self.grant_revision,
+                "grant_set_digest": self.grant_set_digest,
                 "approval_ref": self.approval_ref,
             },
             "origin": asdict(self.origin),
@@ -314,4 +336,54 @@ class InvocationEnvelope:
             "scenario_id": self.origin.scenario_id,
             "modal_ref": self.origin.modal_ref,
             "materialization_generation": self.origin.materialization_generation,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationAttempt:
+    """One local attempt; acceptance is separate from its transport result."""
+    attempt_id: str
+    invocation_id: str
+    ordinal: int
+    node_ref: str
+    runtime_root_ref: str
+    started_at: float
+    accepted_at: float | None = None
+    finished_at: float | None = None
+    outcome: str = "started"
+    failure_code: str | None = None
+    result_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("attempt_id", "invocation_id", "node_ref", "runtime_root_ref"):
+            _text(getattr(self, name), name)
+        _revision(self.ordinal, "attempt ordinal")
+        _timestamp(self.started_at, "attempt start")
+        for name in ("accepted_at", "finished_at"):
+            value = getattr(self, name)
+            if value is not None:
+                _timestamp(value, name)
+                if value < self.started_at:
+                    raise InvocationContractError("attempt time ordering invalid")
+        if self.accepted_at is not None and self.finished_at is not None and self.accepted_at > self.finished_at:
+            raise InvocationContractError("attempt acceptance ordering invalid")
+        if self.outcome not in {"started", "accepted", "completed", "failed", "cancelled", "outcome_unknown"}:
+            raise InvocationContractError("invalid attempt outcome")
+        if self.outcome in {"accepted", "completed", "outcome_unknown"} and self.accepted_at is None:
+            raise InvocationContractError("attempt acceptance required")
+        if (self.finished_at is None) != (self.outcome in {"started", "accepted"}):
+            raise InvocationContractError("attempt terminal time mismatch")
+        _optional(self.failure_code, "failure code", 96)
+        if self.result_digest is not None:
+            _digest(self.result_digest, "result")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": ATTEMPT_SCHEMA, **asdict(self)}
+
+    def projection(self) -> dict[str, Any]:
+        return {
+            "schema": ATTEMPT_SCHEMA, "attempt_id": self.attempt_id,
+            "invocation_id": self.invocation_id, "ordinal": self.ordinal,
+            "accepted": self.accepted_at is not None, "outcome": self.outcome,
+            "failure_code": self.failure_code, "result_digest": self.result_digest,
         }

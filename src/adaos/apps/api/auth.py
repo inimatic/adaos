@@ -117,14 +117,37 @@ async def require_tool_caller(request: Request) -> None:
         from adaos.domain.personalization_access import ScopeRef
         try:
             principal = await run_runtime_browser_control(connection_principal, request)
-            body = await request.json()
-            context, arguments = body.get("context") or {}, body.get("arguments") or {}
-            target = str(context.get("webspace_id") or "").strip()
-            if not target or (arguments.get("webspace_id") and str(arguments["webspace_id"]) != target):
-                raise PermissionError("desktop_tool_scope_required")
-            await run_runtime_browser_control(
-                lambda: DesktopAccessService().require(principal, target)
+            route = str(getattr(request.scope.get("route"), "path", "") or "")
+            binary = (
+                request.method == "PUT" and route.endswith("/tools/{skill_name}/{upload_tool}/attachments")
+                or request.method == "GET" and route.endswith(
+                    "/tools/{skill_name}/{read_tool}/attachments/{logical_name}/{digest}/{filename}"
+                )
             )
+            if binary:
+                # Only these actual binary routes use header scope instead of
+                # JSON. Desktop credentials previously could not use them.
+                # The same explicit launch reference is required at dispatch.
+                from adaos.apps.api.invocation_context import CONTEXT_HEADER, WEBSPACE_HEADER
+
+                header_scope = str(request.headers.get(WEBSPACE_HEADER) or "").strip()
+                query_scope = str(request.query_params.get("webspace_id") or "").strip()
+                target = header_scope or query_scope
+                if (
+                    not request.headers.get(CONTEXT_HEADER) or not target
+                    or header_scope and query_scope and header_scope != query_scope
+                ):
+                    raise PermissionError("desktop_tool_scope_required")
+                await run_runtime_browser_control(lambda: DesktopAccessService().require_attachment(principal, target))
+            else:
+                body = await request.json()
+                context, arguments = body.get("context") or {}, body.get("arguments") or {}
+                target = str(context.get("webspace_id") or "").strip()
+                if not target or (arguments.get("webspace_id") and str(arguments["webspace_id"]) != target):
+                    raise PermissionError("desktop_tool_scope_required")
+                await run_runtime_browser_control(
+                    lambda: DesktopAccessService().require(principal, target)
+                )
         except BrowserControlBusy as exc:
             raise HTTPException(status_code=503, detail="browser_control_busy",
                                 headers={"Retry-After": "1"}) from exc

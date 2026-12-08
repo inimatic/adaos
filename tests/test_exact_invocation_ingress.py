@@ -1,0 +1,305 @@
+﻿"""Joined local vertical slice: real owner stores, slot, handler, HTTP and SDK."""
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from adaos.apps.api import tool_bridge
+from adaos.apps.api.auth import require_tool_caller
+from adaos.apps.api.invocation_context import CONTEXT_HEADER, WEBSPACE_HEADER
+from adaos.domain.application import ApplicationRelease
+from adaos.domain.artifact_release import ResolvedDependency, sha256_digest
+from adaos.domain.personalization_access import SubjectRef
+from adaos.services.agent_context import get_ctx
+from adaos.services.applications import ApplicationAccessService, ApplicationService
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+from adaos.services.artifact_pipeline import ContentAddressedPackageStore
+from adaos.services.desktop_access import DesktopPrincipal
+from adaos.services.scenario.webspace_runtime import canonical_materialization_identity
+from adaos.services.skill.manager import SkillManager
+from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
+from adaos.services.yjs import projection_convergence as convergence
+from test_application_registry_navigation import application, installation, release, selection
+from test_desktop_access_ingress import authority as desktop_authority, credential
+from test_invocation_context import (
+    world, isolated_projection, issue_modal, operation_profile, operation_roles, principal,
+)
+
+
+@pytest.fixture
+def executor(world, desktop_authority, monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.workspaces import index
+
+    ctx = get_ctx()
+    ctx.authority_state_dir = world.state
+    ctx.config = SimpleNamespace(node_id="local", role="hub")
+    monkeypatch.setattr(index, "get_workspace_kind", lambda _webspace: "workspace")
+    monkeypatch.setattr(tool_bridge, "is_accepting_new_work", lambda: True)
+    monkeypatch.setattr(tool_bridge, "invocation_context_service", lambda _ctx: world.service)
+    monkeypatch.setattr(tool_bridge, "_TOOL_CALL_IDEMPOTENCY_CACHE", {})
+    manager = SkillManager(git=ctx.git, paths=ctx.paths, caps=ctx.caps, settings=ctx.settings, bus=ctx.bus)
+    package = world.release.project_release.components[0]
+    env = SkillRuntimeEnvironment(skills_root=ctx.paths.skills_dir(), skill_name="worker")
+    env.prepare_version(package.version, activate_slot="A")
+    slot = env.build_slot_paths(package.version, "A")
+    source = slot.src_dir / "skills" / "worker"
+    ContentAddressedPackageStore(world.state / "artifact_pipeline/packages").materialize(package.digest, source)
+    manifest = manager._load_manifest(source)
+    resolved = manager._enrich_manifest(
+        manifest=manifest, slot=slot, interpreter=Path(sys.executable), python_paths=[],
+        defaults=manager._policy_defaults(), policy_overrides=manager._policy_overrides(), skill_dir=source,
+    )
+    manager._write_resolved_manifest(slot, resolved)
+    metadata = env.read_version_metadata(package.version)
+    metadata.setdefault("slots", {})["A"] = {
+        "version": package.version, "resolved_manifest": str(slot.resolved_manifest),
+        "package_digest": package.digest, "package_manifest_digest": package.manifest_digest,
+        "source_manifest_digest": sha256_digest((source / "skill.yaml").read_bytes()),
+    }
+    env.write_version_metadata(package.version, metadata)
+    env.active_version_marker().write_text(package.version, encoding="utf-8")
+    env.set_active_slot(package.version, "A")
+    assert manager.runtime_status("worker")["package_digest"] == package.digest
+
+    async def actual_manager(_ctx):
+        return manager
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", actual_manager)
+    # Reset only this test's addressed task record, not the global runtime.
+    tasks = webspace_runtime._RUNTIME.tasks
+    group = tasks.WEBSPACE_REBUILD_STATUS
+    previous = tasks.pop_record(group, "desktop", None)
+    tasks.put_record(group, "desktop", {"status": "ready", "pending": False})
+    access = ApplicationAccessService(ApplicationService(world.store))
+    grant = access.grant_access(
+        world.app.application_id, release_digest=world.release.release_digest, subject_ref="user:owner",
+        application_roles=("operator",), issuer_ref="user:owner", idempotency_key="owner-operation",
+        constraints={"platform_role": "owner"},
+    )
+    app = FastAPI()
+    app.dependency_overrides[get_ctx] = lambda: ctx
+    app.add_api_route("/api/tools/call", tool_bridge.call_tool, methods=["POST"],
+                      dependencies=[Depends(require_tool_caller)])
+    app.add_api_route("/api/tools/{skill_name}/{upload_tool}/attachments",
+                      tool_bridge.upload_tool_attachment, methods=["PUT"], dependencies=[Depends(require_tool_caller)])
+    app.add_api_route("/api/tools/{skill_name}/{read_tool}/attachments/{logical_name}/{digest}/{filename}",
+                      tool_bridge.download_tool_attachment, methods=["GET"], dependencies=[Depends(require_tool_caller)])
+    with TestClient(app) as client:
+        yield SimpleNamespace(
+            world=world, ctx=ctx, manager=manager, env=env, slot=slot, resolved=resolved,
+            access=access, grant=grant, client=client, desktop_authority=desktop_authority,
+        )
+    if previous is None:
+        tasks.pop_record(group, "desktop", None)
+    else:
+        tasks.put_record(group, "desktop", previous)
+
+
+def owner_headers():
+    return {"X-AdaOS-Token": "owner-node-secret"}
+
+
+def call(executor, ref, *, tool="read", args=None, request_id=None, timeout=30, headers=None, context=None):
+    return executor.client.post("/api/tools/call", headers=headers or owner_headers(), json={
+        "tool": f"worker:{tool}", "arguments": args or {}, "invocation_context_ref": ref,
+        "context": {"webspace_id": "desktop", **(context or {})},
+        "request_id": request_id, "idempotency_key": request_id, "timeout": timeout,
+        "intent": "read" if tool in {"read", "read_attachment"} else "mutation",
+    })
+
+
+def no_discovery(*args, **kwargs):
+    pytest.fail("exact launch must not reconstruct authority through legacy discovery")
+
+
+def test_actual_json_handler_observes_same_application_and_envelope(executor, monkeypatch):
+    from adaos.services.applications import runtime_selection
+    from adaos.services.applications.access_management import ApplicationAccessManagementService
+
+    ref = issue_modal(executor.world).ref
+    monkeypatch.setattr(runtime_selection, "selected_trial", no_discovery)
+    monkeypatch.setattr(ApplicationAccessManagementService, "resolve_runtime_context", no_discovery)
+    result = call(executor, ref, args={"value": 5})
+    assert result.status_code == 200, result.text
+    value = result.json()
+    assert value["result"]["value"] == 5
+    assert value["result"]["application"] == "modal-app"
+    assert value["result"]["provider"] == "modal-app"
+    assert value["result"]["invocation_id"] == value["invocation"]["invocation_id"]
+    assert value["result"]["modal_ref"] == executor.world.surface.modal_id
+    assert value["attempt"]["accepted"] and value["attempt"]["outcome"] == "completed"
+    assert result.headers["X-AdaOS-Release-Digest"] == executor.world.release.release_digest
+    assert call(executor, "invalid-reference").status_code == 409
+    assert call(executor, ref, context={"application_id": "desktop-host"}).status_code == 403
+
+
+def test_sdk_does_not_expand_admitted_read_to_ambient_write(executor):
+    ref = issue_modal(executor.world).ref
+    # The fixture grant contains both permissions. This operation was
+    # admitted only for read, so a downstream permission check must not
+    # substitute the owner-wide write authority.
+    refused = call(executor, ref, args={"require_other": True})
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["code"] == "not_authorized"
+    assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
+
+
+def test_shared_provider_placement_does_not_replace_caller_authority(executor, monkeypatch):
+    world = executor.world
+    # Provider is no longer placed on the invoking Desktop; its one current
+    # edition still supplies the exact package required by this Application.
+    ApplicationRuntimeChannel(world.state, world.app.application_id).retire()
+    world.store.save_runtime_selection(selection(world.release, room="provider-room", trial=False),
+                                       expected_revision=0)
+    package = world.release.project_release.components[0]
+    profile = operation_profile()
+    app = application("consumer", "consumer-page")
+    candidate = release(app, "consumer-page", dependencies=(
+        ResolvedDependency("skill", "worker", package.version, package.digest),
+    ))
+    project = replace(candidate.project_release, permissions=profile.flat_permissions, release_digest=None).seal()
+    value = replace(candidate, project_release=project, permission_profile=profile,
+                    application_roles=operation_roles(profile))
+    world.store.save_application(app, expected_revision=0)
+    world.store.put_release(value)
+    world.store.save_installation(installation(value), expected_revision=0)
+    world.store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+    executor.access.grant_access(
+        app.application_id, release_digest=value.release_digest, subject_ref="user:owner",
+        application_roles=("operator",), issuer_ref="user:owner", idempotency_key="consumer-operation",
+        constraints={"platform_role": "owner"},
+    )
+    # Only the consumer's grant is relevant. A provider-owner grant does not
+    # become the invoking Application's permission ceiling.
+    executor.access.revoke_access(executor.grant.grant_id, expected_revision=executor.grant.revision,
+                                  issuer_ref="user:owner")
+    identity = canonical_materialization_identity(
+        webspace_id="desktop", scenario_id="consumer-page", user_id="guest",
+        application_id=app.application_id, application_release_digest=value.release_digest,
+    )
+    convergence.publish("desktop", {
+        "scenario_id": "consumer-page", "generation": "consumer-generation",
+        "payload_hash": "consumer-payload", "complete": True, "identity": identity,
+    }, launch_surfaces=[])
+    ref = world.service.issue(principal(), webspace_id="desktop", generation="consumer-generation",
+                              scenario_id="consumer-page").ref
+    result = call(executor, ref)
+    assert result.status_code == 200, result.text
+    assert result.json()["result"]["application"] == "consumer"
+    assert result.json()["result"]["provider"] == "modal-app"
+    assert result.headers["X-AdaOS-Release-Digest"] == value.release_digest
+    assert result.headers["X-AdaOS-Provider-Release-Digest"] == world.release.release_digest
+
+
+def test_idempotent_result_cannot_bypass_current_revoked_grant(executor):
+    ref = issue_modal(executor.world).ref
+    first = call(executor, ref, tool="write", args={"value": "one"}, request_id="write-once")
+    assert first.status_code == 200, first.text
+    renewed = issue_modal(executor.world).ref
+    repeated = call(executor, renewed, tool="write", args={"value": "one"}, request_id="write-once")
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.headers["X-AdaOS-Idempotency-Replay"] == "1"
+    assert repeated.json()["invocation"] == first.json()["invocation"]
+    assert repeated.json()["result"]["count"] == 1
+    conflict = call(executor, renewed, tool="write", args={"value": "different"}, request_id="write-once")
+    assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "idempotency_conflict"
+    executor.access.revoke_access(executor.grant.grant_id, expected_revision=executor.grant.revision,
+                                  issuer_ref="user:owner")
+    denied = call(executor, renewed, tool="write", args={"value": "one"}, request_id="write-once")
+    assert denied.status_code == 403
+    assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+
+
+def test_revocation_between_gate_and_actual_worker_prevents_acceptance(executor, monkeypatch):
+    ref = issue_modal(executor.world).ref
+    actual = executor.manager.run_tool
+
+    def revoke_before_worker(*args, **kwargs):
+        executor.access.revoke_access(executor.grant.grant_id, expected_revision=executor.grant.revision,
+                                      issuer_ref="user:owner")
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(executor.manager, "run_tool", revoke_before_worker)
+    result = call(executor, ref, tool="write", request_id="before-revoke")
+    assert result.status_code == 403, result.text
+    detail = result.json()["detail"]
+    assert detail["reason"] == "application_grant_set_changed"
+    assert detail["attempt"]["accepted"] is False
+    assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
+    assert not tool_bridge._TOOL_CALL_IDEMPOTENCY_CACHE
+
+
+def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch):
+    ref = issue_modal(executor.world).ref
+    actual = executor.manager.run_tool
+
+    def change_before_worker(*args, **kwargs):
+        changed = json.loads(executor.slot.resolved_manifest.read_text(encoding="utf-8"))
+        changed["tools"]["write"]["side_effects"] = "read_only"
+        executor.manager._write_resolved_manifest(executor.slot, changed)
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(executor.manager, "run_tool", change_before_worker)
+    result = call(executor, ref, tool="write", request_id="before-slot-change")
+    assert result.status_code == 409, result.text
+    assert result.json()["detail"]["code"] == "binding_mismatch"
+    assert result.json()["detail"]["attempt"]["accepted"] is False
+    assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
+
+
+def test_accepted_timeout_does_not_repeat_mutation(executor):
+    ref = issue_modal(executor.world).ref
+    first = call(executor, ref, tool="write", args={"delay": 3}, request_id="timeout-write", timeout=2)
+    assert first.status_code == 409, first.text
+    detail = first.json()["detail"]
+    assert detail["code"] == "outcome_unknown" and detail["attempt"]["accepted"] is True
+    repeated = call(executor, ref, tool="write", args={"delay": 3}, request_id="timeout-write")
+    assert repeated.status_code == 409 and repeated.json()["detail"]["code"] == "outcome_unknown"
+    assert repeated.headers["X-AdaOS-Idempotency-Replay"] == "1"
+    # Let the actual accepted worker finish before the fixture tears down.
+    time.sleep(1.5)
+    assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+
+
+def test_real_binary_ingress_egress_use_same_application_authority(executor, monkeypatch):
+    world = executor.world
+    guest = SubjectRef("user", "attachment-user")
+    executor.desktop_authority.share(DesktopPrincipal(SubjectRef("user", "owner")), "desktop", guest)
+    token = credential(executor.desktop_authority, guest)
+    grant = executor.access.grant_access(
+        world.app.application_id, release_digest=world.release.release_digest, subject_ref=guest.ref(),
+        application_roles=("operator",), issuer_ref="user:owner", idempotency_key="attachment-access",
+    )
+    ref = issue_modal(world, principal(guest.id, "session-" + guest.id)).ref
+    headers = {
+        "X-AdaOS-Desktop-Credential": token, CONTEXT_HEADER: ref, WEBSPACE_HEADER: "desktop",
+        "Idempotency-Key": "attachment-upload", "Content-Type": "application/octet-stream",
+    }
+    content = b"synthetic attachment fixture"
+    upload = executor.client.put(
+        "/api/tools/worker/upload/attachments", params={
+            "field_id": "attachment", "filename": "fixture.bin", "read_tool": "read_attachment",
+            "webspace_id": "desktop",
+        }, content=content, headers=headers,
+    )
+    assert upload.status_code == 200, upload.text
+    receipt = upload.json()
+    assert receipt["invocation"]["application_id"] == "modal-app"
+    assert receipt["attempt"]["accepted"] is True
+    assert "invocation_context_ref" not in receipt["ref"] and ref not in receipt["ref"]
+    from adaos.services.applications import runtime_selection
+    monkeypatch.setattr(runtime_selection, "selected_trial", no_discovery)
+    headers.pop("Idempotency-Key")
+    data = executor.client.get(receipt["ref"], headers=headers)
+    assert data.status_code == 200, data.text
+    assert data.content == content
+    assert data.headers["cache-control"] == "private, no-store"
+    assert data.headers["X-AdaOS-Release-Digest"] == world.release.release_digest
+    executor.access.revoke_access(grant.grant_id, expected_revision=grant.revision, issuer_ref="user:owner")
+    assert executor.client.get(receipt["ref"], headers=headers).status_code == 403

@@ -156,6 +156,13 @@ def admitted_tool(ctx: Any, manager: Any, body: Any, request: Any, *, mutating: 
 
 
 def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
+    from adaos.services.policy.invocation import current_envelope
+
+    if current_envelope() is not None:
+        # Do not persist a five-minute browser lookup ref or silently replay
+        # an admitted operation through the legacy identity reconstruction.
+        # The common continuation/attempt adapter is a separate IIA gate.
+        raise PermissionError("continuation_invocation_adapter_required")
     admission = _ADMITTED.get()
     if not admission or not admission["mutating"] or admission["actor"] is None:
         raise PermissionError("continuation_admitted_mutation_required")

@@ -248,20 +248,36 @@ class ApplicationRuntimeChannel:
 
     @contextmanager
     def execution(self, runtime_root_ref: str, release_digest: str, *,
-                  legacy: Sequence[RuntimeSelection] = (), unplaced_home_read: str = "") -> Iterator[None]:
+                  legacy: Sequence[RuntimeSelection] = (), unplaced_home_read: str = "",
+                  expected_selection: tuple[str, int, str] | None = None) -> Iterator[None]:
+        if expected_selection is not None and not self.path.is_file():
+            raise RuntimeChannelConflict("Admitted runtime channel is missing")
         with self._connection() as connection:
-            self._initialize(connection, legacy)
+            if expected_selection is not None:
+                if not connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
+                ).fetchone():
+                    raise RuntimeChannelConflict("Admitted runtime channel is missing")
+            else:
+                self._initialize(connection, legacy)
             connection.execute("BEGIN")
             self._assert_available(connection)
-            values = self._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            record = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+            if record is None:
+                raise RuntimeChannelConflict("Application channel record is missing")
+            values = self._decode(record[0])
             selected = bool(values) and all(
                 item.runtime_root_ref == runtime_root_ref and item.release_digest == release_digest for item in values)
+            if expected_selection is not None and not any(
+                (item.webspace_id, item.revision, item.source) == expected_selection for item in values
+            ):
+                raise RuntimeChannelConflict("Admitted runtime selection changed")
             # A verified read of installed Home can share this lease while a
             # Trial is selected in other rooms. Pending cutovers fence both.
             home_read = (self.application_id == "web_desktop" and runtime_root_ref == "workspace"
                          and bool(unplaced_home_read and values)
                          and all(item.source == "local_trial" and item.webspace_id != unplaced_home_read for item in values))
-            if not selected and not home_read:
+            if not selected and (expected_selection is not None or not home_read):
                 raise RuntimeChannelConflict("This Application runtime is inactive; reopen the selected channel")
             yield
             connection.rollback()

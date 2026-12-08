@@ -59,6 +59,12 @@ def invocation() -> dict[str, Any] | None:
 def current_user() -> dict[str, str] | None:
     """Return the user subject behind the verified user/session invocation."""
 
+    from adaos.services.policy.invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is not None:
+        subject = envelope.principal.subject
+        return subject.to_dict() if subject.kind == "user" else None
     subject = current_caller()
     if subject is None:
         return None
@@ -84,6 +90,7 @@ def application() -> dict[str, Any] | None:
 
 def _application_grant() -> tuple[dict[str, Any], Any, Any]:
     from adaos.services.applications import get_application_service
+    from adaos.services.policy.invocation import current_envelope, invocation_is_accepted
 
     context = application()
     if context is None:
@@ -91,19 +98,44 @@ def _application_grant() -> tuple[dict[str, Any], Any, Any]:
     ctx = require_ctx("sdk.access.application")
     state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
     service = get_application_service(state)
-    grants = service.store.list_application_access_grants(
-        str(context["application_id"]),
-        subject_ref=str(context["subject_ref"]),
-    )
-    grant = next(
-        (
-            item
-            for item in grants
-            if item.status == "active"
-            and item.reviewed_permission_profile_digest == context["permission_profile_digest"]
-        ),
-        None,
-    )
+    envelope = current_envelope()
+    if envelope is not None:
+        from datetime import datetime, timezone
+
+        skill = ctx.skill_ctx.get()
+        if (
+            not invocation_is_accepted() or skill is None
+            or envelope.binding.component_ref != f"skill:{skill.name}"
+            or envelope.grant_ref is None
+        ):
+            raise CallerAccessDenied("invocation_executor_scope_mismatch")
+        try:
+            grant = service.store.get_application_access_grant(envelope.grant_ref)
+        except FileNotFoundError as exc:
+            raise CallerAccessDenied("application_grant_missing") from exc
+        if (
+            grant.application_id != envelope.application.application_id
+            or grant.subject_ref != envelope.principal.subject.ref()
+            or grant.status != "active" or grant.revision != envelope.grant_revision
+            or grant.reviewed_permission_profile_digest != envelope.application.permission_profile_digest
+            or grant.expires_at is not None
+            and datetime.fromisoformat(grant.expires_at.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
+        ):
+            raise CallerAccessDenied("application_grant_changed")
+    else:
+        grants = service.store.list_application_access_grants(
+            str(context["application_id"]),
+            subject_ref=str(context["subject_ref"]),
+        )
+        grant = next(
+            (
+                item
+                for item in grants
+                if item.status == "active"
+                and item.reviewed_permission_profile_digest == context["permission_profile_digest"]
+            ),
+            None,
+        )
     if grant is None:
         raise CallerAccessDenied("application_grant_missing")
     release = service.store.get_release(
@@ -124,6 +156,11 @@ def require_app_role(role_id: str) -> dict[str, Any]:
 def require_app_capability(capability: str) -> dict[str, Any]:
     context, grant, release = _application_grant()
     token = str(capability or "").strip().lower()
+    from adaos.services.policy.invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is not None and token != envelope.app_capability:
+        raise CallerAccessDenied("invocation_application_capability_ceiling")
     role_map = {item.role_id: item for item in release.application_roles}
     roles = [role_map[item] for item in grant.application_roles if item in role_map]
     if not any(token in role.grants for role in roles):
@@ -191,6 +228,28 @@ def require(capability: str) -> dict[str, Any]:
         raise CallerAccessDenied("caller_not_authenticated")
     if skill is None:
         raise CallerAccessDenied("caller_skill_scope_missing")
+    from adaos.services.policy.invocation import current_envelope, invocation_is_accepted
+
+    envelope = current_envelope()
+    if envelope is not None:
+        # The Application permission was evaluated against the actual host
+        # grant and provider declaration, then rechecked at the worker's
+        # acceptance point. The Webspace scope is not a skill-scoped bearer.
+        # Do not substitute a broader ambient owner/PIA permission here.
+        if (
+            not invocation_is_accepted() or actor != envelope.principal.actor
+            or envelope.binding.component_ref != f"skill:{skill.name}"
+        ):
+            raise CallerAccessDenied("invocation_executor_scope_mismatch")
+        if token != envelope.permission_id:
+            raise CallerAccessDenied("invocation_permission_ceiling")
+        return {
+            "decision": "allow", "actor": actor.to_dict(), "action": token,
+            "scope": envelope.effective_scope.to_dict(),
+            "resource": envelope.binding.component_ref,
+            "reason_code": "application_invocation_authorized",
+            "invocation_id": envelope.invocation_id,
+        }
     scope = current_caller_scope()
     if scope is not None and scope != ScopeRef("skill", skill.name):
         raise CallerAccessDenied("caller_credential_scope_mismatch")

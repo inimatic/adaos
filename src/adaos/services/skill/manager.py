@@ -3765,6 +3765,24 @@ class SkillManager:
         slot: str | None = None,
         bypass_yjs_guard: bool = False,
     ) -> Any:
+        from adaos.services.policy.invocation import (
+            current_envelope, invocation_execution_scope, invocation_is_executing, mark_invocation_accepted,
+        )
+
+        envelope = current_envelope()
+        if envelope is not None:
+            from adaos.domain.artifact_release import canonical_payload_digest
+            from adaos.domain.invocation import InvocationAdmissionError
+
+            if invocation_is_executing():
+                raise InvocationAdmissionError("authority_invalid", "nested_admission_required")
+            if (
+                envelope.binding.component_ref != f"skill:{name}"
+                or envelope.binding.entry_point != f"{name}.{tool}"
+                or allow_inactive or slot is not None or bypass_yjs_guard
+                or canonical_payload_digest(dict(payload)) != envelope.input_digest
+            ):
+                raise InvocationAdmissionError("binding_mismatch", "executor_request_mismatch")
         run_started = time.perf_counter()
         phase_started = run_started
         run_timings: dict[str, float] = {}
@@ -3789,7 +3807,7 @@ class SkillManager:
         )
         cached_runtime = (
             immutable_cache.get(immutable_cache_key)
-            if immutable_authority and slot is None and not allow_inactive
+            if envelope is None and immutable_authority and slot is None and not allow_inactive
             else None
         )
         if isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
@@ -3841,7 +3859,7 @@ class SkillManager:
             data = cached_runtime[1]
         else:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if immutable_authority and slot is None and not allow_inactive:
+            if envelope is None and immutable_authority and slot is None and not allow_inactive:
                 # ready_manager() verified the content-addressed Trial tree and
                 # records the exact root/release/package authority on this
                 # manager.  Re-reading runtime status and the same manifest for
@@ -3850,7 +3868,14 @@ class SkillManager:
                 # different manager/cache key and is verified again.
                 immutable_cache[immutable_cache_key] = (status, data)
         _mark_phase("manifest_ms")
-        self._load_runtime_data_projections(data, skill_name=name)
+        if envelope is None:
+            self._load_runtime_data_projections(data, skill_name=name)
+        else:
+            from adaos.services.applications.invocation_execution import (
+                verify_component_binding, verify_current_invocation_access,
+            )
+
+            verify_component_binding(self, envelope.binding, status=status, manifest=data)
         _mark_phase("projections_ms")
         tools = data.get("tools") or {}
         target_tool = _resolve_runtime_tool_name(tool, data.get("default_tool"), tools)
@@ -3879,12 +3904,19 @@ class SkillManager:
         prev_state = os.environ.get("ADAOS_SKILL_STATE_DIR")
         prev_secrets = ctx.secrets
         execution_timeout = timeout or tool_spec.get("timeout_seconds")
+        if envelope is not None and execution_timeout and tool_spec.get("timeout_seconds"):
+            execution_timeout = min(float(execution_timeout), float(tool_spec["timeout_seconds"]))
         admission = (
             {"allowed": True, "governed": False, "reason": "bypassed_by_trusted_runtime"}
             if bypass_yjs_guard
             else _admit_skill_tool_yjs_work(name, target_tool, payload, tool_spec)
         )
         if not bool(admission.get("allowed", True)):
+            if envelope is not None:
+                # A blocked operation cannot run a different quarantine tool
+                # under this admitted operation's identity. Its system hook
+                # needs separate admission.
+                raise InvocationAdmissionError("not_authorized", "runtime_work_quarantined")
             from adaos.services.applications.runtime_selection import application_execution
 
             event = _skill_quarantine_event(name=name, tool=target_tool, payload=payload, admission=admission)
@@ -3946,7 +3978,7 @@ class SkillManager:
             )
             entry_started = time.perf_counter()
             entry_cpu_started = time.thread_time()
-            with use_ctx(ctx), application_execution(ctx, name, timings=call_timings), capture_skill_call_timings(call_timings):
+            with use_ctx(ctx), application_execution(ctx, name, timings=call_timings), invocation_execution_scope(), capture_skill_call_timings(call_timings):
                 call_timings["application_entry_ms"] = (time.perf_counter() - entry_started) * 1000.0
                 call_timings["application_entry_cpu_ms"] = (time.thread_time() - entry_cpu_started) * 1000.0
                 # Includes I/O, locks, GIL scheduling and OS preemption; not pure
@@ -3954,6 +3986,13 @@ class SkillManager:
                 call_timings["application_entry_off_cpu_ms"] = max(
                     0.0, call_timings["application_entry_ms"] - call_timings["application_entry_cpu_ms"]
                 )
+                if envelope is not None:
+                    # This runs in the actual executing worker under both
+                    # Application leases (also after an HTTP timeout).
+                    verify_component_binding(self, envelope.binding)
+                    verify_current_invocation_access(ctx, envelope)
+                    self._load_runtime_data_projections(data, skill_name=name)
+                    mark_invocation_accepted()
                 step_started = time.perf_counter()
                 result = execute_tool(
                     skill_dir,
@@ -4078,6 +4117,11 @@ class SkillManager:
         allow_inactive: bool = False,
         slot: str | None = None,
     ) -> Any:
+        from adaos.services.policy.invocation import current_envelope
+
+        if current_envelope() is not None:
+            from adaos.domain.invocation import InvocationAdmissionError
+            raise InvocationAdmissionError("authority_invalid", "admitted_runtime_cannot_execute_dev")
         status = self.dev_runtime_status(name)
         env = self._runtime_env_dev(name)
         version = status.get("version")

@@ -8,7 +8,7 @@ from queue import Empty, Full, Queue
 import secrets
 from threading import Lock, Thread
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -21,6 +21,7 @@ from adaos.domain.application_access import (
     evaluate_application_access,
     is_high_risk_permission,
 )
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 
 from .service import ApplicationService, ApplicationServiceError
@@ -33,6 +34,20 @@ class TrialAccessError(ApplicationServiceError):
 
 class ApplicationAccessError(ApplicationServiceError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationAccessDecisionReceipt:
+    """Exactly the grant input cut used by the normal evaluator."""
+    decision: ApplicationAccessDecision
+    grant: ApplicationAccessGrant | None
+    grant_set_digest: str | None
+
+
+def application_grant_set_digest(grants: tuple[ApplicationAccessGrant, ...]) -> str:
+    return canonical_payload_digest([
+        grant.to_dict() for grant in sorted(grants, key=lambda item: item.grant_id)
+    ])
 
 
 _log = logging.getLogger("adaos.applications.access")
@@ -777,13 +792,46 @@ class ApplicationAccessService:
         approval_id: str | None = None,
         observation: Mapping[str, Any] | None = None,
         defer_audit: bool = False,
+        fresh_inputs: bool = False,
     ) -> ApplicationAccessDecision:
-        release, subject_grants = _decision_inputs(
-            self.store,
-            application_id,
-            release_digest,
-            subject_ref,
-        )
+        return self.decide_observed(
+            application_id, release_digest=release_digest, subject_ref=subject_ref,
+            permission_id=permission_id, app_capability=app_capability,
+            actor_chain=actor_chain, component_capabilities=component_capabilities,
+            approval_id=approval_id, observation=observation, defer_audit=defer_audit,
+            fresh_inputs=fresh_inputs, capture_grant_set=False,
+        ).decision
+
+    def decide_observed(
+        self,
+        application_id: str,
+        *,
+        release_digest: str,
+        subject_ref: str,
+        permission_id: str,
+        app_capability: str,
+        actor_chain: Mapping[str, Any],
+        component_capabilities: tuple[str, ...] = (),
+        approval_id: str | None = None,
+        observation: Mapping[str, Any] | None = None,
+        defer_audit: bool = False,
+        fresh_inputs: bool = True,
+        capture_grant_set: bool = True,
+    ) -> ApplicationAccessDecisionReceipt:
+        if fresh_inputs:
+            # Explicit launch admission verifies the current owner records,
+            # not a time-windowed allow or a collection-marker cache hit.
+            release = self.store.get_release(application_id, release_digest)
+            subject_grants = tuple(self.store.list_application_access_grants(
+                application_id, subject_ref=subject_ref,
+            ))
+        else:
+            release, subject_grants = _decision_inputs(
+                self.store,
+                application_id,
+                release_digest,
+                subject_ref,
+            )
         grant = next(
             (
                 item
@@ -840,7 +888,10 @@ class ApplicationAccessService:
             _defer_application_access_audit(self.store, audit_payload)
         else:
             self._audit(audit_payload)
-        return decision
+        return ApplicationAccessDecisionReceipt(
+            decision=decision, grant=grant,
+            grant_set_digest=application_grant_set_digest(subject_grants) if capture_grant_set else None,
+        )
 
 
 __all__ = [

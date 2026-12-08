@@ -34,6 +34,8 @@ def current_application() -> dict[str, Any] | None:
             "package_digest": envelope.binding.package_digest,
             "tool_ref": f"tool:{skill_name}:{envelope.binding.entry_point.removeprefix(skill_name + '.')}",
             "permission_id": envelope.permission_id,
+            "app_capability": envelope.app_capability,
+            "_ingress_authorized_permission_id": envelope.permission_id,
             "subject_ref": envelope.principal.subject.ref(),
             "holder_ref": envelope.principal.holder_ref,
             "session_ref": envelope.principal.session_ref,

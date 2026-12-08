@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from adaos.domain.application import ApplicationRelease
+from adaos.domain.application_access import ApplicationPermissionProfile, normalize_application_roles
 from adaos.domain.artifact_release import (
     ArtifactSourceRef, ProjectCompositionLock, ProjectMemberLock, ProjectRelease, sha256_digest,
 )
@@ -41,6 +42,25 @@ def principal(user="owner", session=None):
     return InvocationPrincipal(actor, subject, f"session:{session}" if session else None)
 
 
+def operation_profile():
+    return ApplicationPermissionProfile.from_mapping({
+        "schema": "adaos.application.permission_profile.v1",
+        "required": [
+            {"id": "workspace.read", "purpose": "Read fixture state"},
+            {"id": "workspace.write", "purpose": "Write fixture state"},
+            {"id": "storage.blob", "purpose": "Store fixture attachments"},
+        ],
+        "optional": [],
+    })
+
+
+def operation_roles(profile):
+    return normalize_application_roles([{
+        "id": "operator", "title": "Operator", "grants": ["app.view", "app.write"],
+        "assignable_to": ["owner", "member"], "requires_permissions": [],
+    }], known_permissions=profile.flat_permissions)
+
+
 @pytest.fixture
 def world(tmp_path):
     state = tmp_path / "state"
@@ -51,7 +71,61 @@ def world(tmp_path):
     )
     root = tmp_path / "worker"
     root.mkdir()
-    (root / "skill.yaml").write_text("name: worker\nversion: 1.0.0\n", encoding="utf-8")
+    tools = []
+    for tool, effect, permission, capability in (
+        ("read", "read_only", "workspace.read", "app.view"),
+        ("write", "local_write", "workspace.write", "app.write"),
+        ("upload", "local_write", "workspace.write", "app.write"),
+        ("read_attachment", "read_only", "workspace.read", "app.view"),
+    ):
+        tools.append({
+            "name": tool, "entry": f"handlers.main:{tool}", "side_effects": effect,
+            "permissions": [permission, "storage.blob"],
+            "application_access": {"permission": permission, "capability": capability},
+        })
+    # JSON is also a valid YAML document. Build and materialize the actual
+    # immutable package rather than testing a fabricated tool-manager result.
+    (root / "skill.yaml").write_bytes(json.dumps({
+        "name": "worker", "version": "1.0.0", "capabilities": ["workspace.read", "workspace.write", "storage.blob"],
+        "tools": tools,
+    }).encode())
+    handlers = root / "handlers"
+    handlers.mkdir()
+    (handlers / "__init__.py").write_bytes(b"")
+    (handlers / "main.py").write_text(
+        """from adaos.sdk import access
+from adaos.sdk.data import blob
+from adaos.services.agent_context import get_ctx
+import time
+
+def read(value=None, require_other=False):
+    access.require("workspace.read")
+    if require_other:
+        access.require("workspace.write")
+    app = access.application()
+    invocation = access.invocation()
+    return {"value": value, "application": app["application_id"],
+            "provider": app["provider_application_id"], "invocation_id": invocation["invocation_id"],
+            "modal_ref": invocation["modal_ref"], "caller": access.caller()}
+
+def write(value=None, delay=0):
+    access.require("workspace.write")
+    path = get_ctx().paths.state_dir() / "fixture-write-count.txt"
+    count = int(path.read_text() or "0") if path.is_file() else 0
+    path.write_text(str(count + 1))
+    if delay:
+        time.sleep(float(delay))
+    return {"count": count + 1, "value": value, "invocation_id": access.invocation()["invocation_id"]}
+
+def upload():
+    access.require("workspace.write")
+    return blob.put_upload()
+
+def read_attachment(ref):
+    access.require("workspace.read")
+    blob.read_bytes(ref)
+    return {"ok": True, "ref": ref}
+""", encoding="utf-8")
     ui = {
         "apps": [{"id": "worker_app", "title": "Worker", "launchModal": "worker_modal"}],
         "registry": {"modals": {"worker_modal": {"title": "Worker", "schema": {"widgets": []}}}},
@@ -71,14 +145,16 @@ def world(tmp_path):
         entrypoints=({"id": "main", "presentation": "worker_app", "default": True},),
         compatibility={}, lifecycle={},
     )
+    profile = operation_profile()
     project = ProjectRelease(
         project_id=app.legacy_project_id, version=package.version, source_ref=source,
-        components=(package,), composition_lock=lock,
+        components=(package,), composition_lock=lock, permissions=profile.flat_permissions,
     ).seal()
     release = ApplicationRelease(
         application_id=app.application_id, publisher_ref=app.publisher_ref,
         project_release=project, accepted_candidate_id="modal-candidate",
         acceptance_evidence=({"status": "passed"},), provenance_refs=(project.release_digest,),
+        permission_profile=profile, application_roles=operation_roles(profile),
     )
     store.save_application(app, expected_revision=0)
     store.put_release(release)

@@ -21,6 +21,8 @@ from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
 class _InvocationState:
     ingress: dict[str, str | None]
     envelope: InvocationEnvelope | None = None
+    executing: bool = False
+    attempt: Any = None
 
 
 _INVOCATION: ContextVar[_InvocationState | None] = ContextVar(
@@ -50,8 +52,43 @@ def current_envelope() -> InvocationEnvelope | None:
     return value.envelope if value is not None else None
 
 
+def invocation_is_executing() -> bool:
+    value = _INVOCATION.get()
+    return bool(value and value.executing)
+
+
+def invocation_is_accepted() -> bool:
+    value = _INVOCATION.get()
+    return bool(value and value.executing and value.attempt is not None and value.attempt.accepted())
+
+
 @contextmanager
-def admitted_invocation(envelope: InvocationEnvelope) -> Iterator[None]:
+def invocation_execution_scope() -> Iterator[None]:
+    """Mark the actual executor hop; a nested operation needs child admission."""
+    value = _INVOCATION.get()
+    if value is None or value.envelope is None:
+        yield
+        return
+    if value.executing:
+        raise InvocationAdmissionError("authority_invalid", "nested_admission_required")
+    marker = _INVOCATION.set(_InvocationState(value.ingress, value.envelope, True, value.attempt))
+    try:
+        yield
+    finally:
+        _INVOCATION.reset(marker)
+
+
+def mark_invocation_accepted() -> None:
+    value = _INVOCATION.get()
+    if value is None or value.envelope is None:
+        return
+    if not value.executing or value.attempt is None:
+        raise InvocationAdmissionError("authority_invalid", "invocation_attempt_missing")
+    value.attempt.accept()
+
+
+@contextmanager
+def admitted_invocation(envelope: InvocationEnvelope, *, attempt: Any = None) -> Iterator[None]:
     """Promote the same trusted ingress to one immutable admitted identity.
 
     Do not create a parallel ambient authority stack. A future child adapter
@@ -71,7 +108,9 @@ def admitted_invocation(envelope: InvocationEnvelope) -> Iterator[None]:
         or value.ingress.get("webspace_id") != envelope.origin.webspace_id
     ):
         raise InvocationAdmissionError("authority_invalid", "invocation_ingress_mismatch")
-    marker = _INVOCATION.set(_InvocationState(dict(value.ingress), envelope))
+    if attempt is not None and attempt.envelope != envelope:
+        raise InvocationAdmissionError("authority_invalid", "attempt_envelope_mismatch")
+    marker = _INVOCATION.set(_InvocationState(dict(value.ingress), envelope, False, attempt))
     try:
         yield
     finally:
