@@ -246,6 +246,7 @@ async def _router_test_lifecycle(monkeypatch, anyio_backend):
         return _AsyncDoc(documents.setdefault(str(webspace_id), _Doc()))
 
     monkeypatch.setattr(RouterService, "start", tracked_start)
+    monkeypatch.setattr(router_service_module, "selected_application", lambda *args, **kwargs: None)
     monkeypatch.setattr(router_service_module, "async_get_ydoc", document)
     monkeypatch.setattr(router_service_module, "async_read_ydoc", document)
     monkeypatch.setattr(router_service_module, "ystore_write_metadata", lambda **kwargs: _MetaCtx())
@@ -1546,7 +1547,8 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     dialog_runtime.reset_all()
 
 
-async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypatch) -> None:
+@pytest.mark.parametrize("runtime", ["workspace", "trial"])
+async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypatch, runtime) -> None:
     from adaos.services import conversation_store, dialog_runtime
     from adaos.services.agent_context import get_ctx as actual_ctx
     from adaos.services.nlu import teacher_confirmation_runtime, voice_control
@@ -1606,7 +1608,19 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
             },
         }
 
-    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(run_tool=_run_tool))
+    if runtime == "trial":
+        trial_ctx = SimpleNamespace()
+        def trial_tool(*args, **kwargs):
+            assert actual_ctx() is trial_ctx
+            return _run_tool(*args, **kwargs)
+        def exact(_ctx, desk, app, release, kind, component, *, workspace_classified):
+            assert (desk, app, release, kind, component) == (webspace_id, "adaos_builder", "exact-release", "skill", "builder_skill")
+            return SimpleNamespace(ready_manager=lambda _skill: SimpleNamespace(ctx=trial_ctx, run_tool=trial_tool))
+        authority = SimpleNamespace(application_id="adaos_builder", release_digest="exact-release", runtime_root_ref="trial:candidate")
+        monkeypatch.setattr(router_service_module, "selected_application", lambda *a, **k: authority)
+        monkeypatch.setattr(router_service_module, "selected_trial_exact", exact)
+    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(
+        run_tool=_run_tool if runtime == "workspace" else forbidden, run_dev_tool=forbidden))
     dialog_runtime.reset_all()
     router = RouterService(eventbus=bus, base_dir=Path("."))
     async def ignore_notify(_event):
@@ -1834,7 +1848,7 @@ async def test_voice_chat_requested_builder_channel_uses_authoritative_dev_runti
     dialog_runtime.reset_all()
 
 
-async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_when_tool_missing(monkeypatch) -> None:
+async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_when_tool_missing(monkeypatch, tmp_path) -> None:
     from adaos.services import dialog_runtime
 
     bus = LocalEventBus()
@@ -1850,7 +1864,7 @@ async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_wh
                 node_id="hub-node",
                 root_settings=SimpleNamespace(llm=SimpleNamespace(allow_nlu_teacher=True)),
             ),
-            paths=SimpleNamespace(skills_workspace_dir=lambda: Path(".")),
+            paths=SimpleNamespace(skills_workspace_dir=lambda: Path("."), dev_skills_dir=lambda: tmp_path),
             skill_ctx=_SkillCtx(),
             skills_repo=None,
             sql=None,
@@ -1868,7 +1882,9 @@ async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_wh
     def _run_tool(*_args, **_kwargs):
         raise RuntimeError("no versions installed")
 
-    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(run_tool=_run_tool))
+    (tmp_path / "builder_skill").mkdir()
+    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(
+        run_tool=_run_tool, run_dev_tool=lambda *a, **k: pytest.fail("A failed installed Builder invoked DEV")))
     dialog_runtime.reset_all()
     router = RouterService(eventbus=bus, base_dir=Path("."))
     await router.start()

@@ -22,6 +22,9 @@ import logging
 from adaos.domain import Event
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx
+from adaos.services.agent_context import use_ctx
+from adaos.services.applications.runtime_selection import selected_application, selected_trial_exact
+from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 from adaos.services.node_config import load_config
 from adaos.services.runtime_identity import (
     runtime_instance_id,
@@ -4706,16 +4709,29 @@ class RouterService:
                             total_ms,
                         )
                         return complete_timing(result)
+                    authority = selected_application(ctx, webspace_id, "skill", skill, workspace_is_dev=False)
+                    runtime = "workspace"
                     try:
-                        result = mgr.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True)
+                        if authority is not None and authority.runtime_root_ref != "workspace":
+                            trial = selected_trial_exact(ctx, webspace_id, authority.application_id,
+                                authority.release_digest, "skill", skill, workspace_classified=True)
+                            if trial is None:
+                                raise TrialRuntimeUnavailable("The selected Trial is unavailable in this Webspace")
+                            runtime = "trial"
+                            trial_manager = trial.ready_manager(skill)
+                            with use_ctx(trial_manager.ctx):
+                                result = trial_manager.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True)
+                        else:
+                            result = mgr.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True)
                         run_ms = (time.perf_counter() - run_started) * 1000.0
                         total_ms = (time.perf_counter() - worker_started) * 1000.0
                         log.log(
                             _dialog_timing_level(total_ms),
-                            "dialog runtime tool run completed skill=%s tool=%s webspace=%s fallback=workspace manager_ms=%.1f run_ms=%.1f total_ms=%.1f queue_ms=%s trace_id=%s source_message_id=%s",
+                            "dialog runtime tool run completed skill=%s tool=%s webspace=%s runtime=%s manager_ms=%.1f run_ms=%.1f total_ms=%.1f queue_ms=%s trace_id=%s source_message_id=%s",
                             skill,
                             tool,
                             webspace_id,
+                            runtime,
                             manager_ms,
                             run_ms,
                             total_ms,
@@ -4725,12 +4741,14 @@ class RouterService:
                         )
                         return complete_timing(result)
                     except Exception as workspace_exc:
-                        if not _dialog_runtime_dev_fallback_allowed(skill, workspace_exc) or not hasattr(mgr, "run_dev_tool"):
+                        if authority is not None or not _dialog_runtime_dev_fallback_allowed(skill, workspace_exc) or not hasattr(mgr, "run_dev_tool"):
                             log.warning(
-                                "dialog runtime tool run failed skill=%s tool=%s webspace=%s fallback=none manager_ms=%.1f run_ms=%.1f total_ms=%.1f",
+                                "dialog runtime tool run failed skill=%s tool=%s webspace=%s runtime=%s error_class=%s manager_ms=%.1f run_ms=%.1f total_ms=%.1f",
                                 skill,
                                 tool,
                                 webspace_id,
+                                runtime,
+                                type(workspace_exc).__name__,
                                 manager_ms,
                                 (time.perf_counter() - run_started) * 1000.0,
                                 (time.perf_counter() - worker_started) * 1000.0,
@@ -5340,10 +5358,11 @@ class RouterService:
             )
             if not isinstance(result, dict) or not bool(result.get("ok")):
                 logging.getLogger("adaos.router.voice_chat").warning(
-                    "dialog follow-up tool returned non-ok skill=%s tool=%s result=%r",
+                    "dialog follow-up tool returned non-ok skill=%s tool=%s result_type=%s explicit_outcome=%s",
                     skill,
                     tool,
-                    result,
+                    type(result).__name__,
+                    isinstance(result, dict) and "ok" in result,
                 )
                 _record_voice_turn_trace(
                     webspace_id,
@@ -5366,8 +5385,8 @@ class RouterService:
                         channel_id,
                         action_meta,
                         target_node_id,
-                        error_class=str(result.get("error") or result.get("status") or "tool_non_ok"),
-                        failure=result,
+                        error_class=str(result.get("error") or result.get("status") or "tool_non_ok") if isinstance(result, dict) else "tool_non_ok",
+                        failure=result if isinstance(result, dict) else None,
                     )
                 except Exception:
                     logging.getLogger("adaos.router.voice_chat").debug(

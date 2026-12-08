@@ -206,8 +206,6 @@ def _dialog_runtime_failure_is_unavailable(exc: BaseException) -> bool:
 
 def _dialog_runtime_dev_fallback_allowed(skill_id: Any, exc: BaseException) -> bool:
     token = str(skill_id or "").strip()
-    if token == BUILDER_SKILL_ID:
-        return True
     if token != CONVERSATION_COMPANIONS_SKILL_ID:
         return False
     return _dialog_runtime_failure_is_unavailable(exc)
