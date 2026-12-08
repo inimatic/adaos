@@ -862,6 +862,18 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1
 
+    def invocation_launch_profile(
+        self, webspace_id: str, scenario_id: str, identity: Mapping[str, Any],
+        surfaces: list[dict[str, str]],
+    ) -> dict[str, Any] | None:
+        from .registry_launch_profiles import launch_profile
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None:
+                return None
+            return launch_profile(con, webspace_id, scenario_id, identity, surfaces)
+
     def finish_operation(self, intent: NavigationIntent, value: ApplicationOperation) -> None:
         from .registry_operations import apply_operation_summary, operation_summary_payload
 

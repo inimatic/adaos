@@ -1442,11 +1442,34 @@ class WebspaceResolutionService:
         identity = operations.coerce_dict(materialization_contract.get("identity") or {})
         projection_scenario = str(resolved.scenario_id or ui_map.get("current_scenario") or "").strip()
         scope = projection_scope(identity, resolved.source_mode)
+        # Advertise only this rendered cut's selected exact launchers/page.
+        # This is one APREG query over actual presentation refs, not a
+        # per-widget authority lookup. Client-visible metadata is a hint
+        # only; the issuer still consults the private resolver receipt.
+        invocation_profile = None
+        launch_surfaces = getattr(resolved, "launch_surfaces", None)
+        if isinstance(launch_surfaces, list) and str(resolved.source_mode).lower() != "dev":
+            try:
+                from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+                state = Path(getattr(runtime.ctx, "authority_state_dir", None) or runtime.ctx.paths.state_dir())
+                invocation_profile = ApplicationRegistryProjection(state).navigation.invocation_launch_profile(
+                    webspace_id, projection_scenario, identity, launch_surfaces,
+                )
+            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
+                # The new profile is an opt-in migration observation. Its
+                # absence is not permission or a successful admission.
+                logging.getLogger(__name__).debug("invocation launch profile unavailable webspace=%s", webspace_id)
+        materialization_contract = dict(materialization_contract)
+        materialization_contract.pop("invocation_context_profile", None)
+        if invocation_profile is not None:
+            materialization_contract["invocation_context_profile"] = invocation_profile
         payload_hash = operations.fingerprint_json_like({
             "scenario_id": resolved.scenario_id,
             "identity": identity,
             "branches": {key: value for key, value in resolved_branch_fingerprints.items()
                          if key not in {"runtime.environment", "runtime.materialization"}},
+            **({"invocation_context_profile": invocation_profile} if invocation_profile is not None else {}),
         })
         previous_contract = operations.coerce_dict(runtime_map.get("materialization") or {})
         generation = (previous_contract.get("generation")

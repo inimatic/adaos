@@ -297,6 +297,24 @@ def test_resolver_keeps_only_actual_winning_launcher_and_modal(world):
     assert local_immutable_ui_source({**decl, "node_id": "remote"}, "local") is None
 
 
+def test_browser_profile_qualifies_only_exact_selected_launcher_and_page(world, monkeypatch):
+    navigation = world.service.authority.navigation
+    monkeypatch.setattr(world.store, "list_applications",
+                        lambda *a, **kw: pytest.fail("launch profile cannot enumerate definitions"))
+    unregistered = replace(world.surface, presentation_ref="unregistered", launcher_id="unregistered")
+    profile = navigation.invocation_launch_profile(
+        "desktop", "web_desktop", world.contract["identity"], [
+            world.surface.to_dict(), unregistered.to_dict(),
+        ],
+    )
+    assert profile["page"] == {"application_id": "desktop-host", "release_digest": world.host_release.release_digest}
+    assert len(profile["modals"]) == 1
+    assert profile["modals"][0]["application_id"] == "modal-app"
+    assert navigation.invocation_launch_profile(
+        "another-desktop", "web_desktop", world.contract["identity"], [world.surface.to_dict()],
+    ) is None
+
+
 def test_actual_resolution_and_apply_preserve_private_launch_receipt(world, monkeypatch):
     import y_py as Y
     from adaos.services.agent_context import get_ctx
@@ -304,6 +322,7 @@ def test_actual_resolution_and_apply_preserve_private_launch_receipt(world, monk
 
     monkeypatch.setattr(runtime_module, "_local_node_id", lambda: "local")
     runtime = runtime_module.WebspaceScenarioRuntime(get_ctx())
+    runtime.ctx.authority_state_dir = world.state
     declaration = runtime._load_webui(
         "worker", "trial", root_override=world.root.parent,
         source_authority_override="immutable_trial_workspace",
@@ -331,6 +350,12 @@ def test_actual_resolution_and_apply_preserve_private_launch_receipt(world, monk
         modal_id=world.surface.modal_id, launcher_id=world.surface.launcher_id,
     )
     assert observed.launcher == world.surface
+    marker = json.loads(doc.get_map("runtime").to_json())["materialization"]
+    profile = marker["invocation_context_profile"]
+    assert profile["page"]["application_id"] == "desktop-host"
+    assert profile["modals"][0]["application_id"] == "modal-app"
+    assert profile["modals"][0]["modal_id"] == world.surface.modal_id
+    assert "invocation_context_ref" not in str(profile)
     assert "_launch_surfaces" not in doc.get_map("runtime").to_json()
     assert "ui_source_digest" not in doc.get_map("runtime").to_json()
     # A scenario-authored collision is not the actual package modal, even
