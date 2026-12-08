@@ -2096,6 +2096,11 @@ def _mount_browser_assets_static(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def _runtime_context(app: FastAPI):
+    from adaos.adapters.db.access_link_store import require_indexed_access_controller
+
+    # An old Supervisor must reject this candidate *before* prewarm becomes
+    # ready, not after retiring its legacy writer during promotion.
+    require_indexed_access_controller()
     # Runtime internals remain lazy so AgentContext initialization completes
     # before gateway and subnet modules resolve their dependencies.
     from adaos.services.yjs.gateway import start_y_server, stop_y_server
@@ -4365,6 +4370,16 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
             "runtime": _runtime_identity_public_payload(),
             "reconnect": None,
         }
+
+    from adaos.adapters.db.access_link_store import require_indexed_access_controller
+
+    try:
+        require_indexed_access_controller()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"ok": False, "error": "access_link_store_requires_qualified_supervisor"},
+        ) from exc
 
     boot_readiness = _runtime_boot_readiness_payload()
     if not bool(boot_readiness.get("ready")):

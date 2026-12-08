@@ -84,6 +84,20 @@ def test_passive_and_unqualified_supervisor_cannot_migrate_policy(monkeypatch):
     assert indexed_access_link_store_active(get_ctx().sql)
 
 
+@pytest.mark.asyncio
+async def test_candidate_rejects_old_controller_before_runtime_prewarm(monkeypatch):
+    from adaos.apps.api.server import app, _runtime_context
+
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
+    monkeypatch.delenv(ACCESS_LINK_FORMAT_ENV, raising=False)
+    with pytest.raises(RuntimeError, match="requires_qualified_supervisor"):
+        async with _runtime_context(app):
+            pytest.fail("unqualified candidate reached startup")
+    assert not indexed_access_link_store_active(get_ctx().sql)
+
+
 def test_admission_reads_only_one_facts_row(monkeypatch):
     with access_link_transaction(write=True) as tx:
         for index in range(3000):
