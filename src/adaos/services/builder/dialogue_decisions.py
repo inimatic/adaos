@@ -238,6 +238,7 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
     """Lease an admitted choice, then retain the executing owner's bounded receipt for repeat delivery."""
     from adaos.sdk import workflow
     from adaos.services import conversation_store
+    from .semantic_request_scope import confirmed_decision
 
     choice = read_confirmed_action(response_id)
     if choice.get("reason") == "choice_changed":
@@ -259,7 +260,7 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
     if not dispatch or dispatch["status"] != "dispatching":
         return read_confirmed_action(response_id)
     try:
-        with _owner_caller(choice["user_ref"]):
+        with _owner_caller(choice["user_ref"]), confirmed_decision(choice):
             receipt = apply(choice)
         status = receipt["status"]
         if status not in {"succeeded", "dispatched", "input_required", "rejected", "outcome_unknown"}:

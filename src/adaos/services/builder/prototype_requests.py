@@ -77,6 +77,7 @@ def submit_request(
         raise ValueError("Builder Prototype request webspace_id is required")
     language = str(locale or "").strip().lower() or "en"
     meta = dict(metadata) if isinstance(metadata, Mapping) else {}
+    meta.pop("reviewed_native_edit", None)
     meta.setdefault("message_id", f"m.builder.request.{uuid4().hex}")
     source_ref = meta.get("source_message_id") if source_kind == "chat" else None
     from .task_spec import selected_target_ref
@@ -119,7 +120,7 @@ def submit_request(
         if not isinstance(expected_ui_revision, str) or not 1 <= len(expected_ui_revision.strip()) <= 180:
             raise ValueError("A retained prototype revision is required")
         payload["expected_ui_revision"] = expected_ui_revision.strip()
-    from .semantic_request_scope import request_target
+    from .semantic_request_scope import matches_reviewed_edit, request_target
     target_ref = None
     selected = meta.get('builder_selected_target') or {}
     from .semantic_edit_requests import parse_request
@@ -135,6 +136,20 @@ def submit_request(
                 raise ValueError('The selected semantic project and conversation target disagree')
         payload['_meta']['thread_id'] = thread_id
         payload['_meta']['builder_topic'] = {'scenario_id': selected['object_id'], 'thread_id': thread_id}
+    if source_kind == "chat":
+        submission = {
+            "project_ref": project_ref,
+            "change_ref": meta.get("builder_change_ref"),
+            "prototype_revision": payload.get("expected_ui_revision"),
+            "webspace_id": target_webspace,
+            "source_message_id": source_ref,
+            "conversation_id": meta.get("conversation_id"),
+            "thread_id": meta.get("thread_id"),
+            "response_id": meta["message_id"],
+            "input_text": text,
+        }
+        if matches_reviewed_edit(submission):
+            payload["_meta"]["reviewed_native_edit"] = True
     with request_target(target_ref):
         execution = port.submit_turn(payload, timeout_seconds=max(0.1, timeout_seconds))
     if not isinstance(execution, Mapping):

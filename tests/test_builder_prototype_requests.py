@@ -200,3 +200,32 @@ def test_chat_edit_receipt_requires_evidence_from_the_addressed_owner(monkeypatc
                             metadata={"builder_selected_target": {"object_type": "scenario", "object_id": "harbor"}},
                             source_kind="chat", expected_ui_revision="017")
     assert result["sdk"]["decision_outcome"] == outcome
+
+
+def test_only_the_original_signed_chat_edit_enables_its_reviewed_plan():
+    from adaos.services.builder.semantic_request_scope import confirmed_decision
+
+    choice = {"operation": "builder.prototype.edit", "input_text": "Make the approved prototype",
+              "project_ref": "scenario:harbor", "change_ref": "change:one", "prototype_revision": "017",
+              "webspace_id": "desktop", "thread_id": "prompt-project:scenario:harbor", "conversation_id": "c1",
+              "source_message_id": "m.author", "response_id": "response.signed"}
+    meta = {"builder_selected_target": {"object_type": "scenario", "object_id": "harbor"},
+            "builder_change_ref": choice["change_ref"], "source_message_id": choice["source_message_id"],
+            "message_id": choice["response_id"], "conversation_id": "c1", "thread_id": choice["thread_id"],
+            "reviewed_native_edit": True}
+    port = FakePrototypeExecution()
+
+    def submit(metadata, source_kind="chat"):
+        return submit_request(port, choice["input_text"], source_kind=source_kind, locale="en", webspace_id="desktop",
+                              metadata=metadata, expected_ui_revision="017")
+
+    with confirmed_decision(choice):
+        submit(meta)
+        assert port.turns[-1][0]["_meta"]["reviewed_native_edit"] is True
+        for key in ("builder_change_ref", "message_id", "source_message_id", "conversation_id"):
+            with pytest.raises(ValueError, match="confirmed edit"):
+                submit({**meta, key: "another"})
+        assert len(port.turns) == 1
+    for source_kind in ("chat", "api", "e2e", "unknown"):
+        submit(meta, source_kind)
+        assert "reviewed_native_edit" not in port.turns[-1][0]["_meta"]
