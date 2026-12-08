@@ -103,6 +103,10 @@ def materialize_response(
     stored: dict[str, Any] | None = None
     publication_receipt: dict[str, Any] | None = None
     if text and "text_tail" in targets:
+        inference_reply = None
+        if source in ("router.voice_chat", "nlu.dispatcher") and owner == "skill:builder_skill":
+            from adaos.services.conversation_inference import reply_for
+            inference_reply = reply_for((meta or {}).get("source_message_id"), webspace_id, conversation_id, owner, thread=thread_id)
         existing = _matching_chat_append(
             materialized_chat_appends or (),
             text=text,
@@ -115,7 +119,7 @@ def materialize_response(
             published.append(dict(existing))
         else:
             payload = {
-                "id": str(envelope.get("message_id") or _make_message_id()),
+                "id": inference_reply or str(envelope.get("message_id") or _make_message_id()),
                 "from": "hub",
                 "text": text,
                 "ts": time.time(),

@@ -885,3 +885,48 @@ def test_provider_retry_cap_is_validated_as_transport_metadata():
     for value in (True, "1", 0, 5, 1.5):
         with pytest.raises(ValueError, match="provider_max_attempts"):
             _llm_root_payload([], provider_max_attempts=value)
+def test_durable_cancellation_addresses_only_the_accepted_job(monkeypatch):
+    import threading
+    from adaos.sdk.llm import llm_client as client
+    from adaos.services.root.client import RootHttpError
+    stop = threading.Event()
+    calls = []
+
+    def submit(*args, **kwargs):
+        calls.append("submit")
+        stop.set()
+        return {"job_id": "job.one", "status": "queued", "_client": {"base_url": "https://root.test"}}
+
+    monkeypatch.setattr(client, "submit_response_job", submit)
+    monkeypatch.setattr(client, "_legacy_http_enabled", lambda: True)
+    monkeypatch.setattr(client, "cancel_response_job", lambda job_id, **kwargs: calls.append((job_id, kwargs["base_url"])))
+    with pytest.raises(InterruptedError, match="cancelled"):
+        client.send_response([], durable=True, cancelled=stop)
+    assert calls == ["submit", ("job.one", "https://root.test")]
+    with pytest.raises(InterruptedError, match="before submission"):
+        client.send_response([], durable=True, cancelled=stop)
+    monkeypatch.setattr(client, "submit_response_job", lambda *a, **k: {
+        "job_id": "job.failed", "status": "failed", "error": {"error": "llm_upstream_error", "status": 503}})
+    with pytest.raises(RootHttpError) as failed:
+        client.send_response([], durable=True)
+    assert failed.value.status_code == 503
+
+def test_conversation_observation_timeout_resumes_the_same_job_without_repaying(monkeypatch):
+    from adaos.sdk.llm import llm_client as llm
+
+    submits, polls = [], []
+    def submit(*args, **kwargs):
+        submits.append(kwargs['request_id'])
+        return {'job_id': 'paid-job', 'status': 'queued', '_client': {'base_url': 'https://root.test'}}
+    def wait(job_id, **kwargs):
+        polls.append((job_id, kwargs['base_url'], kwargs['timeout_s']))
+        if len(polls) == 1:
+            raise llm.LlmJobWaitTimeout(dict(job_id=job_id, root_status='queued', reason='wait_budget_exhausted',
+                                                elapsed_ms=60000, last_poll_error=None))
+        return {'job_id': job_id, 'status': 'succeeded', 'output_text': 'ready'}
+    monkeypatch.setattr(llm,'submit_response_job',submit)
+    monkeypatch.setattr(llm,'wait_response_job',wait)
+    result = llm.send_response([], durable=True, request_id='original', timeout=60, on_admission=lambda _: None)
+    assert submits == ['original']
+    assert polls == [('paid-job','https://root.test',60)] * 2
+    assert result['output_text'] == 'ready'

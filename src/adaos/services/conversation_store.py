@@ -14,7 +14,7 @@ from adaos.services.conversation_action_semantics import validate_effect_asserti
 from adaos.services import conversation_interaction_updates as interaction_updates
 
 
-_CONVERSATION_SCHEMA_VERSION = 5
+_CONVERSATION_SCHEMA_VERSION = 8
 
 
 def _publish_interaction_projection_invalidation(kind: str) -> None:
@@ -177,6 +177,22 @@ _SCHEMA = (
         UNIQUE (conversation_id, seq),
         UNIQUE (conversation_id, idempotency_key)
     );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_inference_turns (
+        source_id TEXT PRIMARY KEY, reply_id TEXT NOT NULL UNIQUE,
+        job_id TEXT NOT NULL, step INTEGER NOT NULL, reason TEXT NOT NULL, revision INTEGER NOT NULL,
+        opened_at REAL NOT NULL, language TEXT NOT NULL, principal TEXT NOT NULL,
+        pid INTEGER NOT NULL, birth INTEGER NOT NULL, route_json TEXT,
+        external_id TEXT, delivered_revision INTEGER NOT NULL DEFAULT 0, web_revision INTEGER NOT NULL DEFAULT 0,
+        inflight_json TEXT, next_at REAL NOT NULL, lease_token TEXT, lease_until REAL NOT NULL DEFAULT 0,
+        delivery_done INTEGER NOT NULL DEFAULT 0, abandoned_since REAL, delivery_outcome TEXT,
+        recovery_json TEXT, observe_after REAL NOT NULL DEFAULT 0
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_conversation_inference_due
+        ON conversation_inference_turns(delivery_done,next_at);
     """,
     """
     CREATE TABLE IF NOT EXISTS conversation_transport_ingress (
@@ -547,6 +563,10 @@ _RETENTION_REDACTION_COLUMNS = (
 )
 _MESSAGE_THREAD_COLUMNS = (("thread_id", "TEXT"),)
 _SCHEMA_COLUMN_MIGRATIONS = {
+    "conversation_inference_turns": (
+        ("abandoned_since", "REAL"), ("delivery_outcome", "TEXT"),
+        ("recovery_json", "TEXT"), ("observe_after", "REAL NOT NULL DEFAULT 0"),
+    ),
     "conversation_conversations": _RETENTION_REDACTION_COLUMNS,
     "conversation_messages": _MESSAGE_THREAD_COLUMNS + _RETENTION_REDACTION_COLUMNS,
     "conversation_memory_items": _RETENTION_REDACTION_COLUMNS,

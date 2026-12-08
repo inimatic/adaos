@@ -137,13 +137,15 @@ def cancel(job_id: str) -> dict:
 
 
 def stream(*, model, inputs, instructions='', expected_binding, cancelled=None,
-           request_id=None, on_citations=None, on_tool_telemetry=None, **options) -> Iterator[str]:
+           request_id=None, on_citations=None, on_tool_telemetry=None, on_admission=None, **options) -> Iterator[str]:
     """Observe text deltas from one Core attempt; reuse request_id on transport retry."""
     cancelled = cancelled or threading.Event()
     record = submit(request_id=request_id or uuid4().hex, model=model, inputs=inputs,
                     instructions=instructions, expected_binding=expected_binding, **options)
     offset = 0
     while True:
+        if on_admission is not None:
+            on_admission(record)
         if cancelled.is_set():
             cancel(record['job_id'])
             return

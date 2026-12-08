@@ -105,20 +105,20 @@ def provider_receipt_committed(receipt: Mapping[str, Any]) -> None:
         wake()
 
 
-def _address_digest(transport: str, message_id: str) -> str:
+def edit_address_digest(transport: str, message_id: str) -> str:
     return hashlib.sha256(json.dumps([transport, message_id], separators=(",", ":")).encode()).hexdigest()
 
 
 def validate_provider_receipt(receipt: Mapping[str, Any]) -> None:
     """Verify positive proof even after the completed projection has been cleaned up."""
     key = str(receipt.get("operation_key") or "")
-    if not key.startswith("ia-edit:") or receipt.get("delivered") is not True:
+    if not key.startswith(("ia-edit:", "inference-edit:")) or receipt.get("delivered") is not True:
         return
     fields = key.split(":")
     ids = receipt.get("external_message_ids")
     transport = receipt.get("transport")
     if (len(fields) != 3 or transport not in {"telegram", "max"} or not isinstance(ids, list)
-            or len(ids) != 1 or not isinstance(ids[0], str) or fields[2] != _address_digest(transport, ids[0])):
+            or len(ids) != 1 or not isinstance(ids[0], str) or fields[2] != edit_address_digest(transport, ids[0])):
         raise ValueError("Interaction edit receipt does not match the original provider message")
 
 
@@ -190,7 +190,7 @@ def reconcile_once(bus, *, now=None) -> bool:
         row = con.execute("SELECT * FROM conversation_interaction_message_edits WHERE response_id=?", (hit[0],)).fetchone()
         stage = row["sending"] or row["desired"]
         copy = json.loads(row["copy_json"])
-        key = "ia-edit:" + hashlib.sha256(f"{hit[0]}:{stage}".encode()).hexdigest() + ":" + _address_digest(
+        key = "ia-edit:" + hashlib.sha256(f"{hit[0]}:{stage}".encode()).hexdigest() + ":" + edit_address_digest(
             copy["transport"], copy["message_id"])
         lease = uuid.uuid4().hex
         con.execute("""UPDATE conversation_interaction_message_edits SET sending=?,lease=?,due=?,

@@ -95,7 +95,7 @@ def complete(receipt: Mapping[str, Any]) -> None:
         row = con.execute('SELECT * FROM max_outbound_attempts WHERE attempt_id=?', (receipt['delivery_attempt_id'],)).fetchone()
         if not row or row['operation_key'] != receipt['operation_key']:
             raise ValueError('MAX receipt identity mismatch')
-        if row['operation_key'].startswith('ia-edit:'):
+        if row['operation_key'].startswith(('ia-edit:', 'inference-edit:')):
             from adaos.services.conversation_interaction_updates import validate_provider_receipt
             validate_provider_receipt(receipt)
         request = json.loads(row['request_json'])

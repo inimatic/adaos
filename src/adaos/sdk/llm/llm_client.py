@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import re
+import threading
 import time
 
 import requests
@@ -734,13 +735,18 @@ def send_response(
     spend_run_id: str | None = None,
     spend_reserve_usd: float | None = None,
     generation_plan: Mapping[str, Any] | None = None,
+    durable: bool = False,
+    on_admission: Callable[[Mapping[str, Any]], None] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> Dict[str, Any]:
     """
     Send a message batch to the Root LLM proxy (Responses API wrapper).
 
     Returns dict with raw response plus convenience "output_text" field.
     """
-    if spend_scope:
+    if spend_scope or durable or on_admission is not None:
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError("Inference was cancelled before submission")
         # A budgeted synchronous caller uses the same durable attempt owner;
         # no legacy direct-response path can bypass its reservation boundary.
         job = submit_response_job(messages, model=model, temperature=temperature, max_tokens=max_tokens,
@@ -751,8 +757,35 @@ def send_response(
             timeout=timeout, spend_scope=spend_scope, spend_run_id=spend_run_id, spend_reserve_usd=spend_reserve_usd,
             generation_plan=generation_plan)
         admission = job.get('context_admission')
-        if job.get('status') != 'succeeded':
-            job = wait_response_job(job['job_id'], base_url=job.get('_client', {}).get('base_url'), timeout_s=timeout or 600)
+        if on_admission is not None:
+            on_admission(job)
+        if job.get('status') not in ('succeeded', 'failed', 'cancelled', 'canceled'):
+            observer = {}
+            if on_admission is not None:
+                observer['on_admission'] = on_admission
+            if cancelled is not None:
+                observer['cancelled'] = cancelled
+            while True:
+                try:
+                    job = wait_response_job(job['job_id'], base_url=job.get('_client', {}).get('base_url'),
+                                            timeout_s=timeout or 600, **observer)
+                    break
+                except LlmJobWaitTimeout as exc:
+                    # The HTTP observation budget can expire many times while a
+                    # verified conversation waits. Poll the same paid operation.
+                    if not (durable and on_admission and exc.observation.get('root_status') in ('running', 'queued')
+                            and exc.observation.get('reason') == 'wait_budget_exhausted'):
+                        raise
+        if durable and job.get('status') in ('failed', 'cancelled', 'canceled'):
+            error = job.get('error')
+            code = error.get('error') if isinstance(error, Mapping) else None
+            if job.get('recovery_required') is True or code == 'llm_outcome_unknown':
+                raise RootHttpError("Root is reconciling the dispatched request", status_code=409, error_code='llm_outcome_unknown')
+            if code == 'llm_cancelled' or job['status'] in ('cancelled', 'canceled'):
+                raise InterruptedError("Inference cancelled")
+            status = error.get('status') if isinstance(error, Mapping) else None
+            raise RootHttpError("Root inference failed", status_code=status if type(status) is int else 502,
+                                error_code=code if isinstance(code, str) else 'llm_job_failed')
         return {**job, **({'context_admission': admission} if admission else {})}
     root_payload, normalized_messages = _llm_root_payload(
         messages,
@@ -1450,6 +1483,19 @@ def get_response_job(
     return {}
 
 
+def cancel_response_job(job_id: str, *, base_url: str | None = None, timeout: float = 6) -> Dict[str, Any]:
+    """Cancel the queued job at its executing Root. A dispatched job reports a conflict."""
+    if not isinstance(job_id, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,150}", job_id):
+        raise ValueError("A valid inference job ID is required")
+    ctx = _current_ctx()
+    primary, cfg = _root_http_client(ctx)
+    home = _normalize_root_base_url(primary.base_url)
+    target = _normalize_root_base_url(base_url) if base_url else home
+    http = _root_http_for_base(primary, home, target, 0)
+    return http.request("POST", f"/v1/llm/jobs/{job_id}/cancel", json={},
+                        headers=_identity_headers(ctx, cfg), timeout=timeout)
+
+
 @contextmanager
 def _response_job_poll_session(
     base_url: str | None,
@@ -1481,6 +1527,8 @@ def _wait_response_job_loop(
     request_timeout: float | None = None,
     log_interval_s: float = 30,
     progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
+    on_admission: Callable[[Mapping[str, Any]], None] | None = None,
+    cancelled: threading.Event | None = None,
     _poll_http: Any | None = None,
     _poll_cfg: Any | None = None,
 ) -> Dict[str, Any]:
@@ -1501,7 +1549,10 @@ def _wait_response_job_loop(
     def pause(seconds: float) -> None:
         nonlocal sleep_wall_s, sleep_max_s
         pause_started = time.monotonic()
-        time.sleep(seconds)
+        if cancelled is None:
+            time.sleep(seconds)
+        else:
+            cancelled.wait(seconds)
         duration = time.monotonic() - pause_started
         sleep_wall_s += duration
         sleep_max_s = max(sleep_max_s, duration)
@@ -1541,6 +1592,11 @@ def _wait_response_job_loop(
         float(request_timeout or min(15, interval + 5)),
     )
     while True:
+        if cancelled is not None and cancelled.is_set():
+            # Only the executing Root can confirm cancellation. A racing
+            # dispatch or unavailable Root keeps its original job identity.
+            cancel_response_job(job_id, base_url=base_url)
+            raise InterruptedError("Queued inference cancelled")
         poll_count += 1
         try:
             poll_started = time.monotonic()
@@ -1588,6 +1644,8 @@ def _wait_response_job_loop(
             continue
         now = time.monotonic()
         consecutive_poll_errors = 0
+        if on_admission is not None:
+            on_admission(last)
         status = str(last.get("status") or "").lower()
         progress = last.get("progress") if isinstance(last.get("progress"), Mapping) else {}
         try:
@@ -1651,6 +1709,8 @@ def wait_response_job(
     request_timeout: float | None = None,
     log_interval_s: float = 30,
     progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
+    on_admission: Callable[[Mapping[str, Any]], None] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> Dict[str, Any]:
     wrapper_started = time.monotonic()
     interval = max(0.25, float(poll_interval_s))
@@ -1668,6 +1728,8 @@ def wait_response_job(
             request_timeout=request_timeout,
             log_interval_s=log_interval_s,
             progress_callback=progress_callback,
+            on_admission=on_admission,
+            cancelled=cancelled,
             _poll_http=poll_http,
             _poll_cfg=poll_cfg,
         )

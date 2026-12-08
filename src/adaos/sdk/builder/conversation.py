@@ -50,9 +50,11 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     Only the owning application may present/execute them. This call cannot change the project.
     """
     from adaos.services.builder import dialogue, dialogue_ingress
+    from adaos.services import conversation_inference
     from adaos.services.builder.conversation_turn import turn_view
     from adaos.services.builder.surface import builder_turn_decision
     from adaos.services.ai.chatgpt import AccountError
+    from adaos.sdk.llm.llm_client import LlmJobWaitTimeout
     from adaos.services.root.client import RootHttpError
     from httpx import TransportError
     from jsonschema import ValidationError
@@ -85,17 +87,24 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
             output = "".join(ai.stream(model=model, inputs=messages, instructions=dialogue.INSTRUCTIONS,
                                        expected_binding=profile["binding_ref"], text=tools.reply_format(),
                                        cancelled=cancelled, request_id=request_id,
+                                       on_admission=conversation_inference.observer(request_id, locale=language, dialogue_transport="personal"),
                                        toolset={"id": dialogue.TOOLSET, "view": tools.view, "history": tools.history, "evidence": tools.evidence},
                                        on_tool_telemetry=receipt.update))
             receipt["reads"] = [{key: entry[key] for key in ("name", "sections", "project_ref") if key in entry}
                                 for entry in receipt.get("tool_calls", ())]
         else:
             output, receipt = _root_dialogue(messages, model=model, tools=tools, request_id=request_id,
-                                             cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
+                                             cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id, locale=language)
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError("Builder dialogue cancelled")
         result = dialogue.inspect_reply(output, tools, locale=language)
+    except InterruptedError:
+        return unavailable("dialogue_cancelled")
     except RootHttpError as exc:
+        if exc.error_code == "llm_outcome_unknown":
+            return unavailable("dialogue_outcome_unknown")
+        if exc.status_code == 409 and exc.error_code == "llm_job_already_dispatched":
+            return unavailable("dialogue_already_dispatched")
         if exc.status_code in {401, 403}:
             return unavailable("dialogue_api_access")
         if _root_capacity_refusal(exc):
@@ -111,6 +120,12 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
             return unavailable("dialogue_personal_unavailable")
         connection = str(exc) in {"ai_connection_changed", "ai_connection_not_enabled"}
         return unavailable("dialogue_reconnect" if connection else "dialogue_provider_unavailable")
+    except LlmJobWaitTimeout as exc:
+        if conversation_inference.release_observer(request_id, exc.observation["job_id"]):
+            return {"ok": True, "status": "observing", "message_mode": "receipt_only",
+                    "message": conversation_inference.notice("processing", language),
+                    "proposals": [], "effects": [], "source_message_id": request_id}
+        return unavailable("dialogue_outcome_unknown")
     except (TimeoutError, TransportError):
         return unavailable("dialogue_provider_unavailable")
     except (ValueError, ValidationError):
@@ -297,10 +312,11 @@ def invoke_confirmed_workflow(response_id: str) -> dict[str, Any]:
     return dialogue_decisions.invoke_confirmed_workflow(response_id)
 
 
-def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id):
+def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id, locale=None):
     import json
     from adaos.sdk.llm.llm_client import send_response
     from adaos.services.builder import dialogue
+    from adaos.services import conversation_inference
 
     history = [{"role": "developer", "content": dialogue.INSTRUCTIONS}, *messages]
     reads = []
@@ -313,6 +329,9 @@ def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope
         choice = "required" if step == 0 else ("auto" if may_read else "none")
         result = send_response(history, model=model, profile_scope="development",
                                max_tokens=1700, timeout=60, request_id=f"{request_id}.dialogue.{step}",
+                               durable=True, cancelled=cancelled,
+                               on_admission=conversation_inference.observer(request_id, step=step, locale=locale,
+                                   dialogue_transport="root", context_read=any(r["name"] == dialogue.READ["name"] for r in reads)),
                                spend_scope=spend_scope, spend_run_id=spend_run_id, text=tools.reply_format(),
                                tools=definitions, tool_choice=choice, parallel_tool_calls=False)
         output = (result.get("response") or result).get("output") or []
@@ -348,6 +367,7 @@ def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=
     Pass the enclosing Run's API spend scope to charge both observations to it.
     """
     from adaos.services.builder.conversation_turn import FORMAT, INSTRUCTIONS, TOOLSET, TurnTools, inspect_proposal, turn_view
+    from adaos.services import conversation_inference
 
     if not isinstance(text, str) or not text.strip() or len(text) > 8000 or not request_id or len(request_id) > 180:
         raise ValueError("A bounded user turn and stable source message ID are required")
@@ -359,11 +379,12 @@ def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=
         from adaos.sdk import ai
         output = "".join(ai.stream(model=model, inputs=messages, instructions=INSTRUCTIONS,
                                    expected_binding=selection["binding_ref"], text=FORMAT, cancelled=cancelled,
-                                   request_id=request_id, toolset={"id": TOOLSET, "view": tools.view}))
+                                   request_id=request_id, toolset={"id": TOOLSET, "view": tools.view},
+                                   on_admission=conversation_inference.observer(request_id, locale=locale)))
         transport = "personal"
         receipt = {"tool": "read_builder_turn", "provider_calls": 2}
     else:
-        output, receipt = _root_turn(messages, model=model, tools=tools, request_id=request_id, cancelled=cancelled,
+        output, receipt = _root_turn(messages, model=model, tools=tools, request_id=request_id, cancelled=cancelled, locale=locale,
                                      spend_scope=spend_scope, spend_run_id=spend_run_id)
         transport = "root"
     result = inspect_proposal(output, tools, locale=locale or (frame.get("locale_context") or {}).get("locale"))
@@ -374,16 +395,19 @@ def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=
             "selection_source": source, "context_read": receipt}
 
 
-def _root_turn(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id):
+def _root_turn(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id, locale=None):
     import json
     from adaos.sdk.llm.llm_client import send_response
     from adaos.services.builder.conversation_turn import FORMAT, INSTRUCTIONS, READ
+    from adaos.services import conversation_inference
 
     def request(messages, suffix, **kwargs):
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError("Builder turn cancelled")
         return send_response(messages, model=model, profile_scope="development",
                              max_tokens=1250, timeout=60, request_id=f"{request_id}.{suffix}",
+                             durable=True, cancelled=cancelled,
+                             on_admission=conversation_inference.observer(request_id, step=int(suffix=="propose"), locale=locale),
                              spend_scope=spend_scope, spend_run_id=spend_run_id, **kwargs)
 
     history = [{"role": "developer", "content": INSTRUCTIONS}, *messages]

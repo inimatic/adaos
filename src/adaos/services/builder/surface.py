@@ -82,6 +82,17 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "dialogue_cancelled": {"en": "This dialogue request was cancelled.", "ru": "Запрос в этом диалоге отменён."},
+    "dialogue_recovery_access": {"en": "Builder could not read the original result with the current connection. Check the selected connection in Development.",
+                                 "ru": "Builder не смог прочитать исходный результат с текущим подключением. Проверьте выбранное подключение в разделе «Разработка»."},
+    "dialogue_recovery_context": {"en": "The saved model step is complete. Builder needs the current project context to continue. Send “Continue” in this conversation.",
+                                  "ru": "Сохранённый шаг модели завершён. Для продолжения Builder нужен актуальный контекст проекта. Напишите «Продолжить» в этой теме."},
+    "dialogue_outcome_unknown": {"en": "The provider received the request, but its result could not be confirmed. Builder has stopped automatic retries.",
+                                 "ru": "Запрос был отправлен провайдеру. Подтверждение результата отсутствует. Builder остановил автоматические повторы."},
+    "dialogue_already_dispatched": {
+        "en": "The provider had already started this request when you stopped waiting. Its usage may count toward your plan.",
+        "ru": "Когда вы остановили ожидание, провайдер уже выполнял запрос. Расход может быть учтён в подписке.",
+    },
     "dialogue_personal_limit": {"en": "Your personal ChatGPT plan has reached a usage limit. Check usage in ChatGPT and repeat this message when usage becomes available.",
                                "ru": "Личный план ChatGPT достиг лимита. Проверьте расход в ChatGPT и повторите сообщение, когда лимит обновится."},
     "dialogue_personal_unavailable": {"en": "Your personal ChatGPT plan is temporarily unavailable for this request. Return to this chat and repeat the message later.",

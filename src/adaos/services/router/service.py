@@ -64,7 +64,6 @@ _log = logging.getLogger("adaos.router.service")
 
 
 _WEBIO_RECEIVER_METADATA_CACHE_TTL_S = 2.0
-_BUILDER_CHAT_ACK_DELAY_S = 0.75
 
 from . import dialog_registry as _dialog_registry
 from . import hub_lifecycle_chat
@@ -2515,8 +2514,18 @@ class RouterService:
                         if str(key or "").strip() and str(value or "").strip()
                     }
                 )
+            # The shared WebIO cache and paginated ledger contain only conversation content.
+            # Decorate the live stream after building that cache and re-read on resubscription.
+            from adaos.services import conversation_inference
+            visible = cached_messages
+            if any(row.get("dialog_channel_id") == "builder" for row in cached_messages):
+                visible, _ = _bound_voice_chat_stream_messages(conversation_inference.overlays(cached_messages))
             parameter_signature = json.dumps(stream_params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             projection_signature = f"{signature}:agent:{resolved_active_agent_id}:params:{parameter_signature}"
+            if visible != cached_messages:
+                projection_signature += ":" + hashlib.sha256(json.dumps(
+                    [(r["id"], r["inference_revision"]) for r in visible if r.get("transient")],
+                    ensure_ascii=False).encode()).hexdigest()
             cache_key = (str(webspace_id or "").strip(), str(target_node_id or "").strip())
             current_cache = _voice_chat_stream_cache.get(cache_key) or {}
             if suppress_unchanged and str(current_cache.get("stream_signature") or "") == projection_signature:
@@ -2541,9 +2550,9 @@ class RouterService:
                 "webspace_id": webspace_id,
                 "owner": "skill:voice_chat_skill",
                 "data": {
-                    "messages": cached_messages,
+                    "messages": visible,
                     "last_refresh_ts": last_refresh_ts,
-                    "message_count": len(cached_messages),
+                    "message_count": len(visible),
                     "total_message_count": total_count,
                     "has_more_before": effective_has_more_before,
                     "before_cursor": effective_before_cursor,
@@ -3955,6 +3964,17 @@ class RouterService:
                     persist=True,
                 )
 
+        async def _on_inference_changed(ev: Event) -> None:
+            if ev.source != "core.inference":
+                return
+            source = (ev.payload or {}).get("source_message_id")
+            human = await asyncio.to_thread(conversation_store.get_message, source)
+            if not human or human.get("dialog_channel_id") != "builder" or human.get("redaction_state") != "active":
+                return
+            await _publish_voice_chat_snapshot(human["webspace_id"], (human.get("_meta") or {}).get("target_node_id"),
+                conversation_id=human["conversation_id"], dialog_channel_id="builder", thread_id=human.get("thread_id"),
+                active_agent_id=human.get("active_agent_id"), feed_scope="agent", suppress_unchanged=True)
+
         async def _on_io_out_chat_append(ev: Event) -> None:
             payload = ev.payload or {}
             if not isinstance(payload, dict):
@@ -3988,8 +4008,11 @@ class RouterService:
                 # former Root HTTP shortcut discarded interaction actions and
                 # returned before local materialization, so a turn could be
                 # reported as successful without a Telegram-visible result.
-                max_projection.project(payload, meta)
-                projection = _telegram_output_projection(payload, meta)
+                from adaos.services.conversation_inference_delivery import owns_copy
+                managed = owns_copy(payload, meta)
+                if not managed:
+                    max_projection.project(payload, meta)
+                projection = None if managed else _telegram_output_projection(payload, meta)
                 if projection is not None:
                     subject, out_payload = projection
                     self.bus.publish(
@@ -5219,47 +5242,6 @@ class RouterService:
             tool_meta = dict(action_meta)
             tool_meta["_router_tool_scheduled_at"] = tool_started
 
-            async def _acknowledge_builder_turn() -> None:
-                await asyncio.sleep(_BUILDER_CHAT_ACK_DELAY_S)
-                trace_id = str(action_meta.get("turn_trace_id") or "")
-                source_id = str(action_meta.get("source_message_id") or "")
-                source = await asyncio.to_thread(conversation_store.get_message, source_id)
-                if source is None:
-                    # The optimistic user turn can still be writing to the ledger.
-                    # Wait behind that append on this desktop before addressing the reply.
-                    append_lock = self._voice_chat_append_locks.get(_voice_chat_persist_key(webspace_id, target_node_id))
-                    if append_lock is not None:
-                        async with append_lock:
-                            source = await asyncio.to_thread(conversation_store.get_message, source_id)
-                if not source or source.get("from") != "user" or source.get("webspace_id") != webspace_id:
-                    return
-                message_id = f"m.builder.accepted.{hashlib.sha256(source_id.encode()).hexdigest()}"
-                await _append_voice_chat_message(
-                    webspace_id,
-                    {
-                        "id": message_id,
-                        "from": "system",
-                        "text": "Builder принял запрос и обрабатывает его.",
-                        "ts": time.time(),
-                        "_meta": {
-                            "route_id": route_id,
-                            "dialog_channel_id": source["dialog_channel_id"],
-                            "conversation_id": source["conversation_id"],
-                            "conversation_owner": owner,
-                            "active_agent_id": agent_id,
-                            "active_agent_label": action_meta.get("active_agent_label"),
-                            "turn_trace_id": trace_id,
-                            "source_message_id": source_id,
-                            "idempotency_key": message_id,
-                        },
-                    },
-                    target_node_id,
-                    stored_thread_id=str(source.get("thread_id") or ""),
-                )
-
-            acknowledgement = None
-            if skill == BUILDER_SKILL_ID and tool == "chat" and route_id == "voice_chat":
-                acknowledgement = asyncio.create_task(_acknowledge_builder_turn(), name="builder-chat-acknowledgement")
             try:
                 result = await asyncio.to_thread(
                     _call_runtime_skill_tool,
@@ -5325,9 +5307,6 @@ class RouterService:
                 return True
             finally:
                 _unsubscribe_dialog_materialization_probe(materialization_probe)
-                if acknowledgement is not None:
-                    acknowledgement.cancel()
-                    await asyncio.gather(acknowledgement, return_exceptions=True)
             tool_ms = (time.perf_counter() - tool_started) * 1000.0
             logging.getLogger("adaos.router.voice_chat").log(
                 _dialog_timing_level(tool_ms),
@@ -5960,6 +5939,15 @@ class RouterService:
                 return False
             return True
 
+        def _dialog_failure_id(webspace_id, channel_id, meta):
+            if channel_id == "builder":
+                from adaos.services.conversation_inference import reply_for
+                key = reply_for(meta.get("source_message_id"), webspace_id, meta.get("conversation_id"),
+                                "skill:builder_skill", thread=meta.get("thread_id"))
+                if key:
+                    return key
+            return _make_id("m")
+
         async def _append_dialog_tool_unavailable(
             webspace_id: str,
             channel_id: str,
@@ -6007,7 +5995,7 @@ class RouterService:
             else:
                 text = f"{label} channel selected, but its runtime tool is not available yet."
             response = {
-                "id": _make_id("m"),
+                "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
                 "text": text,
                 "ts": time.time(),
@@ -6043,7 +6031,7 @@ class RouterService:
             language = meta.get('locale') or ('ru' if re.search('[а-яА-Я]', label) else 'en')
             refusal = interpretation_refusal_text(failure, locale=language) if channel_id == 'builder' else None
             response = {
-                "id": _make_id("m"),
+                "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
                 "text": refusal or (
                     f"{label} could not complete the request ({error_class}). "
@@ -7290,6 +7278,7 @@ class RouterService:
             ("conversation.interaction.responded", _on_conversation_interaction_responded),
             ("tg.delivery.receipt", self._on_telegram_delivery_receipt),
             ("io.out.chat.append", _on_io_out_chat_append),
+            ("conversation.inference.changed", _on_inference_changed),
             ("io.out.say", _on_io_out_say),
             ("io.out.media.route", _on_io_out_media_route),
             ("io.out.stream.publish", _on_io_out_stream_publish),

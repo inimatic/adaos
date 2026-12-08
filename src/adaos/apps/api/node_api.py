@@ -6266,6 +6266,13 @@ async def node_desktop_revoke(webspace_id: str, payload: dict[str, Any]) -> dict
     return {"ok": True, "grant": result}
 
 
+@router.get("/yjs/webspaces/{webspace_id}/conversation/inference-status", dependencies=[Depends(require_desktop_caller)])
+def private_inference_status(webspace_id: str, ids: str = Query(max_length=2800)):
+    from adaos.services.conversation_inference import personal_notices
+    return JSONResponse({"notices": personal_notices(webspace_id, ids.split(","))},
+                        headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/yjs/webspaces/{webspace_id}/access", dependencies=[Depends(require_desktop_caller)])
 async def node_desktop_access(webspace_id: str) -> dict[str, Any]:
     from adaos.services.desktop_access import DesktopAccessService, DESKTOP_PERMISSIONS

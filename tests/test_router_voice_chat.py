@@ -1308,7 +1308,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
             from adaos.services.policy.invocation import verified_invocation
             with verified_caller(owner), verified_invocation(
                     request_id="browser-turn", idempotency_key="browser-turn", webspace_id=webspace_id,
-                    conversation_actor_id=owner.ref() if owner and not slow_builder else None):
+                    conversation_actor_id=owner.ref() if owner else None):
                 publish(event)
         else:
             publish(event)
@@ -1321,19 +1321,9 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     webspace_id = "builder-addressed-ws"
     allow_builder_result = threading.Event()
     acknowledgement_visible = asyncio.Event()
-    if slow_builder:
-        monkeypatch.setattr(router_service_module, "_BUILDER_CHAT_ACK_DELAY_S", 0.01)
-        # Reproduce an acknowledgement lookup racing the optimistic user append.
-        read_message = conversation_store.get_message
-        missed_user_append = []
-
-        def read_during_append(message_id):
-            if not missed_user_append:
-                missed_user_append.append(message_id)
-                return None
-            return read_message(message_id)
-
-        monkeypatch.setattr(conversation_store, "get_message", read_during_append)
+    from adaos.services import conversation_inference, conversation_inference_delivery
+    monkeypatch.setattr(conversation_inference, "VISIBLE_DELAY", .01)
+    accepted = threading.Event()
 
     monkeypatch.setattr(
         router_service_module,
@@ -1370,6 +1360,9 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
             assert original["thread_id"] == conversation_links.builder_intake_thread(webspace_id, owner.ref())
             assert original["text"] == "Строитель, создадим приложение список покупок"
         if slow_builder:
+            conversation_inference.record(payload["_meta"]["source_message_id"], "confirmed-job", 0,
+                                          "subscription", "ru", owner.ref())
+            accepted.set()
             assert allow_builder_result.wait(timeout=10)
         return {
             "ok": True,
@@ -1419,7 +1412,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
         seen_stream.append(ev)
         data = ev.payload.get("data") or {}
         if (ev.payload.get("params") or {}).get("feed_scope") == "agent" and any(
-            str(message.get("id") or "").startswith("m.builder.accepted.") for message in data.get("messages", [])
+            message.get("transient") is True for message in data.get("messages", [])
         ):
             acknowledgement_visible.set()
 
@@ -1487,9 +1480,11 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     )
     if slow_builder:
         try:
+            assert await asyncio.to_thread(accepted.wait, 6)
+            await asyncio.sleep(.02)
+            assert conversation_inference_delivery.reconcile_once(bus)
             await asyncio.wait_for(acknowledgement_visible.wait(), timeout=6)
             await _drain_voice_chat_persist(router)
-            assert missed_user_append == [calls[0][2]["_meta"]["source_message_id"]]
             trace = conversation_store.get_turn_trace(calls[0][2]["_meta"]["turn_trace_id"])
             assert trace["status"] == "started"
         finally:
@@ -1518,6 +1513,12 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     assert conversation_store.get_message(source_message_id)["conversation_id"] == state.conversation_id
     assert all(row["conversation_id"] == state.conversation_id for row in builder_messages)
     assert acknowledgement_visible.is_set() == slow_builder
+    if slow_builder:
+        waiting = [m for ev in seen_stream for m in ev.payload.get("data", {}).get("messages", []) if m.get("transient")]
+        assert waiting and all(m["text"] == conversation_inference.notice("processing","ru") for m in waiting)
+        reply = next(m for m in builder_messages if m.get("text") == "builder draft created")
+        assert reply["id"] == waiting[0]["id"]
+        assert not any(m.get("transient") for m in conversation_store.list_messages(state.conversation_id))
     assert any(
         item.get("from") == "hub" and item.get("text") == "builder draft created"
         for item in builder_messages

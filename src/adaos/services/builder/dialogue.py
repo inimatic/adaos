@@ -434,7 +434,7 @@ class DialogueTools:
         return {**result, "context_digest": self.digest}
 
 
-def inspect_reply(output, tools, *, locale=None):
+def _validated_reply(output):
     data = json.loads(output)
     if isinstance(data, dict) and isinstance(data.get("proposals"), list):
         data.setdefault("observation_ref", None)  # Older replies contained prose and proposed actions only.
@@ -445,6 +445,19 @@ def inspect_reply(output, tools, *, locale=None):
     Draft202012Validator(RESPONSE).validate(data)
     if not data["reply"].strip():
         raise ValueError("Builder returned an empty reply")
+    return data
+
+
+def recovered_text(output):
+    """Return ordinary model prose. Actions and live observations require a fresh owner check."""
+    data = _validated_reply(output)
+    if data["proposals"] or data["observation_ref"] is not None:
+        return None
+    return data["reply"].strip()
+
+
+def inspect_reply(output, tools, *, locale=None):
+    data = _validated_reply(output)
     if data["observation_ref"] is not None:
         observed = tools.prototype_submission
         if data["proposals"] or not observed or data["observation_ref"] not in {"current_prototype_submission", observed["observation_ref"]}:
