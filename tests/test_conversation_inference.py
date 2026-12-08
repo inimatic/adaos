@@ -1,5 +1,7 @@
 import json
+import runpy
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -78,6 +80,13 @@ def private_route(transport):
     )
 
 
+def observe_stand_turn(source, channel):
+    stand = Path(__file__).resolve().parents[1] / "e2e/stand/observe-builder-channel-turn.py"
+    observe = runpy.run_path(str(stand))["observe"]
+    with get_ctx().sql.connect(read_only=True) as con:
+        return observe(con, source, channel)["status"]
+
+
 def outbound_command(transport, events):
     if transport == "telegram":
         body = next(
@@ -140,6 +149,7 @@ def test_slow_reply_coalesces_wait_edits_and_reconciles_the_original_copy_after_
     assert delivery.reconcile_once(bus, now=now + 4)
     _, pending = outbound_command(transport, events)
     assert pending["operation_key"] == first["operation_key"]
+    assert observe_stand_turn(source, transport) == "awaiting_final"
     mid = "123" if transport == "telegram" else "mid.123"
     acknowledge(transport, first, mid)
     assert delivery.reconcile_once(bus, now=now + 8)
@@ -162,6 +172,7 @@ def test_slow_reply_coalesces_wait_edits_and_reconciles_the_original_copy_after_
     assert delivery.reconcile_once(bus, now=now + 18)
     wait.record(source, "old-job", 0, "provider", "en", "user:alice", route)
     assert not delivery.reconcile_once(bus, now=now + 24)
+    assert observe_stand_turn(source, transport) == "original_message_edited"
     history = store.list_messages(address["conversation_id"])
     assert wait.overlays(history) == history and [x["id"] for x in history] == [
         source,
@@ -377,6 +388,7 @@ def test_fast_final_and_definitive_refusal_do_not_create_a_wait_message(turn):
         lambda job, reason: wait.record(source, job, 0, reason, "en", "user:alice")
     )
     callback({"status": "rejected", "error": "llm_queue_capacity_exhausted"})
+    assert observe_stand_turn(source, "web") == "accepted_turn_not_observed"
     assert (
         wait.reply_for(source, "desk", address["conversation_id"], address["owner"])
         is None
@@ -386,6 +398,7 @@ def test_fast_final_and_definitive_refusal_do_not_create_a_wait_message(turn):
     reply = answer(turn)
     bus = SimpleNamespace(publish=lambda _: None)
     assert delivery.reconcile_once(bus, now=time.time() + 2)
+    assert observe_stand_turn(source, "web") == "reply_recorded"
     assert len(store.list_messages(address["conversation_id"])) == 2
     assert not delivery.reconcile_once(
         bus, now=time.time() + delivery.RECEIPT_RETENTION_SECONDS + 20
