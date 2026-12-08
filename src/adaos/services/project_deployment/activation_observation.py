@@ -228,11 +228,19 @@ class ActivationObservationIndex:
                 cuts[identity] = int(row[0]) if row is not None else 0
             return cuts
 
-        def scope_current(state):
-            return (state["version"] == _VERSION and state["ready"] == 1 and bool(state["epoch_id"])
-                    and (not state["pending_token"] or (
-                        state["pending_deployment_id"] and state["pending_deployment_id"] not in requested))
-                    and self._matches_source(state))
+        def scope_quality(state):
+            if state["version"] != _VERSION or state["ready"] != 1 or not state["epoch_id"]:
+                return "unavailable"
+            if state["pending_token"]:
+                if not state["pending_deployment_id"] or state["pending_deployment_id"] in requested:
+                    return "unavailable"
+                # An unrelated known obligation can explain a moving global
+                # directory watermark. Exact requested source records remain
+                # useful observations, but do NOT certify complete membership
+                # while that watermark is unaccounted for. Return partial,
+                # never readiness or authority based on this window.
+                return "ready" if self._matches_source(state) else "partial"
+            return "ready" if self._matches_source(state) else "unavailable"
 
         with self._read() as con:
             if con is None:
@@ -240,7 +248,8 @@ class ActivationObservationIndex:
             state = self._state(con)
             if state["version"] != _VERSION or state["ready"] == 0:
                 return None
-            if not scope_current(state):
+            quality = scope_quality(state)
+            if quality == "unavailable":
                 raise ActivationObservationUnavailable("activation_observation_pending")
             epoch = state["epoch_id"]
             cuts = requested_cuts(con)
@@ -264,8 +273,11 @@ class ActivationObservationIndex:
             if con is None:
                 raise ActivationObservationUnavailable("activation_observation_changed")
             state = self._state(con)
-            if not scope_current(state) or state["epoch_id"] != epoch or requested_cuts(con) != cuts:
+            final_quality = scope_quality(state)
+            if final_quality == "unavailable" or state["epoch_id"] != epoch or requested_cuts(con) != cuts:
                 raise ActivationObservationUnavailable("activation_observation_changed")
+        if quality == "partial" or final_quality == "partial":
+            partial.update(requested)
         return ActivationObservations(records, frozenset(partial), frozenset(unavailable))
 
 

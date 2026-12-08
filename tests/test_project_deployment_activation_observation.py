@@ -181,6 +181,26 @@ def test_unrelated_committed_activation_does_not_discard_the_addressed_cut(obser
     assert index.work_state() == "ready"
 
 
+def test_unrelated_inflight_watermark_keeps_exact_observations_but_not_readiness(observed, monkeypatch):
+    from adaos.services.artifact_pipeline.storage import mutation_lock
+
+    store, index, first, second = observed
+    other = activation("unrelated-inflight", "other")
+    with mutation_lock(store.lock_path, timeout_s=3.0):
+        token = index.begin(other.deployment_id)
+        assert token
+        atomic_write_json(store.root / "activations" / f"{deployment_store._token(other.activation_id)}.json", other.to_dict())
+        monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+        batch = store.observe_activations((first.deployment_id,))
+        assert batch.records[first.deployment_id] == (first, second)
+        assert batch.partial == {first.deployment_id}
+        with pytest.raises(ActivationObservationUnavailable):
+            store.observe_activations((other.deployment_id,))
+        index.finish(token, other)
+    assert index.work_state() == "ready"
+    assert not store.observe_activations((first.deployment_id,)).partial
+
+
 def test_unprepared_compatibility_batch_scans_once_and_remains_explicit(tmp_path, monkeypatch):
     store = ProjectDeploymentStore(state_dir=tmp_path)
     first = store.put_activation(activation("first"))
