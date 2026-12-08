@@ -129,6 +129,10 @@ _TURN_DECISIONS = {
                           "ru": "Откройте «Подписки» и проверьте подключение ChatGPT, затем повторите запрос здесь."},
     "dialogue_provider_unavailable": {"en": "The selected model is temporarily unavailable. Repeat the message in this conversation.",
                                       "ru": "Выбранная модель временно недоступна. Повторите сообщение в этом диалоге."},
+    "dialogue_project_model": {"en": "This project uses {model} ({channel}). You can change its dialogue model in Builder.",
+                              "ru": "Для этого проекта выбрана модель {model} ({channel}). Вы можете изменить модель диалога в Builder."},
+    "dialogue_current_reviews": {"en": "You can open the result awaiting your review.",
+                                 "ru": "Вы можете открыть результат, который ждёт вашей проверки."},
     "dialogue_invalid_response": {"en": "Builder could not verify the model's answer. Open the project status or repeat the question.",
                                  "ru": "Builder не смог проверить ответ модели. Откройте состояние проекта или повторите вопрос."},
 }

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from adaos.services.builder.dialogue_ingress import with_dialogue_reader as _with_dialogue_reader
+
+_LOG = logging.getLogger(__name__)
 
 
 def _dialog_model(project):
@@ -71,8 +75,13 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     model = transport = source = None
     receipt = {}
     def unavailable(reason):
+        message = builder_turn_decision(reason, language)
+        if reason == "dialogue_provider_unavailable" and source == "project" and model:
+            channel = "ChatGPT" if transport == "personal" else "API"
+            hint = builder_turn_decision("dialogue_project_model", language)
+            message += " " + hint.format(channel=channel, model=model)
         return {"ok": False, "disposition": "model_unavailable", "reason": reason, "source_message_id": request_id,
-                "message": builder_turn_decision(reason, language), "transport": transport, "model": model,
+                "message": message, "transport": transport, "model": model,
                 "selection_source": source, "context_digest": tools.digest, "context_read": receipt,
                 "effects": [], "proposals": []}
     try:
@@ -101,6 +110,8 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     except InterruptedError:
         return unavailable("dialogue_cancelled")
     except RootHttpError as exc:
+        _LOG.info("Builder dialogue API request failed turn=%s status=%s selection=%s",
+                  hashlib.sha256(request_id.encode()).hexdigest()[:16], exc.status_code, source)
         if exc.error_code in {"verified_hub_viewer_required", "llm_viewer_executing_root_required"}:
             return unavailable("dialogue_private_route")
         if exc.error_code == "llm_outcome_unknown":
@@ -128,7 +139,9 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
                     "message": conversation_inference.notice("processing", language),
                     "proposals": [], "effects": [], "source_message_id": request_id}
         return unavailable("dialogue_outcome_unknown")
-    except (TimeoutError, TransportError):
+    except (TimeoutError, TransportError) as exc:
+        _LOG.info("Builder dialogue transport unavailable turn=%s route=%s failure=%s selection=%s",
+                  hashlib.sha256(request_id.encode()).hexdigest()[:16], transport, type(exc).__name__, source)
         return unavailable("dialogue_provider_unavailable")
     except (ValueError, ValidationError):
         return unavailable("dialogue_invalid_response")
@@ -192,6 +205,13 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
                      conversation_context=conversation_context, conversation_id=conversation_id, thread_id=thread_id,
                      cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
     result["owner_context_digest"] = snapshot["context_digest"]
+    if (scoped and result.get("disposition") == "model_unavailable" and result.get("reason") not in
+            {"dialogue_cancelled", "dialogue_outcome_unknown", "dialogue_already_dispatched"}):
+        pending = [{key: row[key] for key in ("review_id", "generation", "project_ref")}
+                   for row in view["reviews"] if row.get("status") == "awaiting_input"
+                   and row.get("project_ref") == focus["project_ref"] and row["review_id"] in snapshot.get("review_destinations", {})]
+        if pending:
+            result["choices"] = pending
     if result.get("observation_ref"):
         from adaos.services.builder import dialogue, dialogue_ingress
 
@@ -233,21 +253,26 @@ def prepare_reply(result: Mapping[str, Any]) -> dict[str, Any]:
         message = result["message"]
         if result.get("disposition") == "choose_project":
             message += "".join(f"\n{i}. {r['name']} ({r['project_ref']})" for i, r in enumerate(result["choices"], 1))
-        elif result.get("disposition") == "choose_review":
+        elif result.get("disposition") == "choose_review" or (result.get("disposition") == "model_unavailable" and result.get("choices")):
+            keep_failure = result["disposition"] == "model_unavailable"
             turn = current_turn()
-            if (turn.get("scope") != "application" or not turn.get("application_id")
-                    or turn.get("source_message_id") != result.get("source_message_id")):
+            current, links = [], {}
+            if (turn.get("scope") == "application" and turn.get("application_id")
+                    and turn.get("source_message_id") == result.get("source_message_id")):
+                from adaos.sdk.builder.applications import get_conversation_context
+                with dialogue_ingress.bind_messenger_user("builder_skill", "chat", get_current_meta()):
+                    snapshot = get_conversation_context(turn["application_id"], turn["locale"])
+                bound = {(r["review_id"], r["generation"], r["project_ref"]) for r in result["choices"]}
+                links = snapshot.get("review_destinations") or {}
+                current = [r for r in snapshot["view"]["reviews"] if r.get("status") == "awaiting_input"
+                           and (r["review_id"], r["generation"], r["project_ref"]) in bound
+                           and (not keep_failure or r["review_id"] in links)]
+            if not current and not keep_failure:
                 return dialogue_choices.unavailable(turn.get("locale"), "changed_review")
-            from adaos.sdk.builder.applications import get_conversation_context
-            with dialogue_ingress.bind_messenger_user("builder_skill", "chat", get_current_meta()):
-                snapshot = get_conversation_context(turn["application_id"], turn["locale"])
-            bound = {(r["review_id"], r["generation"], r["project_ref"]) for r in result["choices"]}
-            current = [r for r in snapshot["view"]["reviews"] if r.get("status") == "awaiting_input"
-                       and (r["review_id"], r["generation"], r["project_ref"]) in bound]
-            if not current:
-                return dialogue_choices.unavailable(turn["locale"], "changed_review")
             result = {**result, "choices": current}
-            links = snapshot.get("review_destinations") or {}
+            if current and keep_failure:
+                from adaos.services.builder.surface import builder_turn_decision
+                message += "\n\n" + builder_turn_decision("dialogue_current_reviews", turn["locale"])
             for i, row in enumerate(current, 1):
                 message += f"\n{i}. {row['prompt']}"
                 if links.get(row["review_id"]):

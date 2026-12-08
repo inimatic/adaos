@@ -468,6 +468,36 @@ def test_author_can_open_each_current_review_in_the_application_from_the_origina
     assert conversation.prepare_reply(result)["disposition"] == "context_changed"
 
 
+def test_provider_failure_preserves_funding_guidance_and_an_authorized_review(monkeypatch):
+    from adaos.sdk.builder import applications
+
+    frame = {"context": {"project_ref": "scenario:pier"}, "generation": 4, "status": {}, "actions": []}
+    row = {"review_id": "review.1", "generation": 2, "project_ref": "scenario:pier", "status": "awaiting_input",
+           "prompt": "Pier 1.2 on desktop"}
+    url = "https://example.test/review/pier"
+    snapshot = {"view": turn_view(frame, reviews=[row]), "context_digest": "snapshot",
+                "review_destinations": {"review.1": url}}
+    turn = {"scope": "application", "application_id": "pier", "source_message_id": "msg", "locale": "ru"}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    monkeypatch.setattr(applications, "get_conversation_context", lambda *args: snapshot)
+    monkeypatch.setattr(conversation, "_dialog_model", lambda _: ("chosen", {}, "project"))
+    def offline(*args, **kwargs):
+        raise TimeoutError("unused details")
+    monkeypatch.setattr(conversation, "_root_dialogue", offline)
+    with verified_invocation(request_id="msg", idempotency_key="msg", webspace_id="desktop", conversation_actor_id="user:author"):
+        result = conversation.respond_in_application("Где проверить результат?", application_id="pier", request_id="msg", locale="ru")
+        reply = conversation.prepare_reply(result)
+        assert reply["reason"] == "dialogue_provider_unavailable" and "chosen" in reply["message"]
+        assert "API" in reply["message"] and "проект" in reply["message"].lower()
+        assert row["prompt"] in reply["message"] and url in reply["message"]
+        assert not reply["effects"] and not reply["proposals"] and "response_envelope" not in reply
+        snapshot["view"]["reviews"][0]["generation"] += 1
+        stale = conversation.prepare_reply(result)
+        assert stale["reason"] == reply["reason"] and url not in stale["message"] and not stale.get("choices")
+        turn["source_message_id"] = "elsewhere"
+        assert url not in conversation.prepare_reply(result)["message"]
+
+
 @pytest.mark.parametrize("event", ["project_withdrawn", "effect_unknown", "still_running", "needs_input"])
 def test_callback_returns_the_observed_outcome_without_reapplying(monkeypatch, event):
     ws = "owner-" + uuid4().hex
