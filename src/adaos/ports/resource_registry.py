@@ -132,6 +132,8 @@ class RegistryChange:
             raise ValueError("registry change requires a resource reference")
         if self.kind not in ("upsert", "remove"):
             raise ValueError("unsupported registry change kind")
+        if self.kind == "upsert" and self.revision is None:
+            raise ValueError("registry upsert requires a resource revision")
         if self.revision is not None and (
             type(self.revision) not in (str, int)
             or (isinstance(self.revision, str) and not self.revision.strip())

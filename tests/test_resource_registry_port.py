@@ -57,6 +57,7 @@ def test_registry_changes_require_stable_refs_and_supported_scalar_revision():
         ("", "application:demo", "upsert", 2),
         ("event:opaque", " ", "remove", None),
         ("event:opaque", "application:demo", "update", 2),
+        ("event:opaque", "application:demo", "upsert", None),
         ("event:opaque", "application:demo", "upsert", True),
         ("event:opaque", "application:demo", "upsert", " "),
     ):
