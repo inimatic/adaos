@@ -35,6 +35,18 @@ def publish_supervisor_event(
             status_code=403,
         )
     event_payload = dict(payload or {})
+    metadata = event_payload.get("_meta")
+    if isinstance(metadata, Mapping):
+        event_meta = metadata.get("event")
+        if "invocation_ref" in metadata or (
+            isinstance(event_meta, Mapping) and "invocation_ref" in event_meta
+        ):
+            # The supervisor token and loopback check authorize status
+            # publication but do not attest a Core-admitted invocation.
+            raise SupervisorEventBridgeError(
+                "supervisor_event_invocation_ref_untrusted",
+                status_code=403,
+            )
     try:
         encoded = json.dumps(
             event_payload,

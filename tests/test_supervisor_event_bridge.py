@@ -113,6 +113,31 @@ def test_supervisor_event_bridge_rejects_remote_and_unknown_topic(monkeypatch) -
         raise AssertionError("unknown supervisor topic must be rejected")
 
 
+def test_supervisor_event_bridge_rejects_unverified_invocation_reference(monkeypatch) -> None:
+    bus = LocalEventBus()
+    seen = []
+    bus.subscribe("core.update.status", lambda event: seen.append(event))
+    monkeypatch.setattr(bridge, "get_ctx", lambda: SimpleNamespace(bus=bus))
+
+    for metadata in (
+        {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}},
+        {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}},
+    ):
+        try:
+            bridge.publish_supervisor_event(
+                topic="core.update.status",
+                payload={"state": "preparing", "_meta": metadata},
+                remote_host="127.0.0.1",
+            )
+        except bridge.SupervisorEventBridgeError as exc:
+            assert exc.code == "supervisor_event_invocation_ref_untrusted"
+            assert exc.status_code == 403
+        else:
+            raise AssertionError("unverified invocation reference must be rejected")
+
+    assert seen == []
+
+
 def test_supervisor_delivers_terminal_status_after_large_root_promotion(monkeypatch) -> None:
     from adaos.apps import supervisor
     from adaos.sdk import status as sdk_status
