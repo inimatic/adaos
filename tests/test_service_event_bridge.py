@@ -112,6 +112,35 @@ def test_service_event_bridge_allows_only_exact_declared_domain_topics(
     assert undeclared.value.status_code == 403
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}},
+        {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}},
+    ],
+)
+def test_service_event_bridge_rejects_unverified_invocation_reference(
+    monkeypatch, metadata
+) -> None:
+    bus = LocalEventBus()
+    seen = []
+    bus.subscribe("io.out.stream.publish", lambda event: seen.append(event))
+    monkeypatch.setattr(bridge, "get_ctx", lambda: SimpleNamespace(bus=bus))
+    environment = bridge.service_event_bridge_environment("reference_claiming_service")
+
+    with pytest.raises(bridge.ServiceEventBridgeError) as rejected:
+        bridge.publish_service_event(
+            token=environment["ADAOS_SERVICE_EVENT_BRIDGE_TOKEN"],
+            topic="io.out.stream.publish",
+            payload={"receiver": "operations", "_meta": metadata},
+            remote_host="127.0.0.1",
+        )
+
+    assert rejected.value.code == "service_event_invocation_ref_untrusted"
+    assert rejected.value.status_code == 403
+    assert seen == []
+
+
 def test_service_event_bridge_http_endpoint_accepts_loopback_capability(
     monkeypatch,
 ) -> None:
