@@ -12,9 +12,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
+
+if TYPE_CHECKING:
+    from adaos.domain.event_envelope import InvocationRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +53,23 @@ def current_envelope() -> InvocationEnvelope | None:
     """The admitted Core record, never reconstructed from SDK/transport args."""
     value = _INVOCATION.get()
     return value.envelope if value is not None else None
+
+
+def current_invocation_ref() -> InvocationRef | None:
+    """Return correlation from the current admitted invocation, never authority."""
+    value = _INVOCATION.get()
+    if value is None or value.envelope is None:
+        return None
+    from adaos.domain.event_envelope import InvocationRef
+
+    envelope = value.envelope
+    attempt_id = getattr(value.attempt, "attempt_id", None)
+    return InvocationRef(
+        invocation_id=envelope.invocation_id,
+        root_invocation_id=envelope.root_invocation_id,
+        parent_invocation_id=envelope.parent_invocation_id,
+        attempt_id=attempt_id if isinstance(attempt_id, str) and attempt_id else None,
+    )
 
 
 def invocation_is_executing() -> bool:
@@ -163,4 +183,7 @@ def verified_invocation(
         _INVOCATION.reset(marker)
 
 
-__all__ = ["admitted_invocation", "current_envelope", "current_invocation", "verified_invocation"]
+__all__ = [
+    "admitted_invocation", "current_envelope", "current_invocation", "current_invocation_ref",
+    "verified_invocation",
+]

@@ -3,6 +3,7 @@ from .skill import SkillMeta
 from .skill_registry import SkillRecord
 from .event_envelope import (
     EventEnvelope,
+    InvocationRef,
     enrich_event_payload,
     event_envelope_contract_snapshot,
     normalize_event_envelope,
@@ -214,6 +215,7 @@ __all__ = [
     "BUILDER_PREVIEW_OBSERVED",
     "Event",
     "EventEnvelope",
+    "InvocationRef",
     "ProcessSpec",
     "ProjectionMeta",
     "ProjectionRecord",

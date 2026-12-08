@@ -5,6 +5,8 @@ import time
 import pytest
 
 from adaos.domain.artifact_release import DependencyBinding, ResolvedDependency, WorkspaceLock, WorkspaceSlot
+from adaos.domain import Event, normalize_event_envelope
+from adaos.domain.event_envelope import InvocationRef
 from adaos.domain.invocation import (
     ComponentBinding, InvocationAdmissionError, InvocationContractError,
     InvocationControl, InvocationEnvelope, InvocationLaunch, InvocationOrigin,
@@ -19,7 +21,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.policy.application import bind_application, clear_application, current_application
 from adaos.services.policy.caller import CallerAccessDenied, current_caller_scope, verified_caller
 from adaos.services.policy.invocation import (
-    admitted_invocation, current_envelope, current_invocation, verified_invocation,
+    admitted_invocation, current_envelope, current_invocation, current_invocation_ref, verified_invocation,
 )
 from test_application_registry_navigation import application, digest, installation, release, selection
 
@@ -258,6 +260,14 @@ def test_existing_policy_stack_projects_and_resets_admitted_identity(graph):
             with admitted_invocation(envelope):
                 assert current_envelope() is envelope
                 assert current_invocation()["invocation_id"] == "inv:1"
+                assert current_invocation_ref() == InvocationRef("inv:1", "inv:1")
+                from adaos.services.eventbus import LocalEventBus
+
+                bus = LocalEventBus()
+                events = []
+                bus.subscribe("test.invocation.cause", events.append)
+                bus.publish(Event("test.invocation.cause", {"value": 1}, "test", time.time()))
+                assert normalize_event_envelope(events[0]).invocation_ref == InvocationRef("inv:1", "inv:1")
                 assert current_caller_scope() == ScopeRef("webspace", "desktop")
                 assert current_application()["application_id"] == "host"
                 assert current_application()["provider_application_id"] == "shared"

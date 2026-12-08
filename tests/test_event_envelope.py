@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from adaos.domain import Event, enrich_event_payload, event_envelope_contract_snapshot, normalize_event_envelope
+import pytest
+
+from adaos.domain import Event, EventEnvelope, InvocationRef, enrich_event_payload, event_envelope_contract_snapshot, normalize_event_envelope
 
 
 def test_normalize_event_envelope_accepts_legacy_event() -> None:
@@ -23,6 +25,7 @@ def test_normalize_event_envelope_reads_nested_event_metadata() -> None:
                 "event_id": "evt-1",
                 "trace_id": "trace-1",
                 "cause_event_id": "evt-0",
+                "invocation_ref": InvocationRef("inv-1", "inv-1", attempt_id="attempt-1").to_dict(),
                 "source_authority": "platform",
                 "scope": {"webspace_id": "desktop", "node_id": "node-a"},
                 "actor": {"kind": "system"},
@@ -39,6 +42,9 @@ def test_normalize_event_envelope_reads_nested_event_metadata() -> None:
     assert envelope.event_id == "evt-1"
     assert envelope.trace_id == "trace-1"
     assert envelope.cause_event_id == "evt-0"
+    assert envelope.invocation_ref == InvocationRef("inv-1", "inv-1", attempt_id="attempt-1")
+    assert envelope.meta()["invocation_ref"] == envelope.invocation_ref.to_dict()
+    assert envelope.to_dict()["invocation_ref"] == envelope.invocation_ref.to_dict()
     assert envelope.source_authority == "platform"
     assert envelope.scope == {"webspace_id": "desktop", "node_id": "node-a"}
     assert envelope.actor == {"kind": "system"}
@@ -92,6 +98,32 @@ def test_enrich_event_payload_can_generate_event_id() -> None:
     assert event_id
 
 
+def test_invocation_reference_is_strict_and_event_payload_is_detached() -> None:
+    original = {"value": 1}
+    reference = InvocationRef("inv-2", "inv-2")
+
+    enriched = enrich_event_payload(original, invocation_ref=reference)
+    envelope = normalize_event_envelope(Event("demo.event", enriched, "test", 10.0))
+
+    assert original == {"value": 1}
+    assert envelope.invocation_ref == reference
+    malformed = {"schema": "adaos.invocation.ref.v1", "invocation_id": "inv-other"}
+    with pytest.raises(ValueError, match="invocation reference fields"):
+        normalize_event_envelope(Event("demo.event", {"_meta": {"event": {"invocation_ref": malformed}}}, "test", 10.0))
+
+
+def test_event_envelope_preserves_legacy_positional_field_order() -> None:
+    envelope = EventEnvelope(
+        "demo.event", "test", {}, 10.0, "evt-1", "platform", {"kind": "system"},
+        {"webspace_id": "desktop"}, "trace-1", "evt-0", "demo.event", 1, "normal",
+    )
+
+    assert envelope.schema == "demo.event"
+    assert envelope.version == 1
+    assert envelope.priority == "normal"
+    assert envelope.invocation_ref is None
+
+
 def test_event_envelope_contract_snapshot_exposes_shared_abi() -> None:
     snapshot = event_envelope_contract_snapshot(now=20.0)
 
@@ -103,5 +135,8 @@ def test_event_envelope_contract_snapshot_exposes_shared_abi() -> None:
     assert snapshot["compatibility"]["legacy_event_supported"] is True
     assert snapshot["compatibility"]["nested_meta_preferred"] is True
     assert "mutating original payload during enrichment" in snapshot["ownership"]["forbidden"]
+    assert "treating an invocation reference as authority or a grant" in snapshot["ownership"]["forbidden"]
+    assert "normalization validates shape, not producer or transport provenance" in snapshot["ownership"]["security"]
     assert snapshot["normalized_example"]["event_id"] == "evt-demo-1"
+    assert snapshot["normalized_example"]["invocation_ref"]["schema"] == "adaos.invocation.ref.v1"
     assert snapshot["dispatcher_ready"] is True
