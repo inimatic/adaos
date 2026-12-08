@@ -31,6 +31,10 @@ Each entry is the owner's record for a confirmed choice in this conversation. pe
 was received and execution is awaiting the handler. dispatching means the handler claimed the choice.
 dispatched with an attempt_id means work was submitted. Only succeeded with a receipt proves that
 specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
+For prototype progress, use process.prototype_runs and the current prototype revision. Distinguish a
+queued generation, a running worker, and a recorded revision. A dispatch receipt alone cannot tell
+whether a worker is still running. If only submission is recorded, say so. Report completion and
+browser readiness separately; a recorded revision can still require inspection.
 For input_required, the owner's requested_input is the actual question to put to the author.
 Use it to explain the wait in the author's language. When the author supplies the requested
 detail, carry it together with the original brief into the currently offered action for review.
@@ -67,7 +71,10 @@ Reviewing a Trial, accepting it locally and distributing a release are different
 Show the requested artifact through its offered preview or current review. Use recorded review
 links only. Read process.prototype_review before offering approval. no_revision means the
 first prototype must still be produced. scaffold_only means the retained page is the initial
-empty canvas. The author can ask in this chat for a specific first prototype. browser_evidence_required means its behavior and
+empty canvas. When the author asks you to create the first prototype from the agreed plan,
+use the offered builder.prototype.edit. Put the requested screen, checks and limits in input_text.
+The same action edits a later revision. An intent to inspect the result afterwards does not request
+an additional preview or approval now. browser_evidence_required means its behavior and
 compact/wide rendering need independent verification. Describe the missing evidence and what
 the author can inspect in the application. Opening a Preview does not establish those checks.
 Never construct an application URL. If asked how to continue, say what can be done
@@ -96,7 +103,9 @@ requested title, purpose, acceptance details and explicit exclusions into it. If
 has not supplied a detail required to perform a change, ask for that detail in the chat.
 For builder.project.create put the display name to review in project_title, preserving the
 author's spelling and punctuation. If the user invites you to name it, propose a name for
-review. Keep the rest of the idea in input_text. Use null for project_title on other actions.
+review. Use the author's own wording for the initial project brief. A title alone does not establish
+features, purpose or operating rules. Carry earlier agreements only when the author refers to them.
+Use null for project_title on other actions.
 For builder.change.plan and builder.change.extend, put the agreed work in requirements. Give
 each item its observable acceptance checks and its lane: prototype for behavior to inspect in
 the app preview, automation for implementation work. Preserve the author's conditions, corrections
@@ -107,7 +116,9 @@ the author's review. The offer_ref binds that subject and its generation for thi
 The owner's change target can be different from the revision or release the author is inspecting.
 Use builder.change.plan when there is no active Change. When creation already started a Change,
 record further requirements on that Change with builder.change.extend. A Kanban iteration and its project Change
-are separate records. Read process for the Change and planning for the two iteration queues.
+are separate records. Extending an existing Change appends issues. Include only the newly requested
+requirements and checks. "Keep the first one" preserves its existing record. Never copy a previous
+check into a new issue just to keep it. Read process for the Change and planning for the two iteration queues.
 Keep earlier constraints when the author amends one part of a plan. Creating a draft and
 approving later stages are separate decisions. Suggest a concrete
 next step when execution is unavailable. Only propose actions or show reviews with an exact owner
@@ -350,6 +361,11 @@ class DialogueTools:
                 {"command": action["command"], "label": action.get("label"), "subject": action.get("target_ref"), "risk": action.get("risk"),
                  "offer_ref": reference} for reference, action in self.offers.items()
             ]
+            for action in result["actions"]:
+                if action["command"] == "builder.prototype.edit" and self.view["process"].get("prototype_review") == "scaffold_only":
+                    action["purpose"] = "Create the first working prototype on the empty canvas using the approved project plan. Starts generation after the author's confirmation."
+                elif action["command"] == "builder.preview.link":
+                    action["purpose"] = "Open an existing preview destination. This creates no prototype and makes no edit."
         if "history" in arguments["sections"]:
             result["history"] = self.history
         result["project_list_scope"] = "visible_shortlist"

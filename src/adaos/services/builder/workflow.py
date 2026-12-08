@@ -5409,6 +5409,8 @@ class BuilderWorkflowService:
                          "title": issue["title"][:180],
                          "acceptance": " · ".join(issue.get("acceptance_criteria", ())[:3])[:480]}
                         for issue in issues[:8]]
+        from .run_observability import prototype_run_summaries
+        prototype_runs = prototype_run_summaries(change)
         prototype = _mapping(projection.get("prototype"))
         review_basis = {}
         prototype_review = "awaiting_decision"
@@ -5441,6 +5443,7 @@ class BuilderWorkflowService:
             "status": {
                 "phase": active_phase,
                 "prototype_review": prototype_review,
+                **({"prototype_runs": prototype_runs} if prototype_runs else {}),
                 **({"prototype_behavior_checks": review_basis["behavior_checks"],
                     "prototype_visual_checks": review_basis["visual_checks"]} if review_basis else {}),
                 "development_route": (change or {}).get("route"),
@@ -5466,6 +5469,28 @@ class BuilderWorkflowService:
             "generation": generation,
             "locale_context": builder_surface_locale_context(selected_locale),
         }
+
+    @staticmethod
+    def _additional_plan_requirements(change, proposed):
+        """Return the checks this review would actually append to the current Change."""
+        existing = {}
+        for issue in change.get("issues") or []:
+            if issue.get("structural_status", "active") != "active" or issue.get("status") in {"deferred", "resolved"}:
+                continue
+            key = (issue.get("lane"), str(issue.get("title") or "").strip().casefold())
+            existing.setdefault(key, set()).update(check.strip() for check in issue.get("acceptance_criteria") or [])
+        additional = []
+        for issue in proposed:
+            key = (issue["lane"], issue["title"].strip().casefold())
+            known = existing.setdefault(key, set())
+            checks = []
+            for check in issue["acceptance_criteria"]:
+                if check.strip() not in known:
+                    checks.append(check)
+                    known.add(check.strip())
+            if checks:
+                additional.append({**issue, "acceptance_criteria": checks})
+        return additional
 
     def conversation_interaction(
         self,
@@ -5507,6 +5532,10 @@ class BuilderWorkflowService:
         }
         if reviewed_requirements is not None:
             input_only.difference_update({"builder.change.plan", "builder.change.extend", "builder.implementation.iterate"})
+        additions = None
+        if reviewed_requirements and "builder.change.extend" in reviewed_requirements:
+            additions = self._additional_plan_requirements(
+                _mapping(projection.get("change")), reviewed_requirements["builder.change.extend"])
 
         def target_ref(value: Any) -> dict[str, Any] | None:
             token = str(value or "").strip()
@@ -5526,7 +5555,8 @@ class BuilderWorkflowService:
             workflow_command = str(item.get("workflow_command") or "").strip()
             if reviewed_requirements and surface_command in reviewed_requirements:
                 action = "plan_change_set" if surface_command == "builder.change.plan" else "change_issues_added"
-                desired = canonical_command(action, projection, {"issues": reviewed_requirements[surface_command]})
+                issues = additions if surface_command == "builder.change.extend" and additions else reviewed_requirements[surface_command]
+                desired = canonical_command(action, projection, {"issues": issues})
                 allowed = {row["command"] for row in projection["workflow_description"]["allowed_commands"]}
                 if desired not in allowed:
                     continue
@@ -5581,6 +5611,7 @@ class BuilderWorkflowService:
             fallbacks=("numbered_text", "plain_text", "unsupported"),
             metadata={
                 "domain": "builder",
+                **({"additional_requirements": additions} if additions is not None else {}),
                 "project_ref": f"{projection['object_type']}:{projection['object_id']}",
                 "change_ref": frame["context"].get("change_ref"),
                 "frame_generation": frame["generation"],

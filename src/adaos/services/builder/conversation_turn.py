@@ -87,7 +87,7 @@ def _rows(rows, keys, limit):
 def chat_action_available(operation, prototype_review):
     if operation == "builder.prototype.approve":
         return prototype_review not in {"no_revision", "scaffold_only", "browser_evidence_required"}
-    return operation != "builder.preview.prototype" or prototype_review != "no_revision"
+    return operation != "builder.preview.prototype" or prototype_review not in {"no_revision", "scaffold_only"}
 
 
 def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=None, project_matches=None):
@@ -116,6 +116,9 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                              "last_published_version", "prototype_behavior_checks", "prototype_visual_checks"))
     if "requirements" in status:
         state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
+    if "prototype_runs" in status:
+        state["prototype_runs"] = _rows(status["prototype_runs"], ("run_id", "activity", "status", "revision",
+                                                                   "started_at", "completed_at"), 4)
     if (run or {}).get("recent_actions"):
         state["recent_actions"] = _rows(run["recent_actions"], (
             "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input"), 3)
@@ -181,7 +184,7 @@ class TurnTools:
         # Heartbeats and read-only plans on either track can change independently
         # of the project, workflow or review decision that was offered.
         decision = {**self.view, "process": {key: value for key, value in self.view["process"].items()
-                                             if key not in {"observed_at", "planning"}}}
+                                             if key not in {"observed_at", "planning", "prototype_runs"}}}
         self.decision_digest = "sha256:" + hashlib.sha256(
             json.dumps(decision, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 

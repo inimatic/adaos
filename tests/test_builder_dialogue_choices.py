@@ -263,7 +263,9 @@ def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(wor
         reply = conversation.prepare_reply(_proposal(turn, frame, operation, note, requirements=[requirement]))
         envelope = reply["response_envelope"]
         action, = envelope["actions"]
-        assert note in envelope["content"][0]["text"] and "Сохраняется после открытия" in envelope["content"][0]["text"]
+        preview = envelope["content"][0]["text"]
+        assert note in preview
+        assert ("Сохраняется после открытия" in preview) == (index == 0)
         assert action["command"] == (("plan_" + lane + "_change") if index == 0 else ("extend_with_" + lane + "_issues"))
         confirmed = interactions.submit_action_token(action["token"], actor_id=turn["actor_ref"],
                     idempotency_key="apply-" + str(index), metadata={"io_type": "web"},
@@ -277,8 +279,24 @@ def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(wor
         assert len(inputs) == index + 1 and not ({"parallel", "supersedes_change_set_id"} & inputs[-1].keys())
         assert len(current["change"]["issues"]) == index + 1 and not (current.get("automation") or {}).get("current_task_id")
         actual = current["change"]["issues"][-1]
-        assert actual["lane"] == lane and actual["acceptance_criteria"] == requirement["acceptance_criteria"]
+        assert actual["lane"] == lane and actual["acceptance_criteria"] == ([note] if index else requirement["acceptance_criteria"])
         assert turn["source_message_id"] in actual["source_message_ids"]
+    # A fresh user turn can ask for precisely the checks already in the current Change.
+    # It gets an immediate answer, without another confirmation or new issue.
+    turn["source_message_id"] = "note:" + uuid4().hex
+    _receiver(monkeypatch, turn, [{"project_ref": "project:p", "name": "Recipes"}], text=note)
+    frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+    repeated = conversation.prepare_reply(_proposal(turn, frame, "builder.change.extend", note, requirements=[requirement]))
+    assert "уже записаны" in repeated["message"] and not repeated.get("response_envelope") and repeated["effects"] == []
+    assert len(owner.describe("scenario", "recipes")["change"]["issues"]) == 2
+
+
+def test_chat_acceptance_check_can_recur_on_a_different_feature_or_lane():
+    original = {"title": "Карточка", "lane": "prototype", "acceptance_criteria": ["Виден рейс A-7"]}
+    alternate = [{**original, "lane": "automation"}, {**original, "title": "Расписание"},
+                 {**original, "acceptance_criteria": ["Виден рейс a-7"]}]
+    assert BuilderWorkflowService._additional_plan_requirements({"issues": [original]}, [original, *alternate]) == alternate
+    assert BuilderWorkflowService._additional_plan_requirements({"issues": [{**original, "status": "deferred"}]}, [original]) == [original]
 
 
 def test_trial_return_preserves_the_authors_observation_and_exact_candidate(workflow_project, monkeypatch):

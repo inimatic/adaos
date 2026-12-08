@@ -127,6 +127,15 @@ def present(turn, result, *, transport, review_snapshot=None):
     proposals = [dict(p) for p in proposals]
     for proposal in proposals:
         command = proposal["binding"].get("command")
+        if command == "builder.project.create" and len(proposals) == 1 and turn.get("conversation_context"):
+            history = turn["conversation_context"].get("messages") or []
+            prior_author = any(m.get("role") == "user" and m.get("id") != turn["source_message_id"] for m in history)
+            original = turn.get("text") or ""
+            if not prior_author and 0 < len(original.strip()) <= 2000:
+                # The title and the author's first brief are independent inputs to project creation.
+                proposal["input_text"] = original.strip()
+        if command == "builder.prototype.edit" and len(proposals) == 1 and proposal.get("input_text") is None:
+            proposal["input_text"] = turn.get("text")
         items = proposal.get("requirements")
         if items is not None:
             if len(proposals) == 1 and proposal.get("input_text") is None:
@@ -145,6 +154,14 @@ def present(turn, result, *, transport, review_snapshot=None):
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
+    if "additional_requirements" in menu["metadata"]:
+        additions = menu["metadata"]["additional_requirements"]
+        if not additions:
+            if len(actions) != 1:
+                return unavailable(locale)
+            return {"ok": True, "message": ("Эти условия приёмки уже записаны в текущем плане."
+                      if locale == "ru" else "These acceptance checks are already in the current plan."), "effects": []}
+        requirements["builder.change.extend"] = additions
     if len(actions) == 1 and actions[0]["value"] == "builder.preview.prototype":
         from .workbench import BuilderWorkbenchService
 
@@ -191,6 +208,8 @@ def present(turn, result, *, transport, review_snapshot=None):
     lanes = {"prototype": "Прототип", "automation": "Реализация"} if locale == "ru" else {
         "prototype": "Prototype", "automation": "Implementation"}
     for action in actions:
+        if action["value"] == "builder.prototype.edit" and menu["metadata"].get("prototype_review") == "scaffold_only":
+            action["label"] = "Создать первый прототип" if locale == "ru" else "Create the first prototype"
         label = action["label"]
         value = inputs.get(action["action_id"])
         details = [label]
