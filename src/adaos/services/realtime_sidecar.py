@@ -196,6 +196,8 @@ _REALTIME_CONTROL_READY_CACHE: dict[str, Any] = {
 _LIFECYCLE_RUNTIME_FIELDS = (
     "runtime_state",
     "runtime_api_ready",
+    "runtime_serving_state",
+    "runtime_authority_state",
     "readiness_probe_status",
     "readiness_grace_active",
     "listener_running",
@@ -1037,10 +1039,13 @@ def realtime_sidecar_media_proxy_contract(*, role: str | None = None) -> dict[st
     listener_port = _media_proxy_listener_port()
     runtime_state = _media_proxy_runtime_state()
     listener_ready = bool(runtime_state.get("listener_ready"))
-    host = str(runtime_state.get("listener_host") or listener_host).strip() or listener_host
-    port = int(runtime_state.get("listener_port") or listener_port)
-    listener_url = str(runtime_state.get("listener_url") or "").strip() or _media_proxy_listener_url(host=host, port=port)
-    raw_public_bases = runtime_state.get("public_bases")
+    # After a stop/failed bind, describe the next configured listener rather
+    # than the address of the previous transport generation.
+    host = str(runtime_state.get("listener_host") or listener_host).strip() if listener_ready else listener_host
+    port = int(runtime_state.get("listener_port") or listener_port) if listener_ready else listener_port
+    listener_url = ((str(runtime_state.get("listener_url") or "").strip() if listener_ready else "")
+                    or _media_proxy_listener_url(host=host, port=port))
+    raw_public_bases = runtime_state.get("public_bases") if listener_ready else None
     if not isinstance(raw_public_bases, list) or not raw_public_bases:
         raw_public_bases = _media_proxy_public_bases(host=host, port=port)
     public_bases = [str(item).strip().rstrip("/") for item in raw_public_bases if str(item or "").strip()]
@@ -2230,7 +2235,9 @@ async def start_realtime_sidecar_subprocess(
         and str(role or _default_realtime_sidecar_role() or "").strip().lower() == "hub"
     ):
         args = [sys.executable, "-m", "adaos.services.realtime_companion_launcher", *args]
-    creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+    from adaos.services.process_resource_policy import protected_creationflags
+
+    creationflags = (int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | protected_creationflags()) if os.name == "nt" else 0
     if os.name == "nt":
         # A dedicated process group lets the runtime request a graceful
         # CTRL_BREAK shutdown.  TerminateProcess would tear down an active
@@ -2574,18 +2581,23 @@ def _sidecar_runtime_lifecycle_state(
         root = Path(base_dir).resolve() if base_dir is not None else current_base_dir()
         runtime = _read_lifecycle_state(root / "state" / "supervisor" / "runtime.json")
         binding_path = root / "state" / "supervisor" / "realtime-binding.json"
-        if probe_readiness and (
-            binding_path.exists()
-            or str(os.getenv("ADAOS_REALTIME_RTC_OWNER") or "").strip().lower() == "sidecar"
-            or env_bool("ADAOS_REALTIME_ROOT_ROUTE_V1")
-        ):
-            from adaos.services.realtime_runtime_binding import read_active_binding
+        if probe_readiness:
+            from adaos.services.realtime_runtime_binding import read_runtime_binding_observation
 
-            binding = read_active_binding(binding_path)
-            admitted = bool(binding and binding["runtime_instance_id"] == runtime.get("runtime_instance_id")
-                            and binding["runtime_port"] == runtime.get("runtime_port"))
+            observation = read_runtime_binding_observation(binding_path)
+            matches = bool(observation and observation["runtime_instance_id"] == runtime.get("runtime_instance_id")
+                           and observation["runtime_port"] == runtime.get("runtime_port")
+                           and runtime.get("desired_running") is not False
+                           and runtime.get("managed_alive") is not False
+                           and runtime.get("stopping") is not True)
+            admitted = bool(matches and observation["route_admitted"])
             runtime["runtime_api_ready"] = admitted
-            runtime["runtime_binding"] = binding if admitted else None
+            runtime["runtime_binding"] = {k: observation[k] for k in (
+                "source", "runtime_instance_id", "transition_role", "runtime_port", "runtime_host", "observed_at",
+            )} if admitted else None
+            runtime["runtime_binding_observation"] = observation if matches else None
+            runtime["runtime_serving_state"] = observation["serving_state"] if matches else "unavailable"
+            runtime["runtime_authority_state"] = observation["authority_state"] if matches else "unverified"
             if not admitted and runtime.get("runtime_state") == "ready":
                 runtime["runtime_state"] = "unavailable"
         return runtime
@@ -3208,6 +3220,7 @@ class RealtimeSidecarServer:
             "transport_epoch": self._lifecycle_source_epoch,
             "launch_generation": os.getenv("ADAOS_REALTIME_LAUNCH_GENERATION") or "",
             "runtime_binding": self._lifecycle_report_status.get("runtime_binding"),
+            "runtime_binding_observation": self._lifecycle_report_status.get("runtime_binding_observation"),
             "lifecycle_report": {"source_epoch": self._lifecycle_source_epoch, **self._lifecycle_report_status},
             "listen": f"{self._host}:{self._port}",
             "session_id": self._stats.session_id,
@@ -3371,6 +3384,7 @@ class RealtimeSidecarServer:
             self._lifecycle_report_status.update(
                 observed_at=time.time(),
                 runtime_binding=runtime_binding,
+                runtime_binding_observation=runtime_state.get("runtime_binding_observation"),
                 runtime_api_ready=runtime_state.get("runtime_api_ready") is True,
                 runtime_listener_ready=runtime_listener_ready,
                 readiness_probe_status=runtime_state.get("readiness_probe_status"),
@@ -4208,10 +4222,44 @@ class RealtimeSidecarServer:
         except Exception:
             return 256
 
-    def _route_tunnel_target_url(self, *, requested_path: str) -> str:
+    def _route_tunnel_target_url(self, *, requested_path: str) -> str | None:
+        if env_bool("ADAOS_SUPERVISOR_ENABLED"):
+            from adaos.services.realtime_runtime_binding import read_active_binding
+
+            state_dir = current_base_dir() / "state" / "supervisor"
+            binding = read_active_binding(state_dir / "realtime-binding.json")
+            runtime = _read_lifecycle_state(state_dir / "runtime.json")
+            if (binding is None or binding["runtime_instance_id"] != runtime.get("runtime_instance_id")
+                    or binding["runtime_port"] != runtime.get("runtime_port")
+                    or runtime.get("desired_running") is not True or runtime.get("managed_alive") is not True
+                    or runtime.get("transition_role") != "active" or runtime.get("stopping") is True):
+                return None
+            host = binding["runtime_host"]
+            if ":" in host and not host.startswith("["):
+                host = "[" + host + "]"
+            return f"ws://{host}:{binding['runtime_port']}{requested_path}"
         target_host = _route_tunnel_upstream_host()
         target_port = _route_tunnel_upstream_port()
         return f"ws://{target_host}:{target_port}{requested_path}"
+
+    async def _wait_route_tunnel_target(self, *, requested_path: str,
+                                        client_done: asyncio.Event, timeout_s: float = 6.0) -> str | None:
+        # The downstream carrier is already owned by the sidecar. During a
+        # short Core recovery wait for the current writer instead of routing
+        # through a stale runtime.json or rebuilding the physical transport.
+        deadline = time.monotonic() + timeout_s
+        while not client_done.is_set() and not self._stopped.is_set():
+            target = await asyncio.to_thread(self._route_tunnel_target_url, requested_path=requested_path)
+            if target is not None:
+                return target
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("runtime_binding_unavailable")
+            try:
+                await asyncio.wait_for(client_done.wait(), min(0.25, remaining))
+            except asyncio.TimeoutError:
+                pass
+        return None
 
     @staticmethod
     def _route_tunnel_json_message(message: Any) -> dict[str, Any] | None:
@@ -4429,9 +4477,12 @@ class RealtimeSidecarServer:
         self._log(f"{kind} ingress accepted epoch={self._lifecycle_source_epoch} session={ingress_id} client_attempt={attempt or '-'}")
         try:
             while not client_done.is_set() and not self._stopped.is_set():
-                target = self._route_tunnel_target_url(requested_path=requested_path)
-                target_log = target.partition("?")[0]
+                target_log = "runtime_binding_wait"
                 try:
+                    target = await self._wait_route_tunnel_target(requested_path=requested_path, client_done=client_done)
+                    if target is None:
+                        break
+                    target_log = target.partition("?")[0]
                     upstream_ws = await self._connect_route_tunnel_upstream(target=target)
                     active_upstream = upstream_ws
                 except Exception as exc:
@@ -4449,7 +4500,10 @@ class RealtimeSidecarServer:
                         _increment_route_tunnel_runtime_counter(kind, "downstream_reconnect_required_total")
                         client_task.cancel()
                         with contextlib.suppress(Exception):
-                            await websocket.close(code=1012, reason="upstream_connect_failed")
+                            if target_log == "runtime_binding_wait":
+                                await websocket.close(code=1013, reason="runtime_binding_unavailable")
+                            else:
+                                await websocket.close(code=1012, reason="upstream_connect_failed")
                         break
                     try:
                         await asyncio.wait_for(client_done.wait(), timeout=reconnect_delay_s)
@@ -5231,4 +5285,7 @@ def _main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from adaos.services.process_resource_policy import ensure_protected_process_priority
+
+    ensure_protected_process_priority("sidecar")
     raise SystemExit(_main())

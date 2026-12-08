@@ -1,0 +1,141 @@
+import asyncio
+import threading
+import time
+
+import pytest
+
+from adaos.domain.personalization_access import SubjectRef
+from adaos.services import desktop_access as desktop
+from adaos.services import personalization_runtime, runtime_executor
+from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+from adaos.services.policy.caller import CallerAccessDenied
+from adaos.services.workspaces import index
+
+
+@pytest.fixture
+def policy(tmp_path, monkeypatch):
+    access = PersonalizationAccessService(
+        PersonalizationAccessStore(tmp_path / "policy.json"), owner=SubjectRef("user", "owner"),
+    )
+    monkeypatch.setattr(personalization_runtime, "personalization_access_service", lambda *_: access)
+    monkeypatch.setattr(personalization_runtime, "current_subnet_id", lambda *_: "subnet")
+    monkeypatch.setattr(index, "existing_workspace_ids", lambda ids: set(ids))
+    return desktop.DesktopAccessService(access, subnet_id="subnet")
+
+
+def test_same_observation_is_coalesced_without_caching_later_allow(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    original = desktop._check_desktop_access_batch
+    batches = []
+
+    def measured(checks):
+        batches.append(len(checks))
+        return original(checks)
+
+    monkeypatch.setattr(desktop, "_check_desktop_access_batch", measured)
+
+    async def run():
+        await asyncio.gather(*(desktop.observe_desktop_access(owner, "desktop") for _ in range(4)))
+        await desktop.observe_desktop_access(owner, "desktop")
+
+    asyncio.run(run())
+    assert batches == [1, 1]
+
+
+def test_four_distinct_attachments_share_one_fresh_catalog_observation(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    principals = [desktop.DesktopPrincipal(SubjectRef("user", f"guest-{n}")) for n in range(4)]
+    for principal in principals:
+        policy.share(owner, "desktop", principal.actor)
+    reads = []
+
+    def narrow_catalog(ids):
+        reads.append(set(ids))
+        # The previous per-attachment synchronous catalog observation could
+        # exceed the shared two-second deadline despite each call fitting.
+        time.sleep(0.7)
+        return set(ids)
+
+    monkeypatch.setattr(index, "existing_workspace_ids", narrow_catalog)
+
+    async def run():
+        await asyncio.gather(*(asyncio.wait_for(
+            desktop.observe_desktop_access(principal, "desktop"), timeout=2.0,
+        ) for principal in principals))
+
+    asyncio.run(run())
+    assert reads == [{"desktop"}]
+
+
+def test_later_request_never_joins_already_read_policy_generation(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    visitor = desktop.DesktopPrincipal(SubjectRef("user", "guest"))
+    grant = policy.share(owner, "desktop", visitor.actor)
+    first_read = threading.Event()
+    release = threading.Event()
+    original = desktop._check_desktop_access_batch
+    batches = []
+
+    def gated(checks):
+        result = original(checks)
+        batches.append(len(checks))
+        if len(batches) == 1:
+            first_read.set()
+            assert release.wait(3), "fixture did not release the observation"
+        return result
+
+    monkeypatch.setattr(desktop, "_check_desktop_access_batch", gated)
+
+    async def run():
+        first = asyncio.create_task(desktop.observe_desktop_access(visitor, "desktop"))
+        try:
+            assert await asyncio.to_thread(first_read.wait, 3)
+            policy.revoke(owner, "desktop", grant["grant_id"])
+            second = asyncio.create_task(desktop.observe_desktop_access(visitor, "desktop"))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(first, 3)
+            with pytest.raises(CallerAccessDenied):
+                await asyncio.wait_for(second, 3)
+        finally:
+            release.set()
+
+    asyncio.run(run())
+    assert batches == [1, 1]
+
+
+def test_cancelled_waiters_are_removed_before_native_submission(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    submitted = []
+
+    async def run_native(*args):
+        submitted.append(args)
+        raise AssertionError("cancelled requests must not run")
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", run_native)
+    monkeypatch.setattr(desktop._DesktopRevocationCoordinator, "_COALESCE_SECONDS", 0.05)
+
+    async def run():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(desktop.observe_desktop_access(owner, "desktop"), 0.001)
+        await asyncio.sleep(0.1)
+        coordinator = asyncio.get_running_loop()._adaos_desktop_revocation
+        assert coordinator.waiter_count == 0 and not coordinator.pending
+
+    asyncio.run(run())
+    assert submitted == []
+
+
+def test_deleted_catalog_entry_cannot_be_allowed_by_batch(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    monkeypatch.setattr(index, "existing_workspace_ids", lambda _: set())
+    with pytest.raises(CallerAccessDenied):
+        asyncio.run(desktop.observe_desktop_access(owner, "desktop"))
+
+
+def test_existence_observation_does_not_normalize_or_create_catalog(monkeypatch):
+    assert not index.workspace_exists("absent")
+    index.ensure_workspace("desktop")
+    monkeypatch.setattr(index, "_ensure_schema", lambda *_: pytest.fail("read must not apply schema"))
+    monkeypatch.setattr(index, "get_workspace", lambda *_: pytest.fail("read must not load a manifest"))
+    assert index.existing_workspace_ids(("desktop", "absent")) == {"desktop"}

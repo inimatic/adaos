@@ -9,11 +9,12 @@ import hmac
 import math
 import re
 import secrets
+import sqlite3
 import time
 from typing import Any, Iterable, Mapping
 
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
-from adaos.services.personalization_access import PersonalizationAccessService
+from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
 from adaos.services.policy.caller import CallerAccessDenied
 
 
@@ -205,8 +206,12 @@ class DesktopAccessService:
 
     def require_attachment(self, principal: DesktopPrincipal | None, desktop_id: str) -> None:
         self.require(principal, desktop_id)
-        from adaos.services.workspaces.index import get_workspace
-        if get_workspace(desktop_id) is None:
+        from adaos.services.workspaces.index import workspace_exists
+        try:
+            present = workspace_exists(desktop_id)
+        except (sqlite3.Error, OSError) as exc:
+            raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
+        if not present:
             raise CallerAccessDenied("desktop_access_denied")
 
     def require_owner_session_attachment(self, principal: DesktopPrincipal | None, desktop_id: str) -> None:
@@ -297,22 +302,146 @@ class DesktopAccessService:
         return DesktopPrincipal(principal.actor, principal.session_id, expiry)
 
 
+@dataclass(frozen=True)
+class _RevocationCheck:
+    principal: DesktopPrincipal
+    desktop_id: str | None
+    administer: bool
+
+
+def _check_desktop_access_batch(checks: tuple[_RevocationCheck, ...]) -> dict[_RevocationCheck, Exception | None]:
+    """One current committed policy generation and one narrow catalog read.
+
+    No cached allow result escapes a batch. A request arriving after dispatch
+    is never attached to the earlier observation, even for the same subject.
+    """
+    service = DesktopAccessService()
+    result: dict[_RevocationCheck, Exception | None] = {}
+    with service.access.read_batch():
+        for check in checks:
+            try:
+                service.require(check.principal, check.desktop_id,
+                                administer=check.administer if check.desktop_id is None else False)
+                result[check] = None
+            except PersonalizationAccessError:
+                raise
+            except (PermissionError, ValueError, RuntimeError) as exc:
+                result[check] = exc
+    desktops = {check.desktop_id for check, error in result.items()
+                if error is None and check.desktop_id is not None}
+    if desktops:
+        from adaos.services.workspaces.index import existing_workspace_ids
+
+        try:
+            existing = existing_workspace_ids(desktops)
+        except (sqlite3.Error, OSError) as exc:
+            raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
+        for check, error in result.items():
+            if error is None and check.desktop_id is not None and check.desktop_id not in existing:
+                result[check] = CallerAccessDenied("desktop_access_denied")
+    return result
+
+
+class _DesktopRevocationCoordinator:
+    """Loop-owned bounded batching; waiter deadlines stay independent.
+
+    The native revocation reserve executes one observation at a time. All
+    requests for the next observation wait here, where expired/cancelled
+    requests can be dropped before submission. No per-attachment native
+    work accumulates behind an already timed-out check.
+    """
+    _MAX_CHECKS = 64
+    _MAX_WAITERS = 256
+    _COALESCE_SECONDS = 0.01
+
+    def __init__(self) -> None:
+        self.pending: dict[_RevocationCheck, list[asyncio.Future]] = {}
+        self.worker: asyncio.Task | None = None
+        self.waiter_count = 0
+
+    async def observe(self, check: _RevocationCheck) -> None:
+        from adaos.services.runtime_executor import BrowserControlBusy
+
+        if (self.waiter_count >= self._MAX_WAITERS
+                or (check not in self.pending and len(self.pending) >= self._MAX_CHECKS)):
+            raise BrowserControlBusy("desktop_revocation_pending")
+        future = asyncio.get_running_loop().create_future()
+        self.pending.setdefault(check, []).append(future)
+        self.waiter_count += 1
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self._drain(), name="desktop-revocation-observation")
+        try:
+            await future
+        finally:
+            self.waiter_count -= 1
+            # A native worker can remain occupied beyond all waiter
+            # deadlines. Bound the actual queue, not just live waiters.
+            queued = self.pending.get(check)
+            if queued is not None and future in queued:
+                queued.remove(future)
+                if not queued:
+                    self.pending.pop(check, None)
+
+    async def _drain(self) -> None:
+        from adaos.services.runtime_executor import run_runtime_revocation_control
+
+        try:
+            while self.pending:
+                await asyncio.sleep(self._COALESCE_SECONDS)
+                pending, self.pending = self.pending, {}
+                # Never submit work for callers that have already timed out.
+                batch = {check: [future for future in futures if not future.done()]
+                         for check, futures in pending.items()}
+                batch = {check: futures for check, futures in batch.items() if futures}
+                if not batch:
+                    continue
+                try:
+                    results = await run_runtime_revocation_control(_check_desktop_access_batch, tuple(batch))
+                except asyncio.CancelledError:
+                    for futures in batch.values():
+                        for future in futures:
+                            future.cancel()
+                    raise
+                except Exception as exc:
+                    results = dict.fromkeys(batch, exc)
+                if not isinstance(results, dict):
+                    results = dict.fromkeys(batch, RuntimeError("desktop_revocation_observation_invalid"))
+                for check, futures in batch.items():
+                    error = results.get(check, RuntimeError("desktop_revocation_observation_missing"))
+                    for future in futures:
+                        if future.done():
+                            continue
+                        if error is None:
+                            future.set_result(None)
+                        else:
+                            future.set_exception(error)
+        finally:
+            for futures in self.pending.values():
+                for future in futures:
+                    future.cancel()
+            self.pending.clear()
+            self.worker = None
+
+
+async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | None,
+                                 *, administer: bool = False) -> None:
+    loop = asyncio.get_running_loop()
+    coordinator = getattr(loop, "_adaos_desktop_revocation", None)
+    if coordinator is None:
+        coordinator = _DesktopRevocationCoordinator()
+        setattr(loop, "_adaos_desktop_revocation", coordinator)
+    await coordinator.observe(_RevocationCheck(principal, desktop_id, administer))
+
+
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,
                                *, administer: bool = False, close_busy=None) -> None:
     """Expire idle attachments as well as checking access on every data frame."""
-    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_revocation_control
-    from adaos.services.personalization_access import PersonalizationAccessError
+    from adaos.services.runtime_executor import BrowserControlBusy
 
     while True:
         await asyncio.sleep(1)
         try:
-            def check():
-                if desktop_id is None:
-                    DesktopAccessService().require(principal, None, administer=administer)
-                else:
-                    DesktopAccessService().require_attachment(principal, desktop_id)
-
-            await asyncio.wait_for(run_runtime_revocation_control(check), timeout=2.0)
+            await asyncio.wait_for(observe_desktop_access(principal, desktop_id, administer=administer), timeout=2.0)
         except (BrowserControlBusy, asyncio.TimeoutError, PersonalizationAccessError):
             # Do not keep a potentially revoked attachment alive indefinitely
             # behind a busy policy store, or misreport overload as a denial.
@@ -320,6 +449,10 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
             return
         except (PermissionError, ValueError, RuntimeError):
             await close()
+            return
+        except Exception:
+            # An unexpected observation failure is not proof of permission.
+            await (close_busy or close)()
             return
 
 

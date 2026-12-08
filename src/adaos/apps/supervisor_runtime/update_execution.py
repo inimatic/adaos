@@ -542,7 +542,7 @@ class SupervisorUpdateExecution:
                 operations.warm_switch_enabled()
                 and operations.warm_switch_strict_cutover_enabled()
                 and not operations.warm_switch_cold_fallback_enabled()
-                and candidate_prewarm_state != "ready"
+                and candidate_prewarm_state not in {"ready", "format_transition_cold"}
             ):
                 blocked_by_memory = candidate_prewarm_state == "memory_blocked"
                 cleanup_kwargs: dict[str, Any] = {

@@ -489,6 +489,7 @@ class ProcessSupervisor:
         )
         manager._managed_runtime_api_identity_observed_at = time.time() if identity else None
         manager._managed_runtime_api_identity = dict(identity) if identity else {}
+        manager._managed_runtime_boot_pending = False
         manager._last_start_at = float(getattr(adopted, "_created_at", time.time()))
         manager._last_error = None
         manager._runtime_unhealthy_since = None

@@ -407,6 +407,8 @@ async def _restore_runtime_incidents() -> None:
 
 
 async def _run_boot_sequence_logged(app: FastAPI) -> None:
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
     readiness = {
         "state": "starting",
         "ready": False,
@@ -416,6 +418,9 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
     }
     app.state.runtime_boot_readiness = readiness
     try:
+        # Publish in-memory readiness before the first asynchronous IO yield.
+        # The diagnostic marker is not the runtime's readiness authority.
+        await asyncio.to_thread(publish_runtime_boot_phase, "boot_sequence")
         with _StartupTimer("run_boot_sequence"):
             await run_boot_sequence(app)
     except asyncio.CancelledError:
@@ -427,6 +432,7 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
                 "error_type": "CancelledError",
             }
         )
+        await asyncio.to_thread(publish_runtime_boot_phase, "cancelled")
         raise
     except Exception as exc:
         readiness.update(
@@ -438,6 +444,7 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
             }
         )
         _startup_log.exception("runtime boot sequence failed")
+        await asyncio.to_thread(publish_runtime_boot_phase, "failed")
         raise
     else:
         readiness.update(
@@ -448,6 +455,7 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
                 "error_type": None,
             }
         )
+        await asyncio.to_thread(publish_runtime_boot_phase, "ready")
         _startup_log.info(
             "runtime boot readiness reached elapsed_s=%.3f role=%s",
             max(0.0, float(readiness["completed_at"]) - float(readiness["started_at"])),

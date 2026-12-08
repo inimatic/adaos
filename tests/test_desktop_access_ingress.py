@@ -24,6 +24,8 @@ def authority(tmp_path, monkeypatch):
     monkeypatch.setenv('ADAOS_TOKEN', 'owner-node-secret')
     from adaos.services.workspaces import index
     monkeypatch.setattr(index, 'get_workspace', lambda target: SimpleNamespace(workspace_id=target))
+    monkeypatch.setattr(index, 'workspace_exists', lambda target: True)
+    monkeypatch.setattr(index, 'existing_workspace_ids', lambda targets: set(targets))
     return policy
 
 
@@ -215,12 +217,12 @@ def test_registration_workspace_lookup_does_not_hold_access_transaction(authorit
     owner = DesktopPrincipal(authority.access.owner)
     visited = []
 
-    def get_workspace(target):
+    def workspace_exists(target):
         assert authority.access.store._batch_depth == 0
         visited.append(target)
-        return SimpleNamespace(workspace_id=target)
+        return True
 
-    monkeypatch.setattr(index, 'get_workspace', get_workspace)
+    monkeypatch.setattr(index, 'workspace_exists', workspace_exists)
     require_desktop_command('device.register', {'webspace_id': 'b'}, 'b', owner)
     assert visited == ['b']
 
@@ -410,7 +412,7 @@ def test_deleted_desktop_cannot_be_recreated_by_reattaching_with_an_old_grant(au
     visitor = DesktopPrincipal(SubjectRef('user', 'visitor'))
     authority.share(DesktopPrincipal(authority.access.owner), 'b', visitor.actor)
     authority.require_attachment(visitor, 'b')
-    monkeypatch.setattr(index, 'get_workspace', lambda _: None)
+    monkeypatch.setattr(index, 'workspace_exists', lambda _: False)
     with pytest.raises(CallerAccessDenied):
         authority.require_attachment(visitor, 'b')
     with pytest.raises(CallerAccessDenied):

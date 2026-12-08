@@ -96,6 +96,8 @@ async def test_replay_guard_closes_real_datachannel_adapter_without_hidden_type_
     assert len(incidents) == 1
     assert incidents[0]["signal"] == "replay_budget_exhausted"
     assert incidents[0]["evidence"]["mode"] == "invalid_vector_full"
+    assert incidents[0]["evidence"]["full_replay_attempts"] == 2
+    assert incidents[0]["evidence"]["client_vector_bytes"] == 1
     assert not [record for record in caplog.records if record.name == logger.name and record.exc_info]
 
 
@@ -181,7 +183,10 @@ async def test_candidate_refresh_reads_final_checkpoint_without_overwriting_it(m
     final_checkpoint = bytes(Y.encode_state_as_update(active))
     path.write_bytes(final_checkpoint)
     browser_vector = Y.encode_state_vector(active)
-    assert encode_server_sync_update(stale, browser_vector)[1] == "foreign_generation_full"
+    budget = SyncReplayBudget()
+    assert encode_server_sync_update(stale, browser_vector, replay_budget=budget)[1] == "foreign_generation_full"
+    assert budget.evidence()["ahead_clock_count"] == 1
+    assert budget.evidence()["full_replay_attempts"] == 1
 
     receipt = await gateway.refresh_candidate_yjs_checkpoints()
 

@@ -23,6 +23,7 @@ from adaos.adapters.fs.path_provider import PathProvider
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.core_slots import active_slot, activate_slot, read_slot_manifest, slot_dir
 from adaos.services.env_policy import truthy
+from adaos.services.process_resource_policy import WINDOWS_TASK_PRIORITY, LINUX_SERVICE_PRIORITY
 from adaos.services.runtime_paths import current_control_python, current_control_repo_root, current_state_dir, is_core_slot_path
 from adaos.services.runtime_topology import (
     DEFAULT_LOOPBACK_HOST,
@@ -687,6 +688,7 @@ def _register_windows_task(
         "$principal = New-ScheduledTaskPrincipal -UserId $user "
         "-LogonType Interactive -RunLevel Limited; "
         "$settings = New-ScheduledTaskSettingsSet "
+        f"-Priority {WINDOWS_TASK_PRIORITY} "
         "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd "
         "-StartWhenAvailable "
         "-MultipleInstances IgnoreNew "
@@ -723,8 +725,39 @@ def _register_windows_task(
         "restart_interval": "PT1M",
         "logon_type": "interactive_current_user",
         "run_level": "limited",
+        "priority": WINDOWS_TASK_PRIORITY,
         "multiple_instances": "IgnoreNew",
         "enabled": True,
+    }
+
+
+def _ensure_windows_task_priority(task_name: str, *, wrapper: Path) -> dict[str, object]:
+    """Repair only our exact registered wrapper, without a stop/start."""
+    def quote(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    name = quote(str(task_name))
+    expected = quote(f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"')
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$t = Get-ScheduledTask -TaskName {name} -TaskPath '\\' -ErrorAction SilentlyContinue; "
+        "if (-not $t) { 'not_registered'; exit }; "
+        "if ($t.Actions.Count -ne 1 -or $t.Actions[0].Execute -ne 'powershell.exe' "
+        f"-or $t.Actions[0].Arguments -cne {expected}) {{ 'not_owned'; exit }}; "
+        f"if ($t.Settings.Priority -eq {WINDOWS_TASK_PRIORITY}) {{ 'unchanged'; exit }}; "
+        f"$t.Settings.Priority = {WINDOWS_TASK_PRIORITY}; "
+        f"Set-ScheduledTask -TaskName {name} -TaskPath '\\' -Settings $t.Settings | Out-Null; "
+        "'updated'"
+    )
+    proc = _run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
+    state = str(proc.stdout or "").strip()
+    return {
+        "ok": proc.returncode == 0 and state in {"updated", "unchanged", "not_registered"},
+        "changed": proc.returncode == 0 and state == "updated",
+        "state": state if proc.returncode == 0 and state in {
+            "updated", "unchanged", "not_registered", "not_owned",
+        } else "error",
+        "expected_priority": WINDOWS_TASK_PRIORITY,
     }
 
 
@@ -1821,6 +1854,7 @@ def _linux_write_service_file(
         "Restart=always",
         "RestartSec=3",
         "Environment=PYTHONUNBUFFERED=1",
+        *LINUX_SERVICE_PRIORITY,
     ]
     if scope == "system":
         unit_lines += list(_LINUX_SYSTEM_SERVICE_RESOURCE_LIMITS)
@@ -1860,24 +1894,26 @@ def ensure_linux_process_handoff_unit() -> dict[str, object]:
             "scope": scope,
         }
     lines = text.splitlines()
-    changed = False
-    kill_mode_index = next((index for index, line in enumerate(lines) if line.strip().startswith("KillMode=")), None)
-    if kill_mode_index is not None:
-        if lines[kill_mode_index].strip() != "KillMode=process":
-            lines[kill_mode_index] = "KillMode=process"
-            changed = True
-    else:
-        service_index = next((index for index, line in enumerate(lines) if line.strip() == "[Service]"), None)
-        if service_index is None:
-            return {
-                "ok": False,
-                "changed": False,
-                "reason": "service_section_missing",
-                "path": str(path),
-                "scope": scope,
-            }
-        lines.insert(service_index + 1, "KillMode=process")
-        changed = True
+    service_index = next((index for index, line in enumerate(lines) if line.strip() == "[Service]"), None)
+    if service_index is None:
+        return {"ok": False, "changed": False, "reason": "service_section_missing",
+                "path": str(path), "scope": scope}
+    # Only rewrite the owned service's instructions; preserve other unit sections.
+    end = next((i for i in range(service_index + 1, len(lines))
+                if lines[i].strip().startswith("[")), len(lines))
+    required = {item.split("=", 1)[0]: item for item in ("KillMode=process", *LINUX_SERVICE_PRIORITY)}
+    current = lines[service_index + 1:end]
+    missing = dict(required)
+    new_section = []
+    for line in current:
+        key = line.strip().split("=", 1)[0]
+        if key not in required:
+            new_section.append(line)
+        elif key in missing:
+            new_section.append(missing.pop(key))
+    new_section = list(missing.values()) + new_section
+    changed = current != new_section
+    lines[service_index + 1:end] = new_section
     if changed:
         _write_text(path, "\n".join(lines) + "\n")
         command = _linux_systemctl_cmd(scope, "daemon-reload")
@@ -2201,8 +2237,11 @@ def refresh_wrapper(ctx: AgentContext, spec: AutostartSpec) -> dict[str, object]
             and spec.env.get(SOURCE_MODE_ENV) != CHECKOUT_SOURCE_MODE):
         raise RuntimeError("managed-slot refresh cannot replace explicit checkout autostart")
     cli_shim_before = _linux_cli_shim_status(base_dir=base_dir) if _is_linux() and _linux_is_root() else None
+    task_priority = None
     if _is_windows():
         _write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
+        if info.get("enabled"):
+            task_priority = _ensure_windows_task_priority(_windows_task_name(), wrapper=wrapper)
     elif _is_linux() or _is_macos():
         _write_wrapper_sh(wrapper, argv=spec.argv, env=spec.env)
     else:
@@ -2226,6 +2265,9 @@ def refresh_wrapper(ctx: AgentContext, spec: AutostartSpec) -> dict[str, object]
             "after": cli_shim_after,
             "changed": cli_shim_before != cli_shim_after,
         }
+    if task_priority is not None:
+        result["task_priority"] = task_priority
+        result["changed"] = bool(result["changed"] or task_priority["changed"])
     return result
 
 

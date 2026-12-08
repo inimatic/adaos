@@ -324,6 +324,7 @@ def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp
     assert "-DontStopOnIdleEnd" in argv[4]
     assert "-ExecutionTimeLimit ([TimeSpan]::Zero)" in argv[4]
     assert "-RestartCount 999" in argv[4]
+    assert "-Priority 4" in argv[4]
     assert "[Security.Principal.WindowsIdentity]::GetCurrent().Name" in argv[4]
     assert "-AtLogOn -User $user" in argv[4]
     assert "-LogonType Interactive -RunLevel Limited" in argv[4]
@@ -335,6 +336,7 @@ def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp
     assert result["execution_time_limit"] == "PT0S"
     assert result["restart_count"] == 999
     assert result["run_level"] == "limited"
+    assert result["priority"] == 4
     assert result["multiple_instances"] == "IgnoreNew"
     assert result["enabled"] is True
 
@@ -370,7 +372,8 @@ def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
             "[pscustomobject]@{state=$t.State.ToString();logon=$t.Principal.LogonType.ToString();"
             "run_level=$t.Principal.RunLevel.ToString();arguments=$t.Actions[0].Arguments;"
             "working_directory=$t.Actions[0].WorkingDirectory;execution_limit=$t.Settings.ExecutionTimeLimit;"
-            "restart_count=$t.Settings.RestartCount;multiple_instances=$t.Settings.MultipleInstances.ToString()}"
+            "restart_count=$t.Settings.RestartCount;multiple_instances=$t.Settings.MultipleInstances.ToString();"
+            "priority=$t.Settings.Priority}"
             "|ConvertTo-Json -Compress"
         )
         assert probe.returncode == 0, probe.stderr
@@ -378,8 +381,21 @@ def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
         assert observed["state"] == "Ready" and observed["logon"] == "Interactive"
         assert observed["run_level"] == "Limited" and observed["execution_limit"] == "PT0S"
         assert observed["restart_count"] == 999 and observed["multiple_instances"] == "IgnoreNew"
+        assert observed["priority"] == 4
         assert f'-File "{wrapper}"' in observed["arguments"]
         assert Path(observed["working_directory"]).resolve() == tmp_path.resolve()
+        # Repair a previously registered task, without recreating or starting it.
+        old = powershell(
+            f"$t=Get-ScheduledTask -TaskName '{name}'; $t.Settings.Priority=7; "
+            f"Set-ScheduledTask -TaskName '{name}' -Settings $t.Settings | Out-Null"
+        )
+        assert old.returncode == 0, old.stderr
+        assert autostart._ensure_windows_task_priority(name, wrapper=wrapper)["state"] == "updated"
+        assert autostart._ensure_windows_task_priority(name, wrapper=wrapper)["state"] == "unchanged"
+        assert autostart._ensure_windows_task_priority(name, wrapper=tmp_path / "other.ps1")["state"] == "not_owned"
+        repaired = powershell(f"$t=Get-ScheduledTask -TaskName '{name}'; "
+                              "'{0}:{1}' -f $t.State,$t.Settings.Priority")
+        assert repaired.stdout.strip() == "Ready:4"
         removed = subprocess.run(["schtasks.exe", "/Delete", "/F", "/TN", name],
                                  capture_output=True, timeout=30)
         assert removed.returncode == 0, "The current-user task must also support normal disable"

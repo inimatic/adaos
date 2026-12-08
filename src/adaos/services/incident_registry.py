@@ -111,12 +111,14 @@ def _redact_text(value: Any, *, limit: int = 320) -> str:
 
 
 def _json_safe(value: Any, *, depth: int = 0) -> Any:
-    if depth >= 8:
-        return _redact_text(value, limit=160)
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
         return _redact_text(value)
+    if depth >= 8:
+        # Do not stringify a nested object: it destroys numeric provenance
+        # and may bypass field-based secret redaction.
+        return "<bounded-depth>"
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in list(value.items())[:80]:
@@ -1304,11 +1306,20 @@ def _snapshot_item(item: dict[str, Any], *, now_ts: float, include_evidence: boo
         "tags": list(item.get("tags") or []),
         "fingerprint": item.get("fingerprint"),
     }
+    # Redact the envelope independently of evidence depth. In particular,
+    # summaries/components restored from disk are not assumed sanitized.
+    for key in ("id", "class", "signal", "severity", "domain", "component", "source", "summary", "fingerprint"):
+        if payload[key] is not None:
+            payload[key] = _redact_text(payload[key])
+    payload["tags"] = [_redact_text(value) for value in payload["tags"][:80]]
     if include_evidence:
         payload["latest_evidence"] = _json_safe(item.get("latest_evidence") or {})
         samples = item.get("evidence_samples")
         if isinstance(samples, deque):
-            payload["evidence_samples"] = list(samples)
+            payload["evidence_samples"] = [
+                {"ts": sample.get("ts"), "evidence": _json_safe(sample.get("evidence") or {})}
+                for sample in samples if isinstance(sample, dict)
+            ]
     return payload
 
 
@@ -1347,7 +1358,9 @@ def default_incident_registry_path() -> Path:
     state_dir = str(os.environ.get("ADAOS_STATE_DIR") or os.environ.get("ADAOS_HOME") or "").strip()
     if state_dir:
         return Path(state_dir).expanduser() / "incident_registry.json"
-    return Path(".adaos") / "state" / "incident_registry.json"
+    from adaos.services.runtime_paths import current_authority_state_dir
+
+    return current_authority_state_dir() / "incident_registry.json"
 
 
 def persist_incident_registry(*, path: str | Path | None = None, limit: int = 200) -> dict[str, Any]:
@@ -1360,11 +1373,14 @@ def persist_incident_registry(*, path: str | Path | None = None, limit: int = 20
             return {"ok": False, "error": "shared_state_write_not_authorized"}
         snapshot = incident_registry_snapshot(limit=limit, include_evidence=True)
         written_at = _now()
-        atomic_write_json(target, _json_safe({
+        # Each incident/evidence sample is already bounded and redacted at
+        # admission. Wrapping the snapshot in another _json_safe pass reduced
+        # the available depth and converted process histories to strings.
+        atomic_write_json(target, {
             "schema": _PERSIST_SCHEMA,
             "written_at": written_at,
             "snapshot": snapshot,
-        }))
+        })
     return {
         "ok": True,
         "path": str(target),
@@ -1440,7 +1456,11 @@ def load_incident_registry(
                 "occurrence_count": max(1, int(raw.get("occurrence_count") or 1)),
                 "tags": [str(item) for item in (raw.get("tags") or []) if str(item or "").strip()],
                 "latest_evidence": _json_safe(raw.get("latest_evidence") or {}),
-                "evidence_samples": deque(samples[-_MAX_EVIDENCE_SAMPLES:], maxlen=_MAX_EVIDENCE_SAMPLES),
+                "evidence_samples": deque(
+                    ({"ts": sample.get("ts"), "evidence": _json_safe(sample.get("evidence") or {})}
+                     for sample in samples[-_MAX_EVIDENCE_SAMPLES:] if isinstance(sample, dict)),
+                    maxlen=_MAX_EVIDENCE_SAMPLES,
+                ),
             }
             if fingerprint not in _ORDER:
                 _ORDER.append(fingerprint)
