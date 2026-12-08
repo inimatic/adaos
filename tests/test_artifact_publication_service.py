@@ -1395,6 +1395,29 @@ def test_rejected_trial_is_detached_with_durable_rollback_evidence(tmp_path: Pat
     assert service.decide_candidate(prepared.candidate.candidate_id, accepted=False).trials == rejected.trials
 
 
+@pytest.mark.parametrize("accepted, phase", [(False, "changes_requested"), (True, "beta")])
+def test_root_can_review_and_observe_a_local_trial_without_publisher_credentials(tmp_path, accepted, phase):
+    from adaos.services.root.service import RootDeveloperService
+
+    state = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    service = ArtifactPublicationService(state_root=state / "artifact_pipeline", workspace_root=workspace,
+                                        remote=_Remote(tmp_path / "remote"))
+    dev = _scenario(tmp_path / "dev")
+    service.record_push(kind="scenario", artifact_id="recipes", artifact_dir=dev, source_ref=_source())
+    candidate = service.prepare_candidate(kind="scenario", artifact_id="recipes", artifact_dir=dev,
+        change_ids=("local-review",), validation_evidence={"status": "passed"}).candidate
+    paths = SimpleNamespace(state_dir=lambda: state, workspace_dir=lambda: workspace)
+    root = RootDeveloperService(ctx=SimpleNamespace(paths=paths), config_loader=lambda: pytest.fail("unexpected remote configuration"))
+    assert root.get_artifact_candidate(candidate.candidate_id)["candidate"]["status"] == candidate.status
+    result = root.decide_artifact_candidate(candidate.candidate_id, accepted=accepted,
+                                             observations=({"review_feedback": "author reviewed this build"},))
+    after = root.get_artifact_candidate(candidate.candidate_id)
+    assert after["candidate"] == result["candidate"]
+    assert after["lifecycle_phase"] == phase
+    assert after["promotion"] is None
+
+
 def test_rejected_trial_quiesces_runtime_before_moving_workspace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -170,6 +170,20 @@ class PublicationError(RuntimeError):
     pass
 
 
+def read_candidate_promotion(path: Path, candidate_id: str) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PublicationError(f"cannot read promotion operation: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("schema") != PROMOTION_OPERATION_SCHEMA:
+        raise PublicationError("unsupported promotion operation")
+    if payload.get("candidate_id") != candidate_id:
+        raise PublicationError("promotion operation belongs to another candidate")
+    return payload
+
+
 class TrialPermissionReviewRequired(PublicationError):
     """A deterministic Trial rejection before remote release publication."""
 
@@ -529,34 +543,7 @@ class ArtifactPublicationService:
                 from adaos.services.applications.private_storage import enroll_candidate_storage
                 enroll_candidate_storage(self.workspace_root.parent, candidate_id, release,
                                          workspace_root=self.workspace_root)
-            workspace, migration = self.trial_workspaces.ensure(candidate_id)
-            if migration is not None:
-                activation = self.trial_activations.load(candidate_id)
-                if activation is not None:
-                    binding = (
-                        dict(activation.get("runtime_binding") or {})
-                        if isinstance(activation.get("runtime_binding"), Mapping)
-                        else {}
-                    )
-                    binding.update(
-                        {
-                            "kind": "isolated_trial_workspace",
-                            "path": str(workspace),
-                            "channel": "beta",
-                            "authority": "immutable_candidate",
-                            "layout_schema": TRIAL_WORKSPACE_LAYOUT_SCHEMA,
-                        }
-                    )
-                    if (
-                        activation.get("runtime_binding") != binding
-                        or activation.get("layout_migration") != migration
-                    ):
-                        self.trial_activations.update(
-                            candidate_id,
-                            runtime_binding=binding,
-                            layout_migration=migration,
-                        )
-            return workspace
+            return self.trial_workspaces.ensure_for_activation(candidate_id, self.trial_activations)
         except TrialActivationError as exc:
             raise PublicationError(str(exc)) from exc
 
@@ -1650,18 +1637,7 @@ class ArtifactPublicationService:
         return self.state_root / "promotions" / f"{self.candidate_store.path(candidate_id).stem}.lock"
 
     def load_promotion(self, candidate_id: str) -> dict[str, Any] | None:
-        path = self.promotion_path(candidate_id)
-        if not path.is_file():
-            return None
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise PublicationError(f"cannot read promotion operation: {exc}") from exc
-        if not isinstance(payload, dict) or payload.get("schema") != PROMOTION_OPERATION_SCHEMA:
-            raise PublicationError("unsupported promotion operation")
-        if payload.get("candidate_id") != candidate_id:
-            raise PublicationError("promotion operation belongs to another candidate")
-        return payload
+        return read_candidate_promotion(self.promotion_path(candidate_id), candidate_id)
 
     def _write_promotion(self, operation: dict[str, Any]) -> None:
         operation["updated_at"] = _now()

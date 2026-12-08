@@ -5,7 +5,7 @@ from typing import Mapping, Any
 from adaos.domain.application import utc_now as _now
 from .candidates import CandidateRecord, CandidateStore, complete_trial
 from .storage import atomic_write_json, mutation_lock, replace_with_retry
-from .trial_activation import TrialActivationStore, trial_rollback_workspace, trial_workspace_root
+from .trial_activation import TrialActivationStore, TrialWorkspaceLayout, trial_rollback_workspace
 
 
 class LocalCandidateDecisionError(RuntimeError):
@@ -19,7 +19,8 @@ class LocalCandidateDecisionService:
         self.workspace_root = Path(workspace_root)
         self.candidate_store = candidate_store or CandidateStore(self.state_root / "candidates")
         self.trial_activations = trial_activations or TrialActivationStore(self.state_root / "trial-activations")
-        self._trial_workspace = trial_workspace or (lambda candidate_id: trial_workspace_root(self.workspace_root, candidate_id))
+        layout = TrialWorkspaceLayout(workspace_root=self.workspace_root, state_root=self.state_root)
+        self._trial_workspace = trial_workspace or (lambda candidate_id: layout.ensure_for_activation(candidate_id, self.trial_activations))
         self._switch_workspace = workspace_switch or replace_with_retry
 
     def decide_candidate(
