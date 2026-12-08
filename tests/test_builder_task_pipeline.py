@@ -51,7 +51,7 @@ def _reviewed_first_draft():
                             source={"kind": "chat", "ref": "m.author"})
     proposal["source_digest"] = intent["digest"]
     first = {"issue_id": "pier", "lane": "prototype", "title": "Показать причал", "acceptance_criteria": ["Виден DOCK-713"]}
-    change = {"change_id": "harbor", "issues": [first,
+    change = {"change_id": "harbor", "intent": "Карта для диспетчера. Экспорт CSV оставим на потом.", "issues": [first,
         {**first, "issue_id": "fog", "lane": "automation", "applicable_phases": ["prototype", "automation"],
          "acceptance_criteria": ["Виден FOG-268"]},
         {**first, "issue_id": "later", "phase_dispositions": {"prototype": {"action": "discharge", "reason": "Позже"}}},
@@ -91,6 +91,19 @@ def test_reviewed_first_prototype_carries_only_its_active_checks_to_the_selected
     assert [row["issue_id"] for row in plan["requirements"]] == ["pier", "fog"]
     assert [row["acceptance_criteria"] for row in plan["requirements"]] == [["Виден DOCK-713"], ["Виден FOG-268"]]
     assert plan["change_ref"] == "change:harbor" and plan["project_ref"] == "project:qualification"
+    assert plan["original_change_brief"] == metadata["builder_context_packet"]["change"]["intent"]
+
+
+def test_reviewed_first_draft_preserves_the_original_brief_without_individual_product_checks(tmp_path):
+    from adaos.services.builder_context import digest
+    request, metadata, proposal = _reviewed_first_draft()
+    packet = metadata["builder_context_packet"]
+    packet["change"]["issues"] = []
+    packet["digest"] = metadata["builder_context_packet_digest"] = digest({k: v for k, v in packet.items() if k != "digest"})
+    result = prepare_generation_request(request, metadata=metadata, model="selected", reasoning={},
+                                        provider=Provider(proposal), journal_dir=tmp_path)
+    plan = json.loads(result["user_prompt"])["builder_request"]["reviewed_prototype_plan"]
+    assert plan["requirements"] == [] and plan["original_change_brief"] == packet["change"]["intent"]
 
 
 @pytest.mark.parametrize("alter", ["criteria", "empty", "project", "change", "author"])

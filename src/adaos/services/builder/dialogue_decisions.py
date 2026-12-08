@@ -114,8 +114,11 @@ def read_confirmed_action(response_id):
     except PermissionError:
         return {"status": "unavailable", "reason": "development_access_required"}
     outcome = workflow.get_interaction_outcome(response_id, actor_id=response["actor_id"])
+    from .surface import normalize_builder_locale
+
     topic = {"actor_ref": response["actor_id"], "user_ref": user, "webspace_id": decision["source_webspace_id"],
              "conversation_id": record["conversation_id"], "thread_id": decision["thread_id"],
+             "locale": normalize_builder_locale((record.get("locale_context") or {}).get("locale")),
              "focus_ref": decision["focus_ref"], "source_message_id": decision["source_message_id"], "response_id": response_id}
     if outcome["status"] != "pending":
         status = "handled" if outcome["terminal"] else "in_progress"

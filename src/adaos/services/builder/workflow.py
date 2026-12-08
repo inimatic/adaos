@@ -5449,6 +5449,7 @@ class BuilderWorkflowService:
                 "development_route": (change or {}).get("route"),
                 "requirements": requirements,
                 "requirement_count": len(issues),
+                "change_brief": (change or {}).get("request", "")[:1000] or None,
                 "change": change.get("status") if change else None,
                 "gate": change.get("gate") if change else None,
                 "implementation": automation_status,
@@ -5474,20 +5475,28 @@ class BuilderWorkflowService:
     def _additional_plan_requirements(change, proposed):
         """Return the checks this review would actually append to the current Change."""
         existing = {}
+        recorded_checks = set()
         for issue in change.get("issues") or []:
             if issue.get("structural_status", "active") != "active" or issue.get("status") in {"deferred", "resolved"}:
                 continue
             key = (issue.get("lane"), str(issue.get("title") or "").strip().casefold())
-            existing.setdefault(key, set()).update(check.strip() for check in issue.get("acceptance_criteria") or [])
+            checks = {check.strip() for check in issue.get("acceptance_criteria") or []}
+            existing.setdefault(key, set()).update(checks)
+            recorded_checks.update((key[0], check) for check in checks)
         additional = []
         for issue in proposed:
             key = (issue["lane"], issue["title"].strip().casefold())
             known = existing.setdefault(key, set())
             checks = []
             for check in issue["acceptance_criteria"]:
-                if check.strip() not in known:
+                # Models can quote a retained check verbatim as both the title and
+                # its sole check. A named second feature can still share this check.
+                literal = check.strip()
+                copied_as_title = literal == issue["title"].strip() and (key[0], literal) in recorded_checks
+                if literal not in known and not copied_as_title:
                     checks.append(check)
-                    known.add(check.strip())
+                    known.add(literal)
+                    recorded_checks.add((key[0], literal))
             if checks:
                 additional.append({**issue, "acceptance_criteria": checks})
         return additional
@@ -5617,6 +5626,7 @@ class BuilderWorkflowService:
                 "frame_generation": frame["generation"],
                 "prototype_revision": frame["context"].get("prototype_revision"),
                 "prototype_review": frame["status"].get("prototype_review"),
+                "phase": frame["status"].get("phase"),
                 "prototype_review_ref": frame["context"].get("prototype_review_ref"),
                 "candidate_id": frame["context"].get("candidate_id"),
                 "process_generation": _mapping(projection.get("process")).get(

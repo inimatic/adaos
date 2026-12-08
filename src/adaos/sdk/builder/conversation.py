@@ -83,7 +83,7 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
         if transport == "personal":
             from adaos.sdk import ai
             output = "".join(ai.stream(model=model, inputs=messages, instructions=dialogue.INSTRUCTIONS,
-                                       expected_binding=profile["binding_ref"], text=dialogue.FORMAT,
+                                       expected_binding=profile["binding_ref"], text=tools.reply_format(),
                                        cancelled=cancelled, request_id=request_id,
                                        toolset={"id": dialogue.TOOLSET, "view": tools.view, "history": tools.history, "evidence": tools.evidence},
                                        on_tool_telemetry=receipt.update))
@@ -123,7 +123,7 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
 
     The application ID comes from the verified topic. The publisher service resolves
     the primary component and the model selection follows that component. A proposed
-    operation is rechecked after inference, before the owner can present it.
+    operation and a current job receipt are rechecked after inference.
     """
     from adaos.sdk.builder.applications import get_conversation_context
     from adaos.services.builder.surface import builder_turn_decision
@@ -152,7 +152,24 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
                      conversation_context=conversation_context, conversation_id=conversation_id, thread_id=thread_id,
                      cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
     result["owner_context_digest"] = snapshot["context_digest"]
-    if result["proposals"]:
+    if result.get("observation_ref"):
+        from adaos.services.builder import dialogue, dialogue_ingress
+
+        current = get_conversation_context(application_id, locale, **selection)["view"]
+        recent = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
+        observation = dialogue.prototype_submission(current["project"], {**current["process"], "recent_actions": recent})
+        if not observation or observation["observation_ref"] != result["observation_ref"]:
+            result.pop("observation_ref")
+            latest = current["project"]
+            revision = latest.get("prototype_revision")
+            if (latest.get("project_ref") == focus["project_ref"] and latest.get("change_ref") == focus.get("change_ref")
+                    and revision and revision != focus.get("prototype_revision")
+                    and current["process"].get("prototype_review") in {"awaiting_decision", "browser_evidence_required", "accepted"}):
+                result["message"] = (f"Пока готовился ответ, Builder сохранил ревизию {revision}. Вы можете попросить показать её в этом чате."
+                                     if locale == "ru" else f"While I was replying, Builder saved revision {revision}. You can ask to see it here.")
+            else:
+                result.update(message=builder_turn_decision("unavailable", locale), disposition="context_changed")
+    elif result["proposals"]:
         current = get_conversation_context(application_id, locale, **selection)
         if current.get("decision_digest", current["context_digest"]) != snapshot.get("decision_digest", snapshot["context_digest"]):
             result.pop("proposal_text", None)
@@ -214,7 +231,7 @@ def read_confirmed_action(response_id: str) -> dict[str, Any]:
     """Read the exact decision from the current authenticated Builder receiver. Takes no caller-supplied scope.
 
     ready returns operation, command, target_ref, input_text, project_title, actor_ref, focus_ref, project_ref, change_ref,
-    frame_generation, candidate_id, prototype_revision and the original topic. For creation use the signed
+    frame_generation, candidate_id, prototype_revision, locale and the original topic. For creation use the signed
     project_title for the display name and input_text for the brief. Historical choices can lack project_title.
     Use response_id for idempotency.
     handled or in_progress returns the durable outcome. unavailable carries a reason. Only ready admits handling.
@@ -273,7 +290,7 @@ def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope
         choice = "required" if step == 0 else ("auto" if may_read else "none")
         result = send_response(history, model=model, profile_scope="development",
                                max_tokens=1700, timeout=60, request_id=f"{request_id}.dialogue.{step}",
-                               spend_scope=spend_scope, spend_run_id=spend_run_id, text=dialogue.FORMAT,
+                               spend_scope=spend_scope, spend_run_id=spend_run_id, text=tools.reply_format(),
                                tools=definitions, tool_choice=choice, parallel_tool_calls=False)
         output = (result.get("response") or result).get("output") or []
         calls = [item for item in output if item.get("type") == "function_call"]

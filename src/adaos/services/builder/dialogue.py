@@ -31,6 +31,11 @@ Each entry is the owner's record for a confirmed choice in this conversation. pe
 was received and execution is awaiting the handler. dispatching means the handler claimed the choice.
 dispatched with an attempt_id means work was submitted. Only succeeded with a receipt proves that
 specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
+When process.prototype_submission fully answers a question about generation or readiness to
+review, use its answer_with value and leave proposals empty. The owner will show
+the recorded submission, its ID and what is available to review in the author's language.
+For a broader question, answer it in your own words. An initial empty page gives the author
+nothing to accept. Only a recorded replacement revision proves the requested draft was produced.
 For prototype progress, use process.prototype_runs and the current prototype revision. Distinguish a
 queued generation, a running worker, and a recorded revision. A dispatch receipt alone cannot tell
 whether a worker is still running. If only submission is recorded, say so. Report completion and
@@ -119,6 +124,8 @@ record further requirements on that Change with builder.change.extend. A Kanban 
 are separate records. Extending an existing Change appends issues. Include only the newly requested
 requirements and checks. "Keep the first one" preserves its existing record. Never copy a previous
 check into a new issue just to keep it. Read process for the Change and planning for the two iteration queues.
+The author's initial statement in process.change_brief is design context. Explain its explicit exclusions
+and deferred goals as such even if an old draft copied them verbatim into its list of open issues.
 Keep earlier constraints when the author amends one part of a plan. Creating a draft and
 approving later stages are separate decisions. Suggest a concrete
 next step when execution is unavailable. Only propose actions or show reviews with an exact owner
@@ -149,6 +156,7 @@ EVIDENCE = {
 _optional = {"type": ["string", "null"]}
 REQUIREMENTS = {
     "type": ["array", "null"], "minItems": 1, "maxItems": 4,
+    "description": "On an addition, include only new work requested in this turn. Existing checks mentioned for continuity stay in their original issue.",
     "items": _object({
         "title": {"type": "string", "minLength": 1, "maxLength": 240},
         "lane": {"type": "string", "enum": ["prototype", "automation"]},
@@ -158,6 +166,7 @@ REQUIREMENTS = {
 }
 RESPONSE = _object({
     "reply": {"type": "string", "minLength": 1, "maxLength": 6500},
+    "observation_ref": {"type": ["string", "null"], "description": "Use the supplied answer_with value for a status-only question fully answered by the current observation. Otherwise null."},
     "proposals": {"type": "array", "maxItems": 4, "items": _object({
         "operation": {"type": "string", "description": "Exact offered command, or show_review to present a current decision."},
         "target_ref": {"type": ["string", "null"], "description": "Copy offer_ref from an offered action. For show_review copy project_ref."},
@@ -286,6 +295,22 @@ def previous_exchange(packet, *, conversation_id, thread_id, source_id):
     return missing
 
 
+def prototype_submission(focus, process):
+    """Return a submission receipt only while its base is current and the worker has no later observation."""
+    latest = next((row for row in process.get("recent_actions", ())
+                   if row.get("operation") == "builder.prototype.edit"
+                   and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")), None)
+    if (not latest or latest.get("status") != "dispatched" or not latest.get("attempt_id")
+            or not latest.get("base_revision") or latest["base_revision"] != focus.get("prototype_revision")
+            or any(row.get("activity") != "prototype_revision_recorded" for row in process.get("prototype_runs", ()))):
+        return None
+    identity = [focus.get("project_ref"), focus["change_ref"], latest["base_revision"], latest["attempt_id"]]
+    reference = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:20]
+    return {"observation_ref": "observation." + reference, "attempt_id": latest["attempt_id"], "status": "submitted",
+            "artifact": "only_initial_empty_page" if process.get("prototype_review") == "scaffold_only" else "previous_revision",
+            "resulting_revision_observed": False}
+
+
 class DialogueTools:
     namespace = "builder_conversation"
     description = READ["description"]
@@ -317,6 +342,7 @@ class DialogueTools:
         self.view = self.context.view
         focus = self.view["project"]
         self.offers = {}
+        self.prototype_submission = prototype_submission(focus, self.view["process"])
         for action in self.view["actions"]:
             material = json.dumps([focus.get("project_ref"), focus.get("change_ref"), focus.get("candidate_id"),
                                    focus.get("prototype_revision"), focus.get("prototype_review_ref"), focus.get("generation"), action],
@@ -337,6 +363,11 @@ class DialogueTools:
         encoded = json.dumps([self.context.digest, history, self.evidence], ensure_ascii=False, sort_keys=True).encode()
         self.digest = "sha256:" + hashlib.sha256(encoded).hexdigest()
 
+    def reply_format(self):
+        allowed = [None, "current_prototype_submission"] if self.prototype_submission else [None]
+        fields = {**RESPONSE["properties"], "observation_ref": {**RESPONSE["properties"]["observation_ref"], "enum": allowed}}
+        return {"format": {**FORMAT["format"], "schema": {**RESPONSE, "properties": fields}}}
+
     def execute(self, name, arguments):
         if name == EVIDENCE["name"]:
             Draft202012Validator(EVIDENCE["parameters"]).validate(arguments)
@@ -348,6 +379,18 @@ class DialogueTools:
         sections = [key for key in arguments["sections"] if key in SECTIONS]
         result = self.context.execute("read_builder_turn", {"sections": sections or ["project"]})
         result["process"] = dict(result["process"])
+        if self.prototype_submission:
+            result["process"]["prototype_submission"] = {**self.prototype_submission, "answer_with": "current_prototype_submission"}
+        if result["process"].get("prototype_review") == "scaffold_only":
+            artifact = {"contents": "initial empty page", "reviewable_prototype_exists": False}
+            if any(row["command"] == "builder.prototype.edit" for row in self.offers.values()):
+                artifact["next_authoring_operation"] = "builder.prototype.edit"
+            result["process"]["prototype_artifact"] = artifact
+            runs = result["process"].get("prototype_runs", [])
+            result["process"]["prototype_runs"] = [
+                {**row, "artifact": "initial empty page", "user_requirements_implemented": False}
+                if row.get("activity") == "prototype_revision_recorded" and row.get("revision") == self.view["project"].get("prototype_revision")
+                else row for row in runs]
         planning = result["process"].pop("planning", None)
         if "planning" in arguments["sections"]:
             result["planning"] = {"available": planning is not None, "tracks": planning or [],
@@ -384,6 +427,7 @@ class DialogueTools:
 def inspect_reply(output, tools, *, locale=None):
     data = json.loads(output)
     if isinstance(data, dict) and isinstance(data.get("proposals"), list):
+        data.setdefault("observation_ref", None)  # Older replies contained prose and proposed actions only.
         for item in data["proposals"]:
             if isinstance(item, dict):
                 item.setdefault("project_title", None)  # Responses retained before a separate reviewed title existed.
@@ -391,6 +435,23 @@ def inspect_reply(output, tools, *, locale=None):
     Draft202012Validator(RESPONSE).validate(data)
     if not data["reply"].strip():
         raise ValueError("Builder returned an empty reply")
+    if data["observation_ref"] is not None:
+        observed = tools.prototype_submission
+        if data["proposals"] or not observed or data["observation_ref"] not in {"current_prototype_submission", observed["observation_ref"]}:
+            return _unavailable(tools, locale, "unavailable")
+        first = observed["artifact"] == "only_initial_empty_page"
+        if locale == "ru":
+            message = ("Builder получил задание на создание первого прототипа. Пока доступна только начальная заготовка."
+                       if first else "Builder получил задание на изменение прототипа. Пока доступна предыдущая ревизия.")
+            message += "\nНовая ревизия ещё не появилась. Ход работы можно проверить здесь."
+            message += "\nЗадание · " + observed["attempt_id"]
+        else:
+            message = ("Builder received the job to create the first prototype. Only the initial empty page is available."
+                       if first else "Builder received the job to edit the prototype. The previous revision is available.")
+            message += "\nA new revision has yet to appear. You can check progress in this conversation."
+            message += "\nJob · " + observed["attempt_id"]
+        return {"message": message, "observation_ref": observed["observation_ref"],
+                "proposals": [], "effects": [], "context_digest": tools.digest}
     focus = tools.view["project"]
     active = [r for r in tools.view["reviews"] if r.get("status") == "awaiting_input"]
     proposals = []

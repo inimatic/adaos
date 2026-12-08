@@ -22,6 +22,37 @@ FACT = {"project_ref": "project:q", "revision": "ui1", "source_ref": "check:rota
 PROJECTS = [{"project_ref": "project:q", "name": "Reference"}]
 
 
+def test_current_submission_can_answer_from_the_receipt_and_expires_when_the_revision_changes():
+    frame = {"context": {"project_ref": "project:p", "change_ref": "change:c", "prototype_revision": "001"},
+             "status": {"phase": "prototype", "prototype_review": "scaffold_only"}, "generation": 4,
+             "actions": [{"command": op} for op in ("builder.prototype.edit", "builder.preview.link", "builder.preview.prototype")]}
+    actions = [{"operation": "builder.prototype.edit", "status": "dispatched", "attempt_id": "job.port",
+                "change_ref": "change:c", "base_revision": "001"}]
+    def scoped_tools():
+        return dialogue.DialogueTools(turn_view(frame, run={"recent_actions": actions}), HISTORY)
+    tools = scoped_tools()
+    view = tools.execute(dialogue.READ["name"], {"sections": ["actions", "process"]})
+    assert [a["command"] for a in view["actions"]] == ["builder.prototype.edit"]
+    fact = view["process"]["prototype_submission"]
+    assert not view["process"]["prototype_artifact"]["reviewable_prototype_exists"]
+    schema = tools.reply_format()["format"]["schema"]
+    assert schema["properties"]["observation_ref"]["enum"] == [None, fact["answer_with"]]
+    proposed = json.dumps({"reply": "Готово", "observation_ref": fact["observation_ref"], "proposals": []})
+    result = dialogue.inspect_reply(proposed, tools, locale="ru")
+    assert "job.port" in result["message"] and "начальная заготовка" in result["message"]
+    assert "Готово" not in result["message"] and result["effects"] == result["proposals"] == []
+    current_answer = json.dumps({"reply": "Готово", "observation_ref": fact["answer_with"], "proposals": []})
+    assert dialogue.inspect_reply(current_answer, tools, locale="ru") == result
+    for key, value in (("change_ref", "change:another"), ("prototype_revision", "002")):
+        before = frame["context"][key]
+        frame["context"][key] = value
+        fresh = scoped_tools()
+        assert not fresh.prototype_submission
+        assert fresh.reply_format()["format"]["schema"]["properties"]["observation_ref"]["enum"] == [None]
+        assert dialogue.inspect_reply(proposed, fresh, locale="ru")["disposition"] == "context_changed"
+        frame["context"][key] = before
+
+
 def test_model_can_copy_a_project_offer_without_reconstructing_the_review_target():
     tools = dialogue.DialogueTools(turn_view(FRAME), HISTORY)
     offered, = tools.execute(dialogue.READ["name"], {"sections": ["actions"]})["actions"]
@@ -185,6 +216,37 @@ def test_publisher_entry_uses_actual_model_target_and_rechecks_action_after_infe
     assert len(reads) == (1 if kind == "answer" else 2)
     assert bool(result["proposals"]) == (kind == "proposal")
     if kind == "superseded":
+        assert result["disposition"] == "context_changed"
+
+
+@pytest.mark.parametrize("completion", ["pending", "same_change", "different_change"])
+def test_submission_status_follows_a_revision_completed_while_the_model_answers(monkeypatch, completion):
+    from adaos.sdk.builder import applications
+    from adaos.services.builder import dialogue_ingress
+
+    frame = {"context": {"project_ref": "scenario:harbor", "change_ref": "change:one", "prototype_revision": "001"},
+             "status": {"prototype_review": "scaffold_only"}, "generation": 1, "actions": []}
+    action = {"operation": "builder.prototype.edit", "status": "dispatched", "attempt_id": "job.1",
+              "change_ref": "change:one", "base_revision": "001"}
+    def observe(*_):
+        return {"context_digest": "frame", "view": turn_view(frame)}
+    def answer(*_, **kwargs):
+        ref = dialogue.prototype_submission(kwargs["frame"]["context"], {"recent_actions": [action]})["observation_ref"]
+        if completion != "pending":
+            frame["context"] = {**frame["context"], "prototype_revision": "002"}
+            frame["status"]["prototype_review"] = "awaiting_decision"
+        if completion == "different_change":
+            frame["context"]["change_ref"] = "change:other"
+        return {"observation_ref": ref, "message": "Pending job.1", "effects": [], "proposals": []}
+    monkeypatch.setattr(applications, "get_conversation_context", observe)
+    monkeypatch.setattr(conversation, "respond", answer)
+    monkeypatch.setattr(dialogue_ingress, "recent_actions", lambda *args: [action])
+    result = conversation.respond_in_application("Готово?", application_id="harbor", request_id="m2", locale="ru")
+    assert result["effects"] == result["proposals"] == []
+    assert bool(result.get("observation_ref")) == (completion == "pending")
+    assert ("job.1" in result["message"]) == (completion == "pending")
+    assert ("ревизию 002" in result["message"]) == (completion == "same_change")
+    if completion == "different_change":
         assert result["disposition"] == "context_changed"
 
 

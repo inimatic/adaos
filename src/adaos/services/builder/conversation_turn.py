@@ -84,9 +84,11 @@ def _rows(rows, keys, limit):
     return [_fields(row, keys) for row in rows]
 
 
-def chat_action_available(operation, prototype_review):
+def chat_action_available(operation, prototype_review, phase=None):
     if operation == "builder.prototype.approve":
         return prototype_review not in {"no_revision", "scaffold_only", "browser_evidence_required"}
+    if operation == "builder.preview.link" and phase == "prototype" and prototype_review in {"no_revision", "scaffold_only"}:
+        return False
     return operation != "builder.preview.prototype" or prototype_review not in {"no_revision", "scaffold_only"}
 
 
@@ -112,7 +114,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
         focus["project_matches"] = list(dict.fromkeys(project_matches))
     status = frame.get("status", {})
     state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation", "prototype_review",
-                             "development_route", "requirement_count", "review_feedback", "publication_status",
+                             "development_route", "requirement_count", "change_brief", "review_feedback", "publication_status",
                              "last_published_version", "prototype_behavior_checks", "prototype_visual_checks"))
     if "requirements" in status:
         state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)
@@ -121,7 +123,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                                                                    "started_at", "completed_at"), 4)
     if (run or {}).get("recent_actions"):
         state["recent_actions"] = _rows(run["recent_actions"], (
-            "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input"), 3)
+            "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input", "change_ref", "base_revision"), 3)
     if (run or {}).get("clarification"):
         form = run["clarification"]
         row = _fields(form, ("total", "answered", "can_resume", "question", "reason"))
@@ -153,7 +155,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                                                        "checkpoint", "failure_stage", "failure_class", "retryable",
                                                        "validation_timeout_seconds"))},
             "actions": _rows([row for row in frame.get("actions", []) if chat_action_available(
-                                row.get("command"), status.get("prototype_review"))], ("command", "label", "risk", "workflow_command",
+                                row.get("command"), status.get("prototype_review"), status.get("phase"))], ("command", "label", "risk", "workflow_command",
                               "expected_generation", "workflow_generation", "target_ref"), 64),
             "reviews": _rows(reviews, ("review_id", "project_ref", "generation", "status", "prompt"), 16)}
 

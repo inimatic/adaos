@@ -116,6 +116,7 @@ def test_chat_delivers_exact_project_choice_and_input_once(monkeypatch, transpor
         apps.append(saved)
         ready = conversation.read_confirmed_action(rid)
         assert ready["status"] == "ready" and ready["actor_ref"] == actor and ready["thread_id"] == thread
+        assert ready["locale"] == "ru"
         assert ready["input_text"] == "Диспетчерский журнал" and ready["target_ref"]["id"] == ws
         assert ready["project_title"] == "Порт · 07"
         if transport != "web":
@@ -296,6 +297,9 @@ def test_chat_acceptance_check_can_recur_on_a_different_feature_or_lane():
     alternate = [{**original, "lane": "automation"}, {**original, "title": "Расписание"},
                  {**original, "acceptance_criteria": ["Виден рейс a-7"]}]
     assert BuilderWorkflowService._additional_plan_requirements({"issues": [original]}, [original, *alternate]) == alternate
+    quoted = {**original, "title": original["acceptance_criteria"][0]}
+    second = {"title": "Сигнал", "lane": "prototype", "acceptance_criteria": ["Виден FOG-268"]}
+    assert BuilderWorkflowService._additional_plan_requirements({"issues": [original]}, [quoted, second]) == [second]
     assert BuilderWorkflowService._additional_plan_requirements({"issues": [{**original, "status": "deferred"}]}, [original]) == [original]
 
 

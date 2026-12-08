@@ -317,13 +317,21 @@ def _with_first_prototype_plan(request, metadata):
     change = packet.get("change") or {}
     intent = (request.get("task_source") or {}).get("intent") or {}
     scope = intent.get("scope") or {}
+    project = packet.get("project") or {}
     change_ref = "change:" + str(change.get("change_id") or "")
-    if (packet.get("schema") != "adaos.builder.context_packet.v1"
-            or packet.get("digest") != metadata.get("builder_context_packet_digest")
+    scoped_change = str(scope.get("change_ref") or "").removeprefix("change:")
+    same_owner = (packet.get("schema") == "adaos.builder.context_packet.v1"
+                  and packet.get("digest") and packet["digest"] == metadata.get("builder_context_packet_digest")
+                  and scoped_change and scoped_change == change.get("change_id")
+                  and (intent.get("source") or {}).get("ref") == metadata.get("source_message_id"))
+    if (same_owner and set(change) == {"change_id"} and set(project) == {"object_type", "object_id"}
+            and f"{project['object_type']}:{project['object_id']}" == scope.get("project_ref")):
+        # Older target-only packets carry no plan inventory. The original signed
+        # brief still applies, and no supplemental requirements can be imported.
+        return request
+    if (not same_owner
             or packet.get("digest") != digest({k: v for k, v in packet.items() if k not in {"digest", "built_at"}})
-            or (packet.get("project") or {}).get("ref") != scope.get("project_ref")
-            or change_ref != scope.get("change_ref")
-            or (intent.get("source") or {}).get("ref") != metadata.get("source_message_id")):
+            or project.get("ref") != scope.get("project_ref")):
         raise ValueError("The reviewed project plan changed. Reopen the current prototype decision in its project conversation.")
     phase = project_phase_issues(change.get("issues") or [], phase="prototype")
     checks = [{k: row[k] for k in ("issue_id", "title", "acceptance_criteria", "effect") if row.get(k)}
@@ -331,11 +339,16 @@ def _with_first_prototype_plan(request, metadata):
               and row.get("status") not in {"deferred", "resolved"}
               and (row.get("lane") == "prototype" or "prototype" in (row.get("applicable_phases") or ())
                    or (row.get("phase_dispositions") or {}).get("prototype", {}).get("action") == "retain")]
-    if not checks:
+    # The same publisher packet attributes both the initial brief and subsequent
+    # acceptance checks. A short follow-up instruction may refer to either.
+    change_intent = change.get("intent")
+    if not checks and not change_intent:
         return request
     plan = {"project_ref": scope["project_ref"], "change_ref": change_ref,
-            "role": "Criteria from earlier approved project decisions. Apply them within the current author's scope and deferrals. Keep their source distinct from the present message.",
+            "role": "The original Change brief supplies design context including exclusions and future work. Implement only current scope. A copied check quoting a deferred goal is not permission to implement it.",
             "requirements": checks}
+    if isinstance(change_intent, str) and change_intent.strip():
+        plan["original_change_brief"] = change_intent
     dynamic = {**request["dynamic_request"], "reviewed_prototype_plan": plan}
     return {**request, "dynamic_request": dynamic, "base_request": {**request["base_request"], "reviewed_prototype_plan": plan},
             "user_prompt": canonical({"builder_request": dynamic})}

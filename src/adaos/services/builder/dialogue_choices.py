@@ -74,7 +74,7 @@ def _selected_actions(menu, proposals, actor):
     metadata = menu["metadata"]
     for proposal in proposals:
         binding = proposal["binding"]
-        if not chat_action_available(binding.get("command"), metadata.get("prototype_review")):
+        if not chat_action_available(binding.get("command"), metadata.get("prototype_review"), metadata.get("phase")):
             return [], {}
         if (binding.get("expected_generation") != metadata["frame_generation"]
                 or binding.get("project_ref") != metadata.get("project_ref")
