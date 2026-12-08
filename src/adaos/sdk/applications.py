@@ -1033,15 +1033,18 @@ def _workspace_project_read_models(
     existing: Sequence[Mapping[str, Any]],
     *,
     application_id: str | None = None,
+    projects: Sequence[Mapping[str, Any]] | None = None,
+    local_publisher: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Project manifests remain visible while their Application aggregate is migrated."""
-    try:
-        projects = ApplicationRegistryProjection(_state_dir()).list_workspace_projects(
-            include_hidden=False,
-            query=str(application_id or "").strip() or None,
-        )
-    except (OSError, RuntimeError, ValueError):
-        return []
+    if projects is None:
+        try:
+            projects = ApplicationRegistryProjection(_state_dir()).list_workspace_projects(
+                include_hidden=False,
+                query=str(application_id or "").strip() or None,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return []
     claimed = {
         token
         for item in existing
@@ -1052,7 +1055,7 @@ def _workspace_project_read_models(
         if token
     }
     local_ref = _local_subnet_ref()
-    local_publisher = next(
+    local_publisher = dict(local_publisher) if local_publisher is not None else next(
         (
             dict(application.get("publisher") or {})
             for item in existing
@@ -1509,6 +1512,59 @@ def _application_models(
     return models
 
 
+def _indexed_summary_models(
+    *, installed_only: bool, catalog_only: bool, available_only: bool,
+    include_projects: bool, owner_application_id: str | None, query: str | None,
+    offset: int, limit: int,
+) -> list[dict[str, Any]] | None:
+    """Page the current APREG headers before invoking existing model readers."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.publisher_directory import PublisherDirectory
+
+    try:
+        projection = ApplicationRegistryProjection(_state_dir()).navigation
+        local_ref = _local_subnet_ref()
+    except SdkRuntimeNotInitialized:
+        return None
+    for _attempt in range(2):
+        page = projection.catalog_candidates(
+            installed_only=installed_only, catalog_only=catalog_only,
+            available_only=available_only, include_projects=include_projects,
+            owner_application_id=str(owner_application_id or "").strip().lower(),
+            query=str(query or "").strip().casefold(),
+            offset=offset, limit=limit, local_publisher_ref=local_ref,
+        )
+        if page is None:
+            return None  # unprepared migration/standalone compatibility only
+        try:
+            values = _service().list_summary_models_for_ids(
+                page.application_ids, subscriber_subnet_ref=local_ref,
+                release_summaries=page.release_summaries,
+            )
+        except FileNotFoundError as exc:
+            if not projection.catalog_cut_current(page.generation):
+                continue
+            raise NavigationProjectionUnavailable("catalog_candidate_unavailable") from exc
+        try:
+            publishers = PublisherDirectory(require_ctx("sdk.applications"))
+        except SdkRuntimeNotInitialized:
+            publishers = None
+        models = [_application_read_model(value, publishers=publishers) for value in values]
+        if page.workspace_projects:
+            local_publisher = None
+            if page.local_publisher_definition is not None:
+                definition = page.local_publisher_definition
+                local_publisher = dict(definition.get("publisher") or {})
+                if publishers is not None:
+                    local_publisher = publishers.resolve(definition.get("publisher_ref", ""), local_publisher)
+            models.extend(_workspace_project_read_models(
+                models, projects=page.workspace_projects, local_publisher=local_publisher,
+            ))
+        if projection.catalog_cut_current(page.generation):
+            return models
+    raise NavigationProjectionUnavailable("catalog_changed_during_read")
+
+
 def _marketplace_listing(application: Mapping[str, Any]) -> dict[str, Any]:
     raw = str(application.get("catalog_visibility") or "").strip().lower()
     if not raw:
@@ -1643,10 +1699,13 @@ def _enrich_application_models(
             str(item.get("id") or "").strip(): str(item.get("icon") or "").strip()
             for item in ApplicationRegistryProjection(
                 _state_dir()
-            ).list_workspace_projects(include_hidden=True)
+            ).workspace_projects_by_ids(
+                [str((model.get("application") or {}).get("legacy_project_id") or "") for model in models],
+                include_hidden=True,
+            )
             if str(item.get("id") or "").strip() and item.get('icon_defined', True)
         }
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, AttributeError):
         project_icons = {}
     enriched: list[dict[str, Any]] = []
     for model in models:
@@ -1674,9 +1733,13 @@ def _enrich_application_models(
             ),
             "",
         )
-        model.update(_catalog_icon(str((application.get('display') or {}).get('title') or application_id),
-            release_icon, (application.get('display') or {}).get('icon'),
-            project_icons.get(str(application.get('legacy_project_id') or '').strip(), '')))
+        # Workspace compatibility rows already carry the exact projected
+        # Project icon. Do not rediscover their manifest or overwrite it
+        # with a synthetic default during enrichment.
+        if application.get("aggregate_backed") is not False or not model.get("icon"):
+            model.update(_catalog_icon(str((application.get('display') or {}).get('title') or application_id),
+                release_icon, (application.get('display') or {}).get('icon'),
+                project_icons.get(str(application.get('legacy_project_id') or '').strip(), '')))
         local_source = development.get(application_id)
         local = deepcopy(dict(local_source)) if local_source is not None else None
         if compact:
@@ -1920,6 +1983,20 @@ def list_applications(
     if normalized_view not in {"summary", "full"}:
         raise ValueError("view must be summary or full")
     compact = normalized_view == "summary"
+    if compact and not developed_only and limit is not None:
+        page_limit = max(1, int(limit))
+        page_offset = max(0, int(offset))
+        if page_limit <= 5000 and page_offset <= 2**63 - 1:
+            indexed = _indexed_summary_models(
+                installed_only=installed_only, catalog_only=catalog_only,
+                available_only=available_only, include_projects=include_projects,
+                owner_application_id=owner_application_id, query=query,
+                offset=page_offset, limit=page_limit,
+            )
+            if indexed is not None:
+                return _enrich_application_models(
+                    indexed, development={}, webspace_id=webspace_id, compact=True,
+                ) if indexed else []
     development = (
         _local_development_index()
         if include_development and (not compact or developed_only)

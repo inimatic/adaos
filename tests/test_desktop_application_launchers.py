@@ -35,6 +35,10 @@ def desktop_catalog(tmp_path, monkeypatch):
     projection = SimpleNamespace(
         list_workspace_projects=lambda **_: projects,
         list_development_projects=lambda **_: developments,
+        navigation=SimpleNamespace(
+            desktop_catalog_cut=lambda **_: None,
+            desktop_inventory=lambda: None,
+        ),
     )
     monkeypatch.setattr(application_store, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(application_registry_projection, "ApplicationRegistryProjection", lambda _: projection)

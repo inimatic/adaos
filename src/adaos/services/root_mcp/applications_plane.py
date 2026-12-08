@@ -1671,7 +1671,7 @@ def contracts() -> list[RootMcpToolContract]:
             id="applications.list",
             title="List Applications",
             surface=RootMcpSurface.OPERATIONS,
-            summary="List bounded installed and Catalog Application models.",
+            summary="List bounded installed and Catalog Application models. A pending current registry is unavailable, not an empty list.",
             input_schema=schema_object(
                 properties={
                     "installed_only": {"type": "boolean"},
@@ -3467,12 +3467,33 @@ def _mcp_mutation_context(
     }
 
 
+def _read_application_registry(read: Callable[[], Any]) -> Any:
+    """Retain the existing MCP policy and expose a caller-safe read condition."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    try:
+        return read()
+    except NavigationProjectionUnavailable as exc:
+        raise RootMcpToolError(
+            "application_registry_unavailable",
+            "Current Application registry data is unavailable. Refresh after Core reconciliation; do not interpret this as absence.",
+            details={
+                "reason_code": exc.reason_code,
+                "retryable": exc.reason_code in {
+                    "addressed_projection_pending", "catalog_projection_pending",
+                    "catalog_changed_during_read", "registry_rebuilding",
+                    "registry_read_failed", "desktop_catalog_projection_pending",
+                },
+            },
+        ) from exc
+
+
 def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     view = str(arguments.get("view") or "summary")
     requested_limit = int(arguments.get("limit") or 100)
     limit = max(1, min(requested_limit, 20 if view == "full" else 100))
     offset = max(0, int(arguments.get("offset") or 0))
-    applications = _sdk().list_applications(
+    applications = _read_application_registry(lambda: _sdk().list_applications(
         installed_only=bool(arguments.get("installed_only", False)),
         catalog_only=bool(arguments.get("catalog_only", False)),
         available_only=bool(arguments.get("available_only", False)),
@@ -3487,7 +3508,7 @@ def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
         query=str(arguments.get("query") or "").strip() or None,
         offset=offset,
         limit=limit + 1,
-    )
+    ))
     has_more = len(applications) > limit
     applications = applications[:limit]
     return {
@@ -3504,9 +3525,9 @@ def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
 def _handle_show(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     options = {"view": str(arguments["view"])} if "view" in arguments else {}
     return {
-        "application": _sdk().get_application(
+        "application": _read_application_registry(lambda: _sdk().get_application(
             _application_id(arguments), webspace_id=_webspace_id(arguments), **options
-        )
+        ))
     }
 
 

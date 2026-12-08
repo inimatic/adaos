@@ -171,6 +171,66 @@ def runtime_authority_fingerprint(state_dir: Path) -> str:
     ).hexdigest()
 
 
+def addressed_runtime_authority_fingerprint(
+    state_dir: Path, application, trial, *, trial_authority=None,
+) -> str | None:
+    """Current materialization authority, not a collection-wide TTL stamp.
+
+    APREG supplies the selected identity. Keep exact owner witnesses for the
+    matching channel, release, installation and Trial admission/activation;
+    these dynamic fences are not grants copied into the registry. A caller
+    with an unprepared profile retains the explicit compatibility path.
+    """
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from .runtime_channel import ApplicationRuntimeChannel
+    from .local_beta_admission import admission_path
+    from adaos.services.artifact_pipeline.candidates import CandidateStore
+    from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+
+    state = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
+    if ApplicationRegistryProjection(state).navigation.current_generation() is None:
+        return None
+    authority = trial_authority or application
+    facts: dict[str, Any] = {"profile": "addressed-runtime-authority.v1", "authority": None, "witnesses": {}}
+    witnesses = facts["witnesses"]
+
+    def observe(name: str, path: Path) -> None:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            witnesses[name] = None
+        else:
+            witnesses[name] = [int(stat.st_mtime_ns), int(stat.st_ctime_ns), int(stat.st_size)]
+
+    if authority is not None:
+        app_id = str(authority.application_id)
+        release_digest = str(authority.release_digest)
+        store = ApplicationStore(state)
+        facts["authority"] = {
+            "application_id": app_id, "release_digest": release_digest,
+            "runtime_root_ref": authority.runtime_root_ref,
+            "webspace_id": authority.webspace_id, "revision": getattr(authority, "revision", None),
+        }
+        channel = ApplicationRuntimeChannel(state, app_id).path
+        observe("channel", channel)
+        observe("channel_wal", channel.with_name(channel.name + "-wal"))
+        observe("installation", store._current_path("installations", app_id))
+        observe("release", store._release_path(app_id, release_digest))
+        if authority.webspace_id:
+            observe("legacy_selection", store._current_path(
+                "runtime_selections", store._selection_identity(authority.webspace_id, app_id),
+            ))
+    if trial is not None:
+        candidate_id = str(trial.candidate_id)
+        facts["trial"] = {"candidate_id": candidate_id, "release_digest": trial.release_digest}
+        observe("activation", TrialActivationStore(state / "artifact_pipeline/trial-activations").path(candidate_id))
+        observe("candidate", CandidateStore(state / "artifact_pipeline/candidates").path(candidate_id))
+        observe("admission", admission_path(state, candidate_id))
+    return hashlib.sha256(
+        json.dumps(facts, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class InstalledApplicationAuthority:
     """Exact stable installation authority for one materialized component."""
@@ -248,6 +308,35 @@ def application_workspace_is_dev(ctx: AgentContext, webspace_id: str) -> bool | 
     return kind == KIND_DEV
 
 
+def _indexed_component_candidates(
+    state_dir: Path, kind: str, component_id: str, *,
+    webspace_id: str = "", installed_compatibility: bool, trial_only: bool = False,
+):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from .registry_navigation import NavigationProjectionUnavailable
+
+    try:
+        return ApplicationRegistryProjection(state_dir).navigation.component_candidates(
+            f"{str(kind or '').strip()}:{str(component_id or '').strip()}",
+            webspace_id=webspace_id, installed_compatibility=installed_compatibility,
+            trial_only=trial_only,
+        )
+    except NavigationProjectionUnavailable as exc:
+        # A dirty or unresolved current observation is not absence, and must
+        # not trigger an installation/Workspace fallback.
+        raise TrialRuntimeUnavailable(str(exc)) from exc
+
+
+def _verify_indexed_selection(store: ApplicationStore, candidate):
+    try:
+        actual = store.get_runtime_selection(candidate.webspace_id, candidate.application_id)
+    except FileNotFoundError as exc:
+        raise TrialRuntimeUnavailable("Application runtime selection changed during lookup") from exc
+    if actual != candidate:
+        raise TrialRuntimeUnavailable("Application runtime selection changed during lookup")
+    return actual
+
+
 def selected_application(
     ctx: AgentContext,
     webspace_id: str,
@@ -264,6 +353,41 @@ def selected_application(
     if workspace_is_dev:
         return None
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
+    indexed = _indexed_component_candidates(
+        state_dir, kind, component_id, webspace_id=target_webspace,
+        installed_compatibility=installed_compatibility,
+    )
+    if indexed is not None:
+        store = ApplicationStore(state_dir)
+        if len(indexed.selections) > 1:
+            raise TrialRuntimeUnavailable("Ambiguous Application runtime selection for component")
+        if indexed.selections:
+            selection = _verify_indexed_selection(store, indexed.selections[0])
+            if not store.release_has_component(selection.application_id, selection.release_digest,
+                                               kind=kind, artifact_id=component_id):
+                raise TrialRuntimeUnavailable("Selected Application release membership changed")
+            return selection
+        if len(indexed.installations) > 1:
+            raise TrialRuntimeUnavailable("Ambiguous installed Application authority for component")
+        if indexed.installations:
+            candidate = indexed.installations[0]
+            try:
+                installation = store.get_installation(candidate.application_id)
+            except FileNotFoundError as exc:
+                raise TrialRuntimeUnavailable("Application installation changed during lookup") from exc
+            if (installation.status != "active" or installation.revision != candidate.revision
+                    or installation.installed_release_digest != candidate.release_digest
+                    or not any(item.get("component_ref") == f"{kind}:{component_id}"
+                               for item in installation.component_refs)):
+                raise TrialRuntimeUnavailable("Application installation changed during lookup")
+            return InstalledApplicationAuthority(
+                application_id=candidate.application_id,
+                release_digest=candidate.release_digest,
+                webspace_id=target_webspace,
+            )
+        return None
+    # Transitional compatibility for an unprepared profile. Current indexed
+    # reads do not enter this collection fingerprint/rebuild path.
     cache_key = (
         id(ctx),
         id(ApplicationStore),
@@ -440,8 +564,48 @@ def _selected_trial_uncached(ctx: AgentContext, webspace_id: str, kind: str, com
     return NativeTrialRuntime.resolve(ctx, *matches[0]) if matches else None
 
 
+def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
+    """Return the verified Trial and its actual Application selection, if prepared."""
+    state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
+    indexed = _indexed_component_candidates(
+        state_dir, kind, component_id, installed_compatibility=False, trial_only=True,
+    )
+    if indexed is None:
+        return None
+    candidates = {}
+    for item in indexed.selections:
+        key = (item.application_id, item.release_digest)
+        if key not in candidates or item.webspace_id == webspace_id:
+            candidates[key] = item
+    if len(candidates) > 1:
+        raise TrialRuntimeUnavailable("Ambiguous Application runtime selection for component")
+    if not candidates:
+        return (None, None)
+    if webspace_id:
+        from adaos.services.workspaces.index import get_workspace
+        from adaos.services.agent_context import use_ctx
+
+        with use_ctx(ctx):
+            workspace = get_workspace(webspace_id)
+        if workspace is not None and workspace.is_dev:
+            return (None, None)
+    store = ApplicationStore(state_dir)
+    selection = _verify_indexed_selection(store, next(iter(candidates.values())))
+    release = store.get_release(selection.application_id, selection.release_digest)
+    if not any(item.kind == kind and item.artifact_id == component_id
+               for item in release.project_release.components):
+        raise TrialRuntimeUnavailable("Selected Application release membership changed")
+    candidate = selection.runtime_root_ref.removeprefix("trial:")
+    if not candidate or release.accepted_candidate_id != candidate:
+        raise TrialRuntimeUnavailable("RuntimeSelection does not match its release Candidate")
+    return (NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest), selection)
+
+
 def selected_trial(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
+    indexed = indexed_trial_resolution(ctx, webspace_id, kind, component_id)
+    if indexed is not None:
+        return indexed[0]
     cache_key = (
         id(ctx),
         id(ApplicationStore),
@@ -1054,10 +1218,13 @@ def trial_launcher_entries(ctx: AgentContext, webspace_id: str) -> list[dict]:
         release_catalog = release["catalog"] or {}
         declared_icon = str(release_catalog.get("icon") or application.display.get("icon") or "").strip()
         icon = declared_icon or "apps-outline"
-        from .presentation import icon_fallback, primary_scenario_entrypoint
+        from .presentation import effective_release_entrypoints, icon_fallback, primary_scenario_entrypoint
         fallback = icon_fallback(application.display["title"]) if not declared_icon else {}
 
-        primary = primary_scenario_entrypoint(application.entrypoints)
+        primary = primary_scenario_entrypoint(effective_release_entrypoints(
+            application.entrypoints, status=release.get("entrypoint_status", "legacy"),
+            release_entrypoints=release.get("entrypoints", ()),
+        ))
         for entrypoint in (primary,) if primary else ():
             # Logical skill surfaces are valid Application entrypoints too.
             # They are contributed by their skill declarations, not scenario

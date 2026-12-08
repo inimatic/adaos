@@ -63,12 +63,18 @@ def test_desktop_access_inventory_and_revoke_stay_within_target_scope(desktop_ap
 def test_home_choices_use_subnet_installation_identity_not_node_inventory(monkeypatch):
     apps=[SimpleNamespace(application_id=key,slug=key,display={'title':key},entrypoints=[{'entrypoint_id':'main','presentation_ref':'scenario:'+key}])
           for key in ['installed','removed','not-installed']]
-    store=SimpleNamespace(list_applications=lambda:apps,
-      list_installations=lambda:[SimpleNamespace(application_id='installed',status='active'),SimpleNamespace(application_id='removed',status='removed')],
+    store=SimpleNamespace(list_applications=lambda:pytest.fail('Home must not scan unrelated definitions'),
+      get_application=lambda key: next(app for app in apps if app.application_id == key),
+      get_verified_release_projection=lambda key, digest, **kwargs: {
+          'entrypoint_status': 'exact', 'entrypoints': [{'entrypoint_id': 'main', 'presentation_ref': 'scenario:frozen'}],
+          'component_keys': [('scenario', 'frozen')], 'catalog': {'title': 'Frozen edition'}},
+      list_installations=lambda:[SimpleNamespace(application_id='installed',status='active',installed_release_digest='digest'),SimpleNamespace(application_id='removed',status='removed')],
       list_runtime_selections=lambda:pytest.fail('Home must not scan runtime selections for unrelated desktops'))
     monkeypatch.setattr(desktop_applications,'get_application_service',lambda _:SimpleNamespace(store=store))
     items=desktop_applications.home_applications()
     assert [item['application_id'] for item in items]==['core:desktop','installed']
+    assert items[1]['scenario_id'] == 'frozen'
+    assert items[1]['title'] == 'Frozen edition'
     assert all('node_id' not in item for item in items)
     with pytest.raises(ValueError):
         desktop_applications.resolve_home_application('not-installed')

@@ -7,23 +7,36 @@ from adaos.services.applications import get_application_service
 
 
 def home_applications() -> list[dict]:
+    from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
+    from adaos.services.applications.store import ApplicationStoreError
+
     ctx = get_ctx()
     state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
     store = get_application_service(state).store
-    installed = {item.application_id for item in store.list_installations()
-                 if item.status in {'active', 'updating', 'degraded'}}
+    installed = [item for item in store.list_installations()
+                 if item.status in {'active', 'updating', 'degraded'}]
     items = [{'application_id': 'core:desktop', 'title': 'Desktop', 'scenario_id': 'web_desktop'}]
-    for app in store.list_applications():
-        if app.application_id not in installed:
+    for installation in sorted(installed, key=lambda item: item.application_id):
+        try:
+            app = store.get_application(installation.application_id)
+            release = store.get_verified_release_projection(
+                app.application_id, installation.installed_release_digest, include_components=True,
+            )
+        except (FileNotFoundError, ApplicationStoreError, ValueError):
+            # An unavailable installed edition cannot supply a Home launcher.
             continue
-        entries = [entry for entry in app.entrypoints
-                   if str(entry.get('presentation_ref', '')).startswith('scenario:')]
-        if not entries:
+        entry = primary_scenario_entrypoint(effective_release_entrypoints(
+            app.entrypoints, status=release.get('entrypoint_status', 'legacy'),
+            release_entrypoints=release.get('entrypoints', ()),
+        ))
+        if entry is None:
             continue  # Modal-only Applications cannot be a desktop's Home.
-        entry = next((entry for entry in entries if entry.get('entrypoint_id') in {'main', 'default', 'primary'}), entries[0])
+        scenario_id = entry['presentation_ref'].split(':', 1)[1]
+        if ('scenario', scenario_id) not in release['component_keys']:
+            continue
         items.append({'application_id': app.application_id,
-                      'title': str(app.display.get('title') or app.slug),
-                      'scenario_id': entry['presentation_ref'].split(':', 1)[1]})
+                      'title': str((release.get('catalog') or {}).get('title') or app.display.get('title') or app.slug),
+                      'scenario_id': scenario_id})
     return items
 
 
@@ -67,7 +80,8 @@ def _application_available(store, release, principal, policy, webspace_id: str) 
 
 def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
-    from adaos.services.applications.presentation import primary_scenario_entrypoint
+    from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
+    from adaos.services.applications.release_interface import declared_release_entrypoints
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.workspaces.index import get_workspace
 
@@ -108,9 +122,11 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
         release = store.get_release(app.application_id, digest)
         if not _application_available(store, release, principal, policy, webspace_id):
             continue
-        primary = primary_scenario_entrypoint(app.entrypoints)
+        status, declared, _ = declared_release_entrypoints(release.project_release)
+        entrypoints = effective_release_entrypoints(app.entrypoints, status=status, release_entrypoints=declared)
+        primary = primary_scenario_entrypoint(entrypoints)
         if primary is None:
-            primary = next((entry for entry in app.entrypoints
+            primary = next((entry for entry in entrypoints
                             if ':' not in str(entry.get('presentation_ref') or '')), None)
         if primary is None:
             continue
@@ -118,8 +134,11 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
         if reference.startswith('scenario:') and not store.release_has_component(
                 app.application_id, digest, kind='scenario', artifact_id=reference.split(':', 1)[1]):
             continue
-        aliases = {entry['presentation_ref'] for entry in app.entrypoints}
-        items.append({'application_id': app.application_id, 'title': str(app.display.get('title') or app.slug),
+        # Only presentations of the actually admitted edition are editable
+        # aliases. A later DEV declaration must not redefine pin authority.
+        aliases = {entry['presentation_ref'] for entry in entrypoints}
+        items.append({'application_id': app.application_id,
+                      'title': str((release.project_release.catalog or {}).get('title') or app.display.get('title') or app.slug),
                       'icon': (release.project_release.catalog or {}).get('icon') or app.display.get('icon') or 'apps-outline',
                       'application_ref': reference, 'aliases': sorted(aliases), 'pinned': bool(pins & aliases)})
     return sorted(items, key=lambda item: (item['title'].casefold(), item['application_id']))

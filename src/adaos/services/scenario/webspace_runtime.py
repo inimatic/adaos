@@ -3970,8 +3970,11 @@ def _scenario_switch_materialization_identity(
     skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode)
     phases_ms["skill_sources"] = _elapsed_ms(phase_started)
     from adaos.services.applications.runtime_selection import (
+        addressed_runtime_authority_fingerprint,
+        indexed_trial_resolution,
         selected_application,
         selected_trial,
+        selected_trial_exact,
     )
 
     phase_started = time.perf_counter()
@@ -3984,13 +3987,18 @@ def _scenario_switch_materialization_identity(
     # scenario switch scan the complete Application catalog before a cached
     # materialization could be addressed.
     is_dev_source = _scenario_loader_space(source_mode) == "dev"
+    trial_authority = None
     if is_dev_source:
         selected = None
         application = None
         dependencies_fingerprint = None
     else:
         from adaos.services.applications.runtime_selection import runtime_authority_fingerprint
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
+        state_dir = Path(ctx.paths.state_dir())
+        addressed = ApplicationRegistryProjection(state_dir).navigation.current_generation() is not None
         phase_started = time.perf_counter()
         desktop_scenarios = WebspaceScenarioRuntime(ctx)._list_desktop_scenarios(
             space=source_mode,
@@ -3998,20 +4006,8 @@ def _scenario_switch_materialization_identity(
         )
         phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
-        runtime_authority = runtime_authority_fingerprint(Path(ctx.paths.state_dir()))
-        phases_ms["runtime_authority"] = _elapsed_ms(phase_started)
-        phase_started = time.perf_counter()
         desktop_overlay = describe_webspace_overlay_state(target_webspace)
         phases_ms["desktop_overlay"] = _elapsed_ms(phase_started)
-        phase_started = time.perf_counter()
-        dependencies_fingerprint = _fingerprint_json_like(
-            {
-                "desktop_scenarios": desktop_scenarios,
-                "runtime_authority": runtime_authority,
-                "desktop_overlay": desktop_overlay,
-            }
-        )
-        phases_ms["dependencies_fingerprint"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
         application = selected_application(
             ctx,
@@ -4026,15 +4022,44 @@ def _scenario_switch_materialization_identity(
         ).strip()
         if application is None or runtime_root_ref != "workspace":
             phase_started = time.perf_counter()
-            selected = selected_trial(
-                ctx,
-                target_webspace,
-                "scenario",
-                target_scenario,
-            )
+            if addressed and application is not None:
+                # Once the selected Application/release is known, a shared
+                # provider elsewhere cannot redefine this launch authority.
+                selected = selected_trial_exact(
+                    ctx, target_webspace, application.application_id,
+                    application.release_digest, "scenario", target_scenario,
+                    workspace_classified=True,
+                )
+                if selected is None:
+                    raise TrialRuntimeUnavailable("Selected Application runtime changed during materialization")
+                trial_authority = application
+            else:
+                indexed_trial = indexed_trial_resolution(
+                    ctx, target_webspace, "scenario", target_scenario,
+                ) if addressed else None
+                if indexed_trial is not None:
+                    selected, trial_authority = indexed_trial
+                else:
+                    selected = selected_trial(ctx, target_webspace, "scenario", target_scenario)
             phases_ms["selected_trial"] = _elapsed_ms(phase_started)
         else:
             selected = None
+        phase_started = time.perf_counter()
+        runtime_authority = addressed_runtime_authority_fingerprint(
+            state_dir, application, selected, trial_authority=trial_authority,
+        ) if addressed else None
+        if runtime_authority is None:
+            runtime_authority = runtime_authority_fingerprint(state_dir)
+        phases_ms["runtime_authority"] = _elapsed_ms(phase_started)
+        phase_started = time.perf_counter()
+        dependencies_fingerprint = _fingerprint_json_like(
+            {
+                "desktop_scenarios": desktop_scenarios,
+                "runtime_authority": runtime_authority,
+                "desktop_overlay": desktop_overlay,
+            }
+        )
+        phases_ms["dependencies_fingerprint"] = _elapsed_ms(phase_started)
     if selected is not None:
         source_fingerprint = f"trial:{selected.release_digest}"
         phases_ms["scenario_source"] = 0.0  # immutable release, no Workspace source walk
@@ -4044,7 +4069,11 @@ def _scenario_switch_materialization_identity(
         # this package.  Omitting the project id here forces every page data
         # read to rediscover all installed Applications and makes first paint
         # both slow and ambiguous.
-        application_id = selected.project_id
+        application_id = (
+            trial_authority.application_id if trial_authority is not None else
+            application.application_id if application is not None and application.release_digest == selected.release_digest
+            else selected.project_id
+        )
         application_release_digest = selected.release_digest
     else:
         phase_started = time.perf_counter()
@@ -5546,6 +5575,15 @@ class WebspaceScenarioRuntime:
                     for entry in scan(child.path):
                         if entry.name in {"scenario.yaml", "scenario.json"}:
                             add(entry.path, entry.stat)
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+        catalog_cut = ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space)
+        if catalog_cut is not None:
+            # Current launcher facts and project projections are already
+            # aggregated. An unrelated release, operation tick or unpublished
+            # definition no longer forces a catalog-wide filesystem stamp.
+            rows.append(("apreg:desktop:" + catalog_cut, 0, 0))
+            return tuple(sorted(rows))
         for collection in ("installations", "runtime_selections"):
             for child in scan(applications / collection):
                 if child.is_dir():
@@ -5588,6 +5626,9 @@ class WebspaceScenarioRuntime:
           - ``workspace`` - use workspace manifests only,
           - ``dev`` - prefer dev manifests, fallback to workspace.
         """
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
         entries: List[Tuple[str, ...]] = []
         try:
             root = Path(self.ctx.paths.scenarios_dir())
@@ -5639,8 +5680,23 @@ class WebspaceScenarioRuntime:
                 )
 
                 application_store = ApplicationStore(state_dir)
-                installations = application_store.list_installations()
-                runtime_selections = application_store.list_runtime_selections()
+                indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory()
+                if indexed_inventory is None:
+                    installations = application_store.list_installations()
+                    runtime_selections = application_store.list_runtime_selections()
+                else:
+                    installations = indexed_inventory.installations
+                    runtime_selections = indexed_inventory.selections
+                    # Pending transition fences are still channel-authority
+                    # facts, not selection revisions. Retain exact matching
+                    # channel dependencies until their own projection lands.
+                    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+                    for application_id in {item.application_id for item in runtime_selections}:
+                        channel_path = ApplicationRuntimeChannel(state_dir, application_id).path
+                        observe_dependency(channel_path)
+                        observe_dependency(channel_path.with_name(channel_path.name + "-wal"))
+            except NavigationProjectionUnavailable:
+                raise
             except Exception:
                 installations = ()
                 runtime_selections = ()
@@ -5678,16 +5734,19 @@ class WebspaceScenarioRuntime:
                     application = application_records.get(application_id)
                     if application is None or application.lifecycle != "active":
                         return
-                    from adaos.services.applications.presentation import primary_scenario_entrypoint
+                    from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
 
-                    primary = primary_scenario_entrypoint(application.entrypoints)
-                    kind, _, component_id = str((primary or {}).get("presentation_ref") or "").partition(":")
-                    if kind != "scenario" or not component_id:
-                        return
                     observe_dependency(application_release_record_path(state_dir, application_id, release_digest))
                     release = application_store.get_verified_release_projection(
                         application_id, release_digest, include_components=True
                     )
+                    primary = primary_scenario_entrypoint(effective_release_entrypoints(
+                        application.entrypoints, status=release.get("entrypoint_status", "legacy"),
+                        release_entrypoints=release.get("entrypoints", ()),
+                    ))
+                    kind, _, component_id = str((primary or {}).get("presentation_ref") or "").partition(":")
+                    if kind != "scenario" or not component_id:
+                        return
                     if (kind, component_id) not in release["component_keys"]:
                         return
                     catalog = release["catalog"]
@@ -5846,9 +5905,14 @@ class WebspaceScenarioRuntime:
                     entries.append((scenario_id, title, icon, "", str(project["id"])))
             # A concurrent installation or Trial change invalidates the read as
             # a reusable snapshot even if this request completed successfully.
+            current_cut = next((row[0] for row in stamp if row[0].startswith("apreg:desktop:")), None)
+            final_stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space) if (
+                cacheable or current_cut is not None) else ()
+            if current_cut is not None and current_cut not in {row[0] for row in final_stamp}:
+                raise NavigationProjectionUnavailable("desktop_catalog_changed_during_read")
             if (
                 cacheable
-                and stamp == self._desktop_catalog_source_stamp(root, state_dir, space=space)
+                and stamp == final_stamp
                 and all(self._desktop_catalog_dependency_stamp(row[0]) == row
                         for row in dependencies.values())
             ):
@@ -5857,6 +5921,9 @@ class WebspaceScenarioRuntime:
                     dependencies=tuple(sorted(dependencies.values())),
                     expected_generation=catalog_generation,
                 )
+        except NavigationProjectionUnavailable:
+            # A dirty current catalog is not an authoritative empty desktop.
+            raise
         except Exception:
             _log.debug("failed to list desktop scenarios", exc_info=True)
         return entries

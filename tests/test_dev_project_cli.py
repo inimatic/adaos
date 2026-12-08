@@ -1,11 +1,50 @@
 from __future__ import annotations
 
+from dataclasses import replace
+import json
 from types import SimpleNamespace
 
 from click import unstyle
 from typer.testing import CliRunner
 
 from adaos.apps.cli.commands import dev_project
+
+
+def test_application_registry_cli_repairs_observations_without_reexecuting_owner_effects(tmp_path, monkeypatch):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services import runtime_identity
+    from test_application_registry_navigation import application
+
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    app = application()
+    store.save_application(app, expected_revision=0)
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state)))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    runner = CliRunner()
+    result = runner.invoke(dev_project.app, ["registry-rebuild", "--application-profile", "--json"])
+    assert result.exit_code == 0, result.output
+    receipt = json.loads(result.output)
+    assert receipt["navigation"]["status"] == "ready"
+    assert receipt["operations"]["status"] == "ready"
+    nav = ApplicationRegistryProjection(state).navigation
+    nav.begin_definition(app.application_id, replace(app, revision=2))
+    result = runner.invoke(dev_project.app, ["registry-recover", "--limit", "1", "--json"])
+    assert result.exit_code == 0, result.output
+    receipt = json.loads(result.output)
+    assert receipt["recovery"]["recovered"] == 1
+    assert receipt["navigation"]["pending_intents"] == 0
+    assert store.get_application(app.application_id) == app
+
+
+def test_candidate_runtime_cannot_repair_shared_application_registry(monkeypatch):
+    from adaos.services import runtime_identity
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+    result = CliRunner().invoke(dev_project.app, ["registry-recover", "--json"])
+    assert result.exit_code != 0
+    assert "Shared Application repair denied" in result.output
 
 
 def _source() -> dict[str, object]:

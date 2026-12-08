@@ -58,6 +58,19 @@ def test_choices_are_installed_and_authorized_for_the_current_subject(pins):
     assert [item['application_id'] for item in desktop_applications.desktop_application_choices('desk', pins.owner)] == ['allowed', 'private']
 
 
+def test_pin_aliases_and_title_follow_the_exact_release_not_the_dev_definition(pins):
+    frozen = pins.store.get_release('allowed', 'allowed').project_release
+    frozen.catalog['title'] = 'Frozen edition'
+    frozen.composition_lock = SimpleNamespace(
+        members=(SimpleNamespace(ref='scenario:frozen_allowed'),),
+        entrypoints=({'id': 'main', 'presentation': 'scenario:frozen_allowed'},),
+    )
+    choices = desktop_applications.desktop_application_choices('desk', pins.user)
+    assert choices[0]['application_ref'] == 'scenario:frozen_allowed'
+    assert choices[0]['aliases'] == ['scenario:frozen_allowed']
+    assert choices[0]['title'] == 'Frozen edition'
+
+
 @pytest.mark.parametrize('change', ['revoked', 'expired', 'profile', 'scope', 'denied'])
 def test_access_is_rechecked_for_each_choice_read(pins, change):
     original = pins.grants[0]

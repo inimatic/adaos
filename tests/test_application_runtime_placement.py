@@ -30,8 +30,8 @@ def placement(tmp_path, monkeypatch):
             assert application_id == "sample"
             return channel.read()
 
-        def release_has_component(self, application_id, digest, **kwargs):
-            return kwargs == {"kind": "scenario", "artifact_id": "editor"}
+        def release_has_runtime_entrypoint(self, application_id, digest, presentation_ref):
+            return presentation_ref == "scenario:editor"
 
         def save_runtime_selection(self, value, **kwargs):
             calls.append((value, kwargs))
@@ -114,7 +114,7 @@ def test_open_ignores_locked_channel_of_unrelated_application(tmp_path, editor_a
     store.save_runtime_selection(selected, expected_revision=0)
     other_channel = ApplicationRuntimeChannel(tmp_path, "unrelated")
     other_channel.retire()
-    monkeypatch.setattr(ApplicationStore, "release_has_component", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(ApplicationStore, "release_has_runtime_entrypoint", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(runtime_placement, "observe_runtime_admission", lambda *_args, **_kwargs: {
         "admission": "admitted", "admission_kind": "installed_local_beta",
     })
@@ -203,7 +203,7 @@ def test_stable_channel_does_not_need_a_beta_placement(placement):
 def test_explicit_core_home_is_not_claimed_by_an_unrelated_temporary_trial(placement, monkeypatch):
     placement.admission["admission_kind"] = "temporary_trial"
     store = runtime_placement.ApplicationStore(None)
-    store.release_has_component = lambda *_, **__: True
+    store.release_has_runtime_entrypoint = lambda *_, **__: True
     store.runtime_application_ids_for_entrypoint = lambda ref: ("sample",)
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     before = placement.channel.read()
@@ -220,7 +220,7 @@ def test_explicit_core_home_is_not_claimed_by_an_unrelated_temporary_trial(place
 def test_go_home_distinguishes_a_legacy_desktop_from_an_explicit_application(placement, monkeypatch, home_ref):
     placement.admission["admission_kind"] = "temporary_trial"
     store = runtime_placement.ApplicationStore(None)
-    store.release_has_component = lambda *_, **__: True
+    store.release_has_runtime_entrypoint = lambda *_, **__: True
     store.runtime_application_ids_for_entrypoint = lambda ref: ("sample",)
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(
@@ -246,7 +246,7 @@ def test_legacy_management_home_preserves_builtin_until_explicit_versioned_launc
     calls = []
     store = SimpleNamespace(runtime_application_ids_for_entrypoint=lambda ref: ("web_desktop",),
         list_application_runtime_selections=lambda app: (selection,),
-        release_has_component=lambda *_, **__: True,
+        release_has_runtime_entrypoint=lambda *_, **__: True,
         save_runtime_selection=lambda value, **kwargs: calls.append((value, kwargs)))
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(

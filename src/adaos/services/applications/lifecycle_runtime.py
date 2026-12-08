@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
+from threading import Event
 
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
@@ -99,22 +100,51 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
     return {"applications": len(grouped), "changed": changed}
 
 
+def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
+    """Prepare/recover APREG outside HTTP admission and lifecycle effects."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if cancelled() or not runtime_shared_state_write_authorized():
+        return {"status": "deferred"}
+    state = Path(owner.paths.state_dir())
+    projection = ApplicationRegistryProjection(state).navigation
+    work = projection.work_state()
+    if work == "unprepared":
+        return projection.rebuild(ApplicationStore(state), cancelled=cancelled)
+    if work == "operations_unprepared":
+        return projection.rebuild_operations(ApplicationStore(state), cancelled=cancelled)
+    if work == "pending":
+        return {"status": "ready", **projection.recover_pending(ApplicationStore(state), cancelled=cancelled)}
+    return {"status": "ready"}
+
+
 async def _reconcile(owner):
     from .finalization_runtime import reconcile_finalizations
     from .promotion_reconciliation import reconcile_completed_workspace_promotions
 
     recovered_requests = False
-    while True:
-        try:
-            await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
-            await asyncio.to_thread(reconcile_finalizations, owner)
-            if not recovered_requests:
-                await asyncio.to_thread(recover_materialization_requests, owner)
-                recovered_requests = True
-            await reconcile_materializations(owner)
-        except Exception:
-            _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)
-        await asyncio.sleep(15)
+    navigation_stop = Event()
+    try:
+        while True:
+            try:
+                await asyncio.to_thread(reconcile_navigation_projection, owner, cancelled=navigation_stop.is_set)
+            except Exception:
+                # A derived registry must not disable the independent
+                # lifecycle recovery rail when it needs reconstruction.
+                _LOG.warning("Application navigation projection reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
+                await asyncio.to_thread(reconcile_finalizations, owner)
+                if not recovered_requests:
+                    await asyncio.to_thread(recover_materialization_requests, owner)
+                    recovered_requests = True
+                await reconcile_materializations(owner)
+            except Exception:
+                _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)
+            await asyncio.sleep(15)
+    finally:
+        navigation_stop.set()
 
 
 async def _observe(owner):

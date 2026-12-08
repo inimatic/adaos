@@ -47,8 +47,8 @@ def attach_scenario_runtime(
     owners = []
     for application_id in store.runtime_application_ids_for_entrypoint(f"scenario:{scenario_id}"):
         placements = store.list_application_runtime_selections(application_id)
-        if placements and store.release_has_component(
-            application_id, placements[0].release_digest, kind="scenario", artifact_id=scenario_id,
+        if placements and store.release_has_runtime_entrypoint(
+            application_id, placements[0].release_digest, f"scenario:{scenario_id}",
         ):
             owners.append(placements)
     if not owners:

@@ -48,7 +48,8 @@ class ApplicationRuntimeChannel:
         if not application_id:
             raise ValueError("Application identity is required")
         self.application_id = application_id
-        self.path = Path(state_dir) / "applications/runtime_channels" / (
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / "applications/runtime_channels" / (
             hashlib.sha256(application_id.encode("utf-8")).hexdigest() + ".sqlite3")
 
     def _decode(self, raw: str) -> tuple[RuntimeSelection, ...]:
@@ -88,14 +89,43 @@ class ApplicationRuntimeChannel:
         exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'").fetchone()
         if exists:
             return
-        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("BEGIN EXCLUSIVE")
         try:
             connection.execute("CREATE TABLE IF NOT EXISTS channel (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL)")
             connection.execute("INSERT OR IGNORE INTO channel VALUES (1, ?)", (self._encode(legacy),))
-            connection.commit()
+            # Another initializer may have won before the exclusive lock.
+            # Project the actual authority row, not the caller's legacy copy.
+            actual = self._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            self._commit_selection(connection, actual, write_document=False)
         except BaseException:
             connection.rollback()
             raise
+
+    def _commit_selection(
+        self, connection: sqlite3.Connection, values: Sequence[RuntimeSelection],
+        *, write_document: bool = True,
+    ) -> None:
+        """Commit the channel and its recoverable APREG update obligation.
+
+        All callers hold the exclusive channel transaction. Transition
+        completion may already be staged in that same transaction. The
+        addressed projection intent is durable *before* either becomes
+        authoritative; application of the exact committed values is derived.
+        """
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        self._validate(values)
+        projection = ApplicationRegistryProjection(self.state_dir).navigation
+        try:
+            descriptor = projection.prepare_selection_interface(self.application_id, values)
+            intent = projection.begin_selection(self.application_id, descriptor, selections=values)
+        except NavigationProjectionUnavailable as exc:
+            raise RuntimeChannelConflict("Application registry update obligation unavailable") from exc
+        if write_document:
+            connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode(values),))
+        connection.commit()
+        projection.finish_selection(intent, values, descriptor)
 
     def read(self) -> tuple[RuntimeSelection, ...] | None:
         if not self.path.is_file():
@@ -195,8 +225,7 @@ class ApplicationRuntimeChannel:
                                    updated_at=value.updated_at)
                 projected.append(item)
             projected.append(value)
-            connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode(projected),))
-            connection.commit()
+            self._commit_selection(connection, projected)
             return value
 
     def retire(self, *, legacy: Sequence[RuntimeSelection] = ()) -> None:
@@ -206,10 +235,7 @@ class ApplicationRuntimeChannel:
             self._initialize(connection, legacy)
             connection.execute("BEGIN EXCLUSIVE")
             self._assert_available(connection)
-            connection.execute(
-                "UPDATE channel SET document=? WHERE id=1", (self._encode(()),)
-            )
-            connection.commit()
+            self._commit_selection(connection, ())
 
     def pending_transitions(self) -> tuple[dict, ...]:
         """Read persisted execution fences without creating channel state."""

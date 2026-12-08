@@ -224,8 +224,26 @@ class ApplicationStore:
     def list_applications(self) -> tuple[Application, ...]:
         return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
 
+    def _navigation_projection(self):
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+        return ApplicationRegistryProjection(self.state_dir).navigation
+
+    def _persist_definition(self, value: Application) -> None:
+        """The caller owns the Application mutation lock."""
+        projection = self._navigation_projection()
+        intent = projection.begin_definition(value.application_id, value)
+        atomic_write_json(self._current_path("definitions", value.application_id), value.to_dict())
+        projection.finish_definition(intent, value)
+
     def application_ids_for_entrypoint(self, presentation_ref: str) -> tuple[str, ...]:
         """Find candidate Applications from definitions, independently of live channels."""
+        projected = self._navigation_projection().lookup(presentation_ref, runtime=False)
+        if projected is not None:
+            return projected
+        # Compatibility only for a not-yet-prepared profile (old/runtime
+        # startup/standalone store). A dirty current projection never falls
+        # through to an unrelated definition scan.
         return self._entrypoint_index_for_paths(
             presentation_ref, (self.root / "definitions").glob("*/current.json")
         )
@@ -239,6 +257,15 @@ class ApplicationStore:
         an entrypoint. The caller must still read the matching channel and
         verify exact release membership and admission.
         """
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .runtime_channel import RuntimeChannelConflict
+
+        try:
+            projected = self._navigation_projection().lookup(presentation_ref, runtime=True)
+        except NavigationProjectionUnavailable as exc:
+            raise RuntimeChannelConflict(str(exc)) from exc
+        if projected is not None:
+            return projected
         root = self.root
         keys = {path.stem for path in (root / "runtime_channels").glob("*.sqlite3")}
         keys.update(
@@ -263,11 +290,18 @@ class ApplicationStore:
         return _application_entrypoint_index(tuple(definitions)).get(presentation_ref, ())
 
     def list_managed_applications(
-        self, owner_application_id: str
+        self, owner_application_id: str, *, authority_only: bool = False
     ) -> tuple[Application, ...]:
         owner_id = str(owner_application_id or "").strip().lower()
         if not owner_id:
             return ()
+        if not authority_only:
+            identities = self._navigation_projection().definition_ids(owner_application_id=owner_id)
+            if identities is not None:
+                values = tuple(self.get_application(identity) for identity in identities)
+                if any(item.kind != "project" or item.owner_application_id != owner_id for item in values):
+                    raise ApplicationStoreError("managed Application relation changed during lookup")
+                return values
         return tuple(
             item
             for item in self.list_applications()
@@ -315,7 +349,7 @@ class ApplicationStore:
                         "managed Project owner Application must be active"
                     )
             elif value.lifecycle != "active" and self.list_managed_applications(
-                value.application_id
+                value.application_id, authority_only=True
             ):
                 raise ApplicationStoreError(
                     "Application with managed Projects cannot be retired or archived"
@@ -323,7 +357,7 @@ class ApplicationStore:
             for item in self.list_applications():
                 if item.application_id != value.application_id and item.legacy_project_id == value.legacy_project_id:
                     raise ApplicationStoreError("legacy Project is already mapped to another Application")
-            atomic_write_json(self._current_path("definitions", value.application_id), value.to_dict())
+            self._persist_definition(value)
             return value
 
     def delete_unpublished_application(
@@ -350,7 +384,7 @@ class ApplicationStore:
                 raise ApplicationStoreError(
                     "published Application releases cannot be deleted as local development"
                 )
-            managed = self.list_managed_applications(application_id)
+            managed = self.list_managed_applications(application_id, authority_only=True)
             if managed:
                 raise ApplicationStoreError(
                     "Application with managed Projects cannot be deleted"
@@ -372,6 +406,8 @@ class ApplicationStore:
                     "installed, selected, subscribed, or access-bearing Application cannot be deleted"
                 )
             path = self._current_path("definitions", application_id)
+            projection = self._navigation_projection()
+            intent = projection.begin_definition(application_id, None)
             path.unlink()
             try:
                 path.parent.rmdir()
@@ -379,6 +415,7 @@ class ApplicationStore:
                 pass
             if channels_path.is_file():
                 channels_path.unlink()
+            projection.finish_definition(intent, None)
             return {
                 "ok": True,
                 "application_id": application_id,
@@ -388,6 +425,35 @@ class ApplicationStore:
 
     def _release_path(self, application_id: str, release_digest: str) -> Path:
         return application_release_record_path(self.state_dir, application_id, release_digest)
+
+    def _persist_release_interface(self, value: ApplicationRelease, *, create: bool) -> None:
+        """Prepare immutable declarations at the release owner boundary.
+
+        Replaying the same immutable release also repairs an interrupted
+        projection; it does not construct a second release or grant.
+        """
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .release_interface import prepare_release_interface
+        from adaos.domain.application_access import canonical_payload_digest
+
+        projection = self._navigation_projection()
+        if not create:
+            # The caller already validated the exact persisted immutable
+            # release. An identical prepared interface requires no new
+            # intent or compiler run; a pending/missing one is repaired.
+            try:
+                prepared = projection.release_interface(
+                    value.application_id, value.release_digest, current_source=True,
+                )
+            except NavigationProjectionUnavailable:
+                prepared = None
+            if prepared is not None and prepared["source_record_digest"] == canonical_payload_digest(value.to_dict()):
+                return
+        descriptor = prepare_release_interface(value)
+        intent = projection.begin_release(descriptor)
+        if create:
+            atomic_write_json(self._release_path(value.application_id, value.release_digest), value.to_dict())
+        projection.finish_release(intent, descriptor)
 
     def put_release(self, value: ApplicationRelease) -> ApplicationRelease:
         application = self.get_application(value.application_id)
@@ -404,9 +470,9 @@ class ApplicationStore:
                 existing = ApplicationRelease.from_mapping(_read(path))
                 if existing.to_dict() != payload:
                     raise ApplicationStoreError("immutable ApplicationRelease conflict")
+                self._persist_release_interface(value, create=False)
             else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_json(path, payload)
+                self._persist_release_interface(value, create=True)
         # Replaying put repairs a crash between release persistence and this
         # rebuildable usage index. Legacy releases have no usage evidence.
         from adaos.services.contract_evolution.service import ContractEvolutionService
@@ -488,12 +554,7 @@ class ApplicationStore:
                         )
                     definition_status = "unchanged"
                 else:
-                    atomic_write_json(
-                        self._current_path(
-                            "definitions", application.application_id
-                        ),
-                        application.to_dict(),
-                    )
+                    self._persist_definition(application)
                     definition_status = "updated"
             else:
                 for item in self.list_applications():
@@ -501,10 +562,7 @@ class ApplicationStore:
                         raise ApplicationStoreError(
                             "registry Project is already mapped to another Application"
                         )
-                atomic_write_json(
-                    self._current_path("definitions", application.application_id),
-                    application.to_dict(),
-                )
+                self._persist_definition(application)
 
             release_path = self._release_path(
                 application.application_id, release.release_digest
@@ -518,10 +576,10 @@ class ApplicationStore:
                     raise ApplicationStoreError(
                         "immutable registry ApplicationRelease conflict"
                     )
+                self._persist_release_interface(release, create=False)
                 release_status = "unchanged"
             else:
-                release_path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_json(release_path, release_payload)
+                self._persist_release_interface(release, create=True)
                 release_status = "imported"
 
             channels_path = self._channel_path(application.application_id)
@@ -551,9 +609,8 @@ class ApplicationStore:
                 updated_channels[channel] = channel_digest
                 if retire_prerelease:
                     updated_channels.pop("prerelease", None)
-                atomic_write_json(
-                    channels_path,
-                    {
+                self._persist_channels(
+                    channels_path, {
                         "schema": "adaos.application.channel_set.v1",
                         "application_id": application.application_id,
                         "revision": int(channels.get("revision") or 0) + 1,
@@ -586,9 +643,13 @@ class ApplicationStore:
     ) -> dict[str, Any]:
         """Small detached display projection, never an execution/grant receipt."""
         release = self._verified_release(application_id, release_digest)
+        from .release_interface import declared_release_entrypoints
+
+        entrypoint_status, entrypoints, _ = declared_release_entrypoints(release.project_release)
         projection = {"application_id": release.application_id, "release_digest": release.release_digest,
             "version": release.project_release.version, "accepted_candidate_id": release.accepted_candidate_id,
-            "catalog": copy.deepcopy(release.project_release.catalog or {})}
+            "catalog": copy.deepcopy(release.project_release.catalog or {}),
+            "entrypoint_status": entrypoint_status, "entrypoints": list(entrypoints)}
         if include_components:
             projection["component_keys"] = tuple(
                 (item.kind, item.artifact_id) for item in release.project_release.components
@@ -609,6 +670,30 @@ class ApplicationStore:
             item.kind == kind and item.artifact_id == artifact_id
             for item in release.project_release.components
         )
+
+    def release_has_runtime_entrypoint(
+        self, application_id: str, release_digest: str, presentation_ref: str,
+    ) -> bool:
+        """Fresh exact-release verification after candidate discovery.
+
+        The projection may have been read before a concurrent cutover. Verify
+        the currently selected release, not the latest DEV entrypoints. For
+        historical releases without declarations preserve the old definition
+        and delivered-component intersection, never broaden to all members.
+        """
+        from .release_interface import declared_release_entrypoints
+
+        release = self._verified_release(application_id, release_digest)
+        project = release.project_release
+        if not any(item.key == presentation_ref for item in project.components):
+            return False
+        status, entries, _ = declared_release_entrypoints(project)
+        if status == "invalid":
+            raise ApplicationStoreError("invalid frozen release entrypoint declaration")
+        if status == "exact":
+            return any(item["presentation_ref"] == presentation_ref for item in entries)
+        return any(item["presentation_ref"] == presentation_ref
+                   for item in self.get_application(application_id).entrypoints)
 
     def release_owns_source(self, application_id: str, release_digest: str, source_ref: str) -> bool:
         """Verified declared ownership, without copying a full release contract."""
@@ -657,6 +742,13 @@ class ApplicationStore:
     def get_release_summary(self, application_id: str, release_digest: str) -> dict[str, Any]:
         """Read only immutable release fields required by catalog projections."""
 
+        prepared = self._navigation_projection().prepared_release_summary(application_id, release_digest)
+        if prepared is not None:
+            return prepared
+        # Exact-id compatibility/recovery read, never a release-history scan.
+        # Execution and trust admission continue to use byte-bound validation.
+        from .release_interface import release_summary_payload
+
         path = self._release_path(application_id, release_digest)
         if not path.is_file():
             raise FileNotFoundError(f"ApplicationRelease not found: {application_id}@{release_digest}")
@@ -665,36 +757,7 @@ class ApplicationStore:
         observed_digest = str(raw.get("release_digest") or "")
         if observed_application_id != application_id or observed_digest != release_digest:
             raise ApplicationStoreError("ApplicationRelease path identity mismatch")
-        project = raw.get("project_release")
-        project = dict(project) if isinstance(project, Mapping) else {}
-        catalog = project.get("catalog")
-        catalog = dict(catalog) if isinstance(catalog, Mapping) else {}
-        # Catalog rows only need the icon before the SDK emits its compact
-        # release identity. Carrying the complete catalog through every active,
-        # installed and marketplace release duplicated descriptions,
-        # permissions and component metadata several times per Application.
-        catalog_icon = str(catalog.get("icon") or "").strip()
-        catalog_summary = {"icon": catalog_icon} if catalog_icon else {}
-        summary: dict[str, Any] = {
-            "schema": "adaos.application.release_summary.v1",
-            "application_id": observed_application_id,
-            "publisher_ref": raw.get("publisher_ref"),
-            "legacy_project_id": raw.get("legacy_project_id"),
-            "version": raw.get("version") or project.get("version"),
-            "release_digest": observed_digest,
-            "lifecycle": raw.get("lifecycle"),
-            "project_release": {
-                "project_id": project.get("project_id"),
-                "version": project.get("version"),
-                "release_digest": project.get("release_digest"),
-                "catalog": catalog_summary,
-            },
-        }
-        if raw.get("published_at") is not None:
-            summary["published_at"] = raw["published_at"]
-        if raw.get("created_at") is not None:
-            summary["created_at"] = raw["created_at"]
-        return summary
+        return release_summary_payload(raw)
 
     def list_release_digests(self, application_id: str) -> tuple[str, ...]:
         """File identities for receipt lookup. Read the selected release to verify its contents."""
@@ -762,6 +825,17 @@ class ApplicationStore:
             _read(path), application_id=application_id
         )
 
+    def _persist_channels(self, path: Path, value: Mapping[str, Any]) -> None:
+        projection = self._navigation_projection()
+        application_id = str(value["application_id"])
+        descriptors = [
+            descriptor for release_digest in set((value.get("channels") or {}).values()) if release_digest
+            if (descriptor := projection.prepare_release_reference(application_id, release_digest)) is not None
+        ]
+        intent = projection.begin_channels(application_id)
+        atomic_write_json(path, value)
+        projection.finish_channels(intent, value, descriptors)
+
     def set_channel(
         self,
         application_id: str,
@@ -793,7 +867,7 @@ class ApplicationStore:
                 "revision": int(payload.get("revision") or 0) + 1,
                 "channels": {key: channels[key] for key in sorted(channels)},
             }
-            atomic_write_json(self._channel_path(application_id), updated)
+            self._persist_channels(self._channel_path(application_id), updated)
             return updated
 
     def _save_revisioned(
@@ -813,7 +887,10 @@ class ApplicationStore:
                 raise ApplicationRevisionConflict(expected=expected_revision, observed=observed)
             if value.revision != observed + 1:
                 raise ApplicationStoreError("record revision must advance by exactly one")
-            atomic_write_json(path, value.to_dict())
+            if collection == "installations":
+                self._persist_installation(path, value)
+            else:
+                atomic_write_json(path, value.to_dict())
             if collection == "application_access_grants":
                 # One bounded stat can now invalidate authorization input
                 # caches without walking every grant directory on every UI
@@ -843,6 +920,14 @@ class ApplicationStore:
     def save_installation(self, value: ApplicationInstallation, *, expected_revision: int) -> ApplicationInstallation:
         self.get_application(value.application_id)
         return self._save_revisioned("installations", value.application_id, value, expected_revision=expected_revision, loader=ApplicationInstallation.from_mapping)
+
+    def _persist_installation(self, path: Path, value: ApplicationInstallation) -> None:
+        projection = self._navigation_projection()
+        descriptor = projection.prepare_release_reference(value.application_id, value.installed_release_digest) if (
+            value.status != "removed") else None
+        intent = projection.begin_installation(value, descriptor)
+        atomic_write_json(path, value.to_dict())
+        projection.finish_installation(intent, value, descriptor)
 
     def save_installations_batch(
         self,
@@ -881,7 +966,7 @@ class ApplicationStore:
                         "installation batch revisions must advance by exactly one"
                     )
             for value in ordered:
-                atomic_write_json(paths[value.application_id], value.to_dict())
+                self._persist_installation(paths[value.application_id], value)
         return ordered
 
     def get_subscription(self, application_id: str) -> ApplicationSubscription:
@@ -921,14 +1006,25 @@ class ApplicationStore:
     def list_runtime_selections(self) -> tuple[RuntimeSelection, ...]:
         return self.runtime_selection_snapshot(include_pending=False)[0]
 
-    def list_application_runtime_selections(self, application_id: str) -> tuple[RuntimeSelection, ...]:
+    def list_application_runtime_selections(
+        self, application_id: str, *, authority_only: bool = False,
+    ) -> tuple[RuntimeSelection, ...]:
         """Read one authority channel, preserving its empty removal tombstone."""
         from .runtime_channel import ApplicationRuntimeChannel
 
         values = ApplicationRuntimeChannel(self.state_dir, application_id).read()
         if values is None:
-            values = tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                           if item.application_id == application_id)
+            candidates = None if authority_only else self._navigation_projection().selections_for_application(application_id)
+            if candidates is None:
+                values = tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
+                               if item.application_id == application_id)
+            else:
+                # Migration-era JSON selections are addressed by Webspace
+                # and Application after indexed discovery. Verify only those
+                # authority records instead of opening every legacy file.
+                values = tuple(self.get_runtime_selection(item.webspace_id, application_id) for item in candidates)
+                if values != candidates:
+                    raise ApplicationStoreError("RuntimeSelection changed during indexed lookup")
         return tuple(sorted(values, key=lambda item: item.webspace_id))
 
     def runtime_selection_snapshot(
@@ -1003,13 +1099,10 @@ class ApplicationStore:
 
     def _operation_summaries(self):
         from .read_cache import stat_bound_projection
+        from .registry_operations import operation_summary_payload
         for path in (self.root / "operations").glob("*/current.json"):
             def project():
-                raw = _read(path)
-                fields = ("operation_id", "application_id", "kind", "status", "revision", "recovery_reason", "created_at", "updated_at")
-                return {"schema": "adaos.application.operation.v1", **{field: raw.get(field) for field in fields},
-                        "action": (raw.get('plan') or {}).get('action'),
-                        "release_digest": (raw.get('plan') or {}).get('release_digest')}
+                return operation_summary_payload(_read(path))
             value = stat_bound_projection(path, self.root / 'operation-summary-cache' / f'{path.parent.name}.json', project)
             if value.get('status') == 'failed' and 'release_digest' not in value:
                 # Upgrade only legacy failure summaries, retaining the cheap
@@ -1017,15 +1110,58 @@ class ApplicationStore:
                 value = stat_bound_projection(path, self.root / 'operation-summary-cache' / f'{path.parent.name}.release-v2.json', project)
             yield value
 
-    def latest_operation_summaries(self, application_id: str | None = None) -> tuple[dict[str, Any], ...]:
+    def authoritative_operation_summaries(self):
+        """Explicit recovery input; validate current records, not read caches."""
+        from .registry_operations import operation_summary_payload
+        for path in (self.root / "operations").glob("*/current.json"):
+            value = ApplicationOperation.from_mapping(_read(path))
+            if path.parent.name != _key(value.operation_id):
+                raise ApplicationStoreError("ApplicationOperation path identity mismatch")
+            yield operation_summary_payload(value.to_dict())
+
+    def latest_operation_summaries(
+        self, application_id: str | None = None, *, application_ids: Iterable[str] | None = None,
+    ) -> tuple[dict[str, Any], ...]:
         """Current per-Application status without copying historical execution plans."""
+        from .registry_operations import operation_summary_payload
+
+        if application_id is not None and application_ids is not None:
+            raise ValueError("choose one operation summary scope")
+        requested = (application_id,) if application_id is not None else (
+            tuple(sorted(set(application_ids))) if application_ids is not None else None
+        )
+        if requested == ():
+            return ()
+        indexed = self._navigation_projection().operation_candidates(requested)
         latest: dict[str, dict[str, Any]] = {}
-        for value in self._operation_summaries():
-            if application_id is not None and value['application_id'] != application_id:
-                continue
+        wanted = frozenset(requested) if requested is not None else None
+
+        def observe(value):
+            if wanted is not None and value["application_id"] not in wanted:
+                return
             prior = latest.get(value['application_id'])
-            if prior is None or (value['created_at'], value['operation_id']) > (prior['created_at'], prior['operation_id']):
+            if (prior is None or (value['created_at'], value['operation_id']) > (prior['created_at'], prior['operation_id'])
+                    or (value["operation_id"] == prior["operation_id"] and int(value["revision"]) >= int(prior["revision"]))):
                 latest[value['application_id']] = value
+        if indexed is None:
+            for value in self._operation_summaries():
+                observe(value)
+        else:
+            for value in indexed.summaries:
+                observe(value)
+            # A pending projection must not hide a durably committed
+            # operation or report a stale running status after worker exit.
+            # Read only its exact owner record, not all historical plans.
+            for app_id, operation_id in indexed.pending:
+                try:
+                    operation = self.get_operation(operation_id)
+                except FileNotFoundError:
+                    if (latest.get(app_id) or {}).get("operation_id") == operation_id:
+                        raise ApplicationStoreError("latest ApplicationOperation source unavailable")
+                    continue  # before-effect intent has no new operation
+                if operation.application_id != app_id:
+                    raise ApplicationStoreError("ApplicationOperation identity mismatch")
+                observe(operation_summary_payload(operation.to_dict()))
         return tuple({k:v for k,v in value.items() if k != 'action'}
             for value in sorted(latest.values(), key=lambda item: (item['created_at'], item['operation_id']), reverse=True))
 
@@ -1147,9 +1283,12 @@ class ApplicationStore:
                 if existing != value:
                     raise ApplicationStoreError("ApplicationOperation identity conflict")
                 return existing
+            projection = self._navigation_projection()
+            intent = projection.begin_operation(value)
             self._append_operation_event_unlocked(value)
             atomic_write_json(path, value.to_dict())
             atomic_write_json(index_path, {"schema": "adaos.application.idempotency.v1", "idempotency_key": value.idempotency_key, "operation_id": value.operation_id, "plan_digest": value.plan_digest})
+            projection.finish_operation(intent, value)
             return value
 
     def save_operation(self, value: ApplicationOperation, *, expected_revision: int) -> ApplicationOperation:
@@ -1161,8 +1300,15 @@ class ApplicationStore:
                 raise ApplicationRevisionConflict(expected=expected_revision, observed=observed)
             if value.revision != observed + 1:
                 raise ApplicationStoreError("record revision must advance by exactly one")
+            if current is not None and (
+                current.application_id != value.application_id or current.created_at != value.created_at
+            ):
+                raise ApplicationStoreError("ApplicationOperation identity and creation time are immutable")
+            projection = self._navigation_projection()
+            intent = projection.begin_operation(value)
             self._append_operation_event_unlocked(value)
             atomic_write_json(path, value.to_dict())
+            projection.finish_operation(intent, value)
             return value
 
     def get_grant(self, grant_id: str) -> TrialAccessGrant:

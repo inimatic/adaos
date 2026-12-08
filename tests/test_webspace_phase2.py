@@ -4349,6 +4349,10 @@ def test_desktop_launcher_caches_admitted_trial_metadata_on_each_desktop(
     projection = SimpleNamespace(
         list_workspace_projects=read_workspace_projects,
         list_development_projects=lambda **_kwargs: [],
+        navigation=SimpleNamespace(
+            desktop_catalog_cut=lambda **_kwargs: None,
+            desktop_inventory=lambda: None,
+        ),
     )
     monkeypatch.setattr(
         application_store_module, "ApplicationStore", FakeApplicationStore

@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -219,7 +220,15 @@ class ApplicationRegistryProjection:
     """
 
     def __init__(self, state_dir: Path) -> None:
-        self.state_dir = Path(state_dir).expanduser().resolve()
+        # AgentPaths supplies the local state directory. Navigation readers
+        # need not realpath every registry construction on the request path.
+        self.state_dir = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
+
+    @property
+    def navigation(self):
+        from .applications.registry_navigation import ApplicationNavigationProjection
+
+        return ApplicationNavigationProjection(self)
 
     @property
     def root(self) -> Path:
@@ -234,14 +243,62 @@ class ApplicationRegistryProjection:
         return self.root / ".registry-projection.lock"
 
     def _connect(self) -> sqlite3.Connection:
+        from .applications.registry_navigation import navigation_schema_current
+
         self.root.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(self.db_path)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA foreign_keys=ON")
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA busy_timeout=5000")
-        self._ensure_schema(con)
-        return con
+
+        def connect() -> sqlite3.Connection:
+            con = sqlite3.connect(self.db_path)
+            try:
+                con.row_factory = sqlite3.Row
+                con.execute("PRAGMA foreign_keys=ON")
+                con.execute("PRAGMA busy_timeout=5000")
+                return con
+            except BaseException:
+                con.close()
+                raise
+
+        def busy(exc: sqlite3.OperationalError) -> bool:
+            return (int(getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+        def finish(con: sqlite3.Connection, *, initialize: bool) -> sqlite3.Connection:
+            try:
+                if initialize:
+                    deadline = time.monotonic() + 5.0
+                    while True:
+                        try:
+                            mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                            if mode != "wal":
+                                raise ApplicationRegistryProjectionError("Application registry requires WAL journal mode")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if not busy(exc) or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.05)
+                self._ensure_schema(con)
+                return con
+            except BaseException:
+                con.close()
+                raise
+
+        if self.db_path.is_file():
+            con = connect()
+            try:
+                current = navigation_schema_current(con) and con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            except sqlite3.OperationalError as exc:
+                con.close()
+                if not busy(exc):
+                    raise
+                # Another local owner can be establishing WAL/schema on a
+                # fresh database. Retry only under the initialization lock.
+            else:
+                if current:
+                    return finish(con, initialize=False)
+                con.close()
+        # Opening a fresh DB and changing its journal mode is itself part
+        # of schema initialization. Two first-open owners must not race it.
+        with mutation_lock(self.lock_path):
+            return finish(connect(), initialize=True)
 
     def _ensure_schema(self, con: sqlite3.Connection) -> None:
         con.executescript(
@@ -432,6 +489,15 @@ class ApplicationRegistryProjection:
                 ON projection_journal(action, source_path, updated_at DESC);
             """
         )
+        from .applications.registry_navigation import ensure_navigation_schema, navigation_schema_current
+
+        if not navigation_schema_current(con):
+            # Several local owners (Core/SDK/CLI) may open the projection at
+            # upgrade time. Serialize the one profile migration, not reads of
+            # an already prepared schema. Recheck after taking the barrier.
+            with mutation_lock(self.lock_path):
+                if not navigation_schema_current(con):
+                    ensure_navigation_schema(con)
         self._ensure_fts(con)
         con.commit()
 
@@ -543,6 +609,9 @@ class ApplicationRegistryProjection:
                 self._set_meta(
                     con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, start_trust_payload
                 )
+                from .applications.registry_navigation import reset_navigation_epoch
+
+                reset_navigation_epoch(con, epoch_id)
                 con.commit()
         return payload
 
@@ -695,6 +764,26 @@ class ApplicationRegistryProjection:
                 return True
         return False
 
+    def invalidate_closed_epoch(self, con: sqlite3.Connection) -> None:
+        """Invalidate a previous seal in the same transaction as new facts."""
+        row = con.execute(
+            "SELECT epoch_id,state,trusted,payload_json FROM projection_epoch "
+            "ORDER BY started_at DESC,rowid DESC LIMIT 1"
+        ).fetchone()
+        if row is None or row["state"] != "closed" or not row["trusted"]:
+            return
+        payload = {
+            **_load_json(row["payload_json"], {}),
+            "state": "dirty",
+            "trusted": False,
+            "seal_status": "superseded_by_mutation",
+            "invalidated_at": _now(),
+        }
+        con.execute(
+            "UPDATE projection_epoch SET state='dirty',trusted=0,seal_status=?,payload_json=? WHERE epoch_id=?",
+            (payload["seal_status"], _json_pretty(payload), row["epoch_id"]),
+        )
+
     def seal_epoch(
         self,
         epoch_id: str,
@@ -718,7 +807,18 @@ class ApplicationRegistryProjection:
                 projection_digest = self._projection_digest(con)
                 integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
                 checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                trusted = str(integrity) == "ok"
+                pending_navigation = int(con.execute(
+                    "SELECT count(*) FROM application_navigation_intent"
+                ).fetchone()[0])
+                if str(integrity) != "ok":
+                    seal_status = "integrity_failed"
+                elif checkpoint is None or checkpoint[0] != 0:
+                    seal_status = "checkpoint_incomplete"
+                elif pending_navigation:
+                    seal_status = "navigation_pending"
+                else:
+                    seal_status = "complete"
+                trusted = seal_status == "complete"
                 timestamp = _now()
                 payload = {
                     **_load_json(row["payload_json"], {}),
@@ -728,8 +828,9 @@ class ApplicationRegistryProjection:
                     or None,
                     "shutdown_reason": str(shutdown_reason or "").strip() or None,
                     "shutdown_scope": str(shutdown_scope or "").strip() or None,
-                    "seal_status": "complete" if trusted else "integrity_failed",
+                    "seal_status": seal_status,
                     "trusted": trusted,
+                    "pending_navigation_intents": pending_navigation,
                     "source_watermark": source_watermark,
                     "projection_digest": projection_digest,
                     "integrity": str(integrity),
@@ -1317,6 +1418,11 @@ class ApplicationRegistryProjection:
         with mutation_lock(self.lock_path):
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
+                self.invalidate_closed_epoch(con)
+                previous = con.execute(
+                    "SELECT payload_digest FROM application_index WHERE source_kind=? AND application_id=?",
+                    (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+                ).fetchone()
                 self._delete_development_project(con, project_id)
                 self._upsert_source(con, source_payload)
                 self._insert_project(
@@ -1351,6 +1457,10 @@ class ApplicationRegistryProjection:
                         last_known_good_digest=source_digest,
                     ),
                 )
+                if previous is None or previous[0] != payload_digest:
+                    from .applications.registry_catalog import advance_desktop_cut
+
+                    advance_desktop_cut(con, development=True)
                 con.commit()
         return payload
 
@@ -1361,6 +1471,11 @@ class ApplicationRegistryProjection:
         with mutation_lock(self.lock_path):
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
+                self.invalidate_closed_epoch(con)
+                previous = con.execute(
+                    "SELECT 1 FROM application_index WHERE source_kind=? AND application_id=?",
+                    (DEVELOPMENT_PROJECT_SOURCE_KIND, token),
+                ).fetchone()
                 self._delete_development_project(con, token)
                 con.execute(
                     """
@@ -1369,6 +1484,10 @@ class ApplicationRegistryProjection:
                     """,
                     (DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, f"project:{token}"),
                 )
+                if previous is not None:
+                    from .applications.registry_catalog import advance_desktop_cut
+
+                    advance_desktop_cut(con, development=True)
                 con.commit()
 
     def rebuild_application_store(
@@ -1377,6 +1496,32 @@ class ApplicationRegistryProjection:
         *,
         operation_id: str | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+    ) -> dict[str, Any]:
+        # This repair also writes the shared definition/component indexes.
+        # Do not replace newer owner-driven rows with an older file snapshot.
+        lock_path = getattr(store, "lock_path", None)
+        if lock_path is not None:
+            with mutation_lock(lock_path, timeout_s=30.0):
+                was_current = self.navigation.invalidate_for_repair()
+                record = self._rebuild_application_store(
+                    store, operation_id=operation_id, validator_version=validator_version,
+                )
+                if was_current:
+                    # The legacy repair also expands route-independent
+                    # permission/role history. Re-establish the compact
+                    # current header/selection cut from actual owners.
+                    self.navigation.rebuild(store)
+                return record
+        return self._rebuild_application_store(
+            store, operation_id=operation_id, validator_version=validator_version,
+        )
+
+    def _rebuild_application_store(
+        self,
+        store: Any,
+        *,
+        operation_id: str | None,
+        validator_version: str,
     ) -> dict[str, Any]:
         op_id = str(operation_id or _operation_id("store_rebuild")).strip()
         started_at = _now()
@@ -1732,6 +1877,34 @@ class ApplicationRegistryProjection:
             ).fetchall()
         return [deepcopy(_load_json(row["payload_json"], {})) for row in rows]
 
+    def workspace_projects_by_ids(
+        self, project_ids: Sequence[str], *, include_hidden: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Exact projected project metadata for the already selected page."""
+        identities = tuple(sorted({str(value).strip() for value in project_ids if str(value).strip()}))
+        if not identities or not self.db_path.is_file():
+            return []
+        result = []
+        try:
+            with closing(sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=ro",
+                                         uri=True, timeout=0.25)) as con:
+                con.row_factory = sqlite3.Row
+                con.execute("BEGIN")
+                for start in range(0, len(identities), 500):
+                    batch = identities[start:start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    visibility = "" if include_hidden else " AND visibility!='hidden'"
+                    rows = con.execute(
+                        f"""SELECT payload_json FROM application_index
+                           WHERE source_kind=? AND validation_status='valid'
+                             AND application_id IN ({placeholders}){visibility}""",
+                        (WORKSPACE_PROJECT_SOURCE_KIND, *batch),
+                    ).fetchall()
+                    result.extend(_load_json(row["payload_json"], {}) for row in rows)
+        except sqlite3.DatabaseError as exc:
+            raise ApplicationRegistryProjectionError("workspace project projection unavailable") from exc
+        return result
+
     def get_development_project(self, project_id: str) -> dict[str, Any] | None:
         with self._connect() as con:
             row = con.execute(
@@ -1997,6 +2170,7 @@ class ApplicationRegistryProjection:
             "trusted_snapshot": trust,
             "runtime_start_snapshot_trust": runtime_start_trust,
             "projection_status": trust.get("projection_status", "warming"),
+            "navigation": self.navigation.diagnostics(),
             "epoch": epoch,
             "seal_receipt": seal_receipt,
             "source_counts": [
@@ -2130,6 +2304,10 @@ class ApplicationRegistryProjection:
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
                 if status == "completed":
+                    self.invalidate_closed_epoch(con)
+                    from .applications.registry_catalog import advance_desktop_cut, project_launcher_witness
+
+                    previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
                         con.execute(
                             """
@@ -2194,6 +2372,14 @@ class ApplicationRegistryProjection:
                         )
                     for report in validation_rows:
                         self._insert_validation_report(con, report)
+                    if previous_projects != project_launcher_witness(con, application_source_kind):
+                        advance_desktop_cut(con, development=application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND)
+                        if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:
+                            # The compact Application page merges Workspace
+                            # compatibility rows in this same database.
+                            con.execute(
+                                "UPDATE application_navigation_state SET generation=generation+1 WHERE singleton=1"
+                            )
                 source_watermark = self._source_watermark(con, manifest_source_kind)
                 projection_digest = self._projection_digest(con)
                 completed_at = _now()
@@ -2391,6 +2577,9 @@ class ApplicationRegistryProjection:
             """,
             row_values,
         )
+        from .applications.registry_catalog import update_header_columns
+
+        update_header_columns(con, source_kind, application_id, title, description)
         rowid = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
             (source_kind, application_id),
@@ -2483,6 +2672,10 @@ class ApplicationRegistryProjection:
                 _json_pretty(dict(payload)),
             ),
         )
+        from .applications.registry_catalog import update_header_columns
+
+        update_header_columns(con, APPLICATION_STORE_SOURCE_KIND, application_id, title, description,
+                              definition=payload.get("application"))
         rowid = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
             (APPLICATION_STORE_SOURCE_KIND, application_id),

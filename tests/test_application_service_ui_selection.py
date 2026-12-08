@@ -20,7 +20,8 @@ def selected(monkeypatch,tmp_path):
         assert root==selection.runtime_root_ref and digest==selection.release_digest
         yield
     channel.execution=execution
-    store=SimpleNamespace(list_runtime_selections=lambda:[selection],release_has_component=lambda *args,**kwargs:True)
+    store=SimpleNamespace(list_runtime_selections=lambda:[selection],release_has_component=lambda *args,**kwargs:True,
+        get_release=lambda *args:SimpleNamespace(project_release=SimpleNamespace(version='1.0.0')))
     monkeypatch.setattr(application_store,'ApplicationStore',lambda path:store)
     monkeypatch.setattr(runtime_channel,'ApplicationRuntimeChannel',lambda *args:channel)
     trial_ctx=SimpleNamespace(paths=SimpleNamespace(state_dir=lambda:tmp_path/'trial'))
@@ -36,6 +37,7 @@ def test_selected_trial_service_has_its_own_verified_runtime_context(selected):
     default,selection,store,channel,trial_ctx,calls=selected
     first=services.selected_application_service_supervisor('owned-service',default)
     assert first is not default and first._ctx is trial_ctx
+    assert first._application_services['owned-service']['ADAOS_APPLICATION_RELEASE_VERSION']=='1.0.0'
     assert services.selected_application_service_supervisor('owned-service',default) is first
     assert calls==['owned-service','owned-service']
 
