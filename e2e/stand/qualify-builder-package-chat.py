@@ -18,6 +18,22 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+def observe_browser(args, work, source, checks, excluded_controls):
+    output = args.output.with_name(args.output.stem + "-browser.json")
+    command = [
+        sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("builder_dialogue_browser.py")),
+        "--shell", args.browser_shell, "--source", str(source), "--state", str(work / "state"), "--output", str(output),
+    ]
+    for text in checks:
+        command.extend(["--check", text])
+    for label in excluded_controls:
+        command.extend(["--exclude-control", label])
+    result = subprocess.run(command, capture_output=True, timeout=100, env=args.transport_environment)
+    if result.returncode:
+        raise AssertionError(result.stderr.decode("utf-8", errors="replace")[-950:])
+    return output
+
+
 @contextmanager
 def activity_ports(case, module, work, report, *, complete_first=False):
     """Keep package and domain owners real, isolate their transport from the user's running Hub."""
@@ -365,14 +381,19 @@ def qualify(args, work, report):
                 if verified_prototype:
                     from adaos.services.resources.prototype import prototype_webui_digest
 
-                    proof = json.loads(args.browser_evidence.read_text(encoding="utf-8"))
+                    proof_path = args.browser_evidence or observe_browser(
+                        args, work, source, ["Рейс HAR-017", "Примечание диспетчера"], ["Экспорт"],
+                    )
+                    proof = json.loads(proof_path.read_text(encoding="utf-8"))
                     assert proof["source_digest"] == prototype_webui_digest(document) and proof["scenario"] == "harbor_lab"
                     assert proof["ok"] and proof["revision"] == "017"
                     current = workflow.describe("scenario", "harbor_lab")
                     summary = workflow.stage_prototype_review_evidence("scenario", "harbor_lab",
                         reviewer={"kind": "agent", "id": "agent:qualification-browser"}, expected_generation=current["generation"],
                         expected_change_id=current["change"]["change_id"], expected_revision="017", expected_webui_digest=proof["source_digest"],
-                        behavior_checks=proof["behavior_checks"], visual_checks=proof["visual_checks"])
+                        behavior_checks=proof["behavior_checks"],
+                        visual_checks=[{k: row[k] for k in ("breakpoint", "viewport", "status", "evidence_ref")}
+                                       for row in proof["visual_checks"]])
                     assert not workflow.describe("scenario", "harbor_lab")["prototype"].get("acceptance")
                     report["independent_browser_review"] = {"ref": summary["ref"], "source_digest": proof["source_digest"]}
     with verified_caller(author, owner):
@@ -678,14 +699,9 @@ def qualify(args, work, report):
                     assert not ask("Я вернулся. Что теперь можно проверить в прототипе? Пока только расскажи.").get("actions")
                     assert turns[-1]["prototype_review"] != "scaffold_only"
                     if args.browser_shell:
-                        proof_path = args.output.with_name(args.output.stem + "-browser.json")
-                        browser = subprocess.run([sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("builder_dialogue_browser.py")),
-                            "--shell", args.browser_shell, "--source", str(source), "--state", str(work / "state"),
-                            "--output", str(proof_path), "--check", "DOCK-713", "--check", "FOG-268",
-                            "--exclude-control", "CSV", "--exclude-control", "Экспорт", "--exclude-control", "Export"],
-                            capture_output=True, timeout=100, env=args.transport_environment)
-                        if browser.returncode:
-                            raise AssertionError(browser.stderr.decode("utf-8", errors="replace")[-950:])
+                        proof_path = observe_browser(
+                            args, work, source, ["DOCK-713", "FOG-268"], ["CSV", "Экспорт", "Export"],
+                        )
                         proof = json.loads(proof_path.read_text(encoding="utf-8"))
                         assert proof["source_digest"] == report["first_completed"]["source_digest"]
                         if after["prototype"].get("acceptance_required"):
@@ -918,7 +934,7 @@ def qualify(args, work, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", required=True, type=Path, help="Builder skill directory with its complete handlers and manifest")
-    parser.add_argument("--browser-shell", help="Inspect the first prototype in a local Angular desktop and return to the same conversation for approval")
+    parser.add_argument("--browser-shell", help="Inspect the addressed prototype in a local Angular desktop before chat approval")
     parser.add_argument("--worker-questions", action="store_true", help="Continue the review journey through a worker's question batch and a separately confirmed restart")
     parser.add_argument("--complete-first", action="store_true", help="Use the separately signed-in personal Codex CLI to generate the first prototype and run its native completion worker")
     parser.add_argument("--scratch", required=True, type=Path, help="Existing managed task directory")
@@ -933,12 +949,15 @@ def main():
     args = parser.parse_args()
     if args.complete_first and args.case != "author-generate":
         parser.error("--complete-first applies to author-generate")
-    if args.browser_shell and not args.complete_first:
-        parser.error("--browser-shell requires --complete-first")
+    review = args.case in {"verified-prototype", "review-journey"}
+    if args.worker_questions and args.case != "review-journey":
+        parser.error("--worker-questions applies to review-journey")
+    if args.browser_shell and not (review or args.complete_first):
+        parser.error("--browser-shell requires a review journey or a completed first generation")
     if args.case == "personal-access" and args.provider != "personal-core":
         parser.error("Personal access qualification uses the enrolled Core ChatGPT connection")
-    if args.case in {"verified-prototype", "review-journey"} and not args.browser_evidence:
-        parser.error("The verified prototype requires its browser report")
+    if review and bool(args.browser_evidence) == bool(args.browser_shell):
+        parser.error("Choose either --browser-shell or --browser-evidence for the reviewed prototype")
     args.transport_environment = os.environ.copy()
     if not (args.package / "handlers/main.py").is_file() or not (args.package / "skill.yaml").is_file():
         parser.error("Provide the complete Builder package")

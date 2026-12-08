@@ -84,16 +84,31 @@ def observe(shell, source, state, output, checks, excluded_controls):
                     controls = desktop.get_by_role(role, name=re.compile(re.escape(label), re.IGNORECASE))
                     assert not any(control.is_visible() for control in controls.all()), f"{layout}: deferred action {label}"
             screenshot = output.with_name(output.stem + "-" + layout + ".png")
-            desktop.locator(".desktop").screenshot(path=str(screenshot))
+            rendered = desktop.locator(".desktop")
+            assert rendered.is_visible(), f"{layout}: desktop is not ready"
+            rendered.screenshot(path=str(screenshot))
             layouts.append({"breakpoint": layout, "viewport": {"width": width, "height": height},
                             "status": "passed", "evidence_ref": screenshot.as_posix(), "observed": measurements,
                             "absent_controls": excluded_controls})
             context.close()
         browser.close()
-    report = {"scope": "Angular development renderer with isolated publisher resource queries",
+    evidence = [row["evidence_ref"] for row in layouts]
+    behavior = [{"id": "render.ready", "status": "passed", "evidence_refs": evidence}]
+    behavior.extend({"id": "display." + text, "status": "passed", "evidence_refs": evidence} for text in checks)
+    report = {"ok": True, "scope": "Angular development renderer with isolated publisher resource queries",
               "source_digest": prototype_webui_digest(document), "visual_checks": layouts, "resource_reads": queries,
-              "behavior_checks": [{"id": "display." + text, "status": "passed",
-                                   "evidence_refs": [row["evidence_ref"] for row in layouts]} for text in checks]}
+              "behavior_checks": behavior}
+    current = source / "ui_revisions" / "current.txt"
+    if current.is_file():
+        revision = current.read_text(encoding="utf-8-sig").strip()
+        if not re.fullmatch(r"[0-9]{3,6}", revision):
+            raise ValueError("Invalid retained prototype revision")
+        snapshot = json.loads(current.with_name(f"{revision}.json").read_text(encoding="utf-8-sig"))
+        if (snapshot.get("revision") != revision or snapshot.get("scenario_id") != source.name
+                or not isinstance(snapshot.get("after_webui"), dict)
+                or prototype_webui_digest(snapshot["after_webui"]) != report["source_digest"]):
+            raise ValueError("The rendered document differs from the retained prototype revision")
+        report.update(scenario=source.name, revision=revision)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
