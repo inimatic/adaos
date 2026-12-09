@@ -3126,6 +3126,7 @@ class RealtimeSidecarServer:
         self._lifecycle_revision = 0
         self._lifecycle_fingerprint: str | None = None
         self._lifecycle_report_status: dict[str, Any] = {}
+        self._local_runtime_binding_status: dict[str, Any] = {}
         self._stopped = asyncio.Event()
         self._shutdown_requested = asyncio.Event()
         self._stats = _RelayStats()
@@ -3220,8 +3221,8 @@ class RealtimeSidecarServer:
             "pid": os.getpid(),
             "transport_epoch": self._lifecycle_source_epoch,
             "launch_generation": os.getenv("ADAOS_REALTIME_LAUNCH_GENERATION") or "",
-            "runtime_binding": self._lifecycle_report_status.get("runtime_binding"),
-            "runtime_binding_observation": self._lifecycle_report_status.get("runtime_binding_observation"),
+            "runtime_binding": self._local_runtime_binding_status.get("runtime_binding"),
+            "runtime_binding_observation": self._local_runtime_binding_status.get("runtime_binding_observation"),
             "lifecycle_report": {"source_epoch": self._lifecycle_source_epoch, **self._lifecycle_report_status},
             "listen": f"{self._host}:{self._port}",
             "session_id": self._stats.session_id,
@@ -3304,6 +3305,7 @@ class RealtimeSidecarServer:
         path = realtime_sidecar_diag_path()
         while not self._stopped.is_set():
             try:
+                await self._refresh_local_runtime_binding()
                 snapshot = self._diag_snapshot()
                 await asyncio.to_thread(_append_realtime_sidecar_diag, path, snapshot)
             except Exception:
@@ -3312,6 +3314,23 @@ class RealtimeSidecarServer:
                 await asyncio.wait_for(self._stopped.wait(), timeout=every_s)
             except asyncio.TimeoutError:
                 continue
+
+    async def _refresh_local_runtime_binding(self) -> None:
+        """Observe the supervised writer independently of Root reporting.
+
+        Local ingress must not depend on lifecycle-report enablement, Root
+        connectivity, or the existence of a NATS client. Never publish a
+        binding when the fresh supervisor observation or listener is absent.
+        """
+        self._local_runtime_binding_status = {}
+        if not env_bool("ADAOS_SUPERVISOR_ENABLED"):
+            return
+        runtime = await asyncio.to_thread(_sidecar_runtime_lifecycle_state, probe_readiness=True)
+        ready = runtime.get("runtime_api_ready") is True and await self._runtime_listener_ready_for_lifecycle(runtime)
+        self._local_runtime_binding_status = {
+            "runtime_binding": runtime.get("runtime_binding") if ready else None,
+            "runtime_binding_observation": runtime.get("runtime_binding_observation"),
+        }
 
     async def _runtime_listener_ready_for_lifecycle(
         self,

@@ -388,6 +388,39 @@ def test_realtime_sidecar_rotates_diag_and_log_with_five_backups(
         assert not path.with_name(f"{path.name}.6").exists()
 
 
+def test_supervised_python_ingress_observation_does_not_depend_on_root_lifecycle_reporting(monkeypatch, tmp_path):
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_SIDECAR_LIFECYCLE_REPORT_ENABLE", "0")
+    server = RealtimeSidecarServer(host="127.0.0.1", port=7422)
+    owner_thread = threading.get_ident()
+    binding = {"source": "supervisor_active_runtime", "runtime_instance_id": "rt-a",
+               "runtime_port": 8777, "transition_role": "active", "observed_at": time.time()}
+    runtime = {"runtime_api_ready": True, "runtime_binding": binding,
+               "runtime_binding_observation": {**binding, "route_admitted": True}}
+
+    def read(*, probe_readiness):
+        assert probe_readiness and threading.get_ident() != owner_thread
+        return dict(runtime)
+
+    monkeypatch.setattr(realtime_sidecar_mod, "_sidecar_runtime_lifecycle_state", read)
+    async def exercise():
+        ready = AsyncMock(return_value=True)
+        monkeypatch.setattr(server, "_runtime_listener_ready_for_lifecycle", ready)
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding"] == binding
+        assert server._diag_snapshot()["runtime_binding_observation"]["route_admitted"] is True
+        assert server._lifecycle_report_status == {}
+        ready.return_value = False
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding"] is None
+        runtime.update(runtime_api_ready=False, runtime_binding=None, runtime_binding_observation=None)
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding_observation"] is None
+
+    asyncio.run(exercise())
+
+
 def test_realtime_sidecar_diag_io_cannot_block_transport_loop(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
