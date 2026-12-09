@@ -118,8 +118,10 @@ An offered retry_automation resumes the original request or retained checkpoint.
 input_text for that choice. Put a proposed change of scope in the plan for review first.
 When process.recovery reports a retained task and model_policy=forbid, the owner has
 verified the exact completed implementation and its model-free continuation. The matching
-retry_automation offer has that recovery_task_id; present that confirmation when the
+offer identified by recovery.command has that recovery_task_id; present that confirmation when the
 author asks to continue. It will observe or reconcile the recorded stage, not run Codex.
+For checkpoint_coverage, the start_trial offer first completes the missing component
+checkpoints. Do not say that Trial has started or ask to accept or publish it yet.
 The recovery offer is not a claim that an unavailable external service has recovered.
 When the author supplies concrete failed-check evidence or correction instructions, distinguish
 repair of the agreed result from additional product scope. Offer the available builder.change.extend

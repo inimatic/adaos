@@ -19,22 +19,26 @@ from test_builder_workflow import (
 
 
 @pytest.mark.parametrize("stale", [False, True])
-def test_retained_recovery_choice_signs_exact_task_and_uses_model_free_label(monkeypatch, stale):
+@pytest.mark.parametrize("coverage", [False, True])
+def test_retained_recovery_choice_signs_exact_task_and_uses_model_free_label(monkeypatch, stale, coverage):
     from adaos.services.builder import dialogue_observation
     recovery = {"task_id": "task.validated", "command": "retry_automation",
                 "operation": "builder.implementation.iterate", "recovery_command": "reconcile_checkpoint",
                 "model_policy": "forbid", "failed_stage": "forge_checkpoint",
                 "write_outcome": "not_started", "confirmation_required": True}
+    if coverage:
+        recovery.update(command="start_trial", operation="builder.trial.prepare", failed_stage="checkpoint_coverage",
+                        write_outcome="reconcile_required", missing_refs=["skill:recipes_skill"])
     turn = {"scope": "application", "project_ref": "scenario:recipes", "application_id": "recipes",
             "actor_ref": "user:owner", "source_message_id": "message:1", "conversation_id": "chat:one",
             "thread_id": "prompt-project:scenario:recipes", "webspace_id": "desktop", "locale": "ru"}
     binding = {"command": recovery["operation"], "project_ref": turn["project_ref"], "change_ref": "change:one",
-               "expected_generation": 3, "target_ref": "change:one", "risk": "isolated_write",
+               "expected_generation": 3, "target_ref": "change:one", "risk": "trial_activation" if coverage else "isolated_write",
                "model_policy": "forbid", "recovery_task_id": recovery["task_id"],
                "recovery_command": recovery["recovery_command"]}
     menu = {"metadata": {"project_ref": turn["project_ref"], "change_ref": "change:one", "frame_generation": 3},
-            "actions": [{"action_id": "retry", "command": "retry_automation", "value": recovery["operation"],
-                         "target_ref": {"kind": "change", "id": "one"}, "risk": "isolated_write",
+            "actions": [{"action_id": "retry", "command": recovery["command"], "value": recovery["operation"],
+                         "target_ref": {"kind": "change", "id": "one"}, "risk": binding["risk"],
                          "label": "Retry", "confirmation_required": True}]}
     monkeypatch.setattr(dialogue_choices, "_current_menu", lambda *_a, **_kw: menu)
     monkeypatch.setattr(dialogue_observation, "current_retained_recovery", lambda *_a: None if stale else recovery)
@@ -52,7 +56,9 @@ def test_retained_recovery_choice_signs_exact_task_and_uses_model_free_label(mon
         assert result["response_envelope"]["ok"]
         assert captured["metadata"]["decision_context"]["retained_recovery"] == recovery
         assert "task.validated" in captured["prompt"] and "Codex" in captured["prompt"]
-        assert captured["actions"][0]["label_ref"] == "builder.action.recovery_checkpoint"
+        assert captured["actions"][0]["label_ref"] == ("builder.action.recovery_coverage" if coverage else "builder.action.recovery_checkpoint")
+        if coverage:
+            assert "skill:recipes_skill" in captured["prompt"] and "Trial ещё не запущен" in captured["prompt"]
 
 
 def test_native_trial_uses_router_topic_and_keeps_model_and_callback_in_trial(tmp_path, monkeypatch, request):

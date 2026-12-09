@@ -10753,7 +10753,9 @@ def test_finalize_activates_isolated_trial_after_checkpoint(
                 "commit": "forge-1",
                 "package_digest": "sha256:" + "1" * 64,
                 "source_revision": "forge-1",
-            }
+            },
+            {"ok": True, "kind": "skill", "name": "recipes_skill", "commit": "forge-skill", "version": "0.1.1",
+             "source_revision": "forge-skill", "package_digest": "sha256:" + "3" * 64},
         ],
     )
     monkeypatch.setattr(
@@ -10835,6 +10837,7 @@ def test_finalize_activates_isolated_trial_after_checkpoint(
     assert calls == [
         "dev:recipes_skill",
         "checkpoint",
+        "dev:recipes_skill",
         "trial",
         "notify",
     ]
@@ -10860,7 +10863,7 @@ def test_project_composition_checkpoint_reserves_one_unused_version(
         "id": "recipes_project",
         "version": "0.10.3",
         "components": {
-            "owned": [{"ref": "scenario:recipes", "role": "primary"}],
+            "owned": [{"ref": "scenario:recipes", "role": "primary"}, {"ref": "skill:recipes_skill", "role": "companion"}],
             "dependencies": [],
         },
     }
@@ -10892,6 +10895,7 @@ def test_project_composition_checkpoint_reserves_one_unused_version(
     session = {
         "change_id": "builder_change.demo",
         "current_task_id": "task.demo",
+        "object_type": "scenario", "object_id": "recipes",
         "links": {"development_ticket_project_ref": "project:recipes_project"},
     }
     checkpoints = [{"ok": True, "kind": "scenario", "name": "recipes"}]
@@ -10909,6 +10913,15 @@ def test_project_composition_checkpoint_reserves_one_unused_version(
     assert created["duplicate"] is False
     assert replayed["version"] == "0.10.6"
     assert replayed["duplicate"] is True
+    # The historical reservation was incomplete. The same exact task may
+    # extend its receipt set without consuming another Project version.
+    actual = service._ensure_project_composition_checkpoint(
+        {**session, "companion_skill_ids": ["recipes_skill"], "validation_scope": "owned_artifacts"},
+        checkpoints=[*checkpoints, {"ok": True, "kind": "skill", "name": "recipes_skill"}],
+    )
+    assert actual["version"] == "0.10.6" and actual["duplicate"] is True
+    assert actual["checkpointed_component_refs"] == ["scenario:recipes", "skill:recipes_skill"]
+    assert actual["previous_checkpointed_component_refs"] == ["scenario:recipes"]
     assert replacements == ["0.10.6"]
 
 
@@ -15126,6 +15139,69 @@ def test_finalize_fails_when_forge_checkpoint_is_not_confirmed(
     assert "Forge checkpoint failed" in saved[-1]["completion_readiness"]["error"]
     assert saved[-1]["last_failure"]["stage"] == "forge_checkpoint"
     assert activations == ["recipes_skill"]
+
+
+def test_partial_checkpoint_cannot_be_reused_as_a_complete_project(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    monkeypatch.setenv("ADAOS_BUILDER_BROWSER_FEEDBACK", "0")
+    saved, checkpoint_calls = [], []
+    primary = {"ok": True, "kind": "scenario", "name": "recipes", "package_digest": "sha256:primary", "commit": "revision"}
+    monkeypatch.setattr(BuilderAutomationService, "_prepare_and_activate_dev_skill",
+                        lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(BuilderAutomationService, "_checkpoint_completed_artifacts",
+                        lambda *_a: checkpoint_calls.append(True) or [primary])
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda _self, value: saved.append(dict(value)))
+    monkeypatch.setattr(BuilderAutomationService, "_ensure_project_composition_checkpoint",
+                        lambda *_a, **_kw: pytest.fail("Incomplete set must not reserve a release"))
+    service._finalize_completed_session({"object_type": "scenario", "object_id": "recipes",
+        "companion_skill_ids": ["recipes_skill"], "validation_scope": "owned_artifacts", "webspace_id": "prompt-dev",
+        "current_task_id": "task.1", "iteration": 1, "reuse_confirmed_checkpoints": True,
+        "completion_readiness": {"vcs_checkpoints": [primary]}})
+    assert checkpoint_calls == [True]
+    assert saved[-1]["status"] == "failed"
+    assert saved[-1]["last_failure"]["stage"] == "forge_checkpoint"
+    assert service.checkpoint_coverage(saved[-1])["missing_refs"] == ["skill:recipes_skill"]
+
+
+def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recovery(tmp_path, monkeypatch):
+    from adaos.services.builder.automation import _prefer_persisted_session
+
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    change = {"change_id": "CH-one", "issues": [{"issue_id": "I1", "title": "Search", "lane": "automation",
+                                              "acceptance_criteria": ["Search returns results"]}]}
+    primary = {"ok": True, "kind": "scenario", "name": "recipes", "package_digest": "sha256:primary", "commit": "revision"}
+    session = {"session_id": "automation.scenario.recipes", "object_type": "scenario", "object_id": "recipes",
+               "status": "completed", "current_task_id": task_id, "change_id": "forge-change",
+               "companion_skill_ids": ["recipes_skill"], "validation_scope": "owned_artifacts",
+               "last_result": result, "task": {"task_id": task_id, "status": "completed", "result": result,
+                                               "realize_request": {"artifacts": {"change_set": change}}},
+               "completion_readiness": {"task_id": task_id, "ok": True, "workflow_checkpoint": {"ok": True},
+                                        "vcs_checkpoints": [primary]}}
+    workflow = {"change": change, "automation": {"status": "completed", "head_task_id": task_id},
+                "delivery": {"status": "checkpoint", "checkpoint_change_id": "forge-change",
+                             "package_digest": "sha256:primary", "source_revision": "revision"}}
+    monkeypatch.setattr(BuilderAutomationService, "_workflow", lambda *_: SimpleNamespace(describe=lambda *_: workflow))
+    monkeypatch.setattr(BuilderAutomationService, "get_session", lambda *_: session)
+    monkeypatch.setattr(BuilderAutomationService, "refresh_session", lambda _self, value: value)
+    offer = service.retained_recovery_offer("scenario", "recipes")
+    assert offer["command"] == "start_trial" and offer["model_policy"] == "forbid"
+    assert offer["missing_refs"] == ["skill:recipes_skill"]
+    assert service._reconcile_completed_workflow(session) is None
+    saved, verified = [], []
+    monkeypatch.setattr(BuilderAutomationService, "_verify_coverage_recovery_sources",
+                        lambda _self, _s, refs: verified.extend(refs))
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda _self, value: saved.append(dict(value)))
+    monkeypatch.setattr(BuilderAutomationService, "_finalize_completed_session", lambda *_: None)
+    monkeypatch.setattr(BuilderAutomationService, "project_session", lambda *_: {})
+    service.reconcile_checkpoint(object_type="scenario", object_id="recipes", expected_retained_recovery=offer)
+    assert verified == ["skill:recipes_skill"]
+    assert saved[0]["complete_checkpoint_coverage"] is True
+    assert saved[0]["status"] == "commit_ready"
+    assert saved[0]["reconciliation_history"][-1]["mode"] == "complete_coverage"
+    assert not _prefer_persisted_session(session, saved[0])
+    assert service._reconcile_completed_workflow(saved[0]) is None
 
 
 def test_explicit_checkpoint_reconciliation_does_not_rerun_codex(

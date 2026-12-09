@@ -890,6 +890,13 @@ def invoke_activity_command(
             webspace_id=webspace_id,
         )
     if token == "start_trial":
+        recovery = details.get("expected_retained_recovery")
+        if recovery is not None:
+            if (recovery.get("command") != "start_trial" or recovery.get("failed_stage") != "checkpoint_coverage"
+                    or recovery.get("model_policy") != "forbid"):
+                raise ValueError("The confirmed checkpoint recovery changed")
+            return automation.reconcile_checkpoint(object_type=object_type, object_id=object_id,
+                                                   expected_retained_recovery=recovery)
         verification_evidence = (
             dict(details["verification_evidence"])
             if isinstance(details.get("verification_evidence"), Mapping)
@@ -900,6 +907,11 @@ def invoke_activity_command(
             )
         )
         if verification_evidence.get("ok") is not True:
+            if verification_evidence.get("reason") == "checkpoint_coverage_incomplete":
+                offer = automation.retained_recovery_offer(object_type=object_type, object_id=object_id)
+                if offer and offer.get("failed_stage") == "checkpoint_coverage":
+                    return automation.reconcile_checkpoint(object_type=object_type, object_id=object_id,
+                                                           expected_retained_recovery=offer)
             raise ValueError(
                 "Builder Trial verification evidence is unavailable: "
                 + str(

@@ -33,6 +33,7 @@ _ACTION_LABELS: dict[str, dict[str, str]] = {
     "builder.trial.accept": {"en": "Accept trial", "ru": "Принять апробацию"},
     "builder.trial.reject": {"en": "Request changes", "ru": "Вернуть на доработку"},
     "builder.recovery.checkpoint": {"en": "Resume the saved Forge checkpoint", "ru": "Продолжить сохранённый результат в Forge"},
+    "builder.recovery.coverage": {"en": "Complete the missing component checkpoints", "ru": "Завершить сохранение всех компонентов"},
     "builder.recovery.finalize": {"en": "Finish the validated result", "ru": "Завершить проверенный результат"},
     "builder.publication.publish": {"en": "Begin publication", "ru": "Начать публикацию"},
     "builder.publication.open": {"en": "Open published project", "ru": "Открыть опубликованный проект"},

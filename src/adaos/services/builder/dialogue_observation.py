@@ -167,20 +167,23 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     if (change_id and focus["change_ref"] == "change:" + change_id
             and focus.get("project_ref") == project_ref and (task_id := session.get("current_task_id"))):
         run = _recorded_run(session, task_id, runs_root=getattr(automation, "runs_root", None))
-        if any(a.get("workflow_command") == "retry_automation" for a in frame.get("actions", [])):
+        if any(a.get("workflow_command") in {"retry_automation", "start_trial"} for a in frame.get("actions", [])):
             recovery = current_retained_recovery(kind, identity, focus["change_ref"], automation=automation, session=session)
-            if recovery:
+            if recovery and any(a.get("workflow_command") == recovery["command"] for a in frame.get("actions", [])):
                 from .surface import builder_action_label
                 run["recovery"] = recovery
+                if recovery.get("failed_stage") == "checkpoint_coverage":
+                    run.update(status="blocked", failure_stage="checkpoint_coverage")
                 label = builder_action_label(
-                    "builder.recovery.checkpoint" if recovery["recovery_command"] == "reconcile_checkpoint"
+                    "builder.recovery.coverage" if recovery.get("failed_stage") == "checkpoint_coverage"
+                    else "builder.recovery.checkpoint" if recovery["recovery_command"] == "reconcile_checkpoint"
                     else "builder.recovery.finalize",
                     locale=(frame.get("locale_context") or {}).get("locale"),
                 )
                 frame = {**frame, "actions": [
                     {**a, "label": label, "model_policy": recovery["model_policy"],
                      "recovery_task_id": recovery["task_id"], "recovery_command": recovery["recovery_command"]}
-                    if a.get("workflow_command") == "retry_automation" else a
+                    if a.get("workflow_command") == recovery["command"] else a
                     for a in frame["actions"]
                 ]}
         if (session.get("last_failure") or {}).get("failure_class") == "user_input_required":

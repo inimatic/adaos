@@ -132,6 +132,12 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
         state["recovery"] = _fields(run["recovery"], (
             "task_id", "command", "operation", "recovery_command", "model_policy",
             "failed_stage", "write_outcome", "confirmation_required"))
+        missing = run["recovery"].get("missing_refs")
+        if missing is not None:
+            if not isinstance(missing, list) or len(missing) > 32 or any(
+                    not isinstance(ref, str) or len(ref) > 192 for ref in missing):
+                raise ValueError("Invalid missing checkpoint references")
+            state["recovery"]["missing_refs"] = list(missing)
     if (run or {}).get("clarification"):
         form = run["clarification"]
         row = _fields(form, ("total", "answered", "can_resume", "question", "reason"))

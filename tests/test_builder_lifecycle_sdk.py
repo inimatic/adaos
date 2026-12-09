@@ -18,6 +18,28 @@ def test_retry_preserves_original_request_without_starting_a_replacement(monkeyp
                          "conversation_id": "chat.1"}]
 
 
+@pytest.mark.parametrize("signed", [False, True])
+def test_trial_start_queues_known_missing_checkpoint_recovery(monkeypatch, signed):
+    from adaos.sdk.builder.workflow import _decision_receipt
+
+    recovery = {"task_id": "task.validated", "command": "start_trial", "operation": "builder.trial.prepare",
+                "failed_stage": "checkpoint_coverage", "model_policy": "forbid", "missing_refs": ["skill:recipes_skill"]}
+    seen = []
+    result = {"ok": True, "status": "automation_recovery_queued", "model_started": False,
+              "session": {"status": "commit_ready", "current_task_id": "task.validated", "finalizing_task_id": "task.validated"}}
+    monkeypatch.setattr(lifecycle.automation, "trial_verification_evidence",
+                        lambda **_kw: {"ok": False, "reason": "checkpoint_coverage_incomplete"})
+    monkeypatch.setattr(lifecycle.automation, "retained_recovery_offer", lambda **_kw: recovery)
+    monkeypatch.setattr(lifecycle.automation, "reconcile_checkpoint", lambda **kw: seen.append(kw) or result)
+    monkeypatch.setattr(lifecycle, "prepare_trial", lambda *_a, **_kw: pytest.fail("Cannot start Trial with missing checkpoints"))
+    outcome = lifecycle.invoke_activity_command("start_trial", "scenario", "recipes", actor="user:test",
+        idempotency_key="trial.recovery", metadata={"expected_retained_recovery": recovery} if signed else {})
+    assert outcome == result and seen[0]["expected_retained_recovery"] == recovery
+    receipt = _decision_receipt({**result, "invocation": {"command": {"command_id": "start_trial"},
+        "invocation_id": "invocation:1", "response_ref": {"id": "response:1"}}, "workflow": {}})
+    assert receipt == {"status": "dispatched", "attempt_id": "task.validated"}
+
+
 @pytest.fixture(autouse=True)
 def production_host(monkeypatch):
     from adaos.services.workspaces.relations import WebspaceRelationshipRegistry

@@ -205,6 +205,12 @@ def _decision_receipt(result: Mapping[str, Any]) -> dict[str, str]:
         if ref.get("kind") == "candidate" and ref.get("id") == identity and candidate.get("status") == expected:
             return {"status": "succeeded", "receipt_ref": "candidate:" + identity}
     if command == "start_trial":
+        session = result.get("session") or {}
+        task = session.get("current_task_id")
+        if (task and result.get("ok") is True and result.get("status") == "automation_recovery_queued"
+                and result.get("model_started") is False and session.get("status") == "commit_ready"
+                and session.get("finalizing_task_id") == task):
+            return {"status": "dispatched", "attempt_id": task}
         delivery = state.get("delivery") or {}
         if delivery.get("status") == "trial" and delivery.get("candidate_id") and delivery.get("package_digest"):
             return {"status": "succeeded", "receipt_ref": f"candidate:{delivery['candidate_id']}@{delivery['package_digest']}"}

@@ -1791,10 +1791,13 @@ def _prefer_persisted_session(
     )
     explicit_checkpoint_recovery = bool(
         explicit_finalization
-        and incoming.get("reuse_confirmed_checkpoints") is True
         and (
-            not isinstance(previous_readiness.get("workflow_checkpoint"), Mapping)
-            or incoming.get("rebind_confirmed_checkpoint") is True
+            incoming.get("reuse_confirmed_checkpoints") is True and (
+                not isinstance(previous_readiness.get("workflow_checkpoint"), Mapping)
+                or incoming.get("rebind_confirmed_checkpoint") is True
+            )
+            or incoming.get("complete_checkpoint_coverage") is True
+            and bool(BuilderAutomationService.checkpoint_coverage(previous)["missing_refs"])
         )
     )
     if (
@@ -8604,7 +8607,7 @@ class BuilderAutomationService:
     def retained_recovery_offer(self, object_type: str, object_id: str, *, session=None) -> dict[str, Any] | None:
         """Current owner evidence for an explicitly model-free retry."""
         session = session if session is not None else self.get_session(object_type, object_id)
-        if not isinstance(session, Mapping) or session.get("status") != "failed":
+        if not isinstance(session, Mapping) or session.get("status") not in {"failed", "completed"}:
             return None
         task_id = session.get("current_task_id")
         task = session.get("task") or {}
@@ -8615,8 +8618,31 @@ class BuilderAutomationService:
             task_id and task.get("task_id") == task_id and task.get("status") == "completed"
             and result.get("task_id") == task_id and result.get("commit_hash")
             and (task.get("result") or {}).get("commit_hash") == result["commit_hash"]
-            and ready.get("task_id") == task_id and not ready.get("ok")
+            and ready.get("task_id") == task_id
         ):
+            return None
+        if session.get("status") == "completed":
+            coverage = self.checkpoint_coverage(session)
+            if not ready.get("ok") or not coverage["missing_refs"] or coverage["unexpected_refs"]:
+                return None
+            current = self._workflow().describe(object_type, object_id)
+            delivery = current.get("delivery") or {}
+            state = current.get("automation") or {}
+            retained = ((task.get("realize_request") or {}).get("artifacts") or {}).get("change_set")
+            scope = _reviewed_change_scope(retained)
+            primary = next((row for row in ready.get("vcs_checkpoints") or [] if row.get("ok")
+                            and row.get("kind") == object_type and row.get("name") == object_id), None)
+            if (not primary or not scope or scope != _reviewed_change_scope(current.get("change") or current.get("change_set"))
+                    or state.get("status") != "completed" or state.get("head_task_id") != task_id
+                    or delivery.get("status") != "checkpoint" or delivery.get("checkpoint_change_id") != session.get("change_id")
+                    or delivery.get("package_digest") != primary.get("package_digest")
+                    or delivery.get("source_revision") != (primary.get("source_revision") or primary.get("commit"))):
+                return None
+            return {"task_id": task_id, "command": "start_trial", "operation": "builder.trial.prepare",
+                    "recovery_command": "reconcile_checkpoint", "model_policy": "forbid",
+                    "failed_stage": "checkpoint_coverage", "write_outcome": "reconcile_required",
+                    "confirmation_required": True, "missing_refs": coverage["missing_refs"]}
+        if ready.get("ok"):
             return None
         stage = failure.get("stage")
         if stage == "forge_checkpoint" and ready.get("stage") == stage:
@@ -8660,10 +8686,14 @@ class BuilderAutomationService:
             if not session:
                 raise ValueError("automation_session_not_found")
             current = self.refresh_session(session)
-            if expected_retained_recovery is not None and self.retained_recovery_offer(
-                object_type, object_id, session=current
-            ) != dict(expected_retained_recovery):
-                raise ValueError("The retained recovery changed; review the current task")
+            coverage_recovery = False
+            if expected_retained_recovery is not None:
+                actual = self.retained_recovery_offer(object_type, object_id, session=current)
+                if actual != dict(expected_retained_recovery):
+                    raise ValueError("The retained recovery changed; review the current task")
+                coverage_recovery = actual.get("failed_stage") == "checkpoint_coverage"
+                if coverage_recovery:
+                    self._verify_coverage_recovery_sources(current, actual["missing_refs"])
             failure = (
                 current.get("last_failure")
                 if isinstance(current.get("last_failure"), Mapping)
@@ -8687,7 +8717,7 @@ class BuilderAutomationService:
                 if isinstance(current.get("last_result"), Mapping)
                 else {}
             )
-            if (
+            if not coverage_recovery and (
                 str(current.get("status") or "") != "failed"
                 or str(failure.get("stage") or "") != "forge_checkpoint"
             ):
@@ -8698,9 +8728,9 @@ class BuilderAutomationService:
                 raise ValueError(
                     "checkpoint reconciliation requires a validated completed Codex result"
                 )
-            if not checkpoints or not any(
+            if not coverage_recovery and (not checkpoints or not any(
                 not bool(item.get("ok")) for item in checkpoints
-            ):
+            )):
                 raise ValueError(
                     "checkpoint reconciliation requires at least one failed artifact"
                 )
@@ -8728,7 +8758,7 @@ class BuilderAutomationService:
                     "task_id": task_id,
                     "previous_change_id": previous_change_id or None,
                     "change_id": reconciliation_id,
-                    "mode": "resume_partial" if partial_checkpoint else "retry_exact",
+                    "mode": "complete_coverage" if coverage_recovery else "resume_partial" if partial_checkpoint else "retry_exact",
                     "requested_at": _now_iso(),
                 }
             )
@@ -8736,6 +8766,9 @@ class BuilderAutomationService:
             current["change_id"] = reconciliation_id
             current["status"] = "commit_ready"
             current["finalizing_task_id"] = task_id or None
+            current.pop("reuse_confirmed_checkpoints", None)
+            if coverage_recovery:
+                current["complete_checkpoint_coverage"] = True
             current.pop("last_failure", None)
             current["updated_at"] = _now_iso()
             current["progress"] = {
@@ -8760,6 +8793,33 @@ class BuilderAutomationService:
             "session": reconciled,
             "automation": self.project_session(reconciled),
         }
+
+    def _verify_coverage_recovery_sources(self, session: Mapping[str, Any], missing_refs: Sequence[str]) -> None:
+        """Do not extend an old completion to later, unqualified source edits."""
+        from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot
+        from adaos.services.artifact_pipeline.project_source_sync import project_component_source
+        from adaos.services.root.service import create_zip_bytes
+
+        task_id = str(session.get("current_task_id") or "")
+        if not task_id or Path(task_id).name != task_id:
+            raise ValueError("Invalid retained task identity")
+        root = self.runs_root / task_id / "workspace"
+        def git(*args):
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                                  check=True, timeout=20, text=True, encoding="utf-8").stdout.strip()
+        if git("rev-parse", "HEAD") != (session.get("last_result") or {}).get("commit_hash"):
+            raise ValueError("Retained implementation revision has changed")
+        for kind, name in self._required_checkpoint_artifacts(session):
+            if f"{kind}:{name}" not in missing_refs:
+                continue
+            relative = f"{kind}s/{name}"
+            if git("status", "--porcelain", "--untracked-files=normal", "--", relative):
+                raise ValueError(f"Retained implementation source has changed: {kind}:{name}")
+            live = (self.dev_skills_root if kind == "skill" else self.dev_scenarios_root) / name
+            original = project_component_source(SourceSnapshot.from_archive(create_zip_bytes(root / relative)))
+            current = project_component_source(SourceSnapshot.from_archive(create_zip_bytes(live)))
+            if original.digest != current.digest:
+                raise ValueError(f"DEV source differs from the retained implementation: {kind}:{name}")
 
     def repackage_checkpoint(
         self,
@@ -9226,10 +9286,8 @@ class BuilderAutomationService:
                     ),
                 }
                 if (
-                    any(
-                        isinstance(item, Mapping) and bool(item.get("ok"))
-                        for item in readiness.get("vcs_checkpoints") or []
-                    )
+                    bool(readiness.get("vcs_checkpoints"))
+                    and self.checkpoint_coverage(current)["ok"]
                     and not recovered_transition_pending
                     and not validated_activation_pending
                 ):
@@ -13695,6 +13753,8 @@ class BuilderAutomationService:
 
         if str(session.get("pending_workflow_transition") or "").strip():
             return None
+        if session.get("complete_checkpoint_coverage") is True:
+            return None
         object_type = str(session.get("object_type") or "").strip()
         object_id = str(session.get("object_id") or "").strip()
         task_id = str(session.get("current_task_id") or "").strip()
@@ -13757,6 +13817,11 @@ class BuilderAutomationService:
             )
             if recovered:
                 confirmed_checkpoints = checkpoints = [recovered]
+        # A primary workflow receipt cannot prove the other required
+        # component snapshots. Do not synthesize a terminal multi-component
+        # checkpoint from an incomplete set.
+        if not self.checkpoint_coverage(session, checkpoints)["ok"]:
+            return None
         primary = next((item for item in confirmed_checkpoints
             if str(item.get("kind") or "").strip().lower().rstrip("s") == object_type
             and str(item.get("name") or "").strip() == object_id), None)
@@ -15180,6 +15245,7 @@ class BuilderAutomationService:
             if (
                 bool(current.get("reuse_confirmed_checkpoints"))
                 and confirmed_checkpoints
+                and self.checkpoint_coverage(session, confirmed_checkpoints)["ok"]
             ):
                 readiness["vcs_checkpoints"] = confirmed_checkpoints
             else:
@@ -15189,6 +15255,10 @@ class BuilderAutomationService:
                     "forge_checkpoint",
                     "Creating transactional Forge checkpoints",
                 ):
+                    if current.get("complete_checkpoint_coverage") is True:
+                        missing = self.checkpoint_coverage(session)["missing_refs"]
+                        if missing:
+                            self._verify_coverage_recovery_sources(session, missing)
                     readiness["vcs_checkpoints"] = self._checkpoint_completed_artifacts(
                         session
                     )
@@ -15197,6 +15267,19 @@ class BuilderAutomationService:
                 for item in readiness["vcs_checkpoints"]
                 if not bool(item.get("ok"))
             ]
+            coverage = self.checkpoint_coverage(session, readiness["vcs_checkpoints"])
+            reported = {f"{item.get('kind')}:{item.get('name')}" for item in failed_checkpoints}
+            for ref in coverage["missing_refs"]:
+                if ref not in reported:
+                    kind, _, name = ref.partition(":")
+                    missing = {"ok": False, "kind": kind, "name": name,
+                               "error": "Required checkpoint receipt is missing"}
+                    readiness["vcs_checkpoints"].append(missing)
+                    failed_checkpoints.append(missing)
+            for ref in coverage["unexpected_refs"]:
+                kind, _, name = ref.partition(":")
+                failed_checkpoints.append({"ok": False, "kind": kind, "name": name,
+                                           "error": "Checkpoint is outside the required artifact set"})
             if failed_checkpoints:
                 failed_refs = ", ".join(
                     f"{item.get('kind') or 'artifact'}:{item.get('name') or '?'}"
@@ -15693,6 +15776,7 @@ class BuilderAutomationService:
             }
             current.pop("finalizing_task_id", None)
             current.pop("reuse_confirmed_checkpoints", None)
+            current.pop("complete_checkpoint_coverage", None)
             current.pop("rebind_confirmed_checkpoint", None)
             current.pop("last_failure", None)
             current["updated_at"] = readiness["completed_at"]
@@ -15953,6 +16037,17 @@ class BuilderAutomationService:
                     journal.get("previous_manifest_digest") or ""
                 ).strip()
                 if current_digest == target_digest and target_version:
+                    previous_refs = set(journal.get("checkpointed_component_refs") or [])
+                    if previous_refs != set(changed_refs):
+                        if (journal.get("task_id") != session.get("current_task_id")
+                                or not previous_refs.issubset(changed_refs)
+                                or not self.checkpoint_coverage(session, checkpoints)["ok"]):
+                            raise RuntimeError("Project composition checkpoint coverage changed")
+                        journal["previous_checkpointed_component_refs"] = sorted(previous_refs)
+                        journal["checkpointed_component_refs"] = changed_refs
+                        journal["coverage_reconciled_at"] = _now_iso()
+                        journal["updated_at"] = _now_iso()
+                        atomic_write_json(journal_path, journal)
                     if journal.get("status") != "applied":
                         journal["status"] = "applied"
                         journal["recovered"] = True
@@ -16021,30 +16116,20 @@ class BuilderAutomationService:
             atomic_write_json(journal_path, journal)
             return {**journal, "ok": True, "duplicate": False}
 
-    def _checkpoint_completed_artifacts(
-        self, session: Mapping[str, Any]
-    ) -> list[dict[str, Any]]:
-        from adaos.services.builder.workspace import BuilderWorkspaceService
-
+    @classmethod
+    def _required_checkpoint_artifacts(cls, session: Mapping[str, Any]) -> list[tuple[str, str]]:
+        """One source of truth for the artifacts this result must checkpoint."""
         result = (
             session.get("last_result")
             if isinstance(session.get("last_result"), Mapping)
             else {}
         )
-        message = " ".join(
-            str(
-                result.get("summary")
-                or result.get("message")
-                or session.get("implementation_brief")
-                or "Builder automation completed"
-            ).split()
-        )[:240]
         object_type = str(session.get("object_type") or "").strip().lower().rstrip("s")
         object_id = str(session.get("object_id") or "").strip()
         primary_artifact = (object_type, object_id)
         artifacts: list[tuple[str, str]] = [
             ("skill", skill_id)
-            for skill_id in self._session_companion_skill_ids(session)
+            for skill_id in cls._session_companion_skill_ids(session)
         ]
         if (
             object_type in {"skill", "scenario"}
@@ -16138,6 +16223,29 @@ class BuilderAutomationService:
                 )
             ]
 
+        return artifacts
+
+    @classmethod
+    def checkpoint_coverage(cls, session: Mapping[str, Any], checkpoints=None) -> dict[str, Any]:
+        required = set(cls._required_checkpoint_artifacts(session))
+        rows = checkpoints if checkpoints is not None else (session.get("completion_readiness") or {}).get("vcs_checkpoints") or []
+        confirmed = {(str(row.get("kind") or "").strip().lower().rstrip("s"), str(row.get("name") or "").strip())
+                     for row in rows if isinstance(row, Mapping) and row.get("ok") is True}
+        missing = sorted(required - confirmed)
+        unexpected = sorted(confirmed - required)
+        return {"ok": not missing and not unexpected,
+                "missing_refs": [f"{kind}:{name}" for kind, name in missing],
+                "unexpected_refs": [f"{kind}:{name}" for kind, name in unexpected]}
+
+    def _checkpoint_completed_artifacts(
+        self, session: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        from adaos.services.builder.workspace import BuilderWorkspaceService
+
+        result = session.get("last_result") or {}
+        message = " ".join(str(result.get("summary") or result.get("message") or
+                               session.get("implementation_brief") or "Builder automation completed").split())[:240]
+        artifacts = self._required_checkpoint_artifacts(session)
         service = BuilderWorkspaceService.from_context()
         checkpoints: list[dict[str, Any]] = []
         change_id = str(session.get("change_id") or "").strip()

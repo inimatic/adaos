@@ -49,7 +49,7 @@ def _choice_still_offered(decision, action, original):
             return False
         if decision.get("retained_recovery"):
             from .dialogue_observation import current_retained_recovery
-            if (action.get("command") != "retry_automation"
+            if (action.get("command") != decision["retained_recovery"].get("command")
                     or current_retained_recovery(kind, identity, decision["change_ref"]) != decision["retained_recovery"]):
                 return False
         if action["value"] in {"builder.clarification.answer", "builder.clarification.resume", "builder.implementation.iterate"}:

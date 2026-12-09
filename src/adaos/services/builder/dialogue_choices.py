@@ -185,13 +185,14 @@ def present(turn, result, *, transport, review_snapshot=None):
         return unavailable(locale)
     recovery = None
     if any(p["binding"].get("model_policy") == "forbid" for p in proposals):
-        if len(actions) != 1 or actions[0]["command"] != "retry_automation" or inputs:
+        if len(actions) != 1 or inputs:
             return unavailable(locale)
         from .dialogue_observation import current_retained_recovery
         kind, _, identity = turn["project_ref"].partition(":")
         recovery = current_retained_recovery(kind, identity, menu["metadata"].get("change_ref"))
         binding = proposals[0]["binding"]
-        if (not recovery or recovery["task_id"] != binding.get("recovery_task_id")
+        if (not recovery or recovery["command"] != actions[0]["command"]
+                or recovery["task_id"] != binding.get("recovery_task_id")
                 or recovery["recovery_command"] != binding.get("recovery_command")):
             return unavailable(locale)
     replan = menu["metadata"].get("replan")
@@ -285,7 +286,8 @@ def present(turn, result, *, transport, review_snapshot=None):
         if action["value"] == "builder.prototype.edit" and menu["metadata"].get("prototype_review") == "scaffold_only":
             _presentation_label(action, "builder.prototype.create_first", locale)
         if recovery:
-            _presentation_label(action, "builder.recovery.checkpoint" if recovery["recovery_command"] == "reconcile_checkpoint"
+            _presentation_label(action, "builder.recovery.coverage" if recovery.get("failed_stage") == "checkpoint_coverage"
+                                else "builder.recovery.checkpoint" if recovery["recovery_command"] == "reconcile_checkpoint"
                                 else "builder.recovery.finalize", locale)
         label = action["label"]
         value = inputs.get(action["action_id"])
@@ -317,6 +319,10 @@ def present(turn, result, *, transport, review_snapshot=None):
             details.append(f"{'Задание' if locale == 'ru' else 'Task'} · {recovery['task_id']}")
             details.append("Проверенный результат сохранён. Продолжение не запускает новый Codex."
                            if locale == "ru" else "The validated result is retained. No new Codex run will start.")
+            if recovery.get("failed_stage") == "checkpoint_coverage":
+                details.append(("Не хватает сохранённых компонентов: " if locale == "ru" else "Missing checkpoints: ")
+                               + ", ".join(recovery["missing_refs"]))
+                details.append("Trial ещё не запущен." if locale == "ru" else "Trial has not started yet.")
         if action["value"] == "builder.change.replan":
             details.append(f"{'Неудачная попытка' if locale == 'ru' else 'Failed attempt'} · {replan['attempt_id']}")
             if replan.get("failure_detail"):
