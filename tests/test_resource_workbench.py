@@ -82,12 +82,34 @@ def test_resource_query_does_not_advertise_or_ignore_cursor_pagination(tmp_path:
     service = ResourceWorkbenchService(state_dir=tmp_path)
 
     assert all(definition["query"]["cursor"] is False for definition in service.definitions())
+    assert all(definition["query"]["include"] == [] for definition in service.definitions())
     with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
         service.query({"resource_type": "demo.metric", "cursor": "next-page"})
 
     trace = service.traces(limit=1)[0]
     assert trace["status"] == "unsupported_query"
     assert trace["readiness"]["unsupported_fields"] == ["cursor"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("relation_filters", {"parent": "record:one"}),
+        ("include", ["history"]),
+        ("relevance_context", {"scenario_ref": "scenario:one"}),
+        ("search_fields", ["title"]),
+    ],
+)
+def test_resource_query_rejects_ignored_extensions(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    with pytest.raises(ValueError, match=f"unsupported resource query fields: {field}"):
+        service.query({"resource_type": "demo.metric", field: value})
+
+    trace = service.traces(limit=1)[0]
+    assert trace["status"] == "unsupported_query"
+    assert trace["readiness"]["unsupported_fields"] == [field]
 
 
 def test_resource_workbench_exposes_development_feedback_triage(tmp_path: Path) -> None:

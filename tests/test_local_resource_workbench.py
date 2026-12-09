@@ -188,10 +188,13 @@ def test_local_resource_survives_declaration_refresh_and_supports_crud(tmp_path:
 def test_workbench_does_not_advertise_unimplemented_local_cursor(tmp_path: Path) -> None:
     bundle = _bundle()
     bundle["resource_definition"]["query"]["cursor"] = True
+    bundle["resource_definition"]["query"]["include"] = ["history"]
     LocalCrudResourceService(state_dir=tmp_path).materialize(bundle)
     workbench = ResourceWorkbenchService(state_dir=tmp_path)
 
-    assert workbench.definition("skill.flowboard_skill.work_items")["query"]["cursor"] is False
+    definition = workbench.definition("skill.flowboard_skill.work_items")
+    assert definition["query"]["cursor"] is False
+    assert definition["query"]["include"] == []
     with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
         workbench.query({"resource_type": "skill.flowboard_skill.work_items", "cursor": "next-page"})
 

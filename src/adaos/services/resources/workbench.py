@@ -65,8 +65,10 @@ def _effective_query_definition(definition: Mapping[str, Any]) -> dict[str, Any]
     result = _clone(definition)
     query = result.get("query")
     if isinstance(query, dict):
-        # ResourceWorkbenchService has no snapshot/page-cursor implementation.
+        # These capabilities are accepted by the ABI but not dispatched by
+        # the ResourceWorkbench provider path yet.
         query["cursor"] = False
+        query["include"] = []
     return result
 
 
@@ -781,7 +783,18 @@ class ResourceWorkbenchService:
         filters = _mapping(request.get("filters"))
         search = _text(request.get("search") or filters.get("search"))
         unsupported = sorted(set(filters) - _query_filter_set(definition))
-        unsupported_fields = ["cursor"] if request.get("cursor") else []
+        unsupported_fields = []
+        if request.get("cursor"):
+            unsupported_fields.append("cursor")
+        if request.get("relation_filters"):
+            unsupported_fields.append("relation_filters")
+        if request.get("include"):
+            unsupported_fields.append("include")
+        if request.get("relevance_context"):
+            unsupported_fields.append("relevance_context")
+        provider = _text(_mapping(definition.get("authority")).get("provider"))
+        if request.get("search_fields") is not None and provider not in {"local_crud", "prototype"}:
+            unsupported_fields.append("search_fields")
         started_at = _now()
         trace_base = {
             "schema": RESOURCE_TRACE_SCHEMA,
