@@ -81,7 +81,8 @@ def test_cursor_resyncs_after_owner_commit_or_different_query(reader):
     assert result.status == "resync_required" and not result.records and result.next_cursor is None
     result = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
                               read=RegistryReadConstraint("at_least", first.cut))
-    assert result.status == "resync_required" and not result.records
+    assert result.status == "ready" and result.records[0].revision == 2
+    assert result.cut != first.cut
     result = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
                               read=RegistryReadConstraint("exact", first.cut))
     assert result.status == "resync_required" and not result.records

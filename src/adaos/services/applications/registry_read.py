@@ -26,7 +26,9 @@ from .registry_navigation import NavigationProjectionUnavailable
 
 _COLLECTION = "applications:catalog"
 _AGGREGATE_COLLECTION = "applications:aggregate_catalog"
+_CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
+_CURRENT_CUT_FIELD_MASK = "application-membership.v1"
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _FILTERS = ("installed_only", "catalog_only", "available_only", "include_projects")
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
@@ -139,6 +141,26 @@ class ApplicationRegistryReadProvider:
                                          field_mask="aggregate-membership", content_digest=epoch)
         return RegistryCut(self.authority_ref, _AGGREGATE_COLLECTION, token)
 
+    def _current_cut(
+        self, *, generation: int, epoch: str, binding: Mapping[str, Any],
+    ) -> RegistryCut:
+        if self.cursor_codec is None:
+            token = canonical_payload_digest({
+                "schema": "adaos.application.registry_membership_cut.v1",
+                "binding": binding,
+                "epoch": epoch,
+                "generation": generation,
+            })
+        else:
+            token = self.cursor_codec.encode(
+                namespace=_CURRENT_CUT_NAMESPACE,
+                offset=generation,
+                query=binding,
+                field_mask=_CURRENT_CUT_FIELD_MASK,
+                content_digest=epoch,
+            )
+        return RegistryCut(self.authority_ref, _COLLECTION, token)
+
     @staticmethod
     def _record(model: dict[str, Any]) -> RegistryRecord[dict[str, Any]]:
         application = model.get("application") or {}
@@ -229,13 +251,34 @@ class ApplicationRegistryReadProvider:
             except (OSError, RuntimeError, ValueError, TypeError):
                 return self._failure("resync_required", "registry_cut_mismatch")
         else:
-            cut = RegistryCut(self.authority_ref, collection, canonical_payload_digest({
-                "schema": "adaos.application.registry_membership_cut.v1", "binding": binding,
-                "epoch": page.epoch_id, "generation": page.generation,
-            }))
-            # Filtered/compatibility queries only prove the same current cut.
-            if read.cut is not None and read.cut != cut:
-                return self._failure("resync_required", "registry_cut_changed")
+            try:
+                cut = self._current_cut(
+                    generation=page.generation,
+                    epoch=page.epoch_id,
+                    binding=binding,
+                )
+                if read.cut is not None:
+                    if self.cursor_codec is None:
+                        if read.cut != cut:
+                            return self._failure("resync_required", "registry_cut_changed")
+                    else:
+                        prior_generation = self.cursor_codec.decode(
+                            read.cut.token,
+                            namespace=_CURRENT_CUT_NAMESPACE,
+                            query=binding,
+                            field_mask=_CURRENT_CUT_FIELD_MASK,
+                            content_digest=page.epoch_id,
+                        )
+                        if prior_generation < 0:
+                            return self._failure("resync_required", "registry_cut_mismatch")
+                        if read.mode == "exact" and prior_generation != page.generation:
+                            return self._failure("resync_required", "registry_cut_changed")
+                        if read.mode == "at_least" and prior_generation > page.generation:
+                            return self._failure("resync_required", "registry_cut_changed")
+            except (TypeError, ValueError):
+                return self._failure("resync_required", "registry_cut_mismatch")
+            except (OSError, RuntimeError):
+                return self._failure("unavailable", "registry_cursor_unavailable")
         if cursor:
             try:
                 if aggregate_only:
