@@ -1,4 +1,5 @@
 from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
     REGISTRY_READ_MODES,
@@ -28,3 +29,23 @@ def test_root_mcp_registry_read_schemas_share_one_bounded_shape():
     assert cut["properties"]["collection_ref"]["maxLength"] == MAX_REGISTRY_CUT_REF_LENGTH
     assert cut["properties"]["token"]["maxLength"] == MAX_REGISTRY_CUT_TOKEN_LENGTH
     assert normalized[0]["properties"]["mode"]["enum"] == list(REGISTRY_READ_MODES)
+
+
+def test_root_mcp_registry_change_batches_share_bounded_envelope():
+    applications = {item.id: item for item in application_contracts()}
+    subnet = {item.id: item for item in subnet_contracts()}
+    contracts = [applications["applications.changes"], subnet["subnet.nodes.changes"]]
+    batches = [item.output_schema["properties"]["result"] for item in contracts]
+
+    assert batches[0]["required"] == batches[1]["required"] == [
+        "after", "next_cut", "changes", "has_more",
+    ]
+    for batch, contract in zip(batches, contracts, strict=True):
+        assert batch["properties"]["changes"]["maxItems"] == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+        assert contract.input_schema["properties"]["limit"]["maximum"] == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+    assert batches[0]["properties"]["changes"]["items"]["properties"]["revision"]["type"] == "integer"
+    assert batches[1]["properties"]["changes"]["items"]["properties"]["revision"]["type"] == [
+        "integer", "null",
+    ]
+    assert batches[0]["properties"]["changes"]["items"]["properties"]["resource_ref"]["maxLength"] == 200
+    assert "maxLength" not in batches[1]["properties"]["changes"]["items"]["properties"]["resource_ref"]

@@ -7,6 +7,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from adaos.adapters.db.sqlite_store import SQLite
+from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
 from adaos.services.node_display import node_color_palette
 
 
@@ -954,7 +955,7 @@ class SubnetRepo:
             raise ValueError("node registry epoch is required")
         if type(after_sequence) is not int or after_sequence < 0:
             raise ValueError("invalid node registry sequence")
-        if type(limit) is not int or not 1 <= limit <= 1000:
+        if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
             raise ValueError("invalid node registry change limit")
         with self.sql.connect(read_only=True) as con:
             con.execute("BEGIN")
@@ -1137,7 +1138,7 @@ class SubnetRepo:
             raise ValueError("node registry subnet and epoch are required")
         if type(after_sequence) is not int or after_sequence < 0:
             raise ValueError("invalid node registry sequence")
-        if type(limit) is not int or not 1 <= limit <= 1000:
+        if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
             raise ValueError("invalid node registry change limit")
         with self.sql.connect(read_only=True) as con:
             con.execute("BEGIN")

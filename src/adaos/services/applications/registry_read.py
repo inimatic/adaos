@@ -15,6 +15,7 @@ from typing import Any
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef
 from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     RegistryChange, RegistryChangeBatch, RegistryCursorCodec, RegistryCut, RegistryPage,
     RegistryPolicyObservation, RegistryReadConstraint, RegistryRecord,
 )
@@ -343,7 +344,7 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
         if (after.authority_ref, after.collection_ref) != (self.authority_ref, _AGGREGATE_COLLECTION):
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_profile_unsupported")
-        if self.cursor_codec is None or type(limit) is not int or not 1 <= limit <= 1000:
+        if self.cursor_codec is None or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_request_unsupported")
         binding = self._change_binding(actor, scope, policy.visibility_ref)
         try:

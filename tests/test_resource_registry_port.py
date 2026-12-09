@@ -3,6 +3,7 @@
 import pytest
 
 from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     RegistryChange,
     RegistryChangeBatch,
     RegistryCursorCodec,
@@ -100,6 +101,19 @@ def test_resync_does_not_advance_checkpoint_or_expose_changes():
         RegistryChangeBatch("denied", cut, changes=(change,))
     with pytest.raises(ValueError):
         RegistryChangeBatch("ready", cut)
+
+
+def test_registry_change_batch_enforces_shared_maximum():
+    cut = RegistryCut("hub:owner", "applications", "checkpoint")
+    changes = tuple(
+        RegistryChange(f"event:{index}", "application:demo", "remove")
+        for index in range(MAX_REGISTRY_CHANGE_BATCH_ITEMS + 1)
+    )
+    assert len(changes[:-1]) == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+    accepted = RegistryChangeBatch("ready", cut, next_cut=cut, changes=changes[:-1])
+    assert len(accepted.changes) == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+    with pytest.raises(ValueError, match="maximum item count"):
+        RegistryChangeBatch("ready", cut, next_cut=cut, changes=changes)
 
 
 def test_registry_changes_require_stable_refs_and_supported_scalar_revision():

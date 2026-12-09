@@ -16,6 +16,7 @@ import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
 from adaos.sdk._registry_read import (
     DEFAULT_REGISTRY_READ as _DEFAULT_REGISTRY_READ,
     RegistryCutInput,
@@ -112,7 +113,7 @@ class ApplicationCatalogChange(TypedDict):
 class ApplicationCatalogChangesResult(TypedDict):
     after: RegistryCutInput
     next_cut: RegistryCutInput
-    changes: Annotated[list[ApplicationCatalogChange], {"maxItems": 1000}]
+    changes: Annotated[list[ApplicationCatalogChange], {"maxItems": MAX_REGISTRY_CHANGE_BATCH_ITEMS}]
     has_more: bool
 
 
@@ -2424,7 +2425,7 @@ def read_application_catalog_change_snapshot(
         "invalid_request",
         "forbidden",
     ),
-    boundedness={"kind": "bounded_batch", "maximum_items": 1000},
+    boundedness={"kind": "bounded_batch", "maximum_items": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
     pagination={"supported": True, "arguments": ["after", "limit"], "cursor": "cut"},
     stability="experimental",
     since="1.5.0",
@@ -2432,11 +2433,13 @@ def read_application_catalog_change_snapshot(
 def read_application_catalog_changes(
     after: RegistryCutInput,
     *,
-    limit: Annotated[int, {"minimum": 1, "maximum": 1000}] = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = 100,
 ) -> ApplicationCatalogChangesEnvelope:
     """Read bounded catalog invalidations after a complete snapshot cut."""
-    if type(limit) is not int or not 1 <= limit <= 1000:
-        raise ValueError("limit must be an integer from 1 through 1000")
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_CHANGE_BATCH_ITEMS}"
+        )
     return _call_application_registry_tool(
         "applications.changes",
         arguments={"after": _registry_cut_payload(after), "limit": limit},

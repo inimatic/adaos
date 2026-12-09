@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Required, TypedDict
 
+from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
 from adaos.sdk._registry_read import (
     DEFAULT_REGISTRY_READ,
     RegistryCutInput,
@@ -64,7 +65,7 @@ class SubnetNodeCatalogEntryResult(TypedDict):
 class SubnetNodeChangesResult(TypedDict):
     after: RegistryCutInput
     next_cut: RegistryCutInput
-    changes: Annotated[list[SubnetNodeChange], {"maxItems": 1000}]
+    changes: Annotated[list[SubnetNodeChange], {"maxItems": MAX_REGISTRY_CHANGE_BATCH_ITEMS}]
     has_more: bool
 
 
@@ -213,7 +214,7 @@ def read_subnet_node_catalog_entry(
         "invalid_request",
         "forbidden",
     ),
-    boundedness={"kind": "bounded_batch", "maximum_items": 1000},
+    boundedness={"kind": "bounded_batch", "maximum_items": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
     pagination={"supported": True, "arguments": ["after", "limit"], "cursor": "cut"},
     stability="beta",
     since="1.5.0",
@@ -221,11 +222,13 @@ def read_subnet_node_catalog_entry(
 def read_subnet_node_changes(
     after: RegistryCutInput,
     *,
-    limit: Annotated[int, {"minimum": 1, "maximum": 1000}] = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = 100,
 ) -> SubnetNodeChangesEnvelope:
     """Read bounded descriptor invalidations after a prior page cut."""
-    if type(limit) is not int or not 1 <= limit <= 1000:
-        raise ValueError("limit must be an integer from 1 through 1000")
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_CHANGE_BATCH_ITEMS}"
+        )
     return _call_subnet_node_registry_tool(
         "subnet.nodes.changes",
         arguments={"after": registry_cut_payload(after), "limit": limit},

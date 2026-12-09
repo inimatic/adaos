@@ -29,6 +29,7 @@ import uuid
 
 from adaos.domain.application import Application, ApplicationInstallation, ApplicationOperation, RuntimeSelection, utc_now
 from adaos.domain.application_access import ApplicationAccessGrant, canonical_payload_digest
+from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
 from adaos.services.application_registry_projection import (
@@ -982,7 +983,9 @@ class ApplicationNavigationProjection:
                    WHERE fact IN ('definition','installation','selection','channels') LIMIT 1"""
             ).fetchone():
                 raise NavigationProjectionUnavailable("catalog_projection_pending")
-            return read_catalog_changes(con, state, after=after, limit=max(1, min(int(limit), 1000)))
+            return read_catalog_changes(
+                con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS))
+            )
 
     def desktop_catalog_cut(self, *, space: str) -> str | None:
         from .registry_catalog import desktop_catalog_cut, desktop_projection_pending

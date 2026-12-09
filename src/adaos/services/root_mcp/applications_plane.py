@@ -4,6 +4,8 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Callable, Mapping
 
+from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
+
 from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
     RootMcpSurface,
@@ -13,6 +15,7 @@ from .model import (
 )
 from .registry_read_schema import (
     registry_cut_schema as _registry_cut_schema,
+    registry_change_batch_schema as _registry_change_batch_schema,
     registry_read_schema as _registry_read_schema,
 )
 
@@ -1760,18 +1763,17 @@ def contracts() -> list[RootMcpToolContract]:
             summary="Read bounded ordered aggregate-catalog invalidations after the cut from applications.list (aggregate_only=true). Re-read upserts with applications.show (view=summary); this is not a lifecycle operation log. On resync, start a new snapshot.",
             input_schema=schema_object(properties={
                 "after": _registry_cut_schema(),
-                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS, "default": 100},
             }, required=["after"]),
-            output_schema=result_response(schema_object(properties={
-                "after": _registry_cut_schema(), "next_cut": _registry_cut_schema(),
-                "changes": {"type": "array", "maxItems": 1000, "items": schema_object(properties={
+            output_schema=result_response(_registry_change_batch_schema(
+                cut_schema=_registry_cut_schema(),
+                change_schema=schema_object(properties={
                     "event_ref": {"type": "string", "minLength": 1, "maxLength": 200},
                     "resource_ref": {"type": "string", "minLength": 1, "maxLength": 200},
                     "kind": {"type": "string", "enum": ["upsert", "remove"]},
                     "revision": {"type": "integer", "minimum": 1},
-                }, required=["event_ref", "resource_ref", "kind", "revision"])},
-                "has_more": {"type": "boolean"},
-            }, required=["after", "next_cut", "changes", "has_more"])),
+                }, required=["event_ref", "resource_ref", "kind", "revision"]),
+            )),
             required_capability="applications.read",
             metadata={**published, "handler": "applications_changes", "registry_provider": "applications",
                       "read_profile": "aggregate_catalog_changes"},

@@ -26,6 +26,7 @@ RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
 REGISTRY_READ_MODES = ("current", "at_least", "exact", "last_known")
 MAX_REGISTRY_CUT_REF_LENGTH = 200
 MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
+MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
 RegistryReadStatus = Literal[
     "ready", "stale", "partial", "unknown", "unavailable", "invalid",
     "not_found", "denied", "unsupported", "resync_required",
@@ -253,6 +254,8 @@ class RegistryChangeBatch:
             not isinstance(item, RegistryChange) for item in self.changes
         ):
             raise ValueError("registry changes must be an immutable change tuple")
+        if len(self.changes) > MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+            raise ValueError("registry change batch exceeds the maximum item count")
         if type(self.has_more) is not bool:
             raise ValueError("invalid registry change continuation flag")
         if self.reason_code is not None and (
