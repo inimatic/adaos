@@ -3325,6 +3325,43 @@ class RouterService:
                 except Exception:
                     optimistic_published = False
 
+            def _persist_dialog_message_sync(local_msg, local_meta, local_turn_trace_id, *, project_channel=True):
+                conversation_store.upsert_conversation(
+                    conversation_id=conversation_id, webspace_id=worker_webspace_id, owner=owner, kind="dialog",
+                    title="General" if channel_id == GENERAL_DIALOG_CHANNEL_ID else channel_id,
+                    active_agent_id=str(worker_agent.get("id") or "") or None,
+                    meta={"route_id": route_id, "channel_id": channel_id},
+                )
+                if project_channel:
+                    _store_dialog_channel_projection(worker_webspace_id, worker_context_channel)
+                return conversation_store.materialize_message(
+                    conversation_id=conversation_id, thread_id=topic_id or None, webspace_id=worker_webspace_id,
+                    channel_id=channel_id, owner=owner, role=str(local_msg.get("from") or "hub"),
+                    text=str(local_msg.get("text") or ""), payload=local_msg, meta=local_meta,
+                    actor_id=str(local_msg.get("active_agent_id") or "") or None,
+                    actor_label=str(local_msg.get("active_agent_label") or "") or None,
+                    actor_icon=str(local_msg.get("active_agent_icon") or local_msg.get("agent_icon") or "") or None,
+                    route_id=route_id, request_id=str(local_meta.get("request_id") or local_msg.get("request_id") or "") or None,
+                    turn_trace_id=local_turn_trace_id or None,
+                    idempotency_key=str(local_meta.get("response_idempotency_key") or local_meta.get("idempotency_key") or "") or None,
+                    ts=float(local_msg.get("ts") or time.time()),
+                )
+
+            if (wait_for_ledger and not ledger_materialized and channel_id == BUILDER_DIALOG_CHANNEL_ID
+                    and owner == conversation_links.BUILDER_OWNER and worker_msg.get("from") == "user"):
+                # Admission waits for one durable ingress row, not the shared
+                # browser projection lock, history paging, or an earlier
+                # message's slow UI refresh. Builder reads this same row.
+                await asyncio.to_thread(_persist_dialog_message_sync, worker_msg, worker_meta,
+                                        turn_trace_id, project_channel=False)
+                committed = await asyncio.to_thread(conversation_store.confirm_message, str(worker_msg.get("id") or ""),
+                    conversation_id=conversation_id, thread_id=topic_id, webspace_id=worker_webspace_id,
+                    channel_id=channel_id, owner=owner, role="user", text=str(worker_msg.get("text") or ""))
+                if not committed:
+                    raise RuntimeError("Builder durable ingress was not observed")
+                ledger_materialized = True
+                wait_for_ledger = False
+
             def _append_voice_chat_message_sync() -> dict[str, Any]:
                 local_msg = dict(worker_msg)
                 local_meta = dict(worker_meta)
@@ -3373,40 +3410,7 @@ class RouterService:
 
                 stored: dict[str, Any] | None = dict(local_msg) if ledger_materialized else None
                 if not ledger_materialized:
-                    conversation_store.upsert_conversation(
-                        conversation_id=conversation_id,
-                        webspace_id=worker_webspace_id,
-                        owner=owner,
-                        kind="dialog",
-                        title="General" if channel_id == GENERAL_DIALOG_CHANNEL_ID else channel_id,
-                        active_agent_id=str(worker_agent.get("id") or "") or None,
-                        meta={"route_id": route_id, "channel_id": channel_id},
-                    )
-                    _store_dialog_channel_projection(worker_webspace_id, worker_context_channel)
-                    stored = conversation_store.materialize_message(
-                        conversation_id=conversation_id,
-                        thread_id=topic_id or None,
-                        webspace_id=worker_webspace_id,
-                        channel_id=channel_id,
-                        owner=owner,
-                        role=str(local_msg.get("from") or "hub"),
-                        text=str(local_msg.get("text") or ""),
-                        payload=local_msg,
-                        meta=local_meta,
-                        actor_id=str(local_msg.get("active_agent_id") or "") or None,
-                        actor_label=str(local_msg.get("active_agent_label") or "") or None,
-                        actor_icon=str(local_msg.get("active_agent_icon") or local_msg.get("agent_icon") or "") or None,
-                        route_id=route_id,
-                        request_id=str(local_meta.get("request_id") or local_msg.get("request_id") or "") or None,
-                        turn_trace_id=local_turn_trace_id or None,
-                        idempotency_key=str(
-                            local_meta.get("response_idempotency_key")
-                            or local_meta.get("idempotency_key")
-                            or ""
-                        )
-                        or None,
-                        ts=float(local_msg.get("ts") or time.time()),
-                    )
+                    stored = _persist_dialog_message_sync(local_msg, local_meta, local_turn_trace_id)
                 projection = conversation_store.list_projection(
                     conversation_id,
                     thread_id=topic_id or None,
@@ -5904,6 +5908,7 @@ class RouterService:
                 and str(active.owner or "").strip() == owner
                 and str(active.default_skill or "").strip() == default_skill
                 and str(active.default_tool or "").strip() == default_tool
+                and str(active.route_id or "").strip() == str(meta.get("route_id") or channel.get("route_id") or "voice_chat").strip()
                 and (
                     not str(meta.get("active_agent_id") or "").strip()
                     or str(active.active_agent_id or "").strip() == str(meta.get("active_agent_id") or "").strip()
@@ -6567,7 +6572,11 @@ class RouterService:
                     route_context = _voice_message_dialog_context(ws, {"from": "user", "text": text, "_meta": meta})
                     ingress_thread = await asyncio.to_thread(route_thread, ws, route_context["conversation_id"],
                                                               _voice_chat_topic_id_from_sources(meta, payload), meta)
+                    # All projections of this admitted message must use the
+                    # owner-resolved topic, not a stale asynchronous UI binding.
                     meta["thread_id"] = ingress_thread
+                    meta["conversation_topic_id"] = ingress_thread
+                    meta["topic_id"] = ingress_thread
             msg = {
                 "id": ingress_id or _make_id("m"),
                 "from": "user",
@@ -6594,7 +6603,12 @@ class RouterService:
                 await _append_voice_chat_message(ws, msg, target_node_id, stored_thread_id=ingress_thread,
                                                  wait_for_ledger=bool(ingress_id))
             except Exception:
-                pass
+                if ingress_id:
+                    logging.getLogger("adaos.router.dialog").warning(
+                        "Builder ingress was not committed; no model or workflow action dispatched", exc_info=True)
+                    await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
+                                                     error_class="BuilderIngressUncommitted")
+                    return
             _log_voice_phase("append_user_message")
             try:
                 self.bus.publish(
@@ -6625,12 +6639,17 @@ class RouterService:
                     if requested_non_general_channel:
                         await _activate_requested_dialog_channel(ws, requested_non_general_channel, meta)
                         _log_voice_phase("requested_dialog_channel_activated", extra=f"channel={requested_non_general_channel}")
-                    dialog_action = dialog_runtime.resolve_followup_action(
-                        webspace_id=ws,
-                        text=utterance,
-                        route_id=turn_route_id,
-                        meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
-                    )
+                    if requested_non_general_channel == BUILDER_DIALOG_CHANNEL_ID and ingress_id:
+                        from adaos.services.builder.dialogue_ingress import verified_followup
+                        dialog_action = verified_followup(ws, utterance, turn_route_id,
+                            {**meta, "dialog_policy_reason": "verified_builder_channel"})
+                    else:
+                        dialog_action = dialog_runtime.resolve_followup_action(
+                            webspace_id=ws,
+                            text=utterance,
+                            route_id=turn_route_id,
+                            meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
+                        )
                 except Exception:
                     dialog_action = None
                 _log_voice_phase("followup_action_resolved", extra=f"has_action={isinstance(dialog_action, dict)}")

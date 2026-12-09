@@ -25,8 +25,12 @@ def test_ui_outline_has_scoped_static_controls_not_private_state():
 
 
 def test_installed_app_version_is_not_current_workflow_or_component_version(tmp_path, monkeypatch):
+    import json
     from adaos.sdk import applications, navigation
     from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.prototype_history import PrototypeHistoryService
+    from adaos.services.builder.workbench import BuilderWorkbenchService
     digest = "sha256:" + "a"*64
     package_digest = "sha256:" + "b"*64
     application = SimpleNamespace(application_id="app_recipes")
@@ -44,13 +48,27 @@ def test_installed_app_version_is_not_current_workflow_or_component_version(tmp_
         "installation": {"stable_version": "0.1.1", "stable_release_digest": digest},
         "actions": {"open": {"eligible": True}}})
     monkeypatch.setattr(navigation, "runtime_scope", lambda: {"zone": "ru", "subnet_id": "sn_recipes"})
+    alpha = tmp_path / "alpha"
+    alpha.mkdir()
+    new_ui = _webui()
+    new_ui["ui"]["application"]["desktop"]["pageSchema"]["title"] = "New Alpha"
+    (alpha / "scenario.yaml").write_text("version: 0.3.2\n", encoding="utf-8")
+    (alpha / "webui.json").write_text(json.dumps(new_ui), encoding="utf-8")
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(
+        project_root=lambda *_: alpha, current_prototype_revision=lambda *_: "004"))
+    monkeypatch.setattr(PrototypeHistoryService, "read", lambda *_: {"after_webui": _webui()})
+    monkeypatch.setattr(BuilderWorkbenchService, "observed_prototype_preview",
+                        lambda *_: {"status": "not_selected"})
     result, evidence = dialogue_application.observe_application(plans, application, "scenario:recipes",
-        {"last_published_version": "0.2.3"}, webspace_id="desktop")
+        {"last_published_version": "0.2.3", "prototype_revision": "003"}, webspace_id="desktop")
     assert result["selected_version"] == "0.1.1"
     assert result["selected_component_version"] == "0.3.1"
     assert result["selected_ui_evidence"] == "package_declaration"
     assert "expected_scenario_id=recipes" in result["selected_open_url"]
-    assert evidence and all(digest in row["source_ref"] for row in evidence)
+    assert result["alpha_revision"] == "004" and result["workflow_prototype_revision"] == "003"
+    assert result["alpha_source_version"] == "0.3.2" and result["alpha_matches_retained_prototype"] is False
+    assert any(digest in row["source_ref"] for row in evidence)
+    assert any("New Alpha" in row["summary"] and row["source_ref"].startswith("alpha:") for row in evidence)
 
 
 @pytest.mark.parametrize("personal", [True, False])

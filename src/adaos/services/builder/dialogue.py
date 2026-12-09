@@ -23,6 +23,8 @@ over older conversation. An empty shortlist means no projects are visible in thi
 For the edition actually in use, prefer process.application.selected_version, selected_release_digest
 and admission to the old Builder publication history. The selected component version is not
 the Application version. Alpha and retained Prototype revisions are separate from that runtime.
+The current Alpha source digest and version are not an older accepted Prototype; when
+alpha_matches_retained_prototype is false do not identify the working UI with that snapshot.
 If the user asks to review the current edition or critiques its UX, read scoped project evidence.
 A package declaration or retained UI snapshot identifies controls and layout, not a live browser test.
 Use only selected_open_url or preview_url from this exact observation to offer a link.

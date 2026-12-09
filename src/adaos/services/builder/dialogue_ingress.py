@@ -249,16 +249,55 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
                                                   owner=conversation_links.BUILDER_OWNER)
     if previous and previous["conversation_id"] == conversation_id:
         return previous["thread_id"]
+    explicit = None
+    selected = metadata.get("builder_selected_target") if actor.startswith("user:") else None
+    if selected is not None:
+        # The Web projection may hydrate the selected Project before its
+        # previous asynchronous topic read completes. Resolve the visible
+        # selection through the same publisher/ownership gate used by a chat
+        # project switch; never execute on the stale previous topic.
+        try:
+            kind, identity = selected["object_type"], selected["object_id"]
+            if not isinstance(identity, str) or not identity:
+                return intake
+            if kind != "project":
+                if kind not in {"scenario", "skill"}:
+                    return intake
+                component = f"{kind}:{identity}"
+                owner = compositions.project_for_component(component)
+                if not owner or owner.get("primary_ref") != component:
+                    return intake
+                identity = owner["id"]
+            explicit = _confirmed_project_topic("project:" + identity, user)
+        except (TypeError, ValueError, PermissionError, KeyError, FileNotFoundError, compositions.ProjectCompositionError):
+            return intake
     saved = conversation_store.last_confirmed_topic(
         conversation_id=conversation_id, webspace_id=workspace, owner=conversation_links.BUILDER_OWNER,
         actor_id=actor, user_ref=user, focus_ref=focus)
-    if saved and requested in {intake, saved["source_thread_id"], saved["thread_id"]}:
+    if saved and requested in {intake, saved["source_thread_id"], saved["thread_id"]} and (
+        explicit is None or explicit in {saved["source_thread_id"], saved["thread_id"]}
+    ):
         try:
             current = _confirmed_project_topic(saved["project_ref"], user)
         except (ValueError, PermissionError, FileNotFoundError, compositions.ProjectCompositionError):
             return intake
         return current if current == saved["thread_id"] else intake
-    return requested
+    return explicit or requested
+
+
+def verified_followup(workspace, text, route_id, metadata):
+    """The explicitly addressed Builder channel is not the ambient active agent."""
+    source = dialog_source_message_id(workspace)
+    if not source or metadata.get("source_message_id") != source or not metadata.get("thread_id"):
+        return None
+    conversation_id = conversation_links.builder_conversation_id(workspace, metadata.get("conversation_id"))
+    meta = {**metadata, "dialog_channel_id": conversation_links.BUILDER_CHANNEL_ID,
+            "conversation_owner": conversation_links.BUILDER_OWNER,
+            "conversation_id": conversation_id, "route_id": route_id}
+    return {"kind": "skill_tool", "skill": conversation_links.BUILDER_SKILL, "tool": "chat",
+            "channel": {"channel_id": conversation_links.BUILDER_CHANNEL_ID,
+                        "owner": conversation_links.BUILDER_OWNER, "conversation_id": conversation_id},
+            "payload": {"text": text, "webspace_id": workspace, "_meta": meta}}
 
 
 def _turn_locale(meta, user_id):

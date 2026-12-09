@@ -154,7 +154,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
             "application_id", "webspace_id", "observation", "selected", "selected_version",
             "selected_release_digest", "selected_source", "installed_stable_version", "installed_stable_digest",
             "admission", "reason", "integrity", "selected_open_url", "selected_component_version",
-            "selected_ui_evidence", "alpha_revision", "alpha_ui_evidence", "preview_status", "preview_url"))
+            "selected_ui_evidence", "alpha_revision", "workflow_prototype_revision", "alpha_ui_evidence",
+            "alpha_source_version", "alpha_source_digest", "alpha_matches_retained_prototype", "preview_status", "preview_url"))
     browser = (run or {}).get("browser_verification")
     if browser is not None:
         state["browser_verification"] = _fields(browser, ("status", "attribution"))
@@ -203,7 +204,7 @@ class TurnTools:
         if "application" in decision["process"]:
             decision["process"]["application"] = {key: value for key, value in
                 decision["process"]["application"].items() if key in {"application_id", "webspace_id",
-                    "selected_release_digest", "selected_source", "alpha_revision"}}
+                    "selected_release_digest", "selected_source", "alpha_revision", "alpha_source_digest"}}
         self.decision_digest = "sha256:" + hashlib.sha256(
             json.dumps(decision, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 

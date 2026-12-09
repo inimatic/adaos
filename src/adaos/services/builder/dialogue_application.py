@@ -9,6 +9,7 @@ import io
 import json
 import zipfile
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 
 
@@ -129,19 +130,39 @@ def observe_application(plans, app, project_ref, focus, *, webspace_id):
         # is unavailable. Do not substitute a different revision.
         if result["observation"] == "observed":
             result["selected_ui_evidence"] = "unavailable"
-    revision = focus.get("prototype_revision")
-    if revision and kind == "scenario":
-        result["alpha_revision"] = revision
+    if kind == "scenario":
+        if focus.get("prototype_revision"):
+            result["workflow_prototype_revision"] = focus["prototype_revision"]
         try:
-            retained = PrototypeHistoryService(BuilderWorkflowService.from_context()).read(kind, identity, revision)
-            if isinstance(retained.get("after_webui"), dict):
-                evidence.extend(outline(retained["after_webui"], project_ref=project_ref, revision=revision,
-                    source_ref=f"prototype:{identity}:{revision}", edition="Exact retained Alpha/Prototype declaration")[:4])
-                result["alpha_ui_evidence"] = "retained_snapshot"
+            from adaos.services.yaml_documents import load_safe_yaml
+            workflow = BuilderWorkflowService.from_context()
+            root = workflow.project_root(kind, identity)
+            revision = workflow.current_prototype_revision(kind, identity)
+            if revision:
+                result["alpha_revision"] = revision
+            declaration = root / "webui.json"
+            manifest = root / "scenario.yaml"
+            if declaration.stat().st_size <= 2 * 1024 * 1024 and manifest.stat().st_size <= 128 * 1024:
+                raw = declaration.read_bytes()
+                version = str((load_safe_yaml(manifest.read_text(encoding="utf-8-sig")) or {}).get("version") or "")
+                identity_digest = "sha256:" + sha256(raw).hexdigest()
+                result.update(alpha_source_version=version, alpha_source_digest=identity_digest,
+                              alpha_ui_evidence="working_declaration")
+                document = json.loads(raw.decode("utf-8-sig"))
+                evidence.extend(outline(document, project_ref=project_ref, revision=version or revision or identity_digest,
+                    source_ref=f"alpha:{identity}:{identity_digest}", edition="Current working Alpha source declaration")[:4])
+                if revision:
+                    # After Automation the working UI need not equal its older
+                    # Prototype snapshot. Never give that snapshot Alpha authority.
+                    from adaos.services.resources.prototype import prototype_webui_digest
+                    retained = PrototypeHistoryService(workflow).read(kind, identity, revision)
+                    if isinstance(retained.get("after_webui"), dict):
+                        result["alpha_matches_retained_prototype"] = (
+                            prototype_webui_digest(document) == prototype_webui_digest(retained["after_webui"]))
         except (OSError, ValueError, RuntimeError, KeyError):
-            result["alpha_ui_evidence"] = "unavailable"
+            result.setdefault("alpha_ui_evidence", "unavailable")
         try:
-            preview = BuilderWorkbenchService().observed_prototype_preview(webspace_id, identity, revision)
+            preview = BuilderWorkbenchService().observed_prototype_preview(webspace_id, identity, result.get("alpha_revision") or "")
             result["preview_status"] = preview["status"]
             if preview["status"] == "ready":
                 result["preview_url"] = preview["url"]

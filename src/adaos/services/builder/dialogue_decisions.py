@@ -239,6 +239,8 @@ def reviewed_change_input(invocation, decision, action_id):
                          for index, (issue, refs) in enumerate(zip(issues, sources, strict=True), 1)]}
     if review:
         result["input_refs"] = [review["basis"]["ref"]]
+        if command == "plan_prototype_change":
+            result["prototype_acceptance_required"] = True
     elif command == "plan_automation_change":
         from adaos.sdk.developer import compositions
         from adaos.services.builder.release_basis import capture

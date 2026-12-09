@@ -85,6 +85,39 @@ def test_current_turn_binds_persisted_message_and_primary_project(monkeypatch):
     assert current_turn()["status"] == "unavailable"
 
 
+def test_web_deep_link_selected_project_wins_over_its_stale_topic(monkeypatch):
+    ws, cid = "target-" + uuid4().hex, "chat-" + uuid4().hex
+    actor = SubjectRef("user", "alice")
+    old = "prompt-project:scenario:builder"
+    target = "prompt-project:scenario:recipes"
+    def resolve(project, user):
+        assert user == actor.ref()
+        if project != "project:home_recipes":
+            raise ValueError("not a visible project")
+        return target
+    monkeypatch.setattr(dialogue_ingress, "_confirmed_project_topic", resolve)
+    metadata = {"builder_selected_target": {"object_type": "project", "object_id": "home_recipes"}}
+    with verified_caller(actor), verified_invocation(request_id="deep-link", idempotency_key="deep-link",
+        webspace_id=ws, conversation_actor_id=actor.ref()):
+        assert dialogue_ingress.route_thread(ws, cid, old, metadata) == target
+        assert dialogue_ingress.route_thread(ws, cid, old, {"builder_selected_target": {
+            "object_type": "project", "object_id": "foreign"}}) == links.builder_intake_thread(ws, actor.ref())
+        address = {"conversation_id": cid, "webspace_id": ws, "owner": links.BUILDER_OWNER}
+        store.upsert_conversation(**address)
+        store.append_message(**address, thread_id=target, channel_id="builder", role="user", text="Approved ingress",
+                             payload={"id": dialog_source_message_id(ws)})
+        # Replay keeps the admitted address even if the visible selection changed.
+        assert dialogue_ingress.route_thread(ws, cid, old, {"builder_selected_target": {
+            "object_type": "project", "object_id": "foreign"}}) == target
+        action = dialogue_ingress.verified_followup(ws, "Approved ingress", "voice_chat",
+            {"source_message_id": dialog_source_message_id(ws), "thread_id": target, "conversation_id": cid})
+        assert action["skill"] == "builder_skill" and action["tool"] == "chat"
+        assert action["payload"]["_meta"]["thread_id"] == target
+        assert action["payload"]["_meta"]["route_id"] == "voice_chat"
+        assert not dialogue_ingress.verified_followup(ws, "other", "voice_chat",
+            {"source_message_id": "wrong", "thread_id": target})
+
+
 @pytest.mark.parametrize("transport,sender,chat", [("telegram", "101", "101"), ("max", "alice", "202")])
 def test_personal_messenger_resolves_exact_paired_sender_only_for_builder(notification_runtime, monkeypatch, transport, sender, chat):
     from adaos.sdk.builder import conversation
