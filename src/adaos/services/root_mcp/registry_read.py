@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import sqlite3
 import threading
 from typing import Any, Iterator
 
@@ -258,19 +259,29 @@ def current_subnet_node_registry_reader() -> RegistryReaderBinding | None:
         if not local_id:
             return None
         scope = ScopeRef("subnet", local_id)
-        repo = _subnet_node_repo(owner.sql)
     except (AttributeError, RuntimeError, TypeError, ValueError):
         return None
 
     request_subnet = _subnet_id(ingress.scope.get("subnet_id"))
     credential_subnet = _subnet_id(ingress.auth.get("subnet_id"))
     observed_scopes = tuple(value for value in (request_subnet, credential_subnet) if value)
-    scope_matches = bool(observed_scopes) and all(value == local_id for value in observed_scopes)
+    if not observed_scopes or any(value != local_id for value in observed_scopes):
+        from .model import RootMcpToolError
+
+        raise RootMcpToolError("forbidden", "A matching explicit local subnet scope is required.")
+    try:
+        repo = _subnet_node_repo(owner.sql)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        from .model import RootMcpToolError
+
+        raise RootMcpToolError(
+            "subnet_node_registry_unavailable",
+            "Subnet node descriptor owner is unavailable.",
+        ) from exc
 
     def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
         if (
-            not scope_matches
-            or _INGRESS.get() is not ingress
+            _INGRESS.get() is not ingress
             or actor != ingress.actor
             or requested_scope != scope
         ):

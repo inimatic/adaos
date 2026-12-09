@@ -1,6 +1,6 @@
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -9,6 +9,7 @@ from adaos.services.applications.trusted_metadata import MetadataSigner
 from adaos.services.root_mcp import opaque_cursor, service as mcp_service
 from adaos.services.root_mcp import sessions, tokens
 from adaos.services.root_mcp.policy import list_capability_classes
+from adaos.services.root_mcp import registry_read
 from adaos.services.registry.subnet_repo import SubnetRepo
 
 
@@ -123,7 +124,17 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     ]
 
 
-def test_application_read_grant_and_wrong_subnet_do_not_admit_node_registry(registry):
+def test_application_read_grant_and_wrong_subnet_do_not_admit_node_registry(registry, monkeypatch):
+    monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY_SQL", None)
+    monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY", None)
+    schema_checks = []
+    original_schema_check = SubnetRepo._ensure_schema
+
+    def count_schema_check(repository):
+        schema_checks.append(repository.sql)
+        return original_schema_check(repository)
+
+    monkeypatch.setattr(SubnetRepo, "_ensure_schema", count_schema_check)
     wrong_capability = _call(
         "subnet.nodes.list",
         capabilities=["applications.read"],
@@ -150,6 +161,7 @@ def test_application_read_grant_and_wrong_subnet_do_not_admit_node_registry(regi
     )
     assert not unscoped.ok and unscoped.error.code == "forbidden"
     assert not unscoped.result
+    assert schema_checks == []
 
 
 def test_issued_token_grant_and_revocation_are_rechecked_during_registry_read(registry, monkeypatch):
@@ -189,6 +201,43 @@ def test_issued_token_grant_and_revocation_are_rechecked_during_registry_read(re
     assert not denied.result
 
     record["capabilities"] = ["subnet.nodes.read"]
+    record["status"] = "revoked"
+    revoked = mcp_service.invoke_tool("subnet.nodes.list", **kwargs)
+    assert not revoked.ok and revoked.error.code == "forbidden"
+    assert not revoked.result
+
+
+def test_subnet_observer_session_lease_is_scoped_and_rechecked(registry, monkeypatch):
+    session_id = "fixture-subnet-session"
+    record = {
+        "session_id": session_id,
+        "status": "active",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        "capabilities": sessions.DEFAULT_CAPABILITY_PROFILES["SubnetObserver"],
+        "subnet_id": "alpha",
+        "zone": None,
+        "audience": "fixture",
+        "target_ids": [],
+    }
+    monkeypatch.setattr(sessions, "get_mcp_session_lease_record", lambda _session_id: dict(record))
+    auth = {
+        "method": "mcp_session_lease",
+        "actor": f"mcp_session_lease:{session_id}",
+        "verified": True,
+        "mcp_session_id": session_id,
+        "capabilities": ["subnet.nodes.read"],
+        "subnet_id": "alpha",
+    }
+    kwargs = {
+        "actor": auth["actor"],
+        "auth_method": "mcp_session_lease",
+        "auth_context": auth,
+        "scope": {"subnet_id": "alpha"},
+        "arguments": {"limit": 10},
+    }
+    allowed = mcp_service.invoke_tool("subnet.nodes.list", **kwargs)
+    assert allowed.ok and allowed.result["nodes"]
+
     record["status"] = "revoked"
     revoked = mcp_service.invoke_tool("subnet.nodes.list", **kwargs)
     assert not revoked.ok and revoked.error.code == "forbidden"
