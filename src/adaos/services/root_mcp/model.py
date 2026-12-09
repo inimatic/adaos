@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
 from typing import Any, Mapping
@@ -143,6 +144,14 @@ ROOT_MCP_RESPONSE_SCHEMA: dict[str, Any] = {
     "required": ["request_id", "trace_id", "tool_id", "surface", "ok", "status", "dry_run"],
     "additionalProperties": True,
 }
+
+
+def root_mcp_response_schema(result_schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the standard response envelope with a typed result payload."""
+
+    payload = deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
+    payload["properties"]["result"] = deepcopy(dict(result_schema))
+    return payload
 
 
 def schema_object(

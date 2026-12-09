@@ -47,6 +47,7 @@ from .model import (
     RootMcpSurface,
     RootMcpToolError,
     RootMcpToolContract,
+    root_mcp_response_schema,
     schema_object,
 )
 from .output_profile import audit_search_contracts, measure_output, profile_audit_events
@@ -381,6 +382,123 @@ def _placeholder_operational_contracts() -> list[RootMcpToolContract]:
     return []
 
 
+def _mcp_plane_item_schema() -> dict[str, Any]:
+    string_list = {"type": "array", "items": {"type": "string"}}
+    return schema_object(
+        properties={
+            "plane_id": {"type": "string", "minLength": 1},
+            "title": {"type": "string"},
+            "enabled": {"type": "boolean"},
+            "surface": {"type": "string", "enum": ["development", "operations"]},
+            "mode": {"type": "string"},
+            "published_by": {"type": "string"},
+            "preferred_for": string_list,
+            "descriptor_ids": string_list,
+            "tool_prefixes": string_list,
+            "capability_profiles": string_list,
+            "backing_store": {"type": "string"},
+        },
+        required=[
+            "plane_id",
+            "title",
+            "enabled",
+            "surface",
+            "mode",
+            "published_by",
+            "preferred_for",
+            "descriptor_ids",
+            "tool_prefixes",
+            "capability_profiles",
+            "backing_store",
+        ],
+    )
+
+
+def _mcp_tool_contract_schema() -> dict[str, Any]:
+    return schema_object(
+        properties={
+            "id": {"type": "string"},
+            "title": {"type": "string"},
+            "surface": {"type": "string", "enum": [item.value for item in RootMcpSurface]},
+            "summary": {"type": "string"},
+            "input_schema": {"type": "object", "additionalProperties": True},
+            "output_schema": {"type": "object", "additionalProperties": True},
+            "required_capability": {"type": ["string", "null"]},
+            "stability": {"type": "string"},
+            "side_effects": {"type": "string"},
+            "availability": {"type": "string", "enum": [item.value for item in RootMcpAvailability]},
+            "metadata": {"type": "object", "additionalProperties": True},
+        },
+        required=[
+            "id",
+            "title",
+            "surface",
+            "summary",
+            "input_schema",
+            "output_schema",
+            "required_capability",
+            "stability",
+            "side_effects",
+            "availability",
+            "metadata",
+        ],
+    )
+
+
+def _mcp_plane_registry_response_schema() -> dict[str, Any]:
+    return root_mcp_response_schema(
+        schema_object(
+            properties={
+                "available": {"type": "boolean"},
+                "kind": {"const": "mcp_plane_registry"},
+                "planes": {
+                    "type": "array",
+                    "items": _mcp_plane_item_schema(),
+                },
+            },
+            required=["available", "kind", "planes"],
+        )
+    )
+
+
+def _mcp_plane_response_schema() -> dict[str, Any]:
+    return root_mcp_response_schema(
+        schema_object(
+            properties={"plane": _mcp_plane_item_schema()},
+            required=["plane"],
+        )
+    )
+
+
+def _mcp_contract_list_response_schema() -> dict[str, Any]:
+    return root_mcp_response_schema(
+        schema_object(
+            properties={
+                "contracts": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": _mcp_tool_contract_schema(),
+                },
+                "count": {"type": "integer", "minimum": 0, "maximum": 64},
+                "total_count": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 64},
+                "offset": {"type": "integer", "minimum": 0},
+                "has_more": {"type": "boolean"},
+                "next_offset": {"type": ["integer", "null"], "minimum": 0},
+            },
+            required=[
+                "contracts",
+                "count",
+                "total_count",
+                "limit",
+                "offset",
+                "has_more",
+                "next_offset",
+            ],
+        )
+    )
+
+
 def _implemented_tool_contracts() -> list[RootMcpToolContract]:
     return [
         RootMcpToolContract(
@@ -414,7 +532,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
                     "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
                 },
             ),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=_mcp_contract_list_response_schema(),
             required_capability="development.read.contracts",
             metadata={"published_by": "root", "handler": "list_contracts"},
         ),
@@ -424,7 +542,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             surface=RootMcpSurface.DEVELOPMENT,
             summary="Return the published Root MCP plane registry over descriptive and operational planes.",
             input_schema=schema_object(),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=_mcp_plane_registry_response_schema(),
             required_capability="development.read.descriptors",
             metadata={"published_by": "root", "handler": "list_planes"},
         ),
@@ -436,7 +554,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             input_schema=schema_object(
                 properties={"plane_id": {"type": "string"}}, required=["plane_id"]
             ),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=_mcp_plane_response_schema(),
             required_capability="development.read.descriptors",
             metadata={"published_by": "root", "handler": "get_plane"},
         ),

@@ -1,13 +1,17 @@
 """Root MCP contracts for the stable subnet node descriptor registry."""
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import Any, Callable, Mapping
 
 from adaos.ports.resource_registry import RegistryReadConstraint
 from adaos.services.root_mcp_errors import RootMcpToolError
 
-from .model import ROOT_MCP_RESPONSE_SCHEMA, RootMcpSurface, RootMcpToolContract, schema_object
+from .model import (
+    RootMcpSurface,
+    RootMcpToolContract,
+    root_mcp_response_schema,
+    schema_object,
+)
 
 
 _CAPABILITY = "subnet.nodes.read"
@@ -23,9 +27,7 @@ def _cut_schema() -> dict[str, Any]:
 
 
 def _response(result: dict[str, Any], required: list[str]) -> dict[str, Any]:
-    envelope = deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
-    envelope["properties"]["result"] = schema_object(properties=result, required=required)
-    return envelope
+    return root_mcp_response_schema(schema_object(properties=result, required=required))
 
 
 def _descriptor_schema() -> dict[str, Any]:

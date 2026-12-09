@@ -181,6 +181,20 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
     from adaos.services.root_mcp.sessions import DEFAULT_CAPABILITY_PROFILES
 
     all_contracts = list_tool_contracts()
+    contracts_by_id = {contract.id: contract for contract in all_contracts}
+    listed_planes_schema = contracts_by_id[
+        "development.list_planes"
+    ].output_schema["properties"]["result"]
+    assert "tool_prefixes" in listed_planes_schema["properties"]["planes"]["items"]["required"]
+    get_plane_schema = contracts_by_id["development.get_plane"].output_schema
+    assert "plane" in get_plane_schema["properties"]["result"]["required"]
+    contract_list_schema = contracts_by_id[
+        "development.list_contracts"
+    ].output_schema["properties"]["result"]
+    contract_item_schema = contract_list_schema["properties"]["contracts"]["items"]
+    assert {"input_schema", "output_schema", "required_capability"} <= set(
+        contract_item_schema["required"]
+    )
     for contract in all_contracts:
         published_by = str((contract.metadata or {}).get("published_by") or "")
         if published_by.startswith("plane:"):
