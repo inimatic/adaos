@@ -762,6 +762,13 @@ def test_registry_projection_indexes_application_store_inventory(tmp_path: Path)
     assert result["releases_read"] == 1
     assert result["timings_ms"]
     assert all(value >= 0 for value in result["timings_ms"].values())
+    assert {
+        "row_transform_inclusive",
+        "registry_lock_wait",
+        "sqlite_open",
+        "projection_materialization",
+        "projection_seal",
+    }.issubset(result["timings_ms"])
     with closing(service._connect()) as con:
         persisted = con.execute(
             "SELECT payload_json FROM projection_journal WHERE operation_id=?",

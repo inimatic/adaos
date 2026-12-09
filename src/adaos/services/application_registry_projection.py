@@ -1717,6 +1717,7 @@ class ApplicationRegistryProjection:
         channel_read_ms = 0.0
         release_read_ms = 0.0
         releases_read = 0
+        row_transform_started = time.perf_counter()
         for application in applications:
             application_payload = _record_payload(application)
             if application_payload is None:
@@ -1855,9 +1856,22 @@ class ApplicationRegistryProjection:
                     "source_id": source_id,
                 }
             )
+        row_transform_inclusive_ms = round(
+            (time.perf_counter() - row_transform_started) * 1000.0, 3
+        )
+        registry_lock_started = time.perf_counter()
         with mutation_lock(self.lock_path):
-            with self._connect() as con:
+            registry_lock_wait_ms = round(
+                (time.perf_counter() - registry_lock_started) * 1000.0, 3
+            )
+            sqlite_open_started = time.perf_counter()
+            connection = self._connect()
+            sqlite_open_ms = round(
+                (time.perf_counter() - sqlite_open_started) * 1000.0, 3
+            )
+            with connection as con:
                 con.execute("BEGIN IMMEDIATE")
+                projection_materialization_started = time.perf_counter()
                 with self._ignore_missing_fts(con):
                     con.execute(
                         """
@@ -1909,10 +1923,18 @@ class ApplicationRegistryProjection:
                     )
                 for report in validation_rows:
                     self._insert_validation_report(con, report)
+                projection_materialization_ms = round(
+                    (time.perf_counter() - projection_materialization_started) * 1000.0,
+                    3,
+                )
+                projection_seal_started = time.perf_counter()
                 source_watermark = self._source_watermark(
                     con, APPLICATION_STORE_RECORD_SOURCE_KIND
                 )
                 projection_digest = self._projection_digest(con)
+                projection_seal_ms = round(
+                    (time.perf_counter() - projection_seal_started) * 1000.0, 3
+                )
                 completed_at = _now()
                 record = {
                     "schema": "adaos.application.registry_projection_journal.v1",
@@ -1935,6 +1957,11 @@ class ApplicationRegistryProjection:
                         "runtime_selection_list": runtime_selection_list_ms,
                         "channel_reads": round(channel_read_ms, 3),
                         "release_reads": round(release_read_ms, 3),
+                        "row_transform_inclusive": row_transform_inclusive_ms,
+                        "registry_lock_wait": registry_lock_wait_ms,
+                        "sqlite_open": sqlite_open_ms,
+                        "projection_materialization": projection_materialization_ms,
+                        "projection_seal": projection_seal_ms,
                     },
                 }
                 con.execute(
