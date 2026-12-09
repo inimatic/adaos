@@ -29,7 +29,7 @@ def test_prompt_rule_registry_is_versioned_and_selects_by_facets() -> None:
         {key: value for key, value in registry.items() if key != "digest"}
     )
     assert registry["schema"] == "adaos.builder.prompt_rule_registry.v1"
-    assert registry["version"] == "0.7.2"
+    assert registry["version"] == "0.7.3"
     assert registry["digest"].startswith("sha256:")
     assert len({item["id"] for item in registry["items"]}) == len(registry["items"])
     assert [
@@ -87,6 +87,10 @@ def test_scenario_always_gets_composition_boundary() -> None:
         "adaos.skill.sdk_boundary.v1",
         "adaos.scenario.composition_boundary.v1",
     ]
+    rule = next(item for item in select_prompt_rules(target_type="scenario", evidence="repair release tests")
+                if item["id"] == "adaos.scenario.composition_boundary.v1")
+    assert any("derived runtime descriptor" in text and "historical" in text for text in rule["rules"])
+    assert any("Preserve those guards" in text and "release test" in text for text in rule["rules"])
 
 
 def test_structured_facts_select_rules_without_english_text_markers() -> None:
