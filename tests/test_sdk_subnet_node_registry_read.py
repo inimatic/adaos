@@ -240,9 +240,7 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     ]
     reason_schema = error_details["properties"]["reason_code"]
     assert reason_schema["maxLength"] == 100
-    assert {variant.get("type") for variant in reason_schema["anyOf"]} == {
-        "string", "null"
-    }
+    assert reason_schema["type"] == "string"
     assert error_details["properties"]["read_status"]["enum"] == [
         "stale", "partial", "unknown", "unavailable", "invalid", "not_found",
         "denied", "unsupported", "resync_required",

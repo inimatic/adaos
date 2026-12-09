@@ -92,7 +92,7 @@ def registry_read_error_schema() -> dict[str, object]:
             "details": schema_object(
                 properties={
                     "reason_code": {
-                        "type": ["string", "null"],
+                        "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_REGISTRY_REASON_CODE_LENGTH,
                         "pattern": REGISTRY_REASON_CODE_PATTERN,

@@ -39,7 +39,7 @@ class RegistryReadErrorDetails(TypedDict, total=False):
     """Typed, caller-safe diagnostics exposed by registry read failures."""
 
     reason_code: Annotated[
-        str | None,
+        str,
         {
             "minLength": 1,
             "maxLength": MAX_REGISTRY_REASON_CODE_LENGTH,

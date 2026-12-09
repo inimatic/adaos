@@ -109,6 +109,7 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
         details = read_contract.output_schema["properties"]["error"]["properties"][
             "details"
         ]
+        assert details["properties"]["reason_code"]["type"] == "string"
         assert details["properties"]["reason_code"]["maxLength"] == 100
         assert details["properties"]["reason_code"]["pattern"] == (
             r"^[a-z][a-z0-9_]*$"

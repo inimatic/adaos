@@ -359,9 +359,7 @@ def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
     error_details = error_schema["properties"]["details"]
     reason_schema = error_details["properties"]["reason_code"]
     assert reason_schema["maxLength"] == 100
-    assert {variant.get("type") for variant in reason_schema["anyOf"]} == {
-        "string", "null"
-    }
+    assert reason_schema["type"] == "string"
     assert error_details["properties"]["read_status"]["enum"] == [
         "stale", "partial", "unknown", "unavailable", "invalid", "not_found",
         "denied", "unsupported", "resync_required",

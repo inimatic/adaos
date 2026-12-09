@@ -454,6 +454,7 @@ def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> 
     for read_contract in (listed, shown, contracts["applications.changes"]):
         error = read_contract.output_schema["properties"]["error"]
         details = error["properties"]["details"]
+        assert details["properties"]["reason_code"]["type"] == "string"
         assert details["properties"]["reason_code"]["maxLength"] == 100
         assert details["properties"]["reason_code"]["pattern"] == (
             r"^[a-z][a-z0-9_]*$"
