@@ -304,3 +304,16 @@ def test_free_form_tag_input_is_a_typed_string_list_contract():
     form = next(item for item in catalog["components"] if item["id"] == "ui.form")
     assert "tagInput" in form["manifest"]["supported_field_types"]
     assert "open vocabularies" in form["manifest"]["free_form_string_lists"]
+
+
+def test_marked_calendar_range_reuses_the_form_value_and_binding_contract():
+    root = Path(__file__).resolve().parents[1] / "src/adaos/abi"
+    schema = json.loads((root / "webui.v1.schema.json").read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator({**schema, "$ref": "#/$defs/formField"})
+    catalog = json.loads((root / "ui.capability_catalog.v1.json").read_text(encoding="utf-8"))
+    form = next(item for item in catalog["components"] if item["id"] == "ui.form")
+    contract = form["manifest"]["date_range_calendar"]
+    field = {**contract["example"], "defaultValue": contract["value"], "calendarMarkers": contract["markers_example"]}
+    assert not list(validator.iter_errors(field))
+    assert list(validator.iter_errors({**field, "calendarMarkers": [{"date": "2026-12-02", "tone": "arbitrary"}]}))
+    assert list(validator.iter_errors({**field, "calendarMarkers": [{"date": "tomorrow", "tone": "info"}]}))
