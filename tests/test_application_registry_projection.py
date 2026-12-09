@@ -395,6 +395,8 @@ def test_registry_projection_rebuild_reuses_unchanged_sources_without_manifest_p
     assert result["indexed"] == 1
     assert result["reused"] == 1
     assert result["changed"] == 0
+    assert result["manifest_parse_validation_calls"] == 0
+    assert result["timings_ms"]["manifest_parse_validation"] == 0
     assert service.project_for_component("scenario:cached")[0]["id"] == "cached"
 
 
@@ -424,6 +426,8 @@ def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Pat
     assert result["scanned"] == len(project_ids)
     assert result["reused"] == len(project_ids) - 1
     assert result["changed"] == 1
+    assert result["manifest_parse_validation_calls"] == 1
+    assert result["timings_ms"]["manifest_parse_validation"] >= 0
     assert len(parsed) == 1
     assert service.project_for_component("scenario:changed")[0]["id"] == changed_id
 
@@ -452,6 +456,8 @@ def test_registry_projection_revalidates_when_validator_version_changes(
     assert revalidated["status"] == "completed"
     assert revalidated["changed"] == 1
     assert revalidated["reused"] == 0
+    assert revalidated["manifest_parse_validation_calls"] == 1
+    assert revalidated["timings_ms"]["manifest_parse_validation"] >= 0
     assert len(parsed) == 1
     with closing(service._connect()) as con:
         report = con.execute(
@@ -477,6 +483,8 @@ def test_registry_projection_revalidates_when_validator_version_changes(
     )
     assert reused["changed"] == 0
     assert reused["reused"] == 1
+    assert reused["manifest_parse_validation_calls"] == 0
+    assert reused["timings_ms"]["manifest_parse_validation"] == 0
 
 
 def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_path: Path) -> None:
@@ -492,6 +500,8 @@ def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_p
     assert result["status"] == "completed"
     assert result["indexed"] == 1
     assert result["invalid"] == 1
+    assert result["manifest_parse_validation_calls"] == 2
+    assert result["timings_ms"]["manifest_parse_validation"] >= 0
     assert [item["id"] for item in service.list_development_projects()] == ["valid"]
     assert service.validation_counts() == {"invalid": 1, "valid": 1}
 

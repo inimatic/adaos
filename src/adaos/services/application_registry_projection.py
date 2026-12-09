@@ -1245,6 +1245,7 @@ class ApplicationRegistryProjection:
         scanned = 0
         reused = 0
         changed = 0
+        manifest_parse_validation_ms = 0.0
         cached_sources = (
             self._project_rebuild_cache(
                 application_source_kind=application_source_kind,
@@ -1277,6 +1278,12 @@ class ApplicationRegistryProjection:
                         "reused": reused,
                         "changed": changed,
                         "allow_reuse": bool(allow_reuse),
+                        "timings_ms": {
+                            "manifest_parse_validation": round(
+                                manifest_parse_validation_ms, 3
+                            ),
+                        },
+                        "manifest_parse_validation_calls": changed,
                     },
                     action=action,
                     application_source_kind=application_source_kind,
@@ -1356,7 +1363,13 @@ class ApplicationRegistryProjection:
                             )
                         continue
                 changed += 1
-                project = dict(parser(raw, schema_bytes))
+                parser_started = time.perf_counter()
+                try:
+                    project = dict(parser(raw, schema_bytes))
+                finally:
+                    manifest_parse_validation_ms += (
+                        time.perf_counter() - parser_started
+                    ) * 1000.0
                 project_id = str(project.get("id") or manifest_path.parent.name).strip()
                 row_payload = _project_row(
                     project,
@@ -1476,6 +1489,12 @@ class ApplicationRegistryProjection:
                 "reused": reused,
                 "changed": changed,
                 "allow_reuse": bool(allow_reuse),
+                "timings_ms": {
+                    "manifest_parse_validation": round(
+                        manifest_parse_validation_ms, 3
+                    ),
+                },
+                "manifest_parse_validation_calls": changed,
             },
             action=action,
             application_source_kind=application_source_kind,
