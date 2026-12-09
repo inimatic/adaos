@@ -13,8 +13,14 @@ from adaos.ports.resource_registry import (
     REGISTRY_CHANGE_KINDS,
     REGISTRY_READ_MODES,
 )
-from adaos.services.root_mcp.applications_plane import contracts as application_contracts
-from adaos.services.root_mcp.subnet_registry_plane import contracts as subnet_contracts
+from adaos.services.root_mcp.applications_plane import (
+    _handle_list as _handle_application_list,
+    contracts as application_contracts,
+)
+from adaos.services.root_mcp.subnet_registry_plane import (
+    _handle_list as _handle_subnet_node_list,
+    contracts as subnet_contracts,
+)
 from adaos.services.root_mcp.registry_read_schema import REGISTRY_READ_WITNESS_FIELDS
 from adaos.services.root_mcp.registry_read import registry_change_batch_limit, registry_page_limit
 from adaos.services.root_mcp_errors import RootMcpToolError
@@ -135,6 +141,19 @@ def test_root_mcp_registry_page_limit_has_one_strict_default_and_bound():
         with pytest.raises(RootMcpToolError) as error:
             registry_page_limit({"limit": value})
         assert error.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    ("handler", "arguments"),
+    [
+        (_handle_application_list, {"cursor": "", "limit": MAX_REGISTRY_PAGE_ITEMS + 1}),
+        (_handle_subnet_node_list, {"limit": MAX_REGISTRY_PAGE_ITEMS + 1}),
+    ],
+)
+def test_root_mcp_cut_bound_page_handlers_enforce_shared_limit(handler, arguments):
+    with pytest.raises(RootMcpToolError) as error:
+        handler(arguments, dry_run=False)
+    assert error.value.code == "invalid_request"
 
 
 def test_root_mcp_registry_pages_share_maximum_item_count():
