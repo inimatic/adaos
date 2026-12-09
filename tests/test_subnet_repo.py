@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -208,6 +209,27 @@ raise AssertionError("crash point not reached")
         epoch_id=before["epoch_id"], after_sequence=0, limit=10,
     )
     assert [item["sequence"] for item in changes["changes"]] == [1]
+
+
+def test_node_registry_concurrent_writes_keep_one_contiguous_sequence(
+    tmp_path: Path,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda index: repo.upsert_node({
+            "node_id": f"member-{index}", "subnet_id": "alpha",
+            "roles": ["member"], "hostname": f"member-{index}",
+            "last_seen": float(index),
+        }), range(8)))
+
+    snapshot = repo.node_registry_snapshot()
+    assert snapshot["sequence"] == 8
+    result = repo.node_registry_changes(
+        epoch_id=snapshot["epoch_id"], after_sequence=0, limit=10,
+    )
+    assert result["status"] == "ready"
+    assert [item["sequence"] for item in result["changes"]] == list(range(1, 9))
+    assert len({item["node_id"] for item in result["changes"]}) == 8
 
 
 def test_node_registry_keyset_pages_use_one_exact_owner_cut(tmp_path: Path) -> None:
