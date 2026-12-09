@@ -47,6 +47,9 @@ from .sqlite_data_transition import SQLiteDataTransition, verify_sqlite_schema
 
 
 _SAFE_SKILL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# SkillManager writes this diagnostic itself when qualifying a DEV runtime.
+# It remains with the old runtime and is not an application-owned data file.
+_CORE_DEV_EVIDENCE_FILES = frozenset({"logs/tests.dev.log"})
 
 
 def _canonical_digest(value: Any) -> str:
@@ -162,6 +165,7 @@ class LocalDevSkillDataLifecycle:
         self.operation_id: str | None = None
         self.recovery: Path | None = None
         self.transfer_receipt: dict[str, Any] | None = None
+        self.legacy_empty_source = False
 
         if self.native_transition:
             self._validate_contracts()
@@ -176,6 +180,7 @@ class LocalDevSkillDataLifecycle:
                 "target_root": str(self.target_root),
                 "source_manifest": self.source_manifest,
                 "target_manifest": self.target_manifest,
+                **({"legacy_empty_source": True} if self.legacy_empty_source else {}),
             }
             self.contract_digest = _canonical_digest(self.contract_payload)
             token = self.contract_digest.split(":", 1)[1]
@@ -208,7 +213,7 @@ class LocalDevSkillDataLifecycle:
         target_databases = declared_databases(self.target_manifest)
         target_state = declared_state_files(self.target_manifest)
         target_coordination = declared_coordination_files(self.target_manifest)
-        target_evidence = declared_operational_evidence_files(self.target_manifest)
+        target_evidence = declared_operational_evidence_files(self.target_manifest) | _CORE_DEV_EVIDENCE_FILES
         target_reconstructible = declared_reconstructible_directories(
             self.target_manifest
         )
@@ -218,6 +223,17 @@ class LocalDevSkillDataLifecycle:
             return
 
         legacy = _allows_legacy_adoption(self.source_root, self.target_manifest)
+        if not legacy and self.source_manifest.get("data_lifecycle") is None:
+            # An old DEV bucket with no application-owned data needs no
+            # source schema migration. The target may introduce a complete
+            # native data contract even when it owns new databases. Prove
+            # emptiness against an empty inventory, not the target's broader
+            # declarations. A legacy JSON/SQLite file still requires its own
+            # admitted adoption contract.
+            require_native_tools(self.source_manifest)
+            self._verify_empty_legacy_source()
+            self.legacy_empty_source = True
+            legacy = True
         if not legacy:
             require_native_tools(self.source_manifest)
             source_databases = declared_databases(self.source_manifest)
@@ -259,6 +275,9 @@ class LocalDevSkillDataLifecycle:
             operational_evidence_files=target_evidence,
             reconstructible_directories=target_reconstructible,
         )
+
+    def _verify_empty_legacy_source(self) -> None:
+        inventory(self.source_root, {}, operational_evidence_files=_CORE_DEV_EVIDENCE_FILES)
 
     def _paths(self) -> tuple[Path, Path, Path, Path]:
         if self.recovery is None:
@@ -326,7 +345,7 @@ class LocalDevSkillDataLifecycle:
         databases = declared_databases(self.target_manifest)
         state_files = declared_state_files(self.target_manifest)
         coordination = declared_coordination_files(self.target_manifest)
-        evidence = declared_operational_evidence_files(self.target_manifest)
+        evidence = declared_operational_evidence_files(self.target_manifest) | _CORE_DEV_EVIDENCE_FILES
         reconstructible = declared_reconstructible_directories(self.target_manifest)
         blob_enabled = "storage.blob" in set(
             self.target_manifest.get("capabilities") or []
@@ -360,6 +379,7 @@ class LocalDevSkillDataLifecycle:
             "state_files": {},
             "blob": None,
             "skill_memory": None,
+            **({"legacy_empty_source": True} if self.legacy_empty_source else {}),
         }
         for name, migrations in databases.items():
             source = self.source_root / name
@@ -508,7 +528,7 @@ class LocalDevSkillDataLifecycle:
             coordination_files=declared_coordination_files(self.target_manifest),
             operational_evidence_files=declared_operational_evidence_files(
                 self.target_manifest
-            ),
+            ) | _CORE_DEV_EVIDENCE_FILES,
             reconstructible_directories=declared_reconstructible_directories(
                 self.target_manifest
             ),
@@ -604,6 +624,10 @@ class LocalDevSkillDataLifecycle:
         self.recovery.mkdir(parents=True, exist_ok=True)
         intent_path, transfer_path, prepared_path, _completed_path = self._paths()
         with mutation_lock(self.recovery / ".mutation.lock", timeout_s=300.0):
+            if self.legacy_empty_source:
+                # Recheck under the transition's admission instead of
+                # retaining an assumption from the initial inspection.
+                self._verify_empty_legacy_source()
             intent = {
                 "contract_digest": self.contract_digest,
                 "contract": self.contract_payload,
@@ -645,6 +669,8 @@ class LocalDevSkillDataLifecycle:
                 raise RuntimeChannelConflict(
                     "Prepared DEV runtime version differs from the fenced data target"
                 )
+            if self.legacy_empty_source:
+                self._verify_empty_legacy_source()
             self._verify_transfer(self.transfer_receipt)
             atomic_write_json(
                 prepared_path,
