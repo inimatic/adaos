@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import copy
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,13 @@ class DesktopScenariosSnapshot:
     # Missing exact records are dependencies too: creating an admission receipt
     # or restoring a Candidate must invalidate a previously hidden launcher.
     dependencies: tuple[tuple[str, int, int, int], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ResidentMaterializationIdentity:
+    cache_key: str
+    identity: dict[str, Any]
+    created_at: float | None
 
 
 def _materialized_record_matches(
@@ -436,6 +444,33 @@ class WebspaceCacheState:
                 max_entries=max_entries,
                 max_bytes=max_bytes,
             )
+
+    def resident_payload_identities(self, webspace_id: str, *, limit: int = 16) -> tuple[ResidentMaterializationIdentity, ...]:
+        """Inspect the bounded memory cache without loading disk or touching LRU."""
+        if limit <= 0:
+            return ()
+        result = []
+        with self._materialized_lock:
+            for key, value in reversed(self._materialized_webspaces.items()):
+                identity = value.get("identity")
+                if (value.get("cache_mode") != "payload_only" or not isinstance(identity, Mapping)
+                        or identity.get("webspace_id") != webspace_id
+                        or not isinstance(value.get("materialized_payload"), Mapping)
+                        or not value.get("materialized_payload")):
+                    continue
+                result.append(ResidentMaterializationIdentity(
+                    key, copy.deepcopy(dict(identity)), value.get("created_at"),
+                ))
+                if len(result) >= min(int(limit), 64):
+                    break
+        return tuple(result)
+
+    def resident_payload_matches(self, key: str, identity: Mapping[str, Any]) -> bool:
+        with self._materialized_lock:
+            value = self._materialized_webspaces.get(key)
+            return bool(value is not None and _materialized_record_matches(
+                value, identity=identity, cache_mode="payload_only",
+            ) and isinstance(value.get("materialized_payload"), Mapping) and value["materialized_payload"])
 
     def discard_materialized_webspace(self, key: str) -> None:
         with self._materialized_lock:

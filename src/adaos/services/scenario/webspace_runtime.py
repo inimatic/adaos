@@ -3975,12 +3975,59 @@ def _scenario_source_fingerprint_for_materialization(scenario_id: str, *, source
     return f"{loader_space}:current"
 
 
+@dataclass(frozen=True, slots=True)
+class ScenarioSwitchIdentityBasis:
+    """One addressed shared input cut for a bounded set of switch observations."""
+
+    webspace_id: str
+    source_mode: str
+    registry_generation: int
+    skill_fingerprint: str
+    desktop_scenarios: tuple[tuple[str, ...], ...]
+    desktop_overlay: dict[str, Any]
+
+
+def _scenario_identity_desktop_overlay(webspace_id: str) -> dict[str, Any]:
+    overlay = describe_webspace_overlay_state(webspace_id)
+    # currentScenario/Home are Workspace selection facts, not desktop
+    # declarative content. A first selector commit must not invalidate an
+    # otherwise identical resident payload.
+    return {key: value for key, value in overlay.items() if key != "has_overlay"}
+
+
+def prepare_scenario_switch_identity_basis(
+    webspace_id: str, source_mode: str,
+) -> ScenarioSwitchIdentityBasis | None:
+    if _scenario_loader_space(source_mode) == "dev":
+        return None
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    ctx = get_ctx()
+    navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
+    generation = navigation.current_generation()
+    if generation is None:
+        return None
+    skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode)
+    rows = WebspaceScenarioRuntime(ctx)._list_desktop_scenarios(
+        space=source_mode, webspace_id=webspace_id, require_addressed=True,
+    )
+    overlay = _scenario_identity_desktop_overlay(webspace_id)
+    if not navigation.catalog_cut_current(generation):
+        return None
+    return ScenarioSwitchIdentityBasis(
+        webspace_id, source_mode, generation, skill_fingerprint, tuple(rows), overlay,
+    )
+
+
 def _scenario_switch_materialization_identity(
     *,
     webspace_id: str,
     scenario_id: str,
     source_mode: str,
     timing_sink: dict[str, float] | None = None,
+    require_addressed: bool = False,
+    basis: ScenarioSwitchIdentityBasis | None = None,
+    authority_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     started = time.perf_counter()
     phases_ms = timing_sink if timing_sink is not None else {}
@@ -3989,8 +4036,10 @@ def _scenario_switch_materialization_identity(
     runtime_authority_source = "not_applicable"
     if not target_webspace or not target_scenario:
         return None
+    if basis is not None and (basis.webspace_id != target_webspace or basis.source_mode != source_mode):
+        raise ValueError("scenario identity basis scope mismatch")
     phase_started = time.perf_counter()
-    skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode)
+    skill_fingerprint = basis.skill_fingerprint if basis is not None else _skill_sources_fingerprint_for_materialization(source_mode)
     phases_ms["skill_sources"] = _elapsed_ms(phase_started)
     from adaos.services.applications.runtime_selection import (
         addressed_runtime_authority_fingerprint,
@@ -4022,15 +4071,21 @@ def _scenario_switch_materialization_identity(
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
         state_dir = Path(ctx.paths.state_dir())
-        addressed = ApplicationRegistryProjection(state_dir).navigation.current_generation() is not None
+        navigation = ApplicationRegistryProjection(state_dir).navigation
+        current_generation = navigation.current_generation()
+        addressed = current_generation is not None
+        if basis is not None and current_generation != basis.registry_generation:
+            return None
+        if require_addressed and not addressed:
+            return None
         phase_started = time.perf_counter()
-        desktop_scenarios = WebspaceScenarioRuntime(ctx)._list_desktop_scenarios(
-            space=source_mode,
-            webspace_id=target_webspace,
+        desktop_scenarios = list(basis.desktop_scenarios) if basis is not None else WebspaceScenarioRuntime(ctx)._list_desktop_scenarios(
+            space=source_mode, webspace_id=target_webspace,
+            **({"require_addressed": True} if require_addressed else {}),
         )
         phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
-        desktop_overlay = describe_webspace_overlay_state(target_webspace)
+        desktop_overlay = basis.desktop_overlay if basis is not None else _scenario_identity_desktop_overlay(target_webspace)
         phases_ms["desktop_overlay"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
         application = selected_application(
@@ -4063,6 +4118,8 @@ def _scenario_switch_materialization_identity(
                 ) if addressed else None
                 if indexed_trial is not None:
                     selected, trial_authority = indexed_trial
+                elif require_addressed:
+                    return None
                 else:
                     selected = selected_trial(ctx, target_webspace, "scenario", target_scenario)
             phases_ms["selected_trial"] = _elapsed_ms(phase_started)
@@ -4073,6 +4130,8 @@ def _scenario_switch_materialization_identity(
             state_dir, application, selected, trial_authority=trial_authority,
         ) if addressed else None
         if runtime_authority is None:
+            if require_addressed:
+                return None
             runtime_authority_source = "compatibility_global_scan"
             runtime_authority = runtime_authority_fingerprint(state_dir)
         elif application is None and selected is None:
@@ -4128,6 +4187,14 @@ def _scenario_switch_materialization_identity(
         application_id=application_id,
         application_release_digest=application_release_digest,
     )
+    if authority_sink is not None:
+        effective_authority = trial_authority or application
+        authority_sink.update(
+            application_id=application_id,
+            release_digest=application_release_digest,
+            runtime_root_ref=getattr(effective_authority, "runtime_root_ref", None),
+            runtime_authority_source=runtime_authority_source,
+        )
     phases_ms["canonical_identity"] = _elapsed_ms(phase_started)
     total_ms = _elapsed_ms(started)
     if total_ms >= 250.0:
@@ -5665,7 +5732,7 @@ class WebspaceScenarioRuntime:
     # --- scenario helpers -------------------------------------------------
 
     def _desktop_catalog_source_stamp(
-        self, root: Path, state: Path, *, space: str,
+        self, root: Path, state: Path, *, space: str, require_addressed: bool = False,
     ) -> tuple[tuple[str, int, int], ...]:
         """Discovery inputs from which a new current launcher can appear.
 
@@ -5702,6 +5769,9 @@ class WebspaceScenarioRuntime:
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
         catalog_cut = ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space)
+        if require_addressed and catalog_cut is None:
+            from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+            raise NavigationProjectionUnavailable("desktop_catalog_unprepared")
         for parent in manifest_roots:
             registry_path = workspace_registry_path(parent.parent)
             add(str(registry_path), registry_path.stat)
@@ -5752,6 +5822,7 @@ class WebspaceScenarioRuntime:
         space: str,
         *,
         webspace_id: str | None = None,
+        require_addressed: bool = False,
     ) -> List[Tuple[str, ...]]:
         """
         Publish only the primary scenario of a declared Application.
@@ -5780,7 +5851,9 @@ class WebspaceScenarioRuntime:
             cache_key = f"{space}:{root}:{state_dir}:{target_webspace or '*'}"
             catalog_generation = _RUNTIME.cache.desktop_scenarios_generation()
             cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
-            stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space)
+            stamp = self._desktop_catalog_source_stamp(
+                root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
+            )
             current_cut = next((row[0] for row in stamp if row[0].startswith("apreg:desktop:")), None)
             if (
                 cached is not None
@@ -5824,6 +5897,8 @@ class WebspaceScenarioRuntime:
                 application_store = ApplicationStore(state_dir)
                 indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory()
                 if indexed_inventory is None:
+                    if require_addressed:
+                        raise NavigationProjectionUnavailable("desktop_inventory_unprepared")
                     installations = application_store.list_installations()
                     runtime_selections = application_store.list_runtime_selections()
                 else:
@@ -5840,6 +5915,8 @@ class WebspaceScenarioRuntime:
             except NavigationProjectionUnavailable:
                 raise
             except Exception:
+                if require_addressed:
+                    raise NavigationProjectionUnavailable("desktop_inventory_unavailable")
                 installations = ()
                 runtime_selections = ()
                 application_store = None
@@ -6062,7 +6139,9 @@ class WebspaceScenarioRuntime:
                     entries.append((scenario_id, title, icon, "", str(project["id"])))
             # A concurrent installation or Trial change invalidates the read as
             # a reusable snapshot even if this request completed successfully.
-            final_stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space) if (
+            final_stamp = self._desktop_catalog_source_stamp(
+                root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
+            ) if (
                 cacheable or current_cut is not None) else ()
             if current_cut is not None and current_cut not in {row[0] for row in final_stamp}:
                 raise NavigationProjectionUnavailable("desktop_catalog_changed_during_read")
@@ -6081,6 +6160,8 @@ class WebspaceScenarioRuntime:
             # A dirty current catalog is not an authoritative empty desktop.
             raise
         except Exception:
+            if require_addressed:
+                raise NavigationProjectionUnavailable("desktop_catalog_unavailable")
             _log.debug("failed to list desktop scenarios", exc_info=True)
         return entries
 

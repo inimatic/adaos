@@ -279,3 +279,51 @@ def test_exact_materialization_carries_application_not_legacy_project_identity(t
     assert identity["application_id"] == app.application_id
     assert identity["application_release_digest"] == value.release_digest
     assert any("runtime_authority_source=addressed_owner_witnesses" in item for item in slow_logs)
+
+
+def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_identity(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from adaos.services.scenario.application_switch_observation import observe_application_switches
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+    from adaos.services.skill import service_supervisor
+    from adaos.services.workspaces import index
+    from adaos.services.yjs import projection_convergence as convergence
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(index, "get_workspace", lambda _: SimpleNamespace(is_dev=False, effective_source_mode="workspace"))
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
+    overlay = {"has_overlay": False, "desktop": {}}
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda _: dict(overlay))
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda _: ((), False))
+    # A current observation may not reopen the old global collection paths.
+    monkeypatch.setattr(ApplicationStore, "list_installations", lambda *_: pytest.fail("global installation scan"))
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
+    monkeypatch.setattr(runtime_selection, "runtime_authority_fingerprint", lambda *_: pytest.fail("global authority scan"))
+
+    identity = webspace_runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="editor", source_mode="workspace",
+    )
+    assert identity["application_id"] == app.application_id
+    key = webspace_runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
+    cache.put_materialized_webspace(
+        key, {"identity": identity, "cache_mode": "payload_only", "materialized_payload": {"scenario_id": "editor"},
+              "_cache_size_bytes": 100}, max_entries=4, max_bytes=1024,
+    )
+    # A current-selector-only overlay creation no longer changes a page key.
+    overlay["has_overlay"] = True
+    result = observe_application_switches("desktop")
+    assert result["state"] == "ready"
+    assert len(result["entries"]) == 1
+    assert result["entries"][0]["application_id"] == app.application_id
+    assert result["entries"][0]["release_digest"] == value.release_digest
+    assert result["entries"][0]["view_state"] == "warm_view"
+    assert result["entries"][0]["execution_state"] == "unknown"
+    # An actual declarative overlay change invalidates the old cache identity.
+    overlay["desktop"] = {"pinnedApplications": ["changed"]}
+    assert observe_application_switches("desktop")["entries"] == []

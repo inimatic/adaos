@@ -364,6 +364,25 @@ def current_navigation_fence(webspace: str) -> str | None:
         return str(published.get("navigation_id") or "").strip() or None
 
 
+def recent_confirmed_navigation_targets(webspace: str, *, limit: int = 8) -> tuple[str, ...]:
+    """Bounded completed navigation history. Never an execution/readiness fact."""
+    if limit <= 0:
+        return ()
+    result = []
+    with _lock:
+        for (space, _), record in reversed(_navigation_requests.items()):
+            if (space != webspace or record.target is None
+                    or isinstance(record.settlement, _NavigationFailure)
+                    or not (record.projected or isinstance(record.settlement, str))):
+                continue
+            scenario = record.target.scenario_id
+            if scenario not in result:
+                result.append(scenario)
+            if len(result) >= min(int(limit), 32):
+                break
+    return tuple(result)
+
+
 def current_navigation_projection(webspace: str) -> dict[str, Any]:
     """Snapshot one stable navigation identity and its projected scenario."""
     with _lock:

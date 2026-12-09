@@ -256,6 +256,54 @@ def test_service_supervisor_discovers_active_runtime_slot_instead_of_workspace_s
     assert status["process_spec_matches"] is False
 
 
+def test_application_service_residency_requires_the_actual_spawn_identity(monkeypatch):
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.skill import service_supervisor as module
+
+    ctx = get_ctx()
+    root = Path(ctx.paths.skills_dir()) / "slot_service"
+    _write_service_skill(root, port=1112)
+    supervisor = module.ServiceSkillSupervisor()
+    supervisor.ensure_discovered(force=True)
+    spec = supervisor._specs["slot_service"]
+    process = SimpleNamespace(pid=1234, returncode=None, poll=lambda: None)
+    supervisor._procs["slot_service"] = process
+    supervisor._proc_specs["slot_service"] = supervisor._spec_key(spec)
+    supervisor._process_states["slot_service"] = {
+        "process_identity": id(process), "running": True, "observed_at": time.time(), "source": "fixture",
+    }
+    projected = {
+        "ADAOS_APPLICATION_ID": "fixture-app", "ADAOS_APPLICATION_RUNTIME_ROOT": "workspace",
+        "ADAOS_APPLICATION_RELEASE_DIGEST": "sha256:current",
+    }
+    supervisor._application_services["slot_service"] = projected
+    supervisor._proc_application_identities["slot_service"] = ("fixture-app", "workspace", "sha256:old")
+    monkeypatch.setattr(module, "_SUPERVISOR", supervisor)
+    monkeypatch.setattr(module, "_APPLICATION_SUPERVISORS", {})
+    monkeypatch.setattr(module, "get_service_supervisor", lambda: pytest.fail("passive read allocated a supervisor"))
+    state = Path(ctx.paths.state_dir())
+    observations, truncated = module.observe_application_service_execution(state)
+    assert truncated is False
+    assert len(observations) == 1 and observations[0].state == "unknown"
+    assert supervisor.status("slot_service")["process_application_matches"] is False
+
+    class ExactRestartRequired(Exception):
+        pass
+
+    async def stop(*args, **kwargs):
+        raise ExactRestartRequired
+
+    monkeypatch.setattr(supervisor, "_stop_owned", stop)
+    with pytest.raises(ExactRestartRequired):
+        asyncio.run(supervisor._ensure_started_owned("slot_service", spec, force=False))
+    supervisor._proc_application_identities["slot_service"] = ("fixture-app", "workspace", "sha256:current")
+    # No dependency selection, endpoint probe or restart for an exact match.
+    asyncio.run(supervisor._ensure_started_owned("slot_service", spec, force=False))
+    assert module.observe_application_service_execution(state)[0][0].state == "running"
+    supervisor._process_states["slot_service"]["observed_at"] -= 60
+    assert module.observe_application_service_execution(state)[0][0].state == "unknown"
+
+
 def test_service_supervisor_skips_deactivated_runtime_service():
     from adaos.services.agent_context import get_ctx
     from adaos.services.skill.service_supervisor import ServiceSkillSupervisor

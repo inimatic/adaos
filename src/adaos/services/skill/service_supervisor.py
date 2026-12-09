@@ -39,6 +39,17 @@ from adaos.services.yaml_documents import load_safe_yaml
 
 _log = logging.getLogger("adaos.skill.service")
 
+
+def _application_service_identity(projection: Any) -> tuple[str, str, str] | None:
+    if not isinstance(projection, Mapping):
+        return None
+    identity = (
+        str(projection.get("ADAOS_APPLICATION_ID") or ""),
+        str(projection.get("ADAOS_APPLICATION_RUNTIME_ROOT") or ""),
+        str(projection.get("ADAOS_APPLICATION_RELEASE_DIGEST") or ""),
+    )
+    return identity if all(identity) else None
+
 _DEPENDENCY_STATUS_SCRIPT = r"""
 import importlib.metadata
 import json
@@ -892,6 +903,7 @@ class ServiceSkillSupervisor:
         self._ctx = get_ctx()
         self._procs: dict[str, subprocess.Popen] = {}
         self._proc_specs: dict[str, tuple[Any, ...]] = {}
+        self._proc_application_identities: dict[str, tuple[str, str, str] | None] = {}
         self._process_states: dict[str, dict[str, Any]] = {}
         self._health_states: dict[str, dict[str, Any]] = {}
         self._specs: dict[str, ServiceSpec] = {}
@@ -913,6 +925,7 @@ class ServiceSkillSupervisor:
         self._doctor_cooldown_until: dict[str, float] = {}
         self._doctor_requests_cache: dict[str, list[dict[str, Any]]] = {}
         self._external_ready_specs: dict[str, tuple[Any, ...]] = {}
+        self._external_application_identities: dict[str, tuple[str, str, str] | None] = {}
         self._external_ready_at: dict[str, float] = {}
         self._ensure_failure_counts: dict[str, int] = {}
         # Service convergence can be entered both from the API event loop and
@@ -1274,6 +1287,13 @@ class ServiceSkillSupervisor:
             running and self._proc_specs.get(name) == spec_key
         )
         external_ready = self._external_ready_specs.get(name) == spec_key and not running
+        expected_application = _application_service_identity(self._application_services.get(name))
+        process_application_matches = bool(
+            expected_application is not None and self._proc_application_identities.get(name) == expected_application
+        )
+        listener_application_matches = bool(
+            expected_application is not None and self._external_application_identities.get(name) == expected_application
+        )
         resource_activity = dict(
             self._resource_activity.get(name)
             or {
@@ -1297,6 +1317,8 @@ class ServiceSkillSupervisor:
             "process_observation_age_s": round(process_age_s, 3) if process_age_s is not None else None,
             "process_observation_source": process_state.get("source") if state_matches else "spawn_pending_poll",
             "process_spec_matches": process_spec_matches,
+            "process_application_matches": process_application_matches,
+            "listener_application_matches": listener_application_matches,
             "base_url": spec.base_url,
             "host": spec.host,
             "port": spec.port,
@@ -1382,6 +1404,7 @@ class ServiceSkillSupervisor:
             external_ready = bool(spec and self._external_ready_specs.get(name) == self._spec_key(spec))
             if not external_ready or spec is None:
                 self._external_ready_specs.pop(name, None)
+                self._external_application_identities.pop(name, None)
                 self._external_ready_at.pop(name, None)
                 return
             listener = await asyncio.to_thread(_service_listener_snapshot, spec)
@@ -1414,6 +1437,7 @@ class ServiceSkillSupervisor:
                 )
                 return
             self._external_ready_specs.pop(name, None)
+            self._external_application_identities.pop(name, None)
             self._external_ready_at.pop(name, None)
             emit(
                 self._ctx.bus,
@@ -1424,6 +1448,8 @@ class ServiceSkillSupervisor:
             return
 
         self._external_ready_specs.pop(name, None)
+
+        self._external_application_identities.pop(name, None)
         self._external_ready_at.pop(name, None)
 
         code = await asyncio.to_thread(proc.poll)
@@ -1468,6 +1494,7 @@ class ServiceSkillSupervisor:
 
         self._procs.pop(name, None)
         self._proc_specs.pop(name, None)
+        self._proc_application_identities.pop(name, None)
         self._process_states[name] = {
             "process_identity": id(proc),
             "pid": int(proc.pid),
@@ -1712,8 +1739,10 @@ class ServiceSkillSupervisor:
         proc = self._procs.get(name)
         spec_key = self._spec_key(spec)
         proc_code = await asyncio.to_thread(proc.poll) if proc else None
+        expected_application = _application_service_identity(self._application_services.get(name))
         if proc and proc_code is None:
-            if self._proc_specs.get(name) == spec_key:
+            if (self._proc_specs.get(name) == spec_key
+                    and self._proc_application_identities.get(name) == expected_application):
                 self._ensure_failure_counts.pop(name, None)
                 return
             await self._stop_owned(name, timeout_s=3.0)
@@ -1723,12 +1752,14 @@ class ServiceSkillSupervisor:
         if not force and now < cooloff_until:
             return
 
-        external_already_marked = self._external_ready_specs.get(name) == spec_key
+        external_already_marked = (self._external_ready_specs.get(name) == spec_key
+                                   and self._external_application_identities.get(name) == expected_application)
         endpoint_healthy = await asyncio.to_thread(_service_health_ok, spec)
         if endpoint_healthy:
             listener = await asyncio.to_thread(_service_listener_snapshot, spec)
             if self._listener_matches_application(name, listener):
                 self._external_ready_specs[name] = spec_key
+                self._external_application_identities[name] = _application_service_identity(listener.get("owner_application"))
                 if not external_already_marked:
                     self._external_ready_at[name] = time.time()
                 else:
@@ -1820,6 +1851,7 @@ class ServiceSkillSupervisor:
                 )
                 return
         self._external_ready_specs.pop(name, None)
+        self._external_application_identities.pop(name, None)
         self._external_ready_at.pop(name, None)
 
         python = await asyncio.to_thread(self._select_python, spec)
@@ -1842,6 +1874,7 @@ class ServiceSkillSupervisor:
         )
         self._procs[name] = proc
         self._proc_specs[name] = spec_key
+        self._proc_application_identities[name] = _application_service_identity(env)
         self._process_states[name] = {
             "process_identity": id(proc),
             "pid": int(proc.pid),
@@ -1867,7 +1900,9 @@ class ServiceSkillSupervisor:
             if self._listener_matches_application(name, listener):
                 self._procs.pop(name, None)
                 self._proc_specs.pop(name, None)
+                self._proc_application_identities.pop(name, None)
                 self._external_ready_specs[name] = spec_key
+                self._external_application_identities[name] = _application_service_identity(listener.get("owner_application"))
                 self._external_ready_at.setdefault(name, time.time())
                 self._health_states[name] = {
                     "ok": True,
@@ -1940,7 +1975,9 @@ class ServiceSkillSupervisor:
                 _log.warning("failed to stop service during supervisor shutdown skill=%s", name, exc_info=True)
                 proc = self._procs.pop(name, None)
                 self._proc_specs.pop(name, None)
+                self._proc_application_identities.pop(name, None)
                 self._external_ready_specs.pop(name, None)
+                self._external_application_identities.pop(name, None)
                 self._external_ready_at.pop(name, None)
                 proc_code = await asyncio.to_thread(proc.poll) if proc else None
                 if proc and proc_code is None:
@@ -2600,6 +2637,8 @@ print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
                     continue
                 emit(self._ctx.bus, "skill.service.crashed", {"skill": name, "code": code}, source="skill.service")
                 self._procs.pop(name, None)
+                self._proc_specs.pop(name, None)
+                self._proc_application_identities.pop(name, None)
                 spec = self._specs.get(name)
                 if not spec:
                     continue
@@ -2887,6 +2926,75 @@ def service_supervisor_runtime_summary() -> dict[str, Any]:
 _SUPERVISOR: ServiceSkillSupervisor | None = None
 _APPLICATION_SUPERVISORS: dict[tuple[str, str, str, str], ServiceSkillSupervisor] = {}
 _APPLICATION_SUPERVISORS_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationServiceExecutionObservation:
+    application_id: str
+    release_digest: str
+    runtime_root_ref: str
+    skill: str
+    state: str
+
+
+def observe_application_service_execution(
+    state_dir: Path, *, limit: int = 128,
+) -> tuple[tuple[ApplicationServiceExecutionObservation, ...], bool]:
+    """Read existing exact owner supervisors; never discover, start or probe a service."""
+    state = str(Path(state_dir).resolve())
+    limit = max(0, min(int(limit), 256))
+    with _APPLICATION_SUPERVISORS_LOCK:
+        supervisors = [(key[1:], supervisor) for key, supervisor in _APPLICATION_SUPERVISORS.items()
+                       if key[0] == state]
+    default = _SUPERVISOR
+    if default is not None:
+        try:
+            owner_state = str(Path(getattr(default._ctx, "authority_state_dir", None) or default._ctx.paths.state_dir()).resolve())
+        except (AttributeError, OSError, TypeError):
+            owner_state = ""
+        if owner_state == state:
+            supervisors.insert(0, (None, default))
+
+    observations = []
+    considered = 0
+    for expected, supervisor in supervisors:
+        if getattr(supervisor, "_shutdown_requested", False):
+            continue
+        try:
+            projections = tuple(getattr(supervisor, "_application_services", {}).items())
+        except RuntimeError:
+            return tuple(observations), True
+        for skill, projection in projections:
+            if considered >= limit:
+                return tuple(observations), True
+            considered += 1
+            identity = _application_service_identity(projection)
+            if identity is None or (expected is None and identity[1] != "workspace") or (
+                    expected is not None and identity != expected):
+                continue
+            try:
+                status = supervisor.status(skill, check_health=True)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                continue
+            if not isinstance(status, Mapping) or getattr(supervisor, "_application_services", {}).get(skill) is not projection:
+                continue
+            age = status.get("process_observation_age_s")
+            fresh_process = (isinstance(age, (float, int)) and not isinstance(age, bool) and 0 <= age <= 30.0)
+            if (status.get("running") is True and status.get("process_spec_matches") is True
+                    and status.get("process_application_matches") is True and fresh_process):
+                execution = "running"
+            elif (status.get("external_ready") is True and status.get("health_ok") is True
+                  and status.get("health_observation_stale") is False
+                  and status.get("listener_application_matches") is True):
+                execution = "listener_ready"
+            elif status.get("running") is False and status.get("external_ready") is False:
+                execution = "not_running"
+            else:
+                execution = "unknown"
+            observations.append(ApplicationServiceExecutionObservation(
+                identity[0], identity[2], identity[1], str(skill), execution,
+            ))
+    return tuple(observations), False
 
 
 def selected_application_service_supervisor(name: str, default: ServiceSkillSupervisor) -> ServiceSkillSupervisor:

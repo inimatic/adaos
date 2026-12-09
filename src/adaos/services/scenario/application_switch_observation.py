@@ -1,0 +1,201 @@
+"""Bounded local observations for the Application switcher.
+
+This is a consumer of the existing release/selection, materialization and
+service owners. It does not grant navigation, warm a runtime, load a disk
+cache, or treat history as evidence of execution.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Mapping
+import time
+
+
+SCHEMA = "adaos.webspace.application_switches.v1"
+MAX_ENTRIES = 16
+
+
+def unavailable_application_switches(webspace_id: str, reason: str, *, state: str = "unavailable") -> dict[str, Any]:
+    return {
+        "schema": SCHEMA, "webspace_id": webspace_id, "state": state, "reason": reason,
+        "observed_at": time.time(), "entries": [],
+    }
+
+
+def _guest_shared(identity: Any, webspace_id: str) -> bool:
+    return bool(
+        isinstance(identity, Mapping)
+        and identity.get("schema") == "adaos.materialization.identity.v1"
+        and identity.get("webspace_id") == webspace_id
+        and identity.get("user_id") == "guest" and not identity.get("roles")
+        and not identity.get("data_binding")
+        and identity.get("application_id") and identity.get("application_release_digest")
+    )
+
+
+def _projection_marker(snapshot: Mapping[str, Any]) -> tuple[Any, ...]:
+    return tuple(snapshot.get(key) for key in ("generation", "scenario_id", "navigation_id", "complete", "payload_hash"))
+
+
+def _status_marker(status: Mapping[str, Any]) -> tuple[Any, ...]:
+    return tuple(status.get(key) for key in ("request_id", "scenario_id", "status", "pending"))
+
+
+def observe_application_switches(webspace_id: str) -> dict[str, Any]:
+    """Observe only currently admitted primary launchers in a verified desktop.
+
+    The ingress is responsible for the caller's Webspace/subject visibility.
+    This first profile covers guest-shared materializations in owner desktops;
+    private/DEV/user-bound materializations are not promoted into candidates.
+    """
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.workspaces import index as workspaces
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+    from adaos.services.skill.service_supervisor import observe_application_service_execution
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = str(webspace_id or "").strip()
+    row = workspaces.get_workspace(webspace_id)
+    if row is None or row.is_dev:
+        return unavailable_application_switches(webspace_id, "workspace_profile_unavailable")
+    ctx = runtime.get_ctx()
+    state_dir = Path(ctx.paths.state_dir())
+    registry = ApplicationRegistryProjection(state_dir).navigation
+    try:
+        basis = runtime.prepare_scenario_switch_identity_basis(webspace_id, row.effective_source_mode)
+    except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
+        basis = None
+    if basis is None:
+        return unavailable_application_switches(webspace_id, "addressed_launcher_cut_unavailable")
+
+    # primary desktop entries are the existing admitted launcher projection;
+    # never enumerate Application definitions or infer a launcher from a
+    # cached page name alone.
+    visible = {item[0]: item for item in basis.desktop_scenarios if len(item) >= 5 and item[4]}
+    by_application = {item[4]: item[0] for item in visible.values()}
+    projected = convergence.snapshot(webspace_id)
+    navigation = convergence.current_navigation_projection(webspace_id)
+    fence = convergence.current_navigation_fence(webspace_id)
+    status = runtime.describe_webspace_rebuild_state(webspace_id)
+    pending_scenario = (status.get("scenario_id") if status.get("pending")
+                        and status.get("request_id") == fence else None)
+    cache = runtime._RUNTIME.cache
+    resident = cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)
+    recent = convergence.recent_confirmed_navigation_targets(webspace_id, limit=8)
+    services, service_truncated = observe_application_service_execution(state_dir)
+    execution_by_identity = defaultdict(list)
+    for service in services:
+        execution_by_identity[(service.application_id, service.release_digest, service.runtime_root_ref)].append(service.state)
+
+    candidates: list[str] = []
+    candidate_truncated = False
+
+    def add(scenario: Any) -> None:
+        nonlocal candidate_truncated
+        if isinstance(scenario, str) and scenario in visible and scenario not in candidates:
+            if len(candidates) < MAX_ENTRIES:
+                candidates.append(scenario)
+            else:
+                candidate_truncated = True
+
+    if projected.get("complete") is True and _guest_shared(projected.get("identity"), webspace_id):
+        add(projected.get("scenario_id"))
+    add(pending_scenario)
+    for item in resident:
+        if _guest_shared(item.identity, webspace_id):
+            add(item.identity.get("scenario_id"))
+    for (application_id, _, _), states in execution_by_identity.items():
+        if any(state in {"running", "listener_ready"} for state in states):
+            add(by_application.get(application_id))
+    for scenario in recent:
+        add(scenario)
+
+    entries = []
+    warm_witnesses = {}
+    unqualified = 0
+    for scenario in candidates:
+        authority: dict[str, Any] = {}
+        try:
+            identity = runtime._scenario_switch_materialization_identity(
+                webspace_id=webspace_id, scenario_id=scenario,
+                source_mode=basis.source_mode, basis=basis, require_addressed=True,
+                authority_sink=authority,
+            )
+        except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
+            identity = None
+        item = visible[scenario]
+        if (not _guest_shared(identity, webspace_id) or identity["application_id"] != item[4]):
+            unqualified += 1
+            continue
+        release = str(identity["application_release_digest"])
+        key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
+        in_memory = bool(key and cache.resident_payload_matches(key, identity))
+        exact_projected = (
+            projected.get("complete") is True and projected.get("scenario_id") == scenario
+            and projected.get("identity") == identity
+        )
+        if pending_scenario == scenario:
+            view_state = "preparing"
+        elif exact_projected:
+            view_state = ("foreground" if navigation.get("ready") and navigation.get("scenario_id") == scenario
+                          else "retained")
+        elif in_memory:
+            view_state = "warm_view"
+            warm_witnesses[scenario] = (key, identity)
+        else:
+            view_state = "cold"
+        states = execution_by_identity.get((item[4], release, authority.get("runtime_root_ref")), [])
+        if "running" in states:
+            execution_state = "running"
+        elif "listener_ready" in states:
+            execution_state = "listener_ready"
+        elif states and all(state == "not_running" for state in states):
+            execution_state = "not_running"
+        else:
+            execution_state = "unknown"
+        if view_state == "cold" and scenario not in recent and execution_state not in {"running", "listener_ready"}:
+            # An obsolete unconfirmed cache entry is not a recent launch and
+            # must not acquire either a warm or historical presentation.
+            continue
+        entries.append({
+            "application_id": item[4], "scenario_id": scenario, "title": item[1],
+            "icon": item[2], "release_digest": release,
+            "view_state": view_state, "execution_state": execution_state,
+            "observed_service_count": len(states), "recent": scenario in recent,
+            "selectable": view_state not in {"foreground", "preparing"},
+        })
+
+    # A read spanning a changed authority or intent is not a coherent switch
+    # observation. Actual Open still goes through normal admission.
+    try:
+        current = (
+            registry.catalog_cut_current(basis.registry_generation)
+            and runtime._scenario_identity_desktop_overlay(webspace_id) == basis.desktop_overlay
+            and convergence.current_navigation_fence(webspace_id) == fence
+            and _projection_marker(convergence.snapshot(webspace_id)) == _projection_marker(projected)
+            and _status_marker(runtime.describe_webspace_rebuild_state(webspace_id)) == _status_marker(status)
+        )
+    except (OSError, RuntimeError, ValueError):
+        current = False
+    if not current:
+        return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
+
+    for entry in entries[:]:
+        witness = warm_witnesses.get(entry["scenario_id"])
+        if witness and not cache.resident_payload_matches(*witness):
+            entry["view_state"] = "cold"
+            if not entry["recent"] and entry["execution_state"] not in {"running", "listener_ready"}:
+                entries.remove(entry)
+    rank = {"foreground": 0, "retained": 1, "preparing": 2, "warm_view": 3, "cold": 4}
+    entries.sort(key=lambda entry: (rank[entry["view_state"]],
+                                   entry["execution_state"] not in {"running", "listener_ready"}))
+    return {
+        "schema": SCHEMA, "webspace_id": webspace_id, "state": "ready",
+        "observed_at": time.time(), "entries": entries,
+        "truncated": bool(candidate_truncated or service_truncated or len(resident) == MAX_ENTRIES),
+        "unqualified_total": unqualified,
+    }

@@ -6551,6 +6551,36 @@ async def node_yjs_webspace_rebuild_state(
     return result
 
 
+@router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.runtime_executor import run_runtime_interactive
+    from adaos.services.scenario.application_switch_observation import (
+        observe_application_switches, unavailable_application_switches,
+    )
+
+    target = _coerce_node_webspace_id(webspace_id)
+    principal = current_desktop_principal()
+    if str(getattr(load_config(), "role", "") or "").strip().lower() != "hub":
+        return unavailable_application_switches(target, "hub_role_required")
+
+    def read():
+        policy = DesktopAccessService()
+        # This first local profile has only owner/guest-shared materialization
+        # evidence. A delegated session must not learn another subject's
+        # execution state until application-level visibility is qualified.
+        if principal.actor != policy.access.owner:
+            return unavailable_application_switches(target, "visibility_profile_unqualified")
+        policy.require(principal, target)
+        policy.require_attachment(principal, target)
+        result = observe_application_switches(target)
+        policy.require(principal, target)
+        policy.require_attachment(principal, target)
+        return result
+
+    return await run_runtime_interactive(read)
+
+
 @router.get("/yjs/webspaces/{webspace_id}/materialization", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_webspace_materialization_state(
     webspace_id: str,

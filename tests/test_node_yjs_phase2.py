@@ -29,6 +29,36 @@ from adaos.services.io_web.desktop import WebDesktopInstalled, WebDesktopSnapsho
 from adaos.services.scenario import webspace_runtime as webspace_runtime_module
 
 
+def test_application_switch_observation_requires_qualified_owner_visibility(monkeypatch):
+    from adaos.services import desktop_access
+    from adaos.services.scenario import application_switch_observation
+
+    calls = []
+    principal = SimpleNamespace(actor="guest")
+    policy = SimpleNamespace(
+        access=SimpleNamespace(owner="owner"),
+        require=lambda actor, desktop: calls.append(("scope", actor.actor, desktop)),
+        require_attachment=lambda actor, desktop: calls.append(("attachment", actor.actor, desktop)),
+    )
+    monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
+    monkeypatch.setattr(node_api_module, "current_desktop_principal", lambda: principal)
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches",
+                        lambda desktop: calls.append(("observe", desktop)) or {"entries": [{"scenario_id": "warm"}]})
+    result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
+    assert result["state"] == "unavailable"
+    assert result["reason"] == "visibility_profile_unqualified" and result["entries"] == []
+    assert calls == []
+
+    principal.actor = "owner"
+    result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
+    assert result["entries"] == [{"scenario_id": "warm"}]
+    assert calls == [
+        ("scope", "owner", "desktop"), ("attachment", "owner", "desktop"), ("observe", "desktop"),
+        ("scope", "owner", "desktop"), ("attachment", "owner", "desktop"),
+    ]
+
+
 def test_materialization_snapshot_cache_identity_tracks_fresh_source_fingerprint() -> None:
     base = {
         "scenario_id": "builder",
