@@ -156,6 +156,54 @@ def test_node_registry_change_pages_advance_and_change_failure_rolls_back_owner(
     assert after_failure["records"][0]["resource_revision"] == 1
 
 
+def test_node_registry_keyset_pages_use_one_exact_owner_cut(tmp_path: Path) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    for index in range(3):
+        repo.upsert_node({
+            "node_id": f"member-{index}", "subnet_id": "alpha",
+            "roles": ["member"], "hostname": f"member-{index}",
+            "last_seen": float(index),
+        })
+
+    first = repo.node_registry_page(limit=2)
+    assert first["status"] == "ready"
+    assert [item["node_id"] for item in first["records"]] == ["member-0", "member-1"]
+    assert first["has_more"] is True
+    second = repo.node_registry_page(
+        epoch_id=first["epoch_id"], sequence=first["sequence"],
+        after_node_id=first["next_anchor"], limit=2,
+    )
+    assert second["status"] == "ready"
+    assert [item["node_id"] for item in second["records"]] == ["member-2"]
+    assert second["has_more"] is False
+
+    repo.upsert_node({
+        "node_id": "member-0", "subnet_id": "alpha",
+        "roles": ["member", "admin"], "hostname": "member-0",
+        "last_seen": 0.0,
+    })
+    stale = repo.node_registry_page(
+        epoch_id=first["epoch_id"], sequence=first["sequence"],
+        after_node_id=first["next_anchor"], limit=2,
+    )
+    assert stale["status"] == "resync_required"
+    assert stale["records"] == ()
+
+
+def test_node_registry_keyset_page_requires_complete_and_bounded_cut(
+    tmp_path: Path,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    with pytest.raises(ValueError, match="incomplete"):
+        repo.node_registry_page(epoch_id="owner")
+    with pytest.raises(ValueError, match="page anchor"):
+        repo.node_registry_page(after_node_id="member-1")
+    with pytest.raises(ValueError, match="page sequence"):
+        repo.node_registry_page(epoch_id="owner", sequence=True)
+    with pytest.raises(ValueError, match="page limit"):
+        repo.node_registry_page(limit=101)
+
+
 def test_node_registry_retention_requires_resync_for_expired_cut(
     monkeypatch, tmp_path: Path,
 ) -> None:

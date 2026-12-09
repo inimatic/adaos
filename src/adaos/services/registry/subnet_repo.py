@@ -702,16 +702,72 @@ class SubnetRepo:
         return {
             "epoch_id": str(state[0]),
             "sequence": int(state[1]),
-            "records": tuple(
-                {
-                    "node_id": str(row[0]),
-                    "subnet_id": str(row[1]),
-                    "roles": tuple(sorted(set(json.loads(row[2] or "[]")))),
-                    "hostname": str(row[3] or "").strip() or None,
-                    "resource_revision": int(row[4]),
+            "records": self._node_registry_records(rows),
+        }
+
+    @staticmethod
+    def _node_registry_records(rows: list[Any] | tuple[Any, ...]) -> tuple[dict[str, Any], ...]:
+        return tuple(
+            {
+                "node_id": str(row[0]),
+                "subnet_id": str(row[1]),
+                "roles": tuple(sorted(set(json.loads(row[2] or "[]")))),
+                "hostname": str(row[3] or "").strip() or None,
+                "resource_revision": int(row[4]),
+            }
+            for row in rows
+        )
+
+    def node_registry_page(
+        self, *, epoch_id: str | None = None, sequence: int | None = None,
+        after_node_id: str | None = None, limit: int = 100,
+    ) -> dict[str, Any]:
+        """Read a bounded keyset page pinned to one owner descriptor cut.
+
+        Subsequent pages supply both the returned epoch/sequence and the
+        previous page's last node id. Any owner mutation forces a resnapshot.
+        """
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid node registry page limit")
+        if (epoch_id is None) != (sequence is None):
+            raise ValueError("node registry page cut is incomplete")
+        if epoch_id is not None and (not isinstance(epoch_id, str) or not epoch_id.strip()):
+            raise ValueError("invalid node registry page epoch")
+        if sequence is not None and (type(sequence) is not int or sequence < 0):
+            raise ValueError("invalid node registry page sequence")
+        if after_node_id is not None and (
+            not isinstance(after_node_id, str) or not after_node_id.strip() or epoch_id is None
+        ):
+            raise ValueError("invalid node registry page anchor")
+        with self.sql.connect(read_only=True) as con:
+            con.execute("BEGIN")
+            state = con.execute(
+                "SELECT epoch_id, sequence FROM subnet_node_registry_state WHERE singleton=1"
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("subnet node registry state is unavailable")
+            current_epoch, current_sequence = str(state[0]), int(state[1])
+            if epoch_id is not None and (
+                epoch_id != current_epoch or sequence != current_sequence
+            ):
+                return {
+                    "status": "resync_required", "epoch_id": current_epoch,
+                    "sequence": current_sequence, "records": (),
+                    "next_anchor": None, "has_more": False,
                 }
-                for row in rows
-            ),
+            rows = con.execute(
+                "SELECT node_id, subnet_id, roles_json, hostname, resource_revision "
+                "FROM subnet_nodes WHERE node_id>? ORDER BY node_id LIMIT ?",
+                (after_node_id or "", limit + 1),
+            ).fetchall()
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        return {
+            "status": "ready", "epoch_id": current_epoch,
+            "sequence": current_sequence,
+            "records": self._node_registry_records(page_rows),
+            "next_anchor": str(page_rows[-1][0]) if has_more and page_rows else None,
+            "has_more": has_more,
         }
 
     def node_registry_changes(
