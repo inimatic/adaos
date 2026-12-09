@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
-from adaos.ports.resource_registry import RegistryReadConstraint
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CUT_REF_LENGTH,
+    MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    RegistryReadConstraint,
+)
 from adaos.services.root_mcp_errors import RootMcpToolError
 
 from .model import (
@@ -20,9 +24,9 @@ _PROVIDER = "subnet_nodes"
 
 def _cut_schema() -> dict[str, Any]:
     return schema_object(properties={
-        "authority_ref": {"type": "string", "minLength": 1, "maxLength": 200},
-        "collection_ref": {"type": "string", "minLength": 1, "maxLength": 200},
-        "token": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "authority_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
+        "collection_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
+        "token": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_TOKEN_LENGTH},
     }, required=["authority_ref", "collection_ref", "token"])
 
 

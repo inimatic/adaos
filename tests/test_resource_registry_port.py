@@ -41,6 +41,16 @@ def test_registry_cut_is_owner_and_collection_scoped():
             RegistryChangeBatch("ready", before, other)
 
 
+def test_registry_cut_refs_and_opaque_token_are_bounded():
+    for args in (
+        ("h" * 201, "applications", "token"),
+        ("hub:owner", "c" * 201, "token"),
+        ("hub:owner", "applications", "t" * 4097),
+    ):
+        with pytest.raises(ValueError, match="bounded"):
+            RegistryCut(*args)
+
+
 def test_requested_read_consistency_is_explicit():
     cut = RegistryCut("hub:owner", "applications", "first")
     assert RegistryReadConstraint("exact", cut).cut == cut

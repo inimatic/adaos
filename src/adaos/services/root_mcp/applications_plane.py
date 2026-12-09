@@ -4,6 +4,11 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Callable, Mapping
 
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CUT_REF_LENGTH,
+    MAX_REGISTRY_CUT_TOKEN_LENGTH,
+)
+
 from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
     RootMcpSurface,
@@ -21,9 +26,9 @@ def result_response(result_schema: Mapping[str, Any]) -> dict[str, Any]:
 
 def _registry_cut_schema() -> dict[str, Any]:
     return schema_object(properties={
-        "authority_ref": {"type": "string", "minLength": 1, "maxLength": 200},
-        "collection_ref": {"type": "string", "minLength": 1, "maxLength": 200},
-        "token": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "authority_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
+        "collection_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
+        "token": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_TOKEN_LENGTH},
     }, required=["authority_ref", "collection_ref", "token"])
 
 

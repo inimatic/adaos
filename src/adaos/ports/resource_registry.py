@@ -20,6 +20,8 @@ from adaos.domain.personalization_access import ActorContext, ScopeRef
 
 ResourceRevision = str | int
 RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
+MAX_REGISTRY_CUT_REF_LENGTH = 200
+MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
 RegistryReadStatus = Literal[
     "ready", "stale", "partial", "unknown", "unavailable", "invalid",
     "not_found", "denied", "unsupported", "resync_required",
@@ -72,9 +74,13 @@ class RegistryCut:
     token: str
 
     def __post_init__(self) -> None:
-        for value in (self.authority_ref, self.collection_ref, self.token):
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError("registry cut requires owner, collection and token")
+        for value, maximum in (
+            (self.authority_ref, MAX_REGISTRY_CUT_REF_LENGTH),
+            (self.collection_ref, MAX_REGISTRY_CUT_REF_LENGTH),
+            (self.token, MAX_REGISTRY_CUT_TOKEN_LENGTH),
+        ):
+            if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+                raise ValueError("registry cut requires bounded nonblank owner, collection and token")
 
 
 @dataclass(frozen=True, slots=True)
