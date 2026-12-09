@@ -9,7 +9,13 @@ import json
 from adaos.services import conversation_interactions as interactions
 from adaos.services.conversation_links import BUILDER_CHANNEL_ID, BUILDER_OWNER
 from adaos.services.builder.action_contracts import builder_action_risk_policy
-from adaos.services.builder.surface import builder_input_prompt, builder_surface_locale_context, builder_turn_decision
+from adaos.services.builder.surface import (
+    builder_action_label,
+    builder_action_label_ref,
+    builder_input_prompt,
+    builder_surface_locale_context,
+    builder_turn_decision,
+)
 
 
 INPUT_COMMANDS = {"builder.project.create", "builder.change.plan", "builder.change.extend", "builder.prototype.edit",
@@ -61,6 +67,15 @@ def _current_menu(turn, requirements, *, clarification=False):
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _presentation_label(action, command, locale):
+    # Changing a label alone leaves its older semantic label in the signed
+    # presentation. Every transport, not only the raw action, must state the
+    # effect that the author is confirming.
+    action.pop("label_message", None)
+    action.update(label=builder_action_label(command, locale=locale),
+                  label_ref=builder_action_label_ref(command))
 
 
 def unavailable(locale, reason="unavailable"):
@@ -230,9 +245,15 @@ def present(turn, result, *, transport, review_snapshot=None):
     prompts = []
     lanes = {"prototype": "Прототип", "automation": "Реализация"} if locale == "ru" else {
         "prototype": "Prototype", "automation": "Implementation"}
+    if launch:
+        # This choice includes an isolated authoring effect, unlike recording
+        # an ordinary reversible draft. Show its confirmation details and
+        # describe the combined effect before signing the presentation.
+        actions[0].update(risk="isolated_write", confirmation_required=True)
+        _presentation_label(actions[0], "builder.change.plan_and_start", locale)
     for action in actions:
         if action["value"] == "builder.prototype.edit" and menu["metadata"].get("prototype_review") == "scaffold_only":
-            action["label"] = "Создать первый прототип" if locale == "ru" else "Create the first prototype"
+            _presentation_label(action, "builder.prototype.create_first", locale)
         label = action["label"]
         value = inputs.get(action["action_id"])
         details = [label]
@@ -285,10 +306,7 @@ def present(turn, result, *, transport, review_snapshot=None):
     identity = _digest([BUILDER_OWNER, turn["webspace_id"], turn["conversation_id"], turn["thread_id"],
                         turn["actor_ref"], turn["source_message_id"]])
     if launch:
-        # This choice includes an isolated authoring effect, unlike recording
-        # an ordinary reversible draft. Do not let the model lower its risk.
-        actions[0].update(value="builder.change.plan_and_start", risk="isolated_write", confirmation_required=True,
-                          label="Утвердить и запустить" if locale == "ru" else "Approve and start")
+        actions[0]["value"] = "builder.change.plan_and_start"
     signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else []),
                          *([signed_requirements] if signed_requirements else []), *([start_identity] if start_identity else []),
                          *([plan_review] if plan_review else []), *([execution_budget] if execution_budget else [])])

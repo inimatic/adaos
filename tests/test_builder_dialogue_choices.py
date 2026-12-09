@@ -435,6 +435,10 @@ def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkey
     if combined:
         assert action["confirmation_required"] and action["risk"] == "isolated_write"
         assert action["value"] == "builder.change.plan_and_start"
+        assert action["label"] == "Утвердить и запустить" and action["spoken_label"] == action["label"]
+        assert action["label_ref"] == "builder.action.change_plan_and_start"
+        assert response["content"][0]["text"].startswith("Утвердить и запустить\n")
+        assert "Проект · " in response["content"][0]["text"]
     confirmed = interactions.submit_action_token(action["token"], actor_id=turn["actor_ref"],
                                                   idempotency_key="successor", metadata={"io_type": "web"})
     response_id = confirmed["response"]["response_id"]
