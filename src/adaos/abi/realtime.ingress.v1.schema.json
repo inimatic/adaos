@@ -25,7 +25,8 @@
       "required": ["owner", "state", "reason", "port"],
       "properties": {"owner": {}, "state": {}, "reason": {}, "port": {}},
       "oneOf": [
-        {"properties": {"owner": {"const": "runtime"}, "state": {"const": "fallback"}, "reason": {"enum": ["sidecar_disabled", "sidecar_binding_unverified", "sidecar_route_unverified"]}, "port": {"type": "null"}}},
+        {"properties": {"owner": {"const": "runtime"}, "state": {"const": "fallback"}, "reason": {"const": "sidecar_disabled"}, "port": {"type": "null"}}},
+        {"properties": {"owner": {"const": "sidecar_proxy"}, "state": {"const": "waiting"}, "reason": {"enum": ["sidecar_binding_unverified", "sidecar_route_unverified"]}, "port": {"type": "null"}}},
         {"properties": {"owner": {"const": "sidecar_proxy"}, "state": {"const": "ready"}, "reason": {"const": "verified_runtime_binding"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}}}
       ]
     }
