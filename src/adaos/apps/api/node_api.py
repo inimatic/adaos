@@ -7324,6 +7324,7 @@ async def node_yjs_builder_materialization_observe(
     Both the current Preview pin and the completed owner rebuild must match.
     """
     from adaos.sdk.builder.preview import match_retained_preview_materialization
+    from adaos.services.builder.dev_dependencies import observe_dev_prototype_dependencies
     from adaos.services.builder.workbench import BuilderWorkbenchService
 
     target = _coerce_node_webspace_id(webspace_id)
@@ -7368,6 +7369,17 @@ async def node_yjs_builder_materialization_observe(
     result = match_retained_preview_materialization(observed, target, payload.model_dump())
     if result is None:
         return absent
+    async def current_dependency_cut() -> bool:
+        try:
+            cut = await asyncio.to_thread(observe_dev_prototype_dependencies, scenario, webspace_id=target)
+        except Exception:
+            return False
+        fingerprint = str(cut.get("fingerprint") or "").replace(":", "_")
+        return bool(cut.get("ok") and fingerprint
+                    and fingerprint == result["materialization_identity"].get("dependencies_fingerprint"))
+
+    if not await current_dependency_cut():
+        return {**absent, "reason": "dependency_cut_changed"}
     if payload.prewarm_room:
         from adaos.services.yjs.gateway_ws import prewarm_live_webspace_room
 
@@ -7375,6 +7387,8 @@ async def node_yjs_builder_materialization_observe(
     latest = describe_webspace_rebuild_state(target)
     if latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
         raise HTTPException(status_code=409, detail="builder_preview_target_changed")
+    if payload.prewarm_room and not await current_dependency_cut():
+        raise HTTPException(status_code=409, detail="builder_preview_dependency_cut_changed")
     return {
         **result,
         "status": "observed",

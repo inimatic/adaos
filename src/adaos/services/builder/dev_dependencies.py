@@ -517,6 +517,68 @@ def _fixture_service_declaration(
     )
 
 
+def _dependency_fingerprint(skills: list[dict[str, Any]], binding: Mapping[str, Any]) -> str:
+    return _fingerprint({
+        "skills": [
+            {key: item.get(key) for key in (
+                "name", "source", "version", "slot", "ready",
+                "source_manifest_digest", "package_digest",
+            )}
+            for item in skills
+        ],
+        "data_binding": binding.get("fingerprint"),
+    })
+
+
+def observe_dev_prototype_dependencies(scenario_id: str, *, webspace_id: str) -> dict[str, Any]:
+    """Reobserve the selected, mounted dependency cut without mounting or activating.
+
+    A retained materialization proves only its original dependency cut. A
+    later activation can change slots, or replace a slot's package without
+    changing the component version. Never infer a current cut from the
+    previous rebuild receipt alone.
+    """
+    binding = selected_data_binding(scenario_id, webspace_id=webspace_id)
+    if not binding.get("ready"):
+        return {"ok": False, "reason": "data_binding_unavailable"}
+    manager = _skill_manager()
+    dev_root = Path(get_ctx().paths.dev_skills_dir())
+    skills: list[dict[str, Any]] = []
+    for name in _skill_names(scenario_id, binding):
+        dev = (dev_root / name).is_dir()
+        try:
+            status = manager.dev_runtime_status(name) if dev else manager.runtime_status(name)
+            version = status.get("version")
+            slot = status.get("active_slot")
+            if not (
+                status.get("ready") and status.get("active_selection_valid")
+                and status.get("active") and version and slot in {"A", "B"}
+                and (status.get("source_manifest_digest") or status.get("package_digest"))
+            ):
+                return {"ok": False, "reason": "dependency_selection_unavailable"}
+            if dev:
+                manifest = yaml.safe_load((dev_root / name / "skill.yaml").read_text(encoding="utf-8-sig")) or {}
+                # Process-owned services need the regular preflight and its
+                # fixture/service receipt rather than a declaration-only read.
+                runtime = manifest.get("runtime") or {}
+                if runtime.get("kind") == "service" and runtime.get("in_process_events") is not True:
+                    return {"ok": False, "reason": "dependency_service_needs_preflight"}
+                mounted = runtime_skill_declarations_snapshot(name)
+                root = str(mounted.get("artifact_root") or "").strip()
+                expected = Path(str(status.get("resolved_manifest") or "")).parent / "src" / "skills" / name
+                if not root or Path(root).resolve() != expected.resolve() or str(manifest.get("version") or "") != str(version):
+                    return {"ok": False, "reason": "dependency_mount_changed"}
+            skills.append({
+                "name": name, "source": "dev" if dev else "workspace",
+                "ready": True, "version": version, "slot": slot,
+                "source_manifest_digest": status.get("source_manifest_digest"),
+                "package_digest": status.get("package_digest"),
+            })
+        except Exception:
+            return {"ok": False, "reason": "dependency_observation_unavailable"}
+    return {"ok": True, "fingerprint": _dependency_fingerprint(skills, binding)}
+
+
 def prepare_dev_prototype_dependencies(
     scenario_id: str,
     *,
@@ -616,6 +678,10 @@ def prepare_dev_prototype_dependencies(
                                 or "builder_dev_handler_reactivation_failed"
                             )
                         )
+                selected = manager.dev_runtime_status(name)
+                if (str(selected.get("active_slot") or "") != str(slot or "")
+                        or (manifest.get("version") and str(selected.get("version") or "") != str(manifest["version"]))):
+                    raise RuntimeError("DEV dependency selection changed during preparation")
                 item.update(
                     {
                         "source": "dev",
@@ -624,6 +690,8 @@ def prepare_dev_prototype_dependencies(
                         "slot": slot,
                         "admission": admission,
                         "artifact_root": mounted_root,
+                        "source_manifest_digest": selected.get("source_manifest_digest"),
+                        "package_digest": selected.get("package_digest"),
                         **(
                             {"reactivation": reactivation}
                             if reactivation is not None
@@ -641,6 +709,8 @@ def prepare_dev_prototype_dependencies(
                         "ready": bool(status.get("ready")),
                         "version": status.get("version"),
                         "slot": status.get("active_slot"),
+                        "source_manifest_digest": status.get("source_manifest_digest"),
+                        "package_digest": status.get("package_digest"),
                     }
                 )
                 if not item["ready"]:
@@ -663,21 +733,14 @@ def prepare_dev_prototype_dependencies(
         remedies = [item["remediation"] for item in skills if item.get("remediation")]
         if remedies:
             result["remediation"] = " ".join(remedies[:3])
-    result["fingerprint"] = _fingerprint(
-        {
-            "skills": [
-                {key: item.get(key) for key in ("name", "source", "version", "slot", "ready")}
-                for item in skills
-            ],
-            "data_binding": binding.get("fingerprint"),
-        }
-    )
+    result["fingerprint"] = _dependency_fingerprint(skills, binding)
     return result
 
 
 __all__ = [
     "data_binding_applies_to_skill",
     "prepare_dev_prototype_dependencies",
+    "observe_dev_prototype_dependencies",
     "remember_materialized_data_binding",
     "resolve_preview_data_binding",
     "selected_data_binding",

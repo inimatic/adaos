@@ -749,7 +749,7 @@ def test_builder_materialization_unavailable_revision_is_conflict_not_server_err
     assert error.value.detail == "Builder prototype revision is unavailable: 001"
 
 
-@pytest.mark.parametrize("condition", ["ready", "stale", "wrong_revision", "target_changed", "pending"])
+@pytest.mark.parametrize("condition", ["ready", "stale", "wrong_revision", "target_changed", "pending", "dependency_changed"])
 def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_owner_receipt(monkeypatch, condition):
     from fastapi import HTTPException
     revision = "task.validated"
@@ -760,7 +760,8 @@ def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_own
         "revision": "task.other" if condition == "wrong_revision" else revision,
         "source_fingerprint": "automation_sha256_match",
     }
-    active = {**identity, "user_id": "guest", "roles": [], "policy_fingerprint": None}
+    active = {**identity, "user_id": "guest", "roles": [], "policy_fingerprint": None,
+              "dependencies_fingerprint": "sha256_" + "1" * 64}
     rebuild = {
         "status": "running" if condition == "pending" else "ready",
         "scenario_id": "recipes", "request_id": "owner-exact",
@@ -768,6 +769,9 @@ def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_own
     }
     prewarmed = []
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.observe_dev_prototype_dependencies",
+                        lambda *_args, **_kwargs: {"ok": True, "fingerprint": "sha256:" +
+                            ("2" if condition == "dependency_changed" else "1") * 64})
     monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda *_: rebuild)
     monkeypatch.setattr(
         "adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
