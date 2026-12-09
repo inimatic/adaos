@@ -4,7 +4,9 @@ import pytest
 
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
     RegistryChange,
     RegistryChangeBatch,
     RegistryCursorCodec,
@@ -119,9 +121,18 @@ def test_registry_change_batch_enforces_shared_maximum():
 
 def test_registry_changes_require_stable_refs_and_supported_scalar_revision():
     assert RegistryChange("event:opaque", "application:demo", "upsert", 2).revision == 2
+    bounded = RegistryChange(
+        "e" * MAX_REGISTRY_EVENT_REF_LENGTH,
+        "r" * MAX_REGISTRY_RESOURCE_REF_LENGTH,
+        "remove",
+    )
+    assert len(bounded.event_ref) == MAX_REGISTRY_EVENT_REF_LENGTH
+    assert len(bounded.resource_ref) == MAX_REGISTRY_RESOURCE_REF_LENGTH
     for args in (
         ("", "application:demo", "upsert", 2),
+        ("e" * (MAX_REGISTRY_EVENT_REF_LENGTH + 1), "application:demo", "remove", None),
         ("event:opaque", " ", "remove", None),
+        ("event:opaque", "r" * (MAX_REGISTRY_RESOURCE_REF_LENGTH + 1), "remove", None),
         ("event:opaque", "application:demo", "update", 2),
         ("event:opaque", "application:demo", "upsert", None),
         ("event:opaque", "application:demo", "upsert", True),
@@ -133,8 +144,10 @@ def test_registry_changes_require_stable_refs_and_supported_scalar_revision():
 
 def test_registry_records_require_nonblank_resource_ref_and_revision():
     assert RegistryRecord("application:demo", "sha256:abc", {}).revision == "sha256:abc"
+    assert len(RegistryRecord("r" * MAX_REGISTRY_RESOURCE_REF_LENGTH, 1, {}).resource_ref) == MAX_REGISTRY_RESOURCE_REF_LENGTH
     for resource_ref, revision in (
         ("", 1),
+        ("r" * (MAX_REGISTRY_RESOURCE_REF_LENGTH + 1), 1),
         ("application:demo", True),
         ("application:demo", " "),
     ):

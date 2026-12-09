@@ -26,6 +26,8 @@ RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
 REGISTRY_READ_MODES = ("current", "at_least", "exact", "last_known")
 MAX_REGISTRY_CUT_REF_LENGTH = 200
 MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
+MAX_REGISTRY_EVENT_REF_LENGTH = 200
+MAX_REGISTRY_RESOURCE_REF_LENGTH = 320
 MAX_REGISTRY_PAGE_ITEMS = 100
 MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
 RegistryReadStatus = Literal[
@@ -139,8 +141,12 @@ class RegistryRecord(Generic[T_co]):
     value: T_co
 
     def __post_init__(self) -> None:
-        if not isinstance(self.resource_ref, str) or not self.resource_ref.strip():
-            raise ValueError("registry record requires a resource reference")
+        if (
+            not isinstance(self.resource_ref, str)
+            or not self.resource_ref.strip()
+            or len(self.resource_ref) > MAX_REGISTRY_RESOURCE_REF_LENGTH
+        ):
+            raise ValueError("registry record requires a bounded resource reference")
         if type(self.revision) not in (str, int) or (
             isinstance(self.revision, str) and not self.revision.strip()
         ):
@@ -217,10 +223,18 @@ class RegistryChange:
     revision: ResourceRevision | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.event_ref, str) or not self.event_ref.strip():
-            raise ValueError("registry change requires a stable event reference")
-        if not isinstance(self.resource_ref, str) or not self.resource_ref.strip():
-            raise ValueError("registry change requires a resource reference")
+        if (
+            not isinstance(self.event_ref, str)
+            or not self.event_ref.strip()
+            or len(self.event_ref) > MAX_REGISTRY_EVENT_REF_LENGTH
+        ):
+            raise ValueError("registry change requires a bounded stable event reference")
+        if (
+            not isinstance(self.resource_ref, str)
+            or not self.resource_ref.strip()
+            or len(self.resource_ref) > MAX_REGISTRY_RESOURCE_REF_LENGTH
+        ):
+            raise ValueError("registry change requires a bounded resource reference")
         if self.kind not in ("upsert", "remove"):
             raise ValueError("unsupported registry change kind")
         if self.kind == "upsert" and self.revision is None:

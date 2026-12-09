@@ -5,7 +5,9 @@ from typing import Any, Callable, Mapping
 
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
     RegistryReadConstraint,
 )
 from adaos.services.root_mcp_errors import RootMcpToolError
@@ -98,7 +100,7 @@ def contracts() -> list[RootMcpToolContract]:
             output_schema=_response({
                 "node": descriptor,
                 "registry": schema_object(properties={
-                    "resource_ref": {"type": "string"},
+                    "resource_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH},
                     "resource_revision": {"type": "integer", "minimum": 1},
                     "consistency": {"const": "current"},
                     "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
@@ -121,8 +123,8 @@ def contracts() -> list[RootMcpToolContract]:
             output_schema=root_mcp_response_schema(_change_batch_schema(
                 cut_schema=_cut_schema(),
                 change_schema=schema_object(properties={
-                    "event_ref": {"type": "string"},
-                    "resource_ref": {"type": "string"},
+                    "event_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_EVENT_REF_LENGTH},
+                    "resource_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH},
                     "kind": {"enum": ["upsert", "remove"]},
                     "revision": {"type": ["integer", "null"], "minimum": 1},
                 }, required=["event_ref", "resource_ref", "kind", "revision"]),

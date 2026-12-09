@@ -7,7 +7,13 @@ import pytest
 
 from adaos.adapters.db.sqlite_store import SQLite
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
-from adaos.ports.resource_registry import RegistryCursorCodec, RegistryPolicyObservation, RegistryReadConstraint
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_EVENT_REF_LENGTH,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
+    RegistryCursorCodec,
+    RegistryPolicyObservation,
+    RegistryReadConstraint,
+)
 from adaos.services.applications.trusted_metadata import MetadataSigner
 from adaos.services.registry.subnet_node_registry_read import SubnetNodeRegistryReadProvider
 from adaos.services.registry.subnet_repo import SubnetRepo
@@ -146,6 +152,26 @@ def test_addressed_get_and_exact_at_least_cut_semantics(reader):
     )
     assert at_least.status == "ready" and at_least.records[0].revision == 2
     assert at_least.cut != found.cut
+
+
+def test_maximum_node_id_fits_common_resource_and_event_reference_bounds(reader):
+    r = reader
+    node_id = "n" * 300
+    r.repo.upsert_node(_node(node_id))
+    found = r.provider.get(
+        f"subnet.node:{node_id}", actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint(),
+    )
+    assert found.status == "ready" and found.cut
+    assert found.records[0].resource_ref == f"subnet.node:{node_id}"
+    assert len(found.records[0].resource_ref) <= MAX_REGISTRY_RESOURCE_REF_LENGTH
+
+    r.repo.upsert_node(_node(node_id, roles=["member", "worker"]))
+    changes = r.provider.changes(after=found.cut, actor=r.actor, scope=r.scope, limit=1)
+    assert changes.status == "ready" and len(changes.changes) == 1
+    assert changes.changes[0].resource_ref == f"subnet.node:{node_id}"
+    assert len(changes.changes[0].resource_ref) <= MAX_REGISTRY_RESOURCE_REF_LENGTH
+    assert len(changes.changes[0].event_ref) <= MAX_REGISTRY_EVENT_REF_LENGTH
 
 
 def test_query_cut_modes_and_continuation_resync_after_owner_change(reader):
