@@ -327,6 +327,9 @@ def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp
     assert "-Priority 4" in argv[4]
     assert "[Security.Principal.WindowsIdentity]::GetCurrent().Name" in argv[4]
     assert "-AtLogOn -User $user" in argv[4]
+    assert "-RepetitionInterval (New-TimeSpan -Minutes 1)" in argv[4]
+    assert "$recovery.Id = 'AdaOSSupervisorRecovery'" in argv[4]
+    assert "-Trigger @($trigger,$recovery)" in argv[4]
     assert "-LogonType Interactive -RunLevel Limited" in argv[4]
     assert "-MultipleInstances IgnoreNew" in argv[4]
     assert "Register-ScheduledTask -TaskName 'AdaOS'" in argv[4]
@@ -335,6 +338,7 @@ def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp
     assert f'-File "{wrapper}"' in argv[4]
     assert result["execution_time_limit"] == "PT0S"
     assert result["restart_count"] == 999
+    assert result["recovery_trigger_interval"] == "PT1M"
     assert result["run_level"] == "limited"
     assert result["priority"] == 4
     assert result["multiple_instances"] == "IgnoreNew"
@@ -342,6 +346,26 @@ def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp
 
     autostart._register_windows_task("AdaOS", wrapper=wrapper, working_directory=tmp_path, force=False)
     assert "-Force" not in captured["argv"][4]
+
+
+@pytest.mark.parametrize("outcome", ["updated", "unchanged", "disabled", "not_registered", "not_owned"])
+def test_windows_task_policy_refresh_respects_existing_ownership(monkeypatch, tmp_path, outcome):
+    from adaos.services import autostart
+
+    calls = []
+    monkeypatch.setattr(autostart, "_run", lambda argv: calls.append(argv) or SimpleNamespace(
+        returncode=0, stdout=outcome, stderr="",
+    ))
+    result = autostart._ensure_windows_task_reliability("AdaOS", wrapper=tmp_path / "supervisor.ps1")
+    assert result["state"] == outcome
+    assert result["changed"] == (outcome == "updated")
+    assert result["ok"] == (outcome != "not_owned")
+    script = calls[0][-1]
+    assert script.index("'not_owned'; exit") < script.index("'disabled'; exit") < script.index("$changes =")
+    assert "Set-ScheduledTask " in script and "Register-ScheduledTask " not in script
+    assert "Start-ScheduledTask" not in script and "Stop-ScheduledTask" not in script
+    assert "Where-Object { $_.Id -ne 'AdaOSSupervisorRecovery' }" in script
+    assert "$t.Settings.MultipleInstances = 'IgnoreNew'" in script
 
 
 @pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART") != "1",
@@ -373,7 +397,8 @@ def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
             "run_level=$t.Principal.RunLevel.ToString();arguments=$t.Actions[0].Arguments;"
             "working_directory=$t.Actions[0].WorkingDirectory;execution_limit=$t.Settings.ExecutionTimeLimit;"
             "restart_count=$t.Settings.RestartCount;multiple_instances=$t.Settings.MultipleInstances.ToString();"
-            "priority=$t.Settings.Priority}"
+            "priority=$t.Settings.Priority;triggers=@($t.Triggers | ForEach-Object {"
+            "[pscustomobject]@{id=$_.Id;interval=$_.Repetition.Interval;duration=$_.Repetition.Duration;enabled=$_.Enabled}})}"
             "|ConvertTo-Json -Compress"
         )
         assert probe.returncode == 0, probe.stderr
@@ -382,26 +407,88 @@ def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
         assert observed["run_level"] == "Limited" and observed["execution_limit"] == "PT0S"
         assert observed["restart_count"] == 999 and observed["multiple_instances"] == "IgnoreNew"
         assert observed["priority"] == 4
+        assert len(observed["triggers"]) == 2
+        repeating = next(t for t in observed["triggers"] if t["id"] == "AdaOSSupervisorRecovery")
+        assert repeating["interval"] == "PT1M" and not repeating["duration"] and repeating["enabled"]
         assert f'-File "{wrapper}"' in observed["arguments"]
         assert Path(observed["working_directory"]).resolve() == tmp_path.resolve()
-        # Repair a previously registered task, without recreating or starting it.
+        # Repair a previously registered logon-only task, without recreating
+        # or starting it, and preserve the existing logon trigger.
         old = powershell(
             f"$t=Get-ScheduledTask -TaskName '{name}'; $t.Settings.Priority=7; "
-            f"Set-ScheduledTask -TaskName '{name}' -Settings $t.Settings | Out-Null"
+            "$t.Settings.MultipleInstances='Parallel'; $triggers=@($t.Triggers | Where-Object { $_.Id -ne 'AdaOSSupervisorRecovery' }); "
+            f"Set-ScheduledTask -TaskName '{name}' -Settings $t.Settings -Trigger $triggers | Out-Null"
         )
         assert old.returncode == 0, old.stderr
-        assert autostart._ensure_windows_task_priority(name, wrapper=wrapper)["state"] == "updated"
-        assert autostart._ensure_windows_task_priority(name, wrapper=wrapper)["state"] == "unchanged"
-        assert autostart._ensure_windows_task_priority(name, wrapper=tmp_path / "other.ps1")["state"] == "not_owned"
+        assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "updated"
+        assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "unchanged"
+        assert autostart._ensure_windows_task_reliability(name, wrapper=tmp_path / "other.ps1")["state"] == "not_owned"
         repaired = powershell(f"$t=Get-ScheduledTask -TaskName '{name}'; "
-                              "'{0}:{1}' -f $t.State,$t.Settings.Priority")
-        assert repaired.stdout.strip() == "Ready:4"
+                              "'{0}:{1}:{2}:{3}' -f $t.State,$t.Settings.Priority,$t.Settings.MultipleInstances,$t.Triggers.Count")
+        assert repaired.stdout.strip() == "Ready:4:IgnoreNew:2"
+        assert powershell(f"Disable-ScheduledTask -TaskName '{name}' | Out-Null").returncode == 0
+        assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "disabled"
+        assert powershell(f"(Get-ScheduledTask -TaskName '{name}').State.ToString()").stdout.strip() == "Disabled"
         removed = subprocess.run(["schtasks.exe", "/Delete", "/F", "/TN", name],
                                  capture_output=True, timeout=30)
         assert removed.returncode == 0, "The current-user task must also support normal disable"
     finally:
         powershell(f"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) "
                    f"{{ Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false }}")
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART_RECOVERY") != "1",
+                    reason="opt-in actual recurrence after an interrupted test-only service")
+def test_windows_repeating_trigger_recovers_interrupted_wrapper(tmp_path):
+    import subprocess
+    import time
+    import uuid
+    from adaos.services import autostart
+
+    name = "AdaOS-RC1-Recovery-Fixture-" + uuid.uuid4().hex[:12]
+    wrapper = tmp_path / "supervisor-recovery-fixture.ps1"
+    starts = tmp_path / "starts.txt"
+    escaped_starts = str(starts).replace("'", "''")
+    wrapper.write_text(
+        f"Add-Content -LiteralPath '{escaped_starts}' -Value $PID\n"
+        "Start-Sleep -Seconds 180\n",
+        encoding="utf-8",
+    )
+
+    def powershell(command):
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; " + command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def await_starts(count, *, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            lines = starts.read_text(encoding="utf-8").splitlines() if starts.exists() else []
+            if len(lines) >= count:
+                return lines
+            time.sleep(0.5)
+        pytest.fail(f"Expected {count} wrapper starts, observed {lines}")
+
+    try:
+        assert not powershell(f"(Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue).TaskName")
+        autostart._register_windows_task(name, wrapper=wrapper, working_directory=tmp_path, force=False)
+        powershell(f"Start-ScheduledTask -TaskName '{name}'")
+        first = await_starts(1, timeout=20)[0]
+        powershell(f"Stop-ScheduledTask -TaskName '{name}'")
+        interrupted_at = time.monotonic()
+        restarted = await_starts(2, timeout=100)
+        assert len(restarted) == 2 and restarted[1] != first
+        assert time.monotonic() - interrupted_at <= 100
+        assert powershell(f"(Get-ScheduledTask -TaskName '{name}').State.ToString()") == "Running"
+        print(f"Recovery trigger restarted interrupted fixture after {time.monotonic()-interrupted_at:.2f}s")
+    finally:
+        powershell(f"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) {{ "
+                   f"Disable-ScheduledTask -TaskName '{name}' | Out-Null; "
+                   f"Stop-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue; "
+                   f"Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false }}")
 
 
 @pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART") != "1",
