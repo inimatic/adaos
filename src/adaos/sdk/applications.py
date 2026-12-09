@@ -1621,6 +1621,7 @@ def _indexed_summary_page(
     include_projects: bool, owner_application_id: str | None, query: str | None,
     offset: int, limit: int, webspace_id: str | None = None,
     exact_application_id: str | None = None,
+    exact_project_id: str | None = None,
     include_workspace_compatibility: bool = True,
     after_application_id: str | None = None,
 ):
@@ -1642,6 +1643,7 @@ def _indexed_summary_page(
             query=str(query or "").strip().casefold(),
             offset=offset, limit=limit, local_publisher_ref=local_ref,
             exact_application_id=exact_application_id,
+            exact_project_id=exact_project_id,
             include_workspace_compatibility=include_workspace_compatibility,
             after_application_id=after_application_id,
         )

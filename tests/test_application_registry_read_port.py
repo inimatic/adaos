@@ -133,6 +133,37 @@ def test_exact_application_get_is_addressed_and_current_pending_is_not_empty(rea
     assert page(r).status == "unavailable"
 
 
+def test_addressed_get_preserves_application_and_legacy_project_resource_identity(reader, monkeypatch):
+    r = reader
+    monkeypatch.setattr(r.store, "list_applications", lambda: pytest.fail("addressed lookup scanned definitions"))
+    listed = r.provider.query(
+        {"include_projects": True, "limit": 100}, actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint(),
+    )
+    assert listed.status == "ready"
+    assert "project:legacy_a" in [record.resource_ref for record in listed.records]
+
+    application_ref = r.provider.get(
+        "application:legacy_a", actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint(),
+    )
+    assert application_ref.status == "not_found"
+    assert not application_ref.records
+
+    project_ref = r.provider.get(
+        "project:legacy_a", actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint(),
+    )
+    assert project_ref.status == "ready"
+    assert [record.resource_ref for record in project_ref.records] == ["project:legacy_a"]
+
+    claimed_project_ref = r.provider.get(
+        "project:alpha", actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint(),
+    )
+    assert claimed_project_ref.status == "not_found"
+
+
 def test_cursor_does_not_survive_a_new_projection_epoch(reader):
     r = reader
     first = page(r)

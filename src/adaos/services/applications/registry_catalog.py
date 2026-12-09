@@ -16,7 +16,6 @@ from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.application_registry_projection import (
     APPLICATION_STORE_RECORD_SOURCE_KIND,
     APPLICATION_STORE_SOURCE_KIND,
-    DEVELOPMENT_PROJECT_SOURCE_KIND,
     WORKSPACE_PROJECT_SOURCE_KIND,
     _source_identity,
 )
@@ -256,10 +255,13 @@ def catalog_candidates(
     owner_application_id: str, query: str, offset: int, limit: int,
     local_publisher_ref: str,
     exact_application_id: str | None = None,
+    exact_project_id: str | None = None,
     include_workspace_compatibility: bool = True,
     after_application_id: str | None = None,
 ) -> CatalogCandidates:
     """Page membership in SQL, then decode only requested compatibility rows."""
+    if exact_application_id is not None and exact_project_id is not None:
+        raise ValueError("catalog lookup cannot address both Application and Project")
     common = ["a.source_kind=?", "a.validation_status='valid'"]
     common_args: list[Any] = [APPLICATION_STORE_SOURCE_KIND]
     if installed_only:
@@ -287,7 +289,7 @@ def catalog_candidates(
         where.append(_substring_clause("a"))
         args.extend([query] * 4)
     clause = " AND ".join(where)
-    application_rows = con.execute(
+    application_rows = () if exact_project_id is not None else con.execute(
         f"""SELECT a.application_id,a.payload_json FROM application_index a WHERE {clause}
             ORDER BY a.application_id LIMIT ? OFFSET ?""", (*args, limit, offset),
     ).fetchall()
@@ -306,8 +308,20 @@ def catalog_candidates(
     local_definition = None
     # The historical compatibility sequence follows aggregate models, and
     # is excluded by the catalog or managed-project filter.
-    if (include_workspace_compatibility and len(application_ids) < limit and not catalog_only
-            and not owner_application_id and exact_application_id is None):
+    if exact_project_id is not None and include_workspace_compatibility:
+        claim_predicate = (
+            f"NOT EXISTS(SELECT 1 FROM application_index a WHERE {' AND '.join(common)} "
+            "AND (a.application_id=w.application_id OR a.legacy_project_id=w.application_id))"
+        )
+        row = con.execute(
+            f"""SELECT w.payload_json FROM application_index w
+                WHERE w.source_kind=? AND w.application_id=? AND w.validation_status='valid'
+                  AND w.visibility!='hidden' AND {claim_predicate} LIMIT 1""",
+            (WORKSPACE_PROJECT_SOURCE_KIND, exact_project_id, *common_args),
+        ).fetchone()
+        projects = (json.loads(row[0]),) if row is not None else ()
+    elif (include_workspace_compatibility and len(application_ids) < limit and not catalog_only
+            and not owner_application_id and exact_application_id is None and exact_project_id is None):
         aggregate_count = con.execute(
             f"SELECT count(*) FROM application_index a WHERE {clause}", args,
         ).fetchone()[0]

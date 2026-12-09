@@ -188,6 +188,8 @@ class ApplicationRegistryReadProvider:
         self, options: dict[str, Any], *, actor: ActorContext, scope: ScopeRef,
         read: RegistryReadConstraint, policy: RegistryPolicyObservation,
         exact_application_id: str | None = None,
+        exact_project_id: str | None = None,
+        exact_resource_ref: str | None = None,
     ) -> RegistryPage[dict[str, Any]]:
         if read.mode == "last_known":
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
@@ -202,7 +204,8 @@ class ApplicationRegistryReadProvider:
         offset = options.pop("offset")
         limit = options.pop("limit")
         query_identity = {"view": "summary", "filters": options, "limit": limit,
-                          "exact": exact_application_id, "aggregate_only": aggregate_only}
+                          "exact": exact_resource_ref or exact_application_id,
+                          "aggregate_only": aggregate_only}
         binding = {"query": query_identity, "actor": actor.to_dict(), "scope": scope.to_dict(),
                    "visibility": policy.visibility_ref, "authority": self.authority_ref}
         namespace = "application.registry.aggregate.current.v1" if aggregate_only else "application.registry.current.v1"
@@ -229,7 +232,11 @@ class ApplicationRegistryReadProvider:
         try:
             page = self.read_page(**options, offset=0 if aggregate_only else offset, limit=limit + 1,
                                   exact_application_id=exact_application_id,
-                                  include_workspace_compatibility=not aggregate_only,
+                                  exact_project_id=exact_project_id,
+                                  include_workspace_compatibility=(
+                                      not aggregate_only
+                                      and (exact_resource_ref is None or exact_project_id is not None)
+                                  ),
                                   after_application_id=anchor)
         except NavigationProjectionUnavailable as exc:
             return self._failure("unavailable", exc.reason_code)
@@ -304,8 +311,11 @@ class ApplicationRegistryReadProvider:
             records = tuple(self._record(model) for model in page.models[:limit])
         except (TypeError, ValueError, KeyError):
             return self._failure("invalid", "registry_record_invalid")
-        if exact_application_id is not None and not records:
-            return self._failure("not_found", "application_not_found")
+        if exact_resource_ref is not None and (
+            len(records) != 1 or records[0].resource_ref != exact_resource_ref
+        ):
+            kind = exact_resource_ref.partition(":")[0]
+            return self._failure("not_found", f"{kind}_not_found")
         next_cursor = None
         if len(page.models) > limit:
             if self.cursor_codec is None:
@@ -338,10 +348,15 @@ class ApplicationRegistryReadProvider:
         if view != "summary":
             return self._failure("unsupported", "unsupported_registry_view")
         prefix, separator, identity = str(resource_ref).partition(":")
-        if prefix != "application" or not separator or not _ID.fullmatch(identity):
+        if prefix not in {"application", "project"} or not separator or not _ID.fullmatch(identity):
             return self._failure("unsupported", "unsupported_registry_resource")
         options = self._normalize({"include_projects": True, "limit": 1})
-        return self._read(options, actor=actor, scope=scope, read=read, policy=policy, exact_application_id=identity)
+        return self._read(
+            options, actor=actor, scope=scope, read=read, policy=policy,
+            exact_application_id=identity if prefix == "application" else None,
+            exact_project_id=identity if prefix == "project" else None,
+            exact_resource_ref=f"{prefix}:{identity}",
+        )
 
     def changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef,
                 limit: int) -> RegistryChangeBatch:
