@@ -579,6 +579,9 @@ def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) 
     trusted = service.snapshot_trust_state()
 
     assert sealed["seal_status"] == "complete"
+    assert sealed["timings_ms"]["sqlite_open"] >= 0
+    assert sealed["timings_ms"]["integrity_check"] >= 0
+    assert sealed["timings_ms"]["checkpoint"] >= 0
     assert trusted["trusted_snapshot"] is True
     assert trusted["sqlite_integrity_mode"] == "quick_check"
     assert trusted["shutdown_request_id"] == "shutdown.1"

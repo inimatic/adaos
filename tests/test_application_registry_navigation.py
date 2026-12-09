@@ -30,7 +30,6 @@ from adaos.services.applications.release_interface import (
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
 from adaos.services.applications.store import ApplicationStore
-from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
 
 def digest(text):
@@ -154,6 +153,37 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
     selected = runtime_selection.selected_application(ctx, "desktop", "scenario", "helper", workspace_is_dev=False)
     assert selected.release_digest == r.beta.release_digest
     assert runtime_selection.selected_application(ctx, "other", "scenario", "helper", workspace_is_dev=False) is None
+
+
+def test_catalog_candidate_read_logs_sqlite_open_and_read_phases(registry, monkeypatch):
+    from adaos.services.applications import read_observation
+
+    messages = []
+
+    def capture(message, *args):
+        messages.append(message % args)
+
+    monkeypatch.setattr(read_observation._log, "debug", capture)
+    monkeypatch.setattr(read_observation._log, "info", capture)
+
+    page = registry.nav.catalog_candidates(
+        installed_only=False,
+        catalog_only=False,
+        available_only=False,
+        include_projects=False,
+        owner_application_id="",
+        query="",
+        offset=0,
+        limit=10,
+        local_publisher_ref="subnet:publisher",
+    )
+
+    assert page is not None
+    assert len(messages) == 1
+    assert "operation=application_registry.catalog_candidates" in messages[0]
+    assert "apreg.sqlite_open" in messages[0]
+    assert "apreg.sqlite_read" in messages[0]
+    assert "subnet:publisher" not in messages[0]
 
 
 @pytest.mark.parametrize(
@@ -324,7 +354,7 @@ def test_rebuild_prepares_only_exact_referenced_releases(registry, monkeypatch):
 
 def test_unsealed_epoch_requires_authority_rebuild(registry):
     r = registry
-    first = r.projection.start_epoch(runtime_instance_id="first")
+    r.projection.start_epoch(runtime_instance_id="first")
     r.nav.rebuild(r.store)
     assert r.nav.lookup("scenario:editor", runtime=True) == ("sample",)
     # The prior open epoch is deliberately not a reusable current view.

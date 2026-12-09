@@ -850,8 +850,13 @@ class ApplicationRegistryProjection:
         shutdown_scope: str | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
     ) -> dict[str, Any]:
+        lock_started = time.perf_counter()
         with mutation_lock(self.lock_path):
-            with self._connect() as con:
+            mutation_lock_wait_ms = round((time.perf_counter() - lock_started) * 1000.0, 3)
+            open_started = time.perf_counter()
+            connection = self._connect()
+            sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
+            with closing(connection) as con:
                 row = con.execute(
                     "SELECT * FROM projection_epoch WHERE epoch_id=?",
                     (str(epoch_id or "").strip(),),
@@ -860,13 +865,23 @@ class ApplicationRegistryProjection:
                     raise ApplicationRegistryProjectionError(
                         f"projection epoch not found: {epoch_id}"
                     )
+                watermark_started = time.perf_counter()
                 source_watermark = self._source_watermark(con)
+                source_watermark_ms = round((time.perf_counter() - watermark_started) * 1000.0, 3)
+                digest_started = time.perf_counter()
                 projection_digest = self._projection_digest(con)
+                projection_digest_ms = round((time.perf_counter() - digest_started) * 1000.0, 3)
+                integrity_started = time.perf_counter()
                 integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+                integrity_check_ms = round((time.perf_counter() - integrity_started) * 1000.0, 3)
+                checkpoint_started = time.perf_counter()
                 checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                checkpoint_ms = round((time.perf_counter() - checkpoint_started) * 1000.0, 3)
+                pending_started = time.perf_counter()
                 pending_navigation = int(con.execute(
                     "SELECT count(*) FROM application_navigation_intent"
                 ).fetchone()[0])
+                pending_navigation_ms = round((time.perf_counter() - pending_started) * 1000.0, 3)
                 if str(integrity) != "ok":
                     seal_status = "integrity_failed"
                 elif checkpoint is None or checkpoint[0] != 0:
@@ -892,6 +907,15 @@ class ApplicationRegistryProjection:
                     "projection_digest": projection_digest,
                     "integrity": str(integrity),
                     "checkpoint": list(checkpoint) if checkpoint is not None else None,
+                    "timings_ms": {
+                        "mutation_lock_wait": mutation_lock_wait_ms,
+                        "sqlite_open": sqlite_open_ms,
+                        "source_watermark": source_watermark_ms,
+                        "projection_digest": projection_digest_ms,
+                        "integrity_check": integrity_check_ms,
+                        "checkpoint": checkpoint_ms,
+                        "pending_navigation": pending_navigation_ms,
+                    },
                     "sealed_at": timestamp,
                     "completed_at": timestamp,
                 }

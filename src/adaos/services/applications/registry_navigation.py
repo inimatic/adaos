@@ -22,7 +22,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-from pathlib import Path
 import sqlite3
 from threading import Lock
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -42,7 +41,7 @@ from .release_interface import (
     prepare_release_interface,
     valid_prepared_interface,
 )
-from .read_observation import read_phase
+from .read_observation import observe_read, read_phase
 from .registry_grants import AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references
 
 
@@ -862,6 +861,7 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1
 
+    @observe_read("application_registry.invocation_launch_profile")
     def invocation_launch_profile(
         self, webspace_id: str, scenario_id: str, identity: Mapping[str, Any],
         surfaces: list[dict[str, str]],
@@ -880,6 +880,7 @@ class ApplicationNavigationProjection:
         summary = operation_summary_payload(value.to_dict())
         self._finish(intent, lambda con: apply_operation_summary(con, summary))
 
+    @observe_read("application_registry.operation_candidates")
     def operation_candidates(self, application_ids: Sequence[str] | None):
         from .registry_operations import operation_candidates
 
@@ -908,6 +909,7 @@ class ApplicationNavigationProjection:
             raise NavigationProjectionUnavailable("registry_rebuilding")
         return state
 
+    @observe_read("application_registry.catalog_candidates")
     def catalog_candidates(self, **request):
         """Internal bounded catalog page under one committed index cut."""
         from .registry_catalog import catalog_candidates
@@ -1130,6 +1132,7 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "delivery", outcome)] += 1
 
+    @observe_read("application_registry.component_candidates")
     def component_candidates(
         self, component_ref: str, *, webspace_id: str = "", installed_compatibility: bool = True,
         trial_only: bool = False,
@@ -1212,6 +1215,7 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "component", outcome)] += 1
 
+    @observe_read("application_registry.lookup")
     def lookup(self, presentation_ref: str, *, runtime: bool) -> tuple[str, ...] | None:
         """Ready empty result is distinct from an unprepared compatibility profile.
 
@@ -1468,7 +1472,8 @@ class ApplicationNavigationProjection:
                             definition = store.get_application(app_id)
                         except FileNotFoundError:
                             definition = None
-                        apply = lambda con: self._apply_definition(con, app_id, definition)
+                        def apply(con):
+                            self._apply_definition(con, app_id, definition)
                     elif intent.fact == "installation":
                         try:
                             installation = store.get_installation(app_id)
@@ -1657,6 +1662,7 @@ class ApplicationNavigationProjection:
             )
             return True
 
+    @observe_read("application_registry.navigation_diagnostics")
     def diagnostics(self) -> dict[str, Any]:
         with _LOOKUP_LOCK:
             counts = {
