@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sqlite3
 from contextlib import closing
@@ -581,6 +582,74 @@ def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) 
     assert trusted["trusted_snapshot"] is True
     assert trusted["sqlite_integrity_mode"] == "quick_check"
     assert trusted["shutdown_request_id"] == "shutdown.1"
+
+
+def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    db_path = state_dir / "applications" / "registry.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    db_path.write_bytes(b"not a SQLite database")
+    original_bytes = db_path.read_bytes()
+    service = ApplicationRegistryProjection(state_dir)
+
+    trust = service.snapshot_trust_state()
+
+    assert trust["trusted_snapshot"] is False
+    assert trust["projection_status"] == "invalid"
+    assert trust["reason"] == "sqlite_database_invalid"
+    assert trust["snapshot_failure_evidence"]["status"] == "retained"
+    with pytest.raises(sqlite3.DatabaseError):
+        service.start_epoch(
+            runtime_instance_id="runtime.corrupt",
+            previous_snapshot_trust=trust,
+        )
+
+    evidence_path = db_path.parent / "snapshot-failure-evidence.json"
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["observations"][-1]["reason"] == "sqlite_database_invalid"
+    assert db_path.read_bytes() == original_bytes
+
+
+def test_quick_check_integrity_failure_is_retained_without_mutating_database(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    service = ApplicationRegistryProjection(state_dir)
+    with closing(service._connect()) as con:
+        con.execute(
+            "CREATE TABLE integrity_probe(id INTEGER PRIMARY KEY, payload TEXT)"
+        )
+        con.executemany(
+            "INSERT INTO integrity_probe(payload) VALUES(?)",
+            [("x" * 1000,) for _ in range(100)],
+        )
+        con.commit()
+        root_page = con.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name='integrity_probe'"
+        ).fetchone()[0]
+        page_size = con.execute("PRAGMA page_size").fetchone()[0]
+        checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        assert checkpoint[0] == 0
+
+    db_path = service.db_path
+    with db_path.open("r+b") as db:
+        db.seek((root_page - 1) * page_size)
+        db.write(b"\x00")
+        db.flush()
+    corrupted_bytes = db_path.read_bytes()
+
+    trust = service.snapshot_trust_state()
+
+    assert trust["trusted_snapshot"] is False
+    assert trust["projection_status"] == "invalid"
+    assert trust["reason"] == "sqlite_integrity_failed"
+    assert trust["integrity"]
+    assert trust["snapshot_failure_evidence"]["status"] == "retained"
+    evidence_path = service.snapshot_failure_evidence_path
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["observations"][-1]["reason"] == "sqlite_integrity_failed"
+    assert evidence["observations"][-1]["integrity_result"] == trust["integrity"]
+    assert db_path.read_bytes() == corrupted_bytes
 
 
 def test_registry_runtime_start_trust_allows_current_open_epoch_to_use_projection(

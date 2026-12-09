@@ -29,6 +29,7 @@ WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND = "workspace_project_manifest"
 APPLICATION_STORE_SOURCE_KIND = "application_store"
 APPLICATION_STORE_RECORD_SOURCE_KIND = "application_store_record"
 RUNTIME_START_SNAPSHOT_TRUST_META_KEY = "runtime_start_snapshot_trust"
+SNAPSHOT_FAILURE_EVIDENCE_MAX_BYTES = 65_536
 ApplicationRegistryStartupStatus = Literal[
     "ready", "warming", "untrusted_rebuild", "invalid", "degraded",
 ]
@@ -274,6 +275,10 @@ class ApplicationRegistryProjection:
     def lock_path(self) -> Path:
         return self.root / ".registry-projection.lock"
 
+    @property
+    def snapshot_failure_evidence_path(self) -> Path:
+        return self.root / "snapshot-failure-evidence.json"
+
     def _connect(self) -> sqlite3.Connection:
         from .applications.registry_navigation import navigation_schema_current
 
@@ -317,9 +322,9 @@ class ApplicationRegistryProjection:
             con = connect()
             try:
                 current = navigation_schema_current(con) and con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-            except sqlite3.OperationalError as exc:
+            except sqlite3.DatabaseError as exc:
                 con.close()
-                if not busy(exc):
+                if not isinstance(exc, sqlite3.OperationalError) or not busy(exc):
                     raise
                 # Another local owner can be establishing WAL/schema on a
                 # fresh database. Retry only under the initialization lock.
@@ -667,23 +672,42 @@ class ApplicationRegistryProjection:
                 "projection_status": "untrusted_rebuild",
                 "sqlite_integrity_ms": 0.0,
             }
-        with self._connect() as con:
-            row = con.execute(
-                """
-                SELECT *
-                FROM projection_epoch
-                ORDER BY started_at DESC, rowid DESC
-                LIMIT 1
-                """
-            ).fetchone()
-            # The complete integrity check walks every index and used to add
-            # double-digit seconds to every cold runtime start on the real
-            # registry.  The projection is still fully checked when an epoch
-            # is sealed; startup only needs SQLite's bounded structural check
-            # before deciding whether the sealed snapshot can be reused.
-            integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+        try:
+            with closing(self._connect()) as con:
+                row = con.execute(
+                    """
+                    SELECT *
+                    FROM projection_epoch
+                    ORDER BY started_at DESC, rowid DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                # The complete integrity check walks every index and used to add
+                # double-digit seconds to every cold runtime start on the real
+                # registry.  The projection is still fully checked when an epoch
+                # is sealed; startup only needs SQLite's bounded structural check
+                # before deciding whether the sealed snapshot can be reused.
+                integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+        except sqlite3.DatabaseError as exc:
+            error_reason = self._snapshot_database_error_reason(exc)
+            evidence = self._record_snapshot_failure_evidence(
+                reason=error_reason,
+                error=exc,
+            )
+            return {
+                "trusted_snapshot": False,
+                "reason": error_reason,
+                "projection_status": "invalid" if error_reason == "sqlite_database_invalid" else "untrusted_rebuild",
+                "sqlite_integrity_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                "sqlite_integrity_mode": "quick_check",
+                "snapshot_failure_evidence": evidence,
+            }
         integrity_ms = round((time.perf_counter() - started) * 1000.0, 3)
         if str(integrity) != "ok":
+            evidence = self._record_snapshot_failure_evidence(
+                reason="sqlite_integrity_failed",
+                integrity_result=str(integrity),
+            )
             return {
                 "trusted_snapshot": False,
                 "reason": "sqlite_integrity_failed",
@@ -691,6 +715,7 @@ class ApplicationRegistryProjection:
                 "sqlite_integrity_ms": integrity_ms,
                 "sqlite_integrity_mode": "quick_check",
                 "integrity": str(integrity),
+                "snapshot_failure_evidence": evidence,
             }
         if row is None:
             return {
@@ -734,7 +759,7 @@ class ApplicationRegistryProjection:
                 "reason": "registry_projection_absent",
                 "projection_status": "untrusted_rebuild",
             }
-        with self._connect() as con:
+        with closing(self._connect()) as con:
             payload = self._get_meta(con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, None)
         if not isinstance(payload, Mapping):
             return {
@@ -2179,15 +2204,10 @@ class ApplicationRegistryProjection:
     def _unavailable_diagnostics(
         self, exc: sqlite3.DatabaseError, *, started: float,
     ) -> dict[str, Any]:
-        error_code = getattr(exc, "sqlite_errorcode", None)
-        base_error_code = int(error_code) & 0xFF if error_code is not None else None
-        error_text = str(exc).casefold()
-        invalid = base_error_code in {
-            getattr(sqlite3, "SQLITE_CORRUPT", -1),
-            getattr(sqlite3, "SQLITE_NOTADB", -1),
-        } or any(marker in error_text for marker in ("database disk image is malformed", "file is not a database"))
+        reason = self._snapshot_database_error_reason(exc)
+        evidence = self._record_snapshot_failure_evidence(reason=reason, error=exc)
+        invalid = reason == "sqlite_database_invalid"
         status = "invalid" if invalid else "degraded"
-        reason = "sqlite_database_invalid" if invalid else "registry_projection_database_unavailable"
         projection_status = "invalid" if invalid else "untrusted_rebuild"
         trust = {
             "trusted_snapshot": False,
@@ -2205,6 +2225,7 @@ class ApplicationRegistryProjection:
             "startup_status_reason": reason,
             "diagnostics_available": False,
             "diagnostics_error": _bounded_error(exc),
+            "snapshot_failure_evidence": evidence,
             "navigation": {
                 "status": "unavailable",
                 "pending_intents": None,
@@ -2235,8 +2256,153 @@ class ApplicationRegistryProjection:
             "query_ms": round((time.perf_counter() - started) * 1000.0, 3),
         }
 
+    @staticmethod
+    def _snapshot_database_error_reason(exc: sqlite3.DatabaseError) -> str:
+        error_code = getattr(exc, "sqlite_errorcode", None)
+        base_error_code = int(error_code) & 0xFF if error_code is not None else None
+        error_text = str(exc).casefold()
+        invalid = base_error_code in {
+            getattr(sqlite3, "SQLITE_CORRUPT", -1),
+            getattr(sqlite3, "SQLITE_NOTADB", -1),
+        } or any(
+            marker in error_text
+            for marker in ("database disk image is malformed", "file is not a database")
+        )
+        return "sqlite_database_invalid" if invalid else "registry_projection_database_unavailable"
+
+    def _load_snapshot_failure_evidence(self) -> dict[str, Any] | None:
+        path = self.snapshot_failure_evidence_path
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            if path.stat().st_size > SNAPSHOT_FAILURE_EVIDENCE_MAX_BYTES:
+                return {"status": "unavailable", "reason": "evidence_record_too_large"}
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return {"status": "unavailable", "reason": "evidence_record_unreadable"}
+        if not isinstance(payload, Mapping) or payload.get("schema") != (
+            "adaos.application.registry_snapshot_failure_evidence.v1"
+        ):
+            return {"status": "unavailable", "reason": "evidence_record_invalid"}
+        observations = payload.get("observations")
+        if not isinstance(observations, list):
+            return {"status": "unavailable", "reason": "evidence_record_invalid"}
+        return {
+            "status": "retained",
+            "observations": [
+                dict(item) for item in observations[-8:] if isinstance(item, Mapping)
+            ],
+        }
+
+    def _record_snapshot_failure_evidence(
+        self,
+        *,
+        reason: str,
+        error: sqlite3.DatabaseError | None = None,
+        integrity_result: str | None = None,
+    ) -> dict[str, Any]:
+        path = self.snapshot_failure_evidence_path
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            stat = self.db_path.stat()
+            database = {
+                "file_name": self.db_path.name,
+                "size_bytes": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        except OSError as exc:
+            database = {
+                "file_name": self.db_path.name,
+                "stat_error": type(exc).__name__,
+            }
+
+        error_code = getattr(error, "sqlite_errorcode", None) if error else None
+        error_name = getattr(error, "sqlite_errorname", None) if error else None
+        error_text = _bounded_error(error)[:256] if error else None
+        fingerprint = _digest(
+            {
+                "reason": reason,
+                "database": database,
+                "sqlite_errorcode": error_code,
+                "sqlite_errorname": error_name,
+                "integrity_result": str(integrity_result or "")[:256],
+            }
+        )
+        try:
+            payload: dict[str, Any] = {
+                "schema": "adaos.application.registry_snapshot_failure_evidence.v1",
+                "observations": [],
+            }
+            if path.is_file() and not path.is_symlink():
+                if path.stat().st_size > SNAPSHOT_FAILURE_EVIDENCE_MAX_BYTES:
+                    return {
+                        "status": "unavailable",
+                        "record_id": fingerprint,
+                        "reason": "evidence_record_too_large",
+                    }
+                try:
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError):
+                    existing = None
+                if (
+                    isinstance(existing, Mapping)
+                    and existing.get("schema") == payload["schema"]
+                    and isinstance(existing.get("observations"), list)
+                ):
+                    payload["observations"] = [
+                        dict(item)
+                        for item in existing["observations"]
+                        if isinstance(item, Mapping)
+                    ][-8:]
+
+            observations = payload["observations"]
+            if not any(item.get("record_id") == fingerprint for item in observations):
+                observations.append(
+                    {
+                        "record_id": fingerprint,
+                        "observed_at": _now(),
+                        "reason": reason,
+                        "database": database,
+                        "sqlite_errorcode": error_code,
+                        "sqlite_errorname": error_name,
+                        "integrity_result": str(integrity_result or "")[:256] or None,
+                        "error": error_text,
+                    }
+                )
+                payload["observations"] = observations[-8:]
+                temporary = self.root / f".snapshot-failure-evidence.{uuid.uuid4().hex}.tmp"
+                descriptor = os.open(
+                    temporary,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+                try:
+                    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+                        stream.write(_json_pretty(payload))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temporary, path)
+                finally:
+                    try:
+                        temporary.unlink()
+                    except FileNotFoundError:
+                        pass
+            retained = self._load_snapshot_failure_evidence()
+            return {
+                "status": "retained" if retained else "unavailable",
+                "record_id": fingerprint,
+                "observation_count": len(payload["observations"]),
+                **({"reason": retained.get("reason")} if retained and retained.get("reason") else {}),
+            }
+        except OSError as exc:
+            return {
+                "status": "unavailable",
+                "record_id": fingerprint,
+                "reason": type(exc).__name__,
+            }
+
     def _diagnostics_payload(self, *, started: float) -> dict[str, Any]:
-        with self._connect() as con:
+        with closing(self._connect()) as con:
             source_counts = con.execute(
                 """
                 SELECT source_kind, validation_status, COUNT(*) AS count
@@ -2305,6 +2471,7 @@ class ApplicationRegistryProjection:
             "startup_status_reason": startup_status_reason,
             "diagnostics_available": True,
             "diagnostics_error": None,
+            "snapshot_failure_evidence": self._load_snapshot_failure_evidence(),
             "navigation": navigation,
             "epoch": epoch,
             "seal_receipt": seal_receipt,

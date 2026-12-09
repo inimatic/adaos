@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,6 +48,7 @@ def test_application_registry_diagnostics_api_surfaces_invalid_database(tmp_path
     db_path = state_dir / "applications" / "registry.sqlite3"
     db_path.parent.mkdir(parents=True)
     db_path.write_bytes(b"not a SQLite database")
+    original_bytes = db_path.read_bytes()
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: str(state_dir)))
 
     app = FastAPI()
@@ -64,6 +67,28 @@ def test_application_registry_diagnostics_api_surfaces_invalid_database(tmp_path
     assert payload["projection_status"] == "invalid"
     assert payload["diagnostics_available"] is False
     assert payload["diagnostics_error"]
+    assert payload["snapshot_failure_evidence"]["status"] == "retained"
+    evidence_path = db_path.parent / "snapshot-failure-evidence.json"
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["schema"] == "adaos.application.registry_snapshot_failure_evidence.v1"
+    assert evidence["observations"][-1]["reason"] == "sqlite_database_invalid"
+    assert evidence["observations"][-1]["database"]["size_bytes"] == len(original_bytes)
+    assert db_path.read_bytes() == original_bytes
+
+    repeated = client.get("/api/application-registry/diagnostics").json()
+    assert repeated["snapshot_failure_evidence"]["status"] == "retained"
+    assert len(json.loads(evidence_path.read_text(encoding="utf-8"))["observations"]) == 1
+
+    db_path.unlink()
+    replacement = ApplicationRegistryProjection(state_dir)
+    with closing(replacement._connect()):
+        pass
+    recovered = client.get("/api/application-registry/diagnostics").json()
+    assert recovered["diagnostics_available"] is True
+    assert recovered["snapshot_failure_evidence"]["status"] == "retained"
+    assert recovered["snapshot_failure_evidence"]["observations"][-1]["record_id"] == (
+        payload["snapshot_failure_evidence"]["record_id"]
+    )
 
 
 def test_application_registry_diagnostics_api_degrades_when_database_cannot_open(
@@ -90,6 +115,7 @@ def test_application_registry_diagnostics_api_degrades_when_database_cannot_open
     assert payload["projection_status"] == "untrusted_rebuild"
     assert payload["diagnostics_available"] is False
     assert payload["diagnostics_error"]
+    assert payload["snapshot_failure_evidence"]["status"] == "retained"
 
 
 def test_application_registry_diagnostics_require_prepared_operations(tmp_path: Path) -> None:
