@@ -23,6 +23,35 @@ class SupervisorMonitoringService:
         manager: Any,
         operations: SupervisorMonitoringOperations,
     ) -> None:
+        # Runtime authority has a short publication lease. Do not make its
+        # observation wait for sidecar code hashing, update diagnostics,
+        # profile policy or upstream maintenance in the auxiliary loop.
+        health_task = asyncio.create_task(
+            self._runtime_health_loop(manager, operations),
+            name="supervisor-runtime-health",
+        )
+        try:
+            await self._maintenance_loop(manager, operations)
+        finally:
+            health_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await health_task
+
+    async def _runtime_health_loop(
+        self, manager: Any, operations: SupervisorMonitoringOperations,
+    ) -> None:
+        while not manager._stopping:
+            try:
+                await manager._maybe_self_heal_runtime()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                operations.logger.warning("runtime health observation failed", exc_info=True)
+            await asyncio.sleep(1.0)
+
+    async def _maintenance_loop(
+        self, manager: Any, operations: SupervisorMonitoringOperations,
+    ) -> None:
         while True:
             await asyncio.sleep(1.0)
             manager._monitor_last_iteration_at = time.time()
@@ -337,8 +366,6 @@ class SupervisorMonitoringService:
                     await manager._maybe_maintain_required_upstream_link()
                 except Exception:
                     operations.logger.warning("required-upstream-link supervisor watchdog failed", exc_info=True)
-                if await manager._maybe_self_heal_runtime():
-                    continue
                 continue
             manager._last_exit_code = int(rc)
             manager._last_exit_at = time.time()
