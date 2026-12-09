@@ -232,6 +232,52 @@ def test_node_registry_concurrent_writes_keep_one_contiguous_sequence(
     assert len({item["node_id"] for item in result["changes"]}) == 8
 
 
+def test_node_registry_checkpoint_ahead_of_recovered_owner_requires_resync(
+    tmp_path: Path,
+) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    repo = SubnetRepo(sql)
+    node = {
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "kitchen", "last_seen": 1.0,
+    }
+    repo.upsert_node(node)
+    previous = repo.node_registry_snapshot()
+    repo.upsert_node({**node, "roles": ["member", "admin"]})
+    newer = repo.node_registry_snapshot()
+    assert newer["sequence"] == 2
+
+    # Model the prior reconstructible SQLite state being recovered after a
+    # recent commit rollback. Consumers that had persisted cut 2 must resync.
+    with sql.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "UPDATE subnet_nodes SET roles_json='[\"member\"]', resource_revision=1 WHERE node_id=?",
+            ("member-1",),
+        )
+        con.execute("DELETE FROM subnet_node_registry_changes WHERE sequence=2")
+        con.execute(
+            "UPDATE subnet_node_registry_state SET sequence=1 WHERE singleton=1"
+        )
+        con.commit()
+
+    changes = repo.node_registry_changes(
+        epoch_id=newer["epoch_id"], after_sequence=newer["sequence"], limit=10,
+    )
+    page = repo.node_registry_page(
+        epoch_id=newer["epoch_id"], sequence=newer["sequence"],
+    )
+    found = repo.node_registry_get(
+        "member-1", epoch_id=newer["epoch_id"], sequence=newer["sequence"],
+    )
+    assert changes["status"] == "resync_required"
+    assert page["status"] == "resync_required" and not page["records"]
+    assert found["status"] == "resync_required" and found["record"] is None
+    recovered = repo.node_registry_snapshot()
+    assert recovered["epoch_id"] == previous["epoch_id"]
+    assert recovered["sequence"] == 1
+
+
 def test_node_registry_keyset_pages_use_one_exact_owner_cut(tmp_path: Path) -> None:
     repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
     for index in range(3):
