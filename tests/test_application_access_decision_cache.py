@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from adaos.apps.api import application_access as application_access_api
+from adaos.apps.api.auth import require_token
 from adaos.services.applications import access
 
 
@@ -215,3 +216,30 @@ def test_access_diagnostics_routes_reject_missing_token(monkeypatch, path: str) 
     response = TestClient(app).get(path)
 
     assert response.status_code == 401
+
+
+def test_access_diagnostics_openapi_contracts_include_schema_and_bounded_counts() -> None:
+    app = FastAPI()
+    app.include_router(application_access_api.router)
+    app.dependency_overrides[require_token] = lambda: None
+    schemas = app.openapi()["components"]["schemas"]
+    expected_schemas = {
+        "/application-access/diagnostics/audit-queue":
+            "adaos.application_access_audit_queue_diagnostics.v1",
+        "/application-access/diagnostics/decision-input-cache":
+            "adaos.application_access_input_cache_diagnostics.v1",
+    }
+    for path, expected_schema in expected_schemas.items():
+        response_schema = (
+            app.openapi()["paths"][path]["get"]["responses"]["200"]["content"][
+                "application/json"
+            ]["schema"]
+        )
+        schema_name = response_schema["$ref"].rsplit("/", 1)[-1]
+        properties = schemas[schema_name]["properties"]
+        assert "schema" in properties
+        assert "schema_version" not in properties
+        assert properties["capacity"]["minimum"] == 1
+        response = TestClient(app).get(path)
+        assert response.status_code == 200
+        assert response.json()["schema"] == expected_schema
