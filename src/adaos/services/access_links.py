@@ -6,11 +6,10 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Mapping
 
 from adaos.adapters.db import sqlite as sqlite_db
+from adaos.adapters.db.access_link_store import AccessLinkTransaction, access_link_transaction
 
 LinkKind = Literal["browser", "member", "redevice"]
 
-_NS = "access_links"
-_KEY = "registry"
 _DEFAULT_BROWSER_SESSION_ONLINE_STALE_S = 300.0
 _UNSET = object()
 
@@ -40,38 +39,6 @@ def _iso_from_ts(value: float | int | None) -> str | None:
     if token <= 0:
         return None
     return datetime.fromtimestamp(token, tz=timezone.utc).replace(microsecond=0).isoformat()
-
-
-def _load_registry() -> dict[str, Any]:
-    payload = sqlite_db.durable_state_get(_NS, _KEY) or {}
-    browsers = payload.get("browsers")
-    members = payload.get("members")
-    redevices = payload.get("redevices")
-    return {
-        "browsers": dict(browsers) if isinstance(browsers, Mapping) else {},
-        "members": dict(members) if isinstance(members, Mapping) else {},
-        "redevices": dict(redevices) if isinstance(redevices, Mapping) else {},
-    }
-
-
-def _save_registry(registry: Mapping[str, Any]) -> None:
-    sqlite_db.durable_state_put(
-        _NS,
-        _KEY,
-        {
-            "browsers": dict(registry.get("browsers") or {}),
-            "members": dict(registry.get("members") or {}),
-            "redevices": dict(registry.get("redevices") or {}),
-        },
-    )
-
-
-def _entry_bucket(kind: LinkKind) -> str:
-    if kind == "browser":
-        return "browsers"
-    if kind == "redevice":
-        return "redevices"
-    return "members"
 
 
 def _normalize_text_list(value: Any) -> list[str]:
@@ -279,7 +246,7 @@ def _merge_redevice_entries(
 
 
 def _redevice_entry_for_write(
-    registry: dict[str, Any],
+    registry: AccessLinkTransaction,
     entry_id: str,
     patch: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -299,19 +266,15 @@ def _redevice_entry_for_write(
     if raw_existing is not None and requested_id != canonical_id:
         entry = _merge_redevice_entries(entry, raw_existing, entry_id=canonical_id)
 
-    bucket = registry.get("redevices")
-    if isinstance(bucket, dict):
-        for alias_id, raw in list(bucket.items()):
-            alias_token = _text(alias_id)
-            if not alias_token or alias_token == canonical_id:
-                continue
-            if not isinstance(raw, Mapping):
-                continue
-            alias_entry = _normalize_entry("redevice", alias_token, raw)
-            if _redevice_canonical_entry_id(alias_token, alias_entry) != canonical_id:
-                continue
-            entry = _merge_redevice_entries(entry, alias_entry, entry_id=canonical_id)
-            bucket.pop(alias_token, None)
+    for alias_id, raw in registry.entries("redevice"):
+        alias_token = _text(alias_id)
+        if not alias_token or alias_token == canonical_id:
+            continue
+        alias_entry = _normalize_entry("redevice", alias_token, raw)
+        if _redevice_canonical_entry_id(alias_token, alias_entry) != canonical_id:
+            continue
+        entry = _merge_redevice_entries(entry, alias_entry, entry_id=canonical_id)
+        registry.delete("redevice", alias_token)
     entry["id"] = canonical_id
     entry["kind"] = "redevice"
     return canonical_id, entry
@@ -497,37 +460,21 @@ def _normalize_entry(kind: LinkKind, entry_id: str, raw: Mapping[str, Any] | Non
     return entry
 
 
-def _get_entry(registry: Mapping[str, Any], kind: LinkKind, entry_id: str) -> dict[str, Any] | None:
+def _get_entry(registry: AccessLinkTransaction, kind: LinkKind, entry_id: str) -> dict[str, Any] | None:
     token = str(entry_id or "").strip()
     if not token:
         return None
-    bucket = registry.get(_entry_bucket(kind))
-    if not isinstance(bucket, Mapping):
-        return None
-    raw = bucket.get(token)
-    if not isinstance(raw, Mapping):
-        return None
-    return _normalize_entry(kind, token, raw)
+    raw = registry.get(kind, token)
+    return _normalize_entry(kind, token, raw) if raw is not None else None
 
 
-def _put_entry(registry: dict[str, Any], kind: LinkKind, entry: Mapping[str, Any]) -> dict[str, Any]:
+def _put_entry(registry: AccessLinkTransaction, kind: LinkKind, entry: Mapping[str, Any]) -> dict[str, Any]:
     token = str(entry.get("id") or "").strip()
     if not token:
         raise ValueError("entry id is required")
-    bucket_name = _entry_bucket(kind)
-    bucket = registry.setdefault(bucket_name, {})
-    if not isinstance(bucket, dict):
-        bucket = {}
-        registry[bucket_name] = bucket
     normalized = _normalize_entry(kind, token, entry)
-    bucket[token] = normalized
+    registry.put(kind, token, normalized)
     return normalized
-
-
-def _delete_entry(registry: dict[str, Any], kind: LinkKind, entry_id: str) -> None:
-    bucket = registry.get(_entry_bucket(kind))
-    if isinstance(bucket, dict):
-        bucket.pop(str(entry_id or "").strip(), None)
 
 
 def _is_expired(entry: Mapping[str, Any], *, now: float | None = None) -> bool:
@@ -539,17 +486,6 @@ def _is_expired(entry: Mapping[str, Any], *, now: float | None = None) -> bool:
     except Exception:
         return False
     return expiry > 0 and expiry <= float(now if now is not None else _now_ts())
-
-
-def _purge_expired_browsers(registry: dict[str, Any]) -> None:
-    bucket = registry.get("browsers")
-    if not isinstance(bucket, dict):
-        return
-    now = _now_ts()
-    for entry_id in list(bucket.keys()):
-        entry = _normalize_entry("browser", entry_id, bucket.get(entry_id))
-        if _is_expired(entry, now=now):
-            bucket.pop(entry_id, None)
 
 
 def _updated(entry: dict[str, Any]) -> dict[str, Any]:
@@ -777,34 +713,25 @@ def _emit_entity_event_envelopes(events: list[Mapping[str, Any]] | tuple[Mapping
 
 
 def get_link(kind: LinkKind, entry_id: str) -> dict[str, Any] | None:
-    registry = _load_registry()
-    if kind == "browser":
-        _purge_expired_browsers(registry)
-    entry = _get_entry(registry, kind, entry_id)
-    if entry is None:
-        return None
-    if kind == "browser" and _is_expired(entry):
+    with access_link_transaction() as registry:
+        entry = _get_entry(registry, kind, entry_id)
+    if entry is None or (kind == "browser" and _is_expired(entry)):
         return None
     return entry
 
 
 def list_links(kind: LinkKind | None = None) -> list[dict[str, Any]]:
-    registry = _load_registry()
-    _purge_expired_browsers(registry)
     result: list[dict[str, Any]] = []
     kinds: list[LinkKind] = [kind] if kind else ["browser", "member", "redevice"]
     now = _now_ts()
-    for token in kinds:
-        bucket = registry.get(_entry_bucket(token))
-        if not isinstance(bucket, Mapping):
+    with access_link_transaction() as registry:
+        raw_rows = [(token, entry_id, raw) for token in kinds
+                    for entry_id, raw in registry.entries(token)]
+    for token, entry_id, raw in raw_rows:
+        entry = _normalize_entry(token, entry_id, raw)
+        if token == "browser" and _is_expired(entry, now=now):
             continue
-        for entry_id, raw in bucket.items():
-            if not isinstance(raw, Mapping):
-                continue
-            entry = _normalize_entry(token, str(entry_id or "").strip(), raw)
-            if token == "browser" and _is_expired(entry, now=now):
-                continue
-            result.append(entry)
+        result.append(entry)
     result.sort(
         key=lambda item: (
             0 if item.get("access_class") == "device" else 1,
@@ -816,11 +743,15 @@ def list_links(kind: LinkKind | None = None) -> list[dict[str, Any]]:
 
 
 def authorize_link(kind: LinkKind, entry_id: str) -> tuple[bool, str | None]:
-    if kind == "member" and member_departure(entry_id):
+    token = str(entry_id or "").strip()
+    if kind == "member" and member_departure(token):
         return False, "deleted"
-    entry = get_link(kind, entry_id)
-    if entry is None:
+    # No presence read, no expiry sweep, and no inventory traversal.
+    with access_link_transaction() as registry:
+        raw = registry.facts(kind, token)
+    if raw is None:
         return True, None
+    entry = _normalize_entry(kind, token, raw)
     if str(entry.get("admission_policy") or "").strip().lower() == "deny":
         return False, "denied"
     if bool(entry.get("revoked")):
@@ -840,15 +771,14 @@ def assign_browser_parent_device(entry_id: str, parent_device_ref: str | None) -
         token = token.split("::", 1)[0].strip()
     if not token:
         return None
-    registry = _load_registry()
-    entry = _get_entry(registry, "browser", token)
-    if entry is None:
-        return None
-    previous = dict(entry)
-    entry["parent_device_ref"] = str(parent_device_ref or "").strip() or None
-    entry = _updated(entry)
-    saved = _put_entry(registry, "browser", entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, "browser", token)
+        if entry is None:
+            return None
+        previous = dict(entry)
+        entry["parent_device_ref"] = str(parent_device_ref or "").strip() or None
+        entry = _updated(entry)
+        saved = _put_entry(registry, "browser", entry)
     _emit_entity_registry_changed_if_needed(
         "browser", previous, saved, reason="browser_parent_device.changed"
     )
@@ -980,71 +910,69 @@ def touch_browser_session(
     token = str(device_id or "").strip()
     if not token:
         return None
-    registry = _load_registry()
-    _purge_expired_browsers(registry)
-    entry = _get_entry(registry, "browser", token) or _normalize_entry("browser", token, {})
-    previous = dict(entry)
-    entry.setdefault("display_name", "")
-    entry.setdefault("access_class", "device")
-    entry.setdefault("autorotate", True)
-    entry.setdefault("lifetime_mode", "permanent")
-    entry["last_seen_at"] = _now_ts()
-    if webspace_id is not None:
-        entry["last_webspace_id"] = str(webspace_id or "").strip() or None
-    if connection_state is not None:
-        entry["connection_state"] = str(connection_state or "").strip().lower() or None
-    if online is not None:
-        entry["online"] = bool(online)
-    if browser_family is not None:
-        entry["browser_family"] = str(browser_family or "").strip() or None
-    if browser_origin is not None:
-        entry["browser_origin"] = str(browser_origin or "").strip() or None
-    if browser_zone is not None:
-        entry["browser_zone"] = str(browser_zone or "").strip() or None
-    if device_display_name is not None:
-        entry["device_display_name"] = str(device_display_name or "").strip() or None
-    if endpoint_display_name is not None:
-        entry["display_name"] = str(endpoint_display_name or "").strip()
-    if os_name is not None:
-        entry["os_name"] = str(os_name or "").strip() or None
-    if form_factor is not None:
-        entry["form_factor"] = str(form_factor or "").strip() or None
-    if user_agent is not None:
-        entry["user_agent"] = str(user_agent or "").strip() or None
-    if client_build_id is not None:
-        entry["client_build_id"] = str(client_build_id or "").strip() or None
-    if client_build_version is not None:
-        entry["client_build_version"] = str(client_build_version or "").strip() or None
-    media_patch = _browser_media_control_patch(
-        media_audio_input_device_id=media_audio_input_device_id,
-        media_audio_input_label=media_audio_input_label,
-        media_audio_output_device_id=media_audio_output_device_id,
-        media_audio_output_label=media_audio_output_label,
-        media_volume=media_volume,
-        media_muted=media_muted,
-        media_audio_input_supported=media_audio_input_supported,
-        media_audio_output_supported=media_audio_output_supported,
-        media_audio_output_selection_supported=media_audio_output_selection_supported,
-        media_route_status_level=media_route_status_level,
-        media_route_status_state=media_route_status_state,
-        media_route_status_reason=media_route_status_reason,
-        media_route_status_detail=media_route_status_detail,
-        media_route_checked_at=media_route_checked_at,
-        media_route_recent_device_change=media_route_recent_device_change,
-        media_route_bluetooth_profile_hint=media_route_bluetooth_profile_hint,
-        media_route_output_routed=media_route_output_routed,
-        media_route_input_applied=media_route_input_applied,
-    )
-    if media_patch:
-        current_media = _mapping(entry.get("media_control"))
-        current_capabilities = _mapping(current_media.get("capabilities"))
-        next_capabilities = _mapping(media_patch.get("capabilities"))
-        if next_capabilities:
-            media_patch["capabilities"] = {**current_capabilities, **next_capabilities}
-        entry["media_control"] = {**current_media, **media_patch}
-    entry = _updated(entry)
-    saved = _put_entry(registry, "browser", entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, "browser", token) or _normalize_entry("browser", token, {})
+        previous = dict(entry)
+        entry.setdefault("display_name", "")
+        entry.setdefault("access_class", "device")
+        entry.setdefault("autorotate", True)
+        entry.setdefault("lifetime_mode", "permanent")
+        entry["last_seen_at"] = _now_ts()
+        if webspace_id is not None:
+            entry["last_webspace_id"] = str(webspace_id or "").strip() or None
+        if connection_state is not None:
+            entry["connection_state"] = str(connection_state or "").strip().lower() or None
+        if online is not None:
+            entry["online"] = bool(online)
+        if browser_family is not None:
+            entry["browser_family"] = str(browser_family or "").strip() or None
+        if browser_origin is not None:
+            entry["browser_origin"] = str(browser_origin or "").strip() or None
+        if browser_zone is not None:
+            entry["browser_zone"] = str(browser_zone or "").strip() or None
+        if device_display_name is not None:
+            entry["device_display_name"] = str(device_display_name or "").strip() or None
+        if endpoint_display_name is not None:
+            entry["display_name"] = str(endpoint_display_name or "").strip()
+        if os_name is not None:
+            entry["os_name"] = str(os_name or "").strip() or None
+        if form_factor is not None:
+            entry["form_factor"] = str(form_factor or "").strip() or None
+        if user_agent is not None:
+            entry["user_agent"] = str(user_agent or "").strip() or None
+        if client_build_id is not None:
+            entry["client_build_id"] = str(client_build_id or "").strip() or None
+        if client_build_version is not None:
+            entry["client_build_version"] = str(client_build_version or "").strip() or None
+        media_patch = _browser_media_control_patch(
+            media_audio_input_device_id=media_audio_input_device_id,
+            media_audio_input_label=media_audio_input_label,
+            media_audio_output_device_id=media_audio_output_device_id,
+            media_audio_output_label=media_audio_output_label,
+            media_volume=media_volume,
+            media_muted=media_muted,
+            media_audio_input_supported=media_audio_input_supported,
+            media_audio_output_supported=media_audio_output_supported,
+            media_audio_output_selection_supported=media_audio_output_selection_supported,
+            media_route_status_level=media_route_status_level,
+            media_route_status_state=media_route_status_state,
+            media_route_status_reason=media_route_status_reason,
+            media_route_status_detail=media_route_status_detail,
+            media_route_checked_at=media_route_checked_at,
+            media_route_recent_device_change=media_route_recent_device_change,
+            media_route_bluetooth_profile_hint=media_route_bluetooth_profile_hint,
+            media_route_output_routed=media_route_output_routed,
+            media_route_input_applied=media_route_input_applied,
+        )
+        if media_patch:
+            current_media = _mapping(entry.get("media_control"))
+            current_capabilities = _mapping(current_media.get("capabilities"))
+            next_capabilities = _mapping(media_patch.get("capabilities"))
+            if next_capabilities:
+                media_patch["capabilities"] = {**current_capabilities, **next_capabilities}
+            entry["media_control"] = {**current_media, **media_patch}
+        entry = _updated(entry)
+        saved = _put_entry(registry, "browser", entry)
     _emit_entity_registry_changed_if_needed("browser", previous, saved, reason="browser_session.changed")
     return saved
 
@@ -1062,35 +990,34 @@ def touch_member_link(
         return None
     if member_departure(token):
         return _normalize_entry("member", token, {})
-    registry = _load_registry()
-    entry = _get_entry(registry, "member", token) or _normalize_entry("member", token, {})
-    previous = dict(entry)
-    entry.setdefault("access_class", "device")
-    entry.setdefault("autorotate", True)
-    entry.setdefault("lifetime_mode", "permanent")
-    connected_state = str(connection_state or "").strip().lower()
-    reactivated = False
-    if (
-        not bool(entry.get("revoked"))
-        and str(entry.get("admission_policy") or "").strip().lower() == "detached"
-        and (online is True or connected_state in {"connected", "open", "ready", "online"})
-    ):
-        entry["admission_policy"] = "allow"
-        entry["detached_at"] = None
-        entry["denied_at"] = None
-        reactivated = True
-    if hostname is not None:
-        entry["hostname"] = str(hostname or "").strip() or None
-    if node_names is not None:
-        entry["node_names"] = [str(item or "").strip() for item in list(node_names or []) if str(item or "").strip()]
-    if online is not None:
-        entry["online"] = bool(online)
-    if connection_state is not None:
-        entry["connection_state"] = str(connection_state or "").strip().lower() or None
-    entry["last_seen_at"] = _now_ts()
-    entry = _updated(entry)
-    saved = _put_entry(registry, "member", entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, "member", token) or _normalize_entry("member", token, {})
+        previous = dict(entry)
+        entry.setdefault("access_class", "device")
+        entry.setdefault("autorotate", True)
+        entry.setdefault("lifetime_mode", "permanent")
+        connected_state = str(connection_state or "").strip().lower()
+        reactivated = False
+        if (
+            not bool(entry.get("revoked"))
+            and str(entry.get("admission_policy") or "").strip().lower() == "detached"
+            and (online is True or connected_state in {"connected", "open", "ready", "online"})
+        ):
+            entry["admission_policy"] = "allow"
+            entry["detached_at"] = None
+            entry["denied_at"] = None
+            reactivated = True
+        if hostname is not None:
+            entry["hostname"] = str(hostname or "").strip() or None
+        if node_names is not None:
+            entry["node_names"] = [str(item or "").strip() for item in list(node_names or []) if str(item or "").strip()]
+        if online is not None:
+            entry["online"] = bool(online)
+        if connection_state is not None:
+            entry["connection_state"] = str(connection_state or "").strip().lower() or None
+        entry["last_seen_at"] = _now_ts()
+        entry = _updated(entry)
+        saved = _put_entry(registry, "member", entry)
     _emit_entity_registry_changed_if_needed("member", previous, saved, reason="member_link.changed")
     if reactivated:
         _emit_member_access_reactivated(token, previous, saved)
@@ -1125,90 +1052,89 @@ def touch_redevice_link(
     requested_token = str(endpoint_id or "").strip()
     if not requested_token:
         return None
-    registry = _load_registry()
-    token, entry = _redevice_entry_for_write(
-        registry,
-        requested_token,
-        {
-            "pair_code": pair_code,
-            "endpoint_policy": endpoint_policy,
-            "endpoint_manifest": endpoint_manifest,
-        },
-    )
-    alias_touch = requested_token != token
-    previous = dict(entry)
-    entry.setdefault("access_class", "device")
-    entry.setdefault("autorotate", True)
-    entry.setdefault("lifetime_mode", "permanent")
-    if display_name is not None:
-        entry["display_name"] = str(display_name or "").strip()
-    if pair_code is not None:
-        incoming_pair_code = str(pair_code or "").strip() or None
-        existing_pair_code = str(entry.get("pair_code") or entry.get("code") or "").strip() or None
-        if not (alias_touch and existing_pair_code and incoming_pair_code and existing_pair_code != incoming_pair_code):
-            entry["pair_code"] = incoming_pair_code
-            entry["code"] = incoming_pair_code
-    if hub_id is not None:
-        entry["hub_id"] = str(hub_id or "").strip() or None
-        entry["subnet_id"] = str(hub_id or "").strip() or None
-    if owner_id is not None:
-        entry["owner_id"] = str(owner_id or "").strip() or None
-    if root_url is not None:
-        entry["root_url"] = str(root_url or "").strip() or None
-    if endpoint_root_url is not None:
-        entry["endpoint_root_url"] = str(endpoint_root_url or "").strip() or None
-    if endpoint_token is not None:
-        entry["endpoint_token"] = str(endpoint_token or "").strip() or None
-    if admission_session_id is not None:
-        entry["admission_session_id"] = str(admission_session_id or "").strip() or None
-    if online is not None:
-        entry["online"] = bool(online)
-    if connection_state is not None:
-        entry["connection_state"] = str(connection_state or "").strip().lower() or None
-    if trust_level is not None:
-        entry["trust_level"] = str(trust_level or "").strip().lower() or None
-    if endpoint_policy is not None:
-        entry["endpoint_policy"] = dict(endpoint_policy)
-    if endpoint_manifest is not None:
-        incoming_manifest = dict(endpoint_manifest)
-        existing_manifest = _mapping(entry.get("endpoint_manifest"))
-        existing_manifest_id = _text(existing_manifest.get("endpoint_id"))
-        incoming_manifest_id = _text(incoming_manifest.get("endpoint_id"))
-        if not (
-            alias_touch
-            and existing_manifest_id
-            and incoming_manifest_id
-            and existing_manifest_id != incoming_manifest_id
-        ):
-            entry["endpoint_manifest"] = incoming_manifest
-    if diagnostic_report is not None:
-        entry["diagnostic_report"] = dict(diagnostic_report)
-    if endpoint_health is not None:
-        entry["endpoint_health"] = dict(endpoint_health)
-    if service_state is not None:
-        entry["service_state"] = dict(service_state)
-    if active_app is not None:
-        entry["active_app"] = dict(active_app)
-    if active_surface is not None:
-        entry["active_surface"] = dict(active_surface)
-    if endpoint_assignment is not None:
-        normalized_assignment = _normalize_endpoint_assignment(endpoint_assignment, fallback_role=assignment, updated_at=_now_ts())
-        entry["endpoint_assignment"] = normalized_assignment
-        entry["assignment"] = str((normalized_assignment or {}).get("role") or "").strip() or None
-        entry["assignment_updated_at"] = (normalized_assignment or {}).get("updated_at") or _now_ts()
-    if assignment is not None:
-        updated_at = _now_ts()
-        entry["assignment"] = str(assignment or "").strip() or None
-        entry["assignment_updated_at"] = updated_at
-        entry["endpoint_assignment"] = _normalize_endpoint_assignment(
-            entry.get("endpoint_assignment"),
-            fallback_role=assignment,
-            updated_at=updated_at,
+    with access_link_transaction(write=True) as registry:
+        token, entry = _redevice_entry_for_write(
+            registry,
+            requested_token,
+            {
+                "pair_code": pair_code,
+                "endpoint_policy": endpoint_policy,
+                "endpoint_manifest": endpoint_manifest,
+            },
         )
-    entry["last_seen_at"] = _now_ts() if last_seen_at is _UNSET else _numeric_or_none(last_seen_at)
-    entry = _updated(entry)
-    saved = _put_entry(registry, "redevice", entry)
-    _save_registry(registry)
+        alias_touch = requested_token != token
+        previous = dict(entry)
+        entry.setdefault("access_class", "device")
+        entry.setdefault("autorotate", True)
+        entry.setdefault("lifetime_mode", "permanent")
+        if display_name is not None:
+            entry["display_name"] = str(display_name or "").strip()
+        if pair_code is not None:
+            incoming_pair_code = str(pair_code or "").strip() or None
+            existing_pair_code = str(entry.get("pair_code") or entry.get("code") or "").strip() or None
+            if not (alias_touch and existing_pair_code and incoming_pair_code and existing_pair_code != incoming_pair_code):
+                entry["pair_code"] = incoming_pair_code
+                entry["code"] = incoming_pair_code
+        if hub_id is not None:
+            entry["hub_id"] = str(hub_id or "").strip() or None
+            entry["subnet_id"] = str(hub_id or "").strip() or None
+        if owner_id is not None:
+            entry["owner_id"] = str(owner_id or "").strip() or None
+        if root_url is not None:
+            entry["root_url"] = str(root_url or "").strip() or None
+        if endpoint_root_url is not None:
+            entry["endpoint_root_url"] = str(endpoint_root_url or "").strip() or None
+        if endpoint_token is not None:
+            entry["endpoint_token"] = str(endpoint_token or "").strip() or None
+        if admission_session_id is not None:
+            entry["admission_session_id"] = str(admission_session_id or "").strip() or None
+        if online is not None:
+            entry["online"] = bool(online)
+        if connection_state is not None:
+            entry["connection_state"] = str(connection_state or "").strip().lower() or None
+        if trust_level is not None:
+            entry["trust_level"] = str(trust_level or "").strip().lower() or None
+        if endpoint_policy is not None:
+            entry["endpoint_policy"] = dict(endpoint_policy)
+        if endpoint_manifest is not None:
+            incoming_manifest = dict(endpoint_manifest)
+            existing_manifest = _mapping(entry.get("endpoint_manifest"))
+            existing_manifest_id = _text(existing_manifest.get("endpoint_id"))
+            incoming_manifest_id = _text(incoming_manifest.get("endpoint_id"))
+            if not (
+                alias_touch
+                and existing_manifest_id
+                and incoming_manifest_id
+                and existing_manifest_id != incoming_manifest_id
+            ):
+                entry["endpoint_manifest"] = incoming_manifest
+        if diagnostic_report is not None:
+            entry["diagnostic_report"] = dict(diagnostic_report)
+        if endpoint_health is not None:
+            entry["endpoint_health"] = dict(endpoint_health)
+        if service_state is not None:
+            entry["service_state"] = dict(service_state)
+        if active_app is not None:
+            entry["active_app"] = dict(active_app)
+        if active_surface is not None:
+            entry["active_surface"] = dict(active_surface)
+        if endpoint_assignment is not None:
+            normalized_assignment = _normalize_endpoint_assignment(endpoint_assignment, fallback_role=assignment, updated_at=_now_ts())
+            entry["endpoint_assignment"] = normalized_assignment
+            entry["assignment"] = str((normalized_assignment or {}).get("role") or "").strip() or None
+            entry["assignment_updated_at"] = (normalized_assignment or {}).get("updated_at") or _now_ts()
+        if assignment is not None:
+            updated_at = _now_ts()
+            entry["assignment"] = str(assignment or "").strip() or None
+            entry["assignment_updated_at"] = updated_at
+            entry["endpoint_assignment"] = _normalize_endpoint_assignment(
+                entry.get("endpoint_assignment"),
+                fallback_role=assignment,
+                updated_at=updated_at,
+            )
+        entry["last_seen_at"] = _now_ts() if last_seen_at is _UNSET else _numeric_or_none(last_seen_at)
+        entry = _updated(entry)
+        saved = _put_entry(registry, "redevice", entry)
     _emit_entity_registry_changed_if_needed("redevice", previous, saved, reason="redevice_link.changed")
     return saved
 
@@ -1225,33 +1151,32 @@ def set_redevice_assignment(
     token = str(endpoint_id or "").strip()
     if not token:
         return None
-    registry = _load_registry()
-    entry = _get_entry(registry, "redevice", token)
-    if entry is None:
-        return None
-    previous = dict(entry)
-    updated_at = _now_ts()
-    role = str(assignment or "").strip() or None
-    entry["assignment"] = role
-    entry["assignment_updated_at"] = updated_at
-    if role:
-        entry["endpoint_assignment"] = _normalize_endpoint_assignment(
-            {
-                "role": role,
-                "updated_at": updated_at,
-                "owner": {
-                    **({"node_id": str(owner_node_id or "").strip()} if str(owner_node_id or "").strip() else {}),
-                    **({"skill_id": str(owner_skill_id or "").strip()} if str(owner_skill_id or "").strip() else {}),
-                },
-                "source": str(source or "").strip(),
-                "reason": str(reason or "").strip(),
-            }
-        )
-    else:
-        entry["endpoint_assignment"] = None
-    entry = _updated(entry)
-    saved = _put_entry(registry, "redevice", entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, "redevice", token)
+        if entry is None:
+            return None
+        previous = dict(entry)
+        updated_at = _now_ts()
+        role = str(assignment or "").strip() or None
+        entry["assignment"] = role
+        entry["assignment_updated_at"] = updated_at
+        if role:
+            entry["endpoint_assignment"] = _normalize_endpoint_assignment(
+                {
+                    "role": role,
+                    "updated_at": updated_at,
+                    "owner": {
+                        **({"node_id": str(owner_node_id or "").strip()} if str(owner_node_id or "").strip() else {}),
+                        **({"skill_id": str(owner_skill_id or "").strip()} if str(owner_skill_id or "").strip() else {}),
+                    },
+                    "source": str(source or "").strip(),
+                    "reason": str(reason or "").strip(),
+                }
+            )
+        else:
+            entry["endpoint_assignment"] = None
+        entry = _updated(entry)
+        saved = _put_entry(registry, "redevice", entry)
     _emit_entity_registry_changed_if_needed("redevice", previous, saved, reason="redevice_assignment.changed")
     return saved
 
@@ -1266,19 +1191,18 @@ def rename_link(
     token = str(entry_id or "").strip()
     if not token:
         raise ValueError("entry id is required")
-    registry = _load_registry()
-    entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
-    previous = dict(entry)
-    entry["display_name"] = str(display_name or "").strip()
-    if node_names is not None:
-        entry["node_names"] = [
-            str(item or "").strip()
-            for item in list(node_names or [])
-            if str(item or "").strip()
-        ]
-    entry = _updated(entry)
-    saved = _put_entry(registry, kind, entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
+        previous = dict(entry)
+        entry["display_name"] = str(display_name or "").strip()
+        if node_names is not None:
+            entry["node_names"] = [
+                str(item or "").strip()
+                for item in list(node_names or [])
+                if str(item or "").strip()
+            ]
+        entry = _updated(entry)
+        saved = _put_entry(registry, kind, entry)
     _emit_entity_registry_changed_if_needed(kind, previous, saved, reason="display_name.changed")
     return saved
 
@@ -1290,14 +1214,12 @@ def rename_browser_device_name(
     token = str(device_id or "").strip()
     if not token:
         raise ValueError("entry id is required")
-    registry = _load_registry()
-    _purge_expired_browsers(registry)
-    entry = _get_entry(registry, "browser", token) or _normalize_entry("browser", token, {})
-    previous = dict(entry)
-    entry["device_display_name"] = str(device_display_name or "").strip()
-    entry = _updated(entry)
-    saved = _put_entry(registry, "browser", entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, "browser", token) or _normalize_entry("browser", token, {})
+        previous = dict(entry)
+        entry["device_display_name"] = str(device_display_name or "").strip()
+        entry = _updated(entry)
+        saved = _put_entry(registry, "browser", entry)
     _emit_entity_registry_changed_if_needed("browser", previous, saved, reason="device_display_name.changed")
     return saved
 
@@ -1318,10 +1240,7 @@ def add_link_alias(
     alias_text = str(alias or "").strip()
     if not token:
         return {"ok": False, "status": "invalid", "error": "entry_id_required"}
-    registry = _load_registry()
-    if kind == "browser":
-        _purge_expired_browsers(registry)
-    entry = _get_entry(registry, kind, token)
+    entry = get_link(kind, token)
     if entry is None:
         return {
             "ok": False,
@@ -1376,27 +1295,31 @@ def add_link_alias(
             "device_ref": f"{kind}:{token}",
         }
 
-    label = {
-        "text": alias_text,
-        "locale": str(locale or "und").strip() or "und",
-        "role": "alias",
-        "status": "confirmed",
-        "source": source,
-        "created_at": _now_ts(),
-    }
-    if actor:
-        label["actor"] = str(actor or "").strip()
-    if request_id:
-        label["request_id"] = str(request_id or "").strip()
-    previous_labels = [
-        item
-        for item in _normalize_label_list(entry.get("labels"))
-        if not _label_matches_alias(item, alias_text, locale)
-    ]
-    entry["labels"] = _normalize_label_list([*previous_labels, label])
-    entry = _updated(entry)
-    saved = _put_entry(registry, kind, entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, kind, token)
+        if entry is None:
+            return {"ok": False, "status": "not_found", "error": "managed_link_not_found",
+                    "device_ref": f"{kind}:{token}"}
+        label = {
+            "text": alias_text,
+            "locale": str(locale or "und").strip() or "und",
+            "role": "alias",
+            "status": "confirmed",
+            "source": source,
+            "created_at": _now_ts(),
+        }
+        if actor:
+            label["actor"] = str(actor or "").strip()
+        if request_id:
+            label["request_id"] = str(request_id or "").strip()
+        previous_labels = [
+            item
+            for item in _normalize_label_list(entry.get("labels"))
+            if not _label_matches_alias(item, alias_text, locale)
+        ]
+        entry["labels"] = _normalize_label_list([*previous_labels, label])
+        entry = _updated(entry)
+        saved = _put_entry(registry, kind, entry)
     _emit_entity_event_envelopes(events)
     return {
         "ok": True,
@@ -1426,10 +1349,7 @@ def _change_link_alias_state(
     alias_text = str(alias or "").strip()
     if not token:
         return {"ok": False, "status": "invalid", "error": "entry_id_required"}
-    registry = _load_registry()
-    if kind == "browser":
-        _purge_expired_browsers(registry)
-    entry = _get_entry(registry, kind, token)
+    entry = get_link(kind, token)
     if entry is None:
         return {
             "ok": False,
@@ -1488,38 +1408,42 @@ def _change_link_alias_state(
             "device_ref": f"{kind}:{token}",
         }
 
-    labels = _normalize_label_list(entry.get("labels"))
-    if action == "remove":
-        labels = [label for label in labels if not _label_matches_alias(label, alias_text, locale)]
-    else:
-        found = False
-        updated_labels: list[dict[str, Any]] = []
-        for label in labels:
-            if _label_matches_alias(label, alias_text, locale):
-                label = {**label, "status": "deprecated", "source": label.get("source") or source}
-                found = True
-            updated_labels.append(label)
-        if not found:
-            updated_labels.append(
-                {
-                    "text": alias_text,
-                    "locale": str(locale or "und").strip() or "und",
-                    "role": "alias",
-                    "status": "deprecated",
-                    "source": source,
-                    "created_at": _now_ts(),
-                }
-            )
-        labels = updated_labels
-    entry["aliases"] = [
-        item
-        for item in _normalize_text_list(entry.get("aliases"))
-        if not (str(locale or "und").strip().casefold() == "und" and _normalized_alias_key(item) == _normalized_alias_key(alias_text))
-    ]
-    entry["labels"] = _normalize_label_list(labels)
-    entry = _updated(entry)
-    saved = _put_entry(registry, kind, entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, kind, token)
+        if entry is None:
+            return {"ok": False, "status": "not_found", "error": "managed_link_not_found",
+                    "device_ref": f"{kind}:{token}"}
+        labels = _normalize_label_list(entry.get("labels"))
+        if action == "remove":
+            labels = [label for label in labels if not _label_matches_alias(label, alias_text, locale)]
+        else:
+            found = False
+            updated_labels: list[dict[str, Any]] = []
+            for label in labels:
+                if _label_matches_alias(label, alias_text, locale):
+                    label = {**label, "status": "deprecated", "source": label.get("source") or source}
+                    found = True
+                updated_labels.append(label)
+            if not found:
+                updated_labels.append(
+                    {
+                        "text": alias_text,
+                        "locale": str(locale or "und").strip() or "und",
+                        "role": "alias",
+                        "status": "deprecated",
+                        "source": source,
+                        "created_at": _now_ts(),
+                    }
+                )
+            labels = updated_labels
+        entry["aliases"] = [
+            item
+            for item in _normalize_text_list(entry.get("aliases"))
+            if not (str(locale or "und").strip().casefold() == "und" and _normalized_alias_key(item) == _normalized_alias_key(alias_text))
+        ]
+        entry["labels"] = _normalize_label_list(labels)
+        entry = _updated(entry)
+        saved = _put_entry(registry, kind, entry)
     _emit_entity_event_envelopes(events)
     return {
         "ok": True,
@@ -1588,20 +1512,19 @@ def upsert_link(kind: LinkKind, entry_id: str, patch: Mapping[str, Any] | None =
     token = str(entry_id or "").strip()
     if not token:
         raise ValueError("entry id is required")
-    registry = _load_registry()
-    payload = dict(patch or {})
-    if kind == "redevice":
-        token, entry = _redevice_entry_for_write(registry, token, payload)
-    else:
-        entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
-    previous = dict(entry)
-    for key, value in payload.items():
-        if key in {"id", "kind"}:
-            continue
-        entry[key] = value
-    entry = _updated(entry)
-    saved = _put_entry(registry, kind, entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        payload = dict(patch or {})
+        if kind == "redevice":
+            token, entry = _redevice_entry_for_write(registry, token, payload)
+        else:
+            entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
+        previous = dict(entry)
+        for key, value in payload.items():
+            if key in {"id", "kind"}:
+                continue
+            entry[key] = value
+        entry = _updated(entry)
+        saved = _put_entry(registry, kind, entry)
     _emit_entity_registry_changed_if_needed(kind, previous, saved, reason="link.upserted")
     return saved
 
@@ -1619,27 +1542,26 @@ def set_link_lifetime(kind: LinkKind, entry_id: str, preset: str) -> dict[str, A
         "7d": 7 * 86400.0,
         "30d": 30 * 86400.0,
     }
-    registry = _load_registry()
-    entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
-    previous = dict(entry)
-    entry["revoked"] = False
-    entry["revoked_at"] = None
-    entry["admission_policy"] = "allow"
-    entry["detached_at"] = None
-    entry["denied_at"] = None
-    entry["autorotate"] = True
-    if preset_token in {"permanent", "device", "indefinite"}:
-        entry["lifetime_mode"] = "permanent"
-        entry["access_class"] = "device"
-        entry["expires_at"] = None
-    else:
-        ttl = ttl_map.get(preset_token, 86400.0)
-        entry["lifetime_mode"] = "fixed"
-        entry["access_class"] = "client" if kind == "browser" else "device"
-        entry["expires_at"] = _now_ts() + ttl
-    entry = _updated(entry)
-    saved = _put_entry(registry, kind, entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
+        previous = dict(entry)
+        entry["revoked"] = False
+        entry["revoked_at"] = None
+        entry["admission_policy"] = "allow"
+        entry["detached_at"] = None
+        entry["denied_at"] = None
+        entry["autorotate"] = True
+        if preset_token in {"permanent", "device", "indefinite"}:
+            entry["lifetime_mode"] = "permanent"
+            entry["access_class"] = "device"
+            entry["expires_at"] = None
+        else:
+            ttl = ttl_map.get(preset_token, 86400.0)
+            entry["lifetime_mode"] = "fixed"
+            entry["access_class"] = "client" if kind == "browser" else "device"
+            entry["expires_at"] = _now_ts() + ttl
+        entry = _updated(entry)
+        saved = _put_entry(registry, kind, entry)
     _emit_entity_registry_changed_if_needed(kind, previous, saved, reason="lifetime.changed")
     return saved
 
@@ -1670,10 +1592,9 @@ def delete_member_link(node_id: str, *, operation_id: str, subnet_id: str) -> di
         }
         # Commit the terminal fact before updating the reconstructible view.
         sqlite_db.durable_state_put("member_departures", token, receipt)
-    registry = _load_registry()
-    entry = _get_entry(registry, "member", token) or _normalize_entry("member", token, {})
-    saved = _put_entry(registry, "member", entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, "member", token) or _normalize_entry("member", token, {})
+        saved = _put_entry(registry, "member", entry)
     _emit_entity_registry_changed_if_needed("member", None, saved, reason="member.deleted")
     return receipt
 
@@ -1682,19 +1603,18 @@ def detach_link(kind: LinkKind, entry_id: str) -> dict[str, Any]:
     token = str(entry_id or "").strip()
     if not token:
         raise ValueError("entry id is required")
-    registry = _load_registry()
-    entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
-    previous = dict(entry)
-    now = _now_ts()
-    entry["revoked"] = False
-    entry["revoked_at"] = None
-    entry["admission_policy"] = "detached"
-    entry["detached_at"] = now
-    entry["online"] = False
-    entry["connection_state"] = "detached"
-    entry = _updated(entry)
-    saved = _put_entry(registry, kind, entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
+        previous = dict(entry)
+        now = _now_ts()
+        entry["revoked"] = False
+        entry["revoked_at"] = None
+        entry["admission_policy"] = "detached"
+        entry["detached_at"] = now
+        entry["online"] = False
+        entry["connection_state"] = "detached"
+        entry = _updated(entry)
+        saved = _put_entry(registry, kind, entry)
     _emit_entity_registry_changed_if_needed(kind, previous, saved, reason="link.detached")
     return saved
 
@@ -1715,19 +1635,18 @@ def deny_link(kind: LinkKind, entry_id: str) -> dict[str, Any]:
     token = str(entry_id or "").strip()
     if not token:
         raise ValueError("entry id is required")
-    registry = _load_registry()
-    entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
-    previous = dict(entry)
-    now = _now_ts()
-    entry["revoked"] = True
-    entry["revoked_at"] = now
-    entry["admission_policy"] = "deny"
-    entry["denied_at"] = now
-    entry["online"] = False
-    entry["connection_state"] = "denied"
-    entry = _updated(entry)
-    saved = _put_entry(registry, kind, entry)
-    _save_registry(registry)
+    with access_link_transaction(write=True) as registry:
+        entry = _get_entry(registry, kind, token) or _normalize_entry(kind, token, {})
+        previous = dict(entry)
+        now = _now_ts()
+        entry["revoked"] = True
+        entry["revoked_at"] = now
+        entry["admission_policy"] = "deny"
+        entry["denied_at"] = now
+        entry["online"] = False
+        entry["connection_state"] = "denied"
+        entry = _updated(entry)
+        saved = _put_entry(registry, kind, entry)
     if kind == "browser":
         _request_browser_runtime_disconnect(token)
         session_id = str(saved.get("admission_session_id") or "").strip()
