@@ -317,7 +317,8 @@ class WebspaceScenarioSwitchingService:
         request_source = request.request_source
         request_client = request.request_client
         from adaos.services.yjs.projection_convergence import (
-            NavigationSuperseded, claim_navigation, complete_retained_navigation, navigation_is_current,
+            NavigationSuperseded, claim_navigation, complete_retained_navigation,
+            navigation_commit, navigation_is_current, reject_navigation_before_materialization,
         )
 
         if request_id and not claim_navigation(webspace_id, request_id):
@@ -526,35 +527,50 @@ class WebspaceScenarioSwitchingService:
         assert_current_navigation()
         if not scenario_exists:
             finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
-            operations.set_rebuild_status(
-                webspace_id,
-                status="failed",
-                pending=False,
-                background=not wait_for_rebuild,
-                action="scenario_switch_rebuild",
-                source_of_truth="scenario_switch",
-                scenario_id=scenario_id,
-                scenario_resolution="explicit",
-                switch_mode=switch_mode,
-                requested_at=time.time(),
-                finished_at=time.time(),
-                error=validation_error,
-                error_detail=validation_detail,
-                projection_refresh=None,
-                registry_summary=None,
-                resolver=None,
-                apply_summary=None,
-                timings_ms=finalized_timings,
-                phase_timings_ms=operations.derive_phase_timings(
-                    switch_timings_ms=finalized_timings,
+            previous_scenario = str(state_before.current_scenario or "").strip() or None
+            if (previous_scenario == scenario_id or placement_changed
+                    or rebuild_state_before.get("pending")):
+                # A failed reopen, a changed placement, or a displaced rebuild
+                # cannot certify that the previous publication is still ready.
+                previous_scenario = None
+            with navigation_commit(webspace_id, request_id):
+                if request_id:
+                    reject_navigation_before_materialization(
+                        webspace_id, request_id, previous_scenario=previous_scenario,
+                    )
+                operations.set_rebuild_status(
+                    webspace_id,
+                    request_id=request_id,
+                    request_source=request_source,
+                    request_client=request_client,
+                    status="failed",
+                    pending=False,
+                    background=not wait_for_rebuild,
+                    action="scenario_switch_rebuild",
+                    source_of_truth="scenario_switch",
+                    scenario_id=scenario_id,
+                    scenario_resolution="explicit",
                     switch_mode=switch_mode,
-                ),
-            )
+                    requested_at=time.time(),
+                    finished_at=time.time(),
+                    error=validation_error,
+                    error_detail=validation_detail,
+                    projection_refresh=None,
+                    registry_summary=None,
+                    resolver=None,
+                    apply_summary=None,
+                    timings_ms=finalized_timings,
+                    phase_timings_ms=operations.derive_phase_timings(
+                        switch_timings_ms=finalized_timings,
+                        switch_mode=switch_mode,
+                    ),
+                )
             return {
                 "ok": False,
                 "accepted": False,
                 "error": validation_error,
                 **({"error_detail": validation_detail} if validation_detail else {}),
+                "request_id": request_id,
                 "webspace_id": webspace_id,
                 "scenario_id": scenario_id,
                 "scenario_switch_mode": switch_mode,

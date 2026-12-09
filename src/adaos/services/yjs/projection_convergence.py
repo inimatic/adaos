@@ -21,7 +21,7 @@ _lock = threading.RLock()
 _projections: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _repairs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _navigations: OrderedDict[str, str] = OrderedDict()
-_navigation_requests: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+_navigation_requests: OrderedDict[tuple[str, str], str | _RejectedNavigation | None] = OrderedDict()
 _browser_navigation_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
 _BROWSER_NAVIGATION_ID = re.compile(r"nav:browser:([0-9a-f]{32}):([1-9][0-9]{0,15})")
 _MAX_NAVIGATION_REQUESTS = 1024
@@ -36,6 +36,11 @@ class NavigationSuperseded(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__(self.code)
+
+
+@dataclass(frozen=True, slots=True)
+class _RejectedNavigation:
+    retained_scenario: str | None
 
 
 def _navigation_gate(webspace: str):
@@ -118,9 +123,33 @@ def complete_retained_navigation(webspace: str, request_id: str, scenario_id: st
     newer navigation fence, while allowing background release refresh to proceed.
     """
     with _navigation_gate(webspace), _lock:
-        if not scenario_id or _navigations.get(webspace) != request_id:
+        if (not scenario_id or _navigations.get(webspace) != request_id
+                or isinstance(_navigation_requests.get((webspace, request_id)), _RejectedNavigation)):
             return False
         _navigation_requests[(webspace, request_id)] = scenario_id
+        return True
+
+
+def reject_navigation_before_materialization(
+    webspace: str, request_id: str, *, previous_scenario: str | None = None,
+) -> bool:
+    """Settle a rejected preflight without publishing or selecting its target.
+
+    The caller may nominate the unchanged previous selector only before any
+    materialization or selector commit. Retention additionally requires the
+    Core's complete publication for that selector. A rejection never supplies
+    launch metadata or changes the latest navigation fence.
+    """
+    with _navigation_gate(webspace), _lock:
+        if _navigations.get(webspace) != request_id:
+            return False
+        published = _projections.get(webspace) or {}
+        retained = (
+            previous_scenario if previous_scenario
+            and published.get("complete") is True
+            and published.get("scenario_id") == previous_scenario else None
+        )
+        _navigation_requests[(webspace, request_id)] = _RejectedNavigation(retained)
         return True
 
 
@@ -146,8 +175,19 @@ def current_navigation_projection(webspace: str) -> dict[str, Any]:
         published = _projections.get(webspace) or {}
         published_navigation = str(published.get("navigation_id") or "").strip() or None
         scenario_id = str(published.get("scenario_id") or "").strip() or None
+        settlement = _navigation_requests.get((webspace, claimed)) if claimed else None
+        if isinstance(settlement, _RejectedNavigation):
+            retained = (settlement.retained_scenario is not None
+                        and settlement.retained_scenario == scenario_id
+                        and published.get("complete") is True)
+            return {
+                "ready": retained,
+                "reason": "navigation_rejected_retained" if retained else "navigation_rejected",
+                "request_id": claimed,
+                "scenario_id": scenario_id if retained else None,
+            }
         if claimed and claimed != published_navigation:
-            retained_scenario = _navigation_requests.get((webspace, claimed))
+            retained_scenario = settlement
             if retained_scenario:
                 return {"ready": True, "reason": "retained_projection", "request_id": claimed,
                         "scenario_id": retained_scenario}
@@ -218,6 +258,7 @@ def publish(
         _projections[webspace] = {
             "generation": generation,
             "scenario_id": contract.get("scenario_id"),
+            "complete": contract.get("complete") is True,
             "payload_hash": contract.get("payload_hash"),
             "navigation_id": contract.get("navigation_id"),
             "identity": identity,

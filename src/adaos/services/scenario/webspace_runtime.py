@@ -9137,7 +9137,10 @@ async def go_home_webspace(
     import sqlite3
     from uuid import uuid4
 
-    from adaos.services.yjs.projection_convergence import NavigationSuperseded, claim_navigation, navigation_is_current
+    from adaos.services.yjs.projection_convergence import (
+        NavigationSuperseded, claim_navigation, navigation_commit, navigation_is_current,
+        reject_navigation_before_materialization,
+    )
     from .webspace_components.scenario_switching import _scenario_overlay_busy_timeout_ms
 
     webspace_id = str(webspace_id or "").strip()
@@ -9156,12 +9159,21 @@ async def go_home_webspace(
     if not navigation_is_current(webspace_id, request_id):
         raise NavigationSuperseded()
     if not scenario_id:
+        previous_scenario = str(getattr(state, "current_scenario", None) or "").strip() or None
+        if (previous_scenario == state.effective_home_scenario
+                or describe_webspace_rebuild_state(webspace_id).get("pending")):
+            previous_scenario = None
+        with navigation_commit(webspace_id, request_id):
+            reject_navigation_before_materialization(
+                webspace_id, request_id, previous_scenario=previous_scenario,
+            )
         return {
             "ok": False,
             "accepted": False,
             "action": "go_home",
             "source_of_truth": "manifest_home_scenario",
             "webspace_id": webspace_id,
+            "request_id": request_id,
             "scenario_id": None,
             "scenario_resolution": scenario_resolution,
             "validation": preflight,

@@ -124,6 +124,34 @@ def setup_requests(tmp_path, monkeypatch, *, completed=False, total=2):
     return owner, calls
 
 
+def test_rejected_navigation_allows_addressed_refresh_of_the_previous_view(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    for name in ('_projections', '_navigations', '_navigation_requests', '_browser_navigation_sequences'):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
+    room = 'isolated-0'
+    convergence.publish(room, {'generation': 'g1', 'scenario_id': 'applications',
+        'payload_hash': 'hash', 'complete': True, 'navigation_id': 'nav:old'})
+    convergence.claim_navigation(room, 'nav:missing')
+    assert convergence.reject_navigation_before_materialization(
+        room, 'nav:missing', previous_scenario='applications')
+    monkeypatch.setattr(component_updates.ComponentUpdateService, 'reconcile_local_trials',
+                        lambda *_args, **_kwargs: None)
+    calls = []
+
+    async def rebuild(room, **kwargs):
+        calls.append((room, kwargs['scenario_id'], kwargs['request_id']))
+        return {'ok': True, 'accepted': True}
+
+    monkeypatch.setattr(webspace_runtime, 'rebuild_webspace_from_sources', rebuild)
+    assert asyncio.run(materialization.reconcile_materializations(owner))[0]['status'] == 'completed'
+    assert calls == [(room, 'applications', 'nav:missing')]
+
+
 def test_completed_requests_use_one_off_loop_catalog_snapshot(tmp_path, monkeypatch):
     owner_thread = threading.get_ident()
     owner, calls = setup_requests(tmp_path, monkeypatch, completed=True)

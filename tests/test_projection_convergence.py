@@ -198,6 +198,45 @@ def test_retained_navigation_completion_releases_refresh_without_faking_a_projec
     assert not convergence.current_navigation_projection('retained')['ready']
 
 
+def test_rejected_preflight_retains_only_the_complete_previous_publication():
+    convergence.publish('retained', contract() | {'navigation_id': 'nav:old'})
+    before = convergence.snapshot('retained')
+    assert convergence.claim_navigation('retained', 'nav:missing')
+    assert convergence.reject_navigation_before_materialization(
+        'retained', 'nav:missing', previous_scenario='applications')
+    assert convergence.snapshot('retained') == before
+    assert convergence.current_navigation_projection('retained') == {
+        'ready': True, 'reason': 'navigation_rejected_retained',
+        'request_id': 'nav:missing', 'scenario_id': 'applications'}
+    assert not convergence.navigation_is_current('retained', 'nav:old')
+    assert not convergence.complete_retained_navigation('retained', 'nav:missing', 'missing')
+
+    # A newer successful publication to the retained scenario may refresh it.
+    convergence.publish('retained', contract('g2') | {'navigation_id': 'nav:missing'})
+    assert convergence.current_navigation_projection('retained')['scenario_id'] == 'applications'
+    assert convergence.claim_navigation('retained', 'nav:new')
+    assert not convergence.reject_navigation_before_materialization(
+        'retained', 'nav:missing', previous_scenario='applications')
+    assert convergence.current_navigation_projection('retained')['reason'] == 'navigation_in_progress'
+
+
+@pytest.mark.parametrize('previous,publication', [
+    ('applications', None),
+    ('applications', {'complete': False}),
+    ('different', {'complete': True}),
+    (None, {'complete': True}),
+])
+def test_rejected_preflight_without_verified_previous_is_terminal_but_not_ready(previous, publication):
+    if publication is not None:
+        convergence.publish('unverified', contract() | publication | {'navigation_id': 'nav:old'})
+    convergence.claim_navigation('unverified', 'nav:missing')
+    assert convergence.reject_navigation_before_materialization(
+        'unverified', 'nav:missing', previous_scenario=previous)
+    assert convergence.current_navigation_projection('unverified') == {
+        'ready': False, 'reason': 'navigation_rejected',
+        'request_id': 'nav:missing', 'scenario_id': None}
+
+
 def test_persisted_ready_navigation_can_complete_after_core_restart():
     assert convergence.claim_navigation('cold', 'nav:reopen')
     assert convergence.complete_retained_navigation('cold', 'nav:reopen', 'site-studio')

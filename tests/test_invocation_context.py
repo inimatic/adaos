@@ -269,6 +269,17 @@ def test_navigation_fence_and_current_installation_invalidate_reference(world):
         world.service.resolve(issued.ref, principal(), webspace_id="desktop")
 
 
+def test_rejected_navigation_retains_projection_but_rechecks_current_application(world):
+    issued = issue_modal(world)
+    assert convergence.claim_navigation('desktop', 'nav:missing')
+    assert convergence.reject_navigation_before_materialization(
+        'desktop', 'nav:missing', previous_scenario='web_desktop')
+    assert world.service.resolve(issued.ref, principal(), webspace_id='desktop')[0] == issued.launch
+    world.store.save_installation(installation(world.release, revision=2), expected_revision=1)
+    with pytest.raises(InvocationAdmissionError, match='application_runtime_changed'):
+        world.service.resolve(issued.ref, principal(), webspace_id='desktop')
+
+
 def test_reference_expiry_eviction_and_core_namespace_are_bounded(world):
     now = [10.0]
     refs = InvocationContextReferences(max_entries=1, ttl_seconds=10, monotonic=lambda: now[0], wall=lambda: 100.0)
