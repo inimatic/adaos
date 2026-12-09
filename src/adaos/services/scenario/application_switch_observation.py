@@ -195,6 +195,7 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
                                    entry["execution_state"] not in {"running", "listener_ready"}))
     return {
         "schema": SCHEMA, "webspace_id": webspace_id, "state": "ready",
+        "open_precondition": "application_release.v1",
         "observed_at": time.time(), "entries": entries,
         "truncated": bool(candidate_truncated or service_truncated or len(resident) == MAX_ENTRIES),
         "unqualified_total": unqualified,

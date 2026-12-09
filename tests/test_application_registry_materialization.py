@@ -312,7 +312,10 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     assert identity["application_id"] == app.application_id
     key = webspace_runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
     cache.put_materialized_webspace(
-        key, {"identity": identity, "cache_mode": "payload_only", "materialized_payload": {"scenario_id": "editor"},
+        key, {"identity": identity, "cache_mode": "payload_only", "materialized_payload": {
+                  "webspace_id": "desktop", "scenario_id": "editor", "metadata": {"materialization": {"identity": identity},
+                      "application": {"id": app.application_id, "release_digest": value.release_digest}},
+              },
               "_cache_size_bytes": 100}, max_entries=4, max_bytes=1024,
     )
     # A current-selector-only overlay creation no longer changes a page key.
@@ -327,3 +330,20 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     # An actual declarative overlay change invalidates the old cache identity.
     overlay["desktop"] = {"pinnedApplications": ["changed"]}
     assert observe_application_switches("desktop")["entries"] == []
+
+
+@pytest.mark.parametrize("trial", [False, True])
+def test_release_precondition_observes_only_addressed_authority_without_warming(tmp_path, monkeypatch, trial):
+    store, nav, ctx, app, value = fixture_state(tmp_path, trial=trial, alias=True)
+    from adaos.services.workspaces import index
+
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(index, "get_workspace", lambda _: SimpleNamespace(is_dev=False))
+    monkeypatch.setattr(ApplicationStore, "list_installations", lambda *_: pytest.fail("global installation scan"))
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("executor warming"))
+    room = "second" if trial else "desktop"  # unbound Trial witness uses the existing admitted release
+    authority = runtime_selection.addressed_scenario_release_authority(ctx, room, "editor")
+    assert authority.application_id == app.application_id
+    assert authority.release_digest == value.release_digest
+    assert runtime_selection.addressed_scenario_release_authority(ctx, room, "missing") is None

@@ -175,6 +175,9 @@ async def test_exact_preview_override_uses_bounded_process_worker() -> None:
     }
 
     class Resolved:
+        scenario_id = "web_desktop"
+        source_mode = "automation"
+
         def to_registry_entry(self):
             return {"scenario_id": "web_desktop"}
 
@@ -209,6 +212,7 @@ async def test_exact_preview_override_uses_bounded_process_worker() -> None:
             compatibility_cache_presence={},
         ),
         coerce_dict=lambda value: dict(value or {}),
+        scenario_materialization_contract=lambda *_args, **_kwargs: {"required_branches": ["ui.application"]},
         build_materialization_snapshot_from_resolved=lambda **kwargs: {"ready": True},
         describe_webspace_rebuild_state=lambda webspace_id: {"webspace_id": webspace_id},
         normalize_materialization_required_branches=lambda value: [],

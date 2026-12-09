@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
 from adaos.domain.invocation import InvocationAdmissionError
 from adaos.services.scenario.invocation_surfaces import MaterializedLauncher, MAX_LAUNCH_SURFACES
 
@@ -55,6 +56,7 @@ class NavigationTarget:
     scenario_id: str
     home_navigation: bool = False
     set_home: bool = False
+    release_expectation: ApplicationReleaseExpectation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +195,26 @@ def navigation_is_current(webspace: str, request_id: str) -> bool:
 def navigation_request_known(webspace: str, request_id: str) -> bool:
     with _lock:
         return (webspace, request_id) in _navigation_requests
+
+
+def navigation_target(webspace: str, request_id: str | None) -> NavigationTarget | None:
+    with _lock:
+        record = _navigation_requests.get((webspace, request_id)) if request_id else None
+        return record.target if record is not None else None
+
+
+def require_navigation_release_identity(
+    webspace: str, request_id: str | None, scenario_id: str | None, identity: Any,
+) -> None:
+    """Check a bound Open's actual resolver identity, not its caller metadata."""
+    target = navigation_target(webspace, request_id)
+    if target is None or target.release_expectation is None:
+        return
+    if (scenario_id != target.scenario_id or not isinstance(identity, Mapping)
+            or identity.get("schema") != "adaos.materialization.identity.v1"
+            or identity.get("webspace_id") != webspace or identity.get("scenario_id") != scenario_id):
+        raise ApplicationReleaseChanged()
+    target.release_expectation.require(identity.get("application_id"), identity.get("application_release_digest"))
 
 
 @contextmanager
@@ -466,6 +488,11 @@ def publish(
             # invocation authority. Ordinary projection publication remains.
             trusted_surfaces = None
     with _lock:
+        navigation_id = contract.get("navigation_id")
+        bound = _navigation_requests.get((webspace, navigation_id)) if navigation_id else None
+        if (bound is not None and not bound.projected and bound.settlement is None
+                and contract.get("complete") is True and _navigations.get(webspace) == navigation_id):
+            require_navigation_release_identity(webspace, navigation_id, contract.get("scenario_id"), identity)
         previous = _projections.get(webspace, {})
         clients = previous.get("clients", {}) if previous.get("generation") == generation else {}
         same_receipt = (

@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
 
+from adaos.domain.application import ApplicationContractError, ApplicationReleaseChanged, ApplicationReleaseExpectation
 from adaos.services.runtime_executor import run_runtime_interactive
 
 from .state import WebspaceTaskState
@@ -20,6 +21,7 @@ class ScenarioSwitchRequest:
     request_id: str | None
     request_source: str | None
     request_client: str | None
+    release_expectation: ApplicationReleaseExpectation | None = None
 
 
 @dataclass(frozen=True)
@@ -53,13 +55,14 @@ class ScenarioSwitchOperations:
     prepare_scenario_runtime: Callable[..., bool] | None = None
     read_switch_snapshot: Callable[..., Any] | None = None
     home_navigation: bool = False
+    verify_scenario_release: Callable[..., bool] | None = None
 
 
 class WebspaceScenarioSwitchingService:
     """Own request normalization and transition policy for scenario switches."""
 
     def __init__(self) -> None:
-        self._admissions: dict[tuple[str, str], tuple[tuple[str, bool, bool], asyncio.Task]] = {}
+        self._admissions: dict[tuple[str, str], tuple[tuple[str, bool, bool, ApplicationReleaseExpectation | None], asyncio.Task]] = {}
 
     @staticmethod
     def mode() -> str:
@@ -75,6 +78,8 @@ class WebspaceScenarioSwitchingService:
         request_id: str | None,
         request_source: str | None,
         request_client: str | None,
+        expected_application_id: str | None = None,
+        expected_release_digest: str | None = None,
     ) -> ScenarioSwitchRequest:
         normalized_webspace_id = str(webspace_id or "").strip()
         normalized_scenario_id = str(scenario_id or "").strip()
@@ -90,6 +95,7 @@ class WebspaceScenarioSwitchingService:
             request_id=str(request_id or "").strip() or None,
             request_source=str(request_source or "").strip() or None,
             request_client=str(request_client or "").strip() or None,
+            release_expectation=ApplicationReleaseExpectation.optional(expected_application_id, expected_release_digest),
         )
 
     @staticmethod
@@ -235,15 +241,23 @@ class WebspaceScenarioSwitchingService:
         request_id: str | None = None,
         request_source: str | None = None,
         request_client: str | None = None,
+        expected_application_id: str | None = None,
+        expected_release_digest: str | None = None,
     ) -> dict[str, Any]:
         if not request_id:
             from uuid import uuid4
             request_id = f"nav:core:{uuid4().hex}"
-        request = self.normalize_request(webspace_id, scenario_id, set_home=set_home,
-            wait_for_rebuild=wait_for_rebuild, request_id=request_id,
-            request_source=request_source, request_client=request_client)
+        try:
+            request = self.normalize_request(webspace_id, scenario_id, set_home=set_home,
+                wait_for_rebuild=wait_for_rebuild, request_id=request_id,
+                request_source=request_source, request_client=request_client,
+                expected_application_id=expected_application_id, expected_release_digest=expected_release_digest)
+        except ApplicationContractError as exc:
+            return {"ok": False, "accepted": False, "error": str(exc), "request_id": request_id,
+                    "webspace_id": webspace_id, "scenario_id": scenario_id}
         options = dict(set_home=set_home, wait_for_rebuild=wait_for_rebuild,
-            request_id=request_id, request_source=request_source, request_client=request_client)
+            request_id=request_id, request_source=request_source, request_client=request_client,
+            expected_application_id=expected_application_id, expected_release_digest=expected_release_digest)
 
         async def admitted() -> dict[str, Any]:
             from adaos.services.yjs.projection_convergence import (
@@ -263,7 +277,8 @@ class WebspaceScenarioSwitchingService:
         if not request.request_id or wait_for_rebuild:
             return await admitted()
         key = (request.webspace_id, request.request_id)
-        intent = (request.scenario_id, request.set_home, bool(getattr(operations, "home_navigation", False)))
+        intent = (request.scenario_id, request.set_home, bool(getattr(operations, "home_navigation", False)),
+                  request.release_expectation)
         existing = self._admissions.get(key)
         if existing is not None:
             if existing[0] != intent:
@@ -294,6 +309,8 @@ class WebspaceScenarioSwitchingService:
         request_id: str | None = None,
         request_source: str | None = None,
         request_client: str | None = None,
+        expected_application_id: str | None = None,
+        expected_release_digest: str | None = None,
     ) -> dict[str, Any]:
         request = self.normalize_request(
             webspace_id,
@@ -303,6 +320,8 @@ class WebspaceScenarioSwitchingService:
             request_id=request_id,
             request_source=request_source,
             request_client=request_client,
+            expected_application_id=expected_application_id,
+            expected_release_digest=expected_release_digest,
         )
         webspace_id = request.webspace_id
         scenario_id = request.scenario_id
@@ -321,6 +340,7 @@ class WebspaceScenarioSwitchingService:
         if request_id and not claim_navigation(webspace_id, request_id, target=NavigationTarget(
             scenario_id, home_navigation=home_navigation,
             set_home=request.set_home,
+            release_expectation=request.release_expectation,
         )):
             raise NavigationSuperseded()
 
@@ -356,13 +376,58 @@ class WebspaceScenarioSwitchingService:
 
         placement_changed = False
         placement_error = None
+        switch_mode = operations.scenario_switch_mode()
+
+        def reject_preflight(error: str, detail: str | None = None) -> dict[str, Any]:
+            finalized = operations.finalize_timing_map(timings_ms, started_at=switch_started)
+            previous_scenario = str(state_before.current_scenario or "").strip() or None
+            if (previous_scenario == scenario_id or placement_changed
+                    or operations.describe_rebuild_state(webspace_id).get("pending")):
+                # A failed reopen, changed placement or displaced worker does
+                # not certify the previous publication as current.
+                previous_scenario = None
+            phases = operations.derive_phase_timings(switch_timings_ms=finalized, switch_mode=switch_mode)
+            with navigation_commit(webspace_id, request_id):
+                if request_id:
+                    reject_navigation_before_materialization(webspace_id, request_id, previous_scenario=previous_scenario)
+                operations.set_rebuild_status(
+                    webspace_id, request_id=request_id, request_source=request_source, request_client=request_client,
+                    status="failed", pending=False, background=not wait_for_rebuild,
+                    action="scenario_switch_rebuild", source_of_truth="scenario_switch", scenario_id=scenario_id,
+                    scenario_resolution="explicit", switch_mode=switch_mode,
+                    requested_at=time.time(), finished_at=time.time(), error=error, error_detail=detail,
+                    projection_refresh=None, registry_summary=None, resolver=None, apply_summary=None,
+                    timings_ms=finalized, phase_timings_ms=phases,
+                )
+            return {"ok": False, "accepted": False, "error": error,
+                    **({"error_detail": detail} if detail else {}), "request_id": request_id,
+                    "webspace_id": webspace_id, "scenario_id": scenario_id, "scenario_switch_mode": switch_mode,
+                    "timings_ms": finalized, "phase_timings_ms": phases}
+
+        expectation = request.release_expectation
+        if expectation is not None:
+            stage_started = time.perf_counter()
+            verify = operations.verify_scenario_release
+            matches = bool(verify is not None and await run_runtime_interactive(
+                verify, webspace_id, scenario_id, expectation,
+            ))
+            assert_current_navigation()
+            operations.record_timing(timings_ms, "verify_application_release", stage_started)
+            if not matches:
+                return reject_preflight(ApplicationReleaseChanged.code)
+
         prepare_runtime = getattr(operations, "prepare_scenario_runtime", None)
         if prepare_runtime is not None and self.loader_space(row) != "dev":
             stage_started = time.perf_counter()
             try:
                 placement_changed = await run_runtime_interactive(
                     prepare_runtime, webspace_id, scenario_id, workspace=row,
+                    **({"release_expectation": expectation} if expectation is not None else {}),
                 )
+            except ApplicationReleaseChanged:
+                assert_current_navigation()
+                operations.record_timing(timings_ms, "prepare_scenario_runtime", stage_started)
+                return reject_preflight(ApplicationReleaseChanged.code)
             except (TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
                 placement_error = exc
             assert_current_navigation()
@@ -401,7 +466,6 @@ class WebspaceScenarioSwitchingService:
             str(request_id or "").strip() or "-",
             str(request_client or "").strip() or "-",
         )
-        switch_mode = operations.scenario_switch_mode()
         selector_commit_mode = "materialization_transaction"
         loader_space = self.loader_space(row)
         def _build_switch_skip_result(*, skip_reason: str, rebuild_state: Mapping[str, Any], background_rebuild: bool) -> dict[str, Any]:
@@ -456,6 +520,11 @@ class WebspaceScenarioSwitchingService:
         if placement_changed or placement_error is not None:
             # A matching scenario ID can still carry the old Stable UI. A new
             # exact placement requires rebuilding it from the selected Beta.
+            switch_decision = ScenarioSwitchDecision(action="switch")
+        if expectation is not None and switch_decision.action == "skip":
+            # The legacy scenario-only no-op witness is insufficient for a
+            # release-bound Open. Use the exact owner path (including resident
+            # payload reuse) rather than marking an old release ready.
             switch_decision = ScenarioSwitchDecision(action="switch")
         if switch_decision.action == "skip":
             if request_id and not complete_retained_navigation(webspace_id, request_id, scenario_id):
@@ -552,60 +621,7 @@ class WebspaceScenarioSwitchingService:
         operations.record_timing(timings_ms, "validate_scenario", stage_started)
         assert_current_navigation()
         if not scenario_exists:
-            finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
-            previous_scenario = str(state_before.current_scenario or "").strip() or None
-            if (previous_scenario == scenario_id or placement_changed
-                    or rebuild_state_before.get("pending")):
-                # A failed reopen, a changed placement, or a displaced rebuild
-                # cannot certify that the previous publication is still ready.
-                previous_scenario = None
-            with navigation_commit(webspace_id, request_id):
-                if request_id:
-                    reject_navigation_before_materialization(
-                        webspace_id, request_id, previous_scenario=previous_scenario,
-                    )
-                operations.set_rebuild_status(
-                    webspace_id,
-                    request_id=request_id,
-                    request_source=request_source,
-                    request_client=request_client,
-                    status="failed",
-                    pending=False,
-                    background=not wait_for_rebuild,
-                    action="scenario_switch_rebuild",
-                    source_of_truth="scenario_switch",
-                    scenario_id=scenario_id,
-                    scenario_resolution="explicit",
-                    switch_mode=switch_mode,
-                    requested_at=time.time(),
-                    finished_at=time.time(),
-                    error=validation_error,
-                    error_detail=validation_detail,
-                    projection_refresh=None,
-                    registry_summary=None,
-                    resolver=None,
-                    apply_summary=None,
-                    timings_ms=finalized_timings,
-                    phase_timings_ms=operations.derive_phase_timings(
-                        switch_timings_ms=finalized_timings,
-                        switch_mode=switch_mode,
-                    ),
-                )
-            return {
-                "ok": False,
-                "accepted": False,
-                "error": validation_error,
-                **({"error_detail": validation_detail} if validation_detail else {}),
-                "request_id": request_id,
-                "webspace_id": webspace_id,
-                "scenario_id": scenario_id,
-                "scenario_switch_mode": switch_mode,
-                "timings_ms": finalized_timings,
-                "phase_timings_ms": operations.derive_phase_timings(
-                    switch_timings_ms=finalized_timings,
-                    switch_mode=switch_mode,
-                ),
-            }
+            return reject_preflight(validation_error, validation_detail)
 
         # The selector and optional Home change are durable consequences of
         # the confirmed materialization, not preconditions for admission.

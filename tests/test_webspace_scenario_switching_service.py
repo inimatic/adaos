@@ -27,7 +27,8 @@ async def test_async_ws_http_retries_share_cold_admission_without_cancelling_it(
         return {"accepted": True}
 
     monkeypatch.setattr(service, "_switch_impl", admit)
-    options = dict(wait_for_rebuild=False, request_id="nav:shared-receipt")
+    options = dict(wait_for_rebuild=False, request_id="nav:shared-receipt",
+                   expected_application_id="chat", expected_release_digest="sha256:" + "a" * 64)
     primary = asyncio.create_task(service.switch(None, "isolated-shared", "chat", **options))
     await asyncio.wait_for(entered.wait(), timeout=10.0)
     retry = asyncio.create_task(service.switch(None, "isolated-shared", "chat", **options))
@@ -35,6 +36,8 @@ async def test_async_ws_http_retries_share_cold_admission_without_cancelling_it(
     assert calls == ["nav:shared-receipt"]
     with pytest.raises(ValueError, match="identity_conflict"):
         await service.switch(None, "isolated-shared", "other", **options)
+    with pytest.raises(ValueError, match="identity_conflict"):
+        await service.switch(None, "isolated-shared", "chat", **(options | {"expected_release_digest": "sha256:" + "b" * 64}))
     primary.cancel()
     with pytest.raises(asyncio.CancelledError):
         await primary
@@ -437,3 +440,60 @@ async def test_existing_scenario_is_rebuilt_after_runtime_placement_changes(mode
         from adaos.services.yjs.projection_convergence import current_navigation_projection
         navigation = current_navigation_projection("second")
         assert navigation['reason'] == 'navigation_rejected' and navigation['ready'] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["mismatch", "placement_changed", "same_scenario", "malformed"])
+async def test_release_bound_switch_checks_preflight_before_placement_and_rebuild(case):
+    from adaos.domain.application import ApplicationReleaseChanged
+    from adaos.services.yjs import projection_convergence as convergence
+
+    room = f"isolated-release-{case}"
+    current = "editor" if case == "same_scenario" else "home"
+    convergence.publish(room, {"generation": "prior", "scenario_id": current, "complete": True,
+        "payload_hash": "prior", "navigation_id": "nav:prior"})
+    row = SimpleNamespace(effective_kind="workspace", effective_source_mode="workspace", effective_home_scenario="home")
+    prepare, verify, schedule, status = Mock(), Mock(return_value=case != "mismatch"), Mock(), Mock()
+    if case == "placement_changed":
+        prepare.side_effect = ApplicationReleaseChanged()
+    else:
+        prepare.return_value = False
+    operations = ScenarioSwitchOperations(
+        task_state=WebspaceTaskState(), log=Mock(), workspace_index=SimpleNamespace(get_workspace=lambda _: row),
+        describe_operational_state=lambda _: asyncio.sleep(0, result=SimpleNamespace(current_scenario=current, effective_home_scenario="home")),
+        describe_rebuild_state=lambda _: {"pending": False, "status": "ready", "scenario_id": current},
+        record_timing=lambda *args: None, materialization_scenario_from_rebuild_state=lambda _: current,
+        read_effective_materialization_scenario=None, scenario_switch_mode=lambda: "pointer_only",
+        copy_timing_map=lambda _: {}, derive_phase_timings=lambda **kwargs: {}, finalize_timing_map=lambda value, **kwargs: value,
+        scenario_exists_for_switch=lambda *args, **kwargs: True, set_rebuild_status=status,
+        set_rebuild_status_if_current=Mock(), sync_webspace_listing_target=None, schedule_scenario_switch_rebuild=schedule,
+        complete_scenario_switch_rebuild=None, prepare_scenario_runtime=prepare, verify_scenario_release=verify,
+    )
+    request_id = f"nav:release-{case}"
+    result = await WebspaceScenarioSwitchingService().switch(
+        operations, room, "editor", request_id=request_id, wait_for_rebuild=False,
+        expected_application_id="app", expected_release_digest=None if case == "malformed" else "sha256:" + "a" * 64,
+    )
+    if case == "same_scenario":
+        assert result["accepted"] is True and not result.get("switch_skipped")
+        schedule.assert_called_once()
+        verify.assert_called_once()
+        assert prepare.call_args.kwargs["release_expectation"].application_id == "app"
+    else:
+        assert result["accepted"] is False
+        schedule.assert_not_called()
+        if case == "malformed":
+            assert result["error"] == "invalid_application_release_expectation"
+            assert not convergence.navigation_request_known(room, request_id)
+            verify.assert_not_called()
+            prepare.assert_not_called()
+            status.assert_not_called()
+        else:
+            assert result["error"] == "application_release_changed"
+            assert status.call_args.kwargs["status"] == "failed"
+            assert convergence.current_navigation_projection(room)["scenario_id"] == "home"
+            verify.assert_called_once()
+            if case == "mismatch":
+                prepare.assert_not_called()
+            else:
+                prepare.assert_called_once()

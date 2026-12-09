@@ -436,6 +436,29 @@ def test_node_yjs_switch_scenario_endpoint_forwards_set_home(monkeypatch) -> Non
     assert published == [("scenario", "phase2-node", "prompt_engineer_scenario", False, None)]
 
 
+def test_node_yjs_switch_scenario_endpoint_forwards_exact_release_precondition(monkeypatch) -> None:
+    captured = []
+
+    async def switch(webspace_id, scenario_id, **kwargs):
+        captured.append((webspace_id, scenario_id, kwargs))
+        return {"accepted": False, "ok": False, "error": "application_release_changed"}
+
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(node_api_module, "switch_webspace_scenario", switch)
+    monkeypatch.setattr(node_api_module, "_publish_yjs_control_event", lambda **_: None)
+    release = "sha256:" + "a" * 64
+    result = asyncio.run(node_api_module.node_yjs_switch_scenario(
+        "phase2-node", node_api_module.WebspaceYjsActionRequest(scenario_id="editor",
+            expected_application_id="actual_app", expected_release_digest=release, navigation_id="nav:bound"),
+        _fake_request(port=8899),
+    ))
+    assert not result["accepted"] and result["error"] == "application_release_changed"
+    assert captured[0][0:2] == ("phase2-node", "editor")
+    assert captured[0][2]["expected_application_id"] == "actual_app"
+    assert captured[0][2]["expected_release_digest"] == release
+    assert captured[0][2]["request_id"] == "nav:bound"
+
+
 def test_node_yjs_switch_scenario_endpoint_preserves_implicit_set_home(monkeypatch) -> None:
     captured: list[tuple[str, str, bool | None, bool, str | None, str | None]] = []
 

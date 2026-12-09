@@ -2284,7 +2284,7 @@ def _patch_switch_dependencies(monkeypatch, *, state: dict[str, _FakeMap] | None
     return fake_state
 
 
-@pytest.mark.parametrize("failure", ["missing", "wrong_target", "owner_rejected"])
+@pytest.mark.parametrize("failure", ["missing", "wrong_target", "owner_rejected", "release_changed"])
 def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch, failure):
     from adaos.services.yjs import projection_convergence as convergence
 
@@ -2295,10 +2295,22 @@ def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch,
     set_workspace_current_scenario_overlay(webspace_id, "web_desktop")
     fake_state = _patch_switch_dependencies(monkeypatch)
     events, calls = [], []
+    release_fields = {}
+    if failure == "release_changed":
+        release_fields = {"expected_application_id": "app", "expected_release_digest": "sha256:" + "a" * 64}
+        monkeypatch.setattr(webspace_runtime_module, "_verify_expected_scenario_release", lambda *_: True)
+
+        def changed_identity(**kwargs):
+            assert kwargs["require_addressed"] is True
+            return webspace_runtime_module.canonical_materialization_identity(webspace_id=kwargs["webspace_id"],
+                scenario_id=kwargs["scenario_id"], application_id="app", application_release_digest="sha256:" + "b" * 64)
+
+        monkeypatch.setattr(webspace_runtime_module, "_scenario_switch_materialization_identity", changed_identity)
     monkeypatch.setattr(webspace_runtime_module, "emit", lambda _bus, topic, *_: events.append(topic))
     real_fake_materialize = webspace_runtime_module.WebspaceScenarioRuntime.resolve_materialized_payload_async
 
     async def _materialize(runtime, *args, **kwargs):
+        assert failure != "release_changed", "stale release must not enter semantic rebuild"
         result = await real_fake_materialize(runtime, *args, **kwargs)
         if failure == "missing":
             runtime._last_materialized_payload = None
@@ -2315,14 +2327,15 @@ def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch,
     monkeypatch.setitem(sys.modules, "adaos.services.yjs.gateway",
                         types.SimpleNamespace(apply_materialized_payload_to_live_room=_reject))
     result = asyncio.run(webspace_runtime_module.switch_webspace_scenario(
-        webspace_id, target, request_id=request_id,
+        webspace_id, target, request_id=request_id, **release_fields,
     ))
     assert result["ok"] is False
     assert result["accepted"] is False
     assert result["request_id"] == request_id
     assert result["scenario_id"] == target
     assert result["phase_timings_ms"] is None
-    expected_error = ("scenario_materialization_commit_failed" if failure == "owner_rejected"
+    expected_error = ("application_release_changed" if failure == "release_changed" else
+                      "scenario_materialization_commit_failed" if failure == "owner_rejected"
                       else "scenario_materialization_target_unavailable")
     assert result["error"] == expected_error
     assert "desktop.webspace.reloaded" not in events
@@ -5770,7 +5783,7 @@ def test_scenarios_synced_routes_through_semantic_rebuild_helper(monkeypatch) ->
 
 
 def test_phase4_collect_resolver_inputs_does_not_refresh_projection_registry(monkeypatch) -> None:
-    monkeypatch.setattr("adaos.services.scenario.webspace_components.resolution._selected_ui_trial", lambda *_: None)
+    monkeypatch.setattr("adaos.services.scenario.webspace_components.resolution._selected_ui_authority", lambda *_: (None, None))
     monkeypatch.setattr("adaos.services.applications.runtime_selection.presentation_metadata", lambda *a, **k: None)
     projection_calls: list[str] = []
 

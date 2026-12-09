@@ -2218,6 +2218,10 @@ def test_get_room_replaces_native_doc_after_corrupt_replay(monkeypatch) -> None:
         seeded_docs.clear()
         materialized_docs.clear()
         gateway_module._YROOM_LIFECYCLE.clear()
+        # Native y-py values belong to the creating thread, including their
+        # finalization. Do not let a later background worker collect them.
+        room = server = None
+        gc.collect()
 
 
 def test_get_room_does_not_cancel_slow_durable_materialization(monkeypatch) -> None:
@@ -2264,6 +2268,8 @@ def test_get_room_does_not_cancel_slow_durable_materialization(monkeypatch) -> N
     asyncio.run(gateway_module._release_room_refs(webspace_id, room))
     server.rooms.pop(webspace_id, None)
     gateway_module._YROOM_LIFECYCLE.clear()
+    room = server = None
+    gc.collect()
 
 
 def test_get_room_bootstraps_from_materialized_payload_without_semantic_rebuild(monkeypatch) -> None:
@@ -3271,13 +3277,14 @@ def test_materialized_payload_without_transport_commits_in_worker_without_room(m
         gateway_module._AUTHORITATIVE_SCENARIO_LEASES.pop(key, None)
 
 
-@pytest.mark.parametrize("outcome", ["accepted", "superseded", "cancelled", "write_failed"])
+@pytest.mark.parametrize("outcome", ["accepted", "superseded", "cancelled", "write_failed", "bound_accepted", "bound_stale"])
 def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypatch, outcome):
     from contextlib import contextmanager
     import y_py as Y
     from adaos.services.scenario import webspace_runtime as runtime
     from adaos.services.workspaces import index as workspace_index
     from adaos.services.yjs import doc as document_service, projection_convergence as convergence
+    from adaos.domain.application import ApplicationReleaseExpectation
 
     key = f"gateway-exact-detached-{outcome}"
     target = "applications"
@@ -3289,7 +3296,8 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
     workspace_index.ensure_workspace(key)
     workspace_index.set_workspace_manifest(key, home_scenario="web_desktop")
     workspace_index.set_workspace_current_scenario_overlay(key, "web_desktop")
-    assert convergence.claim_navigation(key, request, target=convergence.NavigationTarget(target))
+    expectation = ApplicationReleaseExpectation("applications", "sha256:" + "a" * 64) if outcome.startswith("bound_") else None
+    assert convergence.claim_navigation(key, request, target=convergence.NavigationTarget(target, release_expectation=expectation))
     runtime._set_webspace_rebuild_status(
         key, status="running", pending=True, request_id=request, scenario_id=target,
         materialization=runtime._pending_materialization_snapshot(key, scenario_id=target, snapshot_source="fixture"),
@@ -3308,6 +3316,13 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
         installed={"apps": [], "widgets": []}, desktop={}, webio={}, routing={}, skill_decls=[],
     )
     payload = runtime._resolved_outputs_to_materialized_payload(resolved) | {"navigation_id": request}
+    identity = None
+    if expectation:
+        identity = runtime.canonical_materialization_identity(webspace_id=key, scenario_id=target,
+            application_id=expectation.application_id, application_release_digest=expectation.release_digest)
+        payload["metadata"] = {"materialization": {"identity": identity},
+            "application": {"id": expectation.application_id, "release_digest": expectation.release_digest}}
+        monkeypatch.setattr(runtime, "_verify_expected_scenario_release", lambda *_: outcome != "bound_stale")
     observed = Y.YDoc()
     with observed.begin_transaction() as txn:
         observed.get_map("ui").set(txn, "current_scenario", "web_desktop")
@@ -3350,7 +3365,7 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
 
     async def exercise():
         task = asyncio.create_task(gateway_module.apply_materialized_payload_to_live_room(
-            key, payload, reason="scenario_switch_rebuild",
+            key, payload, reason="scenario_switch_rebuild", materialization_identity=identity,
         ))
         try:
             assert await asyncio.to_thread(staged.wait, 5)
@@ -3378,7 +3393,7 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
     try:
         result = asyncio.run(exercise())
         assert exited.is_set()
-        if outcome == "accepted":
+        if outcome in {"accepted", "bound_accepted"}:
             assert result["ok"] is True
             receipt = result["materialized_payload"]
             assert receipt["update_log_committed"] is True
@@ -3397,6 +3412,8 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
             if outcome != "cancelled":
                 assert result["ok"] is False
                 assert result["materialized_payload"]["update_log_committed"] is False
+                if outcome == "bound_stale":
+                    assert result["error"] == "application_release_changed"
             assert len(writes) == (1 if outcome == "write_failed" else 0)
             assert convergence.snapshot(key)["generation"] == "prior"
             assert workspace_index.get_workspace(key).current_scenario_overlay == "web_desktop"
@@ -3808,12 +3825,13 @@ def test_materialized_payload_establishes_selector_authority_before_room_mutatio
     reset_backend_room_update_markers()
 
 
-@pytest.mark.parametrize("outcome", ["accepted", "store_failed", "superseded"])
-def test_exact_room_switch_publishes_only_after_owner_append(outcome):
+@pytest.mark.parametrize("outcome", ["accepted", "store_failed", "superseded", "bound_accepted", "bound_wrong_payload", "bound_stale", "bound_cutover_after_append"])
+def test_exact_room_switch_publishes_only_after_owner_append(monkeypatch, outcome):
     import y_py as Y
     from adaos.services.scenario import webspace_runtime as runtime
     from adaos.services.workspaces import index as workspace_index
     from adaos.services.yjs import projection_convergence as convergence
+    from adaos.domain.application import ApplicationReleaseExpectation
 
     key = f"gateway-exact-publication-{outcome}"
     target = "applications"
@@ -3826,7 +3844,9 @@ def test_exact_room_switch_publishes_only_after_owner_append(outcome):
     workspace_index.ensure_workspace(key)
     workspace_index.set_workspace_manifest(key, home_scenario="web_desktop")
     workspace_index.set_workspace_current_scenario_overlay(key, "web_desktop")
-    assert convergence.claim_navigation(key, request, target=convergence.NavigationTarget(target, set_home=True))
+    expectation = ApplicationReleaseExpectation("applications", "sha256:" + "a" * 64) if outcome.startswith("bound_") else None
+    assert convergence.claim_navigation(key, request, target=convergence.NavigationTarget(target, set_home=True,
+        release_expectation=expectation))
     runtime._set_webspace_rebuild_status(
         key, status="running", pending=True, request_id=request,
         scenario_id=target, materialization=runtime._pending_materialization_snapshot(
@@ -3845,10 +3865,20 @@ def test_exact_room_switch_publishes_only_after_owner_append(outcome):
     payload["navigation_id"] = request
     doc = Y.YDoc()
     calls = []
+    identity = None
+    if expectation:
+        identity = runtime.canonical_materialization_identity(webspace_id=key, scenario_id=target,
+            application_id=expectation.application_id, application_release_digest=expectation.release_digest)
+        actual_release = "sha256:" + "b" * 64 if outcome == "bound_wrong_payload" else expectation.release_digest
+        payload["metadata"] = {"materialization": {"identity": identity},
+            "application": {"id": expectation.application_id, "release_digest": actual_release}}
+        monkeypatch.setattr(runtime, "_verify_expected_scenario_release", lambda *_:
+            outcome != "bound_stale" and not (outcome == "bound_cutover_after_append" and calls))
 
     class Store:
         async def write_update(self, update, **kwargs):
             calls.append((update, kwargs))
+            assert kwargs.get("expected_navigation_id") == request
             assert doc.get_map("ui").get("current_scenario") == target
             assert convergence.snapshot(key)["generation"] == "previous"
             assert convergence.current_navigation_projection(key)["ready"] is False
@@ -3866,10 +3896,10 @@ def test_exact_room_switch_publishes_only_after_owner_append(outcome):
     room = SimpleNamespace(ydoc=doc, clients=[])
     try:
         _, result = asyncio.run(gateway_module._apply_room_materialized_payload(
-            key, Store(), room, payload, reason="scenario_switch_rebuild",
+            key, Store(), room, payload, reason="scenario_switch_rebuild", materialization_identity=identity,
         ))
-        assert len(calls) == 1
-        if outcome == "accepted":
+        assert len(calls) == (0 if outcome in {"bound_wrong_payload", "bound_stale"} else 1)
+        if outcome in {"accepted", "bound_accepted"}:
             assert result["ready"] is True
             assert convergence.snapshot(key)["navigation_id"] == request
             assert convergence.current_navigation_projection(key)["scenario_id"] == target
@@ -3879,6 +3909,10 @@ def test_exact_room_switch_publishes_only_after_owner_append(outcome):
             assert row.current_scenario_overlay == target and row.home_scenario == target
         else:
             assert result["ready"] is False
+            if outcome.startswith("bound_"):
+                assert result["error"] == "application_release_changed"
+                if outcome in {"bound_wrong_payload", "bound_stale"}:
+                    assert doc.get_map("ui").get("current_scenario") != target
             assert convergence.snapshot(key)["generation"] == "previous"
             row = workspace_index.get_workspace(key)
             assert row.current_scenario_overlay == "web_desktop" and row.home_scenario == "web_desktop"
@@ -4946,7 +4980,8 @@ def test_process_events_command_records_reload_command_trace(monkeypatch) -> Non
     )
 
 
-def test_process_events_command_traces_scenario_source_and_forwards_navigation_id(monkeypatch) -> None:
+@pytest.mark.parametrize("bound", [False, True])
+def test_process_events_command_traces_scenario_source_and_forwards_navigation_id(monkeypatch, bound) -> None:
     from adaos.services.scenario import webspace_runtime as webspace_runtime_module
 
     responses: list[dict[str, object]] = []
@@ -4971,6 +5006,7 @@ def test_process_events_command_traces_scenario_source_and_forwards_navigation_i
     gateway_module._COMMAND_TRACE_HISTORY.clear()
     gateway_module._COMMAND_TRACE_SEQ = 0
     monkeypatch.setattr(webspace_runtime_module, "switch_webspace_scenario", _fake_switch)
+    release_fields = {"expected_application_id": "site_studio", "expected_release_digest": "sha256:" + "a" * 64} if bound else {}
 
     asyncio.run(
         gateway_module.process_events_command(
@@ -4982,6 +5018,7 @@ def test_process_events_command_traces_scenario_source_and_forwards_navigation_i
                 "navigation_id": "nav:startup:page-1",
                 "request_source": "client.startup_navigation",
                 "wait_for_rebuild": True,
+                **release_fields,
             },
             device_id="browser-1",
             webspace_id="desktop",
@@ -5000,6 +5037,7 @@ def test_process_events_command_traces_scenario_source_and_forwards_navigation_i
                 "request_source": "client.startup_navigation",
                 "request_client": "events_ws:127.0.0.1:12345",
                 "request_id": "nav:startup:page-1",
+                **release_fields,
             },
         )
     ]

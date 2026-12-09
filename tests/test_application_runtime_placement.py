@@ -155,6 +155,19 @@ def test_open_new_desktop_joins_exact_beta_and_keeps_existing_placements(placeme
     assert placement.admission == original_admission
 
 
+def test_release_bound_open_does_not_join_a_changed_channel(placement):
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+
+    before = placement.channel.read()
+    with pytest.raises(ApplicationReleaseChanged):
+        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor",
+            release_expectation=ApplicationReleaseExpectation("sample", "sha256:" + "b" * 64))
+    assert placement.channel.read() == before
+    assert not placement.calls
+    assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor",
+        release_expectation=ApplicationReleaseExpectation("sample", before[0].release_digest))
+
+
 @pytest.mark.parametrize("unavailable", ["expired", "recovery_required", "unavailable"])
 def test_open_cannot_join_unavailable_trial(placement, unavailable):
     placement.admission.update(admission=unavailable, reason="NotAdmitted", admission_kind="temporary_trial")

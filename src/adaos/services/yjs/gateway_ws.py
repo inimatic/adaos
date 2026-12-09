@@ -74,6 +74,7 @@ from adaos.services.yjs.webspace import default_webspace_id
 from adaos.services.scheduler import get_scheduler
 from adaos.services.webio_snapshot_demand import request_snapshot_event, snapshot_demand_snapshot
 from adaos.domain import Event as DomainEvent, has_invocation_ref_claim
+from adaos.domain.application import ApplicationReleaseChanged
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
 from adaos.services.runtime_executor import (
@@ -8245,11 +8246,9 @@ async def _apply_room_materialized_payload(
         from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
             WebspaceScenarioRuntime, commit_materialization_publication,
             _raise_if_rebuild_request_superseded, validate_materialization_publication,
+            require_current_navigation_release,
         )
 
-        stage_started = time.perf_counter()
-        before = Y.encode_state_vector(ydoc)
-        phase_timings_ms["encode_state_vector"] = _elapsed_ms_since(stage_started)
         runtime = WebspaceScenarioRuntime()
         # Publish the selector authority before mutating the room.  The room
         # observer fans YDoc updates out asynchronously; without this ordering
@@ -8261,6 +8260,10 @@ async def _apply_room_materialized_payload(
             _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
             if not persist_repair or ystore is None:
                 return b"", {"ok": False, "ready": False, "error": "navigation_store_unavailable"}
+            await require_current_navigation_release(webspace_id, navigation_id, payload_scenario, materialization_identity)
+        stage_started = time.perf_counter()
+        before = Y.encode_state_vector(ydoc)
+        phase_timings_ms["encode_state_vector"] = _elapsed_ms_since(stage_started)
         suppress_attr = "_suppress_backend_ystore_persist"
         previous_suppress = int(getattr(room, suppress_attr, 0) or 0)
         stage_started = time.perf_counter()
@@ -8442,6 +8445,7 @@ async def _apply_room_materialized_payload(
                         update,
                         update_kind="diff",
                         notify=False,
+                        **({"expected_navigation_id": navigation_id} if navigation_id else {}),
                     )
                 )
             phase_timings_ms["persist_bootstrap_update"] = _elapsed_ms_since(stage_started)
@@ -8567,7 +8571,7 @@ async def _apply_room_materialized_payload(
         if _is_control_flow_base_exception(exc):
             raise
         restore_selector_lease_if_owned()
-        error = f"{type(exc).__name__}: {exc}"
+        error = exc.code if isinstance(exc, ApplicationReleaseChanged) else f"{type(exc).__name__}: {exc}"
         _ylog.warning(
             "YRoom materialized payload apply failed webspace=%s reason=%s: %s",
             webspace_id,
@@ -8747,7 +8751,7 @@ def _apply_materialized_payload_detached_sync(
         return b"", {
             "ok": False,
             "ready": False,
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": exc.code if isinstance(exc, ApplicationReleaseChanged) else f"{type(exc).__name__}: {exc}",
             "ydoc_timings_ms": ydoc_timings_ms,
             "phase_timings_ms": phase_timings_ms,
             "worker_thread_id": worker_thread_id,
@@ -8762,7 +8766,7 @@ async def _commit_detached_navigation_update(
     """Admit one staged detached update at the store and publish its receipt."""
     from adaos.services.scenario.webspace_runtime import (
         _raise_if_rebuild_request_superseded, commit_materialization_publication,
-        validate_materialization_publication,
+        validate_materialization_publication, require_current_navigation_release,
     )
 
     result["update_log_committed"] = False
@@ -8775,6 +8779,7 @@ async def _commit_detached_navigation_update(
         publication = validate_materialization_publication(
             publication, request_id=navigation_id, scenario_id=scenario_id,
         )
+        await require_current_navigation_release(webspace_id, navigation_id, scenario_id, publication.contract.get("identity"))
         if not update:
             raise RuntimeError("detached_navigation_update_missing")
         ystore = get_ystore_for_webspace(webspace_id)
@@ -8819,6 +8824,7 @@ async def _commit_detached_navigation_update(
     except Exception as exc:
         result.update(ok=False, ready=False,
                       error="navigation_superseded" if isinstance(exc, NavigationSuperseded)
+                      else exc.code if isinstance(exc, ApplicationReleaseChanged)
                       else "detached_navigation_commit_failed")
         phase_timings_ms.setdefault("persist_detached_update", _elapsed_ms_since(stage_started))
         _ylog.info("detached navigation commit not established webspace=%s reason=%s error_type=%s",
@@ -8841,6 +8847,7 @@ def _detached_live_refresh_response(
     update_size = len(update or b"")
     return {
         "ok": ready,
+        **({"error": direct_result.get("error")} if not ready and direct_result.get("error") else {}),
         "webspace_id": webspace_id,
         "reason": reason,
         "mode": "detached_no_live_transport",
@@ -9260,7 +9267,8 @@ async def _update_live_webspace_effective_branches(
     )
     return {
         "ok": not switch_failed,
-        **({"error": "scenario_materialization_commit_failed"} if switch_failed else {}),
+        **({"error": ApplicationReleaseChanged.code if (direct_result or {}).get("error") == ApplicationReleaseChanged.code
+            else "scenario_materialization_commit_failed"} if switch_failed else {}),
         "webspace_id": key,
         "reason": reason,
         "room_present": True,
@@ -12095,6 +12103,9 @@ async def _process_events_command_impl(
                     ),
                     request_client=str(client_label or "").strip() or None,
                     **({"request_id": str(payload["navigation_id"])[:256]} if payload.get("navigation_id") else {}),
+                    **({"expected_application_id": payload.get("expected_application_id"),
+                        "expected_release_digest": payload.get("expected_release_digest")}
+                       if "expected_application_id" in payload or "expected_release_digest" in payload else {}),
                 )
                 accepted = bool(result.get("accepted", result.get("ok", True)))
                 _ylog.info(

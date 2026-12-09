@@ -3,7 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
-from adaos.domain.application import utc_now
+from adaos.domain.application import ApplicationReleaseExpectation, utc_now
 from adaos.services.agent_context import use_ctx
 from adaos.services.workspaces.index import WebspaceManifest, get_workspace
 
@@ -20,6 +20,7 @@ def attach_scenario_runtime(
     *,
     home_navigation: bool = False,
     workspace: WebspaceManifest | None = None,
+    release_expectation: ApplicationReleaseExpectation | None = None,
 ) -> bool:
     """Join the same admitted Beta; never select another edition or copy data.
 
@@ -57,6 +58,10 @@ def attach_scenario_runtime(
         raise RuntimeChannelConflict("Ambiguous Application owner for scenario")
     selections = owners[0]
     selected = selections[0]
+    if release_expectation is not None:
+        # A stale observation may not attach a desktop to a different release
+        # even if the channel cutover occurred after navigation preflight.
+        release_expectation.require(selected.application_id, selected.release_digest)
     if selected.runtime_root_ref == "workspace":
         return False
     if any(item.webspace_id == webspace_id for item in selections):

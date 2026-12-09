@@ -40,7 +40,31 @@ def _materialized_record_matches(
 ) -> bool:
     stored = record.get("identity")
     return (isinstance(stored, Mapping) and dict(stored) == dict(identity)
-            and record.get("cache_mode") == cache_mode)
+            and record.get("cache_mode") == cache_mode
+            and materialized_payload_release_matches(identity, record.get("materialized_payload")))
+
+
+def materialized_payload_release_matches(identity: Mapping[str, Any], payload: Any) -> bool:
+    """A cache envelope cannot relabel a different actual Application view."""
+    app_id, release = identity.get("application_id"), identity.get("application_release_digest")
+    if not app_id and not release:
+        return True  # Non-Application/DEV legacy cache profiles.
+    if not app_id or not release or not isinstance(payload, Mapping):
+        return False
+    metadata = payload.get("metadata")
+    materialization = metadata.get("materialization") if isinstance(metadata, Mapping) else None
+    actual = materialization.get("identity") if isinstance(materialization, Mapping) else None
+    application = metadata.get("application") if isinstance(metadata, Mapping) else None
+    return bool(
+        payload.get("webspace_id") == identity.get("webspace_id")
+        and payload.get("scenario_id") == identity.get("scenario_id")
+        and isinstance(actual, Mapping) and actual.get("schema") == "adaos.materialization.identity.v1"
+        and all(actual.get(key) == identity.get(key) for key in (
+            "webspace_id", "scenario_id", "application_id", "application_release_digest",
+        ))
+        and isinstance(application, Mapping) and application.get("id") == app_id
+        and application.get("release_digest") == release
+    )
 
 
 def _source_cache_locked(function):
@@ -456,7 +480,8 @@ class WebspaceCacheState:
                 if (value.get("cache_mode") != "payload_only" or not isinstance(identity, Mapping)
                         or identity.get("webspace_id") != webspace_id
                         or not isinstance(value.get("materialized_payload"), Mapping)
-                        or not value.get("materialized_payload")):
+                        or not value.get("materialized_payload")
+                        or not materialized_payload_release_matches(identity, value["materialized_payload"])):
                     continue
                 result.append(ResidentMaterializationIdentity(
                     key, copy.deepcopy(dict(identity)), value.get("created_at"),

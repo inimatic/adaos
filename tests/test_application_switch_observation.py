@@ -69,7 +69,12 @@ def observation_fixture(monkeypatch, tmp_path):
                   identity("private", user="different"), identity("foreign", room="other")):
         key = runtime._materialized_webspace_cache_key(value, cache_mode="payload_only")
         cache.put_materialized_webspace(key, {
-            "identity": value, "cache_mode": "payload_only", "materialized_payload": {"scenario_id": value["scenario_id"]},
+            "identity": value, "cache_mode": "payload_only", "materialized_payload": {
+                "webspace_id": value["webspace_id"], "scenario_id": value["scenario_id"], "metadata": {
+                    "materialization": {"identity": value},
+                    "application": {"id": value["application_id"], "release_digest": value["application_release_digest"]},
+                },
+            },
             "_cache_size_bytes": 100, "created_at": 1.0,
         }, max_entries=16, max_bytes=10240)
     return SimpleNamespace(webspace=webspace, cache=cache, basis=basis, identity=identity, status=status, cut=cut)
@@ -80,6 +85,7 @@ def test_switch_observation_distinguishes_residency_history_execution_and_prepar
     lru = tuple(fixture.cache._materialized_webspaces)
     result = observe_application_switches(fixture.webspace)
     assert result["state"] == "ready"
+    assert result["open_precondition"] == "application_release.v1"
     entries = {item["scenario_id"]: item for item in result["entries"]}
     assert set(entries) == {"active", "warm", "recent", "background"}
     assert entries["active"]["view_state"] == "foreground"
@@ -109,6 +115,20 @@ def test_changed_authority_cut_never_returns_obsolete_warm_entries(observation_f
     result = observe_application_switches(fixture.webspace)
     assert result["state"] == "changing"
     assert result["entries"] == []
+
+
+def test_current_cache_envelope_cannot_certify_a_different_release_payload(observation_fixture):
+    fixture = observation_fixture
+    identity = fixture.identity("warm")
+    key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
+    # A stale reconstruction or older disk hydration must not acquire a
+    # warm label merely from the identity on its cache envelope.
+    fixture.cache._materialized_webspaces[key]["materialized_payload"]["metadata"]["application"]["release_digest"] = "sha256:old"
+    assert not fixture.cache.resident_payload_matches(key, identity)
+    assert fixture.cache.get_materialized_webspace(key, identity=identity, cache_mode="payload_only") is None
+    entry = next(item for item in observe_application_switches(fixture.webspace)["entries"] if item["scenario_id"] == "warm")
+    assert entry["view_state"] == "cold"
+    assert entry["execution_state"] == "running"
 
 
 def test_unprepared_profile_does_not_load_resident_payload_or_service_owners(observation_fixture, monkeypatch):

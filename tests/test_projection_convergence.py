@@ -102,6 +102,49 @@ def test_navigation_target_and_last_committed_selector_have_distinct_fences():
         pass
 
 
+def test_release_bound_navigation_cannot_change_release_or_publish_wrong_target():
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+
+    first = ApplicationReleaseExpectation("applications", "sha256:" + "a" * 64)
+    second = ApplicationReleaseExpectation("applications", "sha256:" + "b" * 64)
+    target = convergence.NavigationTarget("applications", release_expectation=first)
+    assert convergence.claim_navigation("desk", "nav:bound", target=target)
+    assert convergence.claim_navigation("desk", "nav:bound", target=target)
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:bound",
+            target=convergence.NavigationTarget("applications", release_expectation=second))
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:bound", target=convergence.NavigationTarget("applications"))
+
+    def publication(expectation):
+        return contract() | {"navigation_id": "nav:bound", "identity": {
+            "schema": "adaos.materialization.identity.v1", "webspace_id": "desk", "scenario_id": "applications",
+            "application_id": expectation.application_id, "application_release_digest": expectation.release_digest,
+        }}
+
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.publish("desk", publication(second))
+    assert convergence.snapshot("desk")["state"] == "unpublished"
+    assert not convergence.current_navigation_projection("desk")["ready"]
+    convergence.publish("desk", publication(first))
+    assert convergence.current_navigation_projection("desk")["ready"]
+    # The Open precondition is not an update-follow pin. A later owner-driven
+    # refresh of the successfully committed view can follow a new release.
+    convergence.publish("desk", publication(second) | {"generation": "g2"})
+    assert convergence.snapshot("desk")["identity"]["application_release_digest"] == second.release_digest
+
+
+@pytest.mark.parametrize("application_id,release", [
+    (None, "sha256:" + "a" * 64), ("app", None), ("", "sha256:" + "a" * 64),
+    ("app", "sha256:invalid"), ("APP", "sha256:" + "a" * 64), ([], "sha256:" + "a" * 64),
+])
+def test_malformed_release_expectations_are_not_normalized_to_unbound_launch(application_id, release):
+    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
+
+    with pytest.raises(ApplicationContractError, match="invalid_application_release_expectation"):
+        ApplicationReleaseExpectation.optional(application_id, release)
+
+
 def test_a_durable_commit_does_not_serialize_other_desktops():
     import threading
     from concurrent.futures import ThreadPoolExecutor

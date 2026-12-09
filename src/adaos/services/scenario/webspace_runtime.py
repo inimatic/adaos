@@ -25,6 +25,7 @@ from adaos.domain.project_events import (
     ProjectEventIdentity,
     legacy_project_event_topic,
 )
+from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.capacity import get_local_capacity, get_local_skill_capacity
 from adaos.services.node_config import load_config
@@ -3388,7 +3389,10 @@ def _remember_materialized_worker_result(
     key = _materialized_webspace_cache_key(identity, cache_mode=cache_mode)
     payload = worker_result.get("materialized_payload") if isinstance(worker_result.get("materialized_payload"), Mapping) else None
     snapshot_update = bytes(worker_result.get("snapshot_update") or b"")
-    if not key or not payload or (require_snapshot and not snapshot_update):
+    from .webspace_components.cache import materialized_payload_release_matches
+
+    if (not key or not payload or (require_snapshot and not snapshot_update)
+            or not materialized_payload_release_matches(identity, payload)):
         return
     value = {
         "created_at": time.time(),
@@ -4094,6 +4098,7 @@ def _scenario_switch_materialization_identity(
             "scenario",
             target_scenario,
             workspace_is_dev=False,
+            **({"require_addressed": True} if require_addressed else {}),
         )
         phases_ms["selected_application"] = _elapsed_ms(phase_started)
         runtime_root_ref = str(
@@ -4187,6 +4192,8 @@ def _scenario_switch_materialization_identity(
         application_id=application_id,
         application_release_digest=application_release_digest,
     )
+    if require_addressed and (is_dev_source or not navigation.catalog_cut_current(current_generation)):
+        return None
     if authority_sink is not None:
         effective_authority = trial_authority or application
         authority_sink.update(
@@ -5429,6 +5436,42 @@ def validate_materialization_publication(
     return publication
 
 
+def _verify_expected_scenario_release(
+    webspace_id: str, scenario_id: str, expectation: ApplicationReleaseExpectation,
+) -> bool:
+    from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_authority
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    ctx = get_ctx()
+    try:
+        authority = addressed_scenario_release_authority(ctx, webspace_id, scenario_id)
+        if authority is None or not expectation.matches(authority.application_id, authority.release_digest):
+            return False
+        if isinstance(authority, RuntimeSelection):
+            return trial_launcher_blocker(observe_runtime_admission(Path(ctx.paths.state_dir()), authority)) is None
+        return True
+    except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable, OSError, ValueError):
+        return False
+
+
+async def require_current_navigation_release(
+    webspace_id: str, request_id: str, scenario_id: str, identity: Any,
+) -> None:
+    """Recheck the exact intended release at the asynchronous owner boundary."""
+    from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
+
+    target = navigation_target(webspace_id, request_id)
+    if target is None or target.release_expectation is None:
+        return
+    require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
+    if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id, target.release_expectation):
+        raise ApplicationReleaseChanged()
+    _raise_if_rebuild_request_superseded(webspace_id, request_id)
+
+
 async def persist_confirmed_navigation_selector(
     webspace_id: str, request_id: str, scenario_id: str,
 ) -> dict[str, Any] | None:
@@ -5451,6 +5494,7 @@ async def commit_materialization_publication(
     publication = validate_materialization_publication(
         publication, request_id=request_id, scenario_id=scenario_id,
     )
+    await require_current_navigation_release(webspace_id, request_id, scenario_id, publication.contract.get("identity"))
     overlay = await persist_confirmed_navigation_selector(webspace_id, request_id, scenario_id)
     if overlay is not None and overlay.get("state") == "failed":
         raise RuntimeError("navigation_selector_persistence_failed")
@@ -6408,6 +6452,20 @@ class WebspaceScenarioRuntime:
         self._last_apply_phase_timings_ms = None
         self._last_materialized_payload = None
         self._last_projection_publication = None
+
+        if expected_request_id:
+            from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
+
+            target = navigation_target(webspace_id, expected_request_id)
+            if target is not None and target.release_expectation is not None:
+                from .webspace_components.cache import materialized_payload_release_matches
+
+                scenario = payload.get("scenario_id")
+                # Never relabel the actual resolved payload with the earlier
+                # admission identity after a release cutover.
+                require_navigation_release_identity(webspace_id, expected_request_id, scenario, materialization_identity)
+                if not materialized_payload_release_matches(materialization_identity, payload):
+                    raise ApplicationReleaseChanged()
 
         stage_started = time.perf_counter()
         payload_branch_fingerprints = _materialized_payload_branch_fingerprints(payload)
@@ -9315,11 +9373,13 @@ def _scenario_switch_operations(
         sync_webspace_listing_target=_sync_webspace_listing_target,
         schedule_scenario_switch_rebuild=_schedule_scenario_switch_rebuild,
         complete_scenario_switch_rebuild=_complete_scenario_switch_rebuild,
-        prepare_scenario_runtime=lambda target, scenario, *, workspace: attach_scenario_runtime(
+        prepare_scenario_runtime=lambda target, scenario, *, workspace, release_expectation=None: attach_scenario_runtime(
             get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
+            **({"release_expectation": release_expectation} if release_expectation is not None else {}),
         ),
         read_switch_snapshot=_read_webspace_switch_snapshot,
         home_navigation=home_navigation,
+        verify_scenario_release=_verify_expected_scenario_release,
     )
 
 
@@ -9333,6 +9393,8 @@ async def switch_webspace_scenario(
     request_source: str | None = None,
     request_client: str | None = None,
     home_navigation: bool = False,
+    expected_application_id: str | None = None,
+    expected_release_digest: str | None = None,
 ) -> dict[str, Any]:
     return await _RUNTIME.scenario_switching.switch(
         _scenario_switch_operations(webspace_id, home_navigation=home_navigation),
@@ -9343,6 +9405,8 @@ async def switch_webspace_scenario(
         request_id=request_id,
         request_source=request_source,
         request_client=request_client,
+        expected_application_id=expected_application_id,
+        expected_release_digest=expected_release_digest,
     )
 
 

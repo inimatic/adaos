@@ -434,7 +434,7 @@ class WebspaceResolutionService:
         # The workspace read normalizes the UI overlay. Share this classification
         # across the scenario and its providers within this materialization.
         workspace_is_dev = application_workspace_is_dev(runtime.ctx, webspace_id)
-        trial = _selected_ui_trial(runtime.ctx, webspace_id, "scenario", scenario_id,
+        trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id,
             workspace_is_dev=workspace_is_dev)
         if trial is not None:
             verified_scenario_root = trial.verified_source(trial.component("scenario", scenario_id))
@@ -453,7 +453,7 @@ class WebspaceResolutionService:
                 "scenario_id": scenario_id,
                 "revision": trial.candidate_id,
                 "source_fingerprint": f"trial:{trial.release_digest}",
-                "application_id": trial.project_id,
+                "application_id": trial_authority.application_id,
                 "application_release_digest": trial.release_digest,
             }
         source_timings["selected_ui"] = round((time.perf_counter() - stage_started) * 1000, 3)
@@ -555,7 +555,7 @@ class WebspaceResolutionService:
             if isinstance(prepared_identity, Mapping):
                 materialization_identity = dict(prepared_identity)
         else:
-            trial = _selected_ui_trial(runtime.ctx, webspace_id, "scenario", scenario_id)
+            trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id)
             trial_active = trial is not None
         if external_inputs is None and trial_active:
             ambient_skill_decls = skill_decls_override
@@ -576,7 +576,7 @@ class WebspaceResolutionService:
             materialization_identity = dict(materialization_identity or {}) | {
                 "webspace_id": webspace_id, "scenario_id": scenario_id,
                 "revision": trial.candidate_id, "source_fingerprint": f"trial:{trial.release_digest}",
-                "application_id": trial.project_id,
+                "application_id": trial_authority.application_id,
                 "application_release_digest": trial.release_digest,
             }
         scenarios_ui = operations.mapping_get(ui_map, "scenarios") or {}

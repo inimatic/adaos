@@ -331,6 +331,7 @@ def selected_application(
     component_id: str,
     *, installed_compatibility: bool = True,
     workspace_is_dev: bool | None = None,
+    require_addressed: bool = False,
 ):
     """Resolve one selected Application which delivers a materialized component."""
 
@@ -373,6 +374,8 @@ def selected_application(
                 webspace_id=target_webspace,
             )
         return None
+    if require_addressed:
+        raise TrialRuntimeUnavailable("Application component projection is not prepared")
     # Transitional compatibility for an unprepared profile. Current indexed
     # reads do not enter this collection fingerprint/rebuild path.
     cache_key = (
@@ -551,8 +554,8 @@ def _selected_trial_uncached(ctx: AgentContext, webspace_id: str, kind: str, com
     return NativeTrialRuntime.resolve(ctx, *matches[0]) if matches else None
 
 
-def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
-    """Return the verified Trial and its actual Application selection, if prepared."""
+def _indexed_trial_selection_witness(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
+    """Verify the selected Candidate/release without resolving its executor."""
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
     indexed = _indexed_component_candidates(
         state_dir, kind, component_id, installed_compatibility=False, trial_only=True,
@@ -585,7 +588,45 @@ def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, com
     candidate = selection.runtime_root_ref.removeprefix("trial:")
     if not candidate or release.accepted_candidate_id != candidate:
         raise TrialRuntimeUnavailable("RuntimeSelection does not match its release Candidate")
-    return (NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest), selection)
+    return (selection, candidate)
+
+
+def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
+    """Return the verified Trial and its actual Application selection, if prepared."""
+    witness = _indexed_trial_selection_witness(ctx, webspace_id, kind, component_id)
+    if witness is None:
+        return None
+    selection, candidate = witness
+    return (NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest), selection) if selection else (None, None)
+
+
+def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str):
+    """Read the current selected release witness; do not warm or attach a runtime.
+
+    As for the materialization identity, an unbound desktop may observe the
+    already selected Trial that its normal Open would attach. An unprepared
+    projection is not permission to enumerate the compatibility catalog.
+    """
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    if application_workspace_is_dev(ctx, webspace_id) is not False:
+        return None
+    navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
+    generation = navigation.current_generation()
+    if generation is None:
+        raise TrialRuntimeUnavailable("Application component projection is not prepared")
+    authority = selected_application(
+        ctx, webspace_id, "scenario", scenario_id,
+        workspace_is_dev=False, require_addressed=True,
+    )
+    if authority is None:
+        witness = _indexed_trial_selection_witness(ctx, webspace_id, "scenario", scenario_id)
+        if witness is None:
+            raise TrialRuntimeUnavailable("Application component projection is not prepared")
+        authority = witness[0]
+    if not navigation.catalog_cut_current(generation):
+        raise TrialRuntimeUnavailable("Application component projection changed")
+    return authority
 
 
 def selected_trial(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
