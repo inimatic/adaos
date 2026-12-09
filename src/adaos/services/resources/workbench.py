@@ -795,6 +795,8 @@ class ResourceWorkbenchService:
             unsupported_fields.append("include")
         if request.get("relevance_context"):
             unsupported_fields.append("relevance_context")
+        if request.get("locale"):
+            unsupported_fields.append("locale")
         provider = _text(_mapping(definition.get("authority")).get("provider"))
         if request.get("search_fields") is not None and provider not in {"local_crud", "prototype"}:
             unsupported_fields.append("search_fields")

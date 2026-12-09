@@ -98,6 +98,7 @@ def test_resource_query_does_not_advertise_or_ignore_cursor_pagination(tmp_path:
         ("relation_filters", {"parent": "record:one"}),
         ("include", ["history"]),
         ("relevance_context", {"scenario_ref": "scenario:one"}),
+        ("locale", "ru"),
         ("search_fields", ["title"]),
         ("sort", ["id"]),
     ],
