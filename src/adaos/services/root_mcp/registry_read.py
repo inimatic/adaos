@@ -16,9 +16,8 @@ from typing import Any, Iterator
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
-from adaos.services.applications.registry_read import (
-    ApplicationRegistryReadProvider, RegistryCursorCodec, RegistryPolicyObservation,
-)
+from adaos.ports.resource_registry import RegistryCursorCodec, RegistryPolicyObservation, RegistryReadPort
+from adaos.services.applications.registry_read import ApplicationRegistryReadProvider
 
 from .model import RootMcpToolContract
 from .policy import RootMcpPolicyDecision, evaluate_tool_access, has_capability
@@ -37,7 +36,7 @@ class _Ingress:
 
 @dataclass(frozen=True, slots=True)
 class RegistryReaderBinding:
-    provider: ApplicationRegistryReadProvider
+    provider: RegistryReadPort[dict[str, Any]]
     actor: ActorContext
     scope: ScopeRef
 
