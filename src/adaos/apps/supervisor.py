@@ -4502,7 +4502,14 @@ class SupervisorManager:
             from adaos.services.autostart import refresh_wrapper as _refresh_autostart_wrapper
 
             ctx = get_ctx()
-            spec = _default_autostart_spec(ctx, host=self.runtime_host, port=self.runtime_port, token=self.token)
+            # Self-restart must preserve the running source profile. A
+            # managed-slot default is deliberately rejected for a checkout
+            # wrapper and otherwise prevents the dev controller from ever
+            # adopting a newly qualified source revision.
+            spec = _default_autostart_spec(
+                ctx, host=self.runtime_host, port=self.runtime_port,
+                token=self.token, checkout=self.checkout_source,
+            )
             payload = _refresh_autostart_wrapper(ctx, spec)
             payload["reason"] = str(reason or "supervisor.root_restart")
             return payload
