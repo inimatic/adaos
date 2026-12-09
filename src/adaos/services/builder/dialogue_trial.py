@@ -20,7 +20,7 @@ def _operation_facts(operation):
              "checkpoint": basis["source_revision"],
              "task_id": (operation["intent"].get("verification_evidence") or {}).get("task_id"),
              "status": "unverified_result" if operation["status"] == "succeeded" and not completed else operation["status"],
-             "stage": operation.get("stage"),
+             "stage": "completed" if completed else operation.get("stage"),
              "version": completed.get("version") or review.get("version"),
              "candidate_id": (completed.get("candidate_ref") or {}).get("candidate_id") or review.get("candidate_id"),
              "release_digest": ((completed.get("candidate_ref") or {}).get("release_digest") or review.get("release_digest")
@@ -48,7 +48,8 @@ def observe(plans, app, project_ref, change_ref, run):
     if caller.get("kind") != "user" or not caller.get("id") or not publisher.startswith("subnet:"):
         return None
     actor = "user:" + caller["id"]
-    if actor != owner_ref(get_ctx()):
+    ctx = get_ctx()
+    if actor != owner_ref(getattr(ctx, "authority_context", None) or ctx):
         return None
     coordinator = ApplicationDevelopmentCoordinator(plans.state_dir)
     # Reuse stat-bound summaries; unrelated application and release journals

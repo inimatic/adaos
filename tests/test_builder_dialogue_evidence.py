@@ -77,6 +77,47 @@ def test_installed_app_version_is_not_current_workflow_or_component_version(tmp_
     assert any("New Alpha" in row["summary"] and row["source_ref"].startswith("alpha:") for row in evidence)
 
 
+def test_selected_private_beta_links_to_its_exact_owner_review(tmp_path, monkeypatch):
+    from adaos.sdk import access, applications, navigation
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+    from adaos.services.component_updates import ComponentUpdateService
+    from adaos.services.trial_permission_actions import owner_ref
+
+    digest = "sha256:" + "c" * 64
+    selected = {"source": "local_trial", "selected": True, "version": "1.3", "release_digest": digest, "admission": "admitted"}
+    app = SimpleNamespace(application_id="recipes", legacy_project_id="recipes")
+    def missing(*_):
+        raise FileNotFoundError
+    plans = SimpleNamespace(state_dir=tmp_path, applications=SimpleNamespace(get_release=missing))
+    monkeypatch.setattr(applications, "get_lifecycle", lambda *_args, **kw: {
+        "runtime": selected, "installation": {"stable_version": "1.1"},
+        "candidate": {"candidate_id": "c1"}, "actions": {"open": {"eligible": True}}})
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", missing)
+    monkeypatch.setattr(BuilderWorkbenchService, "observed_prototype_preview", lambda *_: {"status": "not_selected"})
+    monkeypatch.setattr(navigation, "runtime_scope", lambda: {"zone": "ru", "subnet_id": "sn_recipe"})
+    principal = owner_ref(get_ctx())
+    caller = {"kind": "user", "id": principal.removeprefix("user:")}
+    monkeypatch.setattr(access, "caller", lambda: caller)
+    notice = "cupdate." + "e" * 26
+    review = {"notice_id": notice, "application_id": "recipes", "reviewer_ref": principal,
+              "candidate_ref": {"release_digest": digest}, "target": {"webspace_id": "desktop", "scenario_id": "recipe",
+              "zone": "ru", "subnet_id": "sn_recipe"}}
+    monkeypatch.setattr(ComponentUpdateService, "trial_review_for_candidate", lambda _, candidate: review if candidate == "c1" else None)
+    def observe():
+        return dialogue_application.observe_application(plans, app, "scenario:recipe", {}, webspace_id="desktop")[0]
+    result = observe()
+    assert result["selected_edition"] == "private_beta"
+    assert result["selected_review_notice_id"] == notice
+    assert "trial_review_id=" + notice in result["selected_open_url"]
+    review["candidate_ref"]["release_digest"] = "different"
+    assert "selected_review_notice_id" not in observe()
+    review["candidate_ref"]["release_digest"] = digest
+    caller["id"] = "unrelated"
+    assert "trial_review_id=" not in observe()["selected_open_url"]
+
+
 @pytest.mark.parametrize("personal", [True, False])
 def test_external_research_reuses_the_selected_funding_and_only_provider_citations(monkeypatch, personal):
     from adaos.sdk import ai

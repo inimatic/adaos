@@ -23,6 +23,10 @@ over older conversation. An empty shortlist means no projects are visible in thi
 For the edition actually in use, prefer process.application.selected_version, selected_release_digest
 and admission to the old Builder publication history. The selected component version is not
 the Application version. Alpha and retained Prototype revisions are separate from that runtime.
+selected_edition=private_beta means the selected local Trial is already the Private Beta shown
+in Applications. Do not say that transition to Private Beta has yet to occur. Result review
+and any later Stable or public publication are separate. If selected_review_notice_id is present,
+selected_open_url opens the exact result review, not just the application's home page.
 The current Alpha source digest and version are not an older accepted Prototype; when
 alpha_matches_retained_prototype is false do not identify the working UI with that snapshot.
 For Alpha Application numbering use alpha_application_version, not alpha_source_version.
@@ -59,6 +63,9 @@ review, use its answer_with value and leave proposals empty. The owner will show
 the recorded submission, its ID and what is available to review in the author's language.
 For a broader question, answer it in your own words. An initial empty page gives the author
 nothing to accept. Only a recorded replacement revision proves the requested draft was produced.
+When process.trial_status fully answers a question about the selected Beta, completed launch or
+what is required now, use its answer_with value and leave proposals and scope_delta empty.
+The owner will render the observed edition, separate Stable baseline, and exact review link.
 For prototype progress, use process.prototype_runs and the current prototype revision. Distinguish a
 queued generation, a running worker, and a recorded revision. A dispatch receipt alone cannot tell
 whether a worker is still running. If only submission is recorded, say so. Report completion and
@@ -419,6 +426,46 @@ def prototype_submission(focus, process):
             "resulting_revision_observed": False}
 
 
+def trial_status(focus, process):
+    """A selected, admitted Private Beta is a fact, not a model's lifecycle guess."""
+    app = process.get("application") or {}
+    if (app.get("selected_edition") != "private_beta" or app.get("selected_source") != "local_trial"
+            or app.get("selected") is not True or app.get("admission") not in {"admitted", "expiring"}
+            or not all(app.get(key) for key in ("selected_version", "selected_release_digest", "webspace_id"))):
+        return None
+    operation = process.get("trial_operation") or {}
+    matching = (operation.get("status") == "succeeded" and operation.get("release_digest") == app["selected_release_digest"]
+                and operation.get("webspace_id") == app["webspace_id"])
+    facts = {"edition": "private_beta", "version": app["selected_version"], "status": "active",
+             "release_digest": app["selected_release_digest"], "webspace_id": app["webspace_id"],
+             "stable_version": app.get("installed_stable_version"), "review_notice_id": app.get("selected_review_notice_id"),
+             "url": app.get("selected_open_url"), "operation_completed": matching,
+             "permission_approved": matching and operation.get("permission_decision") is True}
+    identity = [focus.get("project_ref"), focus.get("change_ref"), facts]
+    return {**facts, "observation_ref": "observation." + hashlib.sha256(
+        json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]}
+
+
+def render_trial_status(observed, locale):
+    ru = locale == "ru"
+    message = (f"Private Beta {observed['version']} уже активна на столе {observed['webspace_id']}. "
+               "Это локальный Trial данной версии." if ru else
+               f"Private Beta {observed['version']} is active on {observed['webspace_id']}. This is the local Trial of that version.")
+    if observed["operation_completed"]:
+        message += "\nПроверка сборки и запуск Trial завершены." if ru else "\nBuild verification and Trial launch completed."
+    if observed["permission_approved"]:
+        message += " Разрешения согласованы; повторно их выдавать не нужно." if ru else " Permissions were granted; no repeated approval is needed."
+    if observed["stable_version"]:
+        message += ("\nУстановленная Stable — " if ru else "\nInstalled Stable: ") + observed["stable_version"] + "."
+    if observed["review_notice_id"]:
+        message += ("\nОжидается ваше решение по результату: проверить приложение, принять результат или запланировать доработки. "
+                    "Стабилизация и публичная публикация выполняются отдельно." if ru else
+                    "\nYour result review is pending. Inspect the application, accept the result or plan changes. Stable and public publication are separate.")
+    if observed["url"]:
+        message += "\n" + observed["url"]
+    return message
+
+
 class DialogueTools:
     namespace = "builder_conversation"
     description = READ["description"]
@@ -451,6 +498,7 @@ class DialogueTools:
         focus = self.view["project"]
         self.offers = {}
         self.prototype_submission = prototype_submission(focus, self.view["process"])
+        self.trial_status = trial_status(focus, self.view["process"])
         for action in self.view["actions"]:
             material = json.dumps([focus.get("project_ref"), focus.get("change_ref"), focus.get("candidate_id"),
                                    focus.get("prototype_revision"), focus.get("prototype_review_ref"), focus.get("generation"), action],
@@ -472,7 +520,11 @@ class DialogueTools:
         self.digest = "sha256:" + hashlib.sha256(encoded).hexdigest()
 
     def reply_format(self):
-        allowed = [None, "current_prototype_submission"] if self.prototype_submission else [None]
+        allowed = [None]
+        if self.prototype_submission:
+            allowed.append("current_prototype_submission")
+        if self.trial_status:
+            allowed.append("current_trial_status")
         fields = {**RESPONSE["properties"], "observation_ref": {**RESPONSE["properties"]["observation_ref"], "enum": allowed}}
         return {"format": {**FORMAT["format"], "schema": {**RESPONSE, "properties": fields}}}
 
@@ -489,6 +541,8 @@ class DialogueTools:
         result["process"] = dict(result["process"])
         if self.prototype_submission:
             result["process"]["prototype_submission"] = {**self.prototype_submission, "answer_with": "current_prototype_submission"}
+        if self.trial_status:
+            result["process"]["trial_status"] = {**self.trial_status, "answer_with": "current_trial_status"}
         if result["process"].get("prototype_review") == "scaffold_only":
             artifact = {"contents": "initial empty page", "reviewable_prototype_exists": False}
             if any(row["command"] == "builder.prototype.edit" for row in self.offers.values()):
@@ -571,6 +625,12 @@ def inspect_reply(output, tools, *, locale=None):
         return {"message": data["reply"].strip(), "research_query": query,
                 "proposals": [], "effects": [], "context_digest": tools.digest}
     if data["observation_ref"] is not None:
+        observed = tools.trial_status
+        if observed and data["observation_ref"] in {"current_trial_status", observed["observation_ref"]}:
+            if data["proposals"] or data["scope_delta"]:
+                return _unavailable(tools, locale, "unavailable")
+            return {"message": render_trial_status(observed, locale), "observation_ref": observed["observation_ref"],
+                    "observation_kind": "trial_status", "proposals": [], "effects": [], "context_digest": tools.digest}
         observed = tools.prototype_submission
         if data["proposals"] or not observed or data["observation_ref"] not in {"current_prototype_submission", observed["observation_ref"]}:
             return _unavailable(tools, locale, "unavailable")

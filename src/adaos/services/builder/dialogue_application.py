@@ -101,6 +101,10 @@ def observe_application(plans, app, project_ref, focus, *, webspace_id):
                       selected_release_digest=runtime.get("release_digest"), selected_source=runtime.get("source"),
                       installed_stable_version=install.get("stable_version"), installed_stable_digest=install.get("stable_release_digest"),
                       admission=runtime.get("admission"), reason=runtime.get("reason"), integrity=runtime.get("integrity"))
+        # Applications calls this selected local Trial Private Beta. It is
+        # not a preliminary step before a separate private channel release.
+        if runtime.get("source") == "local_trial" and runtime["selected"]:
+            result["selected_edition"] = "private_beta"
         open_action = lifecycle.get("actions", {}).get("open") or {}
         if open_action.get("eligible") and kind == "scenario":
             scope = navigation.runtime_scope()
@@ -108,6 +112,26 @@ def observe_application(plans, app, project_ref, focus, *, webspace_id):
                 result["selected_open_url"] = navigation.build_url(navigation.webspace_destination(
                     zone=scope["zone"], subnet_id=scope["subnet_id"], webspace_id=webspace_id,
                     space_kind="workspace", expected_scenario_id=identity))
+            if result.get("selected_edition") == "private_beta":
+                from adaos.sdk import access
+                from adaos.services.agent_context import get_ctx
+                from adaos.services.builder.trial_review_actions import review_url
+                from adaos.services.component_updates import ComponentUpdateService
+                from adaos.services.trial_permission_actions import owner_ref
+
+                caller = access.caller() or {}
+                principal = "user:" + caller.get("id", "")
+                owner = get_ctx()
+                owner = getattr(owner, "authority_context", None) or owner
+                candidate_id = (lifecycle.get("candidate") or {}).get("candidate_id")
+                if caller.get("kind") == "user" and principal == owner_ref(owner) and candidate_id:
+                    review = ComponentUpdateService(plans.state_dir).trial_review_for_candidate(candidate_id)
+                    if (review and review["application_id"] == app.application_id
+                            and review.get("reviewer_ref", principal) == principal
+                            and review["target"]["webspace_id"] == webspace_id
+                            and review["candidate_ref"]["release_digest"] == runtime.get("release_digest")):
+                        destination = review_url(review)
+                        result.update(selected_review_notice_id=review["notice_id"], selected_open_url=destination)
         if runtime.get("release_digest") and kind == "scenario":
             release = plans.applications.get_release(app.application_id, runtime["release_digest"])
             component = next((item for item in release.project_release.components

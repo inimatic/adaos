@@ -237,13 +237,18 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
         from adaos.services.builder import dialogue, dialogue_ingress
 
         current = get_conversation_context(application_id, locale, **selection)["view"]
-        recent = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
-        observation = dialogue.prototype_submission(current["project"], {**current["process"], "recent_actions": recent})
+        trial_observation = result.get("observation_kind") == "trial_status"
+        if trial_observation:
+            observation = dialogue.trial_status(current["project"], current["process"])
+        else:
+            recent = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
+            observation = dialogue.prototype_submission(current["project"], {**current["process"], "recent_actions": recent})
         if not observation or observation["observation_ref"] != result["observation_ref"]:
             result.pop("observation_ref")
+            result.pop("observation_kind", None)
             latest = current["project"]
             revision = latest.get("prototype_revision")
-            if (latest.get("project_ref") == focus["project_ref"] and latest.get("change_ref") == focus.get("change_ref")
+            if (not trial_observation and latest.get("project_ref") == focus["project_ref"] and latest.get("change_ref") == focus.get("change_ref")
                     and revision and revision != focus.get("prototype_revision")
                     and current["process"].get("prototype_review") in {"awaiting_decision", "browser_evidence_required", "accepted"}):
                 result["message"] = (f"Пока готовился ответ, Builder сохранил ревизию {revision}. Вы можете попросить показать её в этом чате."

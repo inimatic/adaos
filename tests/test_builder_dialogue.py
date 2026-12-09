@@ -22,6 +22,58 @@ FACT = {"project_ref": "project:q", "revision": "ui1", "source_ref": "check:rota
 PROJECTS = [{"project_ref": "project:q", "name": "Reference"}]
 
 
+def test_trial_status_is_rendered_from_the_actual_selected_edition():
+    from adaos.sdk import navigation
+
+    digest = "sha256:" + "c" * 64
+    notice = "cupdate." + "e" * 26
+    url = navigation.build_url(navigation.webspace_destination(zone="ru", subnet_id="sn_test", webspace_id="desk",
+        space_kind="workspace", expected_scenario_id="recipe", trial_review_id=notice))
+    application = {"application_id": "recipes", "webspace_id": "desk", "selected": True, "selected_version": "1.3",
+                   "selected_source": "local_trial", "selected_edition": "private_beta", "selected_release_digest": digest,
+                   "admission": "admitted", "installed_stable_version": "1.1", "selected_review_notice_id": notice,
+                   "selected_open_url": url}
+    operation = {"operation_id": "op.1", "status": "succeeded", "release_digest": digest,
+                 "webspace_id": "desk", "permission_decision": True}
+    def tools():
+        return dialogue.DialogueTools(turn_view(FRAME, run={"application": application, "trial_operation": operation}), HISTORY)
+    current = tools()
+    status = current.execute(dialogue.READ["name"], {"sections": ["process"]})["process"]["trial_status"]
+    assert status["edition"] == "private_beta" and status["answer_with"] == "current_trial_status"
+    assert status["permission_approved"] is True
+    reply = json.dumps({"reply": "Beta has not been prepared", "proposals": [], "observation_ref": status["answer_with"]})
+    result = dialogue.inspect_reply(reply, current, locale="ru")
+    assert "Private Beta 1.3" in result["message"] and "Stable — 1.1" in result["message"]
+    assert url in result["message"] and "Beta has not" not in result["message"]
+    assert result["observation_kind"] == "trial_status" and result["proposals"] == []
+    operation["release_digest"] = "different"
+    assert tools().trial_status["permission_approved"] is False
+    assert tools().trial_status["observation_ref"] != status["observation_ref"]
+    application["admission"] = "expired"
+    assert not tools().trial_status
+
+
+@pytest.mark.parametrize("selection_changed", [False, True])
+def test_trial_status_rechecks_the_same_runtime_after_model_answer(monkeypatch, selection_changed):
+    from adaos.sdk.builder import applications
+
+    app = {"webspace_id": "desktop", "selected": True, "selected_version": "2", "selected_source": "local_trial",
+           "selected_edition": "private_beta", "selected_release_digest": "r2", "admission": "admitted"}
+    def observe(*_):
+        return {"context_digest": "observed", "view": turn_view(FRAME, run={"application": app})}
+    def answer(*_, **kwargs):
+        status = dialogue.trial_status(kwargs["frame"]["context"], kwargs["run"])
+        if selection_changed:
+            app.update(selected_version="3", selected_release_digest="r3")
+        return {"observation_ref": status["observation_ref"], "observation_kind": "trial_status",
+                "message": "Private Beta 2", "effects": [], "proposals": []}
+    monkeypatch.setattr(applications, "get_conversation_context", observe)
+    monkeypatch.setattr(conversation, "respond", answer)
+    result = conversation.respond_in_application("What is running?", application_id="p", request_id="message", locale="en")
+    assert bool(result.get("observation_ref")) == (not selection_changed)
+    assert (result.get("disposition") == "context_changed") == selection_changed
+
+
 def test_current_submission_can_answer_from_the_receipt_and_expires_when_the_revision_changes():
     frame = {"context": {"project_ref": "project:p", "change_ref": "change:c", "prototype_revision": "001"},
              "status": {"phase": "prototype", "prototype_review": "scaffold_only"}, "generation": 4,

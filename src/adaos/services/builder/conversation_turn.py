@@ -46,6 +46,7 @@ If awaiting_permission_projection, explain that the recorded decision request is
 do not claim an available card. Planned or applying means the same operation is continuing.
 Succeeded proves the Trial operation finished; use the observed Application selection and reviews
 to describe the actual Beta and result review. Do not confuse permission with result acceptance.
+selected_edition=private_beta means private Beta already exists; its local Trial is that edition.
 Do not offer to start another Trial while this operation is waiting or running.
 For a short reply inspect reviews. If there is exactly one matching awaiting_input review,
 use a review act to show that specific decision. With multiple current reviews and no bound
@@ -178,7 +179,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     if (run or {}).get("application") is not None:
         state["application"] = _fields(run["application"], (
             "application_id", "webspace_id", "observation", "selected", "selected_version",
-            "selected_release_digest", "selected_source", "installed_stable_version", "installed_stable_digest",
+            "selected_release_digest", "selected_source", "selected_edition", "selected_review_notice_id",
+            "installed_stable_version", "installed_stable_digest",
             "admission", "reason", "integrity", "selected_open_url", "selected_component_version",
             "selected_ui_evidence", "alpha_revision", "workflow_prototype_revision", "alpha_ui_evidence",
             "alpha_application_version", "alpha_source_version", "alpha_source_digest", "alpha_matches_retained_prototype",
