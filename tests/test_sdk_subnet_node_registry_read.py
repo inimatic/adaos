@@ -232,6 +232,17 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     assert page["output_schema"]["properties"]["result"]["properties"][
         "nodes"
     ]["maxItems"] == 100
+    node_schema = page["output_schema"]["properties"]["result"]["properties"][
+        "nodes"
+    ]["items"]
+    assert node_schema["properties"]["node_id"]["maxLength"] == 300
+    assert node_schema["properties"]["subnet_id"]["maxLength"] == 128
+    page_schema = page["output_schema"]["properties"]["result"]["properties"][
+        "page"
+    ]["properties"]
+    assert page_schema["limit"]["minimum"] == 1
+    assert page_schema["limit"]["maximum"] == 100
+    assert page_schema["returned"]["maximum"] == 100
     assert page["input_schema"]["properties"]["limit"]["minimum"] == 1
     assert page["input_schema"]["properties"]["limit"]["maximum"] == 100
 
@@ -248,6 +259,10 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     assert changes["output_schema"]["properties"]["result"]["properties"][
         "changes"
     ]["maxItems"] == 1000
+    revision_schema = changes["output_schema"]["properties"]["result"]["properties"][
+        "changes"
+    ]["items"]["properties"]["revision"]
+    assert revision_schema["minimum"] == 1
     assert changes["input_schema"]["properties"]["limit"]["minimum"] == 1
     assert changes["input_schema"]["properties"]["limit"]["maximum"] == 1000
     assert page["contract"]["capabilities"] == ["subnet.nodes.read"]

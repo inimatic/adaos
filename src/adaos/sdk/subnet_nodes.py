@@ -20,15 +20,15 @@ from adaos.services.policy.skill_capabilities import require_skill_capability
 
 
 class SubnetNodeDescriptor(TypedDict):
-    node_id: str
-    subnet_id: str
+    node_id: Annotated[str, {"minLength": 1, "maxLength": 300}]
+    subnet_id: Annotated[str, {"minLength": 1, "maxLength": 128}]
     roles: list[str]
     hostname: str | None
 
 
 class SubnetNodePageMetadata(TypedDict):
-    limit: int
-    returned: int
+    limit: Annotated[int, {"minimum": 1, "maximum": 100}]
+    returned: Annotated[int, {"minimum": 0, "maximum": 100}]
     has_more: bool
     next_cursor: Annotated[str | None, {"maxLength": 4096}]
     consistency: Literal["current"]
@@ -38,7 +38,7 @@ class SubnetNodePageMetadata(TypedDict):
 
 class SubnetNodeEntryMetadata(TypedDict):
     resource_ref: str
-    resource_revision: int
+    resource_revision: Annotated[int, {"minimum": 1}]
     consistency: Literal["current"]
     read_mode: Literal["current", "at_least", "exact"]
     cut: RegistryCutInput
@@ -48,7 +48,7 @@ class SubnetNodeChange(TypedDict):
     event_ref: str
     resource_ref: str
     kind: Literal["upsert", "remove"]
-    revision: int | None
+    revision: Annotated[int | None, {"minimum": 1}]
 
 
 class SubnetNodeCatalogPageResult(TypedDict):
