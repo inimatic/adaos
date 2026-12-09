@@ -83,6 +83,8 @@ from .tokens import (
 )
 from .applications_plane import contracts as application_tool_contracts
 from .applications_plane import handlers as application_tool_handlers
+from .subnet_registry_plane import contracts as subnet_node_tool_contracts
+from .subnet_registry_plane import handlers as subnet_node_tool_handlers
 from .opaque_cursor import decode_opaque_cursor, encode_opaque_cursor
 from .companion_plane import contracts as companion_tool_contracts
 from .companion_plane import handlers as companion_tool_handlers
@@ -2663,6 +2665,7 @@ def list_tool_contracts(
     items = [
         *_implemented_tool_contracts(),
         *application_tool_contracts(),
+        *subnet_node_tool_contracts(),
         *companion_tool_contracts(),
         *users_access_tool_contracts(),
         *public_site_tool_contracts(),
@@ -5349,6 +5352,7 @@ def _handle_context_propose_memory(
 
 _HANDLERS: dict[str, Callable[[dict[str, Any], bool], dict[str, Any]]] = {
     **application_tool_handlers(),
+    **subnet_node_tool_handlers(),
     **companion_tool_handlers(),
     **users_access_tool_handlers(),
     **public_site_tool_handlers(),
@@ -6236,9 +6240,9 @@ def invoke_tool(
                                 "scope": scope_meta,
                                 "auth_context": dict(auth_context or {}),
                             }
-                            from .registry_read import verified_application_registry_ingress
+                            from .registry_read import verified_registry_ingress
 
-                            with verified_application_registry_ingress(
+                            with verified_registry_ingress(
                                 contract, policy_decision, actor=actor, auth_method=auth_method,
                                 arguments=payload_arguments, scope=scope_meta, auth_context=auth_context,
                             ):
@@ -6266,9 +6270,9 @@ def invoke_tool(
                             "scope": scope_meta,
                             "auth_context": dict(auth_context or {}),
                         }
-                        from .registry_read import verified_application_registry_ingress
+                        from .registry_read import verified_registry_ingress
 
-                        with verified_application_registry_ingress(
+                        with verified_registry_ingress(
                             contract, policy_decision, actor=actor, auth_method=auth_method,
                             arguments=payload_arguments, scope=scope_meta, auth_context=auth_context,
                         ):

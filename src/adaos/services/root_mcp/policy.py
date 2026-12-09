@@ -137,6 +137,13 @@ def list_capability_classes() -> list[dict[str, Any]]:
             default_grants=["owner_token", "bearer"],
         ),
         _capability_entry(
+            "subnet.nodes.read",
+            surface="operations",
+            risk="low",
+            summary="Read bounded stable node descriptors within one explicitly scoped local subnet.",
+            default_grants=["owner_token"],
+        ),
+        _capability_entry(
             "public_sites.read",
             surface="operations",
             risk="low",

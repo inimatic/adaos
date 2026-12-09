@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import threading
 from typing import Any, Iterator
 
 from adaos.domain.application_access import canonical_payload_digest
@@ -41,7 +42,24 @@ class RegistryReaderBinding:
     scope: ScopeRef
 
 
-_INGRESS: ContextVar[_Ingress | None] = ContextVar("root_mcp_application_registry_ingress", default=None)
+_INGRESS: ContextVar[_Ingress | None] = ContextVar("root_mcp_resource_registry_ingress", default=None)
+_SUBNET_REPOSITORY_LOCK = threading.RLock()
+_SUBNET_REPOSITORY_SQL: Any = None
+_SUBNET_REPOSITORY: Any = None
+
+
+def _subnet_node_repo(sql: Any) -> Any:
+    """Initialize the existing owner once per active authority SQL handle."""
+    global _SUBNET_REPOSITORY_SQL, _SUBNET_REPOSITORY
+    from adaos.services.registry.subnet_repo import SubnetRepo
+
+    with _SUBNET_REPOSITORY_LOCK:
+        if _SUBNET_REPOSITORY_SQL is sql and _SUBNET_REPOSITORY is not None:
+            return _SUBNET_REPOSITORY
+        repository = SubnetRepo(sql)
+        _SUBNET_REPOSITORY_SQL = sql
+        _SUBNET_REPOSITORY = repository
+        return repository
 
 
 def _verified_principal(actor: str, method: str, auth: Mapping[str, Any]) -> ActorContext | None:
@@ -70,16 +88,21 @@ def _verified_principal(actor: str, method: str, auth: Mapping[str, Any]) -> Act
 
 
 @contextmanager
-def verified_application_registry_ingress(
+def verified_registry_ingress(
     contract: RootMcpToolContract, decision: RootMcpPolicyDecision, *,
     actor: str, auth_method: str, arguments: Mapping[str, Any],
     scope: Mapping[str, Any], auth_context: Mapping[str, Any] | None,
 ) -> Iterator[None]:
     bound = None
-    registry_query = contract.id in {"applications.list", "applications.changes"} or (
-        contract.id == "applications.show" and arguments.get("view") == "summary"
+    provider = str((contract.metadata or {}).get("registry_provider") or "")
+    application_query = provider == "applications" and (
+        contract.id in {"applications.list", "applications.changes"}
+        or contract.id == "applications.show" and arguments.get("view") == "summary"
     )
-    if registry_query and decision.allowed and contract.required_capability == "applications.read":
+    subnet_node_query = provider == "subnet_nodes" and contract.id in {
+        "subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes",
+    }
+    if (application_query or subnet_node_query) and decision.allowed and contract.required_capability:
         auth = dict(auth_context or {})
         principal = _verified_principal(actor, auth_method, auth)
         if principal is not None:
@@ -90,6 +113,20 @@ def verified_application_registry_ingress(
         yield
     finally:
         _INGRESS.reset(marker)
+
+
+@contextmanager
+def verified_application_registry_ingress(
+    contract: RootMcpToolContract, decision: RootMcpPolicyDecision, *,
+    actor: str, auth_method: str, arguments: Mapping[str, Any],
+    scope: Mapping[str, Any], auth_context: Mapping[str, Any] | None,
+) -> Iterator[None]:
+    """Compatibility name for the original Application registry ingress."""
+    with verified_registry_ingress(
+        contract, decision, actor=actor, auth_method=auth_method,
+        arguments=arguments, scope=scope, auth_context=auth_context,
+    ):
+        yield
 
 
 def _active_record(record: Mapping[str, Any] | None) -> bool:
@@ -128,7 +165,8 @@ def _current_auth(ingress: _Ingress) -> dict[str, Any] | None:
     grants = list(record.get("capabilities") or ())
     # An empty or changed issued grant must not fall through to the broad
     # legacy default-capability compatibility rule.
-    if not has_capability(grants, "applications.read"):
+    required_capability = str(ingress.contract.required_capability or "").strip()
+    if not required_capability or not has_capability(grants, required_capability):
         return None
     auth.update(capabilities=grants, subnet_id=record.get("subnet_id"), zone=record.get("zone"),
                 audience=record.get("audience"), allowed_target_ids=list(record.get("target_ids") or ()))
@@ -188,5 +226,90 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
     provider = ApplicationRegistryReadProvider(
         authority_ref=f"subnet:{local_id}", authorize=authorize,
         cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor, decode_opaque_cursor_position),
+    )
+    return RegistryReaderBinding(provider, ingress.actor, scope)
+
+
+def current_subnet_node_registry_reader() -> RegistryReaderBinding | None:
+    """Bind the stable node descriptor provider to a verified local MCP scope.
+
+    This is deliberately separate from the richer SubnetDirectory inventory:
+    only the durable descriptor owner is read, and a request or credential
+    must name the local subnet explicitly.
+    """
+    ingress = _INGRESS.get()
+    if (
+        ingress is None
+        or str((ingress.contract.metadata or {}).get("registry_provider") or "") != "subnet_nodes"
+        or ingress.contract.id not in {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
+        or ingress.contract.required_capability != "subnet.nodes.read"
+    ):
+        return None
+
+    from adaos.services.agent_context import get_ctx
+    from .opaque_cursor import decode_opaque_cursor, decode_opaque_cursor_position, encode_opaque_cursor
+
+    try:
+        context = get_ctx()
+        owner = getattr(context, "authority_context", None) or context
+        config = owner.config
+        subnet_value = getattr(config, "subnet_id_value", getattr(config, "subnet_id", ""))
+        local_id = _subnet_id(subnet_value)
+        if not local_id:
+            return None
+        scope = ScopeRef("subnet", local_id)
+        repo = _subnet_node_repo(owner.sql)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+
+    request_subnet = _subnet_id(ingress.scope.get("subnet_id"))
+    credential_subnet = _subnet_id(ingress.auth.get("subnet_id"))
+    observed_scopes = tuple(value for value in (request_subnet, credential_subnet) if value)
+    scope_matches = bool(observed_scopes) and all(value == local_id for value in observed_scopes)
+
+    def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
+        if (
+            not scope_matches
+            or _INGRESS.get() is not ingress
+            or actor != ingress.actor
+            or requested_scope != scope
+        ):
+            return RegistryPolicyObservation(False)
+        auth = _current_auth(ingress)
+        if auth is None or _subnet_id(auth.get("subnet_id")) not in ("", local_id):
+            return RegistryPolicyObservation(False)
+        scoped_zone = str(ingress.scope.get("zone") or "")
+        auth_zone = str(auth.get("zone") or "")
+        if scoped_zone and auth_zone and scoped_zone != auth_zone:
+            return RegistryPolicyObservation(False)
+        decision = evaluate_tool_access(
+            ingress.contract,
+            arguments=ingress.arguments,
+            actor=ingress.actor_ref,
+            auth_method=ingress.auth_method,
+            scope=ingress.scope,
+            auth_context=auth,
+        )
+        if not decision.allowed:
+            return RegistryPolicyObservation(False)
+        visibility = canonical_payload_digest({
+            "actor": ingress.actor.to_dict(), "scope": scope.to_dict(),
+            "request_scope": ingress.scope, "method": ingress.auth_method,
+            "grant_source": decision.grant_source,
+            "capabilities": sorted(decision.granted_capabilities),
+            "subnet": auth.get("subnet_id"), "zone": auth.get("zone"),
+            "audience": auth.get("audience"), "targets": sorted(auth.get("allowed_target_ids") or ()),
+        })
+        return RegistryPolicyObservation(True, visibility)
+
+    from adaos.services.registry.subnet_node_registry_read import SubnetNodeRegistryReadProvider
+
+    provider = SubnetNodeRegistryReadProvider(
+        repo=repo,
+        subnet_id=local_id,
+        authorize=authorize,
+        cursor_codec=RegistryCursorCodec(
+            encode_opaque_cursor, decode_opaque_cursor, decode_opaque_cursor_position,
+        ),
     )
     return RegistryReaderBinding(provider, ingress.actor, scope)

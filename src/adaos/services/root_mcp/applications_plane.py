@@ -1743,6 +1743,7 @@ def contracts() -> list[RootMcpToolContract]:
             metadata={
                 **published,
                 "handler": "applications_list",
+                "registry_provider": "applications",
                 "webui_data_binding": {
                     **application_read_binding,
                     "result_paths": {
@@ -1768,7 +1769,8 @@ def contracts() -> list[RootMcpToolContract]:
                 "has_more": {"type": "boolean"},
             }, required=["after", "next_cut", "changes", "has_more"])),
             required_capability="applications.read",
-            metadata={**published, "handler": "applications_changes", "read_profile": "aggregate_catalog_changes"},
+            metadata={**published, "handler": "applications_changes", "registry_provider": "applications",
+                      "read_profile": "aggregate_catalog_changes"},
         ),
         RootMcpToolContract(
             id="applications.show",
@@ -1799,6 +1801,7 @@ def contracts() -> list[RootMcpToolContract]:
             metadata={
                 **published,
                 "handler": "applications_show",
+                "registry_provider": "applications",
                 "webui_data_binding": {
                     **application_read_binding,
                     "result_paths": {
