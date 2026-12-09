@@ -5107,7 +5107,8 @@ async def test_builder_interaction_response_dispatches_to_authoritative_dev_runt
         def __init__(self, **_kwargs):
             pass
 
-        def run_dev_tool(self, skill, tool, payload):
+        def run_dev_tool(self, skill, tool, payload, *, timeout=None):
+            assert timeout == 180.0
             calls.append((skill, tool, dict(payload)))
             return {"ok": True, "status": "handled"}
 

@@ -92,6 +92,15 @@ def test_native_trial_uses_router_topic_and_keeps_model_and_callback_in_trial(tm
             assert conversation.handle_confirmed_action(response_id, apply)["outcome"]["status"] == "succeeded"
         assert ran == [trial] and get_ctx() is trial
 
+        from adaos.services.builder import discussion_recovery
+
+        def recover_in_authority(choice):
+            assert get_ctx() is owner
+            return {"status": "succeeded", "receipt_ref": choice["change_ref"]}
+        monkeypatch.setattr(discussion_recovery, "_execute_authoring", recover_in_authority)
+        assert discussion_recovery.execute({"change_ref": "change:admitted"})["receipt_ref"] == "change:admitted"
+        assert get_ctx() is trial
+
 
 def _proposal(turn, frame, command, argument=None, target=None, *, title=None, requirements=None):
     row = next(r for r in frame["actions"] if r["command"] == command and (not target or target == r["target_ref"]))

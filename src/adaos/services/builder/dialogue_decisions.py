@@ -438,7 +438,8 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
     except Exception as exc:
         # A domain write may already have committed. A second delivery must inspect its evidence.
         logging.getLogger("adaos.builder.conversation").warning(
-            "Builder decision needs reconciliation response_id=%s error_type=%s", response_id, type(exc).__name__)
+            "Builder decision needs reconciliation response_id=%s error_type=%s", response_id, type(exc).__name__,
+            exc_info=True)
         status, outcome = "outcome_unknown", {"reason_code": "inspect_builder_owner_receipt",
                                                "operation": choice["operation"], "target_ref": choice["target_ref"]}
     from adaos.services.conversation_action_semantics import ActionSemanticsError

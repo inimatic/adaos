@@ -64,6 +64,17 @@ def offered(record, frame_generation, locale, *, workflow_generation=None):
 
 
 def execute(choice):
+    from adaos.sdk.core.authoring import development_context
+
+    # Only the admitted authoring operation uses the publisher's authority.
+    # The enclosing Builder Trial, its model connections and package remain
+    # isolated. Reading the publisher's Change through that Trial's runtime
+    # selector would incorrectly require a Trial of the target Application.
+    with development_context("builder.discussion.replan"):
+        return _execute_authoring(choice)
+
+
+def _execute_authoring(choice):
     from adaos.sdk import development_tickets
     from adaos.sdk.builder import workflow
     from .work_plans import PlanRevisionConflict

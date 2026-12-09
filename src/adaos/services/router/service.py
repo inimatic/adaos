@@ -4620,6 +4620,13 @@ class RouterService:
 
         def _call_runtime_skill_tool(skill: str, tool: str, payload: dict[str, Any], meta: dict) -> Any:
             log = logging.getLogger("adaos.router.voice_chat")
+            # A protected Builder response already has its durable user
+            # decision. Its handler revalidates owner state and may admit a
+            # long operation; the generic 30s observation timeout must not
+            # manufacture a dispatch failure while the admitted callback is
+            # still establishing its receipt. The UI received its ack before
+            # this background call. Keep a bounded handler deadline.
+            callback_timeout = {"timeout": 180.0} if skill == BUILDER_SKILL_ID and tool == "handle_interaction_response" else {}
             route_meta = dict(meta)
             # Keep the scheduling marker in the tool metadata.  Besides
             # measuring queue latency it is the explicit hand-off contract
@@ -4692,7 +4699,7 @@ class RouterService:
                                 f"DEV dialog runtime is unavailable for webspace '{webspace_id}'"
                             )
                         try:
-                            result = mgr.run_dev_tool(skill, tool, tool_payload)
+                            result = mgr.run_dev_tool(skill, tool, tool_payload, **callback_timeout)
                         except Exception:
                             log.warning(
                                 "dialog runtime tool run failed skill=%s tool=%s webspace=%s runtime=dev_authoritative manager_ms=%.1f run_ms=%.1f total_ms=%.1f",
@@ -4728,9 +4735,9 @@ class RouterService:
                             runtime = "trial"
                             trial_manager = trial.ready_manager(skill)
                             with use_ctx(trial_manager.ctx):
-                                result = trial_manager.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True)
+                                result = trial_manager.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True, **callback_timeout)
                         else:
-                            result = mgr.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True)
+                            result = mgr.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True, **callback_timeout)
                         run_ms = (time.perf_counter() - run_started) * 1000.0
                         total_ms = (time.perf_counter() - worker_started) * 1000.0
                         log.log(
@@ -4783,7 +4790,7 @@ class RouterService:
                             exc_info=True,
                         )
                         dev_run_started = time.perf_counter()
-                        result = mgr.run_dev_tool(skill, tool, tool_payload)
+                        result = mgr.run_dev_tool(skill, tool, tool_payload, **callback_timeout)
                         dev_run_ms = (time.perf_counter() - dev_run_started) * 1000.0
                         total_ms = (time.perf_counter() - worker_started) * 1000.0
                         log.log(
