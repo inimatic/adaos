@@ -8,7 +8,7 @@ from adaos.adapters.db.sqlite_store import SQLite
 from adaos.services.applications.trusted_metadata import MetadataSigner
 from adaos.services.root_mcp import opaque_cursor, service as mcp_service
 from adaos.services.root_mcp import sessions, tokens
-from adaos.services.root_mcp.policy import list_capability_classes
+from adaos.services.root_mcp.policy import DEFAULT_BEARER_CAPABILITIES, list_capability_classes
 from adaos.services.root_mcp import registry_read
 from adaos.services.registry.subnet_repo import SubnetRepo
 
@@ -72,6 +72,29 @@ def _call(tool: str, *, capabilities: list[str], scope: dict, arguments: dict):
     )
 
 
+def test_subnet_repo_cache_reuses_and_rebinds_by_authority_sql_handle(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY_SQL", None)
+    monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY", None)
+    schema_checks = []
+    original_schema_check = SubnetRepo._ensure_schema
+
+    def count_schema_check(repository):
+        schema_checks.append(repository.sql)
+        return original_schema_check(repository)
+
+    monkeypatch.setattr(SubnetRepo, "_ensure_schema", count_schema_check)
+    first_sql = SQLite(_FakePaths(tmp_path / "authority-a"))
+    second_sql = SQLite(_FakePaths(tmp_path / "authority-b"))
+
+    first = registry_read._subnet_node_repo(first_sql)
+    assert registry_read._subnet_node_repo(first_sql) is first
+    second = registry_read._subnet_node_repo(second_sql)
+    assert second is not first
+    assert registry_read._subnet_node_repo(second_sql) is second
+    assert first.sql is first_sql and second.sql is second_sql
+    assert schema_checks == [first_sql, second_sql]
+
+
 def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     contracts = {item.id: item for item in mcp_service.list_tool_contracts()}
     assert contracts["subnet.nodes.list"].required_capability == "subnet.nodes.read"
@@ -79,6 +102,8 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     capability = next(item for item in list_capability_classes() if item["capability"] == "subnet.nodes.read")
     assert capability["default_grants"] == ["owner_token"]
     assert sessions.DEFAULT_CAPABILITY_PROFILES["SubnetObserver"] == ["subnet.nodes.read"]
+    assert "subnet.nodes.read" not in DEFAULT_BEARER_CAPABILITIES
+    assert "subnet.nodes.read" not in sessions.DEFAULT_CAPABILITY_PROFILES["ApplicationsOperator"]
 
     first = _call(
         "subnet.nodes.list",
