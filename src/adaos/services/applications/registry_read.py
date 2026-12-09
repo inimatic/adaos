@@ -9,15 +9,14 @@ owners and are not frozen by the membership checkpoint.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 import re
 from typing import Any
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef
 from adaos.ports.resource_registry import (
-    RegistryChange, RegistryChangeBatch, RegistryCut, RegistryPage, RegistryReadConstraint,
-    RegistryRecord,
+    RegistryChange, RegistryChangeBatch, RegistryCursorCodec, RegistryCut, RegistryPage,
+    RegistryPolicyObservation, RegistryReadConstraint, RegistryRecord,
 )
 
 from .registry_catalog import CatalogSummaryPage
@@ -31,23 +30,6 @@ _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _FILTERS = ("installed_only", "catalog_only", "available_only", "include_projects")
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
-
-
-@dataclass(frozen=True, slots=True)
-class RegistryPolicyObservation:
-    """An ingress-owned policy observation, never a credential or allow cache."""
-
-    allowed: bool
-    visibility_ref: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class RegistryCursorCodec:
-    """Reuse the ingress's existing opaque cursor codec, not a second key store."""
-
-    encode: Callable[..., str]
-    decode: Callable[..., int]
-    decode_position: Callable[..., Any] | None = None
 
 
 def _read_current_page(**options) -> CatalogSummaryPage | None:

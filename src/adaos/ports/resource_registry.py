@@ -1,14 +1,17 @@
 """Provisional internal read contract for domain-owned resource registries.
 
-The first Application provider implements the current summary and scoped
-aggregate change profile. This remains a provisional internal seam, not a
-universal wire ABI, authorization mechanism or resource store. Existing domain
-schemas, authorities and commands remain authoritative. Qualify a second
-provider and the remaining consistency/visibility profiles before stabilizing it.
+Application and subnet.node adapters exercise separate owner read paths, but
+only the Application provider is currently bound to verified production
+ingress. This remains a provisional internal seam, not a universal wire ABI,
+authorization mechanism or resource store. Existing domain schemas,
+authorities and commands remain authoritative. Qualify subnet scope policy,
+change replay, and the remaining consistency/visibility profiles before
+stabilizing it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Mapping, Protocol, TypeVar
 
@@ -22,6 +25,37 @@ RegistryReadStatus = Literal[
     "not_found", "denied", "unsupported", "resync_required",
 ]
 T_co = TypeVar("T_co", covariant=True)
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryPolicyObservation:
+    """Result from trusted ingress policy; never a credential or allow cache."""
+
+    allowed: bool
+    visibility_ref: str = ""
+
+    def __post_init__(self) -> None:
+        if type(self.allowed) is not bool:
+            raise ValueError("registry policy decision must be boolean")
+        if not isinstance(self.visibility_ref, str):
+            raise ValueError("registry policy visibility ref must be a string")
+        if self.allowed and not self.visibility_ref.strip():
+            raise ValueError("allowed registry policy requires a visibility ref")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryCursorCodec:
+    """Opaque cursor operations owned by trusted ingress infrastructure."""
+
+    encode: Callable[..., str]
+    decode: Callable[..., int]
+    decode_position: Callable[..., Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not callable(self.encode) or not callable(self.decode):
+            raise ValueError("registry cursor encode/decode operations are required")
+        if self.decode_position is not None and not callable(self.decode_position):
+            raise ValueError("registry cursor position decoder must be callable")
 
 
 @dataclass(frozen=True, slots=True)

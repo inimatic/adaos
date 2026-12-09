@@ -211,6 +211,57 @@ raise AssertionError("crash point not reached")
     assert [item["sequence"] for item in changes["changes"]] == [1]
 
 
+def test_process_exit_after_scoped_event_insert_rolls_back_both_ledgers(tmp_path: Path) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    repo = SubnetRepo(sql)
+    node = {
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "kitchen", "last_seen": 1.0,
+    }
+    repo.upsert_node(node)
+    before = repo.node_registry_snapshot()
+    scoped_before = repo.node_registry_scope_state("alpha")
+    code = """
+import os, sys
+from pathlib import Path
+from adaos.adapters.db.sqlite_store import SQLite
+from adaos.services.registry.subnet_repo import SubnetRepo
+class Paths:
+    def __init__(self, path): self.path = Path(path)
+    def state_dir(self): return self.path
+original = SubnetRepo._append_node_registry_scope_change
+def exit_after_append(con, **kwargs):
+    original(con, **kwargs)
+    os._exit(74)
+SubnetRepo._append_node_registry_scope_change = staticmethod(exit_after_append)
+SubnetRepo(SQLite(Paths(sys.argv[1]))).upsert_node({
+    "node_id": "member-1", "subnet_id": "alpha", "roles": ["member", "admin"],
+    "hostname": "kitchen", "last_seen": 2.0,
+})
+raise AssertionError("crash point not reached")
+"""
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(tmp_path)],
+        env=env, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 74, result.stderr.decode(errors="replace")
+    after = repo.node_registry_snapshot()
+    scoped_after = repo.node_registry_scope_state("alpha")
+    assert after["sequence"] == before["sequence"] == 1
+    assert after["records"][0]["roles"] == ("member",)
+    assert scoped_after == scoped_before
+    changes = repo.node_registry_scoped_changes(
+        "alpha", epoch_id=scoped_before["epoch_id"], after_sequence=0, limit=10,
+    )
+    assert changes["status"] == "ready"
+    assert [(item["sequence"], item["kind"]) for item in changes["changes"]] == [(1, "upsert")]
+
+
 def test_node_registry_concurrent_writes_keep_one_contiguous_sequence(
     tmp_path: Path,
 ) -> None:
@@ -230,6 +281,12 @@ def test_node_registry_concurrent_writes_keep_one_contiguous_sequence(
     assert result["status"] == "ready"
     assert [item["sequence"] for item in result["changes"]] == list(range(1, 9))
     assert len({item["node_id"] for item in result["changes"]}) == 8
+    scoped = repo.node_registry_scope_state("alpha")
+    scoped_changes = repo.node_registry_scoped_changes(
+        "alpha", epoch_id=scoped["epoch_id"], after_sequence=0, limit=10,
+    )
+    assert scoped["sequence"] == 8 and scoped_changes["status"] == "ready"
+    assert [item["sequence"] for item in scoped_changes["changes"]] == list(range(1, 9))
 
 
 def test_node_registry_checkpoint_ahead_of_recovered_owner_requires_resync(
@@ -670,3 +727,94 @@ def test_runtime_projection_accepts_connected_to_subnet_alias_and_returns_legacy
 
     assert projection["connected_to_subnet"] is False
     assert projection["connected_to_hub"] is False
+
+
+def test_scoped_node_sequences_do_not_invalidate_other_subnet_and_report_scope_moves(
+    tmp_path: Path,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    repo.upsert_node({
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "alpha-member", "last_seen": 1.0,
+    })
+    repo.upsert_node({
+        "node_id": "member-2", "subnet_id": "beta", "roles": ["member"],
+        "hostname": "beta-member", "last_seen": 1.0,
+    })
+    alpha = repo.node_registry_scope_state("alpha")
+    beta = repo.node_registry_scope_state("beta")
+    assert alpha["sequence"] == beta["sequence"] == 1
+
+    alpha_page = repo.node_registry_scoped_page(
+        "alpha", epoch_id=alpha["epoch_id"], sequence=alpha["sequence"], limit=10,
+    )
+    assert [item["node_id"] for item in alpha_page["records"]] == ["member-1"]
+
+    # A Beta descriptor write advances Beta's cut without invalidating Alpha.
+    repo.upsert_node({
+        "node_id": "member-2", "subnet_id": "beta", "roles": ["member", "worker"],
+        "hostname": "beta-member", "last_seen": 2.0,
+    })
+    assert repo.node_registry_scoped_page(
+        "alpha", epoch_id=alpha["epoch_id"], sequence=alpha["sequence"], limit=10,
+    )["status"] == "ready"
+    empty_alpha = repo.node_registry_scoped_changes(
+        "alpha", epoch_id=alpha["epoch_id"], after_sequence=alpha["sequence"], limit=10,
+    )
+    assert empty_alpha["status"] == "ready" and empty_alpha["changes"] == ()
+    beta_changes = repo.node_registry_scoped_changes(
+        "beta", epoch_id=beta["epoch_id"], after_sequence=beta["sequence"], limit=10,
+    )
+    assert [(item["node_id"], item["kind"], item["resource_revision"]) for item in beta_changes["changes"]] == [
+        ("member-2", "upsert", 2),
+    ]
+
+    # Moving a node out of Alpha is an Alpha tombstone plus a Beta upsert.
+    repo.upsert_node({
+        "node_id": "member-1", "subnet_id": "beta", "roles": ["member"],
+        "hostname": "alpha-member", "last_seen": 3.0,
+    })
+    alpha_changes = repo.node_registry_scoped_changes(
+        "alpha", epoch_id=alpha["epoch_id"], after_sequence=alpha["sequence"], limit=10,
+    )
+    beta_after_move = repo.node_registry_scoped_changes(
+        "beta", epoch_id=beta["epoch_id"], after_sequence=beta_changes["sequence"], limit=10,
+    )
+    assert [(item["node_id"], item["kind"], item["resource_revision"]) for item in alpha_changes["changes"]] == [
+        ("member-1", "remove", 1),
+    ]
+    assert [(item["node_id"], item["kind"], item["resource_revision"]) for item in beta_after_move["changes"]] == [
+        ("member-1", "upsert", 2),
+    ]
+    assert repo.node_registry_scoped_page(
+        "alpha", epoch_id=alpha["epoch_id"], sequence=alpha["sequence"], limit=10,
+    )["status"] == "resync_required"
+    repo.clear_all()
+    rotated = repo.node_registry_scope_state("alpha")
+    assert rotated["epoch_id"] != alpha["epoch_id"] and rotated["sequence"] == 0
+    assert repo.node_registry_scoped_changes(
+        "alpha", epoch_id=alpha["epoch_id"], after_sequence=alpha["sequence"], limit=10,
+    )["status"] == "resync_required"
+
+
+def test_scope_ledger_migration_starts_without_fabricated_change_history(tmp_path: Path) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    repo = SubnetRepo(sql)
+    repo.upsert_node({
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "alpha-member", "last_seen": 1.0,
+    })
+    with sql.connect() as con:
+        con.execute("DROP TABLE subnet_node_registry_scope_changes")
+        con.execute("DROP TABLE subnet_node_registry_scope_state")
+        con.commit()
+
+    migrated = SubnetRepo(sql)
+    scope = migrated.node_registry_scope_state("alpha")
+    assert scope["sequence"] == 0
+    current = migrated.node_registry_scoped_page("alpha", limit=10)
+    assert current["records"][0]["resource_revision"] == 1
+    empty = migrated.node_registry_scoped_changes(
+        "alpha", epoch_id=scope["epoch_id"], after_sequence=0, limit=10,
+    )
+    assert empty["status"] == "ready" and empty["changes"] == ()

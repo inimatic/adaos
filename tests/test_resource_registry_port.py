@@ -5,11 +5,26 @@ import pytest
 from adaos.ports.resource_registry import (
     RegistryChange,
     RegistryChangeBatch,
+    RegistryCursorCodec,
     RegistryCut,
     RegistryPage,
+    RegistryPolicyObservation,
     RegistryRecord,
     RegistryReadConstraint,
 )
+
+
+def test_registry_policy_and_cursor_dependencies_have_common_shapes():
+    assert RegistryPolicyObservation(False).allowed is False
+    assert RegistryPolicyObservation(True, "visibility:owner-v1").visibility_ref == "visibility:owner-v1"
+    with pytest.raises(ValueError):
+        RegistryPolicyObservation(1, "visibility:owner-v1")
+    with pytest.raises(ValueError):
+        RegistryPolicyObservation(True, " ")
+    codec = RegistryCursorCodec(lambda **_: "cursor", lambda **_: 0)
+    assert callable(codec.encode) and callable(codec.decode)
+    with pytest.raises(ValueError):
+        RegistryCursorCodec(None, lambda **_: 0)
 
 
 def test_registry_cut_is_owner_and_collection_scoped():
