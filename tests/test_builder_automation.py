@@ -15163,7 +15163,8 @@ def test_partial_checkpoint_cannot_be_reused_as_a_complete_project(tmp_path, mon
     assert service.checkpoint_coverage(saved[-1])["missing_refs"] == ["skill:recipes_skill"]
 
 
-def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retry_interrupted_recovery", [False, True])
+def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recovery(tmp_path, monkeypatch, retry_interrupted_recovery):
     from adaos.services.builder.automation import _prefer_persisted_session
 
     service = _service(tmp_path)
@@ -15182,6 +15183,10 @@ def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recove
     workflow = {"change": change, "automation": {"status": "completed", "head_task_id": task_id},
                 "delivery": {"status": "checkpoint", "checkpoint_change_id": "forge-change",
                              "package_digest": "sha256:primary", "source_revision": "revision"}}
+    if retry_interrupted_recovery:
+        session.update(status="failed", complete_checkpoint_coverage=True,
+            last_failure={"stage": "forge_checkpoint", "details": {"model_rerun_required": False}})
+        session["completion_readiness"].update(ok=False)
     monkeypatch.setattr(BuilderAutomationService, "_workflow", lambda *_: SimpleNamespace(describe=lambda *_: workflow))
     monkeypatch.setattr(BuilderAutomationService, "get_session", lambda *_: session)
     monkeypatch.setattr(BuilderAutomationService, "refresh_session", lambda _self, value: value)

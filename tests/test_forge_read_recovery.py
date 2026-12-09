@@ -52,7 +52,24 @@ def test_draft_read_exhaustion_stays_bounded_and_does_not_fabricate_absence(monk
     monkeypatch.setattr(RootHttpClient, '_request', lambda self, *args, **kwargs: request(*args, **kwargs))
     with pytest.raises(RootHttpError):
         client.get_draft_info(kind='scenarios', name='photo', node_id='node', timeout=.3)
-    assert len(calls) == 3 and clock[0] == .3
+    assert len(calls) == 3 and 0 < clock[0] < .3
+
+
+def test_draft_read_reserves_budget_after_a_real_timeout(monkeypatch):
+    clock, calls = [0.0], []
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+        sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    def request(*args, **kwargs):
+        assert args[0] == 'GET'
+        calls.append(kwargs['timeout'])
+        if len(calls) < 3:
+            clock[0] += kwargs['timeout']
+            raise RootHttpError('connection timed out', status_code=0)
+        return {'commit': 'observed'}
+    client = RootHttpClient(base_url='https://example.invalid')
+    monkeypatch.setattr(RootHttpClient, '_request', lambda self, *args, **kwargs: request(*args, **kwargs))
+    assert client.get_draft_info(kind='skills', name='fixture', node_id='node', timeout=15) == {'commit': 'observed'}
+    assert len(calls) == 3 and all(0 < x < 15 for x in calls) and clock[0] < 15
 
 
 @pytest.mark.parametrize('unresolved', [False, True])

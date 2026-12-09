@@ -8621,9 +8621,12 @@ class BuilderAutomationService:
             and ready.get("task_id") == task_id
         ):
             return None
-        if session.get("status") == "completed":
+        incomplete_legacy = (session.get("status") == "completed" and ready.get("ok")
+            or session.get("complete_checkpoint_coverage") is True and failure.get("stage") == "forge_checkpoint"
+            and (failure.get("details") or {}).get("model_rerun_required") is False)
+        if incomplete_legacy:
             coverage = self.checkpoint_coverage(session)
-            if not ready.get("ok") or not coverage["missing_refs"] or coverage["unexpected_refs"]:
+            if not coverage["missing_refs"] or coverage["unexpected_refs"]:
                 return None
             current = self._workflow().describe(object_type, object_id)
             delivery = current.get("delivery") or {}
@@ -8632,17 +8635,16 @@ class BuilderAutomationService:
             scope = _reviewed_change_scope(retained)
             primary = next((row for row in ready.get("vcs_checkpoints") or [] if row.get("ok")
                             and row.get("kind") == object_type and row.get("name") == object_id), None)
-            if (not primary or not scope or scope != _reviewed_change_scope(current.get("change") or current.get("change_set"))
-                    or state.get("status") != "completed" or state.get("head_task_id") != task_id
-                    or delivery.get("status") != "checkpoint" or delivery.get("checkpoint_change_id") != session.get("change_id")
-                    or delivery.get("package_digest") != primary.get("package_digest")
-                    or delivery.get("source_revision") != (primary.get("source_revision") or primary.get("commit"))):
-                return None
-            return {"task_id": task_id, "command": "start_trial", "operation": "builder.trial.prepare",
+            if (primary and scope and scope == _reviewed_change_scope(current.get("change") or current.get("change_set"))
+                    and state.get("status") == "completed" and state.get("head_task_id") == task_id
+                    and delivery.get("status") == "checkpoint" and delivery.get("checkpoint_change_id") == session.get("change_id")
+                    and delivery.get("package_digest") == primary.get("package_digest")
+                    and delivery.get("source_revision") == (primary.get("source_revision") or primary.get("commit"))):
+                return {"task_id": task_id, "command": "start_trial", "operation": "builder.trial.prepare",
                     "recovery_command": "reconcile_checkpoint", "model_policy": "forbid",
                     "failed_stage": "checkpoint_coverage", "write_outcome": "reconcile_required",
                     "confirmation_required": True, "missing_refs": coverage["missing_refs"]}
-        if ready.get("ok"):
+        if session.get("status") == "completed" or ready.get("ok"):
             return None
         stage = failure.get("stage")
         if stage == "forge_checkpoint" and ready.get("stage") == stage:
