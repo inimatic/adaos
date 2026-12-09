@@ -3276,6 +3276,7 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
     from contextlib import contextmanager
     import y_py as Y
     from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.workspaces import index as workspace_index
     from adaos.services.yjs import doc as document_service, projection_convergence as convergence
 
     key = f"gateway-exact-detached-{outcome}"
@@ -3285,7 +3286,10 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
         "generation": "prior", "scenario_id": "web_desktop", "payload_hash": "prior-hash",
         "complete": True, "navigation_id": "nav:prior",
     })
-    assert convergence.claim_navigation(key, request)
+    workspace_index.ensure_workspace(key)
+    workspace_index.set_workspace_manifest(key, home_scenario="web_desktop")
+    workspace_index.set_workspace_current_scenario_overlay(key, "web_desktop")
+    assert convergence.claim_navigation(key, request, target=convergence.NavigationTarget(target))
     runtime._set_webspace_rebuild_status(
         key, status="running", pending=True, request_id=request, scenario_id=target,
         materialization=runtime._pending_materialization_snapshot(key, scenario_id=target, snapshot_source="fixture"),
@@ -3333,6 +3337,7 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
             assert kwargs["update_kind"] == "diff"
             assert convergence.snapshot(key)["generation"] == "prior"
             assert gateway_module._authoritative_current_scenario(key) == "web_desktop"
+            assert workspace_index.get_workspace(key).current_scenario_overlay == "web_desktop"
             writes.append(bytes(update))
             return outcome != "write_failed"
 
@@ -3379,6 +3384,8 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
             assert receipt["update_log_committed"] is True
             assert receipt["snapshot_persisted"] is False
             assert receipt["durable_snapshot_scheduled"] is True
+            assert receipt["overlay_persistence"]["state"] == "ready"
+            assert workspace_index.get_workspace(key).current_scenario_overlay == target
             assert "_publication" not in receipt
             assert len(writes) == 1
             Y.apply_update(observed, writes[0])
@@ -3392,6 +3399,7 @@ def test_exact_detached_navigation_stages_without_writing_or_publishing(monkeypa
                 assert result["materialized_payload"]["update_log_committed"] is False
             assert len(writes) == (1 if outcome == "write_failed" else 0)
             assert convergence.snapshot(key)["generation"] == "prior"
+            assert workspace_index.get_workspace(key).current_scenario_overlay == "web_desktop"
             assert gateway_module._authoritative_current_scenario(key) == "web_desktop"
             assert compactions == []
     finally:
@@ -3804,6 +3812,7 @@ def test_materialized_payload_establishes_selector_authority_before_room_mutatio
 def test_exact_room_switch_publishes_only_after_owner_append(outcome):
     import y_py as Y
     from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.workspaces import index as workspace_index
     from adaos.services.yjs import projection_convergence as convergence
 
     key = f"gateway-exact-publication-{outcome}"
@@ -3814,7 +3823,10 @@ def test_exact_room_switch_publishes_only_after_owner_append(outcome):
         "payload_hash": "previous-hash", "navigation_id": "nav:previous",
     }
     convergence.publish(key, old_contract)
-    assert convergence.claim_navigation(key, request)
+    workspace_index.ensure_workspace(key)
+    workspace_index.set_workspace_manifest(key, home_scenario="web_desktop")
+    workspace_index.set_workspace_current_scenario_overlay(key, "web_desktop")
+    assert convergence.claim_navigation(key, request, target=convergence.NavigationTarget(target, set_home=True))
     runtime._set_webspace_rebuild_status(
         key, status="running", pending=True, request_id=request,
         scenario_id=target, materialization=runtime._pending_materialization_snapshot(
@@ -3841,6 +3853,7 @@ def test_exact_room_switch_publishes_only_after_owner_append(outcome):
             assert convergence.snapshot(key)["generation"] == "previous"
             assert convergence.current_navigation_projection(key)["ready"] is False
             assert runtime.describe_webspace_rebuild_state(key)["materialization"]["ready"] is False
+            assert workspace_index.get_workspace(key).current_scenario_overlay == "web_desktop"
             if outcome == "superseded":
                 assert convergence.claim_navigation(key, "nav:new")
                 runtime._set_webspace_rebuild_status(
@@ -3861,9 +3874,14 @@ def test_exact_room_switch_publishes_only_after_owner_append(outcome):
             assert convergence.snapshot(key)["navigation_id"] == request
             assert convergence.current_navigation_projection(key)["scenario_id"] == target
             assert runtime.describe_webspace_rebuild_state(key)["materialization"]["ready"] is True
+            assert result["overlay_persistence"]["state"] == "ready"
+            row = workspace_index.get_workspace(key)
+            assert row.current_scenario_overlay == target and row.home_scenario == target
         else:
             assert result["ready"] is False
             assert convergence.snapshot(key)["generation"] == "previous"
+            row = workspace_index.get_workspace(key)
+            assert row.current_scenario_overlay == "web_desktop" and row.home_scenario == "web_desktop"
             assert convergence.current_navigation_projection(key)["ready"] is False
             status = runtime.describe_webspace_rebuild_state(key)
             assert status["materialization"]["ready"] is False

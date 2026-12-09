@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Iterable, List, Any
+from typing import Optional, Iterable, List, Any, TYPE_CHECKING
 import copy
 import json
 import logging
@@ -16,6 +16,9 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.eventbus import emit
 from adaos.services.yjs.store import ystore_path_for_webspace
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id, dev_webspace_id
+
+if TYPE_CHECKING:
+    from adaos.services.yjs.projection_convergence import NavigationSelectorReceipt
 
 DEFAULT_HOME_SCENARIO = "web_desktop"
 KIND_WORKSPACE = "workspace"
@@ -35,8 +38,17 @@ _WORKSPACE_SCHEMA_REVISION = "2026-11-08.1"
 _WORKSPACE_SCHEMA_LOCK = threading.RLock()
 _ENSURED_WORKSPACE_SCHEMA_REVISIONS: set[tuple[str, str]] = set()
 _WARNED_UNRESOLVED_WORKSPACE_IDS: set[str] = set()
-_PENDING_CURRENT_SCENARIO_OVERLAYS: dict[str, tuple[Any, float, str, str | None]] = {}
-_INFLIGHT_CURRENT_SCENARIO_OVERLAYS: dict[str, tuple[Any, float, str, str | None]] = {}
+@dataclass(frozen=True, slots=True)
+class _PendingScenarioOverlay:
+    scenario_id: Any
+    requested_at: float
+    reason: str
+    navigation_id: str | None = None
+    selector_receipt: NavigationSelectorReceipt | None = None
+
+
+_PENDING_CURRENT_SCENARIO_OVERLAYS: dict[str, _PendingScenarioOverlay] = {}
+_INFLIGHT_CURRENT_SCENARIO_OVERLAYS: dict[str, _PendingScenarioOverlay] = {}
 _CURRENT_SCENARIO_OVERLAY_WORKER: threading.Thread | None = None
 _WORKSPACE_PERSISTENCE_DIAGNOSTICS: dict[str, Any] = {
     "schema_revision": _WORKSPACE_SCHEMA_REVISION,
@@ -56,6 +68,7 @@ _WORKSPACE_PERSISTENCE_DIAGNOSTICS: dict[str, Any] = {
     "overlay_retry_total": 0,
     "overlay_recovered_total": 0,
     "overlay_failed_total": 0,
+    "overlay_superseded_total": 0,
     "overlay_fast_write_total": 0,
     "overlay_fast_lock_total": 0,
     "overlay_fast_timeout_ms": None,
@@ -784,7 +797,7 @@ def workspace_persistence_diagnostics_snapshot() -> dict[str, Any]:
             *_PENDING_CURRENT_SCENARIO_OVERLAYS.values(),
             *_INFLIGHT_CURRENT_SCENARIO_OVERLAYS.values(),
         ]
-        oldest_pending_at = min((float(item[1]) for item in pending_rows), default=None)
+        oldest_pending_at = min((item.requested_at for item in pending_rows), default=None)
         return {
             "schema": "adaos.workspace_persistence.diagnostics.v1",
             **dict(_WORKSPACE_PERSISTENCE_DIAGNOSTICS),
@@ -1502,8 +1515,10 @@ def set_workspace_current_scenario_overlay(
     workspace_id: str, scenario_id: Any, *, busy_timeout_ms: int | None = None,
     navigation_id: str | None = None,
 ) -> WebspaceManifest:
-    from adaos.services.yjs.projection_convergence import navigation_commit
-    with navigation_commit(workspace_id, navigation_id):
+    from adaos.services.yjs.projection_convergence import navigation_commit, navigation_selector_override
+    workspace_id = _normalize_workspace_id(workspace_id)
+    guard = navigation_commit(workspace_id, navigation_id) if navigation_id else navigation_selector_override(workspace_id)
+    with guard:
         return _set_workspace_current_scenario_overlay(workspace_id, scenario_id, busy_timeout_ms=busy_timeout_ms)
 
 
@@ -1512,41 +1527,56 @@ def _set_workspace_current_scenario_overlay(
     scenario_id: Any,
     *,
     busy_timeout_ms: int | None = None,
+    home_scenario: Any = _UNSET,
+    require_existing: bool = False,
 ) -> WebspaceManifest:
     fast_write_started = time.perf_counter() if busy_timeout_ms is not None else None
     fast_write_locked = False
     workspace_id = _normalize_workspace_id(workspace_id)
-    current = ensure_workspace(workspace_id)
-    overlay = current.ui_overlay
-    workspace = dict(overlay.get("workspace")) if isinstance(overlay.get("workspace"), dict) else {}
-    normalized = _normalize_current_scenario(scenario_id)
-    if normalized:
-        workspace["currentScenario"] = normalized
-        overlay["workspace"] = workspace
-    else:
-        workspace.pop("currentScenario", None)
-        workspace.pop("current_scenario", None)
-        if workspace:
-            overlay["workspace"] = workspace
-        else:
-            overlay.pop("workspace", None)
-    encoded_overlay = _encode_ui_overlay_json(overlay)
-    if encoded_overlay == current.ui_overlay_json:
-        return current
+    if not require_existing:
+        ensure_workspace(workspace_id)
 
     try:
         sql = get_ctx().sql
         with sql.connect() as con:
-            _ensure_schema(con)
             if busy_timeout_ms is not None:
                 bounded_timeout_ms = max(25, min(1_000, int(busy_timeout_ms)))
                 con.execute(f"PRAGMA busy_timeout={bounded_timeout_ms}")
                 set_gate_timeout = getattr(con, "set_write_gate_timeout", None)
                 if callable(set_gate_timeout):
                     set_gate_timeout(bounded_timeout_ms / 1000.0)
+            _ensure_schema(con)
+            # Merge into the current row at the actual writer boundary. A
+            # concurrent pin/overlay edit must not disappear behind an older
+            # navigation's manifest snapshot.
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?", (workspace_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkspaceDeletedError(f"workspace_deleted:{workspace_id}")
+            current = _row_from_db(row)
+            overlay = current.ui_overlay
+            workspace = dict(overlay.get("workspace")) if isinstance(overlay.get("workspace"), dict) else {}
+            normalized = _normalize_current_scenario(scenario_id)
+            workspace.pop("current_scenario", None)
+            if normalized:
+                workspace["currentScenario"] = normalized
+                overlay["workspace"] = workspace
+            else:
+                workspace.pop("currentScenario", None)
+                if workspace:
+                    overlay["workspace"] = workspace
+                else:
+                    overlay.pop("workspace", None)
+            encoded_overlay = _encode_ui_overlay_json(overlay)
+            next_home = current.home_scenario if home_scenario is _UNSET else _normalize_optional_text(home_scenario)
+            if encoded_overlay == current.ui_overlay_json and next_home == current.home_scenario:
+                con.commit()
+                return current
             con.execute(
-                "UPDATE y_workspaces SET ui_overlay_json=? WHERE workspace_id=?",
-                (encoded_overlay, workspace_id),
+                "UPDATE y_workspaces SET ui_overlay_json=?, home_scenario=? WHERE workspace_id=?",
+                (encoded_overlay, next_home, workspace_id),
             )
             catalog_version = _bump_workspace_catalog_version(con)
             con.commit()
@@ -1575,7 +1605,7 @@ def _set_workspace_current_scenario_overlay(
                     elapsed_ms,
                 )
 
-    updated = replace(current, ui_overlay_json=encoded_overlay)
+    updated = replace(current, ui_overlay_json=encoded_overlay, home_scenario=next_home)
     _emit_workspace_event(
         "workspace.manifest.changed",
         updated,
@@ -1584,8 +1614,72 @@ def _set_workspace_current_scenario_overlay(
     return updated
 
 
+def _scenario_overlay_busy_timeout_ms() -> int:
+    raw = str(os.environ.get("ADAOS_SCENARIO_OVERLAY_BUSY_TIMEOUT_MS") or "").strip()
+    try:
+        value = int(raw) if raw else 200
+    except ValueError:
+        value = 200
+    return max(25, min(1_000, value))
+
+
+def _persist_navigation_selector(receipt: NavigationSelectorReceipt) -> None:
+    from adaos.services.yjs.projection_convergence import (
+        mark_navigation_selector_persistence, navigation_selector_write,
+    )
+
+    with navigation_selector_write(receipt):
+        _set_workspace_current_scenario_overlay(
+            receipt.webspace_id,
+            receipt.overlay_scenario_id,
+            home_scenario=receipt.target.scenario_id if receipt.target.set_home else _UNSET,
+            busy_timeout_ms=_scenario_overlay_busy_timeout_ms(),
+            require_existing=True,
+        )
+        mark_navigation_selector_persistence(receipt, "ready")
+
+
+def apply_navigation_selector_receipt(receipt: NavigationSelectorReceipt) -> dict[str, Any]:
+    """Persist one confirmed owner selection, or enqueue its exact retry."""
+    from adaos.services.yjs.projection_convergence import (
+        NavigationSuperseded, mark_navigation_selector_persistence,
+        navigation_selector_persistence, navigation_selector_write,
+    )
+
+    try:
+        _persist_navigation_selector(receipt)
+    except NavigationSuperseded:
+        raise
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower():
+            with navigation_selector_write(receipt):
+                mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
+                _enqueue_current_scenario_overlay(
+                    receipt.webspace_id,
+                    _PendingScenarioOverlay(
+                        receipt.overlay_scenario_id, time.time(), "scenario_switch.sqlite_locked",
+                        selector_receipt=receipt,
+                    ),
+                )
+        else:
+            mark_navigation_selector_persistence(receipt, "failed", reason="selector_storage_error")
+            _log.warning("confirmed navigation selector persistence failed webspace=%s error_type=%s",
+                         receipt.webspace_id, type(exc).__name__)
+    except Exception as exc:
+        mark_navigation_selector_persistence(receipt, "failed", reason="selector_storage_error")
+        _log.warning("confirmed navigation selector persistence failed webspace=%s error_type=%s",
+                     receipt.webspace_id, type(exc).__name__)
+    observation = navigation_selector_persistence(receipt.webspace_id, receipt.request_id)
+    if observation is None:
+        raise NavigationSuperseded()
+    return observation
+
+
 def _current_scenario_overlay_retry_worker() -> None:
     global _CURRENT_SCENARIO_OVERLAY_WORKER
+    from adaos.services.yjs.projection_convergence import (
+        NavigationSuperseded, mark_navigation_selector_persistence,
+    )
 
     retry_delay_s = 0.25
     while True:
@@ -1594,15 +1688,24 @@ def _current_scenario_overlay_retry_worker() -> None:
                 _CURRENT_SCENARIO_OVERLAY_WORKER = None
                 return
             webspace_id = next(iter(_PENDING_CURRENT_SCENARIO_OVERLAYS))
-            scenario_id, requested_at, reason, navigation_id = _PENDING_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id)
-            _INFLIGHT_CURRENT_SCENARIO_OVERLAYS[webspace_id] = (scenario_id, requested_at, reason, navigation_id)
+            pending = _PENDING_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id)
+            _INFLIGHT_CURRENT_SCENARIO_OVERLAYS[webspace_id] = pending
         try:
-            if navigation_id:
-                set_workspace_current_scenario_overlay(webspace_id, scenario_id, navigation_id=navigation_id)
+            if pending.selector_receipt is not None:
+                _persist_navigation_selector(pending.selector_receipt)
+            elif pending.navigation_id:
+                set_workspace_current_scenario_overlay(webspace_id, pending.scenario_id, navigation_id=pending.navigation_id)
             else:
-                set_workspace_current_scenario_overlay(webspace_id, scenario_id)
+                set_workspace_current_scenario_overlay(webspace_id, pending.scenario_id)
+        except NavigationSuperseded:
+            with _WORKSPACE_SCHEMA_LOCK:
+                _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
+                _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
+            continue
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc).lower():
+                if pending.selector_receipt is not None:
+                    mark_navigation_selector_persistence(pending.selector_receipt, "failed", reason="selector_storage_error")
                 with _WORKSPACE_SCHEMA_LOCK:
                     _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                     diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
@@ -1611,8 +1714,8 @@ def _current_scenario_overlay_retry_worker() -> None:
                 _log.warning(
                     "deferred current scenario overlay failed webspace=%s scenario=%s reason=%s",
                     webspace_id,
-                    scenario_id,
-                    reason,
+                    pending.scenario_id,
+                    pending.reason,
                     exc_info=True,
                 )
                 continue
@@ -1624,12 +1727,14 @@ def _current_scenario_overlay_retry_worker() -> None:
                 # Keep a newer request when the desired scenario changed while this write was waiting.
                 _PENDING_CURRENT_SCENARIO_OVERLAYS.setdefault(
                     webspace_id,
-                    (scenario_id, requested_at, reason, navigation_id),
+                    pending,
                 )
             time.sleep(retry_delay_s)
             retry_delay_s = min(2.0, retry_delay_s * 2.0)
             continue
         except Exception as exc:
+            if pending.selector_receipt is not None:
+                mark_navigation_selector_persistence(pending.selector_receipt, "failed", reason="selector_storage_error")
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
@@ -1638,8 +1743,8 @@ def _current_scenario_overlay_retry_worker() -> None:
             _log.warning(
                 "deferred current scenario overlay failed webspace=%s scenario=%s reason=%s",
                 webspace_id,
-                scenario_id,
-                reason,
+                pending.scenario_id,
+                pending.reason,
                 exc_info=True,
             )
             continue
@@ -1660,25 +1765,31 @@ def defer_workspace_current_scenario_overlay(
     reason: str,
     navigation_id: str | None = None,
 ) -> dict[str, Any]:
-    global _CURRENT_SCENARIO_OVERLAY_WORKER
-
+    from adaos.services.yjs.projection_convergence import navigation_commit
     token = _normalize_workspace_id(workspace_id)
-    requested_at = time.time()
     normalized_reason = str(reason or "sqlite.locked").strip() or "sqlite.locked"
+    with navigation_commit(token, navigation_id):
+        return _enqueue_current_scenario_overlay(
+            token, _PendingScenarioOverlay(scenario_id, time.time(), normalized_reason, navigation_id),
+        )
+
+
+def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverlay) -> dict[str, Any]:
+    global _CURRENT_SCENARIO_OVERLAY_WORKER
     with _WORKSPACE_SCHEMA_LOCK:
         coalesced = (
             token in _PENDING_CURRENT_SCENARIO_OVERLAYS
             or token in _INFLIGHT_CURRENT_SCENARIO_OVERLAYS
         )
-        _PENDING_CURRENT_SCENARIO_OVERLAYS[token] = (scenario_id, requested_at, normalized_reason, navigation_id)
+        _PENDING_CURRENT_SCENARIO_OVERLAYS[token] = pending
         diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
         diagnostics["overlay_deferred_total"] = int(diagnostics.get("overlay_deferred_total") or 0) + 1
         if coalesced:
             diagnostics["overlay_coalesced_total"] = int(diagnostics.get("overlay_coalesced_total") or 0) + 1
-        diagnostics["last_overlay_deferred_at"] = requested_at
+        diagnostics["last_overlay_deferred_at"] = pending.requested_at
         diagnostics["last_overlay_webspace_id"] = token
-        diagnostics["last_overlay_scenario_id"] = str(scenario_id or "").strip()
-        diagnostics["last_overlay_reason"] = normalized_reason
+        diagnostics["last_overlay_scenario_id"] = str(pending.scenario_id or "").strip()
+        diagnostics["last_overlay_reason"] = pending.reason
         if _CURRENT_SCENARIO_OVERLAY_WORKER is None or not _CURRENT_SCENARIO_OVERLAY_WORKER.is_alive():
             _CURRENT_SCENARIO_OVERLAY_WORKER = threading.Thread(
                 target=_current_scenario_overlay_retry_worker,
@@ -1691,9 +1802,9 @@ def defer_workspace_current_scenario_overlay(
         "pending": True,
         "coalesced": coalesced,
         "webspace_id": token,
-        "scenario_id": str(scenario_id or "").strip() or None,
-        "reason": normalized_reason,
-        "requested_at": requested_at,
+        "scenario_id": str(pending.scenario_id or "").strip() or None,
+        "reason": pending.reason,
+        "requested_at": pending.requested_at,
     }
 
 

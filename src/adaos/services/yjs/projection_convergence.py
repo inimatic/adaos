@@ -10,7 +10,7 @@ import time
 import weakref
 from contextlib import contextmanager
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
@@ -21,7 +21,8 @@ _lock = threading.RLock()
 _projections: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _repairs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _navigations: OrderedDict[str, str] = OrderedDict()
-_navigation_requests: OrderedDict[tuple[str, str], str | _NavigationFailure | None] = OrderedDict()
+_navigation_requests: OrderedDict[tuple[str, str], _NavigationRequest] = OrderedDict()
+_selector_commits: OrderedDict[str, _SelectorCommitState] = OrderedDict()
 _browser_navigation_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
 _BROWSER_NAVIGATION_ID = re.compile(r"nav:browser:([0-9a-f]{32}):([1-9][0-9]{0,15})")
 _MAX_NAVIGATION_REQUESTS = 1024
@@ -38,10 +39,49 @@ class NavigationSuperseded(RuntimeError):
         super().__init__(self.code)
 
 
+class NavigationIntentConflict(ValueError):
+    def __init__(self) -> None:
+        super().__init__("navigation_request_identity_conflict")
+
+
 @dataclass(frozen=True, slots=True)
 class _NavigationFailure:
     reason: str
     retained_scenario: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationTarget:
+    scenario_id: str
+    home_navigation: bool = False
+    set_home: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _NavigationRequest:
+    target: NavigationTarget | None = None
+    settlement: str | _NavigationFailure | None = None
+    projected: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationSelectorReceipt:
+    """The last confirmed owner selection, separate from the latest intent."""
+
+    webspace_id: str
+    request_id: str
+    target: NavigationTarget
+
+    @property
+    def overlay_scenario_id(self) -> str | None:
+        return None if self.target.home_navigation else self.target.scenario_id
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectorCommitState:
+    receipt: NavigationSelectorReceipt
+    state: str = "awaiting_write"
+    reason: str | None = None
 
 
 def _navigation_gate(webspace: str):
@@ -91,17 +131,20 @@ def detach_projection_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
     return json.loads(json.dumps(result, allow_nan=False))
 
 
-def claim_navigation(webspace: str, request_id: str) -> bool:
+def claim_navigation(
+    webspace: str, request_id: str, *, target: NavigationTarget | None = None,
+) -> bool:
     """Fence at admission, before asynchronous identity or source resolution."""
     with _navigation_gate(webspace), _lock:
         key = (webspace, request_id)
         if key in _navigation_requests and _navigations.get(webspace) != request_id:
             return False
         prior = _navigation_requests.get(key)
-        if isinstance(prior, _NavigationFailure) and prior.reason == "navigation_commit_failed":
-            # A terminal/uncertain commit must be observed or retried with a
-            # new intent. An old worker must not become current again.
+        if prior is not None and isinstance(prior.settlement, _NavigationFailure):
+            # A terminal attempt must be observed or retried with a new ID.
             return False
+        if prior is not None and target is not None and prior.target is not None and prior.target != target:
+            raise NavigationIntentConflict()
         browser_intent = _BROWSER_NAVIGATION_ID.fullmatch(request_id)
         if browser_intent:
             stream, sequence_text = browser_intent.groups()
@@ -115,28 +158,136 @@ def claim_navigation(webspace: str, request_id: str) -> bool:
             _browser_navigation_sequences.move_to_end(stream_key)
             while len(_browser_navigation_sequences) > _MAX_NAVIGATION_REQUESTS:
                 _browser_navigation_sequences.popitem(last=False)
-        _navigation_requests[key] = None
+        if webspace not in _navigations and len(_navigations) >= _MAX_WEBSPACES:
+            # Do not evict an unfinished intent to admit unrelated pressure.
+            # Dropped history is never permission for a late worker to commit.
+            retired = next((
+                space for space, current in _navigations.items()
+                if (record := _navigation_requests.get((space, current))) is not None
+                and (record.settlement is not None or record.projected)
+            ), None)
+            if retired is None:
+                return False
+            _navigations.pop(retired)
+        _navigation_requests[key] = (
+            replace(prior, target=prior.target or target) if prior is not None
+            else _NavigationRequest(target=target)
+        )
         _navigation_requests.move_to_end(key)
-        while len(_navigation_requests) > _MAX_NAVIGATION_REQUESTS:
-            _navigation_requests.popitem(last=False)
         _navigations[webspace] = request_id
         _navigations.move_to_end(webspace)
-        while len(_navigations) > _MAX_WEBSPACES:
-            _navigations.popitem(last=False)
+        while len(_navigation_requests) > _MAX_NAVIGATION_REQUESTS:
+            retired = next((candidate for candidate in _navigation_requests
+                            if _navigations.get(candidate[0]) != candidate[1]), None)
+            if retired is None:
+                break
+            _navigation_requests.pop(retired)
         return True
 
 
 def navigation_is_current(webspace: str, request_id: str) -> bool:
     with _lock:
-        return _navigations.get(webspace, request_id) == request_id
+        return _navigations.get(webspace) == request_id
+
+
+def navigation_request_known(webspace: str, request_id: str) -> bool:
+    with _lock:
+        return (webspace, request_id) in _navigation_requests
+
+
+@contextmanager
+def navigation_status_write(webspace: str, request_id: str):
+    """Serialize diagnostic settlement with admission, including failures."""
+    with _navigation_gate(webspace):
+        yield navigation_is_current(webspace, request_id)
 
 
 def navigation_can_commit(webspace: str, request_id: str) -> bool:
     with _lock:
-        if _navigations.get(webspace, request_id) != request_id:
+        if _navigations.get(webspace) != request_id:
             return False
-        settlement = _navigation_requests.get((webspace, request_id))
-        return not (isinstance(settlement, _NavigationFailure) and settlement.reason == "navigation_commit_failed")
+        record = _navigation_requests.get((webspace, request_id))
+        return record is not None and not (
+            isinstance(record.settlement, _NavigationFailure)
+            and record.settlement.reason == "navigation_commit_failed"
+        )
+
+
+def confirm_navigation_selection(
+    webspace: str, request_id: str, scenario_id: str,
+) -> NavigationSelectorReceipt | None:
+    """Record the selector only after confirmed owner commit or verified no-op."""
+    with navigation_commit(webspace, request_id), _lock:
+        record = _navigation_requests[(webspace, request_id)]
+        if isinstance(record.settlement, _NavigationFailure):
+            raise NavigationSuperseded()
+        if record.target is None:
+            # Internal unbound legacy callers cannot mint a Workspace selector.
+            return None
+        if record.target.scenario_id != scenario_id:
+            raise NavigationIntentConflict()
+        receipt = NavigationSelectorReceipt(webspace, request_id, record.target)
+        existing = _selector_commits.get(webspace)
+        if existing is None or existing.receipt != receipt:
+            _selector_commits[webspace] = _SelectorCommitState(receipt)
+        _selector_commits.move_to_end(webspace)
+        while len(_selector_commits) > _MAX_WEBSPACES:
+            _selector_commits.popitem(last=False)
+        return receipt
+
+
+@contextmanager
+def navigation_selector_write(receipt: NavigationSelectorReceipt):
+    """Fence secondary persistence by the last actual commit, not MRU intent.
+
+    A newer pending/rejected intent does not change the committed selection.
+    A newer actual selection invalidates the old persistence receipt.
+    """
+    with _navigation_gate(receipt.webspace_id):
+        with _lock:
+            current = _selector_commits.get(receipt.webspace_id)
+            if current is None or current.receipt != receipt:
+                raise NavigationSuperseded()
+        yield
+
+
+def mark_navigation_selector_persistence(
+    receipt: NavigationSelectorReceipt, state: str, *, reason: str | None = None,
+) -> bool:
+    if state not in {"ready", "deferred", "failed"}:
+        raise ValueError("invalid navigation selector persistence state")
+    with _navigation_gate(receipt.webspace_id), _lock:
+        current = _selector_commits.get(receipt.webspace_id)
+        if current is None or current.receipt != receipt:
+            return False
+        _selector_commits[receipt.webspace_id] = replace(current, state=state, reason=reason)
+        return True
+
+
+def navigation_selector_persistence(webspace: str, request_id: str | None = None) -> dict[str, Any] | None:
+    with _lock:
+        current = _selector_commits.get(webspace)
+        if current is None or (request_id is not None and current.receipt.request_id != request_id):
+            return None
+        receipt = current.receipt
+        return {
+            "request_id": receipt.request_id,
+            "scenario_id": receipt.target.scenario_id,
+            "home_navigation": receipt.target.home_navigation,
+            "set_home": receipt.target.set_home,
+            "state": current.state,
+            "pending": current.state in {"awaiting_write", "deferred"},
+            **({"reason": current.reason} if current.reason else {}),
+        }
+
+
+@contextmanager
+def navigation_selector_override(webspace: str):
+    """An explicit non-navigation owner write supersedes older deferred selectors."""
+    with _navigation_gate(webspace):
+        yield
+        with _lock:
+            _selector_commits.pop(webspace, None)
 
 
 def complete_retained_navigation(webspace: str, request_id: str, scenario_id: str) -> bool:
@@ -146,10 +297,14 @@ def complete_retained_navigation(webspace: str, request_id: str, scenario_id: st
     newer navigation fence, while allowing background release refresh to proceed.
     """
     with _navigation_gate(webspace), _lock:
-        if (not scenario_id or _navigations.get(webspace) != request_id
-                or isinstance(_navigation_requests.get((webspace, request_id)), _NavigationFailure)):
+        key = (webspace, request_id)
+        record = _navigation_requests.get(key)
+        if (not scenario_id or _navigations.get(webspace) != request_id or record is None
+                or isinstance(record.settlement, _NavigationFailure)):
             return False
-        _navigation_requests[(webspace, request_id)] = scenario_id
+        if record.target is not None and record.target.scenario_id != scenario_id:
+            return False
+        _navigation_requests[key] = replace(record, settlement=scenario_id)
         return True
 
 
@@ -166,8 +321,10 @@ def reject_navigation_before_materialization(
     with _navigation_gate(webspace), _lock:
         if _navigations.get(webspace) != request_id:
             return False
-        existing = _navigation_requests.get((webspace, request_id))
-        if isinstance(existing, _NavigationFailure) and existing.reason == "navigation_commit_failed":
+        key = (webspace, request_id)
+        record = _navigation_requests.get(key)
+        if record is None or (isinstance(record.settlement, _NavigationFailure)
+                              and record.settlement.reason == "navigation_commit_failed"):
             return False
         published = _projections.get(webspace) or {}
         retained = (
@@ -175,7 +332,7 @@ def reject_navigation_before_materialization(
             and published.get("complete") is True
             and published.get("scenario_id") == previous_scenario else None
         )
-        _navigation_requests[(webspace, request_id)] = _NavigationFailure("navigation_rejected", retained)
+        _navigation_requests[key] = replace(record, settlement=_NavigationFailure("navigation_rejected", retained))
         return True
 
 
@@ -184,7 +341,11 @@ def fail_navigation_commit(webspace: str, request_id: str) -> bool:
     with _navigation_gate(webspace), _lock:
         if _navigations.get(webspace) != request_id:
             return False
-        _navigation_requests[(webspace, request_id)] = _NavigationFailure("navigation_commit_failed", None)
+        key = (webspace, request_id)
+        record = _navigation_requests.get(key)
+        if record is None:
+            return False
+        _navigation_requests[key] = replace(record, settlement=_NavigationFailure("navigation_commit_failed", None))
         return True
 
 
@@ -210,7 +371,8 @@ def current_navigation_projection(webspace: str) -> dict[str, Any]:
         published = _projections.get(webspace) or {}
         published_navigation = str(published.get("navigation_id") or "").strip() or None
         scenario_id = str(published.get("scenario_id") or "").strip() or None
-        settlement = _navigation_requests.get((webspace, claimed)) if claimed else None
+        record = _navigation_requests.get((webspace, claimed)) if claimed else None
+        settlement = record.settlement if record is not None else None
         if isinstance(settlement, _NavigationFailure):
             retained = (settlement.retained_scenario is not None
                         and settlement.retained_scenario == scenario_id
@@ -223,7 +385,9 @@ def current_navigation_projection(webspace: str) -> dict[str, Any]:
             }
         if claimed and claimed != published_navigation:
             retained_scenario = settlement
-            if retained_scenario:
+            if retained_scenario and (
+                not published or (published.get("complete") is True and scenario_id == retained_scenario)
+            ):
                 return {"ready": True, "reason": "retained_projection", "request_id": claimed,
                         "scenario_id": retained_scenario}
             return {
@@ -232,6 +396,12 @@ def current_navigation_projection(webspace: str) -> dict[str, Any]:
                 "request_id": claimed,
                 "scenario_id": None,
             }
+        if published and published.get("complete") is not True:
+            return {"ready": False, "reason": "projection_incomplete",
+                    "request_id": claimed or published_navigation, "scenario_id": None}
+        if claimed and record is not None and record.target is not None and scenario_id != record.target.scenario_id:
+            return {"ready": False, "reason": "navigation_target_mismatch",
+                    "request_id": claimed, "scenario_id": None}
         return {
             "ready": True,
             "reason": "projected_navigation" if scenario_id else "no_projection",
@@ -302,6 +472,16 @@ def publish(
             "_launch_surfaces": trusted_surfaces,
         }
         _projections.move_to_end(webspace)
+        navigation_id = contract.get("navigation_id")
+        if navigation_id and _navigations.get(webspace) == navigation_id and contract.get("complete") is True:
+            key = (webspace, navigation_id)
+            record = _navigation_requests.get(key)
+            if (record is not None and not isinstance(record.settlement, _NavigationFailure)
+                    and (record.target is None or record.target.scenario_id == contract.get("scenario_id"))):
+                # Retiring completed admission history must not depend on a
+                # still-resident projection. Projection and navigation caches
+                # have separate eviction lifecycles.
+                _navigation_requests[key] = replace(record, projected=True)
         while len(_projections) > _MAX_WEBSPACES:
             _projections.popitem(last=False)
 

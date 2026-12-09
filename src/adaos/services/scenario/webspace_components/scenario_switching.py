@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
-import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
@@ -11,15 +9,6 @@ from typing import Any, Awaitable, Callable, Mapping
 from adaos.services.runtime_executor import run_runtime_interactive
 
 from .state import WebspaceTaskState
-
-
-def _scenario_overlay_busy_timeout_ms() -> int:
-    raw = str(os.environ.get("ADAOS_SCENARIO_OVERLAY_BUSY_TIMEOUT_MS") or "").strip()
-    try:
-        value = int(raw) if raw else 200
-    except ValueError:
-        value = 200
-    return max(25, min(1_000, value))
 
 
 @dataclass(frozen=True)
@@ -61,19 +50,16 @@ class ScenarioSwitchOperations:
     sync_webspace_listing_target: Callable[..., Any]
     schedule_scenario_switch_rebuild: Callable[..., Any]
     complete_scenario_switch_rebuild: Callable[..., Any]
-    set_map_value_if_changed: Callable[..., Any]
-    write_meta: Callable[..., Any]
-    async_get_ydoc: Callable[..., Any]
-    mutate_live_room: Callable[..., Any]
     prepare_scenario_runtime: Callable[..., bool] | None = None
     read_switch_snapshot: Callable[..., Any] | None = None
+    home_navigation: bool = False
 
 
 class WebspaceScenarioSwitchingService:
     """Own request normalization and transition policy for scenario switches."""
 
     def __init__(self) -> None:
-        self._admissions: dict[tuple[str, str], tuple[tuple[str, bool], asyncio.Task]] = {}
+        self._admissions: dict[tuple[str, str], tuple[tuple[str, bool, bool], asyncio.Task]] = {}
 
     @staticmethod
     def mode() -> str:
@@ -238,19 +224,6 @@ class WebspaceScenarioSwitchingService:
 
         return await run_runtime_interactive(_read_or_create)
 
-    @staticmethod
-    async def _set_home_scenario(
-        operations: ScenarioSwitchOperations,
-        webspace_id: str,
-        scenario_id: str,
-    ) -> Any:
-        return await run_runtime_interactive(
-            operations.workspace_index.set_workspace_manifest,
-            webspace_id,
-            home_scenario=scenario_id,
-        )
-
-
     async def switch(
         self,
         operations: ScenarioSwitchOperations,
@@ -271,10 +244,26 @@ class WebspaceScenarioSwitchingService:
             request_source=request_source, request_client=request_client)
         options = dict(set_home=set_home, wait_for_rebuild=wait_for_rebuild,
             request_id=request_id, request_source=request_source, request_client=request_client)
+
+        async def admitted() -> dict[str, Any]:
+            from adaos.services.yjs.projection_convergence import (
+                NavigationIntentConflict, NavigationSuperseded, fail_navigation_commit,
+            )
+            try:
+                return await self._switch_impl(operations, webspace_id, scenario_id, **options)
+            except (NavigationSuperseded, NavigationIntentConflict):
+                # A stale or conflicting duplicate cannot settle the current
+                # legitimate attempt belonging to that same request ID.
+                raise
+            except (asyncio.CancelledError, Exception):
+                if request.request_id:
+                    fail_navigation_commit(request.webspace_id, request.request_id)
+                raise
+
         if not request.request_id or wait_for_rebuild:
-            return await self._switch_impl(operations, webspace_id, scenario_id, **options)
+            return await admitted()
         key = (request.webspace_id, request.request_id)
-        intent = (request.scenario_id, request.set_home)
+        intent = (request.scenario_id, request.set_home, bool(getattr(operations, "home_navigation", False)))
         existing = self._admissions.get(key)
         if existing is not None:
             if existing[0] != intent:
@@ -282,7 +271,7 @@ class WebspaceScenarioSwitchingService:
             return await asyncio.shield(existing[1])
         if len(self._admissions) >= 256:
             raise RuntimeError("navigation_admission_busy")
-        task = asyncio.create_task(self._switch_impl(operations, webspace_id, scenario_id, **options))
+        task = asyncio.create_task(admitted())
         self._admissions[key] = (intent, task)
 
         def finished(done: asyncio.Task) -> None:
@@ -322,18 +311,27 @@ class WebspaceScenarioSwitchingService:
         request_source = request.request_source
         request_client = request.request_client
         from adaos.services.yjs.projection_convergence import (
-            NavigationSuperseded, claim_navigation, complete_retained_navigation,
-            navigation_can_commit, navigation_commit, reject_navigation_before_materialization,
+            NavigationSuperseded, NavigationTarget, claim_navigation, complete_retained_navigation,
+            confirm_navigation_selection, mark_navigation_selector_persistence,
+            navigation_can_commit, navigation_commit, navigation_selector_persistence,
+            reject_navigation_before_materialization,
         )
 
-        if request_id and not claim_navigation(webspace_id, request_id):
+        home_navigation = bool(getattr(operations, "home_navigation", False))
+        if request_id and not claim_navigation(webspace_id, request_id, target=NavigationTarget(
+            scenario_id, home_navigation=home_navigation,
+            set_home=request.set_home,
+        )):
             raise NavigationSuperseded()
 
         def assert_current_navigation() -> None:
             if request_id and not navigation_can_commit(webspace_id, request_id):
                 raise NavigationSuperseded()
 
-        overlay_persistence: dict[str, Any] = {"state": "ready", "pending": False}
+        overlay_persistence: dict[str, Any] = {
+            "state": "awaiting_materialization", "pending": True, "request_id": request_id,
+            "scenario_id": scenario_id, "home_navigation": home_navigation, "set_home": request.set_home,
+        }
 
         switch_started = time.perf_counter()
         timings_ms: dict[str, float] = {}
@@ -404,7 +402,6 @@ class WebspaceScenarioSwitchingService:
             str(request_client or "").strip() or "-",
         )
         switch_mode = operations.scenario_switch_mode()
-        atomic_selector_commit = True
         selector_commit_mode = "materialization_transaction"
         loader_space = self.loader_space(row)
         def _build_switch_skip_result(*, skip_reason: str, rebuild_state: Mapping[str, Any], background_rebuild: bool) -> dict[str, Any]:
@@ -428,11 +425,13 @@ class WebspaceScenarioSwitchingService:
                 "source_mode": row.effective_source_mode,
                 "current_scenario_before": state_before.current_scenario,
                 "home_scenario_before": state_before.effective_home_scenario,
-                "home_scenario": row.effective_home_scenario,
+                "home_scenario": scenario_id if resolved_set_home and overlay_persistence.get("state") == "ready"
+                else row.effective_home_scenario,
                 "set_home": resolved_set_home,
                 "background_rebuild": background_rebuild,
                 "scenario_switch_mode": switch_mode,
                 "selector_commit_mode": "unchanged",
+                "overlay_persistence": dict(overlay_persistence),
                 "switch_skipped": True,
                 "skip_reason": skip_reason,
                 "timings_ms": finalized_timings,
@@ -459,17 +458,38 @@ class WebspaceScenarioSwitchingService:
             # exact placement requires rebuilding it from the selected Beta.
             switch_decision = ScenarioSwitchDecision(action="switch")
         if switch_decision.action == "skip":
-            if resolved_set_home and row.effective_home_scenario != scenario_id:
-                stage_started = time.perf_counter()
-                row = await self._set_home_scenario(operations, webspace_id, scenario_id)
-                operations.record_timing(timings_ms, "persist_home_scenario", stage_started)
-
-                stage_started = time.perf_counter()
-                await operations.sync_webspace_listing_target(webspace_id)
-                operations.record_timing(timings_ms, "sync_listing", stage_started)
-
             if request_id and not complete_retained_navigation(webspace_id, request_id, scenario_id):
                 raise NavigationSuperseded()
+            if request_id:
+                receipt = confirm_navigation_selection(webspace_id, request_id, scenario_id)
+                if receipt is not None:
+                    home_changed = resolved_set_home and row.effective_home_scenario != scenario_id
+                    needs_write = home_navigation or home_changed or (
+                        getattr(row, "current_scenario_overlay", scenario_id) != scenario_id
+                    )
+                    if needs_write:
+                        stage_started = time.perf_counter()
+                        overlay_persistence = await run_runtime_interactive(
+                            operations.workspace_index.apply_navigation_selector_receipt, receipt,
+                        )
+                        operations.record_timing(timings_ms, "persist_current_scenario", stage_started)
+                        assert_current_navigation()
+                    else:
+                        # This addressed manifest already contains the exact
+                        # unchanged selection. A no-op need not enter SQLite's
+                        # writer queue merely to reassert it.
+                        mark_navigation_selector_persistence(receipt, "ready")
+                        overlay_persistence = navigation_selector_persistence(webspace_id, request_id) or overlay_persistence
+                    if overlay_persistence.get("state") == "failed":
+                        return {
+                            "ok": False, "accepted": False, "error": "navigation_selector_persistence_failed",
+                            "request_id": request_id, "webspace_id": webspace_id, "scenario_id": scenario_id,
+                            "overlay_persistence": overlay_persistence,
+                        }
+                    if home_changed and overlay_persistence.get("state") == "ready":
+                        stage_started = time.perf_counter()
+                        await operations.sync_webspace_listing_target(webspace_id)
+                        operations.record_timing(timings_ms, "sync_listing", stage_started)
 
             finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             operations.log.info(
@@ -486,20 +506,18 @@ class WebspaceScenarioSwitchingService:
             )
 
         if switch_decision.action == "join":
-            if resolved_set_home and row.effective_home_scenario != scenario_id:
-                stage_started = time.perf_counter()
-                row = await self._set_home_scenario(operations, webspace_id, scenario_id)
-                operations.record_timing(timings_ms, "persist_home_scenario", stage_started)
-
-                stage_started = time.perf_counter()
-                await operations.sync_webspace_listing_target(webspace_id)
-                operations.record_timing(timings_ms, "sync_listing", stage_started)
-
             if wait_for_rebuild:
                 stage_started = time.perf_counter()
                 if await self.await_existing_rebuild(operations.task_state, webspace_id):
                     operations.record_timing(timings_ms, "wait_existing_rebuild", stage_started)
                     rebuild_state_before = operations.describe_rebuild_state(webspace_id)
+            overlay_persistence = navigation_selector_persistence(webspace_id, request_id) or overlay_persistence
+            if rebuild_state_before.get("status") in {"failed", "cancelled"}:
+                return {
+                    "ok": False, "accepted": False, "error": rebuild_state_before.get("error"),
+                    "request_id": request_id, "webspace_id": webspace_id, "scenario_id": scenario_id,
+                    "overlay_persistence": overlay_persistence,
+                }
 
             finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             operations.log.info(
@@ -589,168 +607,33 @@ class WebspaceScenarioSwitchingService:
                 ),
             }
 
-        persisted_row = None
-        try:
-            if atomic_selector_commit:
-                timings_ms["defer_switch_pointer"] = 0.0
-            else:
-                stage_started = time.perf_counter()
-
-                def _mutator(doc: Any, txn: Any) -> None:
-                    assert_current_navigation()
-                    ui_map = doc.get_map("ui")
-                    operations.set_map_value_if_changed(ui_map, txn, "current_scenario", scenario_id)
-
-                live_applied = operations.mutate_live_room(
-                    webspace_id,
-                    _mutator,
-                    root_names=["ui"],
-                    source="webspace_runtime.switch_pointer",
-                    owner="core:webspace_runtime",
-                    channel="core.webspace_runtime.live_room",
-                )
-                if live_applied:
-                    operations.record_timing(timings_ms, "write_switch_pointer", stage_started)
-                else:
-                    stage_started = time.perf_counter()
-                    async with operations.write_meta(
-                        root_names=["ui"],
-                        source="webspace_runtime.switch_pointer",
-                    ):
-                        async with operations.async_get_ydoc(webspace_id) as ydoc:
-                            assert_current_navigation()
-                            operations.record_timing(timings_ms, "open_doc", stage_started)
-                            ui_map = ydoc.get_map("ui")
-                            stage_started = time.perf_counter()
-                            with ydoc.begin_transaction() as txn:
-                                operations.set_map_value_if_changed(ui_map, txn, "current_scenario", scenario_id)
-                            operations.record_timing(timings_ms, "write_switch_pointer", stage_started)
-
-            stage_started = time.perf_counter()
-            try:
-                persisted_row = await run_runtime_interactive(
-                    operations.workspace_index.set_workspace_current_scenario_overlay,
-                    webspace_id,
-                    scenario_id,
-                    busy_timeout_ms=_scenario_overlay_busy_timeout_ms(),
-                    navigation_id=request_id,
-                )
-            except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc).lower():
-                    raise
-                overlay_persistence = await run_runtime_interactive(
-                    operations.workspace_index.defer_workspace_current_scenario_overlay,
-                    webspace_id,
-                    scenario_id,
-                    reason="scenario_switch.sqlite_locked",
-                    navigation_id=request_id,
-                )
-                overlay_persistence["state"] = "deferred"
-                overlay_persistence["error"] = f"{type(exc).__name__}: {exc}"
-                operations.log.warning(
-                    "scenario switch overlay persistence deferred webspace=%s scenario=%s",
-                    webspace_id,
-                    scenario_id,
-                )
-            operations.record_timing(timings_ms, "persist_current_scenario", stage_started)
-        except Exception:
-            finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
-            operations.set_rebuild_status(
-                webspace_id,
-                status="failed",
-                pending=False,
-                background=not wait_for_rebuild,
-                action="scenario_switch_rebuild",
-                source_of_truth="scenario_switch",
-                scenario_id=scenario_id,
-                scenario_resolution="explicit",
-                switch_mode=switch_mode,
-                requested_at=time.time(),
-                finished_at=time.time(),
-                error="scenario_switch_failed",
-                projection_refresh=None,
-                registry_summary=None,
-                resolver=None,
-                apply_summary=None,
-                timings_ms=finalized_timings,
-                phase_timings_ms=operations.derive_phase_timings(
-                    switch_timings_ms=finalized_timings,
-                    switch_mode=switch_mode,
-                ),
-            )
-            operations.log.warning(
-                "failed to switch scenario for webspace=%s scenario=%s timings_ms=%s",
-                webspace_id,
-                scenario_id,
-                finalized_timings,
-                exc_info=True,
-            )
-            return {
-                "ok": False,
-                "accepted": False,
-                "error": "scenario_switch_failed",
-                "webspace_id": webspace_id,
-                "scenario_id": scenario_id,
-                "scenario_switch_mode": switch_mode,
-                "timings_ms": finalized_timings,
-                "phase_timings_ms": operations.derive_phase_timings(
-                    switch_timings_ms=finalized_timings,
-                    switch_mode=switch_mode,
-                ),
-            }
-
-        try:
-            from adaos.services.yjs.gateway_ws import (  # pylint: disable=import-outside-toplevel
-                note_authoritative_current_scenario,
-            )
-
-            if not atomic_selector_commit:
-                note_authoritative_current_scenario(
-                    webspace_id,
-                    scenario_id,
-                    reason="scenario_switch",
-                )
-        except Exception:
-            operations.log.debug("failed to publish authoritative current_scenario lease", exc_info=True)
-
-        stage_started = time.perf_counter()
-        # The durable overlay transaction already returns the resulting
-        # manifest. Do not reopen the shared database just to read it again.
-        if getattr(persisted_row, "workspace_id", None) == webspace_id:
-            row = persisted_row
-        else:
-            row = await self._workspace_row(operations, webspace_id)
+        # The selector and optional Home change are durable consequences of
+        # the confirmed materialization, not preconditions for admission.
+        # There is no separate pointer-first mutation path.
+        timings_ms["defer_switch_pointer"] = 0.0
         assert_current_navigation()
-        operations.record_timing(timings_ms, "refresh_manifest_row", stage_started)
-        if resolved_set_home:
-            stage_started = time.perf_counter()
-            row = await self._set_home_scenario(operations, webspace_id, scenario_id)
-            operations.record_timing(timings_ms, "persist_home_scenario", stage_started)
-
-            stage_started = time.perf_counter()
-            await operations.sync_webspace_listing_target(webspace_id)
-            operations.record_timing(timings_ms, "sync_listing", stage_started)
 
         if not wait_for_rebuild:
             scheduled_switch_timings = operations.finalize_timing_map(dict(timings_ms), started_at=switch_started)
             stage_started = time.perf_counter()
-            operations.schedule_scenario_switch_rebuild(
-                webspace_id,
-                scenario_id=scenario_id,
-                scenario_resolution="explicit",
-                skill_source_mode=loader_space,
-                switch_mode=switch_mode,
-                switch_timings_ms=scheduled_switch_timings,
-                request_id=request_id,
-                request_source=request_source,
-                request_client=request_client,
-            )
+            with navigation_commit(webspace_id, request_id):
+                operations.schedule_scenario_switch_rebuild(
+                    webspace_id,
+                    scenario_id=scenario_id,
+                    scenario_resolution="explicit",
+                    skill_source_mode=loader_space,
+                    switch_mode=switch_mode,
+                    switch_timings_ms=scheduled_switch_timings,
+                    request_id=request_id,
+                    request_source=request_source,
+                    request_client=request_client,
+                )
             operations.record_timing(timings_ms, "schedule_background_rebuild", stage_started)
             finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             current_status = operations.describe_rebuild_state(webspace_id)
             operations.set_rebuild_status_if_current(
                 webspace_id,
-                str(current_status.get("request_id") or "").strip() or None,
+                request_id,
                 switch_timings_ms=finalized_timings,
                 phase_timings_ms=operations.derive_phase_timings(
                     switch_timings_ms=finalized_timings,
@@ -801,10 +684,16 @@ class WebspaceScenarioSwitchingService:
             **({"request_id": request_id} if request_id else {}),
         )
         operations.record_timing(timings_ms, "wait_rebuild", stage_started)
+        overlay_persistence = (
+            rebuild_result.get("overlay_persistence")
+            or navigation_selector_persistence(webspace_id, request_id)
+            or overlay_persistence
+        )
         if not bool(rebuild_result.get("accepted")) or rebuild_result.get("ok") is False:
             final_switch_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             rebuild_result["switch_timings_ms"] = final_switch_timings
             rebuild_result["phase_timings_ms"] = None
+            rebuild_result["overlay_persistence"] = dict(overlay_persistence)
             return rebuild_result
 
         finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
@@ -835,7 +724,8 @@ class WebspaceScenarioSwitchingService:
             "source_mode": row.effective_source_mode,
             "current_scenario_before": state_before.current_scenario,
             "home_scenario_before": state_before.effective_home_scenario,
-            "home_scenario": row.effective_home_scenario,
+            "home_scenario": scenario_id if resolved_set_home and overlay_persistence.get("state") == "ready"
+            else row.effective_home_scenario,
             "set_home": resolved_set_home,
             "background_rebuild": False,
             "scenario_switch_mode": switch_mode,

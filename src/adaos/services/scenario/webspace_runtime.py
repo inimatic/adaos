@@ -5280,18 +5280,26 @@ def _set_webspace_rebuild_status_if_current(webspace_id: str, request_id: str | 
     request_token = str(request_id or "").strip()
     if request_token:
         current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
-        from adaos.services.yjs.projection_convergence import navigation_can_commit, navigation_is_current
-
-        if request_token.startswith("nav:") and not navigation_is_current(target, request_token):
-            return current
+        from adaos.services.yjs.projection_convergence import (
+            navigation_can_commit, navigation_request_known, navigation_status_write,
+        )
+        navigation = (
+            request_token.startswith("nav:") or navigation_request_known(target, request_token)
+            or (current.get("action") == "scenario_switch_rebuild" and current.get("request_id") == request_token)
+        )
         materialization = fields.get("materialization")
         establishing_readiness = (
             fields.get("status") in {"scheduled", "running", "ready"}
             or (isinstance(materialization, Mapping) and materialization.get("ready") is True)
         )
-        if (request_token.startswith("nav:") and establishing_readiness
-                and not navigation_can_commit(target, request_token)):
-            return current
+        if navigation:
+            with navigation_status_write(target, request_token) as is_current:
+                current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
+                if (not is_current or (establishing_readiness and not navigation_can_commit(target, request_token))
+                        or (current.get("request_id") and current.get("request_id") != request_token)):
+                    return current
+                fields.setdefault("request_id", request_token)
+                return _set_webspace_rebuild_status(target, **fields)
         current_request = str(current.get("request_id") or "").strip()
         if current_request and current_request != request_token:
             return current
@@ -5315,11 +5323,16 @@ def _raise_if_rebuild_request_superseded(webspace_id: str, request_id: str | Non
     request_token = str(request_id or "").strip()
     if not request_token:
         return
-    from adaos.services.yjs.projection_convergence import navigation_can_commit
+    from adaos.services.yjs.projection_convergence import navigation_can_commit, navigation_request_known
 
-    if request_token.startswith("nav:") and not navigation_can_commit(webspace_id, request_token):
+    state = describe_webspace_rebuild_state(webspace_id)
+    current_request = str(state.get("request_id") or "").strip()
+    navigation = (
+        request_token.startswith("nav:") or navigation_request_known(webspace_id, request_token)
+        or (state.get("action") == "scenario_switch_rebuild" and current_request == request_token)
+    )
+    if navigation and not navigation_can_commit(webspace_id, request_token):
         raise _StaleRebuildRequestError(webspace_id, request_token, "newer_navigation")
-    current_request = str(describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip()
     if current_request and current_request != request_token:
         raise _StaleRebuildRequestError(webspace_id, request_token, current_request)
 
@@ -5347,15 +5360,36 @@ def validate_materialization_publication(
     return publication
 
 
-def commit_materialization_publication(
+async def persist_confirmed_navigation_selector(
+    webspace_id: str, request_id: str, scenario_id: str,
+) -> dict[str, Any] | None:
+    from adaos.services.yjs.projection_convergence import confirm_navigation_selection
+
+    receipt = confirm_navigation_selection(webspace_id, request_id, scenario_id)
+    if receipt is None:
+        return None
+    # The writer owns both the fast transaction and its deferred retry. A
+    # cancelled async waiter must not leave an old detached worker free to
+    # invent a selector, nor overwrite a newer actual selection.
+    return await run_runtime_interactive(workspace_index.apply_navigation_selector_receipt, receipt)
+
+
+async def commit_materialization_publication(
     webspace_id: str, publication: MaterializationPublication | None, *,
     request_id: str, scenario_id: str,
-) -> None:
+) -> dict[str, Any] | None:
     """Establish the exact resolver receipt only after owner write confirmation."""
     publication = validate_materialization_publication(
         publication, request_id=request_id, scenario_id=scenario_id,
     )
-    publish_materialization_observation(_resolution_operations(), webspace_id, publication)
+    overlay = await persist_confirmed_navigation_selector(webspace_id, request_id, scenario_id)
+    if overlay is not None and overlay.get("state") == "failed":
+        raise RuntimeError("navigation_selector_persistence_failed")
+    from adaos.services.yjs.projection_convergence import navigation_commit
+
+    with navigation_commit(webspace_id, request_id):
+        publish_materialization_observation(_resolution_operations(), webspace_id, publication)
+    return overlay
 
 
 def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
@@ -5372,6 +5406,16 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
     from adaos.services.log_redaction import redact_log_text
 
     error_detail = str(current.get("error_detail") or "").strip()
+    overlay_persistence = None
+    if current.get("action") == "scenario_switch_rebuild" and current.get("request_id"):
+        from adaos.services.yjs.projection_convergence import navigation_selector_persistence
+
+        overlay_persistence = navigation_selector_persistence(target, str(current["request_id"])) or {
+            "request_id": str(current["request_id"]),
+            "scenario_id": current.get("scenario_id"),
+            "state": "awaiting_materialization" if current.get("pending") else "not_committed",
+            "pending": bool(current.get("pending")),
+        }
     return {
         "webspace_id": target,
         "status": str(current.get("status") or "idle"),
@@ -5384,6 +5428,7 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
         "source_of_truth": str(current.get("source_of_truth") or "") or None,
         "scenario_id": str(current.get("scenario_id") or "") or None,
         "scenario_resolution": str(current.get("scenario_resolution") or "") or None,
+        "overlay_persistence": overlay_persistence,
         "switch_mode": str(current.get("switch_mode") or "") or None,
         "invalidation_reason": str(current.get("invalidation_reason") or "") or None,
         "requested_at": current.get("requested_at"),
@@ -9185,14 +9230,11 @@ def _scenario_switch_operations(
         sync_webspace_listing_target=_sync_webspace_listing_target,
         schedule_scenario_switch_rebuild=_schedule_scenario_switch_rebuild,
         complete_scenario_switch_rebuild=_complete_scenario_switch_rebuild,
-        set_map_value_if_changed=_set_map_value_if_changed,
-        write_meta=_webspace_runtime_async_write_meta,
-        async_get_ydoc=async_get_ydoc,
-        mutate_live_room=mutate_live_room,
         prepare_scenario_runtime=lambda target, scenario, *, workspace: attach_scenario_runtime(
             get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
         ),
         read_switch_snapshot=_read_webspace_switch_snapshot,
+        home_navigation=home_navigation,
     )
 
 
@@ -9226,14 +9268,12 @@ async def go_home_webspace(
     request_id: str | None = None,
     request_source: str | None = None,
 ) -> dict[str, Any]:
-    import sqlite3
     from uuid import uuid4
 
     from adaos.services.yjs.projection_convergence import (
-        NavigationSuperseded, claim_navigation, navigation_commit, navigation_is_current,
+        NavigationSuperseded, claim_navigation, fail_navigation_commit, navigation_can_commit, navigation_commit,
         reject_navigation_before_materialization,
     )
-    from .webspace_components.scenario_switching import _scenario_overlay_busy_timeout_ms
 
     webspace_id = str(webspace_id or "").strip()
     if not webspace_id:
@@ -9241,14 +9281,18 @@ async def go_home_webspace(
     request_id = str(request_id or "").strip() or f"nav:core:{uuid4().hex}"
     if not claim_navigation(webspace_id, request_id):
         raise NavigationSuperseded()
-    state = await _describe_webspace_switch_state(webspace_id)
-    scenario_id, scenario_resolution, preflight = await run_runtime_interactive(
-        _preflight_validated_scenario,
-        state.effective_home_scenario,
-        source_mode=state.source_mode,
-        resolution="manifest_home",
-    )
-    if not navigation_is_current(webspace_id, request_id):
+    try:
+        state = await _describe_webspace_switch_state(webspace_id)
+        scenario_id, scenario_resolution, preflight = await run_runtime_interactive(
+            _preflight_validated_scenario,
+            state.effective_home_scenario,
+            source_mode=state.source_mode,
+            resolution="manifest_home",
+        )
+    except (asyncio.CancelledError, Exception):
+        fail_navigation_commit(webspace_id, request_id)
+        raise
+    if not navigation_can_commit(webspace_id, request_id):
         raise NavigationSuperseded()
     if not scenario_id:
         previous_scenario = str(getattr(state, "current_scenario", None) or "").strip() or None
@@ -9280,22 +9324,11 @@ async def go_home_webspace(
         request_source=request_source,
         home_navigation=True,
     )
-    if bool(result.get("accepted")) and navigation_is_current(webspace_id, request_id):
-        try:
-            await run_runtime_interactive(
-                workspace_index.set_workspace_current_scenario_overlay, webspace_id, None,
-                busy_timeout_ms=_scenario_overlay_busy_timeout_ms(), navigation_id=request_id,
-            )
-            result["current_scenario_overlay_cleared"] = True
-        except Exception as exc:
-            result["current_scenario_overlay_cleared"] = False
-            if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
-                result["current_scenario_overlay_persistence"] = await run_runtime_interactive(
-                    workspace_index.defer_workspace_current_scenario_overlay, webspace_id, None,
-                    reason="go_home.sqlite_locked", navigation_id=request_id,
-                )
-            else:
-                _log.debug("failed to clear current scenario overlay after go_home webspace=%s", webspace_id, exc_info=True)
+    overlay = result.get("overlay_persistence")
+    if isinstance(overlay, Mapping):
+        result["current_scenario_overlay_cleared"] = bool(
+            overlay.get("home_navigation") and overlay.get("state") == "ready"
+        )
     result["action"] = "go_home"
     result["source_of_truth"] = "manifest_home_scenario"
     result["scenario_resolution"] = scenario_resolution

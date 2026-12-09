@@ -8256,6 +8256,7 @@ async def _apply_room_materialized_payload(
         # an already-connected browser can merge and re-emit its stale selector
         # between the atomic materialization commit and the old post-apply
         # lease publication.
+        overlay_persistence = None
         if navigation_id:
             _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
             if not persist_repair or ystore is None:
@@ -8463,9 +8464,11 @@ async def _apply_room_materialized_payload(
             if update and not (bootstrap_update_persisted or full_state_snapshot_persisted):
                 restore_selector_lease_if_owned()
                 return b"", {"ok": False, "ready": False, "error": "navigation_update_not_persisted"}
-            commit_materialization_publication(
+            selector_started = time.perf_counter()
+            overlay_persistence = await commit_materialization_publication(
                 webspace_id, publication, request_id=navigation_id, scenario_id=payload_scenario,
             )
+            phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
         broadcast_marker: dict[str, Any] = {}
         if update:
             stage_started = time.perf_counter()
@@ -8553,6 +8556,7 @@ async def _apply_room_materialized_payload(
             "direct_client_broadcast_count": int(direct_client_broadcast_count),
             "direct_client_broadcast_failed": int(direct_client_broadcast_failed),
             "direct_client_broadcast_bytes": len(client_broadcast_update or b""),
+            **({"overlay_persistence": overlay_persistence} if overlay_persistence is not None else {}),
         }
     except NavigationSuperseded:
         restore_selector_lease_if_owned()
@@ -8790,10 +8794,14 @@ async def _commit_detached_navigation_update(
         # Appending the causal update is the local owner commit. If a newer
         # navigation arrived since that append, it may consume the log but
         # this obsolete receipt must not establish public readiness.
+        selector_started = time.perf_counter()
+        overlay_persistence = await commit_materialization_publication(
+            webspace_id, publication, request_id=navigation_id, scenario_id=scenario_id,
+        )
+        phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
+        if overlay_persistence is not None:
+            result["overlay_persistence"] = overlay_persistence
         with navigation_commit(webspace_id, navigation_id):
-            commit_materialization_publication(
-                webspace_id, publication, request_id=navigation_id, scenario_id=scenario_id,
-            )
             note_authoritative_current_scenario(
                 webspace_id, scenario_id, reason=f"{reason}:detached_commit",
             )

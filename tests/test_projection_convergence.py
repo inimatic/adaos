@@ -11,6 +11,7 @@ def isolated_receipts(monkeypatch):
     monkeypatch.setattr(convergence, "_repairs", OrderedDict())
     monkeypatch.setattr(convergence, "_navigations", OrderedDict())
     monkeypatch.setattr(convergence, "_navigation_requests", OrderedDict())
+    monkeypatch.setattr(convergence, "_selector_commits", OrderedDict())
     monkeypatch.setattr(convergence, "_browser_navigation_sequences", OrderedDict())
 
 
@@ -46,6 +47,59 @@ def test_browser_navigation_rejects_an_earlier_intent_that_first_arrives_late():
     assert convergence.claim_navigation('desktop', independent)
     assert not convergence.claim_navigation('desktop', delayed)
     assert convergence.navigation_is_current('desktop', independent)
+
+
+def test_navigation_admission_never_uses_missing_or_evicted_history_as_write_permission(monkeypatch):
+    monkeypatch.setattr(convergence, "_MAX_WEBSPACES", 2)
+    monkeypatch.setattr(convergence, "_MAX_NAVIGATION_REQUESTS", 3)
+    assert not convergence.navigation_can_commit("unknown", "nav:never-admitted")
+    assert convergence.claim_navigation("a", "nav:a")
+    assert convergence.claim_navigation("b", "nav:b")
+    assert not convergence.claim_navigation("c", "nav:c")  # both current intents are unfinished
+    assert convergence.navigation_can_commit("a", "nav:a")
+    convergence.publish("a", contract() | {"navigation_id": "nav:a"})
+    # An unrelated projection can evict the completed page before claim
+    # capacity is needed. Completion belongs to the admitted request.
+    convergence.publish("unrelated-one", contract())
+    convergence.publish("unrelated-two", contract())
+    assert convergence.snapshot("a")["state"] == "unpublished"
+    assert convergence.claim_navigation("c", "nav:c")
+    assert not convergence.navigation_can_commit("a", "nav:a")
+    assert not convergence.claim_navigation("a", "nav:a")
+    for sequence in range(8):
+        assert convergence.claim_navigation("b", f"nav:b-{sequence}")
+    assert len(convergence._navigation_requests) <= 3
+    assert convergence.navigation_can_commit("c", "nav:c")
+    assert not convergence.navigation_can_commit("a", "nav:a")
+
+
+def test_navigation_target_and_last_committed_selector_have_distinct_fences():
+    target = convergence.NavigationTarget("editor", set_home=True)
+    assert convergence.claim_navigation("desk", "nav:first")  # Home preflight can bind later
+    assert convergence.claim_navigation("desk", "nav:first", target=target)
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:first", target=convergence.NavigationTarget("other"))
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.confirm_navigation_selection("desk", "nav:first", "other")
+    receipt = convergence.confirm_navigation_selection("desk", "nav:first", "editor")
+    assert receipt.target == target and receipt.overlay_scenario_id == "editor"
+    assert convergence.claim_navigation("desk", "nav:rejected", target=convergence.NavigationTarget("missing"))
+    with convergence.navigation_selector_write(receipt):
+        pass  # the newer intent has not changed the confirmed selection
+    assert convergence.reject_navigation_before_materialization("desk", "nav:rejected")
+    with convergence.navigation_selector_write(receipt):
+        pass
+    with pytest.raises(convergence.NavigationSuperseded):
+        convergence.confirm_navigation_selection("desk", "nav:rejected", "missing")
+    home = convergence.NavigationTarget("desktop", home_navigation=True)
+    assert convergence.claim_navigation("desk", "nav:home", target=home)
+    new_receipt = convergence.confirm_navigation_selection("desk", "nav:home", "desktop")
+    assert new_receipt.overlay_scenario_id is None
+    with pytest.raises(convergence.NavigationSuperseded):
+        with convergence.navigation_selector_write(receipt):
+            pytest.fail("old confirmed selector cannot overwrite a newer actual selection")
+    with convergence.navigation_selector_write(new_receipt):
+        pass
 
 
 def test_a_durable_commit_does_not_serialize_other_desktops():
@@ -151,6 +205,25 @@ def test_new_navigation_fences_the_old_one_before_rebuild_status_changes():
     with pytest.raises(_StaleRebuildRequestError):
         _raise_if_rebuild_request_superseded("isolated", "nav:first")
     assert convergence.navigation_is_current("isolated", "nav:second")
+
+
+def test_nonprefixed_navigation_receipt_cannot_write_late_ready_status():
+    from adaos.services.scenario import webspace_runtime as runtime
+
+    key = "navigation-nonprefixed-status"
+    assert convergence.claim_navigation(key, "legacy-first", target=convergence.NavigationTarget("first"))
+    runtime._set_webspace_rebuild_status(
+        key, request_id="legacy-first", scenario_id="first", action="scenario_switch_rebuild",
+        status="running", pending=True,
+    )
+    assert convergence.claim_navigation(key, "legacy-second", target=convergence.NavigationTarget("second"))
+    # No new rebuild record has been written yet: the admission fence alone
+    # must prevent the old worker from marking even its own status ready.
+    runtime._set_webspace_rebuild_status_if_current(key, "legacy-first", status="ready", pending=False)
+    assert runtime.describe_webspace_rebuild_state(key)["status"] == "running"
+    assert not convergence.navigation_can_commit(key, "legacy-first")
+    with pytest.raises(runtime._StaleRebuildRequestError):
+        runtime._raise_if_rebuild_request_superseded(key, "legacy-first")
 
 
 def test_background_refresh_fence_prefers_claim_then_published_navigation():

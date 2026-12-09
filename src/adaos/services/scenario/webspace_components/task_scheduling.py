@@ -412,10 +412,19 @@ class WebspaceTaskSchedulingService:
         request_source: str | None = None,
         request_client: str | None = None,
     ) -> None:
-        from adaos.services.yjs.projection_convergence import fail_navigation_commit
+        from adaos.services.yjs.projection_convergence import (
+            NavigationSuperseded, NavigationTarget, claim_navigation, fail_navigation_commit,
+            navigation_can_commit, navigation_commit,
+        )
 
         switch_mode = "pointer_only"
-        request_id = str(request_id or "").strip() or secrets.token_hex(8)
+        request_id = str(request_id or "").strip()
+        if not request_id:
+            request_id = f"nav:core:{secrets.token_hex(16)}"
+            if not claim_navigation(webspace_id, request_id, target=NavigationTarget(scenario_id)):
+                raise NavigationSuperseded()
+        if not navigation_can_commit(webspace_id, request_id):
+            raise NavigationSuperseded()
         initial_phase_timings = operations.derive_phase_timings(
             switch_timings_ms=switch_timings_ms,
             rebuild_timings_ms=None,
@@ -426,37 +435,40 @@ class WebspaceTaskSchedulingService:
             scenario_id=scenario_id,
             snapshot_source="rebuild:scheduled",
         )
-        operations.set_webspace_rebuild_status(
-            webspace_id,
-            status="scheduled",
-            pending=True,
-            background=True,
-            request_id=request_id,
-            request_source=str(request_source or "").strip() or None,
-            request_client=str(request_client or "").strip() or None,
-            action="scenario_switch_rebuild",
-            source_of_truth="scenario_switch",
-            scenario_id=scenario_id,
-            scenario_resolution=scenario_resolution,
-            switch_mode=str(switch_mode or "") or None,
-            requested_at=time.time(),
-            started_at=None,
-            finished_at=None,
-            error=None,
-            projection_refresh=None,
-            registry_summary=None,
-            resolver=None,
-            apply_summary=None,
-            timings_ms=None,
-            switch_timings_ms=operations.copy_timing_map(switch_timings_ms),
-            semantic_rebuild_timings_ms=None,
-            phase_timings_ms=initial_phase_timings,
-            materialization=initial_materialization,
-        )
+        with navigation_commit(webspace_id, request_id):
+            operations.set_webspace_rebuild_status(
+                webspace_id,
+                status="scheduled",
+                pending=True,
+                background=True,
+                request_id=request_id,
+                request_source=str(request_source or "").strip() or None,
+                request_client=str(request_client or "").strip() or None,
+                action="scenario_switch_rebuild",
+                source_of_truth="scenario_switch",
+                scenario_id=scenario_id,
+                scenario_resolution=scenario_resolution,
+                switch_mode=str(switch_mode or "") or None,
+                requested_at=time.time(),
+                started_at=None,
+                finished_at=None,
+                error=None,
+                projection_refresh=None,
+                registry_summary=None,
+                resolver=None,
+                apply_summary=None,
+                timings_ms=None,
+                switch_timings_ms=operations.copy_timing_map(switch_timings_ms),
+                semantic_rebuild_timings_ms=None,
+                phase_timings_ms=initial_phase_timings,
+                materialization=initial_materialization,
+            )
         async def _operation() -> None:
             route_yield_s = operations.scenario_switch_background_route_yield_s()
             if route_yield_s > 0:
                 await asyncio.sleep(route_yield_s)
+            if not navigation_can_commit(webspace_id, request_id):
+                return
             operations.set_webspace_rebuild_status_if_current(
                 webspace_id,
                 request_id,

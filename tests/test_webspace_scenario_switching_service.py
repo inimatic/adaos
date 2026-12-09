@@ -365,10 +365,6 @@ async def test_scenario_switching_service_offloads_blocking_source_reads(unavail
         sync_webspace_listing_target=lambda _webspace_id: asyncio.sleep(0),
         schedule_scenario_switch_rebuild=lambda *_args, **_kwargs: None,
         complete_scenario_switch_rebuild=lambda *_args, **_kwargs: asyncio.sleep(0, result={}),
-        set_map_value_if_changed=lambda *_args, **_kwargs: None,
-        write_meta=lambda *_args, **_kwargs: None,
-        async_get_ydoc=lambda *_args, **_kwargs: None,
-        mutate_live_room=lambda *_args, **_kwargs: False,
     )
 
     result = await WebspaceScenarioSwitchingService().switch(
@@ -423,8 +419,7 @@ async def test_existing_scenario_is_rebuilt_after_runtime_placement_changes(mode
         scenario_exists_for_switch=lambda *args, **kwargs: False,
         set_rebuild_status=lambda *args, **kwargs: None, set_rebuild_status_if_current=None,
         sync_webspace_listing_target=None, schedule_scenario_switch_rebuild=None,
-        complete_scenario_switch_rebuild=None, set_map_value_if_changed=None,
-        write_meta=None, async_get_ydoc=None, mutate_live_room=None,
+        complete_scenario_switch_rebuild=None,
         prepare_scenario_runtime=prepare,
     )
     result = await WebspaceScenarioSwitchingService().switch(operations, "second", "editor")

@@ -2234,10 +2234,19 @@ def _patch_switch_dependencies(monkeypatch, *, state: dict[str, _FakeMap] | None
         payload_map = payload if isinstance(payload, dict) else {}
         scenario = str(payload_map.get("scenario_id") or "prompt_engineer_scenario")
         fake_state.setdefault("ui", _FakeMap())["current_scenario"] = scenario
+        navigation_id = payload_map.get("navigation_id")
+        overlay = None
+        if navigation_id:
+            overlay = await webspace_runtime_module.persist_confirmed_navigation_selector(
+                webspace_id, navigation_id, scenario,
+            )
+            if overlay and overlay.get("state") == "failed":
+                return {"ok": False, "materialized_payload_applied": False, "overlay_persistence": overlay}
         return {
             "ok": True,
             "webspace_id": webspace_id,
             "materialized_payload_applied": True,
+            "overlay_persistence": overlay,
             "materialized_payload": {
                 "ready": True,
                 "apply_summary": {
@@ -2283,6 +2292,7 @@ def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch,
     target = "prompt_engineer_scenario"
     request_id = f"nav:commit-{failure}"
     ensure_workspace(webspace_id)
+    set_workspace_current_scenario_overlay(webspace_id, "web_desktop")
     fake_state = _patch_switch_dependencies(monkeypatch)
     events, calls = [], []
     monkeypatch.setattr(webspace_runtime_module, "emit", lambda _bus, topic, *_: events.append(topic))
@@ -2331,6 +2341,7 @@ def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch,
     )
     assert webspace_runtime_module.describe_webspace_rebuild_state(webspace_id)["status"] == "failed"
     assert fake_state["ui"].get("current_scenario") != target
+    assert get_workspace(webspace_id).current_scenario_overlay == "web_desktop"
     if failure == "owner_rejected":
         assert len(calls) == 1
         assert calls[0][1]["navigation_id"] == request_id
@@ -2338,12 +2349,13 @@ def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch,
         assert calls == []
 
     if failure == "owner_rejected":
-        # The previous implementation persisted the desired selector before
-        # apply; the failed status also names the target. A new Open must
-        # actually retry, not deduplicate on those two equal strings.
+        # A new Open must actually retry after the failed exact target.
         async def _recover(webspace, **kwargs):
             calls.append((webspace, kwargs["materialized_payload"]))
             fake_state["ui"]["current_scenario"] = target
+            await webspace_runtime_module.persist_confirmed_navigation_selector(
+                webspace, kwargs["materialized_payload"]["navigation_id"], target,
+            )
             return {"ok": True, "materialized_payload_applied": True}
 
         monkeypatch.setitem(sys.modules, "adaos.services.yjs.gateway",
@@ -2355,6 +2367,7 @@ def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch,
         assert not retry.get("switch_skipped")
         assert len(calls) == 2
         assert fake_state["ui"]["current_scenario"] == target
+        assert get_workspace(webspace_id).current_scenario_overlay == target
 
 
 def test_switch_webspace_scenario_can_persist_home_scenario(monkeypatch) -> None:
@@ -2410,6 +2423,63 @@ def test_switch_webspace_scenario_can_persist_home_scenario(monkeypatch) -> None
     assert result["phase_timings_ms"]["time_to_interactive_focus"] == result["phase_timings_ms"]["time_to_full_hydration"]
 
 
+@pytest.mark.parametrize("home_navigation", [False, True])
+def test_navigation_durable_selector_and_home_wait_for_owner_confirmation(monkeypatch, home_navigation):
+    webspace_id = f"phase2-confirmed-selector-{home_navigation}"
+    request_id = f"nav:selector-{home_navigation}"
+    ensure_workspace(webspace_id)
+    set_workspace_manifest(webspace_id, home_scenario="web_desktop", kind="workspace", source_mode="workspace")
+    set_workspace_current_scenario_overlay(webspace_id, "media_center")
+    _patch_switch_dependencies(monkeypatch)
+    owner_apply = sys.modules["adaos.services.yjs.gateway"].apply_materialized_payload_to_live_room
+    _clear_scenario_switch_task_state()
+
+    async def _run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def gated_apply(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await owner_apply(*args, **kwargs)
+
+        monkeypatch.setitem(sys.modules, "adaos.services.yjs.gateway", types.SimpleNamespace(
+            apply_materialized_payload_to_live_room=gated_apply,
+        ))
+        if home_navigation:
+            accepted = await webspace_runtime_module.go_home_webspace(
+                webspace_id, wait_for_rebuild=False, request_id=request_id,
+            )
+        else:
+            accepted = await webspace_runtime_module.switch_webspace_scenario(
+                webspace_id, "prompt_engineer_scenario", set_home=True,
+                wait_for_rebuild=False, request_id=request_id,
+            )
+        assert accepted["accepted"] is True
+        assert accepted["overlay_persistence"]["state"] == "awaiting_materialization"
+        if home_navigation:
+            assert accepted["current_scenario_overlay_cleared"] is False
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            row = get_workspace(webspace_id)
+            assert row.current_scenario_overlay == "media_center"
+            assert row.home_scenario == "web_desktop"
+        finally:
+            release.set()
+        state = webspace_runtime_module._RUNTIME.tasks
+        task = state.get_task(state.SCENARIO_SWITCH, webspace_id)
+        assert task is not None
+        await task
+
+    asyncio.run(_run())
+    row = get_workspace(webspace_id)
+    assert row.current_scenario_overlay == (None if home_navigation else "prompt_engineer_scenario")
+    assert row.home_scenario == ("web_desktop" if home_navigation else "prompt_engineer_scenario")
+    status = webspace_runtime_module.describe_webspace_rebuild_state(webspace_id)
+    assert status["status"] == "ready"
+    assert status["request_id"] == request_id
+    assert status["overlay_persistence"]["state"] == "ready"
+
+
 def test_switch_webspace_scenario_defers_locked_secondary_overlay(monkeypatch) -> None:
     webspace_id = "phase2-locked-overlay"
     ensure_workspace(webspace_id)
@@ -2428,17 +2498,17 @@ def test_switch_webspace_scenario_defers_locked_secondary_overlay(monkeypatch) -
         _scenario_id: str,
         *,
         busy_timeout_ms: int | None = None,
-        navigation_id: str | None = None,
+        **_kwargs,
     ) -> None:
         assert busy_timeout_ms == 200
         raise sqlite3.OperationalError("database is locked")
 
-    def _defer(webspace_id: str, scenario_id: str, *, reason: str, navigation_id: str | None = None):
-        deferred.append((webspace_id, scenario_id, reason))
-        return {"accepted": True, "pending": True, "reason": reason}
+    def _defer(webspace_id, pending):
+        deferred.append((webspace_id, pending.scenario_id, pending.reason))
+        return {"accepted": True, "pending": True, "reason": pending.reason}
 
-    monkeypatch.setattr(webspace_runtime_module.workspace_index, "set_workspace_current_scenario_overlay", _locked_overlay)
-    monkeypatch.setattr(webspace_runtime_module.workspace_index, "defer_workspace_current_scenario_overlay", _defer)
+    monkeypatch.setattr(webspace_runtime_module.workspace_index, "_set_workspace_current_scenario_overlay", _locked_overlay)
+    monkeypatch.setattr(webspace_runtime_module.workspace_index, "_enqueue_current_scenario_overlay", _defer)
 
     result = asyncio.run(
         webspace_runtime_module.switch_webspace_scenario(
@@ -2471,11 +2541,12 @@ def test_switch_webspace_scenario_does_not_defer_non_lock_database_error(monkeyp
         _scenario_id: str,
         *,
         busy_timeout_ms: int | None = None,
+        **_kwargs,
     ) -> None:
         assert busy_timeout_ms == 200
         raise sqlite3.OperationalError("disk I/O error")
 
-    monkeypatch.setattr(webspace_runtime_module.workspace_index, "set_workspace_current_scenario_overlay", _broken_overlay)
+    monkeypatch.setattr(webspace_runtime_module.workspace_index, "_set_workspace_current_scenario_overlay", _broken_overlay)
 
     result = asyncio.run(
         webspace_runtime_module.switch_webspace_scenario(
@@ -2486,7 +2557,8 @@ def test_switch_webspace_scenario_does_not_defer_non_lock_database_error(monkeyp
 
     assert result["ok"] is False
     assert result["accepted"] is False
-    assert result["error"] == "scenario_switch_failed"
+    assert result["error"] == "navigation_selector_persistence_failed"
+    assert result["overlay_persistence"]["state"] == "failed"
 
 
 def test_switch_webspace_scenario_keeps_home_unchanged_by_default_for_dev_webspace(monkeypatch) -> None:
@@ -3711,11 +3783,12 @@ def test_switch_webspace_scenario_same_current_pending_rebuild_is_deduplicated(m
 
     row = get_workspace(webspace_id)
     assert row is not None
-    assert row.home_scenario == "prompt_engineer_scenario"
-    assert sync_listing_calls == [True]
+    assert row.home_scenario == "web_desktop"
+    assert sync_listing_calls == []
     assert result["accepted"] is True
     assert result["switch_skipped"] is True
     assert result["skip_reason"] == "already_pending_rebuild"
+    assert result["overlay_persistence"]["state"] == "awaiting_materialization"
     assert result["background_rebuild"] is True
     assert result["apply_summary"]["changed_branches"] == 1
     assert result["phase_timings_ms"]["time_to_full_hydration"] == 12.0
