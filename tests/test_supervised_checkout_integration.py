@@ -86,6 +86,10 @@ def fixture_environment(base: Path, ports: list[int], dotenv: Path) -> dict[str,
         "ADAOS_APP_BASE": f"http://127.0.0.1:{root}",
         "GIT_ALLOW_PROTOCOL": "file",
         "ADAOS_TESTING": "1",
+        # Transport qualification must never install a service skill into
+        # the checkout interpreter shared with the workstation. The fixture
+        # exercises Core, Supervisor and realtime carriers, not NLU setup.
+        "ADAOS_NLU_RASA": "0",
         "ENV_TYPE": "dev",
         "ADAOS_SUPERVISOR_SOURCE_MODE": "checkout",
         "ADAOS_SUPERVISOR_ENABLED": "1",
