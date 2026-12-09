@@ -798,8 +798,22 @@ class ResourceWorkbenchService:
         provider = _text(_mapping(definition.get("authority")).get("provider"))
         if request.get("search_fields") is not None and provider not in {"local_crud", "prototype"}:
             unsupported_fields.append("search_fields")
-        if request.get("sort") and provider not in {"local_crud", "prototype"}:
-            unsupported_fields.append("sort")
+        unsupported_sort_fields: list[str] = []
+        requested_sort = request.get("sort") or []
+        if requested_sort:
+            if provider not in {"local_crud", "prototype"}:
+                unsupported_fields.append("sort")
+            else:
+                supported_sort = set(_mapping(definition.get("query")).get("sort") or [])
+                for spec in requested_sort:
+                    if isinstance(spec, Mapping):
+                        field = _text(spec.get("field") or spec.get("key"))
+                    else:
+                        field = _text(spec).lstrip("-")
+                    if not field or field not in supported_sort:
+                        unsupported_sort_fields.append(field or "<empty>")
+                if unsupported_sort_fields:
+                    unsupported_fields.append("sort")
         started_at = _now()
         trace_base = {
             "schema": RESOURCE_TRACE_SCHEMA,
@@ -821,6 +835,9 @@ class ResourceWorkbenchService:
             if unsupported_fields:
                 readiness["unsupported_fields"] = unsupported_fields
                 result["unsupported_fields"] = unsupported_fields
+            if unsupported_sort_fields:
+                readiness["unsupported_sort_fields"] = sorted(set(unsupported_sort_fields))
+                result["unsupported_sort_fields"] = sorted(set(unsupported_sort_fields))
             trace = {
                 **trace_base,
                 "status": "unsupported_query",
@@ -831,6 +848,9 @@ class ResourceWorkbenchService:
             self._append_trace(trace)
             if unsupported:
                 raise ValueError(f"unsupported resource query filters: {', '.join(unsupported)}")
+            if unsupported_sort_fields:
+                fields = ", ".join(sorted(set(unsupported_sort_fields)))
+                raise ValueError(f"unsupported resource query sort fields: {fields}")
             raise ValueError(f"unsupported resource query fields: {', '.join(unsupported_fields)}")
         try:
             items = (

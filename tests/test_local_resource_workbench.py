@@ -196,6 +196,15 @@ def test_workbench_reports_only_implemented_local_query_capabilities(tmp_path: P
     assert definition["query"]["cursor"] is False
     assert definition["query"]["include"] == []
     assert definition["query"]["sort"] == ["title"]
+    sorted_items = workbench.query(
+        {"resource_type": "skill.flowboard_skill.work_items", "sort": ["title"], "limit": 2}
+    )
+    assert [item["title"] for item in sorted_items["items"]] == ["Plan release", "Ship release"]
+    with pytest.raises(ValueError, match="unsupported resource query sort fields: revision"):
+        workbench.query({"resource_type": "skill.flowboard_skill.work_items", "sort": ["revision"]})
+    trace = workbench.traces(limit=1)[0]
+    assert trace["status"] == "unsupported_query"
+    assert trace["readiness"]["unsupported_sort_fields"] == ["revision"]
     with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
         workbench.query({"resource_type": "skill.flowboard_skill.work_items", "cursor": "next-page"})
 
