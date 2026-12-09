@@ -37,6 +37,9 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     payload = response.json()
     assert payload["schema"] == "adaos.application.registry_projection.diagnostics.v1"
     assert payload["trusted_snapshot"]["trusted_snapshot"] is True
+    assert payload["trusted_snapshot"]["sqlite_open_ms"] >= 0
+    assert payload["trusted_snapshot"]["sqlite_epoch_query_ms"] >= 0
+    assert payload["trusted_snapshot"]["sqlite_quick_check_ms"] >= 0
     assert payload["epoch"]["epoch_id"] == epoch["epoch_id"]
     assert payload["seal_receipt"]["shutdown_request_id"] == "shutdown.api"
     assert payload["query_sources"]["application_installed_summaries"] == "sqlite_projection"

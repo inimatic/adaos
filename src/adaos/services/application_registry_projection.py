@@ -671,24 +671,48 @@ class ApplicationRegistryProjection:
                 "reason": "registry_projection_absent",
                 "projection_status": "untrusted_rebuild",
                 "sqlite_integrity_ms": 0.0,
+                "sqlite_open_ms": 0.0,
+                "sqlite_epoch_query_ms": 0.0,
+                "sqlite_quick_check_ms": 0.0,
             }
+        sqlite_open_ms = None
+        sqlite_epoch_query_ms = None
+        sqlite_quick_check_ms = None
+        open_started = time.perf_counter()
         try:
-            with closing(self._connect()) as con:
-                row = con.execute(
-                    """
-                    SELECT *
-                    FROM projection_epoch
-                    ORDER BY started_at DESC, rowid DESC
-                    LIMIT 1
-                    """
-                ).fetchone()
+            connection = self._connect()
+            sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
+            with closing(connection) as con:
+                phase_started = time.perf_counter()
+                try:
+                    row = con.execute(
+                        """
+                        SELECT *
+                        FROM projection_epoch
+                        ORDER BY started_at DESC, rowid DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                finally:
+                    sqlite_epoch_query_ms = round(
+                        (time.perf_counter() - phase_started) * 1000.0, 3
+                    )
                 # The complete integrity check walks every index and used to add
                 # double-digit seconds to every cold runtime start on the real
                 # registry.  The projection is still fully checked when an epoch
                 # is sealed; startup only needs SQLite's bounded structural check
                 # before deciding whether the sealed snapshot can be reused.
-                integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+                phase_started = time.perf_counter()
+                try:
+                    integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+                finally:
+                    sqlite_quick_check_ms = round(
+                        (time.perf_counter() - phase_started) * 1000.0, 3
+                    )
         except sqlite3.DatabaseError as exc:
+            if sqlite_open_ms is None:
+                sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
+            integrity_ms = round((time.perf_counter() - started) * 1000.0, 3)
             error_reason = self._snapshot_database_error_reason(exc)
             evidence = self._record_snapshot_failure_evidence(
                 reason=error_reason,
@@ -698,7 +722,10 @@ class ApplicationRegistryProjection:
                 "trusted_snapshot": False,
                 "reason": error_reason,
                 "projection_status": "invalid" if error_reason == "sqlite_database_invalid" else "untrusted_rebuild",
-                "sqlite_integrity_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                "sqlite_integrity_ms": integrity_ms,
+                "sqlite_open_ms": sqlite_open_ms,
+                "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+                "sqlite_quick_check_ms": sqlite_quick_check_ms,
                 "sqlite_integrity_mode": "quick_check",
                 "snapshot_failure_evidence": evidence,
             }
@@ -713,6 +740,9 @@ class ApplicationRegistryProjection:
                 "reason": "sqlite_integrity_failed",
                 "projection_status": "invalid",
                 "sqlite_integrity_ms": integrity_ms,
+                "sqlite_open_ms": sqlite_open_ms,
+                "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+                "sqlite_quick_check_ms": sqlite_quick_check_ms,
                 "sqlite_integrity_mode": "quick_check",
                 "integrity": str(integrity),
                 "snapshot_failure_evidence": evidence,
@@ -723,6 +753,9 @@ class ApplicationRegistryProjection:
                 "reason": "projection_epoch_absent",
                 "projection_status": "untrusted_rebuild",
                 "sqlite_integrity_ms": integrity_ms,
+                "sqlite_open_ms": sqlite_open_ms,
+                "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+                "sqlite_quick_check_ms": sqlite_quick_check_ms,
                 "sqlite_integrity_mode": "quick_check",
             }
         reasons = []
@@ -749,6 +782,9 @@ class ApplicationRegistryProjection:
             "source_watermark": row["source_watermark"],
             "projection_digest": row["projection_digest"],
             "sqlite_integrity_ms": integrity_ms,
+            "sqlite_open_ms": sqlite_open_ms,
+            "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+            "sqlite_quick_check_ms": sqlite_quick_check_ms,
             "sqlite_integrity_mode": "quick_check",
         }
 

@@ -573,7 +573,9 @@ def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path:
 
 def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) -> None:
     service = ApplicationRegistryProjection(tmp_path / "state")
-    assert service.snapshot_trust_state()["reason"] == "registry_projection_absent"
+    absent = service.snapshot_trust_state()
+    assert absent["reason"] == "registry_projection_absent"
+    assert absent["sqlite_open_ms"] == 0
 
     epoch = service.start_epoch(runtime_instance_id="runtime.1")
     open_state = service.snapshot_trust_state()
@@ -594,6 +596,9 @@ def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) 
     assert sealed["timings_ms"]["checkpoint"] >= 0
     assert trusted["trusted_snapshot"] is True
     assert trusted["sqlite_integrity_mode"] == "quick_check"
+    assert trusted["sqlite_open_ms"] >= 0
+    assert trusted["sqlite_epoch_query_ms"] >= 0
+    assert trusted["sqlite_quick_check_ms"] >= 0
     assert trusted["shutdown_request_id"] == "shutdown.1"
 
 
@@ -610,6 +615,9 @@ def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: P
     assert trust["trusted_snapshot"] is False
     assert trust["projection_status"] == "invalid"
     assert trust["reason"] == "sqlite_database_invalid"
+    assert trust["sqlite_open_ms"] >= 0
+    assert trust["sqlite_epoch_query_ms"] is None
+    assert trust["sqlite_quick_check_ms"] is None
     assert trust["snapshot_failure_evidence"]["status"] == "retained"
     with pytest.raises(sqlite3.DatabaseError):
         service.start_epoch(
@@ -657,6 +665,9 @@ def test_quick_check_integrity_failure_is_retained_without_mutating_database(
     assert trust["projection_status"] == "invalid"
     assert trust["reason"] == "sqlite_integrity_failed"
     assert trust["integrity"]
+    assert trust["sqlite_open_ms"] >= 0
+    assert trust["sqlite_epoch_query_ms"] >= 0
+    assert trust["sqlite_quick_check_ms"] >= 0
     assert trust["snapshot_failure_evidence"]["status"] == "retained"
     evidence_path = service.snapshot_failure_evidence_path
     evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
