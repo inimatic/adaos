@@ -6828,8 +6828,19 @@ class SupervisorManager:
         a live-but-unresponsive runtime alive indefinitely.
         """
         async with self._lock:
-            restart_decision = await asyncio.to_thread(self._runtime_self_heal_decision)
+            observed_instance = self._managed_runtime_instance_id
+            observation = asyncio.create_task(asyncio.to_thread(self._runtime_self_heal_decision))
+            try:
+                restart_decision = await asyncio.shield(observation)
+            except asyncio.CancelledError:
+                # The worker owns a binding publication under this lock. Do
+                # not release the transition fence while that worker is still
+                # observing the previous runtime.
+                await observation
+                raise
         if restart_decision is None:
+            return False
+        if observed_instance != self._managed_runtime_instance_id:
             return False
         recorded_decision = self._record_runtime_self_heal_restart(restart_decision)
         self._last_error = str(recorded_decision.get("message") or "active runtime became unhealthy")
@@ -6837,7 +6848,10 @@ class SupervisorManager:
         self._runtime_unhealthy_kind = None
         await asyncio.to_thread(self._persist_runtime_state)
         try:
-            await self.restart_runtime(reason=str(recorded_decision.get("reason") or "supervisor.runtime.unhealthy"))
+            await self.restart_runtime(
+                reason=str(recorded_decision.get("reason") or "supervisor.runtime.unhealthy"),
+                **({"expected_runtime_instance_id": observed_instance} if observed_instance else {}),
+            )
         except Exception:
             _LOG.warning("failed to self-heal active runtime", exc_info=True)
         return True
@@ -7356,14 +7370,30 @@ class SupervisorManager:
             else "recovering" if previously_verified or identity_current else "unavailable"
         )
         with contextlib.suppress(Exception):
-            _write_json(_supervisor_state_dir() / "realtime-binding.json", {
-                "schema": "adaos.realtime.active-binding.v1",
-                "ready": bool(binding_ready), "observed_at": time.time(),
-                "runtime_instance_id": self._managed_runtime_instance_id,
-                "transition_role": self._managed_transition_role, "runtime_port": runtime_port,
-                "runtime_host": self.runtime_host, "shared_state_write_authorized": binding_ready,
-                "authority_state": authority_state, "serving_state": serving_state,
-            })
+            from adaos.services.realtime_runtime_binding import read_active_binding
+
+            binding_path = _supervisor_state_dir() / "realtime-binding.json"
+            # A lost observation is not affirmative evidence of revocation.
+            # Preserve only an unexpired, exact previous lease; do not renew
+            # its timestamp or retain it across a definitive negative result.
+            previous = read_active_binding(binding_path) if (
+                previously_verified and not binding_ready
+                and api_probe.get("error_type") in {"ReadTimeout", "ConnectTimeout", "ConnectionError", "Timeout"}
+                and proc.poll() is None and self._managed_transition_role == "active"
+            ) else None
+            retained = bool(
+                previous and previous["runtime_instance_id"] == self._managed_runtime_instance_id
+                and previous["runtime_port"] == runtime_port and previous["runtime_host"] == self.runtime_host
+            )
+            if not retained:
+                _write_json(binding_path, {
+                    "schema": "adaos.realtime.active-binding.v1",
+                    "ready": bool(binding_ready), "observed_at": time.time(),
+                    "runtime_instance_id": self._managed_runtime_instance_id,
+                    "transition_role": self._managed_transition_role, "runtime_port": runtime_port,
+                    "runtime_host": self.runtime_host, "shared_state_write_authorized": binding_ready,
+                    "authority_state": authority_state, "serving_state": serving_state,
+                })
         current_time = time.time() if now is None else float(now)
         from adaos.services.runtime_boot_progress import read_runtime_boot_progress
 
@@ -8112,11 +8142,15 @@ class SupervisorManager:
                 "invariant": "no_concurrent_active_transport_owners",
             }
 
-    async def restart_runtime(self, *, reason: str = "supervisor.restart") -> dict[str, Any]:
+    async def restart_runtime(
+        self, *, reason: str = "supervisor.restart", expected_runtime_instance_id: str | None = None,
+    ) -> dict[str, Any]:
         decision = await self._transition_continuity_guard_decision_async(operation="restart")
         if decision is not None:
             self._raise_restart_continuity_block(decision)
         async with self._lock:
+            if expected_runtime_instance_id is not None and expected_runtime_instance_id != self._managed_runtime_instance_id:
+                return self._runtime_state_payload()
             if not self._desired_running:
                 raise HTTPException(status_code=409, detail="node_stopped_use_node_start")
             if _yjs_authority_handoff_guard_path().exists():

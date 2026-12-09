@@ -7552,6 +7552,23 @@ def test_runtime_self_heal_refreshes_lost_adopted_runtime_identity(monkeypatch, 
     assert binding and binding["runtime_instance_id"] == "rt-a-a-existing"
     assert binding["runtime_port"] == manager.slot_runtime_port("A")
 
+    # An isolated missing sample must neither invalidate a fresh lease nor
+    # extend it. Its original expiry still gates every new sidecar route.
+    path = supervisor._supervisor_state_dir() / "realtime-binding.json"
+    first = path.read_bytes()
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", lambda *a, **k: {
+        "ready": False, "runtime": {}, "error_type": "ReadTimeout",
+    })
+    assert manager._runtime_self_heal_decision(now=201.0) is None
+    assert path.read_bytes() == first
+    assert read_active_binding(path) is not None
+    expired = json.loads(first)
+    expired["observed_at"] = time.time() - 9
+    path.write_text(json.dumps(expired), encoding="utf-8")
+    assert manager._runtime_self_heal_decision(now=202.0) is None
+    assert read_active_binding(path) is None
+    assert json.loads(path.read_bytes())["ready"] is False
+
 
 def test_runtime_self_heal_keeps_verified_identity_during_transient_api_failure(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
