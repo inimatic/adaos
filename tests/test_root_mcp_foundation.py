@@ -159,11 +159,42 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
     plane_registry_payload = plane_registry.json()["descriptor"]["payload"]
     assert plane_registry_payload["available"] is True
     plane_ids = {item["plane_id"] for item in plane_registry_payload["planes"]}
-    assert {"adaos_dev", "profile_ops", "nlu_authoring", "context_control"} <= plane_ids
-    nlu_plane = next(item for item in plane_registry_payload["planes"] if item["plane_id"] == "nlu_authoring")
+    assert {
+        "adaos_dev",
+        "applications",
+        "subnet_nodes",
+        "profile_ops",
+        "nlu_authoring",
+        "context_control",
+    } <= plane_ids
+    subnet_nodes_plane = next(
+        item
+        for item in plane_registry_payload["planes"]
+        if item["plane_id"] == "subnet_nodes"
+    )
+    assert "subnet.nodes." in subnet_nodes_plane["tool_prefixes"]
+    assert "SubnetObserver" in subnet_nodes_plane["capability_profiles"]
+    from adaos.services.root_mcp.service import list_tool_contracts
+
+    assert {
+        item.id for item in list_tool_contracts(plane_id="subnet_nodes")
+    } == {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
+    assert all(
+        item.id.startswith("applications.")
+        for item in list_tool_contracts(plane_id="applications")
+    )
+    nlu_plane = next(
+        item
+        for item in plane_registry_payload["planes"]
+        if item["plane_id"] == "nlu_authoring"
+    )
     assert "nlu_teacher_schema" in nlu_plane["descriptor_ids"]
     assert "NLUTeacherRead" in nlu_plane["capability_profiles"]
-    context_plane = next(item for item in plane_registry_payload["planes"] if item["plane_id"] == "context_control")
+    context_plane = next(
+        item
+        for item in plane_registry_payload["planes"]
+        if item["plane_id"] == "context_control"
+    )
     assert "context_relationship_schema" in context_plane["descriptor_ids"]
     assert "context_delta_schema" in context_plane["descriptor_ids"]
     assert "ContextAgent" in context_plane["capability_profiles"]
