@@ -43,6 +43,10 @@ RegistryReadStatus = Literal[
     "ready", "stale", "partial", "unknown", "unavailable", "invalid",
     "not_found", "denied", "unsupported", "resync_required",
 ]
+RegistryReadFailureStatus = Literal[
+    "stale", "partial", "unknown", "unavailable", "invalid", "not_found",
+    "denied", "unsupported", "resync_required",
+]
 T_co = TypeVar("T_co", covariant=True)
 _REGISTRY_REASON_CODE = re.compile(r"[a-z][a-z0-9_]*")
 

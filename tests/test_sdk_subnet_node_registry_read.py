@@ -58,6 +58,11 @@ def registry_sdk(monkeypatch):
                     "error": {
                         "code": "registry_resync_required",
                         "message": "The node registry changed.",
+                        "details": {
+                            "read_status": "resync_required",
+                            "reason_code": "registry_cut_mismatch",
+                            "retryable": False,
+                        },
                     },
                 }
             }
@@ -121,6 +126,11 @@ def test_sdk_node_entry_preserves_root_resync_error(registry_sdk):
 
     assert response["ok"] is False
     assert response["error"]["code"] == "registry_resync_required"
+    assert response["error"]["details"] == {
+        "read_status": "resync_required",
+        "reason_code": "registry_cut_mismatch",
+        "retryable": False,
+    }
     assert calls[0][0] == "subnet.nodes.show"
     assert calls[0][2:] == ("SubnetObserver", "skill:node_reader")
     assert capabilities == ["subnet.nodes.read"]
@@ -225,6 +235,19 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
         if "read_subnet_node" in item["name"]
     }
     page = tools["adaos.sdk.subnet_nodes.read_subnet_node_catalog_page"]
+    error_details = page["output_schema"]["properties"]["error"]["properties"][
+        "details"
+    ]
+    reason_schema = error_details["properties"]["reason_code"]
+    assert reason_schema["maxLength"] == 100
+    assert {variant.get("type") for variant in reason_schema["anyOf"]} == {
+        "string", "null"
+    }
+    assert error_details["properties"]["read_status"]["enum"] == [
+        "stale", "partial", "unknown", "unavailable", "invalid", "not_found",
+        "denied", "unsupported", "resync_required",
+    ]
+    assert error_details["properties"]["retryable"]["type"] == "boolean"
     assert page["input_schema"]["properties"]["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
     assert page["input_schema"]["properties"]["cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     read_schema = page["input_schema"]["properties"]["read"]

@@ -6,9 +6,11 @@ from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Literal, Required, TypedDict
 
 from adaos.ports.resource_registry import (
+    MAX_REGISTRY_REASON_CODE_LENGTH,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
     RegistryReadConstraint,
+    RegistryReadFailureStatus,
 )
 
 
@@ -32,10 +34,21 @@ class RegistryReadInput(TypedDict, total=False):
     cut: RegistryCutInput
 
 
+class RegistryReadErrorDetails(TypedDict, total=False):
+    """Typed, caller-safe diagnostics exposed by registry read failures."""
+
+    reason_code: Annotated[
+        str | None,
+        {"minLength": 1, "maxLength": MAX_REGISTRY_REASON_CODE_LENGTH},
+    ]
+    read_status: RegistryReadFailureStatus
+    retryable: bool
+
+
 class RegistryReadError(TypedDict, total=False):
     code: Required[str]
     message: Required[str]
-    details: dict[str, Any]
+    details: RegistryReadErrorDetails
 
 
 DEFAULT_REGISTRY_READ: RegistryReadInput = {"mode": "current"}

@@ -80,7 +80,11 @@ def registry_sdk(monkeypatch):
                 "ok": False,
                 "error": {
                     "code": "registry_resync_required",
-                    "details": {"read_status": "resync_required"},
+                    "details": {
+                        "read_status": "resync_required",
+                        "reason_code": "registry_cut_mismatch",
+                        "retryable": False,
+                    },
                 },
             }
         }
@@ -138,6 +142,11 @@ def test_sdk_catalog_entry_preserves_root_resync_error(registry_sdk):
 
     assert response["ok"] is False
     assert response["error"]["code"] == "registry_resync_required"
+    assert response["error"]["details"] == {
+        "read_status": "resync_required",
+        "reason_code": "registry_cut_mismatch",
+        "retryable": False,
+    }
     assert calls[0][0] == "applications.show"
     assert calls[0][1] == {
         "application_id": "one",
@@ -347,6 +356,17 @@ def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
     assert {"read_mode", "cut", "next_cursor"} <= set(page_schema["properties"])
     error_schema = page["output_schema"]["properties"]["error"]
     assert error_schema["required"] == ["code", "message"]
+    error_details = error_schema["properties"]["details"]
+    reason_schema = error_details["properties"]["reason_code"]
+    assert reason_schema["maxLength"] == 100
+    assert {variant.get("type") for variant in reason_schema["anyOf"]} == {
+        "string", "null"
+    }
+    assert error_details["properties"]["read_status"]["enum"] == [
+        "stale", "partial", "unknown", "unavailable", "invalid", "not_found",
+        "denied", "unsupported", "resync_required",
+    ]
+    assert error_details["properties"]["retryable"]["type"] == "boolean"
     assert set(page["contract"]["errors"]) >= {
         "invalid_request",
         "application_registry_unavailable",
