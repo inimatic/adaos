@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
+
+from adaos.apps.api import application_access as application_access_api
+from adaos.services.applications import access
+
+
+_CACHE_STAT_KEYS = (
+    "hit_total",
+    "miss_total",
+    "signature_invalidation_total",
+    "source_retry_total",
+    "eviction_total",
+    "prepared_owner_bypass_total",
+    "uncacheable_store_bypass_total",
+)
+
+
+class _CompatibilityStore:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.release_reads = 0
+        self.grant_reads = 0
+        self.mutate_marker_on_grant_read = False
+        self._did_mutate_marker = False
+        release_path = self._release_path("demo", "release-v1")
+        release_path.parent.mkdir(parents=True, exist_ok=True)
+        release_path.write_text("release", encoding="utf-8")
+        self.marker_path = root / "application_access_grants" / ".collection-revision.json"
+        self.marker_path.parent.mkdir(parents=True, exist_ok=True)
+        self.marker_path.write_text("0", encoding="utf-8")
+
+    def _release_path(self, application_id: str, release_digest: str) -> Path:
+        return self.root / "releases" / application_id / f"{release_digest}.json"
+
+    def get_release(self, application_id: str, release_digest: str):
+        self.release_reads += 1
+        return SimpleNamespace(permission_profile=None)
+
+    def list_application_access_grants(self, application_id: str, *, subject_ref: str):
+        self.grant_reads += 1
+        if self.mutate_marker_on_grant_read and not self._did_mutate_marker:
+            self.marker_path.write_text("changed-during-read", encoding="utf-8")
+            self._did_mutate_marker = True
+        return (f"grant:{application_id}:{subject_ref}",)
+
+
+def _reset_cache(monkeypatch, *, capacity: int = 256) -> None:
+    monkeypatch.setattr(access, "_DECISION_INPUT_CACHE_LOCK", Lock())
+    monkeypatch.setattr(access, "_DECISION_INPUT_CACHE", {})
+    monkeypatch.setattr(access, "_DECISION_INPUT_CACHE_MAX", capacity)
+    monkeypatch.setattr(
+        access,
+        "_DECISION_INPUT_CACHE_STATS",
+        {key: 0 for key in _CACHE_STAT_KEYS},
+    )
+
+
+def test_decision_input_cache_reports_hit_and_grant_signature_invalidation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _reset_cache(monkeypatch)
+    store = _CompatibilityStore(tmp_path)
+    request = (store, "demo", "release-v1", "user:1")
+
+    access._decision_inputs(*request)
+    access._decision_inputs(*request)
+    store.marker_path.write_text("revision-2", encoding="utf-8")
+    access._decision_inputs(*request)
+
+    snapshot = access.decision_input_cache_diagnostics_snapshot()
+    assert snapshot == {
+        "schema": "adaos.application_access_input_cache_diagnostics.v1",
+        "scope": "process",
+        "capacity": 256,
+        "size": 1,
+        "hit_total": 1,
+        "miss_total": 2,
+        "signature_invalidation_total": 1,
+        "source_retry_total": 0,
+        "eviction_total": 0,
+        "prepared_owner_bypass_total": 0,
+        "uncacheable_store_bypass_total": 0,
+    }
+    assert store.release_reads == 2
+    assert store.grant_reads == 2
+
+
+def test_decision_input_cache_reports_source_change_retry(tmp_path: Path, monkeypatch) -> None:
+    _reset_cache(monkeypatch)
+    store = _CompatibilityStore(tmp_path)
+    store.mutate_marker_on_grant_read = True
+
+    access._decision_inputs(store, "demo", "release-v1", "user:1")
+
+    snapshot = access.decision_input_cache_diagnostics_snapshot()
+    assert snapshot["miss_total"] == 1
+    assert snapshot["source_retry_total"] == 1
+    assert snapshot["signature_invalidation_total"] == 0
+    assert store.release_reads == 2
+    assert store.grant_reads == 2
+
+
+def test_decision_input_cache_reports_eviction_and_prepared_owner_bypass(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _reset_cache(monkeypatch, capacity=1)
+    store = _CompatibilityStore(tmp_path)
+    access._decision_inputs(store, "demo", "release-v1", "user:1")
+    access._decision_inputs(store, "demo", "release-v1", "user:2")
+
+    class _PreparedStore(_CompatibilityStore):
+        def addressed_application_access_grants(self, application_id, subject_ref):
+            return ()
+
+    prepared = _PreparedStore(tmp_path / "prepared")
+    access._decision_inputs(prepared, "demo", "release-v1", "user:1")
+
+    snapshot = access.decision_input_cache_diagnostics_snapshot()
+    assert snapshot["size"] == 1
+    assert snapshot["eviction_total"] == 1
+    assert snapshot["prepared_owner_bypass_total"] == 1
+    assert snapshot["miss_total"] == 2
+
+
+def test_decision_input_cache_reports_uncacheable_store_bypass(monkeypatch) -> None:
+    _reset_cache(monkeypatch)
+
+    class _StoreWithoutStableIdentity:
+        def get_release(self, application_id, release_digest):
+            return object()
+
+        def list_application_access_grants(self, application_id, *, subject_ref):
+            return ()
+
+    access._decision_inputs(
+        _StoreWithoutStableIdentity(), "demo", "release-v1", "user:1"
+    )
+
+    snapshot = access.decision_input_cache_diagnostics_snapshot()
+    assert snapshot["uncacheable_store_bypass_total"] == 1
+    assert snapshot["miss_total"] == 0
+    assert snapshot["size"] == 0
+
+
+def test_decision_input_cache_diagnostics_endpoint_returns_snapshot(monkeypatch) -> None:
+    expected = {
+        "schema": "adaos.application_access_input_cache_diagnostics.v1",
+        "scope": "process",
+        "capacity": 256,
+        "size": 1,
+        "hit_total": 2,
+        "miss_total": 3,
+        "signature_invalidation_total": 1,
+        "source_retry_total": 0,
+        "eviction_total": 0,
+        "prepared_owner_bypass_total": 0,
+        "uncacheable_store_bypass_total": 0,
+    }
+    monkeypatch.setattr(
+        application_access_api,
+        "decision_input_cache_diagnostics_snapshot",
+        lambda: expected,
+    )
+
+    assert application_access_api.decision_input_cache_diagnostics() == expected
+    assert any(
+        route.path == "/application-access/diagnostics/decision-input-cache"
+        for route in application_access_api.router.routes
+    )

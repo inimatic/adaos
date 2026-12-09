@@ -14,6 +14,7 @@ from adaos.services.applications.access_management import (
 )
 from adaos.services.applications.access import (
     deferred_application_access_audit_queue_snapshot,
+    decision_input_cache_diagnostics_snapshot,
 )
 from adaos.services.applications.runtime import (
     get_application_distribution_service,
@@ -163,6 +164,11 @@ def surface_contract() -> dict[str, Any]:
 @router.get("/application-access/diagnostics/audit-queue")
 def audit_queue_diagnostics() -> dict[str, Any]:
     return deferred_application_access_audit_queue_snapshot()
+
+
+@router.get("/application-access/diagnostics/decision-input-cache")
+def decision_input_cache_diagnostics() -> dict[str, Any]:
+    return decision_input_cache_diagnostics_snapshot()
 
 
 @router.get("/application-access/role-templates")

@@ -69,6 +69,28 @@ _DECISION_INPUT_CACHE: dict[
     tuple[tuple[tuple[str, int, int], ...], Any, tuple[Any, ...]],
 ] = {}
 _DECISION_INPUT_CACHE_MAX = 256
+_DECISION_INPUT_CACHE_STATS = {
+    "hit_total": 0,
+    "miss_total": 0,
+    "signature_invalidation_total": 0,
+    "source_retry_total": 0,
+    "eviction_total": 0,
+    "prepared_owner_bypass_total": 0,
+    "uncacheable_store_bypass_total": 0,
+}
+
+
+def decision_input_cache_diagnostics_snapshot() -> dict[str, Any]:
+    """Return process-local cache counters without exposing cache identities."""
+
+    with _DECISION_INPUT_CACHE_LOCK:
+        return {
+            "schema": "adaos.application_access_input_cache_diagnostics.v1",
+            "scope": "process",
+            "capacity": _DECISION_INPUT_CACHE_MAX,
+            "size": len(_DECISION_INPUT_CACHE),
+            **_DECISION_INPUT_CACHE_STATS,
+        }
 
 
 def _decision_input_signature(store: Any, application_id: str, release_digest: str) -> tuple[tuple[str, int, int], ...]:
@@ -105,8 +127,12 @@ def _decision_inputs(
             # A prepared current grant set is verified by the owner at every
             # read. Do not retain a collection-marker based allow input cache
             # for it (the marker exists only for unprepared compatibility).
+            with _DECISION_INPUT_CACHE_LOCK:
+                _DECISION_INPUT_CACHE_STATS["prepared_owner_bypass_total"] += 1
             return store.get_release(application_id, release_digest), addressed
     if not hasattr(store, "root") or not callable(getattr(store, "_release_path", None)):
+        with _DECISION_INPUT_CACHE_LOCK:
+            _DECISION_INPUT_CACHE_STATS["uncacheable_store_bypass_total"] += 1
         return (
             store.get_release(application_id, release_digest),
             tuple(store.list_application_access_grants(application_id, subject_ref=subject_ref)),
@@ -116,7 +142,11 @@ def _decision_inputs(
     with _DECISION_INPUT_CACHE_LOCK:
         cached = _DECISION_INPUT_CACHE.get(key)
         if cached is not None and cached[0] == signature:
+            _DECISION_INPUT_CACHE_STATS["hit_total"] += 1
             return cached[1], cached[2]
+        _DECISION_INPUT_CACHE_STATS["miss_total"] += 1
+        if cached is not None:
+            _DECISION_INPUT_CACHE_STATS["signature_invalidation_total"] += 1
     release = store.get_release(application_id, release_digest)
     grants = tuple(
         store.list_application_access_grants(
@@ -126,6 +156,8 @@ def _decision_inputs(
     )
     stable_signature = _decision_input_signature(store, application_id, release_digest)
     if stable_signature != signature:
+        with _DECISION_INPUT_CACHE_LOCK:
+            _DECISION_INPUT_CACHE_STATS["source_retry_total"] += 1
         release = store.get_release(application_id, release_digest)
         grants = tuple(
             store.list_application_access_grants(
@@ -137,6 +169,7 @@ def _decision_inputs(
     with _DECISION_INPUT_CACHE_LOCK:
         if len(_DECISION_INPUT_CACHE) >= _DECISION_INPUT_CACHE_MAX:
             _DECISION_INPUT_CACHE.pop(next(iter(_DECISION_INPUT_CACHE)))
+            _DECISION_INPUT_CACHE_STATS["eviction_total"] += 1
         _DECISION_INPUT_CACHE[key] = (stable_signature, release, grants)
     return release, grants
 
