@@ -1314,6 +1314,21 @@ def test_root_mcp_session_lease_lifecycle_and_bearer_scope(monkeypatch, tmp_path
         "hub.get_logs",
     }.issubset(set(session["capabilities"]))
 
+    catalog_read = client.post(
+        "/v1/root/mcp/sessions",
+        headers=owner_headers,
+        json={
+            "audience": "codex-vscode",
+            "target_id": target_id,
+            "capability_profile": "ApplicationsCatalogReader",
+            "ttl_seconds": 900,
+        },
+    )
+    assert catalog_read.status_code == 200
+    catalog_session = catalog_read.json()["session"]
+    assert catalog_session["capability_profile"] == "ApplicationsCatalogReader"
+    assert catalog_session["capabilities"] == ["applications.read"]
+
     listed = client.get(
         "/v1/root/mcp/sessions",
         headers=owner_headers,
