@@ -75,6 +75,10 @@ def test_node_registry_cut_and_revision_track_only_stable_descriptor_changes(
         "node_state": "limited",
         "last_seen": 2.0,
     })
+    repo.touch_heartbeat(
+        "member-1", 130.0, None, node_state="limited",
+        base_url="http://member-3.local",
+    )
     unchanged = repo.node_registry_snapshot()
     assert unchanged["sequence"] == 1
     assert unchanged["records"][0]["resource_revision"] == 1
