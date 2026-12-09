@@ -240,6 +240,18 @@ def test_resource_workbench_queries_and_operates_dev_ticket_lifecycle(tmp_path: 
     assert [item["ticket_id"] for item in listed["items"]] == [ticket_id]
     assert listed["trace"]["result"]["count"] == 1
 
+    empty_page = workbench.query(
+        {
+            "schema": "adaos.resource.query.v1",
+            "resource_type": "adaos.dev.ticket",
+            "filters": {"status_group": "open", "project_id": "project:media_center"},
+            "limit": 0,
+            "actor": {"id": "codex:test", "role": "owner"},
+        }
+    )
+    assert empty_page["items"] == []
+    assert empty_page["count"] == 0
+
     workbench.operate(
         {
             "schema": "adaos.resource.operation.v1",

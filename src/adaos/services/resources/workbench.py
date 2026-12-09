@@ -833,13 +833,17 @@ class ResourceWorkbenchService:
                 raise ValueError(f"unsupported resource query filters: {', '.join(unsupported)}")
             raise ValueError(f"unsupported resource query fields: {', '.join(unsupported_fields)}")
         try:
-            items = self._query_items(
-                resource_type,
-                filters=filters,
-                search=search,
-                sort=request.get("sort"),
-                limit=request.get("limit"),
-                search_fields=request.get("search_fields"),
+            items = (
+                []
+                if request.get("limit") == 0
+                else self._query_items(
+                    resource_type,
+                    filters=filters,
+                    search=search,
+                    sort=request.get("sort"),
+                    limit=request.get("limit"),
+                    search_fields=request.get("search_fields"),
+                )
             )
             trace = {
                 **trace_base,
