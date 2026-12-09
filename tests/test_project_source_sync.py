@@ -81,6 +81,29 @@ def test_full_source_capture_keeps_tests_and_excludes_unowned_dependencies(sourc
         'skills/worker/skill.yaml', 'skills/worker/tests/test_worker.py']
 
 
+def test_project_and_component_source_share_reserved_authoring_state_boundary(source):
+    from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+    from adaos.services.artifact_pipeline.project_source_sync import project_component_source
+    from adaos.services.root.service import create_zip_bytes
+    from adaos.sdk.builder.artifacts import _local_source_files
+
+    workspace, _, _ = source
+    component = workspace / 'skills/worker'
+    baseline = capture_project(workspace, 'demo')
+    for name in LOCAL_AUTHORING_STATE_FILES:
+        (component / name).write_text('retained host authoring evidence', encoding='utf-8')
+    for name in LOCAL_AUTHORING_STATE_DIRS:
+        directory = component / name
+        directory.mkdir()
+        (directory / 'host_record.json').write_bytes(b'retained host authoring evidence')
+    assert capture_project(workspace, 'demo').digest == baseline.digest
+    historical = SourceSnapshot.capture(component)
+    frozen = SourceSnapshot.from_archive(create_zip_bytes(component))
+    assert project_component_source(historical).digest == frozen.digest
+    assert {f['path'] for f in _local_source_files(component)} == set(dict(frozen.entries))
+    assert all((component / name).exists() for name in LOCAL_AUTHORING_STATE_FILES)
+
+
 def _context_artifact(workspace, publication='private'):
     group = workspace / 'skills/worker/artifacts/inputs'
     group.mkdir(parents=True)

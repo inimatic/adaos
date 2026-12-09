@@ -27,6 +27,7 @@ from adaos.domain.artifact_release import (
     sha256_digest,
 )
 from adaos.domain.capability_binding_state import BindingDelivery
+from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
 from adaos.services.artifact_pipeline.cbs_authoring import (
     CBS_PROVIDER_COMPILER_ID,
     CBSProviderAuthoringError,
@@ -74,11 +75,9 @@ _EXCLUDED_DIRS = {
     "artifacts",
     "build",
     "dist",
-    "llm_jobs",
     "node_modules",
-    "prep",
     "tests",
-    "tz",
+    *LOCAL_AUTHORING_STATE_DIRS,
     "ui_revisions",
 }
 _EXCLUDED_PREFIXES = {
@@ -86,14 +85,7 @@ _EXCLUDED_PREFIXES = {
 }
 _EXCLUDED_FILES = {
     ".DS_Store",
-    "builder.draft.json",
-    "builder_memory.md",
-    "builder_system_prompt.md",
-    "prep_prompt.md",
-    "prep_result.json",
-    "prep_result_prompt.md",
-    "prompt_state.json",
-    "skill_prompt.md",
+    *LOCAL_AUTHORING_STATE_FILES,
 }
 _WORKSPACE_HOST_METADATA_FILES = {
     ".gitignore",

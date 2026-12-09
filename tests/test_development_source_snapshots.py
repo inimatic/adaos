@@ -29,6 +29,35 @@ def test_source_archive_is_deterministic_and_keeps_development_tests(tmp_path):
     assert set(dict(snapshot.entries)) == {"skill.yaml", "tests/check.py"}
 
 
+def test_forge_snapshot_retains_authoring_state_only_on_host(tmp_path):
+    from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+    from adaos.services.root.service import RootServiceError
+
+    source = tmp_path / "source"
+    (source / "tests").mkdir(parents=True)
+    (source / "skill.yaml").write_bytes(b"name: fixture\nversion: 1.0.0\n")
+    (source / "tests/check.py").write_bytes(b"assert True\n")
+    for name in LOCAL_AUTHORING_STATE_FILES:
+        (source / name).write_bytes(b"local authoring evidence")
+    for name in LOCAL_AUTHORING_STATE_DIRS:
+        directory = source / name
+        directory.mkdir()
+        (directory / "host_record.json").write_bytes(b"local authoring evidence")
+    snapshot = SourceSnapshot.from_archive(create_zip_bytes(source))
+    assert set(dict(snapshot.entries)) == {"skill.yaml", "tests/check.py"}
+    for name in LOCAL_AUTHORING_STATE_FILES:
+        assert (source / name).read_bytes() == b"local authoring evidence"
+    for name in LOCAL_AUTHORING_STATE_DIRS:
+        assert (source / name / "host_record.json").read_bytes() == b"local authoring evidence"
+    (source / "prep_result.json").write_bytes(b"later authoring evidence")
+    assert SourceSnapshot.from_archive(create_zip_bytes(source)).digest == snapshot.digest
+    # The boundary removes non-source files; it does not relax admission
+    # of files that would be delivered.
+    (source / ".env").write_bytes(b"private fixture")
+    with pytest.raises(RootServiceError):
+        create_zip_bytes(source)
+
+
 @pytest.mark.parametrize("names", [
     ["../outside"], ["a\\b"], ["a", "a"], ["A.py", "a.py"],
     ["file", "file/child"], [".git/config"], ["NUL"], [".env"],
@@ -118,6 +147,46 @@ def test_checkpoint_binds_sent_source_and_preserves_later_edits(tmp_path, lost_r
     assert state["pushes"] == 1
     with pytest.raises(PublicationError, match="changed"):
         publication.verify_pushed_source_content(record, source)
+
+
+def test_completed_checkpoint_returns_original_archive_after_authoring_policy_change(tmp_path, monkeypatch):
+    from adaos.services.root import service as root_module
+
+    service, _, source, _ = _checkpoint_service(tmp_path)
+    (source / "prep_result.json").write_bytes(b"old host state")
+    state = {"writes": 0}
+
+    class Client:
+        def get_draft_info(self, **kwargs):
+            if "receipt" in state:
+                return state["receipt"]
+            raise FileNotFoundError("no previous checkpoint")
+
+        def push_skill_draft(self, **kwargs):
+            state["writes"] += 1
+            snapshot = SourceSnapshot.from_archive(base64.b64decode(kwargs["archive_b64"]))
+            state["receipt"] = {
+                "stored_path": "subnets/dev/nodes/node/skills/recipe_skill",
+                "commit": "a" * 40, "tree_sha": snapshot.tree(),
+                "sha256": kwargs["sha256"], "metadata": kwargs["metadata"],
+            }
+            return state["receipt"]
+
+    service._client = lambda _: Client()
+    metadata = {"change_id": "retained-authoring-policy"}
+    with monkeypatch.context() as legacy:
+        legacy.setattr(root_module, "_SKIP_FILES", {".DS_Store"})
+        first = service._push_artifact("skills", "recipe_skill", metadata=metadata)
+    (source / "prep_result.json").write_bytes(b"new host state")
+    repeated = service._push_artifact("skills", "recipe_skill", metadata=metadata)
+    assert state["writes"] == 1
+    assert (repeated.sha256, repeated.bytes_uploaded, repeated.source_tree) == (
+        first.sha256, first.bytes_uploaded, first.source_tree)
+    (source / "tests").mkdir()
+    (source / "tests/check.py").write_bytes(b"assert True\n")
+    with pytest.raises(root_module.RootServiceError, match="different content"):
+        service._push_artifact("skills", "recipe_skill", metadata=metadata)
+    assert state["writes"] == 1
 
 
 def test_checkpoint_rollback_never_reverts_a_late_manifest_edit(tmp_path):

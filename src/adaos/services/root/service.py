@@ -66,6 +66,7 @@ from adaos.services.artifact_pipeline import (
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot, SourceSnapshotError
+from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
 from adaos.services.artifact_pipeline.project_build import (
     DEV_PROJECT_RELEASE_BUILDER,
     project_release_build_evidence,
@@ -660,6 +661,7 @@ class ArtifactPublishResult:
 
 _SKIP_DIRS = {
     ".git",
+    *LOCAL_AUTHORING_STATE_DIRS,
     # Project-owned source artifacts are immutable Builder/LLM inputs, not
     # component source. They are bound separately by artifact-group digest
     # and may be private or non-redistributable.
@@ -673,7 +675,9 @@ _SKIP_DIRS = {
     "build",
     ".idea",
 }
-_SKIP_FILES = {".DS_Store"}
+# Worker snapshots and package builders already retain these host-owned
+# files locally rather than treating them as application source.
+_SKIP_FILES = {".DS_Store", *LOCAL_AUTHORING_STATE_FILES}
 
 
 def assert_safe_name(name: str) -> None:
@@ -4692,11 +4696,12 @@ class RootDeveloperService:
             rejected_status = _definitive_remote_rejection_status(intent)
             if rejected_status is not None:
                 write_intent("rejected", remote_status=rejected_status)
+        retained_archive: bytes | None = None
         if intent.get("status") != "rejected" and intent_archive_path is not None and intent_archive_path.is_file():
-            retained = intent_archive_path.read_bytes()
-            if hashlib.sha256(retained).hexdigest() != str(intent.get("archive_sha256") or ""):
+            retained_archive = intent_archive_path.read_bytes()
+            if hashlib.sha256(retained_archive).hexdigest() != str(intent.get("archive_sha256") or ""):
                 raise RootServiceError("Retained checkpoint archive differs from its journal")
-            freeze_archive(retained)
+            freeze_archive(retained_archive)
 
         def result_from_checkpoint(
             *,
@@ -4797,6 +4802,20 @@ class RootDeveloperService:
                         f"checkpoint id {change_id} was already used for different content"
                     ) from exc
                 archive_bytes = timed("archive_create", lambda: create_zip_bytes(source))
+                if retained_archive is not None and frozen_snapshot is not None:
+                    from adaos.services.artifact_pipeline.project_source_sync import project_component_source
+
+                    # The current authoring-state policy may differ from
+                    # the one used at commit time. Check the actual source
+                    # (including tests), but report the original archive and
+                    # tree rather than a new archive with an old revision.
+                    if (recorded.source_tree and frozen_snapshot.tree(recorded.source_tree) != recorded.source_tree
+                            or project_component_source(frozen_snapshot).digest
+                            != project_component_source(SourceSnapshot.from_archive(archive_bytes)).digest):
+                        raise RootServiceError(
+                            f"checkpoint id {change_id} was already used for different content"
+                        )
+                    archive_bytes = retained_archive
                 stored_path = str(recorded.source_ref.path_scope[0]).rstrip("/")
                 return result_from_checkpoint(
                     source_ref=recorded.source_ref,
