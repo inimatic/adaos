@@ -49,6 +49,36 @@ def test_plane_discovery_hides_planes_without_visible_contracts() -> None:
     assert "subnet_nodes" in {item["plane_id"] for item in with_subnet["planes"]}
 
 
+def test_root_contract_http_endpoint_uses_verified_grants(monkeypatch) -> None:
+    import asyncio
+    import sys
+    import types
+
+    sys.modules.setdefault("y_py", types.ModuleType("y_py"))
+    from adaos.apps.api import root_endpoints
+
+    auth = {
+        "actor": "mcp_access_token:limited",
+        "method": "mcp_access_token",
+        "capabilities": ["development.read.contracts"],
+    }
+    monkeypatch.setattr(root_endpoints, "_require_root_access_auth", lambda **_kwargs: auth)
+    monkeypatch.setattr(root_endpoints, "_effective_mcp_scope", lambda **_kwargs: {})
+    response = asyncio.run(
+        root_endpoints.root_mcp_contracts(
+            surface=None,
+            plane_id=None,
+            authorization="Bearer fixture",
+            owner_token=None,
+            subnet_id=None,
+            zone=None,
+        )
+    )
+    ids = {item["id"] for item in response["contracts"]}
+    assert "development.list_contracts" in ids
+    assert "subnet.nodes.list" not in ids
+
+
 def test_get_plane_does_not_disclose_a_plane_without_visible_contracts() -> None:
     with pytest.raises(KeyError):
         _handle_get_plane(
