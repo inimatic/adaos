@@ -397,6 +397,87 @@ def test_registry_projection_rebuild_reuses_unchanged_sources_without_manifest_p
     assert service.project_for_component("scenario:cached")[0]["id"] == "cached"
 
 
+def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    project_ids = [f"project-{index:02d}" for index in range(12)]
+    for project_id in project_ids:
+        _write_project(projects, _project(project_id, f"scenario:{project_id}"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+
+    changed_id = project_ids[6]
+    _write_project(projects, _project(changed_id, "scenario:changed"))
+    parsed: list[bytes] = []
+
+    def observe_parser(raw: bytes, schema: bytes) -> dict:
+        parsed.append(raw)
+        return compositions._parse_project(raw, schema)
+
+    result = service.rebuild_development_projects(
+        projects,
+        parser=observe_parser,
+        schema_bytes=compositions._schema_path().read_bytes(),
+    )
+
+    assert result["status"] == "completed"
+    assert result["scanned"] == len(project_ids)
+    assert result["reused"] == len(project_ids) - 1
+    assert result["changed"] == 1
+    assert len(parsed) == 1
+    assert service.project_for_component("scenario:changed")[0]["id"] == changed_id
+
+
+def test_registry_projection_revalidates_when_validator_version_changes(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    _write_project(projects, _project("validator-version", "scenario:validator-version"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+    next_validator = "apreg.test/next"
+    parsed: list[bytes] = []
+
+    def observe_parser(raw: bytes, schema: bytes) -> dict:
+        parsed.append(raw)
+        return compositions._parse_project(raw, schema)
+
+    revalidated = service.rebuild_development_projects(
+        projects,
+        parser=observe_parser,
+        schema_bytes=compositions._schema_path().read_bytes(),
+        validator_version=next_validator,
+    )
+
+    assert revalidated["status"] == "completed"
+    assert revalidated["changed"] == 1
+    assert revalidated["reused"] == 0
+    assert len(parsed) == 1
+    with closing(service._connect()) as con:
+        report = con.execute(
+            """SELECT vr.validator_version, vr.checked_digest
+               FROM validation_report vr
+               JOIN projection_source ps ON ps.source_id=vr.source_id
+               WHERE ps.source_ref=? AND vr.validator_version=?
+               ORDER BY vr.checked_at DESC, vr.report_id DESC LIMIT 1""",
+            ("project:validator-version", next_validator),
+        ).fetchone()
+    assert report is not None
+    assert report["validator_version"] == next_validator
+    assert report["checked_digest"]
+
+    def explode(*_args, **_kwargs):
+        raise AssertionError("the same validator and source digest should reuse its report")
+
+    reused = service.rebuild_development_projects(
+        projects,
+        parser=explode,
+        schema_bytes=compositions._schema_path().read_bytes(),
+        validator_version=next_validator,
+    )
+    assert reused["changed"] == 0
+    assert reused["reused"] == 1
+
+
 def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     _write_project(projects, _project("valid", "scenario:valid"))

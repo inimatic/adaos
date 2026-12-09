@@ -1061,10 +1061,19 @@ class ApplicationRegistryProjection:
                 SELECT ps.source_id, ps.content_digest, ps.schema_digest,
                        ps.validation_status, ps.payload_json AS source_payload_json,
                        ai.payload_digest AS application_payload_digest,
-                       ai.payload_json AS application_payload_json
+                       ai.payload_json AS application_payload_json,
+                       vr.validator_version AS validation_validator_version,
+                       vr.checked_digest AS validation_checked_digest,
+                       vr.status AS validation_report_status
                 FROM projection_source ps
                 LEFT JOIN application_index ai
                   ON ai.source_kind=? AND ai.source_id=ps.source_id
+                LEFT JOIN validation_report vr
+                  ON vr.report_id=(
+                      SELECT report_id FROM validation_report
+                      WHERE source_id=ps.source_id
+                      ORDER BY checked_at DESC, rowid DESC LIMIT 1
+                  )
                 WHERE ps.source_kind=?
                 """,
                 (application_source_kind, manifest_source_kind),
@@ -1084,6 +1093,9 @@ class ApplicationRegistryProjection:
                     else None
                 ),
                 "payload_digest": row["application_payload_digest"],
+                "validator_version": row["validation_validator_version"],
+                "validation_checked_digest": row["validation_checked_digest"],
+                "validation_report_status": row["validation_report_status"],
             }
         return cache
 
@@ -1233,6 +1245,10 @@ class ApplicationRegistryProjection:
                     and cached.get("source")
                     and cached.get("content_digest") == source_digest
                     and cached.get("schema_digest") == schema_digest
+                    and cached.get("validator_version") == validator_version
+                    and cached.get("validation_checked_digest") == source_digest
+                    and cached.get("validation_report_status")
+                    == cached.get("validation_status")
                 ):
                     source_payload = dict(cached.get("source") or {})
                     source_payload.update(
