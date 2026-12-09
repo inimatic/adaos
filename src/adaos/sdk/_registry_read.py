@@ -36,7 +36,7 @@ class RegistryReadInput(TypedDict, total=False):
 
 
 class RegistryReadErrorDetails(TypedDict, total=False):
-    """Typed, caller-safe diagnostics exposed by registry read failures."""
+    """Typed diagnostics exposed by registry read failures."""
 
     reason_code: Annotated[
         str,
