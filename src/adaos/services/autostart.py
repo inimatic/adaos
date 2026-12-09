@@ -664,6 +664,23 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, **_text_subprocess_kwargs())
 
 
+_WINDOWS_RECOVERY_TRIGGER_ID = "AdaOSSupervisorRecovery"
+_WINDOWS_RECOVERY_INTERVAL = "PT1M"
+
+
+def _windows_recovery_trigger_script() -> str:
+    # Restart-on-failure is not sufficient when Task Scheduler classifies the
+    # interrupted wrapper as manually stopped. One repeat trigger on the same
+    # task covers that case too; IgnoreNew prevents a second live Supervisor.
+    # The Supervisor, not the launcher, owns the persisted operator-stop hold.
+    return (
+        "$recovery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) "
+        "-RepetitionInterval (New-TimeSpan -Minutes 1); "
+        f"$recovery.Id = '{_WINDOWS_RECOVERY_TRIGGER_ID}'; "
+        "$recovery.Repetition.StopAtDurationEnd = $false; "
+    )
+
+
 def _register_windows_task(
     task_name: str, *, wrapper: Path, working_directory: Path, force: bool,
 ) -> dict[str, object]:
@@ -685,6 +702,7 @@ def _register_windows_task(
         "$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
         f"-Argument {action_arguments} -WorkingDirectory {directory_literal}; "
         "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; "
+        f"{_windows_recovery_trigger_script()}"
         "$principal = New-ScheduledTaskPrincipal -UserId $user "
         "-LogonType Interactive -RunLevel Limited; "
         "$settings = New-ScheduledTaskSettingsSet "
@@ -695,7 +713,7 @@ def _register_windows_task(
         "-ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 "
         "-RestartInterval (New-TimeSpan -Minutes 1); "
         f"Register-ScheduledTask -TaskName {task_name_literal} -TaskPath '\\' "
-        "-Action $action -Trigger $trigger -Principal $principal -Settings $settings "
+        "-Action $action -Trigger @($trigger,$recovery) -Principal $principal -Settings $settings "
         f"-Description 'AdaOS Supervisor for the current user'{replace} | Out-Null"
     )
     proc = _run(
@@ -723,6 +741,7 @@ def _register_windows_task(
         "execution_time_limit": "PT0S",
         "restart_count": 999,
         "restart_interval": "PT1M",
+        "recovery_trigger_interval": _WINDOWS_RECOVERY_INTERVAL,
         "logon_type": "interactive_current_user",
         "run_level": "limited",
         "priority": WINDOWS_TASK_PRIORITY,
@@ -731,8 +750,12 @@ def _register_windows_task(
     }
 
 
-def _ensure_windows_task_priority(task_name: str, *, wrapper: Path) -> dict[str, object]:
-    """Repair only our exact registered wrapper, without a stop/start."""
+def _ensure_windows_task_reliability(task_name: str, *, wrapper: Path) -> dict[str, object]:
+    """Repair only our exact enabled wrapper, without a stop/start.
+
+    Keep any other triggers and leave disabled tasks disabled. The dedicated
+    trigger ID makes repeated refreshes idempotent.
+    """
     def quote(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
 
@@ -744,20 +767,32 @@ def _ensure_windows_task_priority(task_name: str, *, wrapper: Path) -> dict[str,
         "if (-not $t) { 'not_registered'; exit }; "
         "if ($t.Actions.Count -ne 1 -or $t.Actions[0].Execute -ne 'powershell.exe' "
         f"-or $t.Actions[0].Arguments -cne {expected}) {{ 'not_owned'; exit }}; "
-        f"if ($t.Settings.Priority -eq {WINDOWS_TASK_PRIORITY}) {{ 'unchanged'; exit }}; "
-        f"$t.Settings.Priority = {WINDOWS_TASK_PRIORITY}; "
-        f"Set-ScheduledTask -TaskName {name} -TaskPath '\\' -Settings $t.Settings | Out-Null; "
+        "if (-not $t.Settings.Enabled) { 'disabled'; exit }; "
+        "$changes = @{}; "
+        f"if ($t.Settings.Priority -ne {WINDOWS_TASK_PRIORITY}) {{ "
+        f"$t.Settings.Priority = {WINDOWS_TASK_PRIORITY}; $changes.Settings = $t.Settings }}; "
+        "if ($t.Settings.MultipleInstances.ToString() -ne 'IgnoreNew') { "
+        "$t.Settings.MultipleInstances = 'IgnoreNew'; $changes.Settings = $t.Settings }; "
+        f"$owned = @($t.Triggers | Where-Object {{ $_.Id -eq '{_WINDOWS_RECOVERY_TRIGGER_ID}' }}); "
+        "if ($owned.Count -ne 1 -or $owned[0].CimClass.CimClassName -ne 'MSFT_TaskTimeTrigger' "
+        f"-or -not $owned[0].Enabled -or $owned[0].Repetition.Interval -ne '{_WINDOWS_RECOVERY_INTERVAL}' "
+        "-or $owned[0].Repetition.Duration -or $owned[0].Repetition.StopAtDurationEnd) { "
+        f"{_windows_recovery_trigger_script()}"
+        f"$changes.Trigger = @($t.Triggers | Where-Object {{ $_.Id -ne '{_WINDOWS_RECOVERY_TRIGGER_ID}' }}) + @($recovery) }}; "
+        "if ($changes.Count -eq 0) { 'unchanged'; exit }; "
+        f"Set-ScheduledTask -TaskName {name} -TaskPath '\\' @changes | Out-Null; "
         "'updated'"
     )
     proc = _run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
     state = str(proc.stdout or "").strip()
     return {
-        "ok": proc.returncode == 0 and state in {"updated", "unchanged", "not_registered"},
+        "ok": proc.returncode == 0 and state in {"updated", "unchanged", "not_registered", "disabled"},
         "changed": proc.returncode == 0 and state == "updated",
         "state": state if proc.returncode == 0 and state in {
-            "updated", "unchanged", "not_registered", "not_owned",
+            "updated", "unchanged", "not_registered", "not_owned", "disabled",
         } else "error",
         "expected_priority": WINDOWS_TASK_PRIORITY,
+        "expected_recovery_trigger_interval": _WINDOWS_RECOVERY_INTERVAL,
     }
 
 
@@ -2237,11 +2272,11 @@ def refresh_wrapper(ctx: AgentContext, spec: AutostartSpec) -> dict[str, object]
             and spec.env.get(SOURCE_MODE_ENV) != CHECKOUT_SOURCE_MODE):
         raise RuntimeError("managed-slot refresh cannot replace explicit checkout autostart")
     cli_shim_before = _linux_cli_shim_status(base_dir=base_dir) if _is_linux() and _linux_is_root() else None
-    task_priority = None
+    task_reliability = None
     if _is_windows():
         _write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
         if info.get("enabled"):
-            task_priority = _ensure_windows_task_priority(_windows_task_name(), wrapper=wrapper)
+            task_reliability = _ensure_windows_task_reliability(_windows_task_name(), wrapper=wrapper)
     elif _is_linux() or _is_macos():
         _write_wrapper_sh(wrapper, argv=spec.argv, env=spec.env)
     else:
@@ -2265,9 +2300,9 @@ def refresh_wrapper(ctx: AgentContext, spec: AutostartSpec) -> dict[str, object]
             "after": cli_shim_after,
             "changed": cli_shim_before != cli_shim_after,
         }
-    if task_priority is not None:
-        result["task_priority"] = task_priority
-        result["changed"] = bool(result["changed"] or task_priority["changed"])
+    if task_reliability is not None:
+        result["task_reliability"] = task_reliability
+        result["changed"] = bool(result["changed"] or task_reliability["changed"])
     return result
 
 
