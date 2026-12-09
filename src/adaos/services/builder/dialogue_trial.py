@@ -60,7 +60,7 @@ def observe(plans, app, project_ref, change_ref, run):
                         key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)
     for item in candidates:
         path = coordinator._path(item["operation_id"])
-        facts = stat_bound_projection(path, coordinator.root_path / "dialogue-trial-cache" / path.name,
+        facts = stat_bound_projection(path, coordinator.root_path / "dialogue-trial-cache-v2" / path.name,
                                       lambda: _operation_facts(coordinator.get(item["operation_id"])))
         if (not facts or facts["actor_ref"] != actor or facts["component_ref"] != project_ref
                 or facts["change_ref"] != change_ref
