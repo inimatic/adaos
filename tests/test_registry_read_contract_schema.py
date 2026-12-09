@@ -6,6 +6,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
+    REGISTRY_CHANGE_KINDS,
     REGISTRY_READ_MODES,
 )
 from adaos.services.root_mcp.applications_plane import contracts as application_contracts
@@ -92,6 +93,7 @@ def test_root_mcp_registry_change_batches_share_bounded_envelope():
         fields = batch["properties"]["changes"]["items"]["properties"]
         assert fields["event_ref"]["maxLength"] == MAX_REGISTRY_EVENT_REF_LENGTH
         assert fields["resource_ref"]["maxLength"] == MAX_REGISTRY_RESOURCE_REF_LENGTH
+        assert fields["kind"]["enum"] == list(REGISTRY_CHANGE_KINDS)
 
     app_show_ref = applications["applications.show"].output_schema["properties"]["result"][
         "properties"]["registry"]["properties"]["resource_ref"]

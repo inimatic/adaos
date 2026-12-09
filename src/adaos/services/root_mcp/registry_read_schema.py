@@ -10,6 +10,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
+    REGISTRY_CHANGE_KINDS,
     REGISTRY_READ_MODES,
 )
 
@@ -111,7 +112,7 @@ def registry_change_schema(*, revision_schema: Mapping[str, object]) -> dict[str
                 "minLength": 1,
                 "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH,
             },
-            "kind": {"type": "string", "enum": ["upsert", "remove"]},
+            "kind": {"type": "string", "enum": list(REGISTRY_CHANGE_KINDS)},
             "revision": dict(revision_schema),
         },
         required=["event_ref", "resource_ref", "kind", "revision"],

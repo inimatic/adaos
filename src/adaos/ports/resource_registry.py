@@ -23,7 +23,9 @@ from adaos.domain.personalization_access import ActorContext, ScopeRef
 
 ResourceRevision = str | int
 RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
+RegistryChangeKind = Literal["upsert", "remove"]
 REGISTRY_READ_MODES = ("current", "at_least", "exact", "last_known")
+REGISTRY_CHANGE_KINDS = ("upsert", "remove")
 MAX_REGISTRY_CUT_REF_LENGTH = 200
 MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
 MAX_REGISTRY_CURSOR_LENGTH = 4096
@@ -231,7 +233,7 @@ class RegistryChange:
 
     event_ref: str
     resource_ref: str
-    kind: Literal["upsert", "remove"]
+    kind: RegistryChangeKind
     revision: ResourceRevision | None = None
 
     def __post_init__(self) -> None:
@@ -247,7 +249,7 @@ class RegistryChange:
             or len(self.resource_ref) > MAX_REGISTRY_RESOURCE_REF_LENGTH
         ):
             raise ValueError("registry change requires a bounded resource reference")
-        if self.kind not in ("upsert", "remove"):
+        if self.kind not in REGISTRY_CHANGE_KINDS:
             raise ValueError("unsupported registry change kind")
         if self.kind == "upsert" and self.revision is None:
             raise ValueError("registry upsert requires a resource revision")
