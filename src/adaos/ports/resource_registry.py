@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import re
 from typing import Any, Generic, Literal, Mapping, Protocol, TypeVar
 
 from adaos.domain.personalization_access import ActorContext, ScopeRef
@@ -33,6 +34,7 @@ MAX_REGISTRY_EVENT_REF_LENGTH = 200
 MAX_REGISTRY_RESOURCE_REF_LENGTH = 320
 MAX_REGISTRY_REVISION_LENGTH = 200
 MAX_REGISTRY_VISIBILITY_REF_LENGTH = 200
+MAX_REGISTRY_REASON_CODE_LENGTH = 100
 MAX_REGISTRY_PAGE_ITEMS = 100
 DEFAULT_REGISTRY_PAGE_ITEMS = 100
 MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
@@ -42,6 +44,7 @@ RegistryReadStatus = Literal[
     "not_found", "denied", "unsupported", "resync_required",
 ]
 T_co = TypeVar("T_co", covariant=True)
+_REGISTRY_REASON_CODE = re.compile(r"[a-z][a-z0-9_]*")
 
 
 def _valid_resource_revision(value: Any) -> bool:
@@ -51,6 +54,14 @@ def _valid_resource_revision(value: Any) -> bool:
         isinstance(value, str)
         and bool(value.strip())
         and len(value) <= MAX_REGISTRY_REVISION_LENGTH
+    )
+
+
+def _valid_reason_code(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= MAX_REGISTRY_REASON_CODE_LENGTH
+        and _REGISTRY_REASON_CODE.fullmatch(value) is not None
     )
 
 
@@ -210,10 +221,8 @@ class RegistryPage(Generic[T_co]):
             or len(self.next_cursor) > MAX_REGISTRY_CURSOR_LENGTH
         ):
             raise ValueError("invalid registry continuation")
-        if self.reason_code is not None and (
-            not isinstance(self.reason_code, str) or not self.reason_code.strip()
-        ):
-            raise ValueError("invalid registry read reason")
+        if self.reason_code is not None and not _valid_reason_code(self.reason_code):
+            raise ValueError("registry read reason must be a bounded lowercase code")
         if self.status not in ("ready", "stale", "partial") and (
             self.records or self.next_cursor is not None
         ):
@@ -293,10 +302,8 @@ class RegistryChangeBatch:
             raise ValueError("registry change batch exceeds the maximum item count")
         if type(self.has_more) is not bool:
             raise ValueError("invalid registry change continuation flag")
-        if self.reason_code is not None and (
-            not isinstance(self.reason_code, str) or not self.reason_code.strip()
-        ):
-            raise ValueError("invalid registry change reason")
+        if self.reason_code is not None and not _valid_reason_code(self.reason_code):
+            raise ValueError("registry change reason must be a bounded lowercase code")
         if self.status == "ready":
             if self.next_cut is None:
                 raise ValueError("ready change batch requires a checkpoint")

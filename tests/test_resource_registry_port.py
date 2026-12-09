@@ -7,6 +7,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_REASON_CODE_LENGTH,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
     MAX_REGISTRY_REVISION_LENGTH,
     MAX_REGISTRY_VISIBILITY_REF_LENGTH,
@@ -220,8 +221,17 @@ def test_registry_read_containers_reject_malformed_mutable_shapes():
         RegistryPage("ready", cut, records=(object(),))
     with pytest.raises(ValueError, match="invalid registry continuation"):
         RegistryPage("ready", cut, next_cursor=" ")
-    with pytest.raises(ValueError, match="invalid registry read reason"):
-        RegistryPage("unavailable", reason_code=" ")
+    assert RegistryPage("unavailable", reason_code="registry_read_failed").reason_code == "registry_read_failed"
+    for reason in (
+        " ",
+        "Private path C:\\secret",
+        "Uppercase",
+        "bad-code",
+        "1starts_with_number",
+        "r" * (MAX_REGISTRY_REASON_CODE_LENGTH + 1),
+    ):
+        with pytest.raises(ValueError, match="bounded lowercase code"):
+            RegistryPage("unavailable", reason_code=reason)
 
     with pytest.raises(ValueError, match="owner cut"):
         RegistryChangeBatch("ready", after="not-a-cut", next_cut=cut)
@@ -231,5 +241,6 @@ def test_registry_read_containers_reject_malformed_mutable_shapes():
         RegistryChangeBatch("ready", cut, next_cut=cut, changes=(object(),))
     with pytest.raises(ValueError, match="continuation flag"):
         RegistryChangeBatch("ready", cut, next_cut=cut, has_more=1)
-    with pytest.raises(ValueError, match="change reason"):
-        RegistryChangeBatch("denied", cut, reason_code=" ")
+    assert RegistryChangeBatch("denied", cut, reason_code="registry_access_denied").reason_code == "registry_access_denied"
+    with pytest.raises(ValueError, match="bounded lowercase code"):
+        RegistryChangeBatch("denied", cut, reason_code="private node alpha")
