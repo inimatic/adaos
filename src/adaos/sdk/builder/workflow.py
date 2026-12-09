@@ -186,6 +186,10 @@ def _decision_receipt(result: Mapping[str, Any]) -> dict[str, str]:
         status = session.get("status")
         if status in {"awaiting_input", "waiting_for_user"}:
             return {"status": "input_required", "reason_code": "builder_input_required"}
+        if (task and result.get("ok") is True and result.get("status") == "automation_recovery_queued"
+                and status == "commit_ready" and session.get("finalizing_task_id") == task
+                and result.get("model_started") is False):
+            return {"status": "dispatched", "attempt_id": task}
         if task and result.get("ok", True) and status in {"queued", "assigned", "running", "processing", "completed"}:
             return {"status": "dispatched", "attempt_id": task}
     if command == "accept_prototype":

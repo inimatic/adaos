@@ -756,6 +756,22 @@ def test_workflow_receipt_identifies_a_wait_even_when_the_worker_task_is_still_k
     assert _decision_receipt(result)["status"] == expected
 
 
+@pytest.mark.parametrize("exact", [True, False])
+def test_workflow_receipt_identifies_queued_model_free_finalization(exact):
+    from adaos.sdk.builder.workflow import _decision_receipt
+    result = {
+        "ok": True, "status": "automation_recovery_queued", "model_started": False,
+        "invocation": {"command": {"command_id": "retry_automation"}, "invocation_id": "invocation.one",
+                       "response_ref": {"id": "response.one"}},
+        "session": {"status": "commit_ready", "current_task_id": "task.validated",
+                    "finalizing_task_id": "task.validated" if exact else "task.other"},
+    }
+    receipt = _decision_receipt(result)
+    assert receipt["status"] == ("dispatched" if exact else "outcome_unknown")
+    if exact:
+        assert receipt["attempt_id"] == "task.validated"
+
+
 def test_catalogue_search_reaches_older_projects_and_asks_about_duplicate_titles():
     def app(n, name):
         return SimpleNamespace(legacy_project_id=n, application_id="app-" + n, display={"title": name})

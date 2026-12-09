@@ -5306,6 +5306,45 @@ def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_pa
     assert len(calls) == 1 and calls[0]["text"] == _UNCHANGED_RETRY_INSTRUCTION
 
 
+@pytest.mark.parametrize("amended", [False, True])
+def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_reviewed_scope(tmp_path, monkeypatch, amended):
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    issue = {"issue_id": "I-1", "title": "Keep records", "lane": "automation",
+             "acceptance_criteria": ["Preserve the original records."], "source_message_ids": ["message.1"],
+             "structural_status": "active", "status": "open"}
+    prior_change = {"change_id": "CH-1", "issues": [issue]}
+    current_change = {"change_set_id": "CH-1", "issues": [
+        {**issue, "status": "resolved"},
+        *([{"issue_id": "I-2", "title": "Extra check", "lane": "automation",
+             "acceptance_criteria": ["New authored requirement."]}] if amended else []),
+    ]}
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    session = {
+        "status": "failed", "current_task_id": task_id,
+        "last_failure": {"stage": "activation"}, "last_execution_brief": "Approved",
+        "last_result": result,
+        "task": {"status": "completed", "task_id": task_id, "result": result,
+                 "realize_request": {"artifacts": {"change_set": prior_change}}},
+        "completion_readiness": {"stage": "activation", "task_id": task_id, "ok": False},
+    }
+    monkeypatch.setattr(type(service), "get_session", lambda *_: session)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _self, value: value)
+    monkeypatch.setattr(type(service), "_workflow", lambda _self:
+                        SimpleNamespace(describe=lambda *_: {"active_phase": "automation", "change": current_change}))
+    monkeypatch.setattr(type(service), "_save_session", lambda *_: None)
+    calls = []
+    monkeypatch.setattr(type(service), "recover_validated_result", lambda _self, **kw:
+                        calls.append(("recover", kw)) or {"status": "automation_recovery_queued"})
+    monkeypatch.setattr(type(service), "submit_turn", lambda _self, **kw:
+                        calls.append(("model", kw)) or {"status": "automation_queued"})
+    outcome = service.retry_failed(object_type="scenario", object_id="recipes")
+    assert calls[0][0] == ("model" if amended else "recover")
+    assert outcome["status"] == ("automation_queued" if amended else "automation_recovery_queued")
+    if not amended:
+        assert outcome["model_started"] is False
+
+
 @pytest.mark.parametrize("retained_scope", [False, True])
 @pytest.mark.parametrize("repair", [False, True])
 def test_preserved_candidate_validation_submits_successor_with_no_model_policy(

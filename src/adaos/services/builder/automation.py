@@ -191,6 +191,52 @@ def _retained_retry_brief(session: Mapping[str, Any], checkpoint: Mapping[str, A
     return brief or None
 
 
+def _reviewed_change_scope(change: Mapping[str, Any] | None):
+    """Identity and authored checks, excluding mutable execution status."""
+    if not isinstance(change, Mapping):
+        return None
+    change_id = change.get("change_id") or change.get("change_set_id")
+    issues = change.get("issues")
+    if not change_id or not isinstance(issues, list) or not issues:
+        return None
+    rows = {}
+    for issue in issues:
+        if not isinstance(issue, Mapping) or not issue.get("issue_id") or issue["issue_id"] in rows:
+            return None
+        checks = issue.get("acceptance_criteria")
+        if not isinstance(checks, list):
+            return None
+        rows[issue["issue_id"]] = {
+            key: copy.deepcopy(issue.get(key))
+            for key in ("title", "lane", "acceptance_criteria", "source_message_ids", "structural_status")
+        }
+        rows[issue["issue_id"]]["scope_status"] = (
+            issue["status"] if issue.get("status") in {"deferred", "superseded", "rejected"} else "active"
+        )
+    return (
+        change_id, rows, copy.deepcopy(change.get("request_addenda") or []),
+        copy.deepcopy(change.get("acceptance_constraints") or []),
+    )
+
+
+def _retained_activation_pending(session: Mapping[str, Any]) -> bool:
+    task = session.get("task") or {}
+    readiness = session.get("completion_readiness") or {}
+    result = session.get("last_result")
+    task_id = session.get("current_task_id")
+    task_result = task.get("result") if isinstance(task, Mapping) else None
+    return bool(
+        session.get("status") == "failed" and task_id
+        and isinstance(task, Mapping) and isinstance(readiness, Mapping)
+        and task.get("status") == "completed" and task.get("task_id") == task_id
+        and readiness.get("stage") == "activation" and readiness.get("task_id") == task_id
+        and not readiness.get("ok")
+        and isinstance(result, Mapping) and result.get("task_id") == task_id
+        and result.get("commit_hash")
+        and isinstance(task_result, Mapping) and task_result.get("commit_hash") == result["commit_hash"]
+    )
+
+
 def _interrupted_model_candidate_failure(failure: Mapping[str, Any]) -> bool:
     """Admit only the durable worker's exact interrupted-candidate boundary."""
 
@@ -7220,6 +7266,22 @@ class BuilderAutomationService:
                 recovered = self.reconcile_checkpoint(object_type=kind, object_id=project_id)
                 recovered.update(retried_unchanged_request=True, model_started=False)
                 return recovered
+            if _retained_activation_pending(observed):
+                # DEV activation happens after the immutable model result has
+                # passed the worker gate. A retry of that unchanged reviewed
+                # Change must resume finalization, not buy a second model
+                # implementation. An amended plan still needs a new turn.
+                retained = (
+                    ((observed["task"].get("realize_request") or {}).get("artifacts") or {}).get("change_set")
+                )
+                current = self._workflow().describe(kind, project_id)
+                retained_scope = _reviewed_change_scope(retained)
+                if retained_scope is not None and retained_scope == _reviewed_change_scope(
+                    current.get("change") or current.get("change_set")
+                ):
+                    recovered = self.recover_validated_result(object_type=kind, object_id=project_id)
+                    recovered.update(retried_unchanged_request=True, model_started=False)
+                    return recovered
             classification = (
                 dict(observed_details.get("classification") or {})
                 if isinstance(observed_details.get("classification"), Mapping)
