@@ -83,6 +83,98 @@ def test_service_membership_is_checked_once_per_distinct_release_not_placement(s
         services.selected_application_service_supervisor('owned-service', default)
 
 
+@pytest.fixture
+def prepared_services(tmp_path):
+    from adaos.domain.artifact_release import ResolvedDependency
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from test_application_registry_navigation import application, digest, release, selection
+
+    store = application_store.ApplicationStore(tmp_path)
+    app = application('owned_app', 'main')
+    selected_release = release(app, 'main', supporting=('skill:owned_service',))
+    store.save_application(app, expected_revision=0)
+    store.put_release(selected_release)
+    for index in range(3):
+        store.save_runtime_selection(selection(selected_release, room=f'host-{index}', trial=False), expected_revision=0)
+    shared = ResolvedDependency(kind='skill', artifact_id='owned_service', version='1.0.0',
+                                package_digest=digest('owned_service'), version_spec='^1.0.0')
+    for index in range(12):
+        unrelated = application(f'unrelated_{index}', f'screen_{index}')
+        value = release(unrelated, f'screen_{index}', dependencies=(shared,) if index == 0 else ())
+        store.save_application(unrelated, expected_revision=0)
+        store.put_release(value)
+        store.save_runtime_selection(selection(value, room=f'other-{index}', trial=False), expected_revision=0)
+    nav = ApplicationRegistryProjection(tmp_path).navigation
+    nav.rebuild(store)
+    default = SimpleNamespace(_ctx=SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path)))
+    return SimpleNamespace(store=store, nav=nav, app=app, release=selected_release, default=default)
+
+
+def test_prepared_service_resolution_checks_only_the_exact_selected_owner(prepared_services, monkeypatch):
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+    world = prepared_services
+    membership = application_store.ApplicationStore.release_has_component
+    calls = []
+
+    def counted(store, app_id, digest, **kwargs):
+        calls.append((app_id, digest))
+        return membership(store, app_id, digest, **kwargs)
+
+    monkeypatch.setattr(application_store.ApplicationStore, 'release_has_component', counted)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(ApplicationNavigationProjection, 'component_candidates', lambda *_, **__: None)
+        assert services.selected_application_service_supervisor('owned_service', world.default) is world.default
+        assert len(calls) == 13  # one exact owner and twelve other selected releases
+        old_authority = dict(world.default._application_services['owned_service'])
+    calls.clear()
+    monkeypatch.setattr(application_store.ApplicationStore, 'list_runtime_selections',
+                        lambda *_: pytest.fail('prepared service route enumerated runtime channels'))
+    assert services.selected_application_service_supervisor('owned_service', world.default) is world.default
+    assert world.default._application_services['owned_service'] == old_authority
+    assert calls == [(world.app.application_id, world.release.release_digest)]
+    calls.clear()
+    assert services.selected_application_service_supervisor('missing_service', world.default) is world.default
+    assert calls == []
+
+
+def test_prepared_service_does_not_fall_back_when_its_owner_projection_is_pending(prepared_services, monkeypatch):
+    world = prepared_services
+    selections = world.store.list_application_runtime_selections(world.app.application_id)
+    descriptor = world.nav.release_interface(world.app.application_id, world.release.release_digest)
+    world.nav.begin_selection(world.app.application_id, descriptor, selections=selections)
+    monkeypatch.setattr(application_store.ApplicationStore, 'list_runtime_selections',
+                        lambda *_: pytest.fail('pending service route enumerated runtime channels'))
+    with pytest.raises(runtime_channel.RuntimeChannelConflict, match='projection unavailable'):
+        services.selected_application_service_supervisor('owned_service', world.default)
+
+
+def test_prepared_service_detects_a_second_owner_during_lease_admission(prepared_services, monkeypatch):
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    from test_application_registry_navigation import application, release, selection
+
+    world = prepared_services
+    other = application('second_owner', 'secondary')
+    value = release(other, 'secondary', supporting=('skill:owned_service',))
+    world.store.save_application(other, expected_revision=0)
+    world.store.put_release(value)
+    original = ApplicationNavigationProjection.component_candidates
+    cuts = []
+
+    def observed(nav, *args, **kwargs):
+        cuts.append(True)
+        if len(cuts) == 2:
+            world.store.save_runtime_selection(selection(value, room='other-desktop', trial=False), expected_revision=0)
+        return original(nav, *args, **kwargs)
+
+    monkeypatch.setattr(ApplicationNavigationProjection, 'component_candidates', observed)
+    with pytest.raises(runtime_channel.RuntimeChannelConflict, match='authority changed'):
+        services.selected_application_service_supervisor('owned_service', world.default)
+    assert len(cuts) == 2
+    with pytest.raises(runtime_channel.RuntimeChannelConflict, match='conflicting'):
+        services.selected_application_service_supervisor('owned_service', world.default)
+
+
 def test_distinct_legacy_runtime_roots_are_not_hidden_by_membership_deduplication(selected):
     default, selection, store, channel, *_ = selected
     other = SimpleNamespace(application_id=selection.application_id,

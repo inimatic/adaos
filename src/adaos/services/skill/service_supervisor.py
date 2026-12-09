@@ -2898,6 +2898,8 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
     fail admission rather than reopening a stale database.
     """
     from adaos.services.applications.store import ApplicationStore
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import NativeTrialRuntime
     from adaos.services.agent_context import use_ctx
@@ -2905,8 +2907,23 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
     ctx = default._ctx
     state_dir = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
     store = ApplicationStore(state_dir)
+    navigation = ApplicationRegistryProjection(state_dir).navigation
+
+    def current_candidates():
+        try:
+            return navigation.component_candidates(f"skill:{name}", installed_compatibility=False)
+        except NavigationProjectionUnavailable as exc:
+            # A dirty/unresolved current registry is not an unowned service.
+            # Do not accidentally route a selected Trial into Workspace.
+            raise RuntimeChannelConflict("Application service authority projection unavailable") from exc
+
+    indexed = current_candidates()
+    selections = indexed.selections if indexed is not None else store.list_runtime_selections()
+    grouped = {}
+    for item in selections:
+        grouped.setdefault(item.application_id, []).append(item)
     matches = {}
-    selections = store.list_runtime_selections()
+    verified_legacy = {}
     checked_releases = set()
     checked_applications = set()
     for selection in selections:
@@ -2915,6 +2932,8 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
             continue
         checked_releases.add(release_key)
         if not store.release_has_component(selection.application_id, selection.release_digest, kind="skill", artifact_id=name):
+            if indexed is not None:
+                raise RuntimeChannelConflict("Application service release membership changed")
             continue
         if selection.application_id in checked_applications:
             continue
@@ -2925,8 +2944,22 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
         # A fresh empty channel is a removal fence, never legacy fallback.
         if current == ():
             raise RuntimeChannelConflict("Service Application runtime was removed")
-        selected = current if current is not None else tuple(
-            item for item in selections if item.application_id == selection.application_id)
+        expected = tuple(sorted(grouped[selection.application_id], key=lambda item: item.webspace_id)) if indexed is not None else tuple(
+            grouped[selection.application_id])
+        if current is None and indexed is not None:
+            # Address migration-era records by the observed owner/placement.
+            # The projected values alone cannot initialize an execution lease.
+            try:
+                selected = tuple(store.get_runtime_selection(item.webspace_id, item.application_id) for item in expected)
+            except FileNotFoundError as exc:
+                raise RuntimeChannelConflict("Application service runtime changed during discovery") from exc
+        else:
+            selected = current if current is not None else expected
+        if indexed is not None and tuple(sorted(selected, key=lambda item: item.webspace_id)) != expected:
+            raise RuntimeChannelConflict("Application service runtime changed during discovery")
+        if current is not None and any(item.release_digest != selection.release_digest for item in selected):
+            raise RuntimeChannelConflict("Application service release changed during discovery")
+        verified_legacy[selection.application_id] = selected
         for item in selected:
             identity = (item.application_id, item.runtime_root_ref, item.release_digest)
             matches[identity] = item
@@ -2936,8 +2969,12 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
         raise RuntimeChannelConflict("Service has conflicting Application runtime authorities")
     identity, selection = next(iter(matches.items()))
     channel = ApplicationRuntimeChannel(state_dir, selection.application_id)
-    legacy = tuple(item for item in selections if item.application_id == selection.application_id)
+    legacy = verified_legacy[selection.application_id]
     with channel.execution(selection.runtime_root_ref, selection.release_digest, legacy=legacy):
+        if indexed is not None:
+            observed = current_candidates()
+            if observed is None or observed.selections != indexed.selections:
+                raise RuntimeChannelConflict("Application service authority changed during discovery")
         projection = {"ADAOS_APPLICATION_ID": selection.application_id,
                       "ADAOS_APPLICATION_RELEASE_DIGEST": selection.release_digest,
                       "ADAOS_APPLICATION_RELEASE_VERSION": store.get_release(selection.application_id, selection.release_digest).project_release.version,
