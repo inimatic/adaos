@@ -355,6 +355,30 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert initial["active_slot"] is None
             binding = sidecar_binding(initial)
             sidecar, epoch = binding
+
+            def read_ingress():
+                # A cold/restarted Core can answer discovery before its
+                # cached sidecar observation is ready. Never mistake this
+                # for authorization to open sockets on the Core port.
+                with requests.Session() as probe:
+                    probe.trust_env = False
+                    response = probe.get(f"http://127.0.0.1:{core}/api/ping?realtime_ingress=1", timeout=1.0)
+                if not response.ok:
+                    return None
+                contract = response.json().get("realtime_ingress")
+                if not contract:
+                    return None
+                assert contract["sidecar_epoch"] in (None, epoch)
+                for kind, port in (("ws", ws), ("yws", yws)):
+                    route = contract["routes"][kind]
+                    assert route["owner"] == "sidecar_proxy", route
+                    assert (route["state"], route["port"]) in (("waiting", None), ("ready", port)), route
+                return contract
+
+            def ingress_ready(contract):
+                return bool(contract and all(route["state"] == "ready" for route in contract["routes"].values()))
+
+            receipt["steps"][-1]["ingress"] = wait_until(read_ingress, ingress_ready, label="verified initial ingress")
             # Different control ports cannot create a second owner of this
             # base, even when both invocations select the same checkout.
             duplicate_env = dict(env, ADAOS_SUPERVISOR_PORT=str(free_ports(1)[0]))
@@ -372,13 +396,25 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             previous_core = core_listener_pid()
             for _ in range(2):
                 started = time.monotonic()
-                cli("restart")
+                observations = {"waiting": 0, "ready": 0, "unavailable": 0}
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    restart = pool.submit(cli, "restart")
+                    while not restart.done():
+                        try:
+                            contract = read_ingress()
+                        except (requests.RequestException, ValueError):
+                            contract = None
+                        observations["ready" if ingress_ready(contract) else "waiting" if contract else "unavailable"] += 1
+                        time.sleep(0.5)
+                    restart.result()
                 current = wait_until(status, lambda value: ready(value) and
                                      value["runtime_instance_id"] != previous["runtime_instance_id"],
                                      label="new Core identity")
                 assert sidecar_binding(current) == binding
                 assert core_listener_pid() not in (None, previous_core)
-                receipt["steps"].append({**evidence(current), "restart_seconds": time.monotonic() - started})
+                ingress_after = wait_until(read_ingress, ingress_ready, label="verified post-restart ingress")
+                receipt["steps"].append({**evidence(current), "restart_seconds": time.monotonic() - started,
+                                         "ingress_observations": observations, "ingress": ingress_after})
                 previous = current
                 previous_core = core_listener_pid()
 

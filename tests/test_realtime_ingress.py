@@ -82,9 +82,24 @@ def test_stale_or_foreign_observation_cannot_select_new_listener(changed: dict) 
     value = ingress.build_local_realtime_ingress(**args)
     assert value and value["sidecar_epoch"] is None
     assert all(
-        route["owner"] == "runtime" and route["port"] is None
+        route["owner"] == "sidecar_proxy" and route["state"] == "waiting" and route["port"] is None
         for route in value["routes"].values()
     )
+    schema_path = Path(__file__).parents[1] / "src/adaos/abi/realtime.ingress.v1.schema.json"
+    Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(value)
+
+
+def test_only_explicit_disablement_selects_runtime_ingress() -> None:
+    args = _inputs()
+    args["enabled"] = False
+    value = ingress.build_local_realtime_ingress(**args)
+    assert value and value["sidecar_epoch"] is None
+    assert all(
+        route == {"owner": "runtime", "state": "fallback", "reason": "sidecar_disabled", "port": None}
+        for route in value["routes"].values()
+    )
+    schema_path = Path(__file__).parents[1] / "src/adaos/abi/realtime.ingress.v1.schema.json"
+    Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(value)
 
 
 @pytest.mark.parametrize(
@@ -96,7 +111,7 @@ def test_route_validation_is_independent_and_rejects_unverified_listener(
     args = _inputs()
     args["record"]["route_tunnel_contract"]["ws"]["listener"].update(changed)
     value = ingress.build_local_realtime_ingress(**args)
-    assert value and value["routes"]["ws"]["owner"] == "runtime"
+    assert value and value["routes"]["ws"]["state"] == "waiting"
     assert value["routes"]["yws"]["owner"] == "sidecar_proxy"
 
 
@@ -115,7 +130,7 @@ def test_upstream_must_match_current_runtime_port() -> None:
     args["runtime_port"] = 8778
     args["record"]["route_tunnel_contract"]["yws"]["upstream"]["port"] = 8778
     value = ingress.build_local_realtime_ingress(**args)
-    assert value and value["routes"]["ws"]["owner"] == "runtime"
+    assert value and value["routes"]["ws"]["state"] == "waiting"
     assert value["routes"]["yws"]["port"] == 7424
 
 
@@ -138,7 +153,7 @@ def test_supervised_binding_does_not_require_an_active_nats_client() -> None:
     assert value["routes"]["ws"]["owner"] == "sidecar_proxy"
     args["record"]["runtime_binding"]["runtime_instance_id"] = "rt-other"
     value = ingress.build_local_realtime_ingress(**args)
-    assert value and value["routes"]["ws"]["owner"] == "runtime"
+    assert value and value["routes"]["ws"]["state"] == "waiting"
 
 
 def test_supervisor_binding_requires_fresh_observation_and_actual_writer_role(
@@ -230,7 +245,7 @@ def test_cold_ingress_cache_schedules_refresh_without_synchronous_disk_read(monk
             runtime=_inputs()["runtime"], runtime_port=8777,
         )
         assert scheduled == [True]
-        assert value and value["routes"]["ws"]["state"] == "fallback"
+        assert value and value["routes"]["ws"]["state"] == "waiting"
         assert value["sidecar_epoch"] is None
     finally:
         sidecar._reset_realtime_sidecar_diag_cache()
