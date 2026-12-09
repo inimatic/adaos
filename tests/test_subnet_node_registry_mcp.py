@@ -265,6 +265,71 @@ def test_sdk_node_registry_reads_cross_authenticated_local_root_ingress(
     assert not unverified.result
 
 
+def test_sdk_node_read_crosses_local_http_and_root_dispatcher(
+    registry, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from adaos.apps.api import server as api_server
+    from adaos.services import runtime_executor
+
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="alpha")),
+    )
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch_interactively(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch_interactively)
+    context = SimpleNamespace(
+        skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="node_reader"))
+    )
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda *_args: None)
+
+    client = TestClient(api_server.app)
+    requests = []
+
+    def local_http_bridge(
+        tool_id, *, arguments, capability_profile, actor, **_kwargs
+    ):
+        requests.append((tool_id, capability_profile, actor))
+        response = client.post(
+            "/api/admin/root_mcp/call",
+            headers={"X-AdaOS-Token": "fixture-local-token"},
+            json={
+                "tool_id": tool_id,
+                "arguments": dict(arguments),
+                "capability_profile": capability_profile,
+                "actor": actor,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", local_http_bridge)
+
+    page = sdk.read_subnet_node_catalog_page(limit=1)
+
+    assert page["ok"] is True
+    assert [item["node_id"] for item in page["result"]["nodes"]] == ["member-a"]
+    cut = page["result"]["page"]["cut"]
+    assert requests == [("subnet.nodes.list", "SubnetObserver", "skill:node_reader")]
+
+    registry.upsert_node(_node("member-c"))
+    changes = sdk.read_subnet_node_changes(cut, limit=10)
+
+    assert changes["ok"] is True
+    assert [item["resource_ref"] for item in changes["result"]["changes"]] == [
+        "subnet.node:member-c"
+    ]
+    assert requests[1] == ("subnet.nodes.changes", "SubnetObserver", "skill:node_reader")
+
+
 def test_application_read_grant_and_wrong_subnet_do_not_admit_node_registry(registry, monkeypatch):
     monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY_SQL", None)
     monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY", None)
