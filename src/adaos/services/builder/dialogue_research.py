@@ -14,7 +14,10 @@ def _sources(citations):
         url = item.get("url")
         if not isinstance(url, str) or len(url) > 1200:
             continue
-        parsed = urlsplit(url)
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
         if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password:
             continue
         if any(row["url"] == url for row in rows):
@@ -26,13 +29,10 @@ def _sources(citations):
 
 
 def _root_citations(result):
+    from adaos.services.ai.web_evidence import citations_from_output
     citations = list(result.get("citations") or [])
-    for item in (result.get("response") or result).get("output") or ():
-        if item.get("type") != "message":
-            continue
-        for block in item.get("content") or ():
-            citations.extend(annotation for annotation in block.get("annotations") or ()
-                             if annotation.get("type") == "url_citation")
+    citations.extend(citations_from_output((result.get("response") or result).get("output") or (),
+                                           streamed_text=result.get("output_text") or ""))
     return citations
 
 

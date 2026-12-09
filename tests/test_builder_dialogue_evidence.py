@@ -86,7 +86,8 @@ def test_external_research_reuses_the_selected_funding_and_only_provider_citatio
         calls.append(kwargs)
         assert kwargs["tools"] == [{"type": "web_search"}]
         return {"output_text": "A cited comparison", "response": {"output": [
-            {"type": "message", "content": [{"annotations": [{"type": "url_citation", **citation}]}]}]}}
+            {"type": "message", "content": [{"type":"output_text", "text":"A cited comparison",
+                "annotations": [{"type": "url_citation", "start_index":0, "end_index":6, **citation}]}]}]}}
     monkeypatch.setattr(ai, "stream", personal_search if personal else lambda **_: pytest.fail("Unexpected personal spend"))
     monkeypatch.setattr(llm_client, "send_response", root_search if not personal else lambda *a, **k: pytest.fail("Paid fallback"))
     result = dialogue_research.research("recipe planning public UX", request_id="author.turn",
