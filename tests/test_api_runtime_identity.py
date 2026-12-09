@@ -1429,6 +1429,7 @@ def test_admin_root_mcp_call_allows_read_only_descriptor_tools(monkeypatch, tool
     ("tool_id", "capability"),
     [
         ("applications.list", "applications.read"),
+        ("applications.changes", "applications.read"),
         ("dev_ticket.list", "development.read.tickets"),
         ("dev_ticket.show", "development.read.tickets"),
         ("dev_ticket.events", "development.read.tickets"),

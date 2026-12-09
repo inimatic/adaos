@@ -34,7 +34,39 @@ def registry_sdk(monkeypatch):
                     "ok": True,
                     "result": {
                         "applications": [{"application": {"application_id": "one"}}],
-                        "page": {"read_mode": "at_least", "cut": arguments["read"]["cut"]},
+                        "page": {
+                            "read_mode": arguments["read"]["mode"],
+                            "cut": arguments["read"].get("cut")
+                            or {
+                                "authority_ref": "subnet:local",
+                                "collection_ref": (
+                                    "applications:aggregate_catalog"
+                                    if arguments.get("aggregate_only")
+                                    else "applications:catalog"
+                                ),
+                                "token": "current-cut-token",
+                            },
+                        },
+                    },
+                }
+            }
+        if tool_id == "applications.changes":
+            after = dict(arguments["after"])
+            return {
+                "response": {
+                    "ok": True,
+                    "result": {
+                        "after": after,
+                        "next_cut": after,
+                        "changes": [
+                            {
+                                "event_ref": "sha256:" + "e" * 64,
+                                "resource_ref": "application:one",
+                                "kind": "upsert",
+                                "revision": 2,
+                            }
+                        ],
+                        "has_more": False,
                     },
                 }
             }
@@ -160,6 +192,108 @@ def test_sdk_catalog_entry_rejects_out_of_range_id_before_root_call(registry_sdk
     assert calls == []
 
 
+def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk):
+    calls, capabilities = registry_sdk
+
+    response = applications.read_application_catalog_change_snapshot(limit=25)
+
+    assert response["ok"] is True
+    assert response["result"]["page"]["cut"]["collection_ref"] == (
+        "applications:aggregate_catalog"
+    )
+    assert calls == [
+        (
+            "applications.list",
+            {
+                "view": "summary",
+                "read": {"mode": "current"},
+                "installed_only": False,
+                "catalog_only": False,
+                "available_only": False,
+                "include_projects": True,
+                "limit": 25,
+                "offset": 0,
+                "cursor": "",
+                "aggregate_only": True,
+            },
+            "ApplicationsCatalogReader",
+            "skill:mail_reader",
+        )
+    ]
+    assert capabilities == ["applications.read"]
+
+
+def test_sdk_catalog_changes_forwards_the_owner_cut_and_typed_batch(registry_sdk):
+    calls, capabilities = registry_sdk
+    cut = {
+        "authority_ref": "subnet:local",
+        "collection_ref": "applications:aggregate_catalog",
+        "token": "signed-change-cut",
+    }
+
+    response = applications.read_application_catalog_changes(cut, limit=50)
+
+    assert response["ok"] is True
+    assert response["result"]["after"] == cut
+    assert response["result"]["changes"][0] == {
+        "event_ref": "sha256:" + "e" * 64,
+        "resource_ref": "application:one",
+        "kind": "upsert",
+        "revision": 2,
+    }
+    assert calls == [
+        (
+            "applications.changes",
+            {"after": cut, "limit": 50},
+            "ApplicationsCatalogReader",
+            "skill:mail_reader",
+        )
+    ]
+    assert capabilities == ["applications.read"]
+
+
+@pytest.mark.parametrize(
+    ("reader", "kwargs", "message"),
+    [
+        (applications.read_application_catalog_change_snapshot, {"limit": 0}, "limit"),
+        (applications.read_application_catalog_change_snapshot, {"limit": 101}, "limit"),
+        (applications.read_application_catalog_change_snapshot, {"cursor": "x" * 4097}, "cursor"),
+        (
+            applications.read_application_catalog_changes,
+            {
+                "after": {
+                    "authority_ref": "subnet:local",
+                    "collection_ref": "applications:aggregate_catalog",
+                    "token": "x" * 4097,
+                }
+            },
+            "registry cut",
+        ),
+        (
+            applications.read_application_catalog_changes,
+            {
+                "after": {
+                    "authority_ref": "subnet:local",
+                    "collection_ref": "applications:aggregate_catalog",
+                    "token": "cut",
+                },
+                "limit": 1001,
+            },
+            "limit",
+        ),
+    ],
+)
+def test_sdk_catalog_change_reads_reject_invalid_bounds_before_bridge(
+    registry_sdk, reader, kwargs, message
+):
+    calls, _capabilities = registry_sdk
+
+    with pytest.raises(ValueError, match=message):
+        reader(**kwargs)
+
+    assert calls == []
+
+
 def test_sdk_registry_requires_an_active_skill_identity(monkeypatch, registry_sdk):
     calls, _capabilities = registry_sdk
     ctx = SimpleNamespace(
@@ -259,3 +393,39 @@ def test_sdk_application_read_bounds_match_root_mcp_contracts():
     assert string_constraints(sdk_page_result["page"]["properties"]["next_cursor"]) == (
         string_constraints(root_page_result["page"]["properties"]["next_cursor"])
     )
+
+
+def test_sdk_application_change_contracts_match_root_mcp_bounds():
+    from adaos.services.root_mcp.applications_plane import contracts as root_contracts
+
+    sdk_tools = {
+        item["name"]: item
+        for item in export(level="std", query="read_application_catalog_change", limit=100)["tools"]
+        if "read_application_catalog_change" in item["name"]
+    }
+    root = {item.id: item for item in root_contracts()}
+    snapshot = sdk_tools[
+        "adaos.sdk.applications.read_application_catalog_change_snapshot"
+    ]
+    changes = sdk_tools["adaos.sdk.applications.read_application_catalog_changes"]
+    snapshot_input = snapshot["input_schema"]["properties"]
+    root_list_input = root["applications.list"].input_schema["properties"]
+    assert snapshot_input["limit"]["minimum"] == root_list_input["limit"]["minimum"] == 1
+    assert snapshot_input["limit"]["maximum"] == root_list_input["limit"]["maximum"] == 100
+    assert snapshot_input["cursor"]["maxLength"] == root_list_input["cursor"]["maxLength"] == 4096
+    assert snapshot_input["read"]["default"] == {"mode": "current"}
+
+    root_change = root["applications.changes"]
+    changes_input = changes["input_schema"]["properties"]
+    root_change_input = root_change.input_schema["properties"]
+    assert changes_input["after"] == root_change_input["after"]
+    assert changes_input["limit"]["minimum"] == root_change_input["limit"]["minimum"] == 1
+    assert changes_input["limit"]["maximum"] == root_change_input["limit"]["maximum"] == 1000
+    sdk_result = changes["output_schema"]["properties"]["result"]["properties"]
+    root_result = root_change.output_schema["properties"]["result"]["properties"]
+    assert sdk_result["changes"]["maxItems"] == root_result["changes"]["maxItems"] == 1000
+    for field in ("event_ref", "resource_ref", "kind", "revision"):
+        assert sdk_result["changes"]["items"]["properties"][field] == (
+            root_result["changes"]["items"]["properties"][field]
+        )
+    assert changes["contract"]["stability"] == "experimental"

@@ -570,15 +570,57 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
         ("applications.list", "ApplicationsCatalogReader", "skill:mail_reader")
     ]
 
+    snapshot = sdk.read_application_catalog_change_snapshot(limit=1)
+    assert snapshot["ok"] is True
+    snapshot_cut = snapshot["result"]["page"]["cut"]
+    assert snapshot_cut["collection_ref"] == "applications:aggregate_catalog"
+    assert requests[1] == (
+        "applications.list",
+        "ApplicationsCatalogReader",
+        "skill:mail_reader",
+    )
+    snapshot_ids = [
+        item["application"]["application_id"]
+        for item in snapshot["result"]["applications"]
+    ]
+    while snapshot["result"]["page"]["has_more"]:
+        next_cursor = snapshot["result"]["page"]["next_cursor"]
+        assert next_cursor
+        snapshot = sdk.read_application_catalog_change_snapshot(
+            limit=1,
+            cursor=next_cursor,
+            read={"mode": "exact", "cut": snapshot_cut},
+        )
+        assert snapshot["ok"] is True
+        assert snapshot["result"]["page"]["cut"] == snapshot_cut
+        snapshot_ids.extend(
+            item["application"]["application_id"]
+            for item in snapshot["result"]["applications"]
+        )
+    assert len(snapshot_ids) == 4
+    assert len(set(snapshot_ids)) == 4
+
     alpha = store.get_application("alpha")
     store.save_application(replace(alpha, revision=2), expected_revision=1)
+    changes = sdk.read_application_catalog_changes(snapshot_cut, limit=10)
+    assert changes["ok"] is True
+    assert [
+        (item["resource_ref"], item["kind"], item["revision"])
+        for item in changes["result"]["changes"]
+    ] == [("application:alpha", "upsert", 2)]
+    assert requests[-1] == (
+        "applications.changes",
+        "ApplicationsCatalogReader",
+        "skill:mail_reader",
+    )
+
     stale = sdk.read_application_catalog_entry(
         "alpha", read={"mode": "exact", "cut": cut}
     )
 
     assert stale["ok"] is False
     assert stale["error"]["code"] == "registry_resync_required"
-    assert requests[1] == (
+    assert requests[-1] == (
         "applications.show",
         "ApplicationsCatalogReader",
         "skill:mail_reader",

@@ -22,6 +22,7 @@ from adaos.sdk._registry_read import (
     RegistryReadError as ApplicationRegistryReadError,
     RegistryReadInput,
     call_skill_registry_tool,
+    registry_cut_payload as _registry_cut_payload,
     registry_read_payload as _registry_read_payload,
 )
 from adaos.sdk.core._ctx import require_ctx
@@ -101,6 +102,20 @@ class ApplicationCatalogEntryResult(TypedDict):
     registry: ApplicationCatalogEntryMetadata
 
 
+class ApplicationCatalogChange(TypedDict):
+    event_ref: Annotated[str, {"minLength": 1, "maxLength": 200}]
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": 200}]
+    kind: Literal["upsert", "remove"]
+    revision: Annotated[int, {"minimum": 1}]
+
+
+class ApplicationCatalogChangesResult(TypedDict):
+    after: RegistryCutInput
+    next_cut: RegistryCutInput
+    changes: Annotated[list[ApplicationCatalogChange], {"maxItems": 1000}]
+    has_more: bool
+
+
 class ApplicationCatalogPageEnvelope(TypedDict, total=False):
     ok: Required[bool]
     request_id: str
@@ -124,6 +139,20 @@ class ApplicationCatalogEntryEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCatalogEntryResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationCatalogChangesEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCatalogChangesResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -2328,6 +2357,89 @@ def read_application_catalog_entry(
             "view": "summary",
             "read": _registry_read_payload(read),
         },
+    )
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "forbidden",
+    ),
+    boundedness={"kind": "bounded_page", "maximum_items": 100},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental",
+    since="1.5.0",
+)
+def read_application_catalog_change_snapshot(
+    *,
+    read: Annotated[
+        RegistryReadInput,
+        {
+            "description": "Use an exact cut when continuing a snapshot after its first page.",
+            "default": {"mode": "current"},
+        },
+    ] = _DEFAULT_REGISTRY_READ,
+    limit: Annotated[int, {"minimum": 1, "maximum": 100}] = 100,
+    cursor: Annotated[str, {"maxLength": 4096}] = "",
+) -> ApplicationCatalogPageEnvelope:
+    """Start or continue the unfiltered snapshot consumed by catalog changes.
+
+    Read all pages at the returned cut before applying the incremental change
+    feed. An empty cursor starts the snapshot; after a page with ``has_more``,
+    continue with its ``next_cursor`` and exact ``page.cut``.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer from 1 through 100")
+    if not isinstance(cursor, str) or len(cursor) > 4096:
+        raise ValueError("cursor must be an opaque string of at most 4096 characters")
+    return _call_application_registry_tool(
+        "applications.list",
+        arguments={
+            "view": "summary",
+            "read": _registry_read_payload(read),
+            "installed_only": False,
+            "catalog_only": False,
+            "available_only": False,
+            "include_projects": True,
+            "limit": limit,
+            "offset": 0,
+            "cursor": cursor,
+            "aggregate_only": True,
+        },
+    )
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "forbidden",
+    ),
+    boundedness={"kind": "bounded_batch", "maximum_items": 1000},
+    pagination={"supported": True, "arguments": ["after", "limit"], "cursor": "cut"},
+    stability="experimental",
+    since="1.5.0",
+)
+def read_application_catalog_changes(
+    after: RegistryCutInput,
+    *,
+    limit: Annotated[int, {"minimum": 1, "maximum": 1000}] = 100,
+) -> ApplicationCatalogChangesEnvelope:
+    """Read bounded catalog invalidations after a complete snapshot cut."""
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("limit must be an integer from 1 through 1000")
+    return _call_application_registry_tool(
+        "applications.changes",
+        arguments={"after": _registry_cut_payload(after), "limit": limit},
     )
 
 
@@ -6125,6 +6237,8 @@ __all__ = [
     "list_application_components",
     "list_application_placements",
     "list_applications",
+    "read_application_catalog_change_snapshot",
+    "read_application_catalog_changes",
     "read_application_catalog_entry",
     "read_application_catalog_page",
     "list_system_application_summaries",

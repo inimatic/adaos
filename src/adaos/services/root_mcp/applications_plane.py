@@ -1765,8 +1765,10 @@ def contracts() -> list[RootMcpToolContract]:
             output_schema=result_response(schema_object(properties={
                 "after": _registry_cut_schema(), "next_cut": _registry_cut_schema(),
                 "changes": {"type": "array", "maxItems": 1000, "items": schema_object(properties={
-                    "event_ref": {"type": "string"}, "resource_ref": {"type": "string"},
-                    "kind": {"enum": ["upsert", "remove"]}, "revision": {"type": "integer", "minimum": 1},
+                    "event_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "resource_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "kind": {"type": "string", "enum": ["upsert", "remove"]},
+                    "revision": {"type": "integer", "minimum": 1},
                 }, required=["event_ref", "resource_ref", "kind", "revision"])},
                 "has_more": {"type": "boolean"},
             }, required=["after", "next_cut", "changes", "has_more"])),

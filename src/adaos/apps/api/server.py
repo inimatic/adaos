@@ -4076,6 +4076,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "desktop.preview_action": "development.read.descriptors",
         "nlu_authoring.check_phrase": "development.read.descriptors",
         "applications.list": "applications.read",
+        "applications.changes": "applications.read",
         "subnet.nodes.list": "subnet.nodes.read",
         "subnet.nodes.show": "subnet.nodes.read",
         "subnet.nodes.changes": "subnet.nodes.read",
