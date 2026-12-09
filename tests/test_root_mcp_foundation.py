@@ -228,9 +228,16 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
         json={"tool_id": "development.list_planes", "arguments": {}},
     )
     assert listed_planes.status_code == 200
+    listed_planes_result = listed_planes.json()["response"]["result"]
+    assert set(listed_planes_schema["required"]) <= set(listed_planes_result)
     assert any(
         item["plane_id"] == "subnet_nodes"
-        for item in listed_planes.json()["response"]["result"]["planes"]
+        for item in listed_planes_result["planes"]
+    )
+    plane_item_schema = listed_planes_schema["properties"]["planes"]["items"]
+    assert all(
+        set(plane_item_schema["required"]) <= set(item)
+        for item in listed_planes_result["planes"]
     )
     selected_plane = client.post(
         "/v1/root/mcp/call",
@@ -241,10 +248,13 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
         },
     )
     assert selected_plane.status_code == 200
+    selected_plane_result = selected_plane.json()["response"]["result"]
     assert (
-        selected_plane.json()["response"]["result"]["plane"]["plane_id"]
-        == "subnet_nodes"
+        selected_plane_result["plane"]["plane_id"] == "subnet_nodes"
     )
+    get_plane_result_schema = get_plane_schema["properties"]["result"]
+    assert set(get_plane_result_schema["required"]) <= set(selected_plane_result)
+    assert set(plane_item_schema["required"]) <= set(selected_plane_result["plane"])
     plane_contracts = client.post(
         "/v1/root/mcp/call",
         headers=scoped_headers,
@@ -254,9 +264,15 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
         },
     )
     assert plane_contracts.status_code == 200
+    plane_contracts_result = plane_contracts.json()["response"]["result"]
+    assert set(contract_list_schema["required"]) <= set(plane_contracts_result)
+    assert all(
+        set(contract_item_schema["required"]) <= set(item)
+        for item in plane_contracts_result["contracts"]
+    )
     assert {
         item["id"]
-        for item in plane_contracts.json()["response"]["result"]["contracts"]
+        for item in plane_contracts_result["contracts"]
     } == {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
     nlu_plane = next(
         item
