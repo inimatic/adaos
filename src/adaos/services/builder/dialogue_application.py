@@ -136,6 +136,24 @@ def observe_application(plans, app, project_ref, focus, *, webspace_id):
         try:
             from adaos.services.yaml_documents import load_safe_yaml
             workflow = BuilderWorkflowService.from_context()
+            project_id = app.legacy_project_id
+            try:
+                manifest = workflow.project_root("project", project_id) / "project.yaml"
+                if manifest.stat().st_size <= 128 * 1024:
+                    declaration = load_safe_yaml(manifest.read_text(encoding="utf-8-sig")) or {}
+                    if declaration.get("id") == project_id and declaration.get("version"):
+                        result["alpha_application_version"] = str(declaration["version"])
+            except (OSError, ValueError, RuntimeError, KeyError):
+                pass
+            history = workflow.lifecycle_state(kind, identity).get("publication") or {}
+            release_record = history.get("release_record") or {}
+            if history.get("current_version"):
+                published_project = release_record.get("project_id")
+                result.update(history_publication_version=history["current_version"],
+                    history_publication_project=published_project,
+                    history_publication_kind=("application" if published_project == project_id else
+                                              "legacy_component" if published_project == identity else "unqualified"),
+                    history_publication_at=history.get("published_at"))
             root = workflow.project_root(kind, identity)
             revision = workflow.current_prototype_revision(kind, identity)
             if revision:

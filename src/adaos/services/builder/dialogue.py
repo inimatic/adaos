@@ -25,6 +25,9 @@ and admission to the old Builder publication history. The selected component ver
 the Application version. Alpha and retained Prototype revisions are separate from that runtime.
 The current Alpha source digest and version are not an older accepted Prototype; when
 alpha_matches_retained_prototype is false do not identify the working UI with that snapshot.
+For Alpha Application numbering use alpha_application_version, not alpha_source_version.
+history_publication_kind=legacy_component identifies an older scenario/skill release under
+another project identity; it is not an Application downgrade or a competing current Alpha.
 If the user asks to review the current edition or critiques its UX, read scoped project evidence.
 A package declaration or retained UI snapshot identifies controls and layout, not a live browser test.
 Use only selected_open_url or preview_url from this exact observation to offer a link.

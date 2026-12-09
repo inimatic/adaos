@@ -33,7 +33,7 @@ def test_installed_app_version_is_not_current_workflow_or_component_version(tmp_
     from adaos.services.builder.workbench import BuilderWorkbenchService
     digest = "sha256:" + "a"*64
     package_digest = "sha256:" + "b"*64
-    application = SimpleNamespace(application_id="app_recipes")
+    application = SimpleNamespace(application_id="app_recipes", legacy_project_id="home_recipes")
     release = SimpleNamespace(project_release=SimpleNamespace(components=[
         SimpleNamespace(kind="scenario", artifact_id="recipes", version="0.3.1", digest=package_digest)]))
     store = SimpleNamespace(get_release=lambda app, ref: release if ref == digest else pytest.fail("wrong edition"))
@@ -54,8 +54,11 @@ def test_installed_app_version_is_not_current_workflow_or_component_version(tmp_
     new_ui["ui"]["application"]["desktop"]["pageSchema"]["title"] = "New Alpha"
     (alpha / "scenario.yaml").write_text("version: 0.3.2\n", encoding="utf-8")
     (alpha / "webui.json").write_text(json.dumps(new_ui), encoding="utf-8")
+    (alpha / "project.yaml").write_text("id: home_recipes\nversion: 0.1.1\n", encoding="utf-8")
     monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(
-        project_root=lambda *_: alpha, current_prototype_revision=lambda *_: "004"))
+        project_root=lambda *_: alpha, current_prototype_revision=lambda *_: "004",
+        lifecycle_state=lambda *_: {"publication": {"current_version": "0.2.3",
+            "release_record": {"project_id": "recipes"}, "published_at": "2026-09-01T20:13:19Z"}}))
     monkeypatch.setattr(PrototypeHistoryService, "read", lambda *_: {"after_webui": _webui()})
     monkeypatch.setattr(BuilderWorkbenchService, "observed_prototype_preview",
                         lambda *_: {"status": "not_selected"})
@@ -67,6 +70,9 @@ def test_installed_app_version_is_not_current_workflow_or_component_version(tmp_
     assert "expected_scenario_id=recipes" in result["selected_open_url"]
     assert result["alpha_revision"] == "004" and result["workflow_prototype_revision"] == "003"
     assert result["alpha_source_version"] == "0.3.2" and result["alpha_matches_retained_prototype"] is False
+    assert result["alpha_application_version"] == "0.1.1"
+    assert result["history_publication_version"] == "0.2.3"
+    assert result["history_publication_kind"] == "legacy_component"
     assert any(digest in row["source_ref"] for row in evidence)
     assert any("New Alpha" in row["summary"] and row["source_ref"].startswith("alpha:") for row in evidence)
 

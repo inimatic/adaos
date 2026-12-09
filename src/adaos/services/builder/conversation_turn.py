@@ -155,7 +155,9 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
             "selected_release_digest", "selected_source", "installed_stable_version", "installed_stable_digest",
             "admission", "reason", "integrity", "selected_open_url", "selected_component_version",
             "selected_ui_evidence", "alpha_revision", "workflow_prototype_revision", "alpha_ui_evidence",
-            "alpha_source_version", "alpha_source_digest", "alpha_matches_retained_prototype", "preview_status", "preview_url"))
+            "alpha_application_version", "alpha_source_version", "alpha_source_digest", "alpha_matches_retained_prototype",
+            "history_publication_version", "history_publication_project", "history_publication_kind",
+            "history_publication_at", "preview_status", "preview_url"))
     browser = (run or {}).get("browser_verification")
     if browser is not None:
         state["browser_verification"] = _fields(browser, ("status", "attribution"))

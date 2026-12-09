@@ -181,6 +181,11 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     if hasattr(plans, "applications"):
         application, selected_evidence = observe_application(plans, app, project_ref, focus, webspace_id=webspace_id)
         run["application"] = application
+        if application.get("history_publication_version"):
+            # Never expose a naked version from the old scenario-only
+            # publication record as the current Application edition.
+            frame = {**frame, "status": {key: value for key, value in frame["status"].items()
+                                         if key != "last_published_version"}}
         evidence = [*selected_evidence, *evidence]
     tools = TurnTools(turn_view(frame, projects=projects, run=run, reviews=reviews))
     return {"application_id": app.application_id, "project_id": app.legacy_project_id,
