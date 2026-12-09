@@ -5,6 +5,15 @@ This folder contains JSON Schemas used by AdaOS for validation and by editors or
 - `dcd.v1.schema.json` - device capability descriptor
 - `latent.v1.schema.json` - latent state payload
 - `lrpc.v1.schema.json` - lightweight RPC messages
+- `realtime.ingress.v1.schema.json` - identity-bound local discovery of the
+  WS and YWS carrier, separate from the Core HTTP address. An enabled
+  sidecar is either `ready` (verified listener and transport epoch) or
+  `waiting` (no new listener or epoch authorized). A consumer retains a
+  same-node, same-epoch verified carrier through an observation gap, or
+  waits. Only `sidecar_disabled` permits direct Core ingress.
+  On supervised nodes a connected local NATS client is not proof of
+  current writer admission: the sidecar must have a fresh, verified
+  Supervisor binding independently of Root lifecycle reporting.
 - `nb.v1.schema.json` - notebook payload
 - `scenario.schema.json` - scenario manifest (`scenario.yaml`)
 - `skill.schema.json` - skill manifest (`skill.yaml`), including browser

@@ -8,6 +8,8 @@ from adaos.services.runtime_topology import (
     is_loopback_http_url,
     runtime_fallback_http_bases,
     runtime_fallback_ws_bases,
+    runtime_graceful_shutdown_timeout_sec,
+    runtime_shutdown_completion_timeout_sec,
     runtime_probe_http_bases,
     supervisor_base_candidates_from_env,
 )
@@ -17,6 +19,17 @@ def test_runtime_topology_declares_default_ports() -> None:
     assert DEFAULT_SUPERVISOR_PORT == 8776
     assert DEFAULT_RUNTIME_PORT == 8777
     assert DEFAULT_CANDIDATE_RUNTIME_PORT == 8778
+
+
+def test_shutdown_completion_budget_includes_asgi_and_lifespan(monkeypatch) -> None:
+    monkeypatch.delenv("ADAOS_RUNTIME_ASGI_DRAIN_TIMEOUT_SEC", raising=False)
+    # HTTP acceptance precedes the signal, ASGI drain and lifespan checkpoint.
+    assert runtime_graceful_shutdown_timeout_sec() == 30
+    assert runtime_shutdown_completion_timeout_sec(signal_delay_sec=0.25) == 60.25
+    monkeypatch.setenv("ADAOS_RUNTIME_ASGI_DRAIN_TIMEOUT_SEC", "90")
+    assert runtime_shutdown_completion_timeout_sec(signal_delay_sec=1.0) == 121.0
+    monkeypatch.setenv("ADAOS_RUNTIME_ASGI_DRAIN_TIMEOUT_SEC", "500")
+    assert runtime_shutdown_completion_timeout_sec(signal_delay_sec=0.0) == 150.0
 
 
 def test_runtime_topology_builds_runtime_fallbacks_in_existing_order() -> None:

@@ -85,7 +85,26 @@ async def test_browser_control_overload_is_retriable_not_access_denied_or_allowe
     monkeypatch.setattr(gateway_ws, "_accept_websocket", AsyncMock(return_value=True))
     monkeypatch.setattr(gateway_ws, "_acquire_yws_room", AsyncMock(side_effect=AssertionError("must not admit")))
     await gateway_ws._yws_impl(websocket, "desktop")
-    websocket.close.assert_awaited_once_with(code=1013, reason="browser_control_busy")
+    websocket.close.assert_awaited_once_with(code=1013, reason="browser_control_busy;retry_after_ms=3000")
+
+
+@pytest.mark.asyncio
+async def test_unavailable_access_facts_are_retryable_not_positive_admission(monkeypatch):
+    from adaos.services import access_links
+
+    def unavailable(*_args):
+        raise OSError("fixture store unavailable")
+
+    monkeypatch.setattr(access_links, "authorize_link", unavailable)
+    monkeypatch.setattr(gateway_ws, "_browser_env_rejected_reason", lambda *_args: None)
+    monkeypatch.setattr(gateway_ws, "_development_webspace_access_denied", lambda *_args, **_kwargs: False)
+    with pytest.raises(HTTPException) as error:
+        await gateway_ws.browser_session_authorize(
+            request=None, dev="fixture-browser", ws="desktop",
+            x_adaos_route_authenticated=None, x_adaos_development_access=None,
+        )
+    assert error.value.status_code == 503
+    assert error.value.detail == "browser_control_busy"
 
 
 @pytest.mark.asyncio

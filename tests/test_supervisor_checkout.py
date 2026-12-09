@@ -26,6 +26,34 @@ def checkout(tmp_path):
     return CheckoutRuntimeSource(root, python)
 
 
+@pytest.mark.parametrize("checkout_profile", [True, False])
+def test_controller_self_restart_preserves_exact_source_profile(monkeypatch, checkout, tmp_path, checkout_profile):
+    from adaos.services import autostart
+
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    source = checkout if checkout_profile else None
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="fixture", checkout_source=source)
+    context = object()
+    spec = object()
+    observed = {}
+
+    def make_spec(ctx, **kwargs):
+        assert ctx is context
+        observed.update(kwargs)
+        return spec
+
+    def refresh(ctx, value):
+        assert ctx is context and value is spec
+        return {"ok": True}
+
+    monkeypatch.setattr(supervisor, "get_ctx", lambda: context)
+    monkeypatch.setattr(autostart, "default_spec", make_spec)
+    monkeypatch.setattr(autostart, "refresh_wrapper", refresh)
+    assert manager._refresh_autostart_wrapper(reason="fixture.restart")["ok"] is True
+    assert observed["checkout"] is source
+
+
 def test_checkout_launch_does_not_consult_historical_slots(monkeypatch, checkout, tmp_path):
     def unexpected(*args, **kwargs):
         pytest.fail("checkout must not read an A/B slot")

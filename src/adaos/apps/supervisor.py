@@ -120,6 +120,7 @@ from adaos.services.runtime_topology import (
     DEFAULT_LOOPBACK_HOST,
     DEFAULT_RUNTIME_PORT,
     DEFAULT_SUPERVISOR_PORT,
+    runtime_shutdown_completion_timeout_sec,
     supervisor_base_from_env,
 )
 from adaos.services.zone_hosts import DEFAULT_PUBLIC_ROOT_BASE_URL
@@ -272,6 +273,10 @@ def _supervisor_state_dir() -> Path:
     path = (current_base_dir() / "state" / "supervisor").resolve()
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _runtime_forced_stop_marker_path() -> Path:
+    return (_supervisor_state_dir() / "application-registry-forced-stop.json").resolve()
 
 
 def _supervisor_runtime_state_path() -> Path:
@@ -4497,7 +4502,14 @@ class SupervisorManager:
             from adaos.services.autostart import refresh_wrapper as _refresh_autostart_wrapper
 
             ctx = get_ctx()
-            spec = _default_autostart_spec(ctx, host=self.runtime_host, port=self.runtime_port, token=self.token)
+            # Self-restart must preserve the running source profile. A
+            # managed-slot default is deliberately rejected for a checkout
+            # wrapper and otherwise prevents the dev controller from ever
+            # adopting a newly qualified source revision.
+            spec = _default_autostart_spec(
+                ctx, host=self.runtime_host, port=self.runtime_port,
+                token=self.token, checkout=self.checkout_source,
+            )
             payload = _refresh_autostart_wrapper(ctx, spec)
             payload["reason"] = str(reason or "supervisor.root_restart")
             return payload
@@ -6362,6 +6374,7 @@ class SupervisorManager:
         env["ADAOS_SUPERVISOR_PORT"] = str(_supervisor_port())
         env["ADAOS_RUNTIME_INSTANCE_ID"] = str(runtime_instance_id)
         env["ADAOS_RUNTIME_TRANSITION_ROLE"] = str(transition_role or "active")
+        env["ADAOS_RUNTIME_FORCED_STOP_MARKER"] = str(_runtime_forced_stop_marker_path())
         env["ADAOS_RUNTIME_HOST"] = self.runtime_host
         env["ADAOS_RUNTIME_PORT"] = str(slot_port)
         if self.token:
@@ -6683,6 +6696,48 @@ class SupervisorManager:
             "sidecar_diag_tail": diag_tail,
         }
 
+    def _record_forced_runtime_stop_marker(
+        self,
+        *,
+        reason: str,
+        stage: str,
+        proc: subprocess.Popen[Any] | None = None,
+    ) -> dict[str, Any]:
+        target_proc = proc or self._proc
+        runtime_instance_id = str(
+            getattr(target_proc, "_adaos_runtime_instance_id", None)
+            or getattr(target_proc, "launch_instance_id", None)
+            or self._managed_runtime_instance_id
+            or ""
+        ).strip()
+        if not runtime_instance_id:
+            raise RuntimeError(
+                f"cannot mark forced runtime stop without a managed runtime identity "
+                f"stage={stage} reason={reason}"
+            )
+        try:
+            pid = int(getattr(target_proc, "pid", 0) or 0) or None
+        except Exception:
+            pid = None
+        payload = {
+            "schema": "adaos.supervisor.forced_runtime_stop.v1",
+            "runtime_instance_id": runtime_instance_id,
+            "stage": str(stage),
+            "reason": str(reason or ""),
+            "pid": pid,
+            "marked_at": time.time(),
+        }
+        path = _runtime_forced_stop_marker_path()
+        _write_json(path, payload)
+        _LOG.warning(
+            "marked Application registry snapshot untrusted after forced runtime stop stage=%s reason=%s runtime_instance_id=%s path=%s",
+            stage,
+            reason,
+            runtime_instance_id,
+            path,
+        )
+        return payload
+
     def _capture_runtime_stop_evidence(
         self,
         *,
@@ -6781,8 +6836,19 @@ class SupervisorManager:
         a live-but-unresponsive runtime alive indefinitely.
         """
         async with self._lock:
-            restart_decision = await asyncio.to_thread(self._runtime_self_heal_decision)
+            observed_instance = self._managed_runtime_instance_id
+            observation = asyncio.create_task(asyncio.to_thread(self._runtime_self_heal_decision))
+            try:
+                restart_decision = await asyncio.shield(observation)
+            except asyncio.CancelledError:
+                # The worker owns a binding publication under this lock. Do
+                # not release the transition fence while that worker is still
+                # observing the previous runtime.
+                await observation
+                raise
         if restart_decision is None:
+            return False
+        if observed_instance != self._managed_runtime_instance_id:
             return False
         recorded_decision = self._record_runtime_self_heal_restart(restart_decision)
         self._last_error = str(recorded_decision.get("message") or "active runtime became unhealthy")
@@ -6790,7 +6856,10 @@ class SupervisorManager:
         self._runtime_unhealthy_kind = None
         await asyncio.to_thread(self._persist_runtime_state)
         try:
-            await self.restart_runtime(reason=str(recorded_decision.get("reason") or "supervisor.runtime.unhealthy"))
+            await self.restart_runtime(
+                reason=str(recorded_decision.get("reason") or "supervisor.runtime.unhealthy"),
+                **({"expected_runtime_instance_id": observed_instance} if observed_instance else {}),
+            )
         except Exception:
             _LOG.warning("failed to self-heal active runtime", exc_info=True)
         return True
@@ -7309,14 +7378,30 @@ class SupervisorManager:
             else "recovering" if previously_verified or identity_current else "unavailable"
         )
         with contextlib.suppress(Exception):
-            _write_json(_supervisor_state_dir() / "realtime-binding.json", {
-                "schema": "adaos.realtime.active-binding.v1",
-                "ready": bool(binding_ready), "observed_at": time.time(),
-                "runtime_instance_id": self._managed_runtime_instance_id,
-                "transition_role": self._managed_transition_role, "runtime_port": runtime_port,
-                "runtime_host": self.runtime_host, "shared_state_write_authorized": binding_ready,
-                "authority_state": authority_state, "serving_state": serving_state,
-            })
+            from adaos.services.realtime_runtime_binding import read_active_binding
+
+            binding_path = _supervisor_state_dir() / "realtime-binding.json"
+            # A lost observation is not affirmative evidence of revocation.
+            # Preserve only an unexpired, exact previous lease; do not renew
+            # its timestamp or retain it across a definitive negative result.
+            previous = read_active_binding(binding_path) if (
+                previously_verified and not binding_ready
+                and api_probe.get("error_type") in {"ReadTimeout", "ConnectTimeout", "ConnectionError", "Timeout"}
+                and proc.poll() is None and self._managed_transition_role == "active"
+            ) else None
+            retained = bool(
+                previous and previous["runtime_instance_id"] == self._managed_runtime_instance_id
+                and previous["runtime_port"] == runtime_port and previous["runtime_host"] == self.runtime_host
+            )
+            if not retained:
+                _write_json(binding_path, {
+                    "schema": "adaos.realtime.active-binding.v1",
+                    "ready": bool(binding_ready), "observed_at": time.time(),
+                    "runtime_instance_id": self._managed_runtime_instance_id,
+                    "transition_role": self._managed_transition_role, "runtime_port": runtime_port,
+                    "runtime_host": self.runtime_host, "shared_state_write_authorized": binding_ready,
+                    "authority_state": authority_state, "serving_state": serving_state,
+                })
         current_time = time.time() if now is None else float(now)
         from adaos.services.runtime_boot_progress import read_runtime_boot_progress
 
@@ -7822,6 +7907,17 @@ class SupervisorManager:
                     profile_session_id or None,
                     shutdown_error,
                 )
+            if shutdown_requested:
+                # A successful response admits a delayed shutdown, rather than
+                # proving that ASGI and the final Yjs checkpoint have completed.
+                graceful_wait_sec = max(
+                    graceful_wait_sec,
+                    runtime_shutdown_completion_timeout_sec(signal_delay_sec=signal_delay_sec),
+                )
+                _LOG.info(
+                    "supervisor waiting for admitted runtime shutdown reason=%s pid=%s completion_timeout_sec=%.2f",
+                    reason, getattr(proc, "pid", None), graceful_wait_sec,
+                )
             finalize_wait_deadline = time.time() + float(_runtime_profile_finalize_wait_sec())
             if shutdown_requested and profile_mode != "normal" and profile_session_id:
                 _LOG.info(
@@ -7856,6 +7952,12 @@ class SupervisorManager:
                     )
 
         def _capture_before_signal(stage: str) -> None:
+            if stage in {"forced_terminate", "forced_kill"}:
+                self._record_forced_runtime_stop_marker(
+                    reason=reason,
+                    stage=stage,
+                    proc=proc,
+                )
             with contextlib.suppress(Exception):
                 self._capture_runtime_stop_evidence(
                     reason=reason,
@@ -8059,11 +8161,15 @@ class SupervisorManager:
                 "invariant": "no_concurrent_active_transport_owners",
             }
 
-    async def restart_runtime(self, *, reason: str = "supervisor.restart") -> dict[str, Any]:
+    async def restart_runtime(
+        self, *, reason: str = "supervisor.restart", expected_runtime_instance_id: str | None = None,
+    ) -> dict[str, Any]:
         decision = await self._transition_continuity_guard_decision_async(operation="restart")
         if decision is not None:
             self._raise_restart_continuity_block(decision)
         async with self._lock:
+            if expected_runtime_instance_id is not None and expected_runtime_instance_id != self._managed_runtime_instance_id:
+                return self._runtime_state_payload()
             if not self._desired_running:
                 raise HTTPException(status_code=409, detail="node_stopped_use_node_start")
             if _yjs_authority_handoff_guard_path().exists():
@@ -9092,7 +9198,14 @@ class SupervisorManager:
         signal_delay_sec: float,
         reason: str,
     ) -> dict[str, Any]:
-        graceful_deadline = time.time() + max(3.0, float(drain_timeout_sec) + float(signal_delay_sec) + 3.0)
+        # The preceding shutdown request may have been admitted even when its
+        # response was lost. Honor the same completion budget as ordinary
+        # Core retirement before entering the forced-stop ladder.
+        graceful_deadline = time.time() + max(
+            3.0,
+            float(drain_timeout_sec) + float(signal_delay_sec) + 3.0,
+            runtime_shutdown_completion_timeout_sec(signal_delay_sec=signal_delay_sec),
+        )
         while time.time() < graceful_deadline:
             proc = self._proc
             if proc is None or proc.poll() is not None:
@@ -9104,6 +9217,19 @@ class SupervisorManager:
             proc = self._proc
             if proc is not None and proc.poll() is None:
                 forced = True
+                try:
+                    self._record_forced_runtime_stop_marker(
+                        reason=reason,
+                        stage="forced_terminate",
+                        proc=proc,
+                    )
+                except Exception as exc:
+                    self._last_error = (
+                        "Application registry forced-stop marker unavailable before terminate: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    self._persist_runtime_state()
+                    raise RuntimeError(self._last_error) from exc
                 with contextlib.suppress(Exception):
                     proc.terminate()
                 kill_deadline = time.time() + 5.0
@@ -9112,6 +9238,19 @@ class SupervisorManager:
                         break
                     await asyncio.sleep(0.1)
                 if proc.poll() is None:
+                    try:
+                        self._record_forced_runtime_stop_marker(
+                            reason=reason,
+                            stage="forced_kill",
+                            proc=proc,
+                        )
+                    except Exception as exc:
+                        self._last_error = (
+                            "Application registry forced-stop marker unavailable before kill: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        self._persist_runtime_state()
+                        raise RuntimeError(self._last_error) from exc
                     with contextlib.suppress(Exception):
                         proc.kill()
                     final_deadline = time.time() + 5.0

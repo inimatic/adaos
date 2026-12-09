@@ -91,7 +91,9 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     from adaos.services import runtime_executor
     from adaos.services.desktop_access import watch_desktop_access
 
+    attempts = []
     async def busy(*args, **kwargs):
+        attempts.append(True)
         raise runtime_executor.BrowserControlBusy("browser_control_busy")
 
     monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", busy)
@@ -103,8 +105,45 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     async def retryable():
         closed.append("busy")
 
-    asyncio.run(watch_desktop_access(DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=retryable))
+    async def run():
+        await asyncio.wait_for(watch_desktop_access(
+            DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=retryable,
+        ), timeout=4.5)
+
+    asyncio.run(run())
     assert closed == ["busy"]
+    assert len(attempts) > 1
+
+
+def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_revocation(monkeypatch):
+    from adaos.services import desktop_access, runtime_executor
+
+    attempts = []
+    closed = []
+
+    async def observe(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise runtime_executor.BrowserControlBusy("revocation_control_busy")
+        if len(attempts) == 3:
+            raise PermissionError("desktop_access_revoked")
+
+    async def denied():
+        closed.append("denied")
+
+    async def busy():
+        closed.append("busy")
+
+    monkeypatch.setattr(desktop_access, "observe_desktop_access", observe)
+
+    async def run():
+        await asyncio.wait_for(desktop_access.watch_desktop_access(
+            DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=busy,
+        ), timeout=4.5)
+
+    asyncio.run(run())
+    assert len(attempts) == 3
+    assert closed == ["denied"]
 
 
 def test_sidecar_owner_attachment_is_short_lived_and_never_upgrades_a_guest(authority,client,monkeypatch):

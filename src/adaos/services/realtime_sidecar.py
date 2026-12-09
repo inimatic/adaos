@@ -31,6 +31,7 @@ from urllib.request import urlopen
 from adaos.services.bounded_io import env_int, rotate_file_if_needed
 from adaos.services.env_policy import TRUE_VALUES, env_bool, env_int as runtime_env_int
 from adaos.services.log_redaction import redact_log_text, redact_log_value
+from adaos.services.realtime_close_reason import safe_realtime_close_reason
 from adaos.services.nats_config import (
     normalize_nats_ws_url,
     nats_url_uses_websocket,
@@ -3125,6 +3126,7 @@ class RealtimeSidecarServer:
         self._lifecycle_revision = 0
         self._lifecycle_fingerprint: str | None = None
         self._lifecycle_report_status: dict[str, Any] = {}
+        self._local_runtime_binding_status: dict[str, Any] = {}
         self._stopped = asyncio.Event()
         self._shutdown_requested = asyncio.Event()
         self._stats = _RelayStats()
@@ -3219,8 +3221,8 @@ class RealtimeSidecarServer:
             "pid": os.getpid(),
             "transport_epoch": self._lifecycle_source_epoch,
             "launch_generation": os.getenv("ADAOS_REALTIME_LAUNCH_GENERATION") or "",
-            "runtime_binding": self._lifecycle_report_status.get("runtime_binding"),
-            "runtime_binding_observation": self._lifecycle_report_status.get("runtime_binding_observation"),
+            "runtime_binding": self._local_runtime_binding_status.get("runtime_binding"),
+            "runtime_binding_observation": self._local_runtime_binding_status.get("runtime_binding_observation"),
             "lifecycle_report": {"source_epoch": self._lifecycle_source_epoch, **self._lifecycle_report_status},
             "listen": f"{self._host}:{self._port}",
             "session_id": self._stats.session_id,
@@ -3303,6 +3305,7 @@ class RealtimeSidecarServer:
         path = realtime_sidecar_diag_path()
         while not self._stopped.is_set():
             try:
+                await self._refresh_local_runtime_binding()
                 snapshot = self._diag_snapshot()
                 await asyncio.to_thread(_append_realtime_sidecar_diag, path, snapshot)
             except Exception:
@@ -3311,6 +3314,29 @@ class RealtimeSidecarServer:
                 await asyncio.wait_for(self._stopped.wait(), timeout=every_s)
             except asyncio.TimeoutError:
                 continue
+
+    async def _refresh_local_runtime_binding(self) -> None:
+        """Observe the supervised writer independently of Root reporting.
+
+        Local ingress must not depend on lifecycle-report enablement, Root
+        connectivity, or the existence of a NATS client. Never publish a
+        binding when the fresh supervisor observation or listener is absent.
+        """
+        if not env_bool("ADAOS_SUPERVISOR_ENABLED"):
+            self._local_runtime_binding_status = {}
+            return
+        try:
+            runtime = await asyncio.to_thread(_sidecar_runtime_lifecycle_state, probe_readiness=True)
+            ready = runtime.get("runtime_api_ready") is True and await self._runtime_listener_ready_for_lifecycle(runtime)
+        except Exception:
+            self._local_runtime_binding_status = {}
+            return
+        # Replace both fields together; readers during the probe may see the
+        # previous observation with its original, non-renewed timestamp.
+        self._local_runtime_binding_status = {
+            "runtime_binding": runtime.get("runtime_binding") if ready else None,
+            "runtime_binding_observation": runtime.get("runtime_binding_observation"),
+        }
 
     async def _runtime_listener_ready_for_lifecycle(
         self,
@@ -4326,16 +4352,10 @@ class RealtimeSidecarServer:
             return False
         if code == 1000 or 4000 <= code <= 4999:
             return True
-        return code in {1002, 1003, 1007, 1008, 1009, 1010}
-
-    @staticmethod
-    def _route_tunnel_downstream_close_reason(reason: str, *, fallback: str) -> str:
-        value = str(reason or fallback or "upstream_closed").strip() or "upstream_closed"
-        # Close reasons also enter diagnostics. Do not propagate arbitrary
-        # upstream payloads which might include a credential or URL.
-        if value.startswith("adaos-desktop-v1.") or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", value) or redact_log_text(value) != value:
-            return fallback
-        return value
+        # 1013 is an authoritative retry/guard decision for this attachment.
+        # Neither an opaque carrier nor a session-aware subnet tunnel may
+        # hide it behind a generic restart or immediately retry it upstream.
+        return code in {1002, 1003, 1007, 1008, 1009, 1010, 1013}
 
     async def _handle_route_tunnel_websocket(
         self,
@@ -4501,7 +4521,11 @@ class RealtimeSidecarServer:
                         client_task.cancel()
                         with contextlib.suppress(Exception):
                             if target_log == "runtime_binding_wait":
-                                await websocket.close(code=1013, reason="runtime_binding_unavailable")
+                                # A verified writer is temporarily absent, not
+                                # a browser reconnect-storm quarantine.
+                                await websocket.close(
+                                    code=1013, reason="runtime_binding_unavailable;retry_after_ms=3000",
+                                )
                             else:
                                 await websocket.close(code=1012, reason="upstream_connect_failed")
                         break
@@ -4574,7 +4598,7 @@ class RealtimeSidecarServer:
                     upstream_ws,
                     errors,
                 )
-                close_reason = self._route_tunnel_downstream_close_reason(
+                close_reason = safe_realtime_close_reason(
                     close_reason, fallback="upstream_closed",
                 ) if close_reason else ""
                 terminal_close = self._route_tunnel_upstream_close_is_terminal(close_code)
@@ -4610,7 +4634,7 @@ class RealtimeSidecarServer:
                     with contextlib.suppress(Exception):
                         await websocket.close(
                             code=int(close_code or 1000),
-                            reason=self._route_tunnel_downstream_close_reason(
+                            reason=safe_realtime_close_reason(
                                 close_reason,
                                 fallback="upstream_terminal_close",
                             ),

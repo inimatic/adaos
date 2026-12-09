@@ -86,6 +86,10 @@ def fixture_environment(base: Path, ports: list[int], dotenv: Path) -> dict[str,
         "ADAOS_APP_BASE": f"http://127.0.0.1:{root}",
         "GIT_ALLOW_PROTOCOL": "file",
         "ADAOS_TESTING": "1",
+        # Transport qualification must never install a service skill into
+        # the checkout interpreter shared with the workstation. The fixture
+        # exercises Core, Supervisor and realtime carriers, not NLU setup.
+        "ADAOS_NLU_RASA": "0",
         "ENV_TYPE": "dev",
         "ADAOS_SUPERVISOR_SOURCE_MODE": "checkout",
         "ADAOS_SUPERVISOR_ENABLED": "1",
@@ -168,6 +172,11 @@ def _stop_test_family(process):
                                                reason="requires the exact private Go sidecar build")),
 ])
 def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
+    from concurrent.futures import ThreadPoolExecutor
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import connect
+    from adaos.services.realtime_runtime_binding import read_active_binding
+
     source_before = checkout_snapshot()
     assert all(source_before["entrypoints"].values())
 
@@ -255,8 +264,58 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
         return binding[0] if binding else None
 
     def ready(value):
+        admitted = read_active_binding(base / "state/supervisor/realtime-binding.json")
         return (value.get("runtime_state") == "ready" and value.get("managed_matches_source") is True
-                and value.get("runtime_instance_id") and sidecar_pid(value))
+                and value.get("runtime_instance_id") and sidecar_pid(value)
+                and admitted is not None and admitted["runtime_instance_id"] == value["runtime_instance_id"])
+
+    def unavailable_carrier(target):
+        port, path = target
+        started = time.monotonic()
+        with connect(f"ws://127.0.0.1:{port}{path}?token={TOKEN}",
+                     proxy=None, open_timeout=5, close_timeout=1) as peer:
+            # A physical ingress listener may be open even though the current
+            # writer lease has expired. It must not admit a stale Core route.
+            with pytest.raises(ConnectionClosed) as closed:
+                peer.recv(timeout=15)
+            assert closed.value.rcvd is not None
+            assert closed.value.rcvd.code == 1013
+            assert closed.value.rcvd.reason == "runtime_binding_unavailable;retry_after_ms=3000"
+        return {"path": path, "close_code": 1013, "elapsed_ms": round((time.monotonic() - started)*1000)}
+
+    def read_only_command_receipt():
+        started = time.monotonic()
+        with connect(f"ws://127.0.0.1:{ws}/ws?token={TOKEN}",
+                     proxy=None, open_timeout=5, close_timeout=1) as peer:
+            command_id = "fixture.after-supervisor-recovery"
+            peer.send(json.dumps({"ch": "events", "t": "cmd", "id": command_id,
+                                  "kind": "platform.notifications.get", "payload": {"webspace_id": "desktop"}}))
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                message = json.loads(peer.recv(timeout=max(0.1, deadline-time.monotonic())))
+                if message.get("ch") == "events" and message.get("t") == "ack" and message.get("id") == command_id:
+                    assert message.get("ok") is True, "the recovered carrier must deliver a real Core read receipt"
+                    return round((time.monotonic() - started)*1000)
+        pytest.fail("No read receipt through the recovered sidecar carrier")
+
+    def initial_yws_sync_receipt():
+        import y_py as Y
+        from ypy_websocket.yutils import create_sync_step1_message, read_message
+
+        document = Y.YDoc()
+        started = time.monotonic()
+        with connect(f"ws://127.0.0.1:{yws}/yws/desktop?token={TOKEN}&dev=fixture-supervised-browser",
+                     proxy=None, open_timeout=5, close_timeout=1, max_size=64 << 20) as peer:
+            peer.send(create_sync_step1_message(Y.encode_state_vector(document)))
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                message = peer.recv(timeout=max(0.1, deadline-time.monotonic()))
+                if isinstance(message, bytes) and message[:2] == b"\x00\x01":
+                    # A decoded/applied Step2 is actual state sync, not merely
+                    # a listener handshake or a cached browser document.
+                    Y.apply_update(document, read_message(message[2:]))
+                    return round((time.monotonic() - started)*1000)
+        pytest.fail("No initial Yjs sync receipt through the recovered sidecar carrier")
 
     def core_listener_pid():
         for conn in psutil.net_connections(kind="tcp"):
@@ -300,6 +359,30 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert initial["active_slot"] is None
             binding = sidecar_binding(initial)
             sidecar, epoch = binding
+
+            def read_ingress():
+                # A cold/restarted Core can answer discovery before its
+                # cached sidecar observation is ready. Never mistake this
+                # for authorization to open sockets on the Core port.
+                with requests.Session() as probe:
+                    probe.trust_env = False
+                    response = probe.get(f"http://127.0.0.1:{core}/api/ping?realtime_ingress=1", timeout=1.0)
+                if not response.ok:
+                    return None
+                contract = response.json().get("realtime_ingress")
+                if not contract:
+                    return None
+                assert contract["sidecar_epoch"] in (None, epoch)
+                for kind, port in (("ws", ws), ("yws", yws)):
+                    route = contract["routes"][kind]
+                    assert route["owner"] == "sidecar_proxy", route
+                    assert (route["state"], route["port"]) in (("waiting", None), ("ready", port)), route
+                return contract
+
+            def ingress_ready(contract):
+                return bool(contract and all(route["state"] == "ready" for route in contract["routes"].values()))
+
+            receipt["steps"][-1]["ingress"] = wait_until(read_ingress, ingress_ready, label="verified initial ingress")
             # Different control ports cannot create a second owner of this
             # base, even when both invocations select the same checkout.
             duplicate_env = dict(env, ADAOS_SUPERVISOR_PORT=str(free_ports(1)[0]))
@@ -317,13 +400,25 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             previous_core = core_listener_pid()
             for _ in range(2):
                 started = time.monotonic()
-                cli("restart")
+                observations = {"waiting": 0, "ready": 0, "unavailable": 0}
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    restart = pool.submit(cli, "restart")
+                    while not restart.done():
+                        try:
+                            contract = read_ingress()
+                        except (requests.RequestException, ValueError):
+                            contract = None
+                        observations["ready" if ingress_ready(contract) else "waiting" if contract else "unavailable"] += 1
+                        time.sleep(0.5)
+                    restart.result()
                 current = wait_until(status, lambda value: ready(value) and
                                      value["runtime_instance_id"] != previous["runtime_instance_id"],
                                      label="new Core identity")
                 assert sidecar_binding(current) == binding
                 assert core_listener_pid() not in (None, previous_core)
-                receipt["steps"].append({**evidence(current), "restart_seconds": time.monotonic() - started})
+                ingress_after = wait_until(read_ingress, ingress_ready, label="verified post-restart ingress")
+                receipt["steps"].append({**evidence(current), "restart_seconds": time.monotonic() - started,
+                                         "ingress_observations": observations, "ingress": ingress_after})
                 previous = current
                 previous_core = core_listener_pid()
 
@@ -336,12 +431,24 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             victim.kill()
             victim.wait(timeout=10)
             process.wait(timeout=10)
+            # Reproduce the missing-Supervisor incident, not just a fast
+            # handover inside the prior eight-second verified binding lease.
+            wait_until(lambda: read_active_binding(base / "state/supervisor/realtime-binding.json"),
+                       lambda value: value is None, seconds=15, label="unrenewed binding expiry")
+            assert core_listener_pid() == previous_core
+            assert fixture_owns(sidecar) and psutil.Process(sidecar).is_running()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                denied = list(pool.map(unavailable_carrier, [(ws, "/ws"), (yws, "/yws/default")]))
+            assert core_listener_pid() == previous_core
+            receipt["binding_expiry"] = {"same_core": True, "same_sidecar": True, "denied": denied}
             process = launch_supervisor()
             inherited = wait_until(status, ready, label="Supervisor crash recovery")
             assert inherited["runtime_instance_id"] == previous["runtime_instance_id"]
             assert sidecar_binding(inherited) == binding
             assert core_listener_pid() == previous_core
-            receipt["steps"].append({**evidence(inherited), "supervisor_recovered": True})
+            receipt["steps"].append({**evidence(inherited), "supervisor_recovered": True,
+                                     "recovered_ws_ack_ms": read_only_command_receipt(),
+                                     "recovered_yws_sync_ms": initial_yws_sync_receipt()})
             previous = inherited
 
             # Kill only the actual fixture-owned child listener. The common

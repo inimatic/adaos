@@ -388,6 +388,39 @@ def test_realtime_sidecar_rotates_diag_and_log_with_five_backups(
         assert not path.with_name(f"{path.name}.6").exists()
 
 
+def test_supervised_python_ingress_observation_does_not_depend_on_root_lifecycle_reporting(monkeypatch, tmp_path):
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_SIDECAR_LIFECYCLE_REPORT_ENABLE", "0")
+    server = RealtimeSidecarServer(host="127.0.0.1", port=7422)
+    owner_thread = threading.get_ident()
+    binding = {"source": "supervisor_active_runtime", "runtime_instance_id": "rt-a",
+               "runtime_port": 8777, "transition_role": "active", "observed_at": time.time()}
+    runtime = {"runtime_api_ready": True, "runtime_binding": binding,
+               "runtime_binding_observation": {**binding, "route_admitted": True}}
+
+    def read(*, probe_readiness):
+        assert probe_readiness and threading.get_ident() != owner_thread
+        return dict(runtime)
+
+    monkeypatch.setattr(realtime_sidecar_mod, "_sidecar_runtime_lifecycle_state", read)
+    async def exercise():
+        ready = AsyncMock(return_value=True)
+        monkeypatch.setattr(server, "_runtime_listener_ready_for_lifecycle", ready)
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding"] == binding
+        assert server._diag_snapshot()["runtime_binding_observation"]["route_admitted"] is True
+        assert server._lifecycle_report_status == {}
+        ready.return_value = False
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding"] is None
+        runtime.update(runtime_api_ready=False, runtime_binding=None, runtime_binding_observation=None)
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding_observation"] is None
+
+    asyncio.run(exercise())
+
+
 def test_realtime_sidecar_diag_io_cannot_block_transport_loop(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1908,6 +1941,82 @@ def test_realtime_sidecar_protocol_opaque_proxy_fails_closed_when_upstream_is_un
             await server.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(("kind", "path"), [("ws", "/ws"), ("yws", "/yws/default")])
+@pytest.mark.parametrize(("reason", "forwarded"), [
+    ("browser_control_busy;retry_after_ms=3000", "browser_control_busy;retry_after_ms=3000"),
+    ("yws_guard_reconnect_storm;retry_after_ms=249000", "yws_guard_reconnect_storm;retry_after_ms=249000"),
+    ("browser_control_busy;retry_after_ms=3000;token=fixture", "upstream_closed"),
+])
+def test_realtime_sidecar_preserves_typed_upstream_retry(monkeypatch, kind, path, reason, forwarded):
+    runtime_port, ws_port, yws_port = _free_port(), _free_port(), _free_port()
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "0")
+    monkeypatch.setenv("ADAOS_RUNTIME_PORT", str(runtime_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_port))
+
+    async def run():
+        websockets = pytest.importorskip("websockets")
+
+        async def upstream_close(peer, _path=None):
+            await peer.close(code=1013, reason=reason)
+
+        upstream = await websockets.serve(upstream_close, "127.0.0.1", runtime_port)
+        server = RealtimeSidecarServer(host="127.0.0.1", port=0)
+        await server.start()
+        try:
+            port = ws_port if kind == "ws" else yws_port
+            async with websockets.connect(f"ws://127.0.0.1:{port}{path}") as peer:
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as closed:
+                    await asyncio.wait_for(peer.recv(), timeout=3)
+                assert closed.value.rcvd.code == 1013
+                assert closed.value.rcvd.reason == forwarded
+            sessions = realtime_sidecar_mod.realtime_sidecar_route_tunnel_listeners()[kind]["sessions"]
+            assert sessions["upstream_terminal_close_total"] == 1
+            assert sessions["last_upstream_close_reason"] == forwarded
+        finally:
+            await server.close()
+            upstream.close()
+            await upstream.wait_closed()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("kind", "path"), [("ws", "/ws"), ("yws", "/yws/default")])
+def test_realtime_sidecar_missing_runtime_binding_has_short_retry_hint(
+    monkeypatch: pytest.MonkeyPatch, kind: str, path: str,
+) -> None:
+    ws_port, yws_port = _free_port(), _free_port()
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_port))
+
+    async def unavailable(self, **_kwargs):
+        raise TimeoutError("runtime_binding_unavailable")
+
+    monkeypatch.setattr(RealtimeSidecarServer, "_wait_route_tunnel_target", unavailable)
+
+    async def run():
+        websockets = pytest.importorskip("websockets")
+        server = RealtimeSidecarServer(host="127.0.0.1", port=0)
+        epoch = server._lifecycle_source_epoch
+        await server.start()
+        try:
+            port = ws_port if kind == "ws" else yws_port
+            async with websockets.connect(f"ws://127.0.0.1:{port}{path}", max_size=None) as client:
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as closed:
+                    await asyncio.wait_for(client.recv(), timeout=3)
+                assert closed.value.rcvd.code == 1013
+                assert closed.value.rcvd.reason == "runtime_binding_unavailable;retry_after_ms=3000"
+            sessions = realtime_sidecar_mod.realtime_sidecar_route_tunnel_listeners()[kind]["sessions"]
+            assert sessions["upstream_connect_total"] == 0
+            assert server._lifecycle_source_epoch == epoch
+        finally:
+            await server.close()
+
+    asyncio.run(run())
 
 
 def test_realtime_sidecar_subnet_handshake_failure_does_not_reconnect_loop(

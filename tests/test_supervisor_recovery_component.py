@@ -1,8 +1,45 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
 
 from adaos.apps.supervisor_runtime import RuntimeRecoveryFacts, RuntimeRecoveryPolicy
+
+
+@pytest.mark.asyncio
+async def test_runtime_health_observation_does_not_wait_for_auxiliary_maintenance(monkeypatch):
+    from adaos.apps.supervisor_runtime.monitoring import SupervisorMonitoringService
+
+    service = SupervisorMonitoringService()
+    maintenance_entered = asyncio.Event()
+    release = asyncio.Event()
+    sampled = asyncio.Event()
+    calls = []
+
+    async def maintenance(*_args):
+        maintenance_entered.set()
+        await release.wait()
+
+    async def observe():
+        calls.append(1)
+        if len(calls) >= 2:
+            sampled.set()
+
+    manager = SimpleNamespace(_stopping=False, _maybe_self_heal_runtime=observe)
+    monkeypatch.setattr(service, "_maintenance_loop", maintenance)
+    task = asyncio.create_task(service.run_iteration_loop(
+        manager, SimpleNamespace(logger=SimpleNamespace(warning=lambda *_a, **_k: None)),
+    ))
+    try:
+        await asyncio.wait_for(maintenance_entered.wait(), 1)
+        await asyncio.wait_for(sampled.wait(), 2.5)
+        assert not task.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 2)
 
 
 def _facts(**overrides):
