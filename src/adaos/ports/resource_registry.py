@@ -1,12 +1,15 @@
 """Provisional internal read contract for domain-owned resource registries.
 
-Application and subnet.node adapters exercise separate owner read paths, but
-only the Application provider is currently bound to verified production
-ingress. This remains a provisional internal seam, not a universal wire ABI,
-authorization mechanism or resource store. Existing domain schemas,
-authorities and commands remain authoritative. Qualify subnet scope policy,
-change replay, and the remaining consistency/visibility profiles before
-stabilizing it.
+Application and subnet.node adapters exercise separate owner read paths and
+both have additive Root MCP ingress with owner-specific capability and scope
+checks. Application reads cover the indexed summary catalog and aggregate
+changes; subnet-node reads cover stable local descriptors and their owner
+change sequence. Synthetic dispatcher tests qualify those local paths, not a
+deployed or remote multi-node surface. This remains a provisional internal
+seam, not a universal wire ABI, authorization mechanism or resource store.
+Existing domain schemas, authorities and commands remain authoritative.
+Qualify live caller provisioning, remote scope, retained history, filtered
+visibility and the remaining consistency profiles before stabilizing it.
 """
 
 from __future__ import annotations
