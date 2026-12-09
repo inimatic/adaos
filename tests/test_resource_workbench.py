@@ -4,30 +4,19 @@ import json
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
 from adaos.apps.api import resources as resources_api
-from adaos.domain.personalization_access import SubjectRef
 from adaos.services.development_tickets import DevelopmentTicketService
 from adaos.services.resources import ResourceAccessDenied, ResourceConflict, ResourceWorkbenchService
 
 
-def _client(
-    service: ResourceWorkbenchService,
-    *,
-    verified_owner: SubjectRef | None = None,
-) -> TestClient:
+def _client(service: ResourceWorkbenchService) -> TestClient:
     app = FastAPI()
     app.include_router(resources_api.router, prefix="/api/resources")
     app.dependency_overrides[resources_api._get_service] = lambda: service
-    if verified_owner is not None:
-        async def verify_owner(request: Request) -> None:
-            request.state.adaos_verified_caller = verified_owner
-            request.state.adaos_owner_node_credential = True
-
-        app.dependency_overrides[resources_api.require_token] = verify_owner
     return TestClient(app)
 
 
@@ -557,9 +546,15 @@ def test_resource_api_query_and_operation(tmp_path: Path) -> None:
     assert unsupported.status_code == 400
 
 
-def test_resource_api_uses_verified_caller_for_query_and_operation_audit(tmp_path: Path) -> None:
+def test_resource_api_uses_verified_caller_for_query_and_operation_audit(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "adaos.services.personalization_runtime.current_user_id",
+        lambda: "verified",
+    )
     service = ResourceWorkbenchService(state_dir=tmp_path)
-    client = _client(service, verified_owner=SubjectRef("user", "verified"))
+    client = _client(service)
 
     queried = client.post(
         "/api/resources/query",
