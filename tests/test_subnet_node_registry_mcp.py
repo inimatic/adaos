@@ -101,6 +101,23 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     contracts = {item.id: item for item in mcp_service.list_tool_contracts()}
     assert contracts["subnet.nodes.list"].required_capability == "subnet.nodes.read"
     assert contracts["subnet.nodes.show"].metadata["registry_provider"] == "subnet_nodes"
+    for read_contract in (
+        contracts["subnet.nodes.list"],
+        contracts["subnet.nodes.show"],
+        contracts["subnet.nodes.changes"],
+    ):
+        details = read_contract.output_schema["properties"]["error"]["properties"][
+            "details"
+        ]
+        assert details["properties"]["reason_code"]["maxLength"] == 100
+        assert details["properties"]["reason_code"]["pattern"] == (
+            r"^[a-z][a-z0-9_]*$"
+        )
+        assert details["properties"]["read_status"]["enum"] == [
+            "stale", "partial", "unknown", "unavailable", "invalid", "not_found",
+            "denied", "unsupported", "resync_required",
+        ]
+        assert details["properties"]["retryable"]["type"] == "boolean"
     capability = next(item for item in list_capability_classes() if item["capability"] == "subnet.nodes.read")
     assert capability["default_grants"] == ["owner_token"]
     assert sessions.DEFAULT_CAPABILITY_PROFILES["SubnetObserver"] == ["subnet.nodes.read"]

@@ -35,6 +35,7 @@ MAX_REGISTRY_RESOURCE_REF_LENGTH = 320
 MAX_REGISTRY_REVISION_LENGTH = 200
 MAX_REGISTRY_VISIBILITY_REF_LENGTH = 200
 MAX_REGISTRY_REASON_CODE_LENGTH = 100
+REGISTRY_REASON_CODE_PATTERN = r"^[a-z][a-z0-9_]*$"
 MAX_REGISTRY_PAGE_ITEMS = 100
 DEFAULT_REGISTRY_PAGE_ITEMS = 100
 MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
@@ -48,7 +49,7 @@ RegistryReadFailureStatus = Literal[
     "denied", "unsupported", "resync_required",
 ]
 T_co = TypeVar("T_co", covariant=True)
-_REGISTRY_REASON_CODE = re.compile(r"[a-z][a-z0-9_]*")
+_REGISTRY_REASON_CODE = re.compile(REGISTRY_REASON_CODE_PATTERN)
 
 
 def _valid_resource_revision(value: Any) -> bool:

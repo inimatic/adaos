@@ -24,6 +24,7 @@ from .registry_read_schema import (
     registry_cut_schema as _cut_schema,
     registry_change_batch_schema as _change_batch_schema,
     registry_change_schema as _change_schema,
+    registry_read_error_schema as _read_error_schema,
     registry_read_schema as _read_schema,
     registry_read_witness_properties as _read_witness_properties,
 )
@@ -33,8 +34,14 @@ _CAPABILITY = "subnet.nodes.read"
 _PROVIDER = "subnet_nodes"
 
 
+def _registry_response(result_schema: dict[str, Any]) -> dict[str, Any]:
+    response = root_mcp_response_schema(result_schema)
+    response["properties"]["error"] = _read_error_schema()
+    return response
+
+
 def _response(result: dict[str, Any], required: list[str]) -> dict[str, Any]:
-    return root_mcp_response_schema(schema_object(properties=result, required=required))
+    return _registry_response(schema_object(properties=result, required=required))
 
 
 def _descriptor_schema() -> dict[str, Any]:
@@ -118,7 +125,7 @@ def contracts() -> list[RootMcpToolContract]:
                 "after": _cut_schema(),
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS, "default": DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS},
             }, required=["after"]),
-            output_schema=root_mcp_response_schema(_change_batch_schema(
+            output_schema=_registry_response(_change_batch_schema(
                 cut_schema=_cut_schema(),
                 change_schema=_change_schema(
                     revision_schema={"type": ["integer", "null"], "minimum": 1},

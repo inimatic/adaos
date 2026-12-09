@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import get_args
 
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
+    MAX_REGISTRY_REASON_CODE_LENGTH,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
     REGISTRY_CHANGE_KINDS,
+    REGISTRY_REASON_CODE_PATTERN,
+    RegistryReadFailureStatus,
     REGISTRY_READ_MODES,
 )
 
@@ -77,6 +81,34 @@ def registry_read_witness_properties(*, addressed: bool = False) -> dict[str, ob
             **properties,
         }
     return properties
+
+
+def registry_read_error_schema() -> dict[str, object]:
+    """Return the bounded, typed diagnostics shared by registry error envelopes."""
+    return schema_object(
+        properties={
+            "code": {"type": "string"},
+            "message": {"type": "string"},
+            "details": schema_object(
+                properties={
+                    "reason_code": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": MAX_REGISTRY_REASON_CODE_LENGTH,
+                        "pattern": REGISTRY_REASON_CODE_PATTERN,
+                    },
+                    "read_status": {
+                        "type": "string",
+                        "enum": list(get_args(RegistryReadFailureStatus)),
+                    },
+                    "retryable": {"type": "boolean"},
+                },
+                additional_properties=True,
+            ),
+        },
+        required=["code", "message"],
+        additional_properties=True,
+    )
 
 
 def registry_change_batch_schema(

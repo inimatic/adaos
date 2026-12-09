@@ -9,6 +9,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_REASON_CODE_LENGTH,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    REGISTRY_REASON_CODE_PATTERN,
     RegistryReadConstraint,
     RegistryReadFailureStatus,
 )
@@ -39,7 +40,11 @@ class RegistryReadErrorDetails(TypedDict, total=False):
 
     reason_code: Annotated[
         str | None,
-        {"minLength": 1, "maxLength": MAX_REGISTRY_REASON_CODE_LENGTH},
+        {
+            "minLength": 1,
+            "maxLength": MAX_REGISTRY_REASON_CODE_LENGTH,
+            "pattern": REGISTRY_REASON_CODE_PATTERN,
+        },
     ]
     read_status: RegistryReadFailureStatus
     retryable: bool

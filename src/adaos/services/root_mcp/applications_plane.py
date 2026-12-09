@@ -25,13 +25,20 @@ from .registry_read_schema import (
     registry_change_batch_schema as _registry_change_batch_schema,
     registry_change_schema as _registry_change_schema,
     registry_read_schema as _registry_read_schema,
+    registry_read_error_schema as _registry_read_error_schema,
     registry_read_witness_properties as _registry_read_witness_properties,
 )
 
 
-def result_response(result_schema: Mapping[str, Any]) -> dict[str, Any]:
+def result_response(
+    result_schema: Mapping[str, Any],
+    *,
+    error_schema: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     envelope = deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
     envelope["properties"]["result"] = dict(result_schema)
+    if error_schema is not None:
+        envelope["properties"]["error"] = dict(error_schema)
     return envelope
 
 
@@ -1754,7 +1761,8 @@ def contracts() -> list[RootMcpToolContract]:
                         ),
                     },
                     required=["applications", "page"],
-                )
+                ),
+                error_schema=_registry_read_error_schema(),
             ),
             required_capability="applications.read",
             metadata={
@@ -1782,7 +1790,7 @@ def contracts() -> list[RootMcpToolContract]:
                 change_schema=_registry_change_schema(
                     revision_schema={"type": "integer", "minimum": 1},
                 ),
-            )),
+            ), error_schema=_registry_read_error_schema()),
             required_capability="applications.read",
             metadata={**published, "handler": "applications_changes", "registry_provider": "applications",
                       "read_profile": "aggregate_catalog_changes"},
@@ -1810,7 +1818,8 @@ def contracts() -> list[RootMcpToolContract]:
                                     **_registry_read_witness_properties(addressed=True),
                                 }, required=["resource_ref", "resource_revision", *_registry_read_witness_fields])},
                     required=["application"],
-                )
+                ),
+                error_schema=_registry_read_error_schema(),
             ),
             required_capability="applications.read",
             metadata={
