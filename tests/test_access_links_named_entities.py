@@ -8,23 +8,7 @@ from adaos.services import named_entities
 from adaos.services.yjs import gateway_ws
 
 
-def _patch_registry_store(monkeypatch):
-    store: dict[tuple[str, str], dict[str, object]] = {}
-
-    def _get(ns: str, key: str):
-        value = store.get((ns, key))
-        return dict(value or {})
-
-    def _put(ns: str, key: str, value: dict[str, object]) -> None:
-        store[(ns, key)] = dict(value)
-
-    monkeypatch.setattr(access_links.sqlite_db, "durable_state_get", _get)
-    monkeypatch.setattr(access_links.sqlite_db, "durable_state_put", _put)
-    return store
-
-
 def test_browser_session_metadata_updates_emit_named_entity_invalidation(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     events: list[dict[str, object]] = []
 
     def _emit(kind, previous, current, *, reason, registry_changed):
@@ -80,7 +64,6 @@ def test_browser_session_metadata_updates_emit_named_entity_invalidation(monkeyp
 
 
 def test_browser_endpoint_parent_device_relation_is_durable(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     access_links.touch_browser_session("dev-browser", webspace_id="desktop", online=True)
 
@@ -95,7 +78,6 @@ def test_browser_endpoint_parent_device_relation_is_durable(monkeypatch) -> None
 
 
 def test_browser_snapshot_includes_active_yws_scoped_clients(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         gateway_ws,
@@ -132,7 +114,6 @@ def test_browser_snapshot_includes_active_yws_scoped_clients(monkeypatch) -> Non
 
 
 def test_browser_snapshot_keeps_per_page_zone_metadata(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         gateway_ws,
@@ -163,7 +144,6 @@ def test_browser_snapshot_keeps_per_page_zone_metadata(monkeypatch) -> None:
 
 
 def test_browser_snapshot_marks_parent_online_from_active_yws_peer(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr(access_links, "_now_ts", lambda: 2000.0)
     monkeypatch.setattr(
@@ -198,7 +178,6 @@ def test_browser_snapshot_marks_parent_online_from_active_yws_peer(monkeypatch) 
 
 
 def test_browser_snapshot_merges_policy_name_written_before_runtime_heartbeat(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr(access_links, "_now_ts", lambda: 2000.0)
     monkeypatch.setattr(
@@ -227,7 +206,6 @@ def test_browser_snapshot_merges_policy_name_written_before_runtime_heartbeat(mo
 
 
 def test_browser_snapshot_does_not_trust_stale_persisted_browser_online(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr(gateway_ws, "active_browser_session_snapshot", lambda: {"peers": []})
 
@@ -249,7 +227,6 @@ def test_browser_snapshot_does_not_trust_stale_persisted_browser_online(monkeypa
 
 
 def test_browser_snapshot_marks_parent_and_session_online_from_webrtc_peer(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr(access_links, "_now_ts", lambda: 3000.0)
     monkeypatch.setattr(gateway_ws, "active_browser_session_snapshot", lambda: {"peers": []})
@@ -287,7 +264,6 @@ def test_browser_snapshot_marks_parent_and_session_online_from_webrtc_peer(monke
 
 
 def test_rename_browser_device_name_keeps_endpoint_display_name(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
 
     access_links.touch_browser_session(
@@ -309,7 +285,6 @@ def test_rename_browser_device_name_keeps_endpoint_display_name(monkeypatch) -> 
 
 
 def test_touch_browser_session_splits_device_and_endpoint_names(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
 
     saved = access_links.touch_browser_session(
@@ -331,7 +306,6 @@ def test_touch_browser_session_splits_device_and_endpoint_names(monkeypatch) -> 
 
 
 def test_detach_and_deny_have_distinct_admission_policy(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
 
     access_links.touch_member_link("member-1", online=True, connection_state="connected")
@@ -358,7 +332,6 @@ def test_detach_and_deny_have_distinct_admission_policy(monkeypatch) -> None:
 
 
 def test_touch_member_link_emits_reactivation_event_after_detached_reconnect(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     emitted: list[tuple[str, dict[str, object], str | None]] = []
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr("adaos.services.agent_context.get_ctx", lambda: SimpleNamespace(bus=object()))
@@ -392,10 +365,9 @@ def test_touch_member_link_emits_reactivation_event_after_detached_reconnect(mon
 
 
 def test_redevice_touch_merges_policy_identity_aliases(monkeypatch) -> None:
-    store = _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     canonical = "redevice-5a3a7b0f-b204-41ad-9637-d00898498c54"
-    store[("access_links", "registry")] = {
+    access_links.sqlite_db.durable_state_put("access_links", "registry", {
         "redevices": {
             canonical: {
                 "id": canonical,
@@ -423,7 +395,7 @@ def test_redevice_touch_merges_policy_identity_aliases(monkeypatch) -> None:
                 "endpoint_manifest": {"endpoint_id": "redevice-be511fc0"},
             },
         }
-    }
+    })
 
     saved = access_links.touch_redevice_link(
         "redevice-be511fc0",
@@ -443,7 +415,6 @@ def test_redevice_touch_merges_policy_identity_aliases(monkeypatch) -> None:
 
 
 def test_redevice_touch_preserves_explicit_last_seen(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     monkeypatch.setattr(access_links, "_now_ts", lambda: 5000.0)
 
@@ -574,7 +545,6 @@ def test_access_links_emits_device_presence_transition(monkeypatch) -> None:
 
 
 def test_transport_metadata_emits_lifecycle_without_registry_invalidation(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     calls: list[dict[str, object]] = []
 
     def _emit(_kind, _previous, _current, *, reason, registry_changed):
@@ -590,13 +560,14 @@ def test_transport_metadata_emits_lifecycle_without_registry_invalidation(monkey
 
 
 def test_add_browser_alias_persists_label_and_updates_named_entity_resolution(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     emitted: list[dict[str, object]] = []
     monkeypatch.setattr(access_links, "_emit_entity_event_envelopes", lambda events: emitted.extend(events))
 
     access_links.touch_browser_session(
         "dev-browser",
         webspace_id="desktop",
+        online=True,
+        connection_state="connected",
         browser_family="Edge",
         os_name="Windows",
         form_factor="Desktop",
@@ -642,12 +613,11 @@ def test_add_browser_alias_persists_label_and_updates_named_entity_resolution(mo
 
 
 def test_add_browser_alias_conflict_does_not_mutate_registry(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     emitted: list[dict[str, object]] = []
     monkeypatch.setattr(access_links, "_emit_entity_event_envelopes", lambda events: emitted.extend(events))
 
-    access_links.touch_browser_session("browser-1", webspace_id="desktop")
-    access_links.touch_browser_session("browser-2", webspace_id="desktop")
+    access_links.touch_browser_session("browser-1", webspace_id="desktop", online=True, connection_state="connected")
+    access_links.touch_browser_session("browser-2", webspace_id="desktop", online=True, connection_state="connected")
     first = access_links.add_link_alias("browser", "browser-1", "screen", locale="en")
     emitted.clear()
 
@@ -664,10 +634,9 @@ def test_add_browser_alias_conflict_does_not_mutate_registry(monkeypatch) -> Non
 
 
 def test_add_browser_alias_rejects_stale_base_fingerprint(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     monkeypatch.setattr(access_links, "_emit_entity_event_envelopes", lambda events: None)
 
-    access_links.touch_browser_session("browser-1", webspace_id="desktop")
+    access_links.touch_browser_session("browser-1", webspace_id="desktop", online=True, connection_state="connected")
     registry = named_entities.compact_registry_payload(kind="device.browser", webspace_id="desktop")
     base_fingerprint = registry["items"][0]["fingerprint"]
     access_links.rename_link("browser", "browser-1", "Renamed browser")
@@ -687,11 +656,10 @@ def test_add_browser_alias_rejects_stale_base_fingerprint(monkeypatch) -> None:
 
 
 def test_remove_browser_alias_persists_change_and_updates_resolution(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     emitted: list[dict[str, object]] = []
     monkeypatch.setattr(access_links, "_emit_entity_event_envelopes", lambda events: emitted.extend(events))
 
-    access_links.touch_browser_session("dev-browser", webspace_id="desktop")
+    access_links.touch_browser_session("dev-browser", webspace_id="desktop", online=True, connection_state="connected")
     access_links.add_link_alias("browser", "dev-browser", "work browser", locale="en")
     emitted.clear()
 
@@ -709,11 +677,10 @@ def test_remove_browser_alias_persists_change_and_updates_resolution(monkeypatch
 
 
 def test_deprecate_browser_alias_marks_label_and_updates_resolution(monkeypatch) -> None:
-    _patch_registry_store(monkeypatch)
     emitted: list[dict[str, object]] = []
     monkeypatch.setattr(access_links, "_emit_entity_event_envelopes", lambda events: emitted.extend(events))
 
-    access_links.touch_browser_session("dev-browser", webspace_id="desktop")
+    access_links.touch_browser_session("dev-browser", webspace_id="desktop", online=True, connection_state="connected")
     access_links.add_link_alias("browser", "dev-browser", "work browser", locale="en")
     emitted.clear()
 

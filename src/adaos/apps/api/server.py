@@ -2179,6 +2179,11 @@ def _mount_browser_assets_static(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def _runtime_context(app: FastAPI):
+    from adaos.adapters.db.access_link_store import require_indexed_access_controller
+
+    # An old Supervisor must reject this candidate *before* prewarm becomes
+    # ready, not after retiring its legacy writer during promotion.
+    require_indexed_access_controller()
     # Runtime internals remain lazy so AgentContext initialization completes
     # before gateway and subnet modules resolve their dependencies.
     from adaos.services.yjs.gateway import start_y_server, stop_y_server
@@ -2223,6 +2228,15 @@ async def _runtime_context(app: FastAPI):
         schedule_pending_oauth_ingress_recovery(app.state.ctx)
     except Exception:
         pass
+
+    # Import the old access registry exactly once before this runtime can
+    # accept browser/control work. Passive candidates may only observe an
+    # already initialized store; they must not migrate shared authority.
+    if runtime_shared_state_write_authorized():
+        from adaos.adapters.db.access_link_store import initialize_access_link_store
+
+        with _StartupTimer("initialize_access_link_store"):
+            await asyncio.to_thread(initialize_access_link_store)
 
     try:
         with _StartupTimer("application_registry_projection_epoch_open"):
@@ -4463,6 +4477,16 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
             "reconnect": None,
         }
 
+    from adaos.adapters.db.access_link_store import require_indexed_access_controller
+
+    try:
+        require_indexed_access_controller()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"ok": False, "error": "access_link_store_requires_qualified_supervisor"},
+        ) from exc
+
     boot_readiness = _runtime_boot_readiness_payload()
     if not bool(boot_readiness.get("ready")):
         raise HTTPException(
@@ -4578,6 +4602,24 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
             },
         ) from exc
     os.environ["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] = "1"
+    from adaos.adapters.db.access_link_store import initialize_access_link_store
+
+    try:
+        await asyncio.to_thread(initialize_access_link_store)
+    except Exception as exc:
+        os.environ["ADAOS_RUNTIME_TRANSITION_ROLE"] = previous_transition_role
+        if previous_shared_state_authority is None:
+            os.environ.pop("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", None)
+        else:
+            os.environ["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] = previous_shared_state_authority
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "ok": False,
+                "error": "access_link_store_authority_promotion_failed",
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
     await _restore_runtime_incidents()
     service_start = _schedule_promoted_runtime_service_start(body.reason)
     migration_start = asyncio.create_task(

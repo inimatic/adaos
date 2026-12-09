@@ -10557,6 +10557,10 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         return
     except Exception:
         _ylog.debug("browser access policy check failed webspace=%s dev=%s attempt=%s", webspace_id, dev_id, attempt_id, exc_info=True)
+        # Storage unavailability is not a current permission decision.
+        # Keep reconnect retryable without admitting an unverified writer.
+        await _close_browser_control_busy(websocket)
+        return
     if not _yws_direct_transport_enabled():
         try:
             from adaos.services.access_links import touch_browser_session
@@ -11003,20 +11007,16 @@ async def browser_session_authorize(
         )
     except BrowserControlBusy as exc:
         raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
-    except Exception:
+    except Exception as exc:
         _ylog.debug(
             "browser session authorize policy check failed webspace=%s dev=%s",
             webspace_id,
             dev_id,
             exc_info=True,
         )
-        # Match /yws behavior: policy storage failures must not lock users out.
-        return _browser_auth_response_payload(
-            dev_id=dev_id,
-            webspace_id=webspace_id,
-            allowed=True,
-            reason=None,
-        )
+        # Match /yws: a storage failure is retryable, not positive admission
+        # and not a terminal denial forcing login or invalidating a session.
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
 
 
 def _make_publish_bus(
