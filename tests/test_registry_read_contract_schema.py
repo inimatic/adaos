@@ -80,6 +80,14 @@ def test_root_mcp_registry_change_batches_share_bounded_envelope():
     assert batches[1]["properties"]["changes"]["items"]["properties"]["revision"]["type"] == [
         "integer", "null",
     ]
+    app_change = batches[0]["properties"]["changes"]["items"]
+    subnet_change = batches[1]["properties"]["changes"]["items"]
+    assert app_change["required"] == subnet_change["required"]
+    assert {
+        key: value for key, value in app_change["properties"].items() if key != "revision"
+    } == {
+        key: value for key, value in subnet_change["properties"].items() if key != "revision"
+    }
     for batch in batches:
         fields = batch["properties"]["changes"]["items"]["properties"]
         assert fields["event_ref"]["maxLength"] == MAX_REGISTRY_EVENT_REF_LENGTH

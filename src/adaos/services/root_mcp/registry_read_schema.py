@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
     REGISTRY_READ_MODES,
 )
@@ -91,4 +94,25 @@ def registry_change_batch_schema(
             "has_more": {"type": "boolean"},
         },
         required=["after", "next_cut", "changes", "has_more"],
+    )
+
+
+def registry_change_schema(*, revision_schema: Mapping[str, object]) -> dict[str, object]:
+    """Return the shared change identity with an owner-specific revision shape."""
+    return schema_object(
+        properties={
+            "event_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_REGISTRY_EVENT_REF_LENGTH,
+            },
+            "resource_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH,
+            },
+            "kind": {"type": "string", "enum": ["upsert", "remove"]},
+            "revision": dict(revision_schema),
+        },
+        required=["event_ref", "resource_ref", "kind", "revision"],
     )
