@@ -227,6 +227,8 @@ class RegistryPage(Generic[T_co]):
             self.records or self.next_cursor is not None
         ):
             raise ValueError("failed/resync read cannot expose records or continuation")
+        if self.status != "ready" and self.reason_code is None:
+            raise ValueError("non-ready registry page requires a reason code")
         if self.next_cursor is not None and self.cut is None:
             raise ValueError("page continuation requires a collection cut")
         if self.status == "ready" and self.cut is None:
@@ -313,6 +315,8 @@ class RegistryChangeBatch:
                 raise ValueError("change batch cannot cross registry owners/collections")
         elif self.next_cut is not None or self.changes or self.has_more:
             raise ValueError("failed/resync batch cannot advance or expose changes")
+        elif self.reason_code is None:
+            raise ValueError("non-ready registry change batch requires a reason code")
 
 
 class RegistryReadPort(Protocol[T_co]):

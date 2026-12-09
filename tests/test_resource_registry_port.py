@@ -106,7 +106,11 @@ def test_registry_read_constraint_mapping_is_typed_and_strict():
 def test_resync_does_not_advance_checkpoint_or_expose_changes():
     cut = RegistryCut("hub:owner", "applications", "first")
     change = RegistryChange("event:opaque", "application:demo", "remove")
-    assert RegistryChangeBatch("resync_required", cut).next_cut is None
+    assert RegistryChangeBatch(
+        "resync_required", cut, reason_code="registry_change_gap"
+    ).next_cut is None
+    with pytest.raises(ValueError, match="requires a reason code"):
+        RegistryChangeBatch("resync_required", cut)
     with pytest.raises(ValueError):
         RegistryChangeBatch("resync_required", cut, next_cut=cut)
     with pytest.raises(ValueError):
@@ -174,7 +178,11 @@ def test_registry_records_require_nonblank_resource_ref_and_revision():
 def test_ready_empty_and_unavailable_are_not_the_same_read():
     cut = RegistryCut("hub:owner", "applications", "first")
     assert RegistryPage("ready", cut).records == ()
-    assert RegistryPage("ready", cut) != RegistryPage("unavailable")
+    assert RegistryPage("ready", cut) != RegistryPage(
+        "unavailable", reason_code="registry_read_failed"
+    )
+    with pytest.raises(ValueError, match="requires a reason code"):
+        RegistryPage("unavailable")
     record = RegistryRecord("application:demo", 1, {"title": "Demo"})
     with pytest.raises(ValueError, match="cannot expose"):
         RegistryPage("denied", records=(record,))
@@ -191,7 +199,7 @@ def test_ready_empty_and_unavailable_are_not_the_same_read():
     with pytest.raises(ValueError, match="display page position"):
         RegistryPage("ready", cut, position=-1)
     with pytest.raises(ValueError, match="display page position"):
-        RegistryPage("denied", position=0)
+        RegistryPage("denied", reason_code="registry_access_denied", position=0)
 
 
 def test_registry_page_enforces_shared_maximum():
