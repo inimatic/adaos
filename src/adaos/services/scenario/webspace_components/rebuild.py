@@ -924,6 +924,9 @@ class WebspaceRebuildService:
                 "reason": "scenario_unresolved",
             }
 
+        if scenario_switch_payload_rebuild and request_id and not navigation_can_commit(webspace_id, request_id):
+            return switch_superseded()
+
         event_topic = None
         if requested_action in {"reload", "reset", "scenario_switch_rebuild"}:
             # A scenario materialization owns the declarative document but it

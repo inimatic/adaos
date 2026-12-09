@@ -3670,6 +3670,85 @@ def test_materialized_payload_establishes_selector_authority_before_room_mutatio
     reset_backend_room_update_markers()
 
 
+@pytest.mark.parametrize("outcome", ["accepted", "store_failed", "superseded"])
+def test_exact_room_switch_publishes_only_after_owner_append(outcome):
+    import y_py as Y
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    key = f"gateway-exact-publication-{outcome}"
+    target = "applications"
+    request = f"nav:exact-{outcome}"
+    old_contract = {
+        "generation": "previous", "scenario_id": "web_desktop", "complete": True,
+        "payload_hash": "previous-hash", "navigation_id": "nav:previous",
+    }
+    convergence.publish(key, old_contract)
+    assert convergence.claim_navigation(key, request)
+    runtime._set_webspace_rebuild_status(
+        key, status="running", pending=True, request_id=request,
+        scenario_id=target, materialization=runtime._pending_materialization_snapshot(
+            key, scenario_id=target, snapshot_source="fixture:running"),
+    )
+    resolved = runtime.WebspaceResolverOutputs(
+        webspace_id=key, scenario_id=target, source_mode="workspace",
+        application={
+            "desktop": {"pageSchema": {"id": target, "widgets": []}},
+            "modals": {"apps_catalog": {}, "widgets_catalog": {}},
+        },
+        catalog={"apps": [], "widgets": []}, registry={"modals": [], "widgets": []},
+        installed={"apps": [], "widgets": []}, desktop={}, webio={}, routing={}, skill_decls=[],
+    )
+    payload = runtime._resolved_outputs_to_materialized_payload(resolved)
+    payload["navigation_id"] = request
+    doc = Y.YDoc()
+    calls = []
+
+    class Store:
+        async def write_update(self, update, **kwargs):
+            calls.append((update, kwargs))
+            assert doc.get_map("ui").get("current_scenario") == target
+            assert convergence.snapshot(key)["generation"] == "previous"
+            assert convergence.current_navigation_projection(key)["ready"] is False
+            assert runtime.describe_webspace_rebuild_state(key)["materialization"]["ready"] is False
+            if outcome == "superseded":
+                assert convergence.claim_navigation(key, "nav:new")
+                runtime._set_webspace_rebuild_status(
+                    key, request_id="nav:new", status="scheduled", pending=True,
+                    scenario_id="another", materialization=runtime._pending_materialization_snapshot(
+                        key, scenario_id="another", snapshot_source="fixture:new"),
+                )
+            return outcome != "store_failed"
+
+    room = SimpleNamespace(ydoc=doc, clients=[])
+    try:
+        _, result = asyncio.run(gateway_module._apply_room_materialized_payload(
+            key, Store(), room, payload, reason="scenario_switch_rebuild",
+        ))
+        assert len(calls) == 1
+        if outcome == "accepted":
+            assert result["ready"] is True
+            assert convergence.snapshot(key)["navigation_id"] == request
+            assert convergence.current_navigation_projection(key)["scenario_id"] == target
+            assert runtime.describe_webspace_rebuild_state(key)["materialization"]["ready"] is True
+        else:
+            assert result["ready"] is False
+            assert convergence.snapshot(key)["generation"] == "previous"
+            assert convergence.current_navigation_projection(key)["ready"] is False
+            status = runtime.describe_webspace_rebuild_state(key)
+            assert status["materialization"]["ready"] is False
+            if outcome == "superseded":
+                assert status["request_id"] == "nav:new"
+                assert status["scenario_id"] == "another"
+    finally:
+        gateway_module._AUTHORITATIVE_SCENARIO_LEASES.pop(key, None)
+        reset_backend_room_update_markers()
+        # Native documents must be finalized on the test's owner thread, not
+        # by a later unrelated executor's garbage collection.
+        room = doc = None
+        gc.collect()
+
+
 def test_materialized_payload_force_full_state_replaces_ystore_snapshot(monkeypatch) -> None:
     import y_py as Y
 

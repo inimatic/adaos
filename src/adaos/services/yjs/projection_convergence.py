@@ -82,6 +82,15 @@ def _identity_snapshot(value: Any) -> dict[str, Any]:
     return json.loads(json.dumps(dict(value or {}), default=native_json, allow_nan=False))
 
 
+def detach_projection_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Capture only the strict, JSON-safe fields consumed by publication."""
+    result = {key: contract.get(key) for key in (
+        "generation", "scenario_id", "complete", "payload_hash", "navigation_id",
+    )}
+    result["identity"] = _identity_snapshot(contract.get("identity"))
+    return json.loads(json.dumps(result, allow_nan=False))
+
+
 def claim_navigation(webspace: str, request_id: str) -> bool:
     """Fence at admission, before asynchronous identity or source resolution."""
     with _navigation_gate(webspace), _lock:

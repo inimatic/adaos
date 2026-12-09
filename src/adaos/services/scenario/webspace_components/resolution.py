@@ -23,6 +23,7 @@ from adaos.services.yjs.scenario_projection import (
 from adaos.services.scenario.invocation_surfaces import (
     MaterializedLauncher, local_immutable_ui_source, resolved_launch_surfaces,
 )
+from adaos.services.yjs.projection_convergence import detach_projection_contract, navigation_commit, publish
 
 
 _SHARED_UI_CACHE_LOCK = RLock()
@@ -192,6 +193,41 @@ class WebspaceResolutionOperations:
     validate_application_ui_contract: Any
     write_effective_branch_fingerprints: Any
     workspace_index: Any
+
+
+@dataclass(frozen=True, slots=True)
+class MaterializationPublication:
+    """Private, detached observation of one applied resolver result.
+
+    A caller staging a payload on a private/native document can carry this
+    value to the commit owner without carrying YDoc/YMap objects or publishing
+    readiness before the owner confirms the write.
+    """
+
+    request_id: str | None
+    status_request_id: str | None
+    contract: dict[str, Any]
+    launch_surfaces: list[dict[str, str]] | None
+    materialization: dict[str, Any]
+
+
+def publish_materialization_observation(
+    operations: WebspaceResolutionOperations, webspace_id: str,
+    publication: MaterializationPublication,
+) -> None:
+    request_id = publication.request_id
+    navigation_id = request_id if str(request_id or "").startswith("nav:") else None
+    with navigation_commit(webspace_id, navigation_id):
+        operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
+        publish(webspace_id, publication.contract, launch_surfaces=publication.launch_surfaces)
+        # Never use a newer request's ID for the result of an older apply.
+        current_status_id = (
+            str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
+        )
+        if current_status_id == publication.status_request_id:
+            operations.set_webspace_rebuild_status_if_current(
+                webspace_id, publication.status_request_id, materialization=publication.materialization,
+            )
 
 
 def _strip_authored_review_candidate(value):
@@ -1395,8 +1431,13 @@ class WebspaceResolutionService:
         resolved_branch_fingerprints_override: Mapping[str, Any] | None = None,
         expected_request_id: str | None = None,
         force_selector_write: bool = False,
+        defer_publication: bool = False,
     ) -> None:
+        runtime._last_projection_publication = None
         operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
+        status_request_id = expected_request_id or (
+            str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
+        )
         effective_inputs = inputs or operations.resolver_inputs_type(
             webspace_id=webspace_id,
             scenario_id=str(resolved.scenario_id or ""),
@@ -1492,7 +1533,7 @@ class WebspaceResolutionService:
         )
         persisted_branch_fingerprints = operations.read_effective_branch_fingerprints(registry_map)
 
-        def _update_materialization_snapshot(phase_name: str) -> None:
+        def _materialization_snapshot(phase_name: str) -> dict[str, Any]:
             application = operations.coerce_dict(resolved.application or {})
             desktop = operations.coerce_dict(application.get("desktop") or {})
             modals = operations.coerce_dict(application.get("modals") or {})
@@ -1501,7 +1542,7 @@ class WebspaceResolutionService:
             page_widgets = page_schema.get("widgets") if isinstance(page_schema.get("widgets"), list) else []
             installed = operations.coerce_dict(resolved.installed or {})
             include_catalog = phase_name != "structure"
-            snapshot = operations.build_materialization_snapshot(
+            return operations.build_materialization_snapshot(
                 webspace_id=webspace_id,
                 current_scenario=resolved.scenario_id,
                 has_ui_application=bool(application),
@@ -1531,12 +1572,6 @@ class WebspaceResolutionService:
                 or list(operations.default_materialization_required_branches),
                 snapshot_source=f"semantic_rebuild:{phase_name}",
                 stale=False,
-            )
-            current_request_id = str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
-            operations.set_webspace_rebuild_status_if_current(
-                webspace_id,
-                current_request_id,
-                materialization=snapshot,
             )
 
         def _write_runtime_state(txn: Any) -> None:
@@ -1585,7 +1620,9 @@ class WebspaceResolutionService:
             "data.routing": resolved.routing,
         }
         combined_started = time.perf_counter()
-        with ydoc.begin_transaction() as txn:
+        navigation_id = expected_request_id if str(expected_request_id or "").startswith("nav:") else None
+        with navigation_commit(webspace_id, navigation_id), ydoc.begin_transaction() as txn:
+            operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
             try:
                 projections, node = open_projection(
                     ui_map, txn, projection_scenario, scope, retain=projection_can_be_retained(identity),
@@ -1640,14 +1677,25 @@ class WebspaceResolutionService:
                 _mark_incomplete(txn)
                 raise
         phase_timings_ms["apply_combined_transaction"] = operations.elapsed_ms(combined_started)
-        _update_materialization_snapshot("interactive")
-
         if not defaults_failed:
-            from adaos.services.yjs.projection_convergence import publish
-
-            publish(webspace_id, materialization_contract,
-                    launch_surfaces=getattr(resolved, "launch_surfaces", None)
-                    if str(resolved.source_mode).lower() != "dev" else None)
+            detached_surfaces = None
+            if isinstance(launch_surfaces, list) and str(resolved.source_mode).lower() != "dev":
+                try:
+                    detached_surfaces = json.loads(json.dumps(launch_surfaces, allow_nan=False))
+                except (ValueError, TypeError):
+                    # Preserve ordinary projection publication without
+                    # promoting malformed launch facts to admission.
+                    pass
+            publication = MaterializationPublication(
+                request_id=expected_request_id,
+                status_request_id=status_request_id,
+                contract=detach_projection_contract(materialization_contract),
+                launch_surfaces=detached_surfaces,
+                materialization=_materialization_snapshot("interactive"),
+            )
+            runtime._last_projection_publication = publication
+            if not defer_publication:
+                publish_materialization_observation(operations, webspace_id, publication)
 
         runtime._last_apply_summary = {
             "branch_count": len(target_paths),

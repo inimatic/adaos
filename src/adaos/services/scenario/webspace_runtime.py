@@ -72,6 +72,7 @@ from .webspace_components import (
 )
 from .workflow_runtime import ScenarioWorkflowRuntime
 from .webspace_components.materialization import capture_cpu_timings, source_preparation_timings
+from .webspace_components.resolution import MaterializationPublication, publish_materialization_observation
 
 _log = logging.getLogger("adaos.scenario.webspace_runtime")
 _WS_ID_RE = re.compile(r"[^a-zA-Z0-9-_]+")
@@ -5283,7 +5284,12 @@ def _set_webspace_rebuild_status_if_current(webspace_id: str, request_id: str | 
 
         if request_token.startswith("nav:") and not navigation_is_current(target, request_token):
             return current
-        if (request_token.startswith("nav:") and fields.get("status") in {"scheduled", "running", "ready"}
+        materialization = fields.get("materialization")
+        establishing_readiness = (
+            fields.get("status") in {"scheduled", "running", "ready"}
+            or (isinstance(materialization, Mapping) and materialization.get("ready") is True)
+        )
+        if (request_token.startswith("nav:") and establishing_readiness
                 and not navigation_can_commit(target, request_token)):
             return current
         current_request = str(current.get("request_id") or "").strip()
@@ -5325,6 +5331,22 @@ def _projection_basis_in_doc(ydoc: Any) -> tuple[str, str]:
     if not marker:
         marker = _coerce_dict(_coerce_dict(runtime.get("environment")).get("materialization"))
     return scenario, str(marker.get("generation") or "")
+
+
+def commit_materialization_publication(
+    webspace_id: str, publication: MaterializationPublication | None, *,
+    request_id: str, scenario_id: str,
+) -> None:
+    """Establish the exact resolver receipt only after owner write confirmation."""
+    if (not isinstance(publication, MaterializationPublication)
+            or publication.request_id != request_id
+            or publication.contract.get("navigation_id") != request_id
+            or publication.contract.get("scenario_id") != scenario_id
+            or publication.contract.get("complete") is not True
+            or publication.materialization.get("current_scenario") != scenario_id
+            or publication.materialization.get("ready") is not True):
+        raise RuntimeError("materialization_publication_mismatch")
+    publish_materialization_observation(_resolution_operations(), webspace_id, publication)
 
 
 def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
@@ -5577,6 +5599,7 @@ class WebspaceScenarioRuntime:
         self._last_apply_summary: Dict[str, Any] | None = None
         self._last_apply_phase_timings_ms: Dict[str, float] | None = None
         self._last_materialized_payload: Dict[str, Any] | None = None
+        self._last_projection_publication: MaterializationPublication | None = None
         self._last_rebuild_snapshot_update: bytes | None = None
         self._last_rebuild_state_vector: bytes | None = None
         self._last_worker_diagnostics: Dict[str, Any] | None = None
@@ -6214,6 +6237,7 @@ class WebspaceScenarioRuntime:
         resolved_branch_fingerprints_override: Mapping[str, Any] | None = None,
         expected_request_id: str | None = None,
         force_selector_write: bool = False,
+        defer_publication: bool = False,
     ) -> None:
         _RUNTIME.resolution.apply(
             self,
@@ -6225,6 +6249,7 @@ class WebspaceScenarioRuntime:
             resolved_branch_fingerprints_override=resolved_branch_fingerprints_override,
             expected_request_id=expected_request_id,
             force_selector_write=force_selector_write,
+            defer_publication=defer_publication,
         )
 
     def apply_materialized_payload_to_doc(
@@ -6235,6 +6260,7 @@ class WebspaceScenarioRuntime:
         *,
         expected_request_id: str | None = None,
         materialization_identity: Mapping[str, Any] | None = None,
+        defer_publication: bool = False,
     ) -> WebUIRegistryEntry:
         apply_started = time.perf_counter()
         timings: Dict[str, float] = {}
@@ -6242,6 +6268,7 @@ class WebspaceScenarioRuntime:
         self._last_apply_summary = None
         self._last_apply_phase_timings_ms = None
         self._last_materialized_payload = None
+        self._last_projection_publication = None
 
         stage_started = time.perf_counter()
         payload_branch_fingerprints = _materialized_payload_branch_fingerprints(payload)
@@ -6264,6 +6291,7 @@ class WebspaceScenarioRuntime:
             resolved_branch_fingerprints_override=payload_branch_fingerprints,
             expected_request_id=expected_request_id,
             force_selector_write=True,
+            defer_publication=defer_publication,
         )
         _record_timing(timings, "apply", stage_started)
         apply_phase_timings = _copy_timing_map(self._last_apply_phase_timings_ms) or {}

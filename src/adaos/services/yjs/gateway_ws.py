@@ -60,7 +60,7 @@ from adaos.services.workspaces import ensure_workspace, get_workspace, workspace
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
-from adaos.services.yjs.projection_convergence import NavigationSuperseded
+from adaos.services.yjs.projection_convergence import NavigationSuperseded, navigation_commit
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
     current_ystore_write_metadata,
@@ -8058,7 +8058,7 @@ def _materialized_payload_apply_ready_snapshot(
     except Exception:
         failed_count = 0
     failed_paths = summary.get("failed_paths") if isinstance(summary.get("failed_paths"), list) else []
-    if failed_count > 0 or failed_paths:
+    if failed_count > 0 or failed_paths or summary.get("defaults_failed") is True:
         return None
     try:
         trusted_skip_count = int(summary.get("trusted_fingerprint_unchanged_branches") or 0)
@@ -8216,10 +8216,35 @@ async def _apply_room_materialized_payload(
         phase_timings_ms["total"] = _elapsed_ms_since(total_started)
         return b"", {"ok": False, "ready": False, "error": "missing_materialized_payload", "phase_timings_ms": phase_timings_ms}
     payload_scenario = str(payload.get("scenario_id") or "").strip()
+    navigation_id = str(payload.get("navigation_id") or "").strip()
+    if navigation_id:
+        persist_before_observers = True
     previous_authoritative_scenario = _authoritative_current_scenario(webspace_id)
+    lease_key = _coerce_gateway_webspace_id(webspace_id)
+    owned_lease = None
+
+    def restore_selector_lease_if_owned() -> None:
+        # Scenario equality is insufficient: a newer request can select the
+        # same Application. Only this apply's actual lease may be restored.
+        if owned_lease is None or _AUTHORITATIVE_SCENARIO_LEASES.get(lease_key) is not owned_lease:
+            return
+        try:
+            current = str(ydoc.get_map("ui").get("current_scenario") or "").strip()
+        except Exception:
+            current = ""
+        if previous_authoritative_scenario and current == previous_authoritative_scenario:
+            note_authoritative_current_scenario(
+                webspace_id, previous_authoritative_scenario, reason=f"{reason}:materialized_rollback",
+            )
+        else:
+            _clear_authoritative_current_scenario(webspace_id, reason=f"{reason}:materialized_failed")
+
     try:
         import y_py as Y  # pylint: disable=import-outside-toplevel
-        from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime  # pylint: disable=import-outside-toplevel
+        from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
+            WebspaceScenarioRuntime, commit_materialization_publication,
+            _raise_if_rebuild_request_superseded,
+        )
 
         stage_started = time.perf_counter()
         before = Y.encode_state_vector(ydoc)
@@ -8230,17 +8255,10 @@ async def _apply_room_materialized_payload(
         # an already-connected browser can merge and re-emit its stale selector
         # between the atomic materialization commit and the old post-apply
         # lease publication.
-        navigation_id = str(payload.get("navigation_id") or "").strip()
         if navigation_id:
-            from adaos.services.scenario.webspace_runtime import _raise_if_rebuild_request_superseded
-
             _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
-        if payload_scenario:
-            note_authoritative_current_scenario(
-                webspace_id,
-                payload_scenario,
-                reason=f"{reason}:materialized_prepare",
-            )
+            if not persist_repair or ystore is None:
+                return b"", {"ok": False, "ready": False, "error": "navigation_store_unavailable"}
         suppress_attr = "_suppress_backend_ystore_persist"
         previous_suppress = int(getattr(room, suppress_attr, 0) or 0)
         stage_started = time.perf_counter()
@@ -8256,18 +8274,24 @@ async def _apply_room_materialized_payload(
         try:
             stage_started = time.perf_counter()
             try:
-                with ystore_write_metadata_sync(
+                with navigation_commit(webspace_id, navigation_id or None), ystore_write_metadata_sync(
                     root_names=["ui", "data", "registry", "runtime"],
                     source=f"yjs.gateway_ws.{reason}.materialized_payload",
                     owner="core:yjs_gateway",
                     channel="core.yjs.gateway.materialized_payload",
                     governed=True,
                 ):
+                    if payload_scenario:
+                        note_authoritative_current_scenario(
+                            webspace_id, payload_scenario, reason=f"{reason}:materialized_prepare",
+                        )
+                        owned_lease = _AUTHORITATIVE_SCENARIO_LEASES.get(lease_key)
                     apply_kwargs: dict[str, Any] = {
                         "materialization_identity": materialization_identity,
                     }
                     if navigation_id:
                         apply_kwargs["expected_request_id"] = navigation_id
+                        apply_kwargs["defer_publication"] = True
                     runtime.apply_materialized_payload_to_doc(
                         ydoc,
                         webspace_id,
@@ -8294,8 +8318,10 @@ async def _apply_room_materialized_payload(
         else:
             phase_timings_ms["effective_snapshot_trusted"] = 0.0
         phase_timings_ms["effective_snapshot"] = _elapsed_ms_since(stage_started)
-        ready = bool(snapshot.get("ready"))
+        publication = getattr(runtime, "_last_projection_publication", None)
+        ready = bool(snapshot.get("ready")) and (not navigation_id or publication is not None)
         if not ready:
+            restore_selector_lease_if_owned()
             phase_timings_ms["total"] = _elapsed_ms_since(total_started)
             return b"", {
                 "ok": False,
@@ -8311,7 +8337,7 @@ async def _apply_room_materialized_payload(
             or snapshot.get("current_scenario")
             or ""
         ).strip()
-        if committed_scenario:
+        if committed_scenario and not navigation_id:
             note_authoritative_current_scenario(
                 webspace_id,
                 committed_scenario,
@@ -8414,6 +8440,7 @@ async def _apply_room_materialized_payload(
                 )
             phase_timings_ms["persist_bootstrap_update"] = _elapsed_ms_since(stage_started)
             if not bootstrap_update_persisted:
+                restore_selector_lease_if_owned()
                 phase_timings_ms["total"] = _elapsed_ms_since(total_started)
                 return b"", {
                     "ok": False,
@@ -8424,6 +8451,16 @@ async def _apply_room_materialized_payload(
                 }
         else:
             phase_timings_ms["persist_bootstrap_update"] = 0.0
+        if navigation_id:
+            # For an exact switch the owner append/replace must precede the
+            # public convergence and launch-admission receipt. The document
+            # transaction itself can be visible earlier; it is not readiness.
+            if update and not (bootstrap_update_persisted or full_state_snapshot_persisted):
+                restore_selector_lease_if_owned()
+                return b"", {"ok": False, "ready": False, "error": "navigation_update_not_persisted"}
+            commit_materialization_publication(
+                webspace_id, publication, request_id=navigation_id, scenario_id=payload_scenario,
+            )
         broadcast_marker: dict[str, Any] = {}
         if update:
             stage_started = time.perf_counter()
@@ -8512,30 +8549,24 @@ async def _apply_room_materialized_payload(
             "direct_client_broadcast_failed": int(direct_client_broadcast_failed),
             "direct_client_broadcast_bytes": len(client_broadcast_update or b""),
         }
+    except NavigationSuperseded:
+        restore_selector_lease_if_owned()
+        phase_timings_ms["total"] = _elapsed_ms_since(total_started)
+        return b"", {"ok": False, "ready": False, "error": "navigation_superseded",
+                     "phase_timings_ms": phase_timings_ms}
     except BaseException as exc:
         if _is_control_flow_base_exception(exc):
             raise
-        if payload_scenario and _authoritative_current_scenario(webspace_id) == payload_scenario:
-            if previous_authoritative_scenario:
-                note_authoritative_current_scenario(
-                    webspace_id,
-                    previous_authoritative_scenario,
-                    reason=f"{reason}:materialized_rollback",
-                )
-            else:
-                _clear_authoritative_current_scenario(
-                    webspace_id,
-                    reason=f"{reason}:materialized_failed",
-                )
+        restore_selector_lease_if_owned()
+        error = f"{type(exc).__name__}: {exc}"
         _ylog.warning(
             "YRoom materialized payload apply failed webspace=%s reason=%s: %s",
             webspace_id,
             reason,
-            exc,
-            exc_info=True,
+            error,
         )
         phase_timings_ms["total"] = _elapsed_ms_since(total_started)
-        return b"", {"ok": False, "ready": False, "error": f"{type(exc).__name__}: {exc}", "phase_timings_ms": phase_timings_ms}
+        return b"", {"ok": False, "ready": False, "error": error, "phase_timings_ms": phase_timings_ms}
 
 
 def _write_detached_materialization_ready_marker(
