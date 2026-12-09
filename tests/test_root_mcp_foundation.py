@@ -163,6 +163,9 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
         "adaos_dev",
         "applications",
         "subnet_nodes",
+        "public_sites",
+        "site_studio_entitlements",
+        "users_access",
         "profile_ops",
         "nlu_authoring",
         "context_control",
@@ -175,6 +178,28 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
     assert "subnet.nodes." in subnet_nodes_plane["tool_prefixes"]
     assert "SubnetObserver" in subnet_nodes_plane["capability_profiles"]
     from adaos.services.root_mcp.service import list_tool_contracts
+    from adaos.services.root_mcp.sessions import DEFAULT_CAPABILITY_PROFILES
+
+    all_contracts = list_tool_contracts()
+    for contract in all_contracts:
+        published_by = str((contract.metadata or {}).get("published_by") or "")
+        if published_by.startswith("plane:"):
+            assert published_by.partition(":")[2] in plane_ids
+
+    for plane in plane_registry_payload["planes"]:
+        plane_id = plane["plane_id"]
+        plane_contracts_for_owner = list_tool_contracts(plane_id=plane_id)
+        if not plane_contracts_for_owner:
+            assert plane["enabled"] is False
+        for contract in plane_contracts_for_owner:
+            assert any(
+                contract.id.startswith(prefix)
+                for prefix in plane["tool_prefixes"]
+            ), (plane_id, contract.id)
+        assert all(
+            profile in DEFAULT_CAPABILITY_PROFILES
+            for profile in plane["capability_profiles"]
+        ), plane_id
 
     assert {
         item.id for item in list_tool_contracts(plane_id="subnet_nodes")
