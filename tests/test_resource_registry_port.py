@@ -106,6 +106,10 @@ def test_registry_read_constraint_mapping_is_typed_and_strict():
 def test_resync_does_not_advance_checkpoint_or_expose_changes():
     cut = RegistryCut("hub:owner", "applications", "first")
     change = RegistryChange("event:opaque", "application:demo", "remove")
+    with pytest.raises(ValueError, match="cannot carry a failure reason"):
+        RegistryChangeBatch(
+            "ready", cut, next_cut=cut, reason_code="registry_change_gap"
+        )
     assert RegistryChangeBatch(
         "resync_required", cut, reason_code="registry_change_gap"
     ).next_cut is None
@@ -178,6 +182,8 @@ def test_registry_records_require_nonblank_resource_ref_and_revision():
 def test_ready_empty_and_unavailable_are_not_the_same_read():
     cut = RegistryCut("hub:owner", "applications", "first")
     assert RegistryPage("ready", cut).records == ()
+    with pytest.raises(ValueError, match="cannot carry a failure reason"):
+        RegistryPage("ready", cut, reason_code="registry_read_failed")
     assert RegistryPage("ready", cut) != RegistryPage(
         "unavailable", reason_code="registry_read_failed"
     )

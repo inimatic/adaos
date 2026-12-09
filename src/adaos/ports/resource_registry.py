@@ -229,6 +229,8 @@ class RegistryPage(Generic[T_co]):
             raise ValueError("failed/resync read cannot expose records or continuation")
         if self.status != "ready" and self.reason_code is None:
             raise ValueError("non-ready registry page requires a reason code")
+        if self.status == "ready" and self.reason_code is not None:
+            raise ValueError("ready registry page cannot carry a failure reason code")
         if self.next_cursor is not None and self.cut is None:
             raise ValueError("page continuation requires a collection cut")
         if self.status == "ready" and self.cut is None:
@@ -307,6 +309,8 @@ class RegistryChangeBatch:
         if self.reason_code is not None and not _valid_reason_code(self.reason_code):
             raise ValueError("registry change reason must be a bounded lowercase code")
         if self.status == "ready":
+            if self.reason_code is not None:
+                raise ValueError("ready registry change batch cannot carry a failure reason code")
             if self.next_cut is None:
                 raise ValueError("ready change batch requires a checkpoint")
             if (self.after.authority_ref, self.after.collection_ref) != (
