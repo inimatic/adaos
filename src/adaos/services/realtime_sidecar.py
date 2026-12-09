@@ -4501,7 +4501,11 @@ class RealtimeSidecarServer:
                         client_task.cancel()
                         with contextlib.suppress(Exception):
                             if target_log == "runtime_binding_wait":
-                                await websocket.close(code=1013, reason="runtime_binding_unavailable")
+                                # A verified writer is temporarily absent, not
+                                # a browser reconnect-storm quarantine.
+                                await websocket.close(
+                                    code=1013, reason="runtime_binding_unavailable;retry_after_ms=3000",
+                                )
                             else:
                                 await websocket.close(code=1012, reason="upstream_connect_failed")
                         break

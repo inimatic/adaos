@@ -19,7 +19,10 @@ if TYPE_CHECKING:
     from aiortc import RTCDataChannel
 
 from adaos.services.yjs import gateway_ws as yjs_gateway
-from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control, run_runtime_interactive
+from adaos.services.runtime_executor import (
+    BROWSER_CONTROL_BUSY_CLOSE_REASON, BrowserControlBusy,
+    run_runtime_browser_control, run_runtime_interactive,
+)
 
 _log = logging.getLogger("adaos.webrtc.yjs")
 
@@ -290,7 +293,7 @@ class DataChannelYjsAdapter:
             await run_runtime_browser_control(lambda: DesktopAccessService().require(self.desktop_principal, self._path))
             return True
         except BrowserControlBusy:
-            await self.aclose(1013, "browser_control_busy")
+            await self.aclose(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON)
             return False
         except (PermissionError, ValueError, RuntimeError):
             self._close_for_pressure("desktop_access_denied")
@@ -530,7 +533,7 @@ class DataChannelYjsAdapter:
             self._close_for_pressure("desktop_access_denied")
         access_watch = asyncio.create_task(watch_desktop_access(
             self.desktop_principal, self._path, close_denied,
-            close_busy=lambda: self.aclose(1013, "browser_control_busy"),
+            close_busy=lambda: self.aclose(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON),
         ))
         try:
             acquire_room = getattr(yjs_gateway, "_acquire_yws_room", None)

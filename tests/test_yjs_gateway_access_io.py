@@ -85,7 +85,7 @@ async def test_browser_control_overload_is_retriable_not_access_denied_or_allowe
     monkeypatch.setattr(gateway_ws, "_accept_websocket", AsyncMock(return_value=True))
     monkeypatch.setattr(gateway_ws, "_acquire_yws_room", AsyncMock(side_effect=AssertionError("must not admit")))
     await gateway_ws._yws_impl(websocket, "desktop")
-    websocket.close.assert_awaited_once_with(code=1013, reason="browser_control_busy")
+    websocket.close.assert_awaited_once_with(code=1013, reason="browser_control_busy;retry_after_ms=3000")
 
 
 @pytest.mark.asyncio

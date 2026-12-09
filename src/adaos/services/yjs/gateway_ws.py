@@ -77,6 +77,7 @@ from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
 from adaos.services.runtime_executor import (
+    BROWSER_CONTROL_BUSY_CLOSE_REASON,
     BrowserControlBusy, run_runtime_browser_control, run_runtime_attachment_control,
 )
 
@@ -9874,7 +9875,7 @@ async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = 
     """Backpressure is retriable transport state, never an authentication result."""
     if accepted or await _accept_websocket(websocket, channel="browser.control.busy"):
         with contextlib.suppress(Exception):
-            await websocket.close(code=1013, reason="browser_control_busy")
+            await websocket.close(code=1013, reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
 
 
 async def ensure_webspace_ready(webspace_id: str, scenario_id: str | None = None) -> None:
@@ -10528,7 +10529,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     try:
         room_ref = await _acquire_yws_room(webspace_id, dev_id, yws_attempt_id=attempt_id)
     except BrowserControlBusy:
-        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason="browser_control_busy")
+        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
         await _close_browser_control_busy(websocket, accepted=True)
         return
     except asyncio.TimeoutError:
@@ -11893,6 +11894,7 @@ async def _process_events_command_impl(
         return None
 
     if kind == "desktop.scenario.set":
+        started = time.monotonic()
         payload = dict(payload or {})
         target = payload.get("scenario_id")
         trace = _record_command_trace(
@@ -11951,7 +11953,13 @@ async def _process_events_command_impl(
                     request_client=str(client_label or "").strip() or None,
                     **({"request_id": str(payload["navigation_id"])[:256]} if payload.get("navigation_id") else {}),
                 )
-                await _ack(bool(result.get("accepted", result.get("ok", True))), data=result)
+                accepted = bool(result.get("accepted", result.get("ok", True)))
+                _ylog.info(
+                    "desktop.scenario.set ws receipt webspace=%s scenario=%s navigation=%s accepted=%s elapsed_ms=%.1f",
+                    target_webspace, target, str(payload.get("navigation_id") or "-"),
+                    accepted, (time.monotonic() - started) * 1000,
+                )
+                await _ack(accepted, data=result)
             except NavigationSuperseded as exc:
                 await _ack(False, error=exc.code)
             except Exception as exc:
