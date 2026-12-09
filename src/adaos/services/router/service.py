@@ -6086,6 +6086,10 @@ class RouterService:
             language = meta.get('locale') or meta.get('language_code') or ('ru' if re.search('[а-яА-Я]', label) else 'en')
             refusal = interpretation_refusal_text(failure, locale=language) if channel_id == 'builder' else None
             reason = topic_refusal_reason(failure) if channel_id == 'builder' else None
+            if channel_id == 'builder' and error_class == 'BuilderProjectCatalogBusy':
+                from adaos.services.builder.surface import builder_turn_decision
+                refusal = builder_turn_decision("project_catalog_busy", language)
+                reason = "project_catalog_busy"
             response = {
                 "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
@@ -6564,21 +6568,30 @@ class RouterService:
             # Ensure voice chat history is updated even if io.out.chat.append routing breaks.
             ingress_id = None
             ingress_thread = None
+            ingress_catalog_busy = False
             if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
                 from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
                 # Do not trust a client-supplied historical author marker.
                 # The invocation identifies the user who actually owns this
                 # admitted Router turn; future draft recovery can use it.
                 meta.pop("verified_user_ref", None)
+                meta.pop("builder_route_resolution", None)
+                meta.pop("builder_requested_topic", None)
                 ingress_id = dialog_source_message_id(ws)
                 if ingress_id:
                     verified_actor = (current_invocation() or {}).get("conversation_actor_id") or ""
                     if verified_actor.startswith("user:") and verified_actor[5:]:
                         meta["verified_user_ref"] = verified_actor
-                    from adaos.services.builder.dialogue_ingress import route_thread
+                    from adaos.services.builder.dialogue_ingress import route_thread, retain_unresolved_route
+                    from adaos.services.mutation_lock import MutationLockTimeout
                     route_context = _voice_message_dialog_context(ws, {"from": "user", "text": text, "_meta": meta})
-                    ingress_thread = await asyncio.to_thread(route_thread, ws, route_context["conversation_id"],
-                                                              _voice_chat_topic_id_from_sources(meta, payload), meta)
+                    requested_topic = _voice_chat_topic_id_from_sources(meta, payload)
+                    try:
+                        ingress_thread = await asyncio.to_thread(route_thread, ws, route_context["conversation_id"],
+                                                                  requested_topic, meta)
+                    except MutationLockTimeout:
+                        ingress_thread = retain_unresolved_route(ws, requested_topic, meta)
+                        ingress_catalog_busy = True
                     # All projections of this admitted message must use the
                     # owner-resolved topic, not a stale asynchronous UI binding.
                     meta["thread_id"] = ingress_thread
@@ -6635,6 +6648,11 @@ class RouterService:
             except Exception:
                 pass
             _log_voice_phase("publish_user_echo")
+
+            if ingress_catalog_busy:
+                await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
+                                                 error_class="BuilderProjectCatalogBusy")
+                return
 
             async def dispatch_followup(utterance: str) -> bool:
                 try:

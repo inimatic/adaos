@@ -5060,7 +5060,7 @@ def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner
     with _sql().connect() as con:  # type: ignore[union-attr]
         con.row_factory = sqlite3.Row
         row = con.execute(
-            """SELECT m.message_id AS source_message_id, m.conversation_id, m.thread_id, m.text, m.seq
+            """SELECT m.message_id AS source_message_id, m.conversation_id, m.thread_id, m.text, m.seq, m.meta_json
                FROM conversation_messages m JOIN conversation_conversations c USING (conversation_id)
                WHERE m.message_id=? AND m.webspace_id=? AND m.channel_id=? AND m.owner=?
                  AND c.owner=m.owner AND m.role='user' AND m.redaction_state='active'""",
@@ -5107,6 +5107,8 @@ def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner
     messages.append({"id": message_id, "role": "user"})
     return {**topic, "source_message_id": message_id, "text": row["text"],
             "conversation_context": {**topic, "messages": messages},
+            **({"route_resolution": "registry_busy"} if channel_id == "builder" and
+               _json_load(row["meta_json"], {}).get("builder_route_resolution") == "registry_busy" else {}),
             **({"discussion_context": discussion} if discussion is not None else {})}
 
 

@@ -145,6 +145,8 @@ _TURN_DECISIONS = {
                                   "ru": "Условия плана обсуждения изменились. Черновик сохранён. Попросите показать и утвердить актуальный план; работа не запущена."},
     "dialogue_research_unavailable": {"en": "Public search is unavailable with this selected model. No paid fallback or application action was started. Try public research later or select a model that supports web search.",
                                       "ru": "Публичный поиск недоступен у выбранной модели. Другой тариф и действия приложения не запускались. Повторите поиск позже или выберите модель с поддержкой поиска."},
+    "project_catalog_busy": {"en": "The application catalog is being updated. Your request is retained in Builder intake; its project could not be verified yet. No model or work was started. Repeat the request in the selected project when the catalog is ready.",
+                             "ru": "Каталог приложений обновляется. Запрос сохранён во входящем диалоге Builder: пока нельзя проверить проект. Модель и работа не запускались. Повторите запрос в выбранном проекте, когда каталог будет готов."},
 }
 
 

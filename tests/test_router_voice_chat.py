@@ -1547,7 +1547,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     dialog_runtime.reset_all()
 
 
-@pytest.mark.parametrize("runtime", ["workspace", "trial"])
+@pytest.mark.parametrize("runtime", ["workspace", "trial", "catalog_busy"])
 async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypatch, runtime) -> None:
     from adaos.services import conversation_store, dialog_runtime
     from adaos.services.agent_context import get_ctx as actual_ctx
@@ -1619,6 +1619,16 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
         authority = SimpleNamespace(application_id="adaos_builder", release_digest="exact-release", runtime_root_ref="trial:candidate")
         monkeypatch.setattr(router_service_module, "selected_application", lambda *a, **k: authority)
         monkeypatch.setattr(router_service_module, "selected_trial_exact", exact)
+    if runtime == "catalog_busy":
+        from adaos.services.policy import invocation
+        from adaos.services.builder import dialogue_ingress
+        from adaos.services.mutation_lock import MutationLockTimeout
+
+        busy_source = "m.dialog.catalog-busy-test"
+        monkeypatch.setattr(invocation, "dialog_source_message_id", lambda _ws: busy_source)
+        def busy(*args, **kwargs):
+            raise MutationLockTimeout("registry projection is busy")
+        monkeypatch.setattr(dialogue_ingress, "route_thread", busy)
     monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(
         run_tool=_run_tool if runtime == "workspace" else forbidden, run_dev_tool=forbidden))
     dialog_runtime.reset_all()
@@ -1652,6 +1662,16 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
     await _drain_voice_chat_persist(router)
 
     assert seen_nlu == []
+    if runtime == "catalog_busy":
+        assert not calls
+        retained = conversation_store.get_message(busy_source)
+        assert retained and retained["text"] == "Объясни слово «стоп». Ничего не отменяй."
+        assert retained["_meta"]["builder_route_resolution"] == "registry_busy"
+        replies = conversation_store.list_messages(retained["conversation_id"])
+        assert any("No model or work was started" in m["text"] or "Модель и работа не запускались" in m["text"] for m in replies)
+        await router.stop()
+        dialog_runtime.reset_all()
+        return
     assert calls
     assert calls[0][0:2] == ("builder_skill", "chat")
     assert calls[0][2]["text"] == "Объясни слово «стоп». Ничего не отменяй."

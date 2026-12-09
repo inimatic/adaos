@@ -82,6 +82,17 @@ def test_current_turn_binds_persisted_message_and_primary_project(monkeypatch):
     with verified_caller(SubjectRef("user", "alice")), active("three"):
         message(dialog_source_message_id(ws), "prompt-project:skill:dependency", "where am I?")
         assert current_turn()["reason"] == "project_topic_unresolved"
+    with verified_caller(SubjectRef("user", "alice")), active("catalog-busy"):
+        metadata = {"verified_user_ref": "user:alice"}
+        pending = dialogue_ingress.retain_unresolved_route(ws, thread, metadata)
+        source = dialog_source_message_id(ws)
+        assert pending == links.builder_intake_thread(ws, "user:alice")
+        store.append_message(**address, thread_id=pending, channel_id="builder", text="Keep this request", role="user",
+                             payload={"id": source}, meta=metadata)
+        assert store.owned_user_turn(source, webspace_id=ws, channel_id="builder", owner=links.BUILDER_OWNER)["route_resolution"] == "registry_busy"
+        assert current_turn()["reason"] == "project_catalog_busy"
+        assert dialogue_ingress.verified_followup(ws, "Keep this request", "voice_chat", {
+            **metadata, "source_message_id": source, "thread_id": pending}) is None
     assert current_turn()["status"] == "unavailable"
 
 

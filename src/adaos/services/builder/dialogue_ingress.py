@@ -285,10 +285,25 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
     return explicit or requested
 
 
+def retain_unresolved_route(workspace, requested_thread, metadata):
+    """Retain an authenticated turn without authorizing a stale project target.
+
+    The registry may be rebuilding while the browser has a visible project.
+    Do not execute on that unverified target or fall through to general NLU.
+    A retry is a new turn after the owner can verify the requested destination.
+    """
+    invocation = current_invocation() or {}
+    focus = invocation.get("conversation_focus_ref") or invocation.get("conversation_actor_id")
+    metadata["builder_route_resolution"] = "registry_busy"
+    metadata["builder_requested_topic"] = str(requested_thread or "")[:180]
+    return conversation_links.builder_intake_thread(workspace, focus)
+
+
 def verified_followup(workspace, text, route_id, metadata):
     """The explicitly addressed Builder channel is not the ambient active agent."""
     source = dialog_source_message_id(workspace)
-    if not source or metadata.get("source_message_id") != source or not metadata.get("thread_id"):
+    if (not source or metadata.get("source_message_id") != source or not metadata.get("thread_id")
+            or metadata.get("builder_route_resolution") == "registry_busy"):
         return None
     conversation_id = conversation_links.builder_conversation_id(workspace, metadata.get("conversation_id"))
     meta = {**metadata, "dialog_channel_id": conversation_links.BUILDER_CHANNEL_ID,
@@ -358,6 +373,8 @@ def current_turn() -> dict:
                                                   discussion_source_allowed=authored_by_current_user)
         if not turn:
             return _unavailable("source_message_unavailable", "reopen_original_topic")
+        if turn.get("route_resolution") == "registry_busy":
+            return _unavailable("project_catalog_busy", "retry_after_catalog_ready")
         locale = _turn_locale(meta, user["id"])
     thread = turn["thread_id"]
     base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],
