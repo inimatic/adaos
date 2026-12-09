@@ -139,6 +139,16 @@ def test_cursor_does_not_survive_a_new_projection_epoch(reader):
     r.projection.navigation.rebuild(r.store)
     result = page(r, cursor=first.next_cursor)
     assert result.status == "resync_required" and not result.records
+    at_least = r.provider.query(
+        {"limit": 1}, actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint("at_least", first.cut),
+    )
+    assert at_least.status == "resync_required" and not at_least.records
+    exact = r.provider.query(
+        {"limit": 1}, actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint("exact", first.cut),
+    )
+    assert exact.status == "resync_required" and not exact.records
 
 
 def aggregate_page(r, *, read=RegistryReadConstraint(), **request):
