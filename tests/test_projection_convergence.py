@@ -226,6 +226,38 @@ def test_nonprefixed_navigation_receipt_cannot_write_late_ready_status():
         runtime._raise_if_rebuild_request_superseded(key, "legacy-first")
 
 
+@pytest.mark.parametrize("request_id", ["nav:prepared", "legacy-prepared"])
+def test_prepared_payload_does_not_establish_effective_navigation_readiness(request_id):
+    from types import SimpleNamespace
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.scenario.webspace_components.materialization_runtime import _observe_resolved_payload
+
+    webspace = f"prepared-observation-{request_id}"
+    assert convergence.claim_navigation(webspace, request_id, target=convergence.NavigationTarget("editor"))
+    pending = runtime._pending_materialization_snapshot(webspace, scenario_id="editor", snapshot_source="fixture")
+    runtime._set_webspace_rebuild_status(
+        webspace, action="scenario_switch_rebuild", request_id=request_id, status="running",
+        pending=True, scenario_id="editor", materialization=pending,
+    )
+    _observe_resolved_payload(
+        runtime._materialization_operations(), webspace, request_id,
+        SimpleNamespace(scenario_id="editor"), None, snapshot_source="semantic_rebuild:cache",
+    )
+    status = runtime.describe_webspace_rebuild_state(webspace)
+    assert status["materialization"]["ready"] is False
+    assert status["payload_preparation"] == {
+        "state": "resolved", "scenario_id": "editor", "source": "semantic_rebuild:cache",
+    }
+    assert convergence.current_navigation_projection(webspace)["ready"] is False
+    assert convergence.claim_navigation(webspace, "nav:new")
+    runtime._set_webspace_rebuild_status(webspace, request_id="nav:new", status="scheduled", scenario_id="next")
+    _observe_resolved_payload(
+        runtime._materialization_operations(), webspace, request_id,
+        SimpleNamespace(scenario_id="editor"), None, snapshot_source="late",
+    )
+    assert runtime.describe_webspace_rebuild_state(webspace)["payload_preparation"] is None
+
+
 def test_background_refresh_fence_prefers_claim_then_published_navigation():
     convergence.publish(
         "isolated",

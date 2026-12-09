@@ -101,6 +101,47 @@ class WebspaceMaterializationOperations:
     ystore_write_metadata: Any
 
 
+def _observe_resolved_payload(
+    operations: WebspaceMaterializationOperations, webspace_id: str, request_id: str | None,
+    resolved: Any, inputs: Any, *, snapshot_source: str, navigation: bool | None = None,
+) -> None:
+    if not request_id:
+        return
+    from adaos.services.yjs.projection_convergence import navigation_request_known
+
+    if navigation is None:
+        navigation = request_id.startswith("nav:") or navigation_request_known(webspace_id, request_id)
+    if navigation:
+        # Resolver output is a private candidate, including an exact cache
+        # hit. Only owner apply/append/publication establishes the effective
+        # Webspace readiness. Do not build a second ready snapshot here.
+        operations.set_webspace_rebuild_status_if_current(
+            webspace_id, request_id, payload_preparation={
+                "state": "resolved",
+                "scenario_id": str(resolved.scenario_id or ""),
+                "source": snapshot_source,
+            },
+        )
+        return
+    # Candidate/startup preparation retains its existing non-navigation
+    # contract. It is not an exact navigation receipt.
+    contract = operations.coerce_dict(inputs.metadata.get("materialization") or {})
+    if not contract:
+        contract = operations.scenario_materialization_contract(resolved.scenario_id, source_mode=resolved.source_mode)
+    snapshot = operations.build_materialization_snapshot_from_resolved(
+        webspace_id=webspace_id,
+        resolved=resolved,
+        compatibility_presence=inputs.compatibility_cache_presence,
+        rebuild_state=operations.describe_webspace_rebuild_state(webspace_id),
+        required_branches=operations.normalize_materialization_required_branches(contract)
+        or list(operations.default_materialization_required_branches),
+        snapshot_source=snapshot_source,
+        phase_name="complete",
+        stale=False,
+    )
+    operations.set_webspace_rebuild_status_if_current(webspace_id, request_id, materialization=snapshot)
+
+
 class WebspaceMaterializationService:
     @_release_failed_native_frames
     async def resolve_payload(
@@ -122,9 +163,14 @@ class WebspaceMaterializationService:
         """Resolve a materialized payload without mutating an intermediate YDoc."""
         materialize_started = time.perf_counter()
         timings: Dict[str, float] = {}
+        from adaos.services.yjs.projection_convergence import navigation_request_known
+
+        interactive = bool(request_id and (
+            request_id.startswith("nav:") or navigation_request_known(webspace_id, request_id)
+        ))
 
         async def run_observed_cpu(stage, function, *args, **kwargs):
-            with capture_cpu_timings(timings, stage, interactive=str(request_id or "").startswith("nav:")):
+            with capture_cpu_timings(timings, stage, interactive=interactive):
                 runner = operations.run_materialization_sources if stage.startswith("prepare_") else operations.run_materialization_cpu
                 return await runner(function, *args, **kwargs)
 
@@ -243,30 +289,13 @@ class WebspaceMaterializationService:
                 started_at=materialize_started,
             )
             resolved = operations.resolved_outputs_from_cache_payload(payload)
-            inputs = operations.materialized_payload_inputs(
-                webspace_id,
-                payload,
-                resolved,
-                materialization_identity=materialization_identity,
+            inputs = None if interactive or not request_id else operations.materialized_payload_inputs(
+                webspace_id, payload, resolved, materialization_identity=materialization_identity,
             )
-            materialization_contract = operations.coerce_dict(inputs.metadata.get("materialization") or {})
-            materialization_snapshot = operations.build_materialization_snapshot_from_resolved(
-                webspace_id=webspace_id,
-                resolved=resolved,
-                compatibility_presence=inputs.compatibility_cache_presence,
-                rebuild_state=operations.describe_webspace_rebuild_state(webspace_id),
-                required_branches=operations.normalize_materialization_required_branches(materialization_contract)
-                or list(operations.default_materialization_required_branches),
-                snapshot_source="semantic_rebuild:payload_worker",
-                phase_name="complete",
-                stale=False,
+            _observe_resolved_payload(
+                operations, webspace_id, request_id, resolved, inputs,
+                snapshot_source="semantic_rebuild:payload_worker", navigation=interactive,
             )
-            if str(request_id or "").strip():
-                operations.set_webspace_rebuild_status_if_current(
-                    webspace_id,
-                    request_id,
-                    materialization=materialization_snapshot,
-                )
             return resolved.to_registry_entry()
 
         operational_doc_started = time.perf_counter()
@@ -349,29 +378,10 @@ class WebspaceMaterializationService:
 
         operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
         runtime._last_materialized_payload = payload
-        materialization_contract = operations.coerce_dict(inputs.metadata.get("materialization") or {})
-        if not materialization_contract:
-            materialization_contract = operations.scenario_materialization_contract(
-                resolved.scenario_id,
-                source_mode=resolved.source_mode,
-            )
-        materialization_snapshot = operations.build_materialization_snapshot_from_resolved(
-            webspace_id=webspace_id,
-            resolved=resolved,
-            compatibility_presence=inputs.compatibility_cache_presence,
-            rebuild_state=operations.describe_webspace_rebuild_state(webspace_id),
-            required_branches=operations.normalize_materialization_required_branches(materialization_contract)
-            or list(operations.default_materialization_required_branches),
-            snapshot_source="semantic_rebuild:payload_only",
-            phase_name="complete",
-            stale=False,
+        _observe_resolved_payload(
+            operations, webspace_id, request_id, resolved, inputs,
+            snapshot_source="semantic_rebuild:payload_only", navigation=interactive,
         )
-        if str(request_id or "").strip():
-            operations.set_webspace_rebuild_status_if_current(
-                webspace_id,
-                request_id,
-                materialization=materialization_snapshot,
-            )
 
         stage_started = time.perf_counter()
         entry = resolved.to_registry_entry()

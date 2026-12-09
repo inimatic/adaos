@@ -4939,6 +4939,8 @@ def _pending_materialization_snapshot(
 def _set_webspace_rebuild_status(webspace_id: str, **fields: Any) -> dict[str, Any]:
     target = str(webspace_id or "").strip()
     current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
+    if "request_id" in fields and fields["request_id"] != current.get("request_id"):
+        current.pop("payload_preparation", None)
     current.update(fields)
     if str(current.get("status") or "").strip() == "ready" and "invalidation_reason" not in fields:
         current.pop("invalidation_reason", None)
@@ -5429,6 +5431,8 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
         "scenario_id": str(current.get("scenario_id") or "") or None,
         "scenario_resolution": str(current.get("scenario_resolution") or "") or None,
         "overlay_persistence": overlay_persistence,
+        "payload_preparation": dict(current["payload_preparation"])
+        if isinstance(current.get("payload_preparation"), Mapping) else None,
         "switch_mode": str(current.get("switch_mode") or "") or None,
         "invalidation_reason": str(current.get("invalidation_reason") or "") or None,
         "requested_at": current.get("requested_at"),
