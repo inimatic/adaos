@@ -120,6 +120,7 @@ from adaos.services.runtime_topology import (
     DEFAULT_LOOPBACK_HOST,
     DEFAULT_RUNTIME_PORT,
     DEFAULT_SUPERVISOR_PORT,
+    runtime_shutdown_completion_timeout_sec,
     supervisor_base_from_env,
 )
 from adaos.services.zone_hosts import DEFAULT_PUBLIC_ROOT_BASE_URL
@@ -7899,6 +7900,17 @@ class SupervisorManager:
                     profile_session_id or None,
                     shutdown_error,
                 )
+            if shutdown_requested:
+                # A successful response admits a delayed shutdown, rather than
+                # proving that ASGI and the final Yjs checkpoint have completed.
+                graceful_wait_sec = max(
+                    graceful_wait_sec,
+                    runtime_shutdown_completion_timeout_sec(signal_delay_sec=signal_delay_sec),
+                )
+                _LOG.info(
+                    "supervisor waiting for admitted runtime shutdown reason=%s pid=%s completion_timeout_sec=%.2f",
+                    reason, getattr(proc, "pid", None), graceful_wait_sec,
+                )
             finalize_wait_deadline = time.time() + float(_runtime_profile_finalize_wait_sec())
             if shutdown_requested and profile_mode != "normal" and profile_session_id:
                 _LOG.info(
@@ -9179,7 +9191,14 @@ class SupervisorManager:
         signal_delay_sec: float,
         reason: str,
     ) -> dict[str, Any]:
-        graceful_deadline = time.time() + max(3.0, float(drain_timeout_sec) + float(signal_delay_sec) + 3.0)
+        # The preceding shutdown request may have been admitted even when its
+        # response was lost. Honor the same completion budget as ordinary
+        # Core retirement before entering the forced-stop ladder.
+        graceful_deadline = time.time() + max(
+            3.0,
+            float(drain_timeout_sec) + float(signal_delay_sec) + 3.0,
+            runtime_shutdown_completion_timeout_sec(signal_delay_sec=signal_delay_sec),
+        )
         while time.time() < graceful_deadline:
             proc = self._proc
             if proc is None or proc.poll() is not None:

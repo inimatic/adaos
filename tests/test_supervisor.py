@@ -5421,6 +5421,86 @@ def test_supervisor_countdown_worker_continues_when_shutdown_request_fails_but_r
     assert attempt["state"] == "active"
 
 
+@pytest.mark.parametrize("update_path", [False, True])
+def test_runtime_retirement_allows_asgi_drain_and_checkpoint(monkeypatch, tmp_path, update_path) -> None:
+    """A healthy retire may finish ASGI work after the old 8s process deadline."""
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.delenv("ADAOS_RUNTIME_ASGI_DRAIN_TIMEOUT_SEC", raising=False)
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.graceful-checkpoint"
+    timeline = {"now": 0.0, "checkpoint": False}
+
+    class _Proc:
+        pid = 42
+        _adaos_runtime_instance_id = "runtime.graceful-checkpoint"
+
+        def poll(self):
+            # The synthetic runtime finishes its remaining requests after 30s
+            # and writes its final verified document checkpoint 10s later.
+            if timeline["now"] >= 40.0:
+                timeline["checkpoint"] = True
+                return 0
+            return None
+
+        def terminate(self):
+            pytest.fail("healthy admitted runtime was terminated before checkpoint")
+
+        def kill(self):
+            pytest.fail("healthy admitted runtime was killed before checkpoint")
+
+    proc = _Proc()
+    manager._proc = proc
+
+    async def _fake_sleep(value: float) -> None:
+        timeline["now"] += float(value)
+
+    def _unexpected_force(**_kwargs):
+        pytest.fail("healthy admitted runtime reached forced-stop ladder")
+
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(supervisor.time, "time", lambda: timeline["now"])
+    monkeypatch.setattr(manager, "_runtime_shutdown_owner_matches", lambda *_args: True)
+    monkeypatch.setattr(manager, "_record_forced_runtime_stop_marker", _unexpected_force)
+    monkeypatch.setattr(
+        supervisor.requests, "post",
+        lambda *_args, **_kwargs: SimpleNamespace(status_code=200, text='{"ok":true,"accepted":true}'),
+    )
+
+    if update_path:
+        result = asyncio.run(manager._ensure_runtime_stopped_for_update(
+            drain_timeout_sec=5.0, signal_delay_sec=0.25, reason="test.update_checkpoint",
+        ))
+        assert result["ok"] is True
+        assert result["forced"] is False
+    else:
+        asyncio.run(manager._terminate_proc_locked(
+            proc=proc, graceful=True, reason="test.restart_checkpoint", lifecycle_scope="runtime_retire",
+        ))
+    assert timeline["checkpoint"] is True
+
+
+def test_rejected_runtime_shutdown_keeps_short_recovery_wait(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.rejected-shutdown"
+    proc = SimpleNamespace(
+        pid=42, _adaos_runtime_instance_id="runtime.rejected-shutdown", poll=lambda: None,
+    )
+    manager._proc = proc
+    monkeypatch.setattr(manager, "_runtime_shutdown_owner_matches", lambda *_args: True)
+    monkeypatch.setattr(
+        supervisor.requests, "post",
+        lambda *_args, **_kwargs: SimpleNamespace(status_code=409, text="instance mismatch"),
+    )
+    terminate = AsyncMock()
+    monkeypatch.setattr(manager._process_supervisor, "terminate_process", terminate)
+    asyncio.run(manager._terminate_proc_locked(
+        proc=proc, graceful=True, reason="test.rejected_shutdown", lifecycle_scope="runtime_retire",
+    ))
+    assert terminate.await_count == 1
+    assert terminate.await_args.kwargs["graceful_wait_sec"] == 8.0
+
+
 def test_ensure_runtime_stopped_for_update_forces_hung_process(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
