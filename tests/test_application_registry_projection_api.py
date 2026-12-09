@@ -41,6 +41,57 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     assert payload["startup_status"] == "untrusted_rebuild"
 
 
+def test_application_registry_diagnostics_api_surfaces_invalid_database(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    db_path = state_dir / "applications" / "registry.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    db_path.write_bytes(b"not a SQLite database")
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: str(state_dir)))
+
+    app = FastAPI()
+    app.include_router(registry_api.router, prefix="/api/application-registry")
+    app.dependency_overrides[require_token] = lambda: None
+    app.dependency_overrides[registry_api.get_ctx] = lambda: ctx
+    client = TestClient(app)
+
+    response = client.get("/api/application-registry/diagnostics")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["startup_status"] == "invalid"
+    assert payload["startup_status_reason"] == "sqlite_database_invalid"
+    assert payload["trusted_snapshot"]["trusted_snapshot"] is False
+    assert payload["projection_status"] == "invalid"
+    assert payload["diagnostics_available"] is False
+    assert payload["diagnostics_error"]
+
+
+def test_application_registry_diagnostics_api_degrades_when_database_cannot_open(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    db_path = state_dir / "applications" / "registry.sqlite3"
+    db_path.mkdir(parents=True)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: str(state_dir)))
+
+    app = FastAPI()
+    app.include_router(registry_api.router, prefix="/api/application-registry")
+    app.dependency_overrides[require_token] = lambda: None
+    app.dependency_overrides[registry_api.get_ctx] = lambda: ctx
+    client = TestClient(app)
+
+    response = client.get("/api/application-registry/diagnostics")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["startup_status"] == "degraded"
+    assert payload["startup_status_reason"] == "registry_projection_database_unavailable"
+    assert payload["trusted_snapshot"]["trusted_snapshot"] is False
+    assert payload["projection_status"] == "untrusted_rebuild"
+    assert payload["diagnostics_available"] is False
+    assert payload["diagnostics_error"]
+
+
 def test_application_registry_diagnostics_require_prepared_operations(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     service = ApplicationRegistryProjection(state_dir)

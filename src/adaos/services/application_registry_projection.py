@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 import uuid
 
 from adaos.domain.application_access import (
@@ -29,6 +29,9 @@ WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND = "workspace_project_manifest"
 APPLICATION_STORE_SOURCE_KIND = "application_store"
 APPLICATION_STORE_RECORD_SOURCE_KIND = "application_store_record"
 RUNTIME_START_SNAPSHOT_TRUST_META_KEY = "runtime_start_snapshot_trust"
+ApplicationRegistryStartupStatus = Literal[
+    "ready", "warming", "untrusted_rebuild", "invalid", "degraded",
+]
 
 
 class ApplicationRegistryProjectionError(RuntimeError):
@@ -104,7 +107,7 @@ def _application_registry_startup_status(
     snapshot_trust: Mapping[str, Any],
     runtime_start_trust: Mapping[str, Any],
     navigation: Mapping[str, Any],
-) -> tuple[str, str | None]:
+) -> tuple[ApplicationRegistryStartupStatus, str | None]:
     """Summarize current navigation readiness without conflating snapshot trust."""
     if str(snapshot_trust.get("projection_status") or "") == "invalid":
         return "invalid", str(snapshot_trust.get("reason") or "projection_invalid")
@@ -2138,6 +2141,71 @@ class ApplicationRegistryProjection:
 
     def diagnostics(self) -> dict[str, Any]:
         started = time.perf_counter()
+        try:
+            return self._diagnostics_payload(started=started)
+        except sqlite3.DatabaseError as exc:
+            return self._unavailable_diagnostics(exc, started=started)
+
+    def _unavailable_diagnostics(
+        self, exc: sqlite3.DatabaseError, *, started: float,
+    ) -> dict[str, Any]:
+        error_code = getattr(exc, "sqlite_errorcode", None)
+        base_error_code = int(error_code) & 0xFF if error_code is not None else None
+        error_text = str(exc).casefold()
+        invalid = base_error_code in {
+            getattr(sqlite3, "SQLITE_CORRUPT", -1),
+            getattr(sqlite3, "SQLITE_NOTADB", -1),
+        } or any(marker in error_text for marker in ("database disk image is malformed", "file is not a database"))
+        status = "invalid" if invalid else "degraded"
+        reason = "sqlite_database_invalid" if invalid else "registry_projection_database_unavailable"
+        projection_status = "invalid" if invalid else "untrusted_rebuild"
+        trust = {
+            "trusted_snapshot": False,
+            "reason": reason,
+            "projection_status": projection_status,
+        }
+        return {
+            "schema": "adaos.application.registry_projection.diagnostics.v1",
+            "db_path": str(self.db_path),
+            "schema_version": APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION,
+            "trusted_snapshot": trust,
+            "runtime_start_snapshot_trust": dict(trust),
+            "projection_status": projection_status,
+            "startup_status": status,
+            "startup_status_reason": reason,
+            "diagnostics_available": False,
+            "diagnostics_error": _bounded_error(exc),
+            "navigation": {
+                "status": "unavailable",
+                "pending_intents": None,
+                "process_lookup_counts": {},
+            },
+            "epoch": None,
+            "seal_receipt": None,
+            "source_counts": [],
+            "application_counts": [],
+            "validation_counts": {},
+            "builder_catalog_file_metadata": {"status": "not_read"},
+            "stale_rows": [],
+            "recent_operations": [],
+            "query_sources": {
+                "development_project_list": "unavailable",
+                "development_project_detail": "unavailable",
+                "development_component_owner": "unavailable",
+                "workspace_project_list": "unavailable",
+                "application_installed_summaries": "unavailable",
+                "application_release_channels": "unavailable",
+                "authoritative_sources": [
+                    "dev_project_manifest",
+                    "workspace_project_manifest",
+                    "application_store_record",
+                    "federated_application_fact",
+                ],
+            },
+            "query_ms": round((time.perf_counter() - started) * 1000.0, 3),
+        }
+
+    def _diagnostics_payload(self, *, started: float) -> dict[str, Any]:
         with self._connect() as con:
             source_counts = con.execute(
                 """
@@ -2205,6 +2273,8 @@ class ApplicationRegistryProjection:
             "projection_status": trust.get("projection_status", "warming"),
             "startup_status": startup_status,
             "startup_status_reason": startup_status_reason,
+            "diagnostics_available": True,
+            "diagnostics_error": None,
             "navigation": navigation,
             "epoch": epoch,
             "seal_receipt": seal_receipt,
