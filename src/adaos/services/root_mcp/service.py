@@ -2800,6 +2800,38 @@ def list_tool_contracts(
     return items
 
 
+def visible_tool_contracts(
+    *,
+    actor: str,
+    auth_method: str,
+    auth_context: Mapping[str, Any] | None,
+    scope: Mapping[str, Any] | None = None,
+    surface: str | None = None,
+    plane_id: str | None = None,
+) -> list[RootMcpToolContract]:
+    """Return contract metadata the current Root MCP principal can address.
+
+    This is descriptive visibility, not admission. ``invoke_tool`` still
+    re-evaluates the exact contract with its actual arguments on every call.
+    Target and task scopes are not compiled into this catalog projection.
+    """
+    context = dict(auth_context or {})
+    effective_scope = dict(scope or {})
+    visible: list[RootMcpToolContract] = []
+    for contract in list_tool_contracts(surface=surface, plane_id=plane_id):
+        decision = evaluate_tool_access(
+            contract,
+            arguments={},
+            actor=actor,
+            auth_method=auth_method,
+            scope=effective_scope,
+            auth_context=context,
+        )
+        if decision.allowed:
+            visible.append(contract)
+    return visible
+
+
 def get_tool_contract(tool_id: str) -> RootMcpToolContract | None:
     token = str(tool_id or "").strip()
     if not token:
@@ -2942,6 +2974,54 @@ def _handle_describe_foundation(
     return foundation_snapshot()
 
 
+def _discovery_context(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    raw = arguments.get("_mcp_context")
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _visible_contracts_for_discovery(
+    arguments: Mapping[str, Any], *, surface: str | None = None, plane_id: str | None = None,
+) -> list[RootMcpToolContract]:
+    context = _discovery_context(arguments)
+    auth_context = context.get("auth_context")
+    scope = context.get("scope")
+    return visible_tool_contracts(
+        actor=str(context.get("actor") or ""),
+        auth_method=str(context.get("auth_method") or ""),
+        auth_context=auth_context if isinstance(auth_context, Mapping) else {},
+        scope=scope if isinstance(scope, Mapping) else {},
+        surface=surface,
+        plane_id=plane_id,
+    )
+
+
+def _visible_plane_catalog(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    catalog = plane_registry()
+    contracts = _visible_contracts_for_discovery(arguments)
+    visible_ids: dict[str, set[str]] = {}
+    for contract in contracts:
+        visible_ids.setdefault(_contract_plane_id(contract), set()).add(contract.id)
+    planes = []
+    for raw in catalog.get("planes") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        plane = dict(raw)
+        plane_id = str(plane.get("plane_id") or "").strip().lower()
+        plane_contract_ids = visible_ids.get(plane_id, set())
+        if not plane_contract_ids:
+            continue
+        prefixes = plane.get("tool_prefixes")
+        if isinstance(prefixes, list):
+            plane["tool_prefixes"] = [
+                str(prefix)
+                for prefix in prefixes
+                if str(prefix).strip()
+                and any(contract_id.startswith(str(prefix)) for contract_id in plane_contract_ids)
+            ]
+        planes.append(plane)
+    return {**catalog, "planes": planes}
+
+
 def _handle_list_contracts(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
@@ -2952,7 +3032,9 @@ def _handle_list_contracts(
     # review budget; callers can explicitly page further when required.
     limit = max(1, min(int(arguments.get("limit") or 8), 64))
     offset = max(0, min(int(arguments.get("offset") or 0), 1_000_000))
-    contracts = list_tool_contracts(surface=surface, plane_id=plane_id)
+    contracts = _visible_contracts_for_discovery(
+        arguments, surface=surface, plane_id=plane_id
+    )
     page = contracts[offset : offset + limit]
     has_more = offset + len(page) < len(contracts)
     return {
@@ -2967,14 +3049,21 @@ def _handle_list_contracts(
 
 
 def _handle_list_planes(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    return plane_registry()
+    return _visible_plane_catalog(arguments)
 
 
 def _handle_get_plane(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     plane_id = str(arguments.get("plane_id") or "").strip()
     if not plane_id:
         raise ValueError("plane_id is required")
-    plane = get_plane(plane_id)
+    plane = next(
+        (
+            item
+            for item in _visible_plane_catalog(arguments).get("planes", [])
+            if str(item.get("plane_id") or "").strip().lower() == plane_id.lower()
+        ),
+        None,
+    )
     if plane is None:
         raise KeyError(plane_id)
     return {"plane": plane}

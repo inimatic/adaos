@@ -36,7 +36,7 @@ from adaos.services.root_mcp.service import (
     invoke_tool,
     list_descriptor_registry,
     list_managed_targets,
-    list_tool_contracts,
+    visible_tool_contracts,
     recent_audit_events,
 )
 from adaos.services.root_mcp.audit import append_audit_event
@@ -2299,7 +2299,17 @@ async def root_mcp_contracts(
     auth = _require_root_access_auth(authorization=authorization, owner_token=owner_token)
     scope = _effective_mcp_scope(auth=auth, subnet_id=subnet_id, zone=zone)
     _enforce_mcp_capability("development.read.contracts" if str(surface or "").strip().lower() != "operations" else "operations.read.contracts", auth=auth)
-    contracts = [item.to_dict() for item in list_tool_contracts(surface=surface, plane_id=plane_id)]
+    contracts = [
+        item.to_dict()
+        for item in visible_tool_contracts(
+            actor=str(auth.get("actor") or "root:unknown"),
+            auth_method=str(auth.get("method") or "unknown"),
+            auth_context=auth,
+            scope=scope,
+            surface=surface,
+            plane_id=plane_id,
+        )
+    ]
     return {
         "ok": True,
         "auth": {"method": auth.get("method")},

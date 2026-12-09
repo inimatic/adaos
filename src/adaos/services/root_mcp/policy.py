@@ -889,6 +889,7 @@ def evaluate_tool_access(
                 meta={"target_environment": target.environment},
             )
 
+        token_management: dict[str, Any] = {}
         if contract.id.startswith("hub."):
             operational_surface = dict(target.operational_surface or {})
             published_by = str(operational_surface.get("published_by") or "").strip()
