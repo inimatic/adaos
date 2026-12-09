@@ -92,3 +92,33 @@ def test_ready_empty_and_unavailable_are_not_the_same_read():
         RegistryPage("ready", cut, position=-1)
     with pytest.raises(ValueError, match="display page position"):
         RegistryPage("denied", position=0)
+
+
+def test_registry_read_containers_reject_malformed_mutable_shapes():
+    cut = RegistryCut("hub:owner", "applications", "checkpoint")
+    record = RegistryRecord("application:demo", 1, {"title": "Demo"})
+    change = RegistryChange("event:opaque", "application:demo", "upsert", 2)
+
+    with pytest.raises(ValueError, match="invalid registry read cut"):
+        RegistryReadConstraint("exact", "not-a-cut")
+    with pytest.raises(ValueError, match="invalid registry page cut"):
+        RegistryPage("ready", cut="not-a-cut")
+    with pytest.raises(ValueError, match="immutable record tuple"):
+        RegistryPage("ready", cut, records=[record])
+    with pytest.raises(ValueError, match="immutable record tuple"):
+        RegistryPage("ready", cut, records=(object(),))
+    with pytest.raises(ValueError, match="invalid registry continuation"):
+        RegistryPage("ready", cut, next_cursor=" ")
+    with pytest.raises(ValueError, match="invalid registry read reason"):
+        RegistryPage("unavailable", reason_code=" ")
+
+    with pytest.raises(ValueError, match="owner cut"):
+        RegistryChangeBatch("ready", after="not-a-cut", next_cut=cut)
+    with pytest.raises(ValueError, match="immutable change tuple"):
+        RegistryChangeBatch("ready", cut, next_cut=cut, changes=[change])
+    with pytest.raises(ValueError, match="immutable change tuple"):
+        RegistryChangeBatch("ready", cut, next_cut=cut, changes=(object(),))
+    with pytest.raises(ValueError, match="continuation flag"):
+        RegistryChangeBatch("ready", cut, next_cut=cut, has_more=1)
+    with pytest.raises(ValueError, match="change reason"):
+        RegistryChangeBatch("denied", cut, reason_code=" ")

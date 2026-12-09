@@ -53,6 +53,8 @@ class RegistryReadConstraint:
     def __post_init__(self) -> None:
         if self.mode not in ("current", "at_least", "exact", "last_known"):
             raise ValueError("unsupported registry read mode")
+        if self.cut is not None and not isinstance(self.cut, RegistryCut):
+            raise ValueError("invalid registry read cut")
         if (self.mode in ("at_least", "exact")) != (self.cut is not None):
             raise ValueError("at_least/exact require a cut; other modes do not")
 
@@ -100,6 +102,20 @@ class RegistryPage(Generic[T_co]):
             "not_found", "denied", "unsupported", "resync_required",
         ):
             raise ValueError("unsupported registry read status")
+        if self.cut is not None and not isinstance(self.cut, RegistryCut):
+            raise ValueError("invalid registry page cut")
+        if not isinstance(self.records, tuple) or any(
+            not isinstance(item, RegistryRecord) for item in self.records
+        ):
+            raise ValueError("registry page records must be an immutable record tuple")
+        if self.next_cursor is not None and (
+            not isinstance(self.next_cursor, str) or not self.next_cursor.strip()
+        ):
+            raise ValueError("invalid registry continuation")
+        if self.reason_code is not None and (
+            not isinstance(self.reason_code, str) or not self.reason_code.strip()
+        ):
+            raise ValueError("invalid registry read reason")
         if self.status not in ("ready", "stale", "partial") and (
             self.records or self.next_cursor is not None
         ):
@@ -160,6 +176,20 @@ class RegistryChangeBatch:
     def __post_init__(self) -> None:
         if self.status not in ("ready", "resync_required", "unavailable", "denied", "unsupported"):
             raise ValueError("unsupported registry change status")
+        if not isinstance(self.after, RegistryCut):
+            raise ValueError("registry change batch requires an owner cut")
+        if self.next_cut is not None and not isinstance(self.next_cut, RegistryCut):
+            raise ValueError("invalid registry change checkpoint")
+        if not isinstance(self.changes, tuple) or any(
+            not isinstance(item, RegistryChange) for item in self.changes
+        ):
+            raise ValueError("registry changes must be an immutable change tuple")
+        if type(self.has_more) is not bool:
+            raise ValueError("invalid registry change continuation flag")
+        if self.reason_code is not None and (
+            not isinstance(self.reason_code, str) or not self.reason_code.strip()
+        ):
+            raise ValueError("invalid registry change reason")
         if self.status == "ready":
             if self.next_cut is None:
                 raise ValueError("ready change batch requires a checkpoint")
