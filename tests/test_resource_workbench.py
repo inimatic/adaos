@@ -92,6 +92,14 @@ def test_resource_query_does_not_advertise_or_ignore_cursor_pagination(tmp_path:
     assert trace["readiness"]["unsupported_fields"] == ["cursor"]
 
 
+def test_resource_query_defaults_to_a_bounded_limit(tmp_path: Path) -> None:
+    result = ResourceWorkbenchService(state_dir=tmp_path).query(
+        {"resource_type": "demo.metric"}
+    )
+
+    assert result["trace"]["request"]["limit"] == 200
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

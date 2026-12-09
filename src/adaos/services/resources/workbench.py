@@ -768,6 +768,7 @@ class ResourceWorkbenchService:
             "relation_filters": {},
             "sort": [],
             "include": [],
+            "limit": 200,
             **dict(query),
         }
         if not isinstance(request.get("filters"), Mapping):
