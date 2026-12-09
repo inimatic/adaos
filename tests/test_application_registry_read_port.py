@@ -306,6 +306,68 @@ def test_mcp_native_current_cursor_preserves_scope_cut_and_requires_resync(catal
     assert not changed.ok and changed.error.code == "registry_resync_required" and not changed.result
 
 
+def test_mcp_list_and_show_apply_explicit_read_constraints(catalog, monkeypatch):
+    store, _, _ = catalog
+    _mcp_fixture(catalog, monkeypatch)
+    auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
+
+    def call(tool, arguments):
+        return mcp_service.invoke_tool(
+            tool,
+            actor=auth["actor"],
+            auth_method=auth["method"],
+            auth_context=auth,
+            scope={"subnet_id": "publisher"},
+            arguments=arguments,
+        )
+
+    first_list = call("applications.list", {"limit": 1, "read": {"mode": "current"}})
+    assert first_list.ok, first_list.to_dict()
+    list_cut = first_list.result["page"]["cut"]
+    assert first_list.result["page"]["read_mode"] == "current"
+    alpha = store.get_application("alpha")
+    store.save_application(replace(alpha, revision=2), expected_revision=1)
+
+    newer_list = call("applications.list", {
+        "limit": 1,
+        "read": {"mode": "at_least", "cut": list_cut},
+    })
+    assert newer_list.ok, newer_list.to_dict()
+    assert newer_list.result["applications"][0]["application"]["revision"] == 2
+    assert newer_list.result["page"]["read_mode"] == "at_least"
+    assert newer_list.result["page"]["cut"] != list_cut
+    stale_list = call("applications.list", {
+        "limit": 1,
+        "read": {"mode": "exact", "cut": list_cut},
+    })
+    assert not stale_list.ok and stale_list.error.code == "registry_resync_required"
+
+    first_show = call("applications.show", {
+        "application_id": "beta",
+        "view": "summary",
+        "read": {"mode": "current"},
+    })
+    assert first_show.ok, first_show.to_dict()
+    show_cut = first_show.result["registry"]["cut"]
+    assert first_show.result["registry"]["read_mode"] == "current"
+    beta = store.get_application("beta")
+    store.save_application(replace(beta, revision=2), expected_revision=1)
+    newer_show = call("applications.show", {
+        "application_id": "beta",
+        "view": "summary",
+        "read": {"mode": "at_least", "cut": show_cut},
+    })
+    assert newer_show.ok, newer_show.to_dict()
+    assert newer_show.result["registry"]["resource_revision"] == 2
+    assert newer_show.result["registry"]["read_mode"] == "at_least"
+    stale_show = call("applications.show", {
+        "application_id": "beta",
+        "view": "summary",
+        "read": {"mode": "exact", "cut": show_cut},
+    })
+    assert not stale_show.ok and stale_show.error.code == "registry_resync_required"
+
+
 def test_mcp_native_change_tool_consumes_the_same_authorized_aggregate_cut(catalog, monkeypatch):
     store, projection, _ = catalog
     _mcp_fixture(catalog, monkeypatch)
