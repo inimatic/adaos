@@ -275,6 +275,10 @@ def _supervisor_state_dir() -> Path:
     return path
 
 
+def _runtime_forced_stop_marker_path() -> Path:
+    return (_supervisor_state_dir() / "application-registry-forced-stop.json").resolve()
+
+
 def _supervisor_runtime_state_path() -> Path:
     return (_supervisor_state_dir() / "runtime.json").resolve()
 
@@ -6363,6 +6367,7 @@ class SupervisorManager:
         env["ADAOS_SUPERVISOR_PORT"] = str(_supervisor_port())
         env["ADAOS_RUNTIME_INSTANCE_ID"] = str(runtime_instance_id)
         env["ADAOS_RUNTIME_TRANSITION_ROLE"] = str(transition_role or "active")
+        env["ADAOS_RUNTIME_FORCED_STOP_MARKER"] = str(_runtime_forced_stop_marker_path())
         env["ADAOS_RUNTIME_HOST"] = self.runtime_host
         env["ADAOS_RUNTIME_PORT"] = str(slot_port)
         if self.token:
@@ -6683,6 +6688,48 @@ class SupervisorManager:
             "sidecar_log_markers": markers,
             "sidecar_diag_tail": diag_tail,
         }
+
+    def _record_forced_runtime_stop_marker(
+        self,
+        *,
+        reason: str,
+        stage: str,
+        proc: subprocess.Popen[Any] | None = None,
+    ) -> dict[str, Any]:
+        target_proc = proc or self._proc
+        runtime_instance_id = str(
+            getattr(target_proc, "_adaos_runtime_instance_id", None)
+            or getattr(target_proc, "launch_instance_id", None)
+            or self._managed_runtime_instance_id
+            or ""
+        ).strip()
+        if not runtime_instance_id:
+            raise RuntimeError(
+                f"cannot mark forced runtime stop without a managed runtime identity "
+                f"stage={stage} reason={reason}"
+            )
+        try:
+            pid = int(getattr(target_proc, "pid", 0) or 0) or None
+        except Exception:
+            pid = None
+        payload = {
+            "schema": "adaos.supervisor.forced_runtime_stop.v1",
+            "runtime_instance_id": runtime_instance_id,
+            "stage": str(stage),
+            "reason": str(reason or ""),
+            "pid": pid,
+            "marked_at": time.time(),
+        }
+        path = _runtime_forced_stop_marker_path()
+        _write_json(path, payload)
+        _LOG.warning(
+            "marked Application registry snapshot untrusted after forced runtime stop stage=%s reason=%s runtime_instance_id=%s path=%s",
+            stage,
+            reason,
+            runtime_instance_id,
+            path,
+        )
+        return payload
 
     def _capture_runtime_stop_evidence(
         self,
@@ -7898,6 +7945,12 @@ class SupervisorManager:
                     )
 
         def _capture_before_signal(stage: str) -> None:
+            if stage in {"forced_terminate", "forced_kill"}:
+                self._record_forced_runtime_stop_marker(
+                    reason=reason,
+                    stage=stage,
+                    proc=proc,
+                )
             with contextlib.suppress(Exception):
                 self._capture_runtime_stop_evidence(
                     reason=reason,
@@ -9157,6 +9210,19 @@ class SupervisorManager:
             proc = self._proc
             if proc is not None and proc.poll() is None:
                 forced = True
+                try:
+                    self._record_forced_runtime_stop_marker(
+                        reason=reason,
+                        stage="forced_terminate",
+                        proc=proc,
+                    )
+                except Exception as exc:
+                    self._last_error = (
+                        "Application registry forced-stop marker unavailable before terminate: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    self._persist_runtime_state()
+                    raise RuntimeError(self._last_error) from exc
                 with contextlib.suppress(Exception):
                     proc.terminate()
                 kill_deadline = time.time() + 5.0
@@ -9165,6 +9231,19 @@ class SupervisorManager:
                         break
                     await asyncio.sleep(0.1)
                 if proc.poll() is None:
+                    try:
+                        self._record_forced_runtime_stop_marker(
+                            reason=reason,
+                            stage="forced_kill",
+                            proc=proc,
+                        )
+                    except Exception as exc:
+                        self._last_error = (
+                            "Application registry forced-stop marker unavailable before kill: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        self._persist_runtime_state()
+                        raise RuntimeError(self._last_error) from exc
                     with contextlib.suppress(Exception):
                         proc.kill()
                     final_deadline = time.time() + 5.0

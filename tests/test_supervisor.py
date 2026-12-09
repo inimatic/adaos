@@ -5504,6 +5504,7 @@ def test_rejected_runtime_shutdown_keeps_short_recovery_wait(monkeypatch, tmp_pa
 def test_ensure_runtime_stopped_for_update_forces_hung_process(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.forced"
 
     timeline = {"now": 0.0}
 
@@ -5545,6 +5546,107 @@ def test_ensure_runtime_stopped_for_update_forces_hung_process(monkeypatch, tmp_
     assert proc.terminate_calls >= 1
     assert proc.kill_calls == 1
     assert proc.poll() == 0
+    marker = supervisor._read_json(supervisor._runtime_forced_stop_marker_path())
+    assert marker["schema"] == "adaos.supervisor.forced_runtime_stop.v1"
+    assert marker["runtime_instance_id"] == "runtime.forced"
+    assert marker["stage"] == "forced_kill"
+    runtime_env = manager._runtime_env(
+        slot=None,
+        slot_dir="",
+        slot_port=8777,
+        transition_role="active",
+        runtime_instance_id="runtime.next",
+    )
+    assert runtime_env["ADAOS_RUNTIME_FORCED_STOP_MARKER"] == str(
+        supervisor._runtime_forced_stop_marker_path()
+    )
+
+
+def test_ensure_runtime_stop_does_not_signal_without_forced_stop_marker(
+    monkeypatch, tmp_path,
+) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.marker-write-failure"
+    timeline = {"now": 0.0}
+
+    class _Proc:
+        terminate_calls = 0
+        kill_calls = 0
+
+        @staticmethod
+        def poll():
+            return None
+
+        def terminate(self) -> None:
+            self.terminate_calls += 1
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+
+    proc = _Proc()
+    manager._proc = proc
+
+    async def _fake_sleep(value: float) -> None:
+        timeline["now"] += max(0.1, float(value))
+
+    def _marker_failure(**_kwargs):
+        raise OSError("marker storage unavailable")
+
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(supervisor.time, "time", lambda: timeline["now"])
+    monkeypatch.setattr(manager, "_record_forced_runtime_stop_marker", _marker_failure)
+
+    with pytest.raises(RuntimeError, match="forced-stop marker unavailable"):
+        asyncio.run(
+            manager._ensure_runtime_stopped_for_update(
+                drain_timeout_sec=1.0,
+                signal_delay_sec=0.1,
+                reason="test.marker_write_failure",
+            )
+        )
+
+    assert proc.terminate_calls == 0
+    assert proc.kill_calls == 0
+
+
+def test_common_runtime_termination_marks_registry_before_signalling(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.common-stop"
+
+    class _Proc:
+        pid = 42
+        _adaos_runtime_instance_id = "runtime.common-stop"
+
+        def __init__(self) -> None:
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self) -> None:
+            self.alive = False
+
+        def kill(self) -> None:
+            self.alive = False
+
+    proc = _Proc()
+    manager._proc = proc
+    monkeypatch.setattr(supervisor, "_runtime_profile_graceful_shutdown_timeout_sec", lambda _mode: (0, 0, 0, 0))
+
+    asyncio.run(
+        manager._terminate_proc_locked(
+            proc=proc,
+            graceful=False,
+            reason="test.common_stop",
+            lifecycle_scope="runtime_retire",
+        )
+    )
+
+    marker = supervisor._read_json(supervisor._runtime_forced_stop_marker_path())
+    assert marker["runtime_instance_id"] == "runtime.common-stop"
+    assert marker["stage"] == "forced_terminate"
 
 
 def test_ensure_runtime_stopped_retains_plan_while_kernel_exit_is_pending(
