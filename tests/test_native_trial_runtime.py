@@ -155,6 +155,100 @@ def test_ready_manager_rebuilds_invalid_cached_runtime_without_recursive_lock(tm
     assert trial_runtime_module._READY_MANAGER_CACHE[cache_key][1] is rebuilt_manager
 
 
+def test_unrelated_verified_manager_does_not_wait_for_slow_revalidation(tmp_path, monkeypatch):
+    import json
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from adaos.services.applications import trial_runtime as module
+
+    entered, release = Event(), Event()
+    calls = []
+    package = SimpleNamespace(kind='skill', artifact_id='example', version='1.0.0', digest='sha256:fixture')
+
+    def candidate(name, *, slow):
+        root = tmp_path / name
+        source = root / 'skills/.runtime/example/src'
+        source.mkdir(parents=True)
+        (source / 'main.py').write_text('VALUE = 1\n', encoding='utf-8')
+        manifest = root / 'runtime-manifest.json'
+        manifest.write_text(json.dumps({'source': str(source)}), encoding='utf-8')
+        runtime = NativeTrialRuntime(get_ctx(), name, f'sha256:{name}', root, (package,))
+
+        class Manager:
+            def runtime_status(self, skill):
+                assert slow, 'fresh unrelated manager was unnecessarily revalidated'
+                calls.append(skill)
+                entered.set()
+                assert release.wait(10)
+                return {'ready': True, 'version': package.version, 'resolved_manifest': str(manifest)}
+
+        manager = Manager()
+        key = (str(root), runtime.release_digest, 'example', package.digest)
+        return runtime, key, (module._runtime_tree_signature(source, manifest), manager), manager
+
+    stale, stale_key, stale_entry, stale_manager = candidate('stale', slow=True)
+    fresh, fresh_key, fresh_entry, fresh_manager = candidate('fresh', slow=False)
+    monkeypatch.setattr(module, '_READY_MANAGER_CACHE', {stale_key: stale_entry, fresh_key: fresh_entry})
+    monkeypatch.setattr(module, '_READY_MANAGER_VALIDATED_AT', {stale_key: 0.0, fresh_key: time.monotonic()})
+    monkeypatch.setattr(module, '_READY_MANAGER_FLIGHTS', {})
+    monkeypatch.setattr(module, '_READY_MANAGER_REVALIDATE_SECONDS', 30.0)
+    monkeypatch.setattr(NativeTrialRuntime, 'manager', lambda *_: pytest.fail('verified manager rebuilt'))
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        first = executor.submit(stale.ready_manager, 'example')
+        assert entered.wait(3)
+        same_key = executor.submit(stale.ready_manager, 'example')
+        try:
+            # The slow exact key is still validating. An independent current
+            # manager is available without waiting for that source I/O.
+            other = executor.submit(fresh.ready_manager, 'example')
+            assert other.result(timeout=3) is fresh_manager
+        finally:
+            release.set()
+        assert first.result(timeout=3) is stale_manager
+        assert same_key.result(timeout=3) is stale_manager
+    assert calls == ['example']
+    assert not module._READY_MANAGER_FLIGHTS
+
+
+def test_ready_manager_eviction_retains_recent_exact_keys(tmp_path, monkeypatch):
+    import json
+    from adaos.services.applications import trial_runtime as module
+
+    monkeypatch.setattr(module, '_READY_MANAGER_CACHE', {})
+    monkeypatch.setattr(module, '_READY_MANAGER_VALIDATED_AT', {})
+    monkeypatch.setattr(module, '_READY_MANAGER_FLIGHTS', {})
+    monkeypatch.setattr(module, '_READY_MANAGER_CACHE_MAX', 2)
+    package = SimpleNamespace(kind='skill', artifact_id='example', version='1.0.0', digest='sha256:fixture')
+    managers = {}
+
+    def candidate(name):
+        root = tmp_path / name
+        source = root / 'skills/.runtime/example/src'
+        source.mkdir(parents=True)
+        (source / 'main.py').write_text('VALUE = 1\n', encoding='utf-8')
+        manifest = root / 'runtime-manifest.json'
+        manifest.write_text(json.dumps({'source': str(source)}), encoding='utf-8')
+        managers[root] = SimpleNamespace(runtime_status=lambda _: {
+            'ready': True, 'version': package.version, 'resolved_manifest': str(manifest)})
+        runtime = NativeTrialRuntime(get_ctx(), name, f'sha256:{name}', root, (package,))
+        return runtime, (str(root), runtime.release_digest, 'example', package.digest)
+
+    first, first_key = candidate('one')
+    second, second_key = candidate('two')
+    third, third_key = candidate('three')
+    monkeypatch.setattr(NativeTrialRuntime, 'manager', lambda runtime: managers[runtime.root])
+    monkeypatch.setattr(NativeTrialRuntime, 'verified_source', lambda *_args, **_kwargs: None)
+    assert first.ready_manager('example') is managers[first.root]
+    assert second.ready_manager('example') is managers[second.root]
+    assert first.ready_manager('example') is managers[first.root]
+    assert third.ready_manager('example') is managers[third.root]
+    assert set(module._READY_MANAGER_CACHE) == {first_key, third_key}
+    assert second_key not in module._READY_MANAGER_VALIDATED_AT
+    assert not module._READY_MANAGER_FLIGHTS
+
+
 def test_production_host_uses_registered_relation_not_suffix(tmp_path, monkeypatch):
     from adaos.services.workspaces.relations import WebspaceRelationshipRegistry
     from adaos.services.workspaces import index

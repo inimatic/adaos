@@ -23,10 +23,13 @@ from adaos.services.artifact_pipeline.trial_activation import (
     TrialActivationStore, trial_workspace_root,
 )
 from adaos.services.artifact_pipeline.workspace_observation import WorkspaceLockObservationError, observe_workspace_lock
+from adaos.services.applications.operation_flights import keyed_operation_flight
 
 
 _READY_MANAGER_CACHE_LOCK = threading.Lock()
 _READY_MANAGER_BUILD_LOCK = threading.Lock()
+_READY_MANAGER_VALIDATION_LOCK = threading.Lock()
+_READY_MANAGER_FLIGHTS: dict[tuple[str, str, str, str], list] = {}
 _READY_MANAGER_CACHE: dict[
     tuple[str, str, str, str],
     tuple[tuple[tuple[str, int, int, int], ...], object],
@@ -251,15 +254,18 @@ class NativeTrialRuntime:
             raise TrialRuntimeUnavailable("Data-recovery Trial cannot execute code")
         package = self.component("skill", skill)
         cache_key = (str(self.root), self.release_digest, skill, package.digest)
-        with _READY_MANAGER_CACHE_LOCK:
-            cached = _READY_MANAGER_CACHE.get(cache_key)
+        authority = (str(self.root), self.release_digest, package.digest)
+        with keyed_operation_flight(cache_key, guard=_READY_MANAGER_CACHE_LOCK, entries=_READY_MANAGER_FLIGHTS):
+            with _READY_MANAGER_CACHE_LOCK:
+                cached = _READY_MANAGER_CACHE.get(cache_key)
+                last_validated = float(_READY_MANAGER_VALIDATED_AT.get(cache_key) or 0.0)
+                if cached is not None:
+                    # Recently used verified managers should survive unrelated
+                    # cold entries within the same bounded owner cache.
+                    _READY_MANAGER_CACHE[cache_key] = _READY_MANAGER_CACHE.pop(cache_key)
             if cached is not None:
                 manager = cached[1]
-                setattr(
-                    manager,
-                    "_adaos_immutable_trial_authority",
-                    (str(self.root), self.release_digest, package.digest),
-                )
+                setattr(manager, "_adaos_immutable_trial_authority", authority)
                 # Trial workspaces are immutable and were content-verified
                 # before entering this cache. A page mounts several read
                 # sources concurrently; recursively hashing the complete
@@ -267,74 +273,60 @@ class NativeTrialRuntime:
                 # into 5-10 seconds of first-paint latency on Windows. Retain
                 # fail-closed periodic revalidation without repeating it for
                 # the whole first-paint burst.
-                last_validated = float(
-                    _READY_MANAGER_VALIDATED_AT.get(cache_key) or 0.0
-                )
                 if time.monotonic() - last_validated <= _READY_MANAGER_REVALIDATE_SECONDS:
                     return manager
-                status = manager.runtime_status(skill)
-                manifest_path = Path(status.get("resolved_manifest") or "")
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    source = Path(manifest.get("source") or "").resolve()
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    source = Path()
-                if (
-                    status.get("ready")
-                    and status.get("version") == package.version
-                    and source.is_relative_to(self.root / "skills/.runtime")
-                    and cached[0] == _runtime_tree_signature(source, manifest_path)
-                ):
-                    _READY_MANAGER_VALIDATED_AT[cache_key] = time.monotonic()
-                    return manager
-                # The cached runtime failed immutable-source revalidation.
-                # Remove it before entering the single build lane.  The old
-                # implementation kept the stale entry, observed it again
-                # under ``_READY_MANAGER_BUILD_LOCK`` and recursively called
-                # ``ready_manager``.  Because the build lock is deliberately
-                # non-reentrant, that path deadlocked the only materialization
-                # worker and every later Application navigation appeared to
-                # be accepted without ever becoming visible.
-                _READY_MANAGER_CACHE.pop(cache_key, None)
-                _READY_MANAGER_VALIDATED_AT.pop(cache_key, None)
-        with _READY_MANAGER_BUILD_LOCK:
-            with _READY_MANAGER_CACHE_LOCK:
-                cache_filled = _READY_MANAGER_CACHE.get(cache_key)
-                if cache_filled is not None:
-                    # Another waiter rebuilt and verified the immutable
-                    # runtime while this caller waited for the build lane.
-                    # It is fresh by construction; returning it directly also
-                    # avoids recursively acquiring the non-reentrant lock.
-                    manager = cache_filled[1]
-                    setattr(
-                        manager,
-                        "_adaos_immutable_trial_authority",
-                        (str(self.root), self.release_digest, package.digest),
+                # Retain one expensive revalidation lane, but hold neither
+                # the cache map nor an unrelated key across runtime/file I/O.
+                with _READY_MANAGER_VALIDATION_LOCK:
+                    status = manager.runtime_status(skill)
+                    manifest_path = Path(status.get("resolved_manifest") or "")
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        source = Path(manifest.get("source") or "").resolve()
+                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                        source = Path()
+                    valid = (
+                        status.get("ready")
+                        and status.get("version") == package.version
+                        and source.is_relative_to(self.root / "skills/.runtime")
+                        and cached[0] == _runtime_tree_signature(source, manifest_path)
                     )
+                with _READY_MANAGER_CACHE_LOCK:
+                    if _READY_MANAGER_CACHE.get(cache_key) is cached:
+                        if valid:
+                            _READY_MANAGER_VALIDATED_AT[cache_key] = time.monotonic()
+                            _READY_MANAGER_CACHE[cache_key] = _READY_MANAGER_CACHE.pop(cache_key)
+                        else:
+                            # Failed exact witnesses cannot be returned after
+                            # the validation interval. Rebuild below without
+                            # recursively entering either work lane.
+                            _READY_MANAGER_CACHE.pop(cache_key, None)
+                            _READY_MANAGER_VALIDATED_AT.pop(cache_key, None)
+                if valid:
                     return manager
-            manager = self.manager()
-            setattr(
-                manager,
-                "_adaos_immutable_trial_authority",
-                (str(self.root), self.release_digest, package.digest),
-            )
-            status = manager.runtime_status(skill)
-            if not status.get("ready") or status.get("version") != package.version:
-                raise TrialRuntimeUnavailable("Trial native runtime is not prepared")
-            manifest = json.loads(Path(status["resolved_manifest"]).read_text(encoding="utf-8"))
-            source = Path(manifest.get("source") or "").resolve()
-            if not source.is_relative_to(self.root / "skills/.runtime"):
-                raise TrialRuntimeUnavailable("Trial executable source escaped its runtime")
-            self.verified_source(package, root=source)
-            signature = _runtime_tree_signature(source, Path(status["resolved_manifest"]))
-            with _READY_MANAGER_CACHE_LOCK:
-                if len(_READY_MANAGER_CACHE) >= _READY_MANAGER_CACHE_MAX:
-                    evicted = next(iter(_READY_MANAGER_CACHE))
-                    _READY_MANAGER_CACHE.pop(evicted)
-                    _READY_MANAGER_VALIDATED_AT.pop(evicted, None)
-                _READY_MANAGER_CACHE[cache_key] = (signature, manager)
-                _READY_MANAGER_VALIDATED_AT[cache_key] = time.monotonic()
-            return manager
+            # A single cold build lane protects the existing resource budget.
+            # Same-key callers wait at their flight, then reuse its result.
+            with _READY_MANAGER_BUILD_LOCK:
+                manager = self.manager()
+                setattr(manager, "_adaos_immutable_trial_authority", authority)
+                status = manager.runtime_status(skill)
+                if not status.get("ready") or status.get("version") != package.version:
+                    raise TrialRuntimeUnavailable("Trial native runtime is not prepared")
+                manifest = json.loads(Path(status["resolved_manifest"]).read_text(encoding="utf-8"))
+                source = Path(manifest.get("source") or "").resolve()
+                if not source.is_relative_to(self.root / "skills/.runtime"):
+                    raise TrialRuntimeUnavailable("Trial executable source escaped its runtime")
+                self.verified_source(package, root=source)
+                signature = _runtime_tree_signature(source, Path(status["resolved_manifest"]))
+                with _READY_MANAGER_CACHE_LOCK:
+                    if _READY_MANAGER_CACHE_MAX > 0:
+                        while len(_READY_MANAGER_CACHE) >= _READY_MANAGER_CACHE_MAX:
+                            evicted = next(iter(_READY_MANAGER_CACHE))
+                            _READY_MANAGER_CACHE.pop(evicted)
+                            _READY_MANAGER_VALIDATED_AT.pop(evicted, None)
+                        _READY_MANAGER_CACHE[cache_key] = (signature, manager)
+                        _READY_MANAGER_VALIDATED_AT[cache_key] = time.monotonic()
+                return manager
 
     def identity(self, skill: str) -> dict[str, str]:
         package = self.component("skill", skill)

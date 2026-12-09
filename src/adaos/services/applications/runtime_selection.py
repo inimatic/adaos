@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from adaos.services.agent_context import AgentContext
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialRuntimeUnavailable
+from adaos.services.applications.operation_flights import keyed_operation_flight
 
 
 _SELECTED_TRIAL_CACHE_LOCK = threading.Lock()
@@ -36,22 +37,8 @@ _EXACT_TRIAL_CACHE: dict[tuple[object, ...], tuple[object, object]] = {}
 _EXACT_TRIAL_FLIGHTS: dict[tuple[object, ...], list] = {}
 
 
-@contextmanager
 def _exact_trial_flight(key):
-    # Count waiters before acquiring their entry lock, then remove the entry
-    # after the last user. Only active/waiting work owns a lock; the registry
-    # cannot grow with historical hosts. No filesystem I/O holds the map lock.
-    with _EXACT_TRIAL_CACHE_LOCK:
-        entry = _EXACT_TRIAL_FLIGHTS.setdefault(key, [threading.RLock(), 0])
-        entry[1] += 1
-    try:
-        with entry[0]:
-            yield
-    finally:
-        with _EXACT_TRIAL_CACHE_LOCK:
-            entry[1] -= 1
-            if entry[1] == 0 and _EXACT_TRIAL_FLIGHTS.get(key) is entry:
-                del _EXACT_TRIAL_FLIGHTS[key]
+    return keyed_operation_flight(key, guard=_EXACT_TRIAL_CACHE_LOCK, entries=_EXACT_TRIAL_FLIGHTS)
 _SELECTED_APPLICATION_CACHE: dict[
     tuple[object, ...],
     tuple[tuple[tuple[str, int, int], ...], object | None],
