@@ -4,6 +4,10 @@ from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from adaos.apps.api import application_access as application_access_api
 from adaos.services.applications import access
 
@@ -194,3 +198,20 @@ def test_decision_input_cache_diagnostics_endpoint_returns_snapshot(monkeypatch)
         route.path == "/application-access/diagnostics/decision-input-cache"
         for route in application_access_api.router.routes
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/application-access/diagnostics/audit-queue",
+        "/application-access/diagnostics/decision-input-cache",
+    ),
+)
+def test_access_diagnostics_routes_reject_missing_token(monkeypatch, path: str) -> None:
+    monkeypatch.setenv("ADAOS_TOKEN", "diagnostics-test-token")
+    app = FastAPI()
+    app.include_router(application_access_api.router)
+
+    response = TestClient(app).get(path)
+
+    assert response.status_code == 401
