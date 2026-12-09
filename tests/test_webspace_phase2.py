@@ -3243,7 +3243,13 @@ def test_materialized_worker_cache_round_trips_disk(monkeypatch, tmp_path) -> No
     }
 
     webspace_runtime_module._remember_materialized_worker_result(identity, worker_result)  # noqa: SLF001
+    resident = webspace_runtime_module._get_cached_materialized_worker_result(identity)  # noqa: SLF001
+    assert resident["materialization_cache"]["source"] == "memory"
+    assert resident["resolver_debug"]["materialization_cache_source"] == "memory"
+    mismatched = {**identity, "scenario_id": "other_scenario"}
+    assert webspace_runtime_module._get_cached_materialized_worker_result(mismatched) is None
     webspace_runtime_module._RUNTIME.cache.clear_materialized_webspaces()  # noqa: SLF001
+    assert webspace_runtime_module._get_cached_materialized_worker_result(mismatched) is None
 
     cached = webspace_runtime_module._get_cached_materialized_worker_result(identity)  # noqa: SLF001
 
@@ -3252,6 +3258,7 @@ def test_materialized_worker_cache_round_trips_disk(monkeypatch, tmp_path) -> No
     assert cached["state_vector"] == b"state-vector"
     assert cached["materialization_cache"]["hit"] is True
     assert cached["materialization_cache"]["source"] == "disk"
+    assert cached["resolver_debug"]["materialization_cache_source"] == "disk"
     assert cached["rebuild_timings_ms"]["cached_original_total"] == 123.0
 
     dropped = webspace_runtime_module._drop_materialized_cache_for_webspace(  # noqa: SLF001

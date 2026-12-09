@@ -3176,6 +3176,7 @@ def _clone_materialized_worker_result(
     value: Mapping[str, Any],
     *,
     cache_key: str,
+    cache_source: str,
     require_snapshot: bool = True,
 ) -> Dict[str, Any] | None:
     payload = value.get("materialized_payload") if isinstance(value.get("materialized_payload"), Mapping) else None
@@ -3218,6 +3219,7 @@ def _clone_materialized_worker_result(
             "source": "materialization_cache",
             "cache_hit": True,
             "materialization_cache_key": cache_key,
+            "materialization_cache_source": cache_source,
             "cached_original": dict(value.get("resolver_debug") or {}),
         },
         "apply_summary": apply_summary,
@@ -3230,6 +3232,7 @@ def _clone_materialized_worker_result(
         "materialization_cache": {
             "hit": True,
             "key": cache_key,
+            "source": cache_source,
             "created_at": value.get("created_at"),
             "mode": str(value.get("cache_mode") or "fresh_doc"),
         },
@@ -3274,11 +3277,13 @@ def _remember_materialized_worker_result_in_memory(
 def _load_materialized_worker_result_from_disk(
     cache_key: str,
     *,
+    identity: Mapping[str, Any],
+    cache_mode: str,
     require_snapshot: bool = True,
 ) -> Dict[str, Any] | None:
     if not _materialized_webspace_disk_cache_enabled():
         return None
-    raw = _RUNTIME.disk_cache.load_record(cache_key)
+    raw = _RUNTIME.disk_cache.load_record(cache_key, identity=identity, cache_mode=cache_mode)
     if not isinstance(raw, Mapping):
         return None
     payload = raw.get("materialized_payload") if isinstance(raw.get("materialized_payload"), Mapping) else None
@@ -3297,11 +3302,11 @@ def _load_materialized_worker_result_from_disk(
         "identity": dict(raw.get("identity") or {}) if isinstance(raw.get("identity"), Mapping) else {},
         "cache_mode": str(raw.get("cache_mode") or "fresh_doc"),
     }
-    cloned = _clone_materialized_worker_result(value, cache_key=cache_key, require_snapshot=require_snapshot)
+    cloned = _clone_materialized_worker_result(value, cache_key=cache_key, cache_source="disk",
+                                               require_snapshot=require_snapshot)
     if cloned is None:
         return None
     _remember_materialized_worker_result_in_memory(cache_key, value)
-    cloned.setdefault("materialization_cache", {})["source"] = "disk"
     return cloned
 
 
@@ -3345,16 +3350,24 @@ def _get_cached_materialized_worker_result(
 ) -> Dict[str, Any] | None:
     if not _materialized_webspace_cache_enabled():
         return None
+    if not isinstance(identity, Mapping):
+        return None
+    cache_mode = str(cache_mode or "fresh_doc").strip() or "fresh_doc"
     key = _materialized_webspace_cache_key(identity, cache_mode=cache_mode)
     if not key:
         return None
-    cached = _RUNTIME.cache.get_materialized_webspace(key)
+    cached = _RUNTIME.cache.get_materialized_webspace(key, identity=identity, cache_mode=cache_mode)
     if not isinstance(cached, Mapping):
-        return _load_materialized_worker_result_from_disk(key, require_snapshot=require_snapshot)
-    cloned = _clone_materialized_worker_result(cached, cache_key=key, require_snapshot=require_snapshot)
+        return _load_materialized_worker_result_from_disk(
+            key, identity=identity, cache_mode=cache_mode, require_snapshot=require_snapshot,
+        )
+    cloned = _clone_materialized_worker_result(cached, cache_key=key, cache_source="memory",
+                                               require_snapshot=require_snapshot)
     if cloned is None:
         _RUNTIME.cache.discard_materialized_webspace(key)
-        return _load_materialized_worker_result_from_disk(key, require_snapshot=require_snapshot)
+        return _load_materialized_worker_result_from_disk(
+            key, identity=identity, cache_mode=cache_mode, require_snapshot=require_snapshot,
+        )
     return cloned
 
 

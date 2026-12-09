@@ -27,6 +27,13 @@ class DesktopScenariosSnapshot:
     dependencies: tuple[tuple[str, int, int, int], ...] = ()
 
 
+def _materialized_record_matches(
+    record: Mapping[str, Any], *, identity: Mapping[str, Any], cache_mode: str,
+) -> bool:
+    stored = record.get("identity")
+    return (isinstance(stored, Mapping) and dict(stored) == dict(identity)
+            and record.get("cache_mode") == cache_mode)
+
 
 def _source_cache_locked(function):
     @wraps(function)
@@ -78,7 +85,9 @@ class MaterializedWebspaceDiskCache:
             return None
         return root / f"{token}.json"
 
-    def load_record(self, cache_key: str) -> dict[str, Any] | None:
+    def load_record(
+        self, cache_key: str, *, identity: Mapping[str, Any], cache_mode: str,
+    ) -> dict[str, Any] | None:
         if not self.enabled():
             return None
         path = self.path_for(cache_key)
@@ -88,7 +97,9 @@ class MaterializedWebspaceDiskCache:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return None
-        if not isinstance(raw, dict) or raw.get("schema") != self.schema:
+        if (not isinstance(raw, dict) or raw.get("schema") != self.schema
+                or raw.get("cache_key") != cache_key
+                or not _materialized_record_matches(raw, identity=identity, cache_mode=cache_mode)):
             return None
         try:
             path.touch()
@@ -399,11 +410,14 @@ class WebspaceCacheState:
     def resolved_webspace_count(self) -> int:
         return len(self._resolved_webspaces)
 
-    def get_materialized_webspace(self, key: str) -> dict[str, Any] | None:
+    def get_materialized_webspace(
+        self, key: str, *, identity: Mapping[str, Any], cache_mode: str,
+    ) -> dict[str, Any] | None:
         with self._materialized_lock:
             value = self._materialized_webspaces.get(key)
-            if value is not None:
-                self._materialized_webspaces.move_to_end(key)
+            if value is None or not _materialized_record_matches(value, identity=identity, cache_mode=cache_mode):
+                return None
+            self._materialized_webspaces.move_to_end(key)
             return value
 
     def put_materialized_webspace(

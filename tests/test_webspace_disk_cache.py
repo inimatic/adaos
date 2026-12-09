@@ -8,18 +8,22 @@ def test_materialized_disk_cache_owns_storage_and_invalidation(tmp_path, monkeyp
     monkeypatch.setenv("ADAOS_WEBSPACE_MATERIALIZATION_DISK_CACHE_LIMIT", "2")
     cache = MaterializedWebspaceDiskCache()
 
-    assert cache.store_record("first", {"identity": {"webspace_id": "desktop"}}) is True
-    assert cache.store_record("second", {"identity": {"webspace_id": "research"}}) is True
-    assert cache.load_record("first") == {
+    first, second = {"webspace_id": "desktop"}, {"webspace_id": "research"}
+    assert cache.store_record("first", {"identity": first, "cache_mode": "payload_only"}) is True
+    assert cache.store_record("second", {"identity": second, "cache_mode": "payload_only"}) is True
+    assert cache.load_record("first", identity=first, cache_mode="payload_only") == {
         "schema": cache.schema,
         "cache_key": "first",
-        "identity": {"webspace_id": "desktop"},
+        "identity": first,
+        "cache_mode": "payload_only",
     }
+    assert cache.load_record("first", identity=second, cache_mode="payload_only") is None
+    assert cache.load_record("first", identity=first, cache_mode="fresh_doc") is None
 
     removed = cache.discard_records(
         lambda record: record.get("identity", {}).get("webspace_id") == "desktop"
     )
 
     assert removed == 1
-    assert cache.load_record("first") is None
-    assert cache.load_record("second") is not None
+    assert cache.load_record("first", identity=first, cache_mode="payload_only") is None
+    assert cache.load_record("second", identity=second, cache_mode="payload_only") is not None
