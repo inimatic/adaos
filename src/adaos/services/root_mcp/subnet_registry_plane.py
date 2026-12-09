@@ -5,6 +5,7 @@ from typing import Any, Callable, Mapping
 
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
@@ -58,7 +59,7 @@ def contracts() -> list[RootMcpToolContract]:
     descriptor = _descriptor_schema()
     page = schema_object(properties={
         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS,
-                  "default": MAX_REGISTRY_PAGE_ITEMS},
+                  "default": DEFAULT_REGISTRY_PAGE_ITEMS},
         "cursor": {"type": "string", "maxLength": MAX_REGISTRY_CURSOR_LENGTH,
                        "description": "Opaque current-cut cursor returned by the prior page."},
         "read": {**_read_schema(),
@@ -169,9 +170,9 @@ def _read_constraint(arguments: Mapping[str, Any]) -> RegistryReadConstraint:
 
 
 def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    raw_limit = arguments.get("limit", 100)
-    if type(raw_limit) is not int:
-        raise RootMcpToolError("invalid_request", "limit must be an integer from 1 to 100.")
+    from .registry_read import registry_page_limit
+
+    raw_limit = registry_page_limit(arguments)
     raw_cursor = arguments.get("cursor")
     if raw_cursor is not None and not isinstance(raw_cursor, str):
         raise RootMcpToolError("invalid_request", "cursor must be an opaque string.")

@@ -2,6 +2,7 @@ import pytest
 
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
@@ -15,7 +16,7 @@ from adaos.ports.resource_registry import (
 from adaos.services.root_mcp.applications_plane import contracts as application_contracts
 from adaos.services.root_mcp.subnet_registry_plane import contracts as subnet_contracts
 from adaos.services.root_mcp.registry_read_schema import REGISTRY_READ_WITNESS_FIELDS
-from adaos.services.root_mcp.registry_read import registry_change_batch_limit
+from adaos.services.root_mcp.registry_read import registry_change_batch_limit, registry_page_limit
 from adaos.services.root_mcp_errors import RootMcpToolError
 
 
@@ -126,6 +127,16 @@ def test_root_mcp_registry_change_limit_has_one_strict_default_and_bound():
         assert error.value.code == "invalid_request"
 
 
+def test_root_mcp_registry_page_limit_has_one_strict_default_and_bound():
+    assert registry_page_limit({}) == DEFAULT_REGISTRY_PAGE_ITEMS
+    assert registry_page_limit({"limit": 1}) == 1
+    assert registry_page_limit({"limit": MAX_REGISTRY_PAGE_ITEMS}) == MAX_REGISTRY_PAGE_ITEMS
+    for value in (None, True, 0, -1, MAX_REGISTRY_PAGE_ITEMS + 1, "10"):
+        with pytest.raises(RootMcpToolError) as error:
+            registry_page_limit({"limit": value})
+        assert error.value.code == "invalid_request"
+
+
 def test_root_mcp_registry_pages_share_maximum_item_count():
     applications = {item.id: item for item in application_contracts()}
     subnet = {item.id: item for item in subnet_contracts()}
@@ -133,6 +144,7 @@ def test_root_mcp_registry_pages_share_maximum_item_count():
     subnet_list = subnet["subnet.nodes.list"]
 
     assert app_list.input_schema["properties"]["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
+    assert app_list.input_schema["properties"]["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
     assert app_list.output_schema["properties"]["result"]["properties"][
         "applications"
     ]["maxItems"] == MAX_REGISTRY_PAGE_ITEMS
@@ -140,6 +152,7 @@ def test_root_mcp_registry_pages_share_maximum_item_count():
         "page"
     ]["properties"]["returned"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
     assert subnet_list.input_schema["properties"]["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
+    assert subnet_list.input_schema["properties"]["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
     assert subnet_list.output_schema["properties"]["result"]["properties"][
         "nodes"
     ]["maxItems"] == MAX_REGISTRY_PAGE_ITEMS

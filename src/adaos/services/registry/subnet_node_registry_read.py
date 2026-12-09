@@ -19,6 +19,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     RegistryChange,
     RegistryChangeBatch,
     RegistryCursorCodec,
@@ -97,7 +98,7 @@ class SubnetNodeRegistryReadProvider:
             raise ValueError("unsupported_registry_query_field")
         if request.get("view", "summary") != "summary":
             raise ValueError("unsupported_registry_view")
-        limit = request.get("limit", _MAX_LIMIT)
+        limit = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS)
         if type(limit) is not int or not 1 <= limit <= _MAX_LIMIT:
             raise ValueError("invalid_registry_page")
         cursor = request.get("cursor")

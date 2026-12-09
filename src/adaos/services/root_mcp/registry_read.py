@@ -20,7 +20,9 @@ from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_PAGE_ITEMS,
     RegistryCursorCodec,
     RegistryPolicyObservation,
     RegistryReadPort,
@@ -219,15 +221,34 @@ def _subnet_id(value: Any) -> str:
     return str(value or "").strip().removeprefix("subnet:")
 
 
-def registry_change_batch_limit(arguments: Mapping[str, Any]) -> int:
-    """Validate the common MCP change-batch limit, including its default."""
-    limit = arguments.get("limit", DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS)
-    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+def _bounded_registry_limit(
+    arguments: Mapping[str, Any], *, default: int, maximum: int,
+) -> int:
+    limit = arguments.get("limit", default)
+    if type(limit) is not int or not 1 <= limit <= maximum:
         raise RootMcpToolError(
             "invalid_request",
-            f"limit must be an integer from 1 through {MAX_REGISTRY_CHANGE_BATCH_ITEMS}.",
+            f"limit must be an integer from 1 through {maximum}.",
         )
     return limit
+
+
+def registry_change_batch_limit(arguments: Mapping[str, Any]) -> int:
+    """Validate the common MCP change-batch limit, including its default."""
+    return _bounded_registry_limit(
+        arguments,
+        default=DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+        maximum=MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    )
+
+
+def registry_page_limit(arguments: Mapping[str, Any]) -> int:
+    """Validate the common cut-bound MCP page limit, including its default."""
+    return _bounded_registry_limit(
+        arguments,
+        default=DEFAULT_REGISTRY_PAGE_ITEMS,
+        maximum=MAX_REGISTRY_PAGE_ITEMS,
+    )
 
 
 def _root_mcp_registry_scope_matches(

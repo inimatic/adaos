@@ -18,6 +18,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     RegistryChange, RegistryChangeBatch, RegistryCursorCodec, RegistryCut, RegistryPage,
     RegistryPolicyObservation, RegistryReadConstraint, RegistryRecord,
 )
@@ -111,7 +112,7 @@ class ApplicationRegistryReadProvider:
                 raise ValueError("invalid_registry_filter")
         if options["query"] is not None:
             options["query"] = options["query"].casefold()
-        offset, limit = request.get("offset", 0), request.get("limit", 100)
+        offset, limit = request.get("offset", 0), request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS)
         if (
             type(offset) is not int
             or not 0 <= offset < 2**63 - MAX_REGISTRY_PAGE_ITEMS - 1

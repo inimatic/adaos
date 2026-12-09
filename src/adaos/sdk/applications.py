@@ -18,6 +18,7 @@ from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
@@ -2277,7 +2278,7 @@ def read_application_catalog_page(
     include_projects: bool = False,
     owner_application_id: Annotated[str, {"minLength": 1, "maxLength": 128}] | None = None,
     query: Annotated[str, {"maxLength": 200}] | None = None,
-    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
     offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}] = 0,
     cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
 ) -> ApplicationCatalogPageEnvelope:
@@ -2396,7 +2397,7 @@ def read_application_catalog_change_snapshot(
             "default": {"mode": "current"},
         },
     ] = _DEFAULT_REGISTRY_READ,
-    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] = "",
 ) -> ApplicationCatalogPageEnvelope:
     """Start or continue the unfiltered snapshot consumed by catalog changes.

@@ -9,6 +9,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
 )
 
 from .model import (
@@ -1727,7 +1728,7 @@ def contracts() -> list[RootMcpToolContract]:
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_REGISTRY_PAGE_ITEMS,
-                        "default": MAX_REGISTRY_PAGE_ITEMS,
+                        "default": DEFAULT_REGISTRY_PAGE_ITEMS,
                     },
                     "webspace_id": {"type": "string", "minLength": 1, "maxLength": 160},
                 }
@@ -3574,10 +3575,15 @@ def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     view = str(arguments.get("view") or "summary")
     read_requested = "read" in arguments
     read_constraint = _registry_read_constraint(arguments["read"]) if read_requested else None
-    requested_limit = int(arguments.get("limit") or 100)
-    limit = max(1, min(requested_limit, 20 if view == "full" else 100))
-    offset = max(0, int(arguments.get("offset") or 0))
     cursor_mode = "cursor" in arguments
+    if read_requested or cursor_mode:
+        from .registry_read import registry_page_limit
+
+        limit = registry_page_limit(arguments)
+    else:
+        requested_limit = int(arguments.get("limit") or DEFAULT_REGISTRY_PAGE_ITEMS)
+        limit = max(1, min(requested_limit, 20 if view == "full" else MAX_REGISTRY_PAGE_ITEMS))
+    offset = max(0, int(arguments.get("offset") or 0))
     aggregate_only = bool(arguments.get("aggregate_only", False))
     if read_requested and (view != "summary" or arguments.get("developed_only", False)):
         raise RootMcpToolError("registry_read_unsupported", "Read constraints require the indexed summary catalog view.")

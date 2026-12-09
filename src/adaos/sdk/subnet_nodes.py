@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal, Required, TypedDict
 
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_PAGE_ITEMS,
 )
@@ -153,7 +154,7 @@ def read_subnet_node_catalog_page(
             "default": {"mode": "current"},
         },
     ] = DEFAULT_REGISTRY_READ,
-    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str | None, {"maxLength": 4096}] = None,
 ) -> SubnetNodeCatalogPageEnvelope:
     """Read one bounded page of stable node descriptors from the local subnet."""

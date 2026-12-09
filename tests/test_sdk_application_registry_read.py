@@ -4,6 +4,7 @@ import pytest
 
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
@@ -319,6 +320,7 @@ def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
         if "read_application_catalog" in item["name"]
     }
     page = tools["adaos.sdk.applications.read_application_catalog_page"]
+    assert page["input_schema"]["properties"]["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
 
     read_schema = page["input_schema"]["properties"]["read"]
     assert read_schema["type"] == "object"
@@ -416,6 +418,7 @@ def test_sdk_application_change_contracts_match_root_mcp_bounds():
     root_list_input = root["applications.list"].input_schema["properties"]
     assert snapshot_input["limit"]["minimum"] == root_list_input["limit"]["minimum"] == 1
     assert snapshot_input["limit"]["maximum"] == root_list_input["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
+    assert snapshot_input["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
     assert snapshot_input["cursor"]["maxLength"] == root_list_input["cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     assert snapshot_input["read"]["default"] == {"mode": "current"}
 

@@ -4,6 +4,7 @@ import pytest
 
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
@@ -219,6 +220,7 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
         if "read_subnet_node" in item["name"]
     }
     page = tools["adaos.sdk.subnet_nodes.read_subnet_node_catalog_page"]
+    assert page["input_schema"]["properties"]["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
     read_schema = page["input_schema"]["properties"]["read"]
 
     assert read_schema["properties"]["cut"]["required"] == [
