@@ -219,7 +219,7 @@ def _reviewed_change_scope(change: Mapping[str, Any] | None):
     )
 
 
-def _retained_activation_pending(session: Mapping[str, Any]) -> bool:
+def _retained_finalization_pending(session: Mapping[str, Any]) -> bool:
     task = session.get("task") or {}
     readiness = session.get("completion_readiness") or {}
     result = session.get("last_result")
@@ -229,7 +229,9 @@ def _retained_activation_pending(session: Mapping[str, Any]) -> bool:
         session.get("status") == "failed" and task_id
         and isinstance(task, Mapping) and isinstance(readiness, Mapping)
         and task.get("status") == "completed" and task.get("task_id") == task_id
-        and readiness.get("stage") == "activation" and readiness.get("task_id") == task_id
+        and readiness.get("stage") in {"activation", "candidate_materialization"}
+        and (session.get("last_failure") or {}).get("stage") == readiness.get("stage")
+        and readiness.get("task_id") == task_id
         and not readiness.get("ok")
         and isinstance(result, Mapping) and result.get("task_id") == task_id
         and result.get("commit_hash")
@@ -7266,7 +7268,7 @@ class BuilderAutomationService:
                 recovered = self.reconcile_checkpoint(object_type=kind, object_id=project_id)
                 recovered.update(retried_unchanged_request=True, model_started=False)
                 return recovered
-            if _retained_activation_pending(observed):
+            if _retained_finalization_pending(observed):
                 # DEV activation happens after the immutable model result has
                 # passed the worker gate. A retry of that unchanged reviewed
                 # Change must resume finalization, not buy a second model
@@ -14009,6 +14011,27 @@ class BuilderAutomationService:
             resolved_by_overlay=candidate_id,
         )
 
+    @staticmethod
+    def _prepare_exact_preview_topology(workbench, source_webspace_id: str, scenario_id: str) -> tuple[str, dict[str, Any]]:
+        # Only prepare topology here. The owner control endpoint performs
+        # the exact materialization (and room prewarm) once. Running a
+        # second materializer from a worker event loop consumed its deadline
+        # and could leave a successfully applied revision reported as failed.
+        binding = asyncio.run(workbench.ensure_dev_webspace(
+            source_webspace_id, runtime_scenario_id=scenario_id,
+            wait_for_rebuild=False, prepare_runtime=False,
+        ))
+        preview = str(binding.get("preview_webspace_id") or binding.get("dev_webspace_id") or "").strip()
+        info = binding.get("dev_webspace")
+        info = info if isinstance(info, Mapping) else {}
+        if (
+            not preview or info.get("ok") is False
+            or str(info.get("id") or info.get("webspace_id") or "") != preview
+            or info.get("kind") != "dev"
+        ):
+            raise RuntimeError(str(info.get("detail") or info.get("error") or "candidate DEV topology preparation failed"))
+        return preview, {"ok": True, "webspace_id": preview, "status": "topology_only", "materialized": False}
+
     def _materialize_candidate_for_browser_feedback(
         self,
         current: Mapping[str, Any],
@@ -14073,37 +14096,9 @@ class BuilderAutomationService:
         # Preview identity. Pin the exact retained task before rebuilding so it
         # cannot read a previous task snapshot or DEV working-tree content.
         workbench.set_preview_target(source_webspace_id=source_webspace_id, target=target)
-        binding = asyncio.run(
-            workbench.ensure_dev_webspace(
-                source_webspace_id,
-                runtime_scenario_id=scenario_id,
-                wait_for_rebuild=True,
-                force_runtime_reload=True,
-            )
+        preview_webspace_id, topology_runtime = self._prepare_exact_preview_topology(
+            workbench, source_webspace_id, scenario_id,
         )
-        topology_runtime = (
-            dict(binding.get("runtime"))
-            if isinstance(binding.get("runtime"), Mapping)
-            else {}
-        )
-        preview_webspace_id = str(
-            binding.get("preview_webspace_id")
-            or binding.get("dev_webspace_id")
-            or topology_runtime.get("webspace_id")
-            or ""
-        ).strip()
-        if not bool(topology_runtime.get("ok")) or not preview_webspace_id:
-            preview_webspace = binding.get("dev_webspace")
-            preview_failure = preview_webspace if isinstance(preview_webspace, Mapping) else {}
-            raise RuntimeError(
-                str(
-                    topology_runtime.get("detail")
-                    or topology_runtime.get("error")
-                    or preview_failure.get("detail")
-                    or preview_failure.get("error")
-                    or "candidate DEV topology preparation failed"
-                )
-            )
         from adaos.sdk.builder.preview import materialize_revision_via_owner
 
         runtime = materialize_revision_via_owner(
@@ -14382,33 +14377,9 @@ class BuilderAutomationService:
             source_webspace_id=source_webspace_id,
             target=dict(previous),
         )
-        binding = asyncio.run(
-            workbench.ensure_dev_webspace(
-                source_webspace_id,
-                runtime_scenario_id=scenario_id,
-                wait_for_rebuild=True,
-                force_runtime_reload=True,
-            )
+        preview_webspace_id, topology_runtime = self._prepare_exact_preview_topology(
+            workbench, source_webspace_id, scenario_id,
         )
-        topology_runtime = (
-            dict(binding.get("runtime"))
-            if isinstance(binding.get("runtime"), Mapping)
-            else {}
-        )
-        preview_webspace_id = str(
-            binding.get("preview_webspace_id")
-            or binding.get("dev_webspace_id")
-            or topology_runtime.get("webspace_id")
-            or ""
-        ).strip()
-        if not bool(topology_runtime.get("ok")) or not preview_webspace_id:
-            raise RuntimeError(
-                str(
-                    topology_runtime.get("detail")
-                    or topology_runtime.get("error")
-                    or "Previous browser Preview could not be restored"
-                )
-            )
         exact_stage = stage if revision else None
         from adaos.sdk.builder.preview import materialize_revision_via_owner
 

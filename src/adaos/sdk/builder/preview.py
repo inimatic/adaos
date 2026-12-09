@@ -1258,22 +1258,12 @@ def materialize_revision(**kwargs: Any) -> dict[str, Any]:
     return {"ok": True, "scheduled": True} if scheduled else _plain(result)
 
 
-def _retained_experiment_materialization(
-    session: Any,
-    snapshot_url: str,
-    token: str,
+def match_retained_preview_materialization(
+    observed: Mapping[str, Any],
     webspace_id: str,
     request: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Confirm an exact, currently published EXP through the owner's rebuild receipt."""
-    from requests import RequestException
-
-    try:
-        response = session.get(snapshot_url, headers={"X-AdaOS-Token": token}, timeout=8)
-        response.raise_for_status()
-        observed = _plain(response.json())
-    except (RequestException, ValueError):
-        return None
+    """Match the exact active Preview against the owner's completed rebuild."""
     ready = _plain(observed.get("materialization"))
     rebuild = _plain(observed.get("rebuild"))
     receipt = _plain(rebuild.get("builder_preview_receipt"))
@@ -1317,6 +1307,21 @@ def _retained_experiment_materialization(
         "request_id": receipt["request_id"],
         "materialization_identity": active,
     }
+
+
+def _retained_experiment_materialization(
+    session: Any, snapshot_url: str, token: str, webspace_id: str,
+    request: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Confirm an exact, currently published EXP through the owner's rebuild receipt."""
+    from requests import RequestException
+
+    try:
+        response = session.get(snapshot_url, headers={"X-AdaOS-Token": token}, timeout=8)
+        response.raise_for_status()
+        return match_retained_preview_materialization(_plain(response.json()), webspace_id, request)
+    except (RequestException, ValueError):
+        return None
 
 
 def materialize_revision_via_owner(
@@ -1370,10 +1375,59 @@ def materialize_revision_via_owner(
         from adaos.services.builder.environment_recovery import connection_was_refused
         owner_url = f"{base_url.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}"
         experiment = preview_stage == "prototype" and str(body["revision"] or "").startswith("EXP-")
+        exact_automation = preview_stage == "automation" and str(body["revision"] or "").startswith("task.")
         snapshot_url = f"{owner_url}/materialization/snapshot?scope=essential"
         if experiment and not prewarm_room:
             retained = _retained_experiment_materialization(session, snapshot_url, token, webspace_id, body)
             if retained is not None:
+                return retained
+        def observe_automation(budget: float) -> dict[str, Any] | None:
+            # Read back an exact owner receipt and, if requested, prewarm the
+            # same room on the owner loop. This mode never applies a revision.
+            response = session.post(
+                f"{owner_url}/builder-materialize/observe",
+                headers={"X-AdaOS-Token": token, "Accept": "application/json"},
+                json=body,
+                timeout=max(1.0, budget),
+            )
+            response.raise_for_status()
+            result = _plain(response.json())
+            if result.get("accepted") is False:
+                if result.get("status") == "not_observed":
+                    return None
+                if result.get("status") == "pending":
+                    return result
+            identity = _plain(result.get("materialization_identity"))
+            if not (
+                result.get("retained_owner_materialization") is True
+                and result.get("ok") is True and result.get("accepted") is True
+                and identity.get("webspace_id") == webspace_id
+                and identity.get("scenario_id") == body["scenario_id"]
+                and identity.get("revision") == body["revision"]
+                and (not prewarm_room or _plain(result.get("room_prewarm")).get("ready") is True)
+            ):
+                raise RuntimeError("builder_materialization_observation_invalid")
+            return result
+
+        def await_automation_observation(seconds: float) -> dict[str, Any] | None:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                try:
+                    observed = observe_automation(min(90.0, deadline - time.monotonic()))
+                except requests.RequestException:
+                    observed = None
+                if observed and observed.get("retained_owner_materialization") is True:
+                    return observed
+                time.sleep(min(4.0, max(0.0, deadline - time.monotonic())))
+            return None
+
+        if exact_automation:
+            retained = observe_automation(90.0)
+            if retained is not None:
+                if retained.get("status") == "pending":
+                    retained = await_automation_observation(120.0)
+                    if retained is None:
+                        raise RuntimeError("builder_materialization_pending: observe the retained task before reapplying")
                 return retained
         wait_budget = max(1.0, min(float(timeout_s), 120.0))
         deadline = time.monotonic() + wait_budget
@@ -1388,6 +1442,12 @@ def materialize_revision_via_owner(
                 )
                 break
             except requests.ReadTimeout:
+                if exact_automation:
+                    # Accepted HTTP work can finish after the caller deadline.
+                    # Observe boundedly; never resend an ambiguous apply.
+                    retained = await_automation_observation(120.0)
+                    if retained is not None:
+                        return retained
                 if experiment and not prewarm_room:
                     retained = _retained_experiment_materialization(session, snapshot_url, token, webspace_id, body)
                     if retained is not None:

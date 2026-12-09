@@ -5307,7 +5307,8 @@ def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_pa
 
 
 @pytest.mark.parametrize("amended", [False, True])
-def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_reviewed_scope(tmp_path, monkeypatch, amended):
+@pytest.mark.parametrize("stage", ["activation", "candidate_materialization"])
+def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_reviewed_scope(tmp_path, monkeypatch, amended, stage):
     service = _service(tmp_path)
     task_id = "task.validated"
     issue = {"issue_id": "I-1", "title": "Keep records", "lane": "automation",
@@ -5322,11 +5323,11 @@ def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_
     result = {"task_id": task_id, "commit_hash": "a" * 40}
     session = {
         "status": "failed", "current_task_id": task_id,
-        "last_failure": {"stage": "activation"}, "last_execution_brief": "Approved",
+        "last_failure": {"stage": stage}, "last_execution_brief": "Approved",
         "last_result": result,
         "task": {"status": "completed", "task_id": task_id, "result": result,
                  "realize_request": {"artifacts": {"change_set": prior_change}}},
-        "completion_readiness": {"stage": "activation", "task_id": task_id, "ok": False},
+        "completion_readiness": {"stage": stage, "task_id": task_id, "ok": False},
     }
     monkeypatch.setattr(type(service), "get_session", lambda *_: session)
     monkeypatch.setattr(type(service), "refresh_session", lambda _self, value: value)
@@ -13684,10 +13685,12 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
             raise ValueError("Builder is not active in Webspace 'desktop'")
 
         async def ensure_dev_webspace(self, source_webspace_id, **kwargs):  # noqa: ARG002
+            assert kwargs.get("prepare_runtime") is False
             calls.append("materialize")
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     class FakeBrowserFeedback:
@@ -13815,6 +13818,7 @@ def test_browser_feedback_temporarily_borrows_and_restores_unrelated_preview(
         async def ensure_dev_webspace(
             self, source_webspace_id, *, runtime_scenario_id, **_kwargs
         ):
+            assert _kwargs.get("prepare_runtime") is False
             calls.append(
                 (
                     "topology",
@@ -13824,7 +13828,8 @@ def test_browser_feedback_temporarily_borrows_and_restores_unrelated_preview(
             )
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     def fake_owner_materialize(
@@ -13873,11 +13878,11 @@ def test_browser_feedback_temporarily_borrows_and_restores_unrelated_preview(
     assert calls == [
         ("prepare", "desktop", "applications"),
         ("select", "desktop", "applications"),
-        ("topology", "desktop", "applications:force=True"),
+        ("topology", "desktop", "applications:force=None"),
         ("owner", "applications", "automation:task.applications"),
         ("prepare", "desktop", "web_desktop"),
         ("select", "desktop", "web_desktop"),
-        ("topology", "desktop", "web_desktop:force=True"),
+        ("topology", "desktop", "web_desktop:force=None"),
         ("owner", "web_desktop", "prototype:004"),
     ]
 
@@ -13912,6 +13917,7 @@ def test_browser_feedback_resolves_preview_to_its_builder_owner(
             return {}
 
         async def ensure_dev_webspace(self, source_webspace_id, **_kwargs):
+            assert _kwargs.get("prepare_runtime") is False
             calls.append(("topology", source_webspace_id))
             if not preview_available:
                 return {"preview_webspace_id": "desktop-dev", "runtime": {}, "dev_webspace": {
@@ -13919,7 +13925,8 @@ def test_browser_feedback_resolves_preview_to_its_builder_owner(
                     "detail": "WorkspaceDeletedError: workspace_deleted:desktop-dev"}}
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     monkeypatch.setattr(
@@ -14145,10 +14152,12 @@ def test_browser_feedback_restore_advances_follow_active_automation_revision(
         async def ensure_dev_webspace(
             self, source_webspace_id, *, runtime_scenario_id, **_kwargs
         ):
+            assert _kwargs.get("prepare_runtime") is False
             calls.append(("topology", source_webspace_id, runtime_scenario_id))
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     def fake_owner_materialize(

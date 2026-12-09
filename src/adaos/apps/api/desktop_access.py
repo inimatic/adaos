@@ -74,7 +74,7 @@ async def require_desktop_caller(request: Request):
         administrative = home_catalog or (request.method == 'GET' and suffix.endswith('/access')) or request.method == 'DELETE' or (request.method == 'PATCH' and suffix == f'/{desktop}') or (
             request.method == 'POST' and (not desktop or suffix.endswith((
                 '/reload', '/reset', '/restore', '/backup', '/set-home', '/set-home-current',
-                '/builder-materialize', '/refresh', '/access', '/access/revoke', '/access/permissions', '/access/invites', '/access/invites/revoke'))))
+                '/builder-materialize', '/builder-materialize/observe', '/refresh', '/access', '/access/revoke', '/access/permissions', '/access/invites', '/access/invites/revoke'))))
         if permissions:
             administrative = False
         if desktop or administrative:

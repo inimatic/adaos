@@ -56,7 +56,8 @@ def client(authority):
     for suffix, method in [('', 'GET'), ('', 'PATCH'), ('', 'DELETE'), ('/scenario', 'POST'),
                            ('/go-home', 'POST'), ('/reload', 'POST'), ('/reset', 'POST'),
                            ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'),
-                           ('/access/revoke', 'POST'), ('/desktop', 'PATCH')]:
+                           ('/access/revoke', 'POST'), ('/desktop', 'PATCH'),
+                           ('/builder-materialize/observe', 'POST')]:
         app.add_api_route('/api/node/yjs/webspaces/{webspace_id}' + suffix, accepted,
                           methods=[method], dependencies=[Depends(require_desktop_caller)])
     return TestClient(app)
@@ -133,7 +134,8 @@ def test_http_three_administrators_have_same_system_matrix(authority, client, ro
     authority.access.put_membership(Membership(subject=actor, scope=ScopeRef('subnet', 'subnet'), role=role))
     headers = {'X-AdaOS-Desktop-Credential': credential(authority, actor)}
     for suffix, method in [('', 'PATCH'), ('', 'DELETE'), ('/reload', 'POST'), ('/reset', 'POST'),
-                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST')]:
+                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST'),
+                           ('/builder-materialize/observe', 'POST')]:
         assert client.request(method, '/api/node/yjs/webspaces/b' + suffix, headers=headers, json={}).status_code == 200
 
 
@@ -144,7 +146,8 @@ def test_invitee_cannot_administer_or_address_another_desktop(authority, client)
     assert client.get('/api/node/yjs/webspaces/b', headers=headers).status_code == 200
     assert client.get('/api/node/yjs/webspaces/a', headers=headers).status_code == 403
     for suffix, method in [('', 'PATCH'), ('', 'DELETE'), ('/reload', 'POST'), ('/reset', 'POST'),
-                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST')]:
+                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST'),
+                           ('/builder-materialize/observe', 'POST')]:
         assert client.request(method, '/api/node/yjs/webspaces/b' + suffix, headers=headers,
                               json={'actor': 'owner', 'role': 'owner'}).status_code == 403
     assert client.post('/api/node/yjs/webspaces/b/scenario', headers=headers, json={}).status_code == 200

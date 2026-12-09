@@ -749,6 +749,74 @@ def test_builder_materialization_unavailable_revision_is_conflict_not_server_err
     assert error.value.detail == "Builder prototype revision is unavailable: 001"
 
 
+@pytest.mark.parametrize("condition", ["ready", "stale", "wrong_revision", "target_changed", "pending"])
+def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_owner_receipt(monkeypatch, condition):
+    from fastapi import HTTPException
+    revision = "task.validated"
+    identity = {
+        "schema": "adaos.materialization.identity.v1",
+        "webspace_id": "desktop-dev",
+        "scenario_id": "recipes",
+        "revision": "task.other" if condition == "wrong_revision" else revision,
+        "source_fingerprint": "automation_sha256_match",
+    }
+    active = {**identity, "user_id": "guest", "roles": [], "policy_fingerprint": None}
+    rebuild = {
+        "status": "running" if condition == "pending" else "ready",
+        "scenario_id": "recipes", "request_id": "owner-exact",
+        "builder_preview_receipt": {"request_id": "owner-exact", "identity": identity},
+    }
+    prewarmed = []
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda *_: rebuild)
+    monkeypatch.setattr(
+        "adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
+        lambda: SimpleNamespace(
+            existing_preview_target=lambda *_: {
+                "stage": "automation", "scenario_id": "recipes",
+                "revision": "task.new" if condition == "target_changed" else revision,
+            },
+            resolve_source_webspace_id=lambda *_: "desktop",
+        ),
+    )
+
+    async def snapshot(*_args, **_kwargs):
+        return {
+            "state": "ready", "stale": condition == "stale", "degraded": False,
+            "materialization": {"ready": True, "current_scenario": "recipes"},
+            "rebuild": rebuild,
+            "snapshot": {"runtime": {"environment": {"materialization": {"identity": active}}}},
+        }
+
+    async def prewarm(webspace, **kwargs):
+        prewarmed.append(webspace)
+        return {"ok": True, "ready": True}
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Observation must not execute materialization")
+
+    monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", snapshot)
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
+    payload = node_api_module.BuilderRevisionMaterializationRequest(
+        scenario_id="recipes", revision=revision, preview_stage="automation",
+        source_webspace_id="desktop", prewarm_room=True,
+    )
+    if condition == "target_changed":
+        with pytest.raises(HTTPException, match="builder_preview_target_changed"):
+            asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev", payload))
+    else:
+        result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev", payload))
+        assert result["accepted"] is (condition == "ready")
+        if condition == "ready":
+            assert result["retained_owner_materialization"] is True
+            assert result["materialization_identity"] == active
+            assert result["room_prewarm"]["ready"] is True
+        else:
+            assert result["status"] == ("pending" if condition == "pending" else "not_observed")
+    assert prewarmed == (["desktop-dev"] if condition == "ready" else [])
+
+
 def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
     captured: list[tuple[str, bool, str | None, str | None]] = []
     published: list[tuple[str, str, str | None]] = []

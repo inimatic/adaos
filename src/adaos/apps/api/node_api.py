@@ -7311,6 +7311,78 @@ async def node_yjs_builder_materialize(
     return response
 
 
+@router.post(
+    "/yjs/webspaces/{webspace_id}/builder-materialize/observe",
+    dependencies=[Depends(require_desktop_caller)],
+)
+async def node_yjs_builder_materialization_observe(
+    webspace_id: str, payload: BuilderRevisionMaterializationRequest,
+) -> dict[str, Any]:
+    """Reobserve a completed exact Preview and optionally prewarm its room.
+
+    Never reapply an admitted revision when its original response was lost.
+    Both the current Preview pin and the completed owner rebuild must match.
+    """
+    from adaos.sdk.builder.preview import match_retained_preview_materialization
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+
+    target = _coerce_node_webspace_id(webspace_id)
+    scenario = str(payload.scenario_id or "").strip()
+    revision = str(payload.revision or "").strip()
+    if str(load_config().role or "").strip().lower() != "hub":
+        raise HTTPException(status_code=409, detail="hub_role_required")
+    if payload.preview_stage != "automation" or not revision.startswith("task."):
+        raise HTTPException(status_code=409, detail="exact_automation_revision_required")
+    workbench = BuilderWorkbenchService.from_context()
+
+    async def current_pin() -> bool:
+        pin = await asyncio.to_thread(workbench.existing_preview_target, target)
+        source = str(payload.source_webspace_id or "").strip()
+        if source and await asyncio.to_thread(workbench.resolve_source_webspace_id, target) != source:
+            return False
+        return bool(
+            isinstance(pin, Mapping)
+            and pin.get("stage") == "automation"
+            and (pin.get("scenario_id") or pin.get("object_id")) == scenario
+            and pin.get("revision") == revision
+        )
+
+    if not await current_pin():
+        raise HTTPException(status_code=409, detail="builder_preview_target_changed")
+    absent = {"ok": False, "accepted": False, "status": "not_observed", "webspace_id": target}
+    rebuild = describe_webspace_rebuild_state(target)
+    receipt = rebuild.get("builder_preview_receipt") or {}
+    identity = receipt.get("identity") or {}
+    if rebuild.get("scenario_id") == scenario and (
+        rebuild.get("pending") is True or rebuild.get("status") in {"scheduled", "running", "pending", "rebuilding"}
+    ):
+        return {**absent, "status": "pending"}
+    if (
+        rebuild.get("status") != "ready"
+        or identity.get("scenario_id") != scenario
+        or identity.get("revision") != revision
+        or (not payload.source_fingerprint and not str(identity.get("source_fingerprint") or "").startswith("automation_"))
+    ):
+        return absent
+    observed = await node_yjs_webspace_materialization_snapshot(target, scope="essential")
+    result = match_retained_preview_materialization(observed, target, payload.model_dump())
+    if result is None:
+        return absent
+    if payload.prewarm_room:
+        from adaos.services.yjs.gateway_ws import prewarm_live_webspace_room
+
+        result["room_prewarm"] = await prewarm_live_webspace_room(target, timeout_s=60.0)
+    latest = describe_webspace_rebuild_state(target)
+    if latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
+        raise HTTPException(status_code=409, detail="builder_preview_target_changed")
+    return {
+        **result,
+        "status": "observed",
+        "retained_owner_materialization": True,
+        "delivery": "owner_control_api",
+    }
+
+
 @router.post("/yjs/webspaces/{webspace_id}/refresh", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_refresh(webspace_id: str) -> dict[str, Any]:
     """Reconcile derived runtime/catalog state without selecting a scenario or home."""
