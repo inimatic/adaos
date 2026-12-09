@@ -15163,7 +15163,7 @@ def test_partial_checkpoint_cannot_be_reused_as_a_complete_project(tmp_path, mon
     assert service.checkpoint_coverage(saved[-1])["missing_refs"] == ["skill:recipes_skill"]
 
 
-@pytest.mark.parametrize("retry_interrupted_recovery", [False, True])
+@pytest.mark.parametrize("retry_interrupted_recovery", [False, True, "browser_environment"])
 def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recovery(tmp_path, monkeypatch, retry_interrupted_recovery):
     from adaos.services.builder.automation import _prefer_persisted_session
 
@@ -15187,6 +15187,11 @@ def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recove
         session.update(status="failed", complete_checkpoint_coverage=True,
             last_failure={"stage": "forge_checkpoint", "details": {"model_rerun_required": False}})
         session["completion_readiness"].update(ok=False)
+    if retry_interrupted_recovery == "browser_environment":
+        session["last_failure"] = {"stage": "browser_feedback"}
+        session["completion_readiness"].update(vcs_checkpoints=[], browser_feedback={
+            "fault_attribution": {"classification": "environment", "source_rewrite_authorized": False}})
+        monkeypatch.setattr(BuilderAutomationService, "_coverage_recovery_receipts", lambda *_: [primary])
     monkeypatch.setattr(BuilderAutomationService, "_workflow", lambda *_: SimpleNamespace(describe=lambda *_: workflow))
     monkeypatch.setattr(BuilderAutomationService, "get_session", lambda *_: session)
     monkeypatch.setattr(BuilderAutomationService, "refresh_session", lambda _self, value: value)
@@ -15207,6 +15212,51 @@ def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recove
     assert saved[0]["reconciliation_history"][-1]["mode"] == "complete_coverage"
     assert not _prefer_persisted_session(session, saved[0])
     assert service._reconcile_completed_workflow(saved[0]) is None
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_lost_primary_receipt_is_recovered_only_from_matching_owner_checkpoint(tmp_path, monkeypatch, matches):
+    from adaos.services.root import service as root_module
+    from adaos.services import agent_context
+
+    service = _service(tmp_path)
+    session = {"object_type": "scenario", "object_id": "recipes", "current_task_id": "task.validated",
+               "change_id": "change-exact", "complete_checkpoint_coverage": True,
+               "companion_skill_ids": ["recipes_skill"], "completion_readiness": {"vcs_checkpoints": []}}
+    workflow = {"automation": {"status": "completed", "head_task_id": "task.validated"},
+                "delivery": {"status": "checkpoint", "checkpoint_change_id": "change-exact",
+                             "source_revision": "commit-exact", "package_digest": "sha256:exact"}}
+    record = SimpleNamespace(kind="scenario", artifact_id="recipes", change_ids=["change-exact"],
+        source_ref=SimpleNamespace(revision="commit-exact"),
+        package=SimpleNamespace(digest="sha256:exact" if matches else "sha256:other", version="0.1.2"), source_tree="tree-exact")
+    verified = []
+    publication = SimpleNamespace(load_pushed_source=lambda *_: record,
+                                  verify_pushed_source_content=lambda *_: verified.append(True))
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: SimpleNamespace())
+    monkeypatch.setattr(root_module, "RootDeveloperService", lambda **_kw: SimpleNamespace(
+        _load_config=lambda: None, _artifact_publication_service=lambda *_a, **_kw: publication))
+    receipts = service._coverage_recovery_receipts(session, workflow)
+    if matches:
+        assert verified == [True] and len(receipts) == 1
+        assert receipts[0]["source_revision"] == "commit-exact"
+        assert service.checkpoint_coverage(session, receipts)["missing_refs"] == ["skill:recipes_skill"]
+    else:
+        assert not receipts and not verified
+
+
+def test_later_activation_failure_does_not_erase_confirmed_checkpoint_receipts(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    saved = []
+    primary = {"ok": True, "kind": "scenario", "name": "recipes", "commit": "exact"}
+    monkeypatch.setattr(BuilderAutomationService, "_prepare_and_activate_dev_skill",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("runtime unavailable")))
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda _self, value: saved.append(dict(value)))
+    service._finalize_completed_session({"object_type": "scenario", "object_id": "recipes",
+        "companion_skill_ids": ["recipes_skill"], "current_task_id": "task.1", "webspace_id": "desktop",
+        "complete_checkpoint_coverage": True,
+        "completion_readiness": {"task_id": "task.1", "vcs_checkpoints": [primary]}})
+    assert saved[-1]["status"] == "failed"
+    assert saved[-1]["completion_readiness"]["vcs_checkpoints"] == [primary]
 
 
 def test_explicit_checkpoint_reconciliation_does_not_rerun_codex(

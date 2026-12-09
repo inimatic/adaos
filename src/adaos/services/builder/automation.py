@@ -8621,19 +8621,26 @@ class BuilderAutomationService:
             and ready.get("task_id") == task_id
         ):
             return None
-        incomplete_legacy = (session.get("status") == "completed" and ready.get("ok")
-            or session.get("complete_checkpoint_coverage") is True and failure.get("stage") == "forge_checkpoint"
-            and (failure.get("details") or {}).get("model_rerun_required") is False)
+        browser_fault = (ready.get("browser_feedback") or {}).get("fault_attribution") or {}
+        interrupted_coverage = session.get("complete_checkpoint_coverage") is True and (
+            failure.get("stage") == "forge_checkpoint" and (failure.get("details") or {}).get("model_rerun_required") is False
+            or failure.get("stage") == "browser_feedback" and browser_fault.get("classification") == "environment"
+            and browser_fault.get("source_rewrite_authorized") is False)
+        incomplete_legacy = session.get("status") == "completed" and ready.get("ok") or interrupted_coverage
         if incomplete_legacy:
-            coverage = self.checkpoint_coverage(session)
-            if not coverage["missing_refs"] or coverage["unexpected_refs"]:
+            preliminary = self.checkpoint_coverage(session)
+            if preliminary["ok"] or preliminary["unexpected_refs"]:
                 return None
             current = self._workflow().describe(object_type, object_id)
+            receipts = self._coverage_recovery_receipts(session, current)
+            coverage = self.checkpoint_coverage(session, receipts)
+            if not coverage["missing_refs"] or coverage["unexpected_refs"]:
+                return None
             delivery = current.get("delivery") or {}
             state = current.get("automation") or {}
             retained = ((task.get("realize_request") or {}).get("artifacts") or {}).get("change_set")
             scope = _reviewed_change_scope(retained)
-            primary = next((row for row in ready.get("vcs_checkpoints") or [] if row.get("ok")
+            primary = next((row for row in receipts if row.get("ok")
                             and row.get("kind") == object_type and row.get("name") == object_id), None)
             if (primary and scope and scope == _reviewed_change_scope(current.get("change") or current.get("change_set"))
                     and state.get("status") == "completed" and state.get("head_task_id") == task_id
@@ -8695,6 +8702,10 @@ class BuilderAutomationService:
                     raise ValueError("The retained recovery changed; review the current task")
                 coverage_recovery = actual.get("failed_stage") == "checkpoint_coverage"
                 if coverage_recovery:
+                    readiness = dict(current.get("completion_readiness") or {})
+                    readiness["vcs_checkpoints"] = self._coverage_recovery_receipts(
+                        current, self._workflow().describe(object_type, object_id))
+                    current = {**current, "completion_readiness": readiness}
                     self._verify_coverage_recovery_sources(current, actual["missing_refs"])
             failure = (
                 current.get("last_failure")
@@ -8795,6 +8806,45 @@ class BuilderAutomationService:
             "session": reconciled,
             "automation": self.project_session(reconciled),
         }
+
+    def _coverage_recovery_receipts(self, session: Mapping[str, Any], workflow: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Recover a lost *derived* primary receipt from the actual owner.
+
+        Never infer a successful companion checkpoint from the primary alone.
+        This compatibility recovery is needed if an earlier finalizer replaced
+        its readiness projection before another gate failed.
+        """
+        rows = [dict(row) for row in (session.get("completion_readiness") or {}).get("vcs_checkpoints") or []
+                if isinstance(row, Mapping)]
+        kind, name = session.get("object_type"), session.get("object_id")
+        if any(row.get("ok") and row.get("kind") == kind and row.get("name") == name for row in rows):
+            return rows
+        if session.get("complete_checkpoint_coverage") is not True or kind not in {"skill", "scenario"} or not name:
+            return rows
+        delivery, automation = workflow.get("delivery") or {}, workflow.get("automation") or {}
+        change_id = session.get("change_id")
+        if (delivery.get("status") != "checkpoint" or delivery.get("checkpoint_change_id") != change_id
+                or automation.get("status") != "completed" or automation.get("head_task_id") != session.get("current_task_id")):
+            return rows
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.root.service import RootDeveloperService
+        try:
+            ctx = get_ctx()
+            owner = RootDeveloperService(ctx=getattr(ctx, "authority_context", None) or ctx)
+            publication = owner._artifact_publication_service(owner._load_config(), migrate_legacy_layouts=False)
+            record = publication.load_pushed_source(kind, name)
+            if (record.kind != kind or record.artifact_id != name or change_id not in record.change_ids
+                    or record.source_ref.revision != delivery.get("source_revision")
+                    or record.package.digest != delivery.get("package_digest") or not record.source_tree):
+                return rows
+            live = (self.dev_skills_root if kind == "skill" else self.dev_scenarios_root) / name
+            publication.verify_pushed_source_content(record, live)
+        except Exception:
+            return rows
+        return [*rows, {"ok": True, "kind": kind, "name": name, "version": record.package.version,
+                       "source_revision": record.source_ref.revision, "commit": record.source_ref.revision,
+                       "package_digest": record.package.digest, "source_tree": record.source_tree,
+                       "reconciled_from": "pushed_source_receipt"}]
 
     def _verify_coverage_recovery_sources(self, session: Mapping[str, Any], missing_refs: Sequence[str]) -> None:
         """Do not extend an old completion to later, unqualified source edits."""
@@ -14994,6 +15044,11 @@ class BuilderAutomationService:
             "vcs_checkpoints": [],
             "completed_at": None,
         }
+        previous_readiness = session.get("completion_readiness") or {}
+        if previous_readiness.get("task_id") == readiness["task_id"]:
+            # A later activation/browser/transport failure cannot erase an
+            # earlier component receipt. Coverage is rechecked before use.
+            readiness["vcs_checkpoints"] = copy.deepcopy(previous_readiness.get("vcs_checkpoints") or [])
         failed_checkpoints: list[Mapping[str, Any]] = []
         existing_binding: dict[str, Any] = {}
         preview_target: Mapping[str, Any] | None = None
