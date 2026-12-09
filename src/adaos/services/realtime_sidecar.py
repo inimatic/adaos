@@ -3322,11 +3322,17 @@ class RealtimeSidecarServer:
         connectivity, or the existence of a NATS client. Never publish a
         binding when the fresh supervisor observation or listener is absent.
         """
-        self._local_runtime_binding_status = {}
         if not env_bool("ADAOS_SUPERVISOR_ENABLED"):
+            self._local_runtime_binding_status = {}
             return
-        runtime = await asyncio.to_thread(_sidecar_runtime_lifecycle_state, probe_readiness=True)
-        ready = runtime.get("runtime_api_ready") is True and await self._runtime_listener_ready_for_lifecycle(runtime)
+        try:
+            runtime = await asyncio.to_thread(_sidecar_runtime_lifecycle_state, probe_readiness=True)
+            ready = runtime.get("runtime_api_ready") is True and await self._runtime_listener_ready_for_lifecycle(runtime)
+        except Exception:
+            self._local_runtime_binding_status = {}
+            return
+        # Replace both fields together; readers during the probe may see the
+        # previous observation with its original, non-renewed timestamp.
         self._local_runtime_binding_status = {
             "runtime_binding": runtime.get("runtime_binding") if ready else None,
             "runtime_binding_observation": runtime.get("runtime_binding_observation"),
