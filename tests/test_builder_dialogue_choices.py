@@ -459,6 +459,61 @@ def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkey
         assert not plans.discussion_snapshot("recipes")["items"]
         item, = plans.board("recipes")["tracks"]["development"]["iterations"]
         assert item["conversation"]["dispatch"]["receipt"]["attempt_id"] == "native-builder-job"
+        if lane == "prototype":
+            # Immutable Builder packages still run their own intake before
+            # generating. Exact dispatch replay cannot create derived issues.
+            brief = discussion.prototype_execution_brief(requirements, "ru")
+            details = {"change_set_id": current["change"]["change_id"], "change_id": "legacy-intake",
+                       "request": " ".join(brief.split()),
+                       "issues": [{"title": "reparsed", "lane": "prototype", "acceptance_criteria": ["reparsed"]}],
+                       "source_message_ids": [response_id, turn["source_message_id"]]}
+            replay = owner.transition("scenario", "recipes", "change_issues_added", metadata=details)
+            assert replay["duplicate"] and replay["workflow"]["generation"] == current["generation"]
+            assert replay["workflow"]["change"]["issues"] == current["change"]["issues"]
+            supersede = owner.transition("scenario", "recipes", "plan_change_set", metadata={
+                **details, "change_set_id": "new-legacy-plan", "supersedes_change_set_id": current["change"]["change_id"]})
+            assert supersede["duplicate"]
+            assert not discussion.is_reviewed_prototype_intake_replay(current, {
+                **details, "source_message_ids": ["new-author-request"]})
+
+            from adaos.services.builder import discussion_recovery
+            app = plans.publisher_application("recipes")
+            change_ref = "change:" + current["change"]["change_id"]
+            attempt, recovery = discussion_recovery.observe(plans, app, component, change_ref)
+            assert attempt["status"] == "submitted" and recovery is None
+            folder = owner.project_root("scenario", "recipes") / "llm_jobs"
+            folder.mkdir(exist_ok=True)
+            receipt_path = folder / "native-builder-job.json"
+            terminal = {"schema": "adaos.builder.llm_job_result.v1", "job_id": "native-builder-job",
+                        "scenario_id": "other", "status": "failed", "detail": "Missing runtime contracts",
+                        "finished_at": 1796806800.0}
+            receipt_path.write_text(json.dumps(terminal), encoding="utf-8")
+            attempt, recovery = discussion_recovery.observe(plans, app, component, change_ref)
+            assert attempt["status"] == "observation_unavailable" and recovery is None
+            receipt_path.write_text(json.dumps({**terminal, "scenario_id": "recipes"}), encoding="utf-8")
+            attempt, recovery = discussion_recovery.observe(plans, app, component, change_ref)
+            assert attempt["status"] == "failed" and recovery["count"] == 1
+            turn.update(source_message_id="note:" + uuid4().hex, text="Перенесём согласованный план в реализацию")
+            _receiver(monkeypatch, turn, [{"project_ref": "project:p", "name": "Recipes"}], text=turn["text"])
+            monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans", lambda *_: plans)
+            frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+            frame["actions"].append(discussion_recovery.offered(recovery, frame["generation"], "ru"))
+            decision = conversation.prepare_reply(_proposal(turn, frame, discussion_recovery.REPLAN))["response_envelope"]
+            assert "Все 1 согласованных требований" in decision["content"][0]["text"]
+            assert decision["actions"][0]["confirmation_required"]
+            assert owner.describe("scenario", "recipes")["change"]["status"] != "superseded"
+            clicked = interactions.submit_action_token(decision["actions"][0]["token"], actor_id=turn["actor_ref"],
+                                                        idempotency_key="replan", metadata={"io_type": "web"})
+            with _callback(turn, clicked["response"]["response_id"]):
+                result = conversation.invoke_confirmed_workflow(clicked["response"]["response_id"])
+                assert result["outcome"]["status"] == "succeeded", result
+            assert owner.describe("scenario", "recipes")["change"]["status"] == "superseded"
+            restored, = plans.discussion_snapshot("recipes")["items"]
+            assert restored["lane"] == "automation"
+            assert restored["acceptance_criteria"] == requirements[0]["acceptance_criteria"]
+            assert restored["source_message_ids"] == [response_source for response_source in
+                item["conversation"]["items"][0]["source_message_ids"]]
+            assert started == [current["change"]["change_id"]]
 
 
 def test_chat_acceptance_check_can_recur_on_a_different_feature_or_lane():

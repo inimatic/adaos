@@ -138,6 +138,61 @@ def plan_requirements(items):
     return [{key: item[key] for key in REQUIREMENT} for item in items if item["state"] == "agreed"]
 
 
+def prototype_execution_brief(items, locale):
+    """Derive the executable instruction, not another set of requirements."""
+    lines = ["Доработай существующий прототип по утверждённым условиям. Сохрани остальное поведение."
+             if locale == "ru" else
+             "Revise the existing prototype against the approved checks. Preserve other behavior."]
+    for item in items:
+        if item["lane"] == "prototype":
+            lines.extend([item["title"], *("- " + criterion for criterion in item["acceptance_criteria"])])
+    return "\n".join(lines)
+
+
+def _legacy_intake_summary(value):
+    # Immutable Builder packages normalize and bound the instruction before
+    # registering it. Compare that exact representation, not fuzzy text or
+    # a requirement title shared by a different author turn.
+    normalized = " ".join(value.split())
+    if len(normalized) <= 4000:
+        return normalized
+    marker = (f" [Detailed source: {len(normalized)} characters; "
+              "the complete instruction remains linked through its source message and structured Issues.]")
+    return normalized[:4000 - len(marker)].rstrip() + marker
+
+
+def is_reviewed_prototype_intake_replay(workflow, metadata):
+    """Detect legacy intake of the exact, already admitted discussion brief.
+
+    This is an idempotency rule, not a text classifier: the current Change,
+    signed response reference, author turn and complete derivative must all
+    match the retained planning event. A later request with new provenance
+    still needs normal admission, even if its text happens to be identical.
+    """
+    change = workflow.get("change") or workflow.get("change_set") or {}
+    change_id = change.get("change_id") or change.get("change_set_id")
+    if not change_id or change_id not in (metadata.get("change_set_id"), metadata.get("supersedes_change_set_id")):
+        return False
+    if change.get("status") in {"published", "rejected", "superseded"}:
+        return False
+    sources = set(metadata.get("source_message_ids") or [])
+    request = " ".join(str(metadata.get("request") or "").split())
+    if len(sources) != 2 or not request:
+        return False
+    for event in reversed(workflow.get("history") or []):
+        plan = event.get("metadata") or {}
+        if event.get("action") != "plan_change_set" or plan.get("change_set_id") != change_id:
+            continue
+        response = plan.get("interaction_response_id")
+        if (not plan.get("prototype_acceptance_required") or not response or response not in sources
+                or not sources - {response} <= set(plan.get("source_message_ids") or [])):
+            return False
+        issues = plan.get("issues") or []
+        return any(request == _legacy_intake_summary(prototype_execution_brief(issues, locale))
+                   for locale in ("ru", "en"))
+    return False
+
+
 def model_observation(snapshot, turn):
     packet = turn.get("discussion_context") or {"complete": False, "messages": []}
     # Already captured messages stay in the durable item's provenance. Do not

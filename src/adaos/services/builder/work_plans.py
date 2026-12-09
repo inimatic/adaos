@@ -258,6 +258,49 @@ class BuilderWorkPlans:
         except (OSError, ValueError, KeyError, RuntimeError):
             return {"status": "observation_unavailable", "dispatch": record["dispatch"]}
 
+    def discussion_iteration(self, application_id: str, change_id: str) -> dict | None:
+        """Observe the exact approved iteration, not the next editable draft."""
+        _, path = self._scope(application_id, "development")
+        return next((deepcopy(row) for row in reversed(self._read(path)["iterations"])
+                     if row["state"] != "withdrawn" and row.get("conversation", {}).get("change_id") == change_id), None)
+
+    def restore_discussion_for_implementation(self, application_id: str, *, iteration_id: str,
+                                              change_id: str, attempt_id: str, review_digest: str) -> dict:
+        """Retain every accepted check before the owner supersedes a failed Prototype Change.
+
+        Existing unrelated draft requirements are never overwritten. Moving
+        a check to implementation changes its execution phase, not its text or
+        provenance. Starting the new iteration remains a separate decision.
+        """
+        _, path = self._scope(application_id, "development")
+        with mutation_lock(path.parent / "dispatch.lock", timeout_s=30), mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+            state = self._read(path)
+            item = next((row for row in state["iterations"] if row["iteration_id"] == iteration_id), None)
+            record = (item or {}).get("conversation") or {}
+            if (record.get("change_id") != change_id or record.get("review_digest") != review_digest
+                    or (record.get("dispatch", {}).get("receipt") or {}).get("attempt_id") != attempt_id):
+                raise PlanRevisionConflict("The failed iteration no longer matches the reviewed plan")
+            current = discussion.observation(state["draft"])
+            existing = {row["item_ref"]: row for row in current["items"]}
+            restored = [{**row, "lane": "automation"} for row in record["items"]]
+            if any(row["item_ref"] in existing and existing[row["item_ref"]] != row for row in restored):
+                raise PlanRevisionConflict("The next draft contains revised checks. Review it before replanning")
+            additions = [row for row in restored if row["item_ref"] not in existing]
+            if additions:
+                current["items"] = [*current["items"], *additions]
+                if (len(current["items"]) > discussion.MAX_ITEMS or
+                        len(json.dumps(current["items"], ensure_ascii=False).encode()) > discussion.MAX_BYTES):
+                    raise PlanRevisionConflict("Review a smaller next draft before restoring this iteration")
+                current["source_message_ids"] = list(dict.fromkeys([*current["source_message_ids"],
+                    *(source for row in restored for source in row["source_message_ids"])]))[-100:]
+                state["draft"]["discussion"] = current
+                if not state["draft"]["max_tokens"]:
+                    state["draft"]["max_tokens"] = item["max_tokens"]
+                state["revision"] += 1
+                atomic_write_json(path, state)
+                notify_work_plan_changed(self.state_dir)
+            return {"revision": state["revision"], "restored": len(restored)}
+
     def _ticket(self, app, ticket_id: str, *, resolve_target: bool = True) -> dict:
         scope = self.tickets.planning_scope(ticket_id, resolve_target=resolve_target)
         if scope["project_id"] not in {app.legacy_project_id, app.application_id} or scope["terminal"]:

@@ -126,6 +126,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
     if (run or {}).get("recent_actions"):
         state["recent_actions"] = _rows(run["recent_actions"], (
             "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input", "change_ref", "base_revision"), 3)
+    if (run or {}).get("prototype_attempt"):
+        state["prototype_attempt"] = _fields(run["prototype_attempt"], ("attempt_id", "status", "finished_at", "detail", "source"))
     if (run or {}).get("clarification"):
         form = run["clarification"]
         row = _fields(form, ("total", "answered", "can_resume", "question", "reason"))

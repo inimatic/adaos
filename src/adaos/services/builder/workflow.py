@@ -6406,6 +6406,17 @@ class BuilderWorkflowService:
             current_change = _normalize_change(
                 workflow.get("change") or workflow.get("change_set")
             )
+            if action_token in {"change_issues_added", "plan_change_set"} and details.get("source_message_ids"):
+                from .discussion import is_reviewed_prototype_intake_replay
+
+                if is_reviewed_prototype_intake_replay(workflow, details):
+                    # A compatibility prototype executor can register intake
+                    # while carrying out a signed plan. It must not split,
+                    # duplicate or supersede requirements already admitted by
+                    # that same decision.
+                    return {"ok": True, "action": "already_registered", "duplicate": True,
+                            "updated_change_id": current_change["change_id"],
+                            "workflow": self.describe(kind, project_id)}
             if (
                 parallel_plan
                 and current_change

@@ -40,7 +40,7 @@ def _intake_menu(turn, frame):
     return {"metadata": {"frame_generation": frame["generation"]}, "actions": actions, "workflow_ref": None}
 
 
-def _current_menu(turn, requirements, *, clarification=False):
+def _current_menu(turn, requirements, *, clarification=False, replan=False):
     if turn["scope"] == "projectless":
         return _intake_menu(turn, turn["frame"])
     from adaos.services.builder.workflow import BuilderWorkflowService
@@ -62,6 +62,19 @@ def _current_menu(turn, requirements, *, clarification=False):
             menu["actions"] = [row for row in menu["actions"] if row["command"] != "retry_automation"]
             menu["actions"].append({**action, "command": offer["workflow_command"]})
             menu["metadata"]["clarification"] = record
+    if replan and turn.get("scope") == "application":
+        from adaos.sdk import development_tickets
+        from . import discussion_recovery
+
+        plans = development_tickets._publisher_plans("applications.develop")
+        app = plans.publisher_application(turn["application_id"])
+        _, record = discussion_recovery.observe(plans, app, turn["project_ref"], menu["metadata"].get("change_ref"))
+        if record:
+            generation = menu["metadata"]["frame_generation"]
+            offer = discussion_recovery.offered(record, generation, turn["locale"])
+            action, = _intake_menu(turn, {"generation": generation, "actions": [offer]})["actions"]
+            menu["actions"].append({**action, "command": offer["workflow_command"]})
+            menu["metadata"]["replan"] = record
     return menu
 
 
@@ -165,10 +178,14 @@ def present(turn, result, *, transport, review_snapshot=None):
             requirements[command] = items
     needs_form = any(p["binding"].get("command") in {
         "builder.clarification.answer", "builder.clarification.resume", "builder.implementation.iterate"} for p in proposals)
-    menu = _current_menu(turn, requirements, clarification=needs_form)
+    needs_replan = any(p["binding"].get("command") == "builder.change.replan" for p in proposals)
+    menu = _current_menu(turn, requirements, clarification=needs_form, replan=needs_replan)
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
+    replan = menu["metadata"].get("replan")
+    if needs_replan and (not replan or len(actions) != 1):
+        return unavailable(locale, "discussion_review_required")
     if "additional_requirements" in menu["metadata"]:
         additions = menu["metadata"]["additional_requirements"]
         if not additions:
@@ -280,6 +297,13 @@ def present(turn, result, *, transport, review_snapshot=None):
             details.append(menu["metadata"]["clarification"]["facts"]["question"])
         if action["value"] == "builder.clarification.resume":
             details.append(f"{'Задание' if locale == 'ru' else 'Task'} · {menu['metadata']['clarification']['run_id']}")
+        if action["value"] == "builder.change.replan":
+            details.append(f"{'Неудачная попытка' if locale == 'ru' else 'Failed attempt'} · {replan['attempt_id']}")
+            details.append((f"Все {replan['count']} согласованных требований и их критерии будут перенесены в план реализации. "
+                            "Неудачная итерация останется в истории. Работа не запустится до утверждения нового плана."
+                            if locale == "ru" else
+                            f"All {replan['count']} approved requirements and checks will return to the implementation draft. "
+                            "The failed iteration remains in history. Review the new plan before starting work."))
         if value is not None:
             details.append(value)
         for issue in signed_requirements.get(action["action_id"], ()):
@@ -309,7 +333,8 @@ def present(turn, result, *, transport, review_snapshot=None):
         actions[0]["value"] = "builder.change.plan_and_start"
     signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else []),
                          *([signed_requirements] if signed_requirements else []), *([start_identity] if start_identity else []),
-                         *([plan_review] if plan_review else []), *([execution_budget] if execution_budget else [])])
+                         *([plan_review] if plan_review else []), *([execution_budget] if execution_budget else []),
+                         *([replan] if replan else [])])
     ws = turn["webspace_id"]
     decision = {key: menu["metadata"].get(key) for key in
                 ("project_ref", "change_ref", "candidate_id", "prototype_revision", "prototype_review_ref", "frame_generation", "workflow_type")}
@@ -322,6 +347,8 @@ def present(turn, result, *, transport, review_snapshot=None):
                     proposal_requirements=signed_requirements)
     if plan_review:
         decision.update(discussion_plan=plan_review, application_id=turn["application_id"])
+    if replan:
+        decision["replan"] = replan
     if execution_budget:
         decision["execution_budget"] = execution_budget
     record = interactions.create_interaction(

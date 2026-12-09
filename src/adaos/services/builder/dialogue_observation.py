@@ -175,6 +175,15 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     reviews = (_trial_reviews(plans, app, project_ref, candidate_id, (session or {}).get("change_set_id"))
                if focus.get("project_ref") == project_ref else [])
     run["planning"] = plans.conversation_tracks(app.application_id)
+    from . import discussion_recovery
+    attempt, replan = discussion_recovery.observe(plans, app, project_ref, focus.get("change_ref"))
+    if attempt:
+        run["prototype_attempt"] = attempt
+    if replan:
+        action = discussion_recovery.offered(replan, frame["generation"], (frame.get("locale_context") or {}).get("locale"),
+            workflow_generation=next((a.get("workflow_generation") for a in frame.get("actions", [])
+                                      if a.get("command") == "builder.prototype.edit"), None))
+        frame = {**frame, "actions": [*frame.get("actions", ()), action]}
     from adaos.services.policy.invocation import current_invocation
     from .dialogue_application import observe_application
     webspace_id = (current_invocation() or {}).get("webspace_id") or "desktop"

@@ -52,6 +52,18 @@ def _choice_still_offered(decision, action, original):
             record = dialogue_clarification.current(component, decision["change_ref"], decision["user_ref"])
             if record:
                 frame = {**frame, "actions": [dialogue_clarification.offered(record, frame["generation"], "en")]}
+        if action["value"] == "builder.change.replan":
+            from . import discussion_recovery
+
+            signed = decision.get("replan") or {}
+            app = next((a for a in definitions if a.application_id == signed.get("application_id")
+                        and a.legacy_project_id == project["id"]), None)
+            if not app:
+                return False
+            _, record = discussion_recovery.observe(plans, app, component, decision["change_ref"])
+            if record != signed or not action.get("confirmation_required"):
+                return False
+            frame = {**frame, "actions": [discussion_recovery.offered(record, frame["generation"], "en")]}
         if action["value"] in {"builder.project.create", "builder.project.select"}:
             _, addressed, _, _ = turn_portfolio(definitions, original)
             targets = [row for row in addressed if row["project_ref"] != "project:" + project["id"]]
@@ -165,6 +177,7 @@ def _read_decision(response_id, invocation, unavailable):
             "project_title": (decision.get("proposal_titles") or {}).get(action_id),
             **({"discussion_plan": decision["discussion_plan"], "application_id": decision["application_id"]}
                if decision.get("discussion_plan") else {}),
+            **({"replan": decision["replan"]} if decision.get("replan") else {}),
             **{key: decision.get(key) for key in ("scope", "project_ref", "change_ref", "frame_generation",
                                                   "prototype_revision", "candidate_id")}}
 
@@ -266,6 +279,9 @@ def invoke_confirmed_workflow(response_id):
         if verified["operation"] in {"builder.clarification.answer", "builder.clarification.resume"}:
             from . import dialogue_clarification
             return dialogue_clarification.execute(verified)
+        if verified["operation"] == "builder.change.replan":
+            from . import discussion_recovery
+            return discussion_recovery.execute(verified)
         kind, _, identity = verified["project_ref"].partition(":")
         with router_topic_context(response_id=response_id):
             response = conversation_store.get_interaction_response(response_id)
@@ -357,13 +373,8 @@ def _start_discussion_change(choice, app, change_id, review):
         return {"status": "input_required", "reason_code": "llm_profile_required"}
     # The brief is a deterministic derivative of the exact reviewed scope.
     # Implementation-only items remain in the Change for the later handoff.
-    ru = choice["locale"] == "ru"
-    lines = ["Доработай существующий прототип по утверждённым условиям. Сохрани остальное поведение." if ru
-             else "Revise the existing prototype against the approved checks. Preserve other behavior."]
-    for item in review["items"]:
-        if item["lane"] == "prototype":
-            lines.extend([item["title"], *("- " + criterion for criterion in item["acceptance_criteria"])])
-    statement = "\n".join(lines)
+    from .discussion import prototype_execution_brief
+    statement = prototype_execution_brief(review["items"], choice["locale"])
     edit = {**choice, "operation": "builder.prototype.edit", "input_text": statement,
             "change_ref": "change:" + change_id, "prototype_revision": revision}
     with confirmed_decision(edit):

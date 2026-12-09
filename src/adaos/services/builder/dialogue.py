@@ -58,6 +58,13 @@ For prototype progress, use process.prototype_runs and the current prototype rev
 queued generation, a running worker, and a recorded revision. A dispatch receipt alone cannot tell
 whether a worker is still running. If only submission is recorded, say so. Report completion and
 browser readiness separately; a recorded revision can still require inspection.
+process.prototype_attempt is the exact Builder result of the approved iteration, not merely the
+provider response. Explain a recorded failure and its detail. If necessary backend contracts are
+missing, do not repeat the same UI-only request or accept the previous revision as this result.
+When builder.change.replan is offered and the author wants to recover by implementing the missing
+contracts, propose it. It returns the complete approved scope to the implementation draft and
+supersedes only the failed Change. It does not start another model or accept a Prototype. The next
+step is to review and start that draft. Do not rewrite its acceptance checks or introduce new scope.
 For input_required, the owner's requested_input is the actual question to put to the author.
 Use it to explain the wait in the author's language. When the author supplies the requested
 detail, carry it together with the original brief into the currently offered action for review.
@@ -162,6 +169,11 @@ For builder.change.plan and builder.change.extend, put the agreed work in requir
 each item its observable acceptance checks and its lane: prototype for behavior to inspect in
 the app preview, automation for implementation work. Preserve the author's conditions, corrections
 and exclusions. Ask about an ambiguous route when it changes the work. Use null for other actions.
+For an existing functional Application, if the requested user-visible flow needs new runtime
+contracts or persisted data behavior, use an implementation-direct iteration rather than asking
+a UI-only Prototype generator to implement production services. Keep the user-visible checks in
+that implementation plan and verify the isolated result before Beta. For a genuinely design-only
+iteration, Prototype may use admitted isolated fixtures; no mock is a working runtime service.
 Before proposing work, read the actions section. Copy the offered surface command and put its
 offer_ref in target_ref and set generation to 0. The subject identifies the affected object for
 the author's review. The offer_ref binds that subject and its generation for this turn.
@@ -366,6 +378,8 @@ def previous_exchange(packet, *, conversation_id, thread_id, source_id):
 
 def prototype_submission(focus, process):
     """Return a submission receipt only while its base is current and the worker has no later observation."""
+    if process.get("prototype_attempt"):
+        return None
     latest = next((row for row in process.get("recent_actions", ())
                    if row.get("operation") == "builder.prototype.edit"
                    and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")), None)
