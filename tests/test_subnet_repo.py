@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -154,6 +157,57 @@ def test_node_registry_change_pages_advance_and_change_failure_rolls_back_owner(
     assert after_failure["sequence"] == 3
     assert after_failure["records"][0]["roles"] == ("member",)
     assert after_failure["records"][0]["resource_revision"] == 1
+
+
+def test_node_registry_process_exit_cannot_split_owner_effect_and_change(
+    tmp_path: Path,
+) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    repo = SubnetRepo(sql)
+    repo.upsert_node({
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "kitchen", "last_seen": 1.0,
+    })
+    before = repo.node_registry_snapshot()
+    code = """
+import os, sys
+from pathlib import Path
+from adaos.adapters.db.sqlite_store import SQLite
+from adaos.services.registry.subnet_repo import SubnetRepo
+class Paths:
+    def __init__(self, path): self.path = Path(path)
+    def state_dir(self): return self.path
+original = SubnetRepo._append_node_registry_change
+def exit_after_append(con, **kwargs):
+    original(con, **kwargs)
+    os._exit(73)
+SubnetRepo._append_node_registry_change = staticmethod(exit_after_append)
+SubnetRepo(SQLite(Paths(sys.argv[1]))).upsert_node({
+    "node_id": "member-1", "subnet_id": "alpha", "roles": ["member", "admin"],
+    "hostname": "kitchen", "last_seen": 2.0,
+})
+raise AssertionError("crash point not reached")
+"""
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(tmp_path)],
+        env=env, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+
+    after = repo.node_registry_snapshot()
+    assert after["epoch_id"] == before["epoch_id"]
+    assert after["sequence"] == before["sequence"] == 1
+    assert after["records"][0]["roles"] == ("member",)
+    assert after["records"][0]["resource_revision"] == 1
+    changes = repo.node_registry_changes(
+        epoch_id=before["epoch_id"], after_sequence=0, limit=10,
+    )
+    assert [item["sequence"] for item in changes["changes"]] == [1]
 
 
 def test_node_registry_keyset_pages_use_one_exact_owner_cut(tmp_path: Path) -> None:
