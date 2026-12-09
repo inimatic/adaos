@@ -106,3 +106,41 @@ def test_checkpoint_reconciliation_queues_existing_no_model_worker_in_background
     assert current['reconciliation_history'][-1]['mode'] == 'retry_exact'
     assert current['progress']['status'] == current['status'] == 'commit_ready'
     assert current['progress']['stage'] == 'checkpoint_reconciliation'
+
+
+@pytest.mark.parametrize('unresolved,changed,expected_calls', [(False, False, 3), (True, False, 1), (False, True, 1)])
+def test_builder_retained_worker_waits_for_read_only_dependency_recovery(monkeypatch, unresolved, changed, expected_calls):
+    from adaos.services.builder import automation as worker_module
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    clock, calls, verified = [0.0], [], []
+    monkeypatch.setattr(worker_module, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+        sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    class Owner(BuilderAutomationService):
+        def _verify_coverage_recovery_sources(self, session, refs):
+            verified.extend(refs)
+            if changed:
+                raise ValueError('DEV source changed')
+    owner = object.__new__(Owner)
+    result = {'task_id': 'task.exact', 'commit_hash': 'a' * 40}
+    session = {'current_task_id': 'task.exact', 'change_id': 'change.exact', 'last_result': result,
+        'task': {'task_id': 'task.exact', 'status': 'completed', 'result': result}}
+    kwargs = {'kind': 'skill', 'artifact_id': 'fixture', 'metadata': {'change_id': 'change.exact'}}
+    def checkpoint(**kw):
+        calls.append(kw)
+        if len(calls) < 3:
+            clock[0] += 15
+            raise CheckpointPreflightUnavailable(unresolved_write=unresolved,
+                cause=RootHttpError('connection unavailable', status_code=0))
+        return {'ok': True, 'commit': 'verified'}
+    remote = SimpleNamespace(checkpoint_artifact=checkpoint)
+    if changed:
+        with pytest.raises(ValueError, match='DEV source changed'):
+            owner._checkpoint_with_read_recovery(session, remote, kwargs)
+    elif unresolved:
+        with pytest.raises(CheckpointPreflightUnavailable):
+            owner._checkpoint_with_read_recovery(session, remote, kwargs)
+    else:
+        assert owner._checkpoint_with_read_recovery(session, remote, kwargs)['commit'] == 'verified'
+        assert verified == ['skill:fixture', 'skill:fixture'] and clock[0] == 45
+    assert calls == [kwargs] * expected_calls

@@ -15310,7 +15310,7 @@ class BuilderAutomationService:
                     current,
                     readiness,
                     "forge_checkpoint",
-                    "Creating transactional Forge checkpoints",
+                    "Creating transactional Forge checkpoints; transient Root reads are retried",
                 ):
                     if current.get("complete_checkpoint_coverage") is True:
                         missing = self.checkpoint_coverage(session)["missing_refs"]
@@ -16326,9 +16326,8 @@ class BuilderAutomationService:
                 }
                 if metadata:
                     checkpoint_kwargs["metadata"] = metadata
-                checkpoints.append(
-                    dict(service.checkpoint_artifact(**checkpoint_kwargs) or {})
-                )
+                checkpoints.append(dict(self._checkpoint_with_read_recovery(
+                    session, service, checkpoint_kwargs) or {}))
             except Exception as exc:
                 from adaos.services.root.service import CheckpointPreflightUnavailable
                 checkpoints.append(
@@ -16378,6 +16377,46 @@ class BuilderAutomationService:
             except Exception:
                 pass
         return checkpoints
+
+    def _checkpoint_with_read_recovery(self, session: Mapping[str, Any], service: Any,
+                                       checkpoint_kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Keep a bounded dependency wait inside the retained background task.
+
+        Each failed Root preflight releases the owner's writer lease before
+        waiting. Never retry an unresolved write or a definitive rejection.
+        The existing finalization heartbeat keeps this stage observable.
+        """
+        from adaos.services.root.service import CheckpointPreflightUnavailable
+
+        result, task = session.get("last_result") or {}, session.get("task") or {}
+        task_id = session.get("current_task_id")
+        retained = bool(task_id and task.get("task_id") == task_id and task.get("status") == "completed"
+                        and result.get("task_id") == task_id and result.get("commit_hash")
+                        and (task.get("result") or {}).get("commit_hash") == result["commit_hash"]
+                        and session.get("change_id"))
+        deadline = time.monotonic() + 180.0
+        for attempt in range(7):
+            try:
+                return service.checkpoint_artifact(**checkpoint_kwargs)
+            except CheckpointPreflightUnavailable as exc:
+                recovery = exc.recovery_context
+                remaining = deadline - time.monotonic()
+                if (not retained or recovery.get("write_outcome") != "not_started"
+                        or recovery.get("status_code") not in {0, 502, 503, 504}
+                        or attempt >= 6 or remaining <= 0):
+                    raise
+                delay = min(5.0 * 2 ** attempt, 20.0, remaining)
+                if delay >= remaining:
+                    raise
+                _log.info("Builder retained checkpoint waiting for Forge read task=%s artifact=%s:%s attempt=%s retry_after_s=%.1f",
+                          task_id, checkpoint_kwargs.get("kind"), checkpoint_kwargs.get("artifact_id"), attempt + 1, delay)
+                time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise
+                # A wait does not authorize newly edited DEV contents.
+                self._verify_coverage_recovery_sources(session, [
+                    f"{checkpoint_kwargs['kind']}:{checkpoint_kwargs['artifact_id']}"])
+        raise RuntimeError("Forge read recovery exhausted")
 
     @staticmethod
     def _checkpointed_skill_versions(
