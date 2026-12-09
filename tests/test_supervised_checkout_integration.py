@@ -294,6 +294,25 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                     return round((time.monotonic() - started)*1000)
         pytest.fail("No read receipt through the recovered sidecar carrier")
 
+    def initial_yws_sync_receipt():
+        import y_py as Y
+        from ypy_websocket.yutils import create_sync_step1_message, read_message
+
+        document = Y.YDoc()
+        started = time.monotonic()
+        with connect(f"ws://127.0.0.1:{yws}/yws/desktop?token={TOKEN}&dev=fixture-supervised-browser",
+                     proxy=None, open_timeout=5, close_timeout=1, max_size=64 << 20) as peer:
+            peer.send(create_sync_step1_message(Y.encode_state_vector(document)))
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                message = peer.recv(timeout=max(0.1, deadline-time.monotonic()))
+                if isinstance(message, bytes) and message[:2] == b"\x00\x01":
+                    # A decoded/applied Step2 is actual state sync, not merely
+                    # a listener handshake or a cached browser document.
+                    Y.apply_update(document, read_message(message[2:]))
+                    return round((time.monotonic() - started)*1000)
+        pytest.fail("No initial Yjs sync receipt through the recovered sidecar carrier")
+
     def core_listener_pid():
         for conn in psutil.net_connections(kind="tcp"):
             if conn.status == psutil.CONN_LISTEN and conn.laddr.port == core and conn.pid and fixture_owns(conn.pid):
@@ -388,7 +407,8 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert sidecar_binding(inherited) == binding
             assert core_listener_pid() == previous_core
             receipt["steps"].append({**evidence(inherited), "supervisor_recovered": True,
-                                     "recovered_ws_ack_ms": read_only_command_receipt()})
+                                     "recovered_ws_ack_ms": read_only_command_receipt(),
+                                     "recovered_yws_sync_ms": initial_yws_sync_receipt()})
             previous = inherited
 
             # Kill only the actual fixture-owned child listener. The common
