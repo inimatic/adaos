@@ -83,6 +83,7 @@ def test_resource_query_does_not_advertise_or_ignore_cursor_pagination(tmp_path:
 
     assert all(definition["query"]["cursor"] is False for definition in service.definitions())
     assert all(definition["query"]["include"] == [] for definition in service.definitions())
+    assert all(definition["query"]["sort"] == [] for definition in service.definitions())
     with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
         service.query({"resource_type": "demo.metric", "cursor": "next-page"})
 
@@ -98,6 +99,7 @@ def test_resource_query_does_not_advertise_or_ignore_cursor_pagination(tmp_path:
         ("include", ["history"]),
         ("relevance_context", {"scenario_ref": "scenario:one"}),
         ("search_fields", ["title"]),
+        ("sort", ["id"]),
     ],
 )
 def test_resource_query_rejects_ignored_extensions(

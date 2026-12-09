@@ -65,10 +65,13 @@ def _effective_query_definition(definition: Mapping[str, Any]) -> dict[str, Any]
     result = _clone(definition)
     query = result.get("query")
     if isinstance(query, dict):
-        # These capabilities are accepted by the ABI but not dispatched by
-        # the ResourceWorkbench provider path yet.
+        # No provider in this service dispatches pagination or query includes.
         query["cursor"] = False
         query["include"] = []
+        provider = _text(_mapping(result.get("authority")).get("provider"))
+        # Only these adapters forward explicit sort requests today.
+        if provider not in {"local_crud", "prototype"}:
+            query["sort"] = []
     return result
 
 
@@ -795,6 +798,8 @@ class ResourceWorkbenchService:
         provider = _text(_mapping(definition.get("authority")).get("provider"))
         if request.get("search_fields") is not None and provider not in {"local_crud", "prototype"}:
             unsupported_fields.append("search_fields")
+        if request.get("sort") and provider not in {"local_crud", "prototype"}:
+            unsupported_fields.append("sort")
         started_at = _now()
         trace_base = {
             "schema": RESOURCE_TRACE_SCHEMA,
