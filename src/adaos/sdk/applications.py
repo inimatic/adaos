@@ -73,26 +73,26 @@ from adaos.services.workspaces import index as workspace_index
 
 
 class ApplicationCatalogEntryMetadata(TypedDict):
-    resource_ref: str
-    resource_revision: int
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": 200}]
+    resource_revision: Annotated[int, {"minimum": 1}]
     consistency: Literal["current"]
     read_mode: Literal["current", "at_least", "exact"]
     cut: RegistryCutInput
 
 
 class ApplicationCatalogPageMetadata(TypedDict):
-    offset: int
-    limit: int
-    returned: int
+    offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}]
+    limit: Annotated[int, {"minimum": 1, "maximum": 100}]
+    returned: Annotated[int, {"minimum": 0, "maximum": 100}]
     has_more: bool
     consistency: Literal["current"]
     read_mode: Literal["current", "at_least", "exact"]
-    next_cursor: str | None
+    next_cursor: Annotated[str, {"maxLength": 4096}] | None
     cut: RegistryCutInput
 
 
 class ApplicationCatalogPageResult(TypedDict):
-    applications: list[dict[str, Any]]
+    applications: Annotated[list[dict[str, Any]], {"maxItems": 100}]
     page: ApplicationCatalogPageMetadata
 
 
@@ -2236,11 +2236,11 @@ def read_application_catalog_page(
     catalog_only: bool = False,
     available_only: bool = False,
     include_projects: bool = False,
-    owner_application_id: str | None = None,
-    query: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
-    cursor: str | None = None,
+    owner_application_id: Annotated[str, {"minLength": 1, "maxLength": 128}] | None = None,
+    query: Annotated[str, {"maxLength": 200}] | None = None,
+    limit: Annotated[int, {"minimum": 1, "maximum": 100}] = 100,
+    offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}] = 0,
+    cursor: Annotated[str, {"maxLength": 4096}] | None = None,
 ) -> ApplicationCatalogPageEnvelope:
     """Read one Applications catalog page with its Root-issued cut envelope.
 
@@ -2256,6 +2256,14 @@ def read_application_catalog_page(
         installed_only, catalog_only, available_only, include_projects
     )):
         raise ValueError("Application catalog filters must be booleans")
+    if owner_application_id is not None and (
+        not isinstance(owner_application_id, str)
+        or not owner_application_id.strip()
+        or len(owner_application_id) > 128
+    ):
+        raise ValueError("owner_application_id must be a nonblank string of at most 128 characters")
+    if query is not None and (not isinstance(query, str) or len(query) > 200):
+        raise ValueError("query must be a string of at most 200 characters")
     if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
         raise ValueError("cursor must be an opaque string of at most 4096 characters")
     if cursor is not None and offset:
@@ -2296,7 +2304,7 @@ def read_application_catalog_page(
     since="1.5.0",
 )
 def read_application_catalog_entry(
-    application_id: str,
+    application_id: Annotated[str, {"minLength": 1, "maxLength": 128}],
     *,
     read: Annotated[
         RegistryReadInput,
@@ -2307,8 +2315,12 @@ def read_application_catalog_entry(
     ] = _DEFAULT_REGISTRY_READ,
 ) -> ApplicationCatalogEntryEnvelope:
     """Read one Application summary with its Root-issued membership cut."""
-    if not isinstance(application_id, str) or not application_id.strip():
-        raise ValueError("application_id is required")
+    if (
+        not isinstance(application_id, str)
+        or not application_id.strip()
+        or len(application_id.strip()) > 128
+    ):
+        raise ValueError("application_id must be a nonblank string of at most 128 characters")
     return _call_application_registry_tool(
         "applications.show",
         arguments={

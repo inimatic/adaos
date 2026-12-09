@@ -1700,7 +1700,7 @@ def contracts() -> list[RootMcpToolContract]:
                         "default": "summary",
                     },
                     "query": {"type": "string", "maxLength": 200},
-                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "offset": {"type": "integer", "minimum": 0, "maximum": 2**63 - 102, "default": 0},
                     "cursor": {"type": "string", "maxLength": 4096,
                                "description": "Optional current-summary cursor. Empty string starts a traversal. Do not combine with nonzero offset or change filters/page size."},
                     "read": {**_registry_read_schema(),
@@ -1726,11 +1726,11 @@ def contracts() -> list[RootMcpToolContract]:
                         },
                         "page": schema_object(
                             properties={
-                                "offset": {"type": "integer", "minimum": 0},
-                                "limit": {"type": "integer", "minimum": 1},
-                                "returned": {"type": "integer", "minimum": 0},
+                                "offset": {"type": "integer", "minimum": 0, "maximum": 2**63 - 102},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                                "returned": {"type": "integer", "minimum": 0, "maximum": 100},
                                 "has_more": {"type": "boolean"},
-                                "next_cursor": {"type": ["string", "null"]},
+                                "next_cursor": {"type": ["string", "null"], "maxLength": 4096},
                                 "consistency": {"const": "current"},
                                 "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
                                 "cut": _registry_cut_schema(),
@@ -1781,7 +1781,7 @@ def contracts() -> list[RootMcpToolContract]:
             summary="Read one Application. The summary view uses addressed aggregate lookup and returns a registry cut; optional at_least/exact constraints check a prior cut. Full and dashboard retain their existing detailed views.",
             input_schema=schema_object(
                 properties={
-                    "application_id": {"type": "string"},
+                    "application_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "webspace_id": {"type": "string", "minLength": 1, "maxLength": 160},
                     "read": {**_registry_read_schema(),
                              "description": "Optional consistency constraint for summary view. at_least/exact require a cut from this Application summary."},
@@ -1794,7 +1794,7 @@ def contracts() -> list[RootMcpToolContract]:
                 schema_object(
                     properties={"application": application_record,
                                 "registry": schema_object(properties={
-                                    "resource_ref": {"type": "string"},
+                                    "resource_ref": {"type": "string", "minLength": 1, "maxLength": 200},
                                     "resource_revision": {"type": "integer", "minimum": 1},
                                     "consistency": {"const": "current"},
                                     "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},

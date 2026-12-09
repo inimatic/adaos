@@ -49,6 +49,22 @@ def test_sdk_exporter_applies_annotated_schema_metadata() -> None:
     assert output_schema == {"type": "string", "maxLength": 16}
 
 
+def test_sdk_exporter_handles_optional_annotated_schema_metadata() -> None:
+    def bounded_optional(
+        value: Annotated[str, {"minLength": 1, "maxLength": 8}] | None = None,
+    ) -> None:
+        return None
+
+    input_schema, _output_schema = sdk_exporter._signature_schemas(bounded_optional)
+
+    assert input_schema["properties"]["value"] == {
+        "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 8},
+            {"type": "null"},
+        ]
+    }
+
+
 def test_sdk_discovery_scores_declared_capabilities() -> None:
     score = sdk_exporter._selection_score(
         {

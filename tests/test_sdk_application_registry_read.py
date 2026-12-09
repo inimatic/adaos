@@ -127,6 +127,39 @@ def test_sdk_registry_rejects_malformed_constraint_before_root_call(registry_sdk
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"limit": 0}, "limit"),
+        ({"limit": 101}, "limit"),
+        ({"offset": -1}, "offset"),
+        ({"offset": 2**63 - 101}, "offset"),
+        ({"owner_application_id": " "}, "owner_application_id"),
+        ({"owner_application_id": "a" * 129}, "owner_application_id"),
+        ({"query": "q" * 201}, "query"),
+        ({"cursor": "c" * 4097}, "cursor"),
+    ],
+)
+def test_sdk_catalog_page_rejects_out_of_range_inputs_before_root_call(
+    registry_sdk, kwargs, message
+):
+    calls, _capabilities = registry_sdk
+
+    with pytest.raises(ValueError, match=message):
+        applications.read_application_catalog_page(**kwargs)
+
+    assert calls == []
+
+
+def test_sdk_catalog_entry_rejects_out_of_range_id_before_root_call(registry_sdk):
+    calls, _capabilities = registry_sdk
+
+    with pytest.raises(ValueError, match="application_id"):
+        applications.read_application_catalog_entry("a" * 129)
+
+    assert calls == []
+
+
 def test_sdk_registry_requires_an_active_skill_identity(monkeypatch, registry_sdk):
     calls, _capabilities = registry_sdk
     ctx = SimpleNamespace(
@@ -179,3 +212,50 @@ def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
         "application_registry_unavailable",
         "registry_resync_required",
     }
+
+
+def test_sdk_application_read_bounds_match_root_mcp_contracts():
+    from adaos.services.root_mcp.applications_plane import contracts as root_contracts
+
+    def string_constraints(schema):
+        if schema.get("type") == "string":
+            return {key: schema[key] for key in ("minLength", "maxLength") if key in schema}
+        if isinstance(schema.get("type"), list) and "string" in schema["type"]:
+            return {key: schema[key] for key in ("minLength", "maxLength") if key in schema}
+        for variant in schema.get("anyOf", ()):
+            if not isinstance(variant, dict):
+                continue
+            result = string_constraints(variant)
+            if result:
+                return result
+        return {}
+
+    sdk_tools = {
+        item["name"]: item
+        for item in export(level="std", query="application catalog registry page", limit=100)["tools"]
+    }
+    root = {item.id: item for item in root_contracts()}
+    sdk_page = sdk_tools["adaos.sdk.applications.read_application_catalog_page"]
+    sdk_entry = sdk_tools["adaos.sdk.applications.read_application_catalog_entry"]
+    root_list = root["applications.list"]
+    root_show = root["applications.show"]
+
+    for field in ("limit", "offset", "cursor", "owner_application_id", "query"):
+        sdk_bounds = sdk_page["input_schema"]["properties"].get(field, {})
+        root_bounds = root_list.input_schema["properties"].get(field, {})
+        for constraint in ("minimum", "maximum"):
+            if constraint in root_bounds:
+                assert sdk_bounds[constraint] == root_bounds[constraint]
+        assert string_constraints(sdk_bounds) == string_constraints(root_bounds)
+
+    assert sdk_entry["input_schema"]["properties"]["application_id"]["maxLength"] == (
+        root_show.input_schema["properties"]["application_id"]["maxLength"]
+    )
+    sdk_page_result = sdk_page["output_schema"]["properties"]["result"]["properties"]
+    root_page_result = root_list.output_schema["properties"]["result"]["properties"]
+    assert sdk_page_result["applications"]["maxItems"] == root_page_result["applications"]["maxItems"] == 100
+    for field in ("offset", "limit", "returned"):
+        assert sdk_page_result["page"]["properties"][field] == root_page_result["page"]["properties"][field]
+    assert string_constraints(sdk_page_result["page"]["properties"]["next_cursor"]) == (
+        string_constraints(root_page_result["page"]["properties"]["next_cursor"])
+    )

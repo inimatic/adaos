@@ -281,7 +281,7 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
                 schema.update(dict(metadata))
         return schema
 
-    if annotation in {inspect.Signature.empty, Any}:
+    if annotation is inspect.Signature.empty or annotation is Any:
         return {}
     if annotation is None or annotation is type(None):
         return {"type": "null"}
@@ -295,9 +295,9 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
         return {"type": "number"}
     if annotation is Path:
         return {"type": "string", "format": "path"}
-    if annotation in {dict, collections_abc.Mapping}:
+    if annotation is dict or annotation is collections_abc.Mapping:
         return {"type": "object"}
-    if annotation in {list, tuple, set, frozenset, collections_abc.Sequence}:
+    if annotation in (list, tuple, set, frozenset, collections_abc.Sequence):
         return {"type": "array"}
 
     if is_typeddict(annotation):
@@ -387,6 +387,19 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
     return {"x-python-type": str(annotation)}
 
 
+def _schema_allows_null(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    schema_type = schema.get("type")
+    if schema_type == "null" or isinstance(schema_type, list) and "null" in schema_type:
+        return True
+    return any(
+        _schema_allows_null(variant)
+        for keyword in ("anyOf", "oneOf")
+        for variant in schema.get(keyword, ())
+    )
+
+
 def _signature_schemas(fn: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     """Generate stable input/output schemas from the callable's resolved annotations."""
 
@@ -418,11 +431,12 @@ def _signature_schemas(fn: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         if parameter.default is inspect.Parameter.empty:
             required.append(name)
         elif parameter.default is None:
-            properties[name] = (
-                {"anyOf": [schema, {"type": "null"}]}
-                if schema and schema != {"type": "null"}
-                else {"type": "null"}
-            )
+            if not schema:
+                properties[name] = {"type": "null"}
+            elif _schema_allows_null(schema):
+                properties[name] = schema
+            else:
+                properties[name] = {"anyOf": [schema, {"type": "null"}]}
         elif isinstance(parameter.default, (str, int, float, bool)):
             properties[name] = {**schema, "default": parameter.default}
     input_schema = {
