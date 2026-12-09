@@ -2625,6 +2625,9 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                             or "unknown"
                         )
                     )
+            permission = intent.get("permission_decision")
+            if operation.get("source_trial_permission") and operation.get("source_trial_review"):
+                permission = {**operation["source_trial_permission"], **operation["source_trial_review"]}
             return lifecycle.prepare_trial(
                 "scenario",
                 scenario_id,
@@ -2634,11 +2637,7 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                 publication_project_ref=f"project:{application.legacy_project_id}",
                 application_id=application.application_id,
                 _workflow_basis=intent.get('workflow_basis'),
-                permission_decision=(
-                    intent.get("permission_decision")
-                    if isinstance(intent.get("permission_decision"), (bool, Mapping))
-                    else None
-                ),
+                permission_decision=permission if isinstance(permission, (bool, Mapping)) else None,
                 verification_evidence=verification_evidence,
             )
         return lifecycle.decide_trial(

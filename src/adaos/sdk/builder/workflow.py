@@ -175,6 +175,16 @@ def _decision_receipt(result: Mapping[str, Any]) -> dict[str, str]:
     state = result.get("workflow") or {}
     invocation_id = invocation["invocation_id"]
     response_id = invocation["response_ref"]["id"]
+    if command == "start_trial" and isinstance(result.get("development_operation"), Mapping):
+        operation = result["development_operation"]
+        recovery = result.get("recovery") or {}
+        if operation.get("status") == "failed" and recovery.get("action") == "review_trial_permissions":
+            return {"status": "input_required", "reason_code": "trial_permission_approval_required",
+                    "message": "Для запуска Trial подтвердите запрошенные права в «Требуемых действиях». Та же операция продолжится после решения."}
+        if operation.get("status") in {"planned", "applying"} and operation.get("operation_id"):
+            return {"status": "dispatched", "attempt_id": operation["operation_id"]}
+        if operation.get("status") == "failed" and (result.get("error") or {}).get("code"):
+            return {"status": "rejected", "reason_code": result["error"]["code"]}
     for row in reversed(state.get("history") or ()):
         details = row.get("metadata") or {}
         if details.get("workflow_invocation_id") == invocation_id and details.get("interaction_response_id") == response_id:

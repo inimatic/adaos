@@ -29,6 +29,14 @@ RECOVERABLE_PUBLICATION_ACTIONS = frozenset({
 QUEUED_PUBLICATION_TARGETS = {"publish_prerelease": "candidate_id", "publish_to_registry": "release_digest"}
 
 
+def is_checkpoint_trial(action: str, intent: Mapping[str, Any]) -> bool:
+    """Both frozen-source and accepted Automation Trials have a durable basis."""
+    return action == "create_trial" and any(
+        isinstance(intent.get(key), Mapping) and bool(intent[key])
+        for key in ("source_checkpoint", "workflow_basis")
+    )
+
+
 class ApplicationDevelopmentError(RuntimeError):
     pass
 
@@ -142,7 +150,7 @@ class ApplicationDevelopmentCoordinator:
 
     @contextmanager
     def _observe_progress(self, operation: dict):
-        source_trial = operation["action"] == "create_trial" and operation["intent"].get("source_checkpoint")
+        source_trial = is_checkpoint_trial(operation["action"], operation["intent"])
         if not (source_trial or operation.get("queued_for_core")):
             yield
             return
@@ -366,8 +374,8 @@ class ApplicationDevelopmentCoordinator:
                 # release/package for the owner's decision. An exact owner
                 # retry can qualify its saved source again to recover that PA.
                 prior_error = (existing.get("result") or {}).get("error") or {}
-                if (action_id == "create_trial" and existing["status"] == "failed"
-                        and intent.get("source_checkpoint") and intent.get("permission_decision") is None
+                if (is_checkpoint_trial(action_id, intent) and existing["status"] == "failed"
+                        and intent.get("permission_decision") is None
                         and prior_error.get("code") == "trial_permission_approval_required"
                         and not prior_error.get("review") and not existing.get("queued_for_core")):
                     existing.update(status="planned", stage="queued", queued_for_core=True, effects_started=False,
@@ -428,7 +436,7 @@ class ApplicationDevelopmentCoordinator:
             operation.update(status="applying", revision=2, updated_at=utc_now())
             self._persist(path, operation)
         try:
-            source_trial = action_id == "create_trial" and bounded_intent.get("source_checkpoint")
+            source_trial = is_checkpoint_trial(action_id, bounded_intent)
             lease = self._execution_lease(operation_id) if source_trial else nullcontext()
             with lease, self._observe_progress(operation), reviewed_publication(operation):
                 result = dict(callback())
@@ -525,7 +533,7 @@ class ApplicationDevelopmentCoordinator:
             error = result.get("error") or {}
             review = error.get("review") or {}
             action_id = str(decision.get("approval_id") or "").removeprefix("pending-action:")
-            if (not operation["intent"].get("source_checkpoint") or operation["action"] != "create_trial"
+            if (not is_checkpoint_trial(operation["action"], operation["intent"])
                     or operation["status"] != "failed" or error.get("code") != "trial_permission_approval_required"
                     or result.get("development_ticket_id") != ticket["ticket_id"]
                     or decision.get("actor") != operation["actor_ref"] or type(decision.get("approved")) is not bool

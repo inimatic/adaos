@@ -190,6 +190,14 @@ def prepare_trial(
             # Its own selected Candidate is output of this admitted operation,
             # not an external change of the immutable implementation basis.
             delivery_status = 'activating'
+        elif (observed_delivery.get('status') == 'checkpoint'
+                and all(observed_delivery.get(key) == delivery.get(key) for key in
+                        ('source_revision', 'checkpoint_change_id', 'package_digest'))):
+            # A known permission rejection closes the workflow attempt, not
+            # the admitted Application operation. Its owner-approved replay
+            # requires a fresh attempt key at the same immutable checkpoint.
+            delivery = observed_delivery
+            delivery_status = 'checkpoint'
     if delivery_status not in {"checkpoint", "activating"}:
         raise ValueError("Trial requires an exact Automation checkpoint or resumable activation")
     change_ids = list(
@@ -247,6 +255,8 @@ def prepare_trial(
         "change_id": change.get("change_id") or change.get("change_set_id"),
     }
     scope = navigation.runtime_scope()
+    from adaos.services.applications.development import publication_stage
+    publication_stage("testing")
     try:
         stale_candidate = str(delivery.get("replaces_candidate_id") or "").strip()
         project_ref = str(publication_project_ref or "").strip()
@@ -351,6 +361,7 @@ def prepare_trial(
             },
         )
         raise ValueError("Candidate preparation returned incomplete immutable identity")
+    publication_stage("verification")
     try:
         from adaos.sdk.builder import applications
 
@@ -424,6 +435,7 @@ def prepare_trial(
     # A change in an owned skill is delivered as the complete Application.
     # Its immutable activation identifies the entry Scenario to admit on the desktop.
     places_application = object_type == "scenario" or bool(project_ref and target_scenario)
+    publication_stage("confirming")
     if places_application and activation:
         from adaos.sdk.builder.applications import place_local_trial
 
@@ -929,6 +941,32 @@ def invoke_activity_command(
             )
             if isinstance(project, Mapping):
                 publication_project_ref = str(project.get("ref") or "").strip()
+        # A user-confirmed primary Application Trial belongs to the same
+        # durable operation owner as the Applications UI. This path preserves
+        # permission review and continuation instead of surfacing a raw SDK
+        # exception as an unknown conversational outcome.
+        from adaos.services.policy.caller import current_caller
+        caller = current_caller()
+        if (caller and caller.ref().startswith("user:") and object_type == "scenario"
+                and publication_project_ref.startswith("project:")
+                and not details.get("target_webspace_id")):
+            from adaos.sdk.builder import applications
+
+            app = applications._application_for_project(publication_project_ref.split(":", 1)[1])
+            if app is not None and applications._primary_scenario(app) == object_id:
+                operation = applications.create_trial(
+                    app.application_id, actor_ref=caller.ref(),
+                    subnet_ref=applications._local_subnet_ref(), capability="applications.develop",
+                    expected_revision=app.revision, idempotency_key=idempotency_key,
+                    source_webspace_id=webspace_id,
+                    permission_decision=(details.get("permission_decision")
+                        if isinstance(details.get("permission_decision"), (bool, Mapping)) else None),
+                    verification_evidence=verification_evidence,
+                )
+                return {**dict(operation.get("result") or {}),
+                        "ok": operation["status"] == "succeeded",
+                        "development_operation": {key: operation.get(key) for key in
+                            ("operation_id", "status", "stage", "recovery_reason")}}
         return prepare_trial(
             object_type,
             object_id,

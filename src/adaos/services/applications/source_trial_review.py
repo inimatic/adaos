@@ -52,10 +52,12 @@ def completed_checkpoint(operation: Mapping) -> dict:
 
 
 def prepare_ticket(state_dir, operation: Mapping, rejection: dict) -> None:
+    from .development import is_checkpoint_trial
+
     error = rejection["error"]
     review = error.get("review")
     intent = operation["intent"]
-    if not (operation["action"] == "create_trial" and intent.get("source_checkpoint") and review):
+    if not (is_checkpoint_trial(operation["action"], intent) and review):
         return
     task = operation["operation_id"]
     kind, component, package = review["component_type"], review["component_id"], review["package_digest"]
