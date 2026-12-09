@@ -1064,7 +1064,8 @@ class ApplicationRegistryProjection:
                        ai.payload_json AS application_payload_json,
                        vr.validator_version AS validation_validator_version,
                        vr.checked_digest AS validation_checked_digest,
-                       vr.status AS validation_report_status
+                       vr.status AS validation_report_status,
+                       vr.last_known_good_digest AS validation_last_known_good_digest
                 FROM projection_source ps
                 LEFT JOIN application_index ai
                   ON ai.source_kind=? AND ai.source_id=ps.source_id
@@ -1096,6 +1097,7 @@ class ApplicationRegistryProjection:
                 "validator_version": row["validation_validator_version"],
                 "validation_checked_digest": row["validation_checked_digest"],
                 "validation_report_status": row["validation_report_status"],
+                "validation_last_known_good_digest": row["validation_last_known_good_digest"],
             }
         return cache
 
@@ -1383,6 +1385,17 @@ class ApplicationRegistryProjection:
                     "payload_digest": None,
                     "error": error,
                 }
+                cached = cached_sources.get(source_id) or {}
+                last_known_good_digest = str(
+                    cached.get("validation_last_known_good_digest") or ""
+                ).strip() or None
+                if (
+                    last_known_good_digest is None
+                    and cached.get("validation_status") == "valid"
+                    and cached.get("validation_report_status") == "valid"
+                    and cached.get("validation_checked_digest") == cached.get("content_digest")
+                ):
+                    last_known_good_digest = str(cached.get("content_digest") or "").strip() or None
                 validation_rows.append(
                     self._validation_report(
                         source_id=source_id,
@@ -1391,6 +1404,7 @@ class ApplicationRegistryProjection:
                         checked_digest=source_digest,
                         checked_at=observed_at,
                         errors=[error],
+                        last_known_good_digest=last_known_good_digest,
                     )
                 )
             source_rows.append(source_payload)

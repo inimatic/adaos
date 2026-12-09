@@ -506,6 +506,60 @@ def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_p
     assert statuses == {"project:broken": "invalid", "project:valid": "valid"}
 
 
+def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    _write_project(projects, _project("last-good", "scenario:last-good"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+    manifest = projects / "last-good" / "project.yaml"
+
+    with closing(service._connect()) as con:
+        prior_source = con.execute(
+            "SELECT source_id,content_digest FROM projection_source WHERE source_ref=?",
+            ("project:last-good",),
+        ).fetchone()
+    assert prior_source is not None
+
+    manifest.write_text("schema: adaos.project.v1\nid: last-good\n", encoding="utf-8")
+    result = service.rebuild_development_projects(
+        projects,
+        parser=compositions._parse_project,
+        schema_bytes=compositions._schema_path().read_bytes(),
+    )
+
+    assert result["invalid"] == 1
+    with closing(service._connect()) as con:
+        report = con.execute(
+            """SELECT status,checked_digest,last_known_good_digest
+               FROM validation_report WHERE source_id=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (prior_source["source_id"],),
+        ).fetchone()
+    assert report is not None
+    assert report["status"] == "invalid"
+    assert report["checked_digest"] != prior_source["content_digest"]
+    assert report["last_known_good_digest"] == prior_source["content_digest"]
+    assert service.list_development_projects() == []
+
+    revalidated = service.rebuild_development_projects(
+        projects,
+        parser=compositions._parse_project,
+        schema_bytes=compositions._schema_path().read_bytes(),
+        validator_version="apreg.test/lkg-revalidate",
+    )
+    assert revalidated["invalid"] == 1
+    with closing(service._connect()) as con:
+        repeated_report = con.execute(
+            """SELECT status,last_known_good_digest FROM validation_report
+               WHERE source_id=? AND validator_version=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (prior_source["source_id"], "apreg.test/lkg-revalidate"),
+        ).fetchone()
+    assert repeated_report is not None
+    assert repeated_report["status"] == "invalid"
+    assert repeated_report["last_known_good_digest"] == prior_source["content_digest"]
+
+
 def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) -> None:
     service = ApplicationRegistryProjection(tmp_path / "state")
     assert service.snapshot_trust_state()["reason"] == "registry_projection_absent"
