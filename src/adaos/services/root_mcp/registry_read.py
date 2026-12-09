@@ -178,6 +178,70 @@ def _subnet_id(value: Any) -> str:
     return str(value or "").strip().removeprefix("subnet:")
 
 
+def _root_mcp_registry_scope_matches(
+    ingress: _Ingress,
+    expected_scope: ScopeRef,
+    *,
+    require_explicit_subnet: bool,
+) -> bool:
+    if expected_scope.kind != "subnet":
+        return False
+    observed = tuple(
+        value for value in (
+            _subnet_id(ingress.scope.get("subnet_id")),
+            _subnet_id(ingress.auth.get("subnet_id")),
+        ) if value
+    )
+    return (bool(observed) or not require_explicit_subnet) and all(
+        value == expected_scope.id for value in observed
+    )
+
+
+def _root_mcp_registry_policy(
+    ingress: _Ingress,
+    actor: ActorContext,
+    requested_scope: ScopeRef,
+    expected_scope: ScopeRef,
+    *,
+    require_explicit_subnet: bool,
+) -> RegistryPolicyObservation:
+    if (
+        not _root_mcp_registry_scope_matches(
+            ingress, expected_scope, require_explicit_subnet=require_explicit_subnet,
+        )
+        or _INGRESS.get() is not ingress
+        or actor != ingress.actor
+        or requested_scope != expected_scope
+    ):
+        return RegistryPolicyObservation(False)
+    auth = _current_auth(ingress)
+    if auth is None or _subnet_id(auth.get("subnet_id")) not in ("", expected_scope.id):
+        return RegistryPolicyObservation(False)
+    scoped_zone = str(ingress.scope.get("zone") or "")
+    auth_zone = str(auth.get("zone") or "")
+    if scoped_zone and auth_zone and scoped_zone != auth_zone:
+        return RegistryPolicyObservation(False)
+    decision = evaluate_tool_access(
+        ingress.contract,
+        arguments=ingress.arguments,
+        actor=ingress.actor_ref,
+        auth_method=ingress.auth_method,
+        scope=ingress.scope,
+        auth_context=auth,
+    )
+    if not decision.allowed:
+        return RegistryPolicyObservation(False)
+    visibility = canonical_payload_digest({
+        "actor": ingress.actor.to_dict(), "scope": expected_scope.to_dict(),
+        "request_scope": ingress.scope, "method": ingress.auth_method,
+        "grant_source": decision.grant_source,
+        "capabilities": sorted(decision.granted_capabilities),
+        "subnet": auth.get("subnet_id"), "zone": auth.get("zone"),
+        "audience": auth.get("audience"), "targets": sorted(auth.get("allowed_target_ids") or ()),
+    })
+    return RegistryPolicyObservation(True, visibility)
+
+
 def current_application_registry_reader() -> RegistryReaderBinding | None:
     """Return a local provider only for an actual verified Root MCP ingress."""
     ingress = _INGRESS.get()
@@ -194,35 +258,10 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
         return None
     # This slice serves the local authority only. A remote/global Root
     # compatibility scope is not silently interpreted as that authority.
-    observed_scopes = (_subnet_id(ingress.scope.get("subnet_id")), _subnet_id(ingress.auth.get("subnet_id")))
-    scope_matches = not any(value and value != local_id for value in observed_scopes)
-
     def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
-        if not scope_matches or _INGRESS.get() is not ingress or actor != ingress.actor or requested_scope != scope:
-            return RegistryPolicyObservation(False)
-        auth = _current_auth(ingress)
-        if auth is None or _subnet_id(auth.get("subnet_id")) not in ("", local_id):
-            return RegistryPolicyObservation(False)
-        # Current issued scope/zone is itself part of the existing ingress
-        # policy. A changed zone cannot inherit its old verified scope.
-        scoped_zone = str(ingress.scope.get("zone") or "")
-        auth_zone = str(auth.get("zone") or "")
-        if scoped_zone and auth_zone and scoped_zone != auth_zone:
-            return RegistryPolicyObservation(False)
-        decision = evaluate_tool_access(ingress.contract, arguments=ingress.arguments,
-                                        actor=ingress.actor_ref, auth_method=ingress.auth_method,
-                                        scope=ingress.scope, auth_context=auth)
-        if not decision.allowed:
-            return RegistryPolicyObservation(False)
-        visibility = canonical_payload_digest({
-            "actor": ingress.actor.to_dict(), "scope": scope.to_dict(),
-            "request_scope": ingress.scope, "method": ingress.auth_method,
-            "grant_source": decision.grant_source,
-            "capabilities": sorted(decision.granted_capabilities),
-            "subnet": auth.get("subnet_id"), "zone": auth.get("zone"),
-            "audience": auth.get("audience"), "targets": sorted(auth.get("allowed_target_ids") or ()),
-        })
-        return RegistryPolicyObservation(True, visibility)
+        return _root_mcp_registry_policy(
+            ingress, actor, requested_scope, scope, require_explicit_subnet=False,
+        )
 
     provider = ApplicationRegistryReadProvider(
         authority_ref=f"subnet:{local_id}", authorize=authorize,
@@ -262,10 +301,7 @@ def current_subnet_node_registry_reader() -> RegistryReaderBinding | None:
     except (AttributeError, RuntimeError, TypeError, ValueError):
         return None
 
-    request_subnet = _subnet_id(ingress.scope.get("subnet_id"))
-    credential_subnet = _subnet_id(ingress.auth.get("subnet_id"))
-    observed_scopes = tuple(value for value in (request_subnet, credential_subnet) if value)
-    if not observed_scopes or any(value != local_id for value in observed_scopes):
+    if not _root_mcp_registry_scope_matches(ingress, scope, require_explicit_subnet=True):
         from .model import RootMcpToolError
 
         raise RootMcpToolError("forbidden", "A matching explicit local subnet scope is required.")
@@ -280,38 +316,9 @@ def current_subnet_node_registry_reader() -> RegistryReaderBinding | None:
         ) from exc
 
     def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
-        if (
-            _INGRESS.get() is not ingress
-            or actor != ingress.actor
-            or requested_scope != scope
-        ):
-            return RegistryPolicyObservation(False)
-        auth = _current_auth(ingress)
-        if auth is None or _subnet_id(auth.get("subnet_id")) not in ("", local_id):
-            return RegistryPolicyObservation(False)
-        scoped_zone = str(ingress.scope.get("zone") or "")
-        auth_zone = str(auth.get("zone") or "")
-        if scoped_zone and auth_zone and scoped_zone != auth_zone:
-            return RegistryPolicyObservation(False)
-        decision = evaluate_tool_access(
-            ingress.contract,
-            arguments=ingress.arguments,
-            actor=ingress.actor_ref,
-            auth_method=ingress.auth_method,
-            scope=ingress.scope,
-            auth_context=auth,
+        return _root_mcp_registry_policy(
+            ingress, actor, requested_scope, scope, require_explicit_subnet=True,
         )
-        if not decision.allowed:
-            return RegistryPolicyObservation(False)
-        visibility = canonical_payload_digest({
-            "actor": ingress.actor.to_dict(), "scope": scope.to_dict(),
-            "request_scope": ingress.scope, "method": ingress.auth_method,
-            "grant_source": decision.grant_source,
-            "capabilities": sorted(decision.granted_capabilities),
-            "subnet": auth.get("subnet_id"), "zone": auth.get("zone"),
-            "audience": auth.get("audience"), "targets": sorted(auth.get("allowed_target_ids") or ()),
-        })
-        return RegistryPolicyObservation(True, visibility)
 
     from adaos.services.registry.subnet_node_registry_read import SubnetNodeRegistryReadProvider
 
