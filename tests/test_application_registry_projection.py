@@ -429,6 +429,15 @@ def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Pat
     assert result["manifest_parse_validation_calls"] == 1
     assert result["timings_ms"]["manifest_parse_validation"] >= 0
     assert len(parsed) == 1
+    with closing(service._connect()) as con:
+        persisted = con.execute(
+            "SELECT payload_json FROM projection_journal WHERE operation_id=?",
+            (result["operation_id"],),
+        ).fetchone()
+    assert persisted is not None
+    persisted_payload = json.loads(persisted["payload_json"])
+    assert persisted_payload["manifest_parse_validation_calls"] == 1
+    assert persisted_payload["timings_ms"] == result["timings_ms"]
     assert service.project_for_component("scenario:changed")[0]["id"] == changed_id
 
 
