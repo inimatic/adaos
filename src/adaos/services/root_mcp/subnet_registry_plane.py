@@ -4,9 +4,6 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 
 from adaos.ports.resource_registry import (
-    MAX_REGISTRY_CUT_REF_LENGTH,
-    MAX_REGISTRY_CUT_TOKEN_LENGTH,
-    REGISTRY_READ_MODES,
     RegistryReadConstraint,
 )
 from adaos.services.root_mcp_errors import RootMcpToolError
@@ -17,25 +14,14 @@ from .model import (
     root_mcp_response_schema,
     schema_object,
 )
+from .registry_read_schema import (
+    registry_cut_schema as _cut_schema,
+    registry_read_schema as _read_schema,
+)
 
 
 _CAPABILITY = "subnet.nodes.read"
 _PROVIDER = "subnet_nodes"
-
-
-def _cut_schema() -> dict[str, Any]:
-    return schema_object(properties={
-        "authority_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
-        "collection_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
-        "token": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_TOKEN_LENGTH},
-    }, required=["authority_ref", "collection_ref", "token"])
-
-
-def _read_schema() -> dict[str, Any]:
-    return schema_object(properties={
-        "mode": {"type": "string", "enum": list(REGISTRY_READ_MODES), "default": "current"},
-        "cut": _cut_schema(),
-    })
 
 
 def _response(result: dict[str, Any], required: list[str]) -> dict[str, Any]:

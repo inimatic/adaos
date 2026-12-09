@@ -4,12 +4,6 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Callable, Mapping
 
-from adaos.ports.resource_registry import (
-    MAX_REGISTRY_CUT_REF_LENGTH,
-    MAX_REGISTRY_CUT_TOKEN_LENGTH,
-    REGISTRY_READ_MODES,
-)
-
 from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
     RootMcpSurface,
@@ -17,28 +11,16 @@ from .model import (
     RootMcpToolError,
     schema_object,
 )
+from .registry_read_schema import (
+    registry_cut_schema as _registry_cut_schema,
+    registry_read_schema as _registry_read_schema,
+)
 
 
 def result_response(result_schema: Mapping[str, Any]) -> dict[str, Any]:
     envelope = deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
     envelope["properties"]["result"] = dict(result_schema)
     return envelope
-
-
-def _registry_cut_schema() -> dict[str, Any]:
-    return schema_object(properties={
-        "authority_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
-        "collection_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
-        "token": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_TOKEN_LENGTH},
-    }, required=["authority_ref", "collection_ref", "token"])
-
-
-def _registry_read_schema() -> dict[str, Any]:
-    return schema_object(properties={
-        "mode": {"type": "string", "enum": list(REGISTRY_READ_MODES),
-                 "default": "current"},
-        "cut": _registry_cut_schema(),
-    })
 
 
 def _sdk():
