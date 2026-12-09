@@ -7696,6 +7696,11 @@ async def node_yjs_switch_scenario(
         or None
     )
     request_client = _request_client_label(request, endpoint="node_yjs_switch_scenario")
+    started = time.monotonic()
+    _log.info(
+        "desktop.scenario.set http ingress webspace=%s scenario=%s navigation=%s wait=%s",
+        target_webspace_id, scenario_id, request_id or "-", requested_wait_for_rebuild,
+    )
     try:
         result = await switch_webspace_scenario(
             target_webspace_id,
@@ -7707,8 +7712,20 @@ async def node_yjs_switch_scenario(
             request_client=request_client,
         )
     except NavigationSuperseded as exc:
+        _log.info(
+            "desktop.scenario.set http receipt webspace=%s scenario=%s navigation=%s accepted=False outcome=%s elapsed_ms=%.1f",
+            target_webspace_id, scenario_id, request_id or "-", exc.code,
+            (time.monotonic() - started) * 1000,
+        )
         return {"ok": False, "accepted": False, "webspace_id": target_webspace_id,
                 "request_id": request_id, "error": exc.code}
+    except Exception as exc:
+        _log.warning(
+            "desktop.scenario.set http failed webspace=%s scenario=%s navigation=%s error_type=%s elapsed_ms=%.1f",
+            target_webspace_id, scenario_id, request_id or "-", type(exc).__name__,
+            (time.monotonic() - started) * 1000,
+        )
+        raise
     result = _attach_wait_for_rebuild_guard(
         result,
         requested=requested_wait_for_rebuild,
@@ -7727,6 +7744,12 @@ async def node_yjs_switch_scenario(
         webspace_id=target_webspace_id,
         result=result,
         scenario_id=scenario_id,
+    )
+    _log.info(
+        "desktop.scenario.set http receipt webspace=%s scenario=%s navigation=%s accepted=%s elapsed_ms=%.1f",
+        target_webspace_id, scenario_id, request_id or "-",
+        bool(result.get("accepted", result.get("ok", False))),
+        (time.monotonic() - started) * 1000,
     )
     return result
 

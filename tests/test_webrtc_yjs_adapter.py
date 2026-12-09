@@ -139,7 +139,7 @@ def test_webrtc_admission_overload_closes_as_retryable_transport_not_denied(monk
     monkeypatch.setattr(module, "run_runtime_browser_control", busy)
     asyncio.run(adapter.serve())
     assert adapter.close_code == 1013
-    assert adapter.close_reason == "browser_control_busy"
+    assert adapter.close_reason == "browser_control_busy;retry_after_ms=3000"
     assert called["acquire"] == 0
     assert dc.close_called == 1
 

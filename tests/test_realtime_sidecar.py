@@ -1910,6 +1910,41 @@ def test_realtime_sidecar_protocol_opaque_proxy_fails_closed_when_upstream_is_un
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize(("kind", "path"), [("ws", "/ws"), ("yws", "/yws/default")])
+def test_realtime_sidecar_missing_runtime_binding_has_short_retry_hint(
+    monkeypatch: pytest.MonkeyPatch, kind: str, path: str,
+) -> None:
+    ws_port, yws_port = _free_port(), _free_port()
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_port))
+
+    async def unavailable(self, **_kwargs):
+        raise TimeoutError("runtime_binding_unavailable")
+
+    monkeypatch.setattr(RealtimeSidecarServer, "_wait_route_tunnel_target", unavailable)
+
+    async def run():
+        websockets = pytest.importorskip("websockets")
+        server = RealtimeSidecarServer(host="127.0.0.1", port=0)
+        epoch = server._lifecycle_source_epoch
+        await server.start()
+        try:
+            port = ws_port if kind == "ws" else yws_port
+            async with websockets.connect(f"ws://127.0.0.1:{port}{path}", max_size=None) as client:
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as closed:
+                    await asyncio.wait_for(client.recv(), timeout=3)
+                assert closed.value.rcvd.code == 1013
+                assert closed.value.rcvd.reason == "runtime_binding_unavailable;retry_after_ms=3000"
+            sessions = realtime_sidecar_mod.realtime_sidecar_route_tunnel_listeners()[kind]["sessions"]
+            assert sessions["upstream_connect_total"] == 0
+            assert server._lifecycle_source_epoch == epoch
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
 def test_realtime_sidecar_subnet_handshake_failure_does_not_reconnect_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

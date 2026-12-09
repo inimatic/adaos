@@ -62,6 +62,11 @@ class BrowserControlBusy(RuntimeError):
     """Short browser control admission is temporarily saturated, not denied."""
 
 
+# 1013 due to transient executor pressure is not a reconnect-storm quarantine.
+# Supply an explicit retry floor on every browser sync carrier.
+BROWSER_CONTROL_BUSY_CLOSE_REASON = "browser_control_busy;retry_after_ms=3000"
+
+
 def runtime_default_executor_workers() -> int:
     try:
         value = int(
