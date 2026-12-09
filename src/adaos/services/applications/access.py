@@ -73,6 +73,8 @@ _DECISION_INPUT_CACHE_STATS = {
     "hit_total": 0,
     "miss_total": 0,
     "signature_invalidation_total": 0,
+    "release_invalidation_total": 0,
+    "grant_collection_invalidation_total": 0,
     "source_retry_total": 0,
     "eviction_total": 0,
     "prepared_owner_bypass_total": 0,
@@ -147,6 +149,13 @@ def _decision_inputs(
         _DECISION_INPUT_CACHE_STATS["miss_total"] += 1
         if cached is not None:
             _DECISION_INPUT_CACHE_STATS["signature_invalidation_total"] += 1
+            previous_signature = cached[0]
+            if len(previous_signature) > 0 and previous_signature[0] != signature[0]:
+                _DECISION_INPUT_CACHE_STATS["release_invalidation_total"] += 1
+            if len(previous_signature) > 1 and previous_signature[1] != signature[1]:
+                _DECISION_INPUT_CACHE_STATS[
+                    "grant_collection_invalidation_total"
+                ] += 1
     release = store.get_release(application_id, release_digest)
     grants = tuple(
         store.list_application_access_grants(
