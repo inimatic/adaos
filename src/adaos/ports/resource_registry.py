@@ -257,7 +257,7 @@ class RegistryReadPort(Protocol[T_co]):
         self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
         read: RegistryReadConstraint, view: str = "summary",
     ) -> RegistryPage[T_co]:
-        """Exact lookup: at most one visible record, or a typed non-ready result."""
+        """Addressed lookup: at most one visible record, or a typed non-ready result."""
         ...
 
     def query(
