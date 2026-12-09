@@ -511,6 +511,80 @@ def test_sdk_registry_reads_cross_authenticated_local_root_ingress(catalog, monk
     assert not unverified.result
 
 
+def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
+    catalog, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from adaos.apps.api import server as api_server
+    from adaos.services import runtime_executor
+
+    store, _, _ = catalog
+    _mcp_fixture(catalog, monkeypatch)
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")),
+    )
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch_interactively(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch_interactively)
+    context = SimpleNamespace(
+        skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader"))
+    )
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda *_args: None)
+
+    client = TestClient(api_server.app)
+    requests = []
+
+    def local_http_bridge(
+        tool_id, *, arguments, capability_profile, actor, **_kwargs
+    ):
+        requests.append((tool_id, capability_profile, actor))
+        response = client.post(
+            "/api/admin/root_mcp/call",
+            headers={"X-AdaOS-Token": "fixture-local-token"},
+            json={
+                "tool_id": tool_id,
+                "arguments": dict(arguments),
+                "capability_profile": capability_profile,
+                "actor": actor,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", local_http_bridge)
+
+    page = sdk.read_application_catalog_page(limit=1)
+
+    assert page["ok"] is True
+    assert page["result"]["applications"][0]["application"]["application_id"] == "alpha"
+    cut = page["result"]["page"]["cut"]
+    assert requests == [
+        ("applications.list", "ApplicationsCatalogReader", "skill:mail_reader")
+    ]
+
+    alpha = store.get_application("alpha")
+    store.save_application(replace(alpha, revision=2), expected_revision=1)
+    stale = sdk.read_application_catalog_entry(
+        "alpha", read={"mode": "exact", "cut": cut}
+    )
+
+    assert stale["ok"] is False
+    assert stale["error"]["code"] == "registry_resync_required"
+    assert requests[1] == (
+        "applications.show",
+        "ApplicationsCatalogReader",
+        "skill:mail_reader",
+    )
+
+
 def test_issued_root_grant_revocation_during_hydration_does_not_return_records(catalog, monkeypatch):
     from adaos.services.root_mcp import tokens
 
