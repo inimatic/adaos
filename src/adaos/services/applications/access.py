@@ -54,6 +54,15 @@ _log = logging.getLogger("adaos.applications.access")
 _DEFERRED_AUDIT_QUEUE: Queue[tuple[Any, dict[str, Any]]] = Queue(maxsize=2048)
 _DEFERRED_AUDIT_START_LOCK = Lock()
 _DEFERRED_AUDIT_THREAD: Thread | None = None
+_DEFERRED_AUDIT_STATS_LOCK = Lock()
+_DEFERRED_AUDIT_STATS = {
+    "enqueued_total": 0,
+    "persisted_total": 0,
+    "failed_total": 0,
+    "inline_fallback_total": 0,
+    "inline_fallback_failed_total": 0,
+    "in_flight": 0,
+}
 _DECISION_INPUT_CACHE_LOCK = Lock()
 _DECISION_INPUT_CACHE: dict[
     tuple[str, str, str, str],
@@ -165,36 +174,92 @@ def prewarm_application_access_inputs(
     }
 
 
+def _update_deferred_application_access_audit_stats(**increments: int) -> None:
+    with _DEFERRED_AUDIT_STATS_LOCK:
+        for key, amount in increments.items():
+            _DEFERRED_AUDIT_STATS[key] += int(amount)
+
+
+def deferred_application_access_audit_queue_snapshot() -> dict[str, Any]:
+    """Return process-local health counters for deferred access-audit writes."""
+
+    worker = _DEFERRED_AUDIT_THREAD
+    with _DEFERRED_AUDIT_STATS_LOCK:
+        return {
+            "schema": "adaos.application_access_audit_queue_diagnostics.v1",
+            "scope": "process",
+            "capacity": _DEFERRED_AUDIT_QUEUE.maxsize,
+            "queued": _DEFERRED_AUDIT_QUEUE.qsize(),
+            "in_flight": _DEFERRED_AUDIT_STATS["in_flight"],
+            "worker_alive": bool(worker is not None and worker.is_alive()),
+            "enqueued_total": _DEFERRED_AUDIT_STATS["enqueued_total"],
+            "persisted_total": _DEFERRED_AUDIT_STATS["persisted_total"],
+            "failed_total": _DEFERRED_AUDIT_STATS["failed_total"],
+            "inline_fallback_total": _DEFERRED_AUDIT_STATS[
+                "inline_fallback_total"
+            ],
+            "inline_fallback_failed_total": _DEFERRED_AUDIT_STATS[
+                "inline_fallback_failed_total"
+            ],
+        }
+
+
+def _persist_deferred_application_access_audit_batch(
+    batch: list[tuple[Any, dict[str, Any]]],
+) -> None:
+    grouped: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
+    failed = 0
+    for store, payload in batch:
+        try:
+            key = str(store.root)
+        except Exception:
+            failed += 1
+            _log.exception("deferred Application access audit store identity failed")
+            continue
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = (store, [payload])
+        else:
+            entry[1].append(payload)
+    if failed:
+        _update_deferred_application_access_audit_stats(failed_total=failed)
+    for store, payloads in grouped.values():
+        try:
+            store.append_application_access_audits(payloads)
+        except Exception:
+            _update_deferred_application_access_audit_stats(
+                failed_total=len(payloads)
+            )
+            _log.exception(
+                "deferred Application access audit batch failed count=%d",
+                len(payloads),
+            )
+        else:
+            _update_deferred_application_access_audit_stats(
+                persisted_total=len(payloads)
+            )
+
+
 def _run_deferred_application_access_audits() -> None:
     while True:
         first_store, first_payload = _DEFERRED_AUDIT_QUEUE.get()
         batch = [(first_store, first_payload)]
+        _update_deferred_application_access_audit_stats(in_flight=1)
         # Collapse a first-paint fan-out into one sequence lock without adding
         # latency to the authorization decision or tool response.
         time.sleep(0.15)
         while len(batch) < 64:
             try:
                 batch.append(_DEFERRED_AUDIT_QUEUE.get_nowait())
+                _update_deferred_application_access_audit_stats(in_flight=1)
             except Empty:
                 break
-        grouped: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
-        for store, payload in batch:
-            key = str(store.root)
-            entry = grouped.get(key)
-            if entry is None:
-                grouped[key] = (store, [payload])
-            else:
-                entry[1].append(payload)
-        for store, payloads in grouped.values():
-            try:
-                store.append_application_access_audits(payloads)
-            except Exception:
-                _log.exception(
-                    "deferred Application access audit batch failed count=%d",
-                    len(payloads),
-                )
-        for _ in batch:
-            _DEFERRED_AUDIT_QUEUE.task_done()
+        try:
+            _persist_deferred_application_access_audit_batch(batch)
+        finally:
+            for _ in batch:
+                _DEFERRED_AUDIT_QUEUE.task_done()
+            _update_deferred_application_access_audit_stats(in_flight=-len(batch))
 
 
 def _defer_application_access_audit(store: Any, payload: Mapping[str, Any]) -> None:
@@ -208,10 +273,24 @@ def _defer_application_access_audit(store: Any, payload: Mapping[str, Any]) -> N
             )
             _DEFERRED_AUDIT_THREAD.start()
     try:
-        _DEFERRED_AUDIT_QUEUE.put_nowait((store, dict(payload)))
+        with _DEFERRED_AUDIT_STATS_LOCK:
+            _DEFERRED_AUDIT_QUEUE.put_nowait((store, dict(payload)))
+            _DEFERRED_AUDIT_STATS["enqueued_total"] += 1
     except Full:
         # Audit saturation must not silently discard an authorization event.
-        store.append_application_access_audit(payload)
+        _update_deferred_application_access_audit_stats(
+            inline_fallback_total=1
+        )
+        try:
+            store.append_application_access_audit(payload)
+        except Exception:
+            _update_deferred_application_access_audit_stats(
+                failed_total=1,
+                inline_fallback_failed_total=1,
+            )
+            raise
+        else:
+            _update_deferred_application_access_audit_stats(persisted_total=1)
 
 
 class TrialAccessService:

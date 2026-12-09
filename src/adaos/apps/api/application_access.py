@@ -12,6 +12,9 @@ from adaos.services.applications.access_management import (
     ROLE_TEMPLATES,
     ApplicationAccessManagementService,
 )
+from adaos.services.applications.access import (
+    deferred_application_access_audit_queue_snapshot,
+)
 from adaos.services.applications.runtime import (
     get_application_distribution_service,
     get_application_service,
@@ -155,6 +158,11 @@ class ConversationRequest(BaseModel):
 @router.get("/application-access/surface-contract")
 def surface_contract() -> dict[str, Any]:
     return ApplicationAccessManagementService.surface_contract()
+
+
+@router.get("/application-access/diagnostics/audit-queue")
+def audit_queue_diagnostics() -> dict[str, Any]:
+    return deferred_application_access_audit_queue_snapshot()
 
 
 @router.get("/application-access/role-templates")
