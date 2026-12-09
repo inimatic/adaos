@@ -16,7 +16,7 @@ import types
 from collections import abc as collections_abc
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Tuple, Union, get_args, get_origin, get_type_hints, is_typeddict
+from typing import Annotated, Any, Dict, List, Literal, Tuple, Union, get_args, get_origin, get_type_hints, is_typeddict
 
 from .capability_packs import human_decision_capability_pack
 from .notification_capabilities import notification_capability_pack
@@ -270,6 +270,15 @@ def _schema_digest(value: Any) -> str | None:
 def _annotation_schema(annotation: Any) -> dict[str, Any]:
     """Translate supported Python annotations into a bounded JSON Schema fragment."""
 
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Annotated and args:
+        schema = _annotation_schema(args[0])
+        for metadata in args[1:]:
+            if isinstance(metadata, collections_abc.Mapping):
+                schema.update(dict(metadata))
+        return schema
+
     if annotation in {inspect.Signature.empty, Any}:
         return {}
     if annotation is None or annotation is type(None):
@@ -329,8 +338,6 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
             "additionalProperties": False,
         }
 
-    origin = get_origin(annotation)
-    args = get_args(annotation)
     if str(origin) in {"typing.Required", "typing.NotRequired"}:
         return _annotation_schema(args[0]) if args else {}
     if origin in {Union, types.UnionType}:
@@ -386,7 +393,7 @@ def _signature_schemas(fn: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     except (TypeError, ValueError):
         return {}, {}
     try:
-        hints = get_type_hints(fn)
+        hints = get_type_hints(fn, include_extras=True)
     except Exception:
         hints = {}
     properties: dict[str, Any] = {}
@@ -559,6 +566,20 @@ def _query_terms(query: str | None) -> list[str]:
 def _selection_score(item: dict[str, Any], terms: list[str]) -> int:
     name = str(item.get("name") or "").lower()
     summary = str(item.get("summary") or "").lower()
+    semantic_terms: list[str] = []
+    for source_name in ("meta", "contract"):
+        source = item.get(source_name)
+        if not isinstance(source, dict):
+            continue
+        for field in ("capabilities", "permissions", "effects", "errors"):
+            values = source.get(field)
+            if isinstance(values, str):
+                semantic_terms.append(values.lower())
+            elif isinstance(values, collections_abc.Sequence) and not isinstance(
+                values, (str, bytes)
+            ):
+                semantic_terms.extend(str(value).lower() for value in values)
+    semantic_text = " ".join(semantic_terms)
     name_tokens = set(re.findall(r"[a-z0-9]+", name.replace("_", " ")))
     score = 0
     for term in terms:
@@ -568,7 +589,7 @@ def _selection_score(item: dict[str, Any], terms: list[str]) -> int:
             score += 8
         elif term in name:
             score += 5
-        if term in summary:
+        if term in summary or term in semantic_text:
             score += 2
     return score
 

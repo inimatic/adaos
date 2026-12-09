@@ -11,12 +11,17 @@ from copy import deepcopy
 from functools import lru_cache
 import json
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Annotated, Any, Iterable, Literal, Required, TypedDict
 import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CUT_REF_LENGTH,
+    MAX_REGISTRY_CUT_TOKEN_LENGTH,
+)
 from adaos.sdk.core._ctx import require_ctx
+from adaos.sdk.core.contracts import public_contract
 from adaos.sdk.core.errors import SdkRuntimeNotInitialized
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications import (
@@ -61,6 +66,92 @@ from adaos.services.project_deployment import (
 )
 from adaos.services.providers.configuration import ProviderConfigurationService
 from adaos.services.workspaces import index as workspace_index
+
+
+class RegistryCutInput(TypedDict):
+    authority_ref: Annotated[
+        str,
+        {"minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
+    ]
+    collection_ref: Annotated[
+        str,
+        {"minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
+    ]
+    token: Annotated[
+        str,
+        {"minLength": 1, "maxLength": MAX_REGISTRY_CUT_TOKEN_LENGTH},
+    ]
+
+
+class RegistryReadInput(TypedDict, total=False):
+    mode: Literal["current", "at_least", "exact", "last_known"]
+    cut: RegistryCutInput
+
+
+_DEFAULT_REGISTRY_READ: RegistryReadInput = {"mode": "current"}
+
+
+class ApplicationRegistryReadError(TypedDict, total=False):
+    code: Required[str]
+    message: Required[str]
+    details: dict[str, Any]
+
+
+class ApplicationCatalogEntryMetadata(TypedDict):
+    resource_ref: str
+    resource_revision: int
+    consistency: Literal["current"]
+    read_mode: Literal["current", "at_least", "exact"]
+    cut: RegistryCutInput
+
+
+class ApplicationCatalogPageMetadata(TypedDict):
+    offset: int
+    limit: int
+    returned: int
+    has_more: bool
+    consistency: Literal["current"]
+    read_mode: Literal["current", "at_least", "exact"]
+    next_cursor: str | None
+    cut: RegistryCutInput
+
+
+class ApplicationCatalogPageResult(TypedDict):
+    applications: list[dict[str, Any]]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationCatalogEntryResult(TypedDict):
+    application: dict[str, Any]
+    registry: ApplicationCatalogEntryMetadata
+
+
+class ApplicationCatalogPageEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCatalogPageResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationCatalogEntryEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCatalogEntryResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
 
 
 def _state_dir() -> Path:
@@ -2122,6 +2213,164 @@ def list_applications(
             if bool((item.get("local_development") or {}).get("exists"))
         ]
     return models
+
+
+def _application_registry_skill_actor() -> str:
+    ctx = require_ctx("sdk.applications")
+    skill = ctx.skill_ctx.get()
+    skill_id = str(getattr(skill, "name", "") or "").strip()
+    if not skill_id:
+        raise PermissionError("Application registry reads require an active skill caller")
+    require_skill_capability(ctx, "applications.read")
+    return f"skill:{skill_id}"
+
+
+def _registry_read_payload(read: RegistryReadInput | None) -> dict[str, Any]:
+    from adaos.ports.resource_registry import RegistryReadConstraint
+
+    constraint = RegistryReadConstraint.from_mapping(read if read is not None else {})
+    payload: dict[str, Any] = {"mode": constraint.mode}
+    if constraint.cut is not None:
+        payload["cut"] = {
+            "authority_ref": constraint.cut.authority_ref,
+            "collection_ref": constraint.cut.collection_ref,
+            "token": constraint.cut.token,
+        }
+    return payload
+
+
+def _call_application_registry_tool(
+    tool_id: str, *, arguments: Mapping[str, Any]
+) -> dict[str, Any]:
+    from adaos.sdk.data.root_mcp import call_local_root_mcp_tool
+
+    payload = call_local_root_mcp_tool(
+        tool_id,
+        arguments=arguments,
+        capability_profile="ApplicationsCatalogReader",
+        actor=_application_registry_skill_actor(),
+    )
+    envelope = payload.get("response") if isinstance(payload, Mapping) else None
+    if not isinstance(envelope, Mapping):
+        envelope = payload
+    if not isinstance(envelope, Mapping):
+        raise RuntimeError("Application registry Root MCP response is not an object")
+    return dict(envelope)
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "forbidden",
+    ),
+    boundedness={"kind": "bounded_page", "maximum_items": 100},
+    pagination={
+        "supported": True,
+        "arguments": ["limit", "offset", "cursor"],
+        "cursor": "opaque",
+    },
+    stability="beta",
+    since="1.5.0",
+)
+def read_application_catalog_page(
+    *,
+    read: Annotated[
+        RegistryReadInput,
+        {
+            "description": "Optional read guarantee; omission requests current data.",
+            "default": {"mode": "current"},
+        },
+    ] = _DEFAULT_REGISTRY_READ,
+    installed_only: bool = False,
+    catalog_only: bool = False,
+    available_only: bool = False,
+    include_projects: bool = False,
+    owner_application_id: str | None = None,
+    query: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    cursor: str | None = None,
+) -> ApplicationCatalogPageEnvelope:
+    """Read one Applications catalog page with its Root-issued cut envelope.
+
+    The historical ``list_applications`` helper continues returning the
+    locally hydrated model list. This explicit page API routes through Root
+    MCP so actor, scope, consistency and resynchronization stay authoritative.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer from 1 through 100")
+    if type(offset) is not int or not 0 <= offset < 2**63 - 101:
+        raise ValueError("offset must be a bounded nonnegative integer")
+    if any(type(value) is not bool for value in (
+        installed_only, catalog_only, available_only, include_projects
+    )):
+        raise ValueError("Application catalog filters must be booleans")
+    if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
+        raise ValueError("cursor must be an opaque string of at most 4096 characters")
+    if cursor is not None and offset:
+        raise ValueError("cursor traversal cannot be combined with a nonzero offset")
+    arguments: dict[str, Any] = {
+        "view": "summary",
+        "read": _registry_read_payload(read),
+        "installed_only": installed_only,
+        "catalog_only": catalog_only,
+        "available_only": available_only,
+        "include_projects": include_projects,
+        "limit": limit,
+        "offset": offset,
+    }
+    if owner_application_id is not None:
+        arguments["owner_application_id"] = owner_application_id
+    if query is not None:
+        arguments["query"] = query
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list", arguments=arguments)
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "not_found",
+        "forbidden",
+    ),
+    boundedness={"kind": "single_result"},
+    pagination={"supported": False, "arguments": []},
+    stability="beta",
+    since="1.5.0",
+)
+def read_application_catalog_entry(
+    application_id: str,
+    *,
+    read: Annotated[
+        RegistryReadInput,
+        {
+            "description": "Optional read guarantee; omission requests current data.",
+            "default": {"mode": "current"},
+        },
+    ] = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCatalogEntryEnvelope:
+    """Read one Application summary with its Root-issued membership cut."""
+    if not isinstance(application_id, str) or not application_id.strip():
+        raise ValueError("application_id is required")
+    return _call_application_registry_tool(
+        "applications.show",
+        arguments={
+            "application_id": application_id.strip(),
+            "view": "summary",
+            "read": _registry_read_payload(read),
+        },
+    )
 
 
 def list_system_application_summaries(
@@ -5918,6 +6167,8 @@ __all__ = [
     "list_application_components",
     "list_application_placements",
     "list_applications",
+    "read_application_catalog_entry",
+    "read_application_catalog_page",
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",
