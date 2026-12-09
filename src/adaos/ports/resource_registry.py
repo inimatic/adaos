@@ -248,7 +248,9 @@ class RegistryReadPort(Protocol[T_co]):
     untrusted actor supplied in a request. Reject conflicting wire claims.
     Requests use the owning resource.query/domain schema; this port does not
     define an arbitrary query language or mutation API. Providers without a
-    change/consistency profile return explicit unsupported results.
+    change/consistency profile return explicit unsupported results. ``exact``
+    means data at the supplied cut; a provider can prove that cut is still
+    current or read a retained snapshot. It does not imply snapshot retention.
     """
 
     def get(
