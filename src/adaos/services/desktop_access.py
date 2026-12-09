@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import asyncio
 import hashlib
 import hmac
+import logging
 import math
 import re
 import secrets
@@ -448,20 +449,47 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
     """Expire idle attachments as well as checking access on every data frame."""
     from adaos.services.runtime_executor import BrowserControlBusy
 
+    loop = asyncio.get_running_loop()
+    log = logging.getLogger(__name__)
     while True:
         await asyncio.sleep(1)
-        try:
-            await asyncio.wait_for(observe_desktop_access(principal, desktop_id, administer=administer), timeout=2.0)
-        except (BrowserControlBusy, asyncio.TimeoutError, PersonalizationAccessError):
-            # Do not keep a potentially revoked attachment alive indefinitely
-            # behind a busy policy store, or misreport overload as a denial.
-            await (close_busy or close)()
-            return
-        except (PermissionError, ValueError, RuntimeError):
-            await close()
-            return
-        except Exception:
-            # An unexpected observation failure is not proof of permission.
+        # Transient admission failures can occur before the observation has
+        # spent its budget. Retry within the existing two-second deadline;
+        # never extend the lease, cache permission, or delay an explicit
+        # revocation. The coordinator coalesces concurrent observers.
+        deadline = loop.time() + 2.0
+        attempts = 0
+        last_failure = "observation_timeout"
+        checked = False
+        while loop.time() < deadline:
+            attempts += 1
+            try:
+                await asyncio.wait_for(
+                    observe_desktop_access(principal, desktop_id, administer=administer),
+                    timeout=max(0, deadline - loop.time()),
+                )
+                checked = True
+                break
+            except (BrowserControlBusy, PersonalizationAccessError) as exc:
+                last_failure = type(exc).__name__
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    continue
+                await asyncio.sleep(min(0.2, remaining))
+            except asyncio.TimeoutError:
+                # A timed-out observation spends the shared budget.
+                last_failure = "observation_timeout"
+                break
+            except (PermissionError, ValueError, RuntimeError):
+                await close()
+                return
+            except Exception:
+                # An unexpected failure is not proof of permission.
+                log.warning("desktop access observation failed type=unexpected attempts=%d", attempts)
+                await (close_busy or close)()
+                return
+        if not checked:
+            log.warning("desktop access observation deadline exhausted reason=%s attempts=%d", last_failure, attempts)
             await (close_busy or close)()
             return
 
