@@ -759,6 +759,16 @@ def test_registry_projection_indexes_application_store_inventory(tmp_path: Path)
 
     assert result["status"] == "completed"
     assert result["indexed"] == 1
+    assert result["releases_read"] == 1
+    assert result["timings_ms"]
+    assert all(value >= 0 for value in result["timings_ms"].values())
+    with closing(service._connect()) as con:
+        persisted = con.execute(
+            "SELECT payload_json FROM projection_journal WHERE operation_id=?",
+            ("store.test",),
+        ).fetchone()
+    assert persisted is not None
+    assert json.loads(persisted["payload_json"])["timings_ms"] == result["timings_ms"]
     summaries = service.installed_summaries()
     assert len(summaries) == 1
     assert summaries[0]["application_id"] == "app_demo"

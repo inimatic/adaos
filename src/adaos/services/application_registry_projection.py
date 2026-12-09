@@ -1694,20 +1694,29 @@ class ApplicationRegistryProjection:
         source_root = str(
             Path(getattr(store, "root", self.root)).expanduser().resolve()
         )
+        phase_started = time.perf_counter()
         applications = list(store.list_applications())
+        application_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
+        phase_started = time.perf_counter()
         installations = {
             str(_field(item, "application_id") or ""): item
             for item in store.list_installations()
             if str(_field(item, "status") or "") != "removed"
         }
+        installation_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         runtime_selections: dict[str, list[Any]] = {}
+        phase_started = time.perf_counter()
         for selection in store.list_runtime_selections():
             runtime_selections.setdefault(
                 str(_field(selection, "application_id") or ""), []
             ).append(selection)
+        runtime_selection_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         rows: list[dict[str, Any]] = []
         source_rows: list[dict[str, Any]] = []
         validation_rows: list[dict[str, Any]] = []
+        channel_read_ms = 0.0
+        release_read_ms = 0.0
+        releases_read = 0
         for application in applications:
             application_payload = _record_payload(application)
             if application_payload is None:
@@ -1727,11 +1736,15 @@ class ApplicationRegistryProjection:
                 )
                 if payload is not None
             ]
+            phase_started = time.perf_counter()
             try:
                 channels_payload = store.get_channels(application_id)
                 channels = dict(channels_payload.get("channels") or {})
             except Exception:
                 channels = {}
+            finally:
+                channel_read_ms += (time.perf_counter() - phase_started) * 1000.0
+            phase_started = time.perf_counter()
             try:
                 releases_payload = [
                     payload
@@ -1743,6 +1756,9 @@ class ApplicationRegistryProjection:
                 ]
             except Exception:
                 releases_payload = []
+            finally:
+                release_read_ms += (time.perf_counter() - phase_started) * 1000.0
+            releases_read += len(releases_payload)
             display = (
                 application_payload.get("display")
                 if isinstance(application_payload.get("display"), Mapping)
@@ -1911,7 +1927,15 @@ class ApplicationRegistryProjection:
                     "projection_digest": projection_digest,
                     "scanned": len(applications),
                     "indexed": len(rows),
+                    "releases_read": releases_read,
                     "invalid": 0,
+                    "timings_ms": {
+                        "application_list": application_list_ms,
+                        "installation_list": installation_list_ms,
+                        "runtime_selection_list": runtime_selection_list_ms,
+                        "channel_reads": round(channel_read_ms, 3),
+                        "release_reads": round(release_read_ms, 3),
+                    },
                 }
                 con.execute(
                     """
