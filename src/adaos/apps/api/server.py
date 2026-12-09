@@ -4200,6 +4200,10 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         auth_context={
             "method": "root_token",
             "actor": actor,
+            # This context is assembled only after require_token authenticated
+            # the local Core control request. RegistryReadPort uses the marker
+            # to distinguish this trusted bridge from a caller-asserted actor.
+            "local_control_authenticated": True,
             "capabilities": capabilities,
             "capability_profile": profile or None,
             "grant_source": grant_source,

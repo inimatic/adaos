@@ -63,8 +63,14 @@ def _subnet_node_repo(sql: Any) -> Any:
         return repository
 
 
-def _verified_principal(actor: str, method: str, auth: Mapping[str, Any]) -> ActorContext | None:
-    """Map only credential identities actually supplied by Root ingress."""
+def _verified_principal(
+    actor: str,
+    method: str,
+    auth: Mapping[str, Any],
+    *,
+    required_capability: str | None = None,
+) -> ActorContext | None:
+    """Map identities supplied by verified Root ingress or the local Core bridge."""
     if str(auth.get("actor") or "") != actor or str(auth.get("method") or "") != method:
         return None
     if method == "owner_token":
@@ -79,6 +85,30 @@ def _verified_principal(actor: str, method: str, auth: Mapping[str, Any]) -> Act
     elif method == "bearer":
         identity = "root"
         valid = auth.get("verified") is True and actor == "bearer:root"
+    elif method == "root_token":
+        # Core's token-protected local control bridge builds this context after
+        # its request-authentication dependency and derives grants from the
+        # allowlist or a named local profile. Do not turn the caller-supplied
+        # ``skill:...`` label into a principal; bind the read to the local
+        # service authority and exact capability instead.
+        identity = _subnet_id(auth.get("subnet_id"))
+        grants = auth.get("capabilities")
+        valid = bool(
+            auth.get("local_control_authenticated") is True
+            and identity
+            and auth.get("grant_source")
+            in {"local_owner_tool_allowlist", "local_capability_profile"}
+            and required_capability
+            and has_capability(grants, required_capability)
+        )
+        if valid:
+            principal = canonical_payload_digest(
+                {"issuer": "core-local-root-mcp", "subnet_id": identity}
+            ).split(":", 1)[-1]
+            return ActorContext(
+                actor=SubjectRef("service", "root_mcp_local_" + principal[:24]),
+                service=SubjectRef("service", "root-mcp"),
+            )
     else:
         return None
     if not valid:
@@ -105,7 +135,12 @@ def verified_registry_ingress(
     }
     if (application_query or subnet_node_query) and decision.allowed and contract.required_capability:
         auth = dict(auth_context or {})
-        principal = _verified_principal(actor, auth_method, auth)
+        principal = _verified_principal(
+            actor,
+            auth_method,
+            auth,
+            required_capability=contract.required_capability,
+        )
         if principal is not None:
             bound = _Ingress(contract, actor, auth_method, principal,
                              {k: v for k, v in arguments.items() if k != "_mcp_context"}, dict(scope), auth)

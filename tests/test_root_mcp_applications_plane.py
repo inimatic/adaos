@@ -532,7 +532,13 @@ def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> 
     assert shown.input_schema['properties']['view']['enum']==['full','dashboard','summary']
     assert shown.input_schema['properties']['view']['default'] == 'full'
     registry = shown.output_schema["properties"]["result"]["properties"]["registry"]
-    assert registry["required"] == ["resource_ref", "resource_revision", "cut"]
+    assert registry["required"] == [
+        "resource_ref",
+        "resource_revision",
+        "consistency",
+        "read_mode",
+        "cut",
+    ]
     assert shown.metadata["webui_data_binding"]["record"] == {
         "identity_path": "application.application_id",
         "application_revision_path": "application.revision",

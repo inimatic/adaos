@@ -8,6 +8,7 @@ import pytest
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
 from adaos.ports.resource_registry import RegistryReadConstraint
 from adaos.sdk import applications as sdk
+from adaos.sdk.data import root_mcp as sdk_root_mcp
 from adaos.services.applications.registry_read import (
     ApplicationRegistryReadProvider, RegistryCursorCodec, RegistryPolicyObservation,
 )
@@ -428,6 +429,86 @@ def test_mcp_and_sdk_exact_summary_get_use_addressed_current_aggregate(catalog, 
     assert not pending.ok and pending.error.code == "application_registry_unavailable" and not pending.result
     explicit_webspace = call("alpha", webspace_id="desktop")
     assert not explicit_webspace.ok and explicit_webspace.error.code == "registry_read_unsupported"
+
+
+def test_sdk_registry_reads_cross_authenticated_local_root_ingress(catalog, monkeypatch):
+    store, _, _ = catalog
+    _mcp_fixture(catalog, monkeypatch)
+    actor = "skill:mail_reader"
+    auth = {
+        "method": "root_token",
+        "actor": actor,
+        "local_control_authenticated": True,
+        "capabilities": ["applications.read"],
+        "capability_profile": "ApplicationsCatalogReader",
+        "grant_source": "local_capability_profile",
+        "allowed_target_ids": ["hub:publisher"],
+        "subnet_id": "publisher",
+    }
+    context = SimpleNamespace(
+        skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader"))
+    )
+    capability_checks = []
+    calls = []
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
+    monkeypatch.setattr(
+        sdk,
+        "require_skill_capability",
+        lambda _ctx, capability: capability_checks.append(capability),
+    )
+
+    def local_bridge(tool_id, *, arguments, capability_profile, actor, **_kwargs):
+        assert capability_profile == "ApplicationsCatalogReader"
+        calls.append((tool_id, dict(arguments), actor))
+        response = mcp_service.invoke_tool(
+            tool_id,
+            actor=actor,
+            auth_method="root_token",
+            auth_context=dict(auth),
+            scope={"subnet_id": "publisher", "target_id": "hub:publisher"},
+            arguments=dict(arguments),
+        )
+        return {"ok": response.ok, "response": response.to_dict()}
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", local_bridge)
+
+    page = sdk.read_application_catalog_page(limit=1)
+
+    assert page["ok"] is True
+    assert page["result"]["applications"][0]["application"]["application_id"] == "alpha"
+    cut = page["result"]["page"]["cut"]
+    assert page["result"]["page"]["read_mode"] == "current"
+    assert calls[0][0] == "applications.list"
+    assert calls[0][2] == actor
+
+    alpha = store.get_application("alpha")
+    store.save_application(replace(alpha, revision=2), expected_revision=1)
+    stale = sdk.read_application_catalog_entry(
+        "alpha", read={"mode": "exact", "cut": cut}
+    )
+    assert stale["ok"] is False
+    assert stale["error"]["code"] == "registry_resync_required"
+    assert calls[1][0] == "applications.show"
+
+    auth["capabilities"] = ["applications.plan"]
+    denied = sdk.read_application_catalog_page(limit=1)
+    assert denied["ok"] is False
+    assert denied["error"]["code"] == "forbidden"
+    assert capability_checks == ["applications.read"] * 3
+
+    auth["capabilities"] = ["applications.read"]
+    auth["local_control_authenticated"] = False
+    unverified = mcp_service.invoke_tool(
+        "applications.list",
+        actor=actor,
+        auth_method="root_token",
+        auth_context=dict(auth),
+        scope={"subnet_id": "publisher"},
+        arguments={"view": "summary", "read": {"mode": "current"}, "limit": 1},
+    )
+    assert unverified.ok is False
+    assert unverified.error.code == "registry_read_unsupported"
+    assert not unverified.result
 
 
 def test_issued_root_grant_revocation_during_hydration_does_not_return_records(catalog, monkeypatch):
