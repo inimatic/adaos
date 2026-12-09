@@ -231,8 +231,10 @@ def present(turn, result, *, transport, review_snapshot=None):
     for action in actions:
         if action["command"] == "retry_automation" and action["action_id"] in inputs:
             return {"ok": True, "disposition": "input_required", "effects": [], "proposals": [],
-                    "message": ("При повторе сохранится исходное задание. Новое требование можно сначала внести в план."
-                                if locale == "ru" else "A retry keeps the original task. Add the new requirement to the plan first.")}
+                    "message": ("Повтор продолжает уже согласованное задание. Замечания пока не добавлены и работа не запущена. "
+                                "Сначала внесите проверяемые уточнения в текущий план, затем продолжите сохранённую реализацию."
+                                if locale == "ru" else "Retry continues the approved task. The feedback has not been added and no work has started. "
+                                "Review the technical corrections in the current plan first, then continue the retained implementation.")}
         if action["value"] == "builder.project.create" and action["action_id"] not in titles:
             return {"ok": True, "disposition": "input_required", "message": builder_input_prompt(action["value"], locale=locale),
                     "proposals": [], "effects": []}

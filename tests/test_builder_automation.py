@@ -3451,9 +3451,11 @@ def test_manifest_guard_retries_same_candidate_before_model_without_waiver(
     assert checkpoint["allow_large_manifest_rewrite"] is True
 
 
+@pytest.mark.parametrize("model_required", [False, True])
 def test_initial_manifest_guard_failure_preserves_its_own_candidate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    model_required: bool,
 ) -> None:
     service = _service(tmp_path)
     task_id = "task.initial-manifest-candidate"
@@ -3478,6 +3480,12 @@ def test_initial_manifest_guard_failure_preserves_its_own_candidate(
             "failure_history": [
                 {
                     "failure_id": "failure.initial-manifest",
+                    **({"stage": "deterministic_validation", "details": {
+                        "classification": {
+                            "schema": "adaos.builder.failure_classification.v1",
+                            "model_rerun_required": True,
+                        },
+                    }} if model_required else {}),
                     "message": (
                         "RuntimeError: Generated project validation failed: large "
                         "declarative manifest rewrite is not admitted for this "
@@ -3505,8 +3513,76 @@ def test_initial_manifest_guard_failure_preserves_its_own_candidate(
     assert checkpoint is not None
     assert checkpoint["source_task_id"] == task_id
     assert checkpoint["failure_id"] == "failure.initial-manifest"
-    assert checkpoint["reason"] == "manifest_scope_requalified_after_guard"
-    assert automation_module._continuation_allows_large_manifest_rewrite(checkpoint)
+    assert checkpoint["reason"] == (
+        "deterministic_validation_failure" if model_required else "manifest_scope_requalified_after_guard"
+    )
+    assert checkpoint["mode"] == (
+        "resume_preserved_candidate" if model_required else "validate_preserved_candidate"
+    )
+    assert automation_module._continuation_allows_large_manifest_rewrite(checkpoint) is not model_required
+
+
+@pytest.mark.parametrize("sdk_refresh", [False, True])
+def test_failed_validation_only_descendant_keeps_required_model_repair_and_source_guard(tmp_path, monkeypatch, sdk_refresh):
+    service = _service(tmp_path)
+    source_id, child_id = "task.source-repair", "task.validation-only"
+    contract = automation_module._continuation_contract()
+    source_contract = {**contract, "sdk_contract_digest": "sha256:" + "a" * 64} if sdk_refresh else contract
+    source_failure = {
+        "failure_id": "failure.source",
+        "stage": "deterministic_validation",
+        "message": "Generated project validation failed: large declarative manifest rewrite is not admitted",
+        "details": {"classification": {
+            "schema": "adaos.builder.failure_classification.v1",
+            "candidate_checkpoint_ready": True,
+            "model_rerun_required": True,
+        }},
+    }
+    child_failure = {
+        "failure_id": "failure.import",
+        "stage": "workspace_preparing",
+        "failure_class": "policy_failure",
+        "message": "large declarative manifest rewrite is not admitted",
+    }
+    tasks = {
+        source_id: {"status": "failed", "failure_history": [source_failure]},
+        child_id: {"status": "failed", "failure_history": [child_failure]},
+    }
+    for task_id in tasks:
+        root = service.runs_root / task_id
+        (root / "workspace" / ".git").mkdir(parents=True)
+        (root / "input").mkdir()
+        artifacts = {"continuation_contract": source_contract}
+        if task_id == child_id:
+            artifacts["continuation_checkpoint"] = {
+                "mode": "validate_preserved_candidate",
+                "model_policy": "forbid",
+                "reason": "deterministic_validation_failure",
+                "source_task_id": source_id,
+                "failure_id": "failure.source",
+                "continuation_contract": source_contract,
+            }
+        (root / "input" / "assignment.json").write_text(
+            json.dumps({"realize_request": {"artifacts": artifacts}}), encoding="utf-8")
+    service.factory = SimpleNamespace(read_task=tasks.__getitem__)
+    monkeypatch.setattr(automation_module, "_preserved_candidate_has_changes",
+                        lambda root: root.name == source_id)
+    monkeypatch.setattr(automation_module, "_preserved_candidate_changed_paths",
+                        lambda root: ["scenarios/recipes/scenario.json"] if root.name == source_id else [])
+    checkpoint = service._budget_continuation_checkpoint({
+        "current_task_id": child_id, "task_history": [source_id, child_id],
+    })
+    assert checkpoint["source_task_id"] == source_id
+    assert checkpoint["trigger_failure_id"] == "failure.import"
+    assert checkpoint["mode"] == "resume_preserved_candidate"
+    assert checkpoint["source_continuation_contract"] == source_contract
+    assert checkpoint["continuation_contract"] == contract
+    assert checkpoint.get("model_policy") != "forbid"
+    assert not automation_module._continuation_allows_large_manifest_rewrite(checkpoint)
+    assert automation_module._retained_retry_brief({
+        "last_execution_brief": automation_module._PRESERVED_VALIDATION_INSTRUCTION,
+        "implementation_brief": "Keep the approved application requirements.",
+    }, checkpoint) == "Keep the approved application requirements."
 
 
 def test_structured_manifest_conflict_skips_the_extra_model_retry(
@@ -5190,6 +5266,44 @@ def test_retry_after_validation_stop_revalidates_without_reapplying_edits(tmp_pa
     result = service.retry_failed(object_type="scenario", object_id="recipes")
     assert calls == [{"object_type": "scenario", "object_id": "recipes", "source_task_id": "task.retained-tests"}]
     assert result["model_started"] is False and result["retried_unchanged_request"] is True
+
+
+def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    classification = {
+        "schema": "adaos.builder.failure_classification.v1",
+        "candidate_checkpoint_ready": True,
+        "model_rerun_required": True,
+    }
+    failure = {
+        "stage": "deterministic_validation",
+        "failure_class": "application_failure",
+        "message": "Generated project validation failed: source boundary rejected a field deletion",
+        "details": {"classification": classification},
+    }
+    run = service.runs_root / "task.source-failure"
+    (run / "runtime").mkdir(parents=True)
+    (run / "runtime" / "state.json").write_text(json.dumps({
+        "status": "failed", "stage": "deterministic_validation",
+        "error": failure["message"], "classification": classification,
+    }), encoding="utf-8")
+    observed = {
+        "status": "failed", "current_task_id": "task.source-failure",
+        "last_failure": failure, "last_execution_brief": "Approved scope",
+    }
+    monkeypatch.setattr(type(service), "get_session", lambda *_: observed)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _self, value: value)
+    monkeypatch.setattr(type(service), "_workflow", lambda _self:
+                        SimpleNamespace(describe=lambda *_: {"active_phase": "automation"}))
+    monkeypatch.setattr(type(service), "_save_session", lambda *_: None)
+    monkeypatch.setattr(type(service), "validate_preserved_candidate",
+                        lambda *_args, **_kwargs: pytest.fail("Source failure requires a repair"))
+    calls = []
+    monkeypatch.setattr(type(service), "submit_turn",
+                        lambda _self, **kwargs: calls.append(kwargs) or {"status": "automation_queued"})
+    result = service.retry_failed(object_type="scenario", object_id="recipes")
+    assert result["retried_unchanged_request"] is True
+    assert len(calls) == 1 and calls[0]["text"] == _UNCHANGED_RETRY_INSTRUCTION
 
 
 @pytest.mark.parametrize("retained_scope", [False, True])
@@ -9652,6 +9766,13 @@ def test_refresh_fails_nonterminal_orphan_and_exposes_retryable_continuation(
     service._save_session(session)
     output_dir = Path(service.runs_root) / task_id / "output"
     output_dir.mkdir(parents=True)
+    # The orphan recovery owner admits only a task with a retained assignment.
+    # Without this fixture it is indistinguishable from a newly claimed task.
+    (output_dir.parent / "input").mkdir()
+    (output_dir.parent / "input" / "assignment.json").write_text(
+        json.dumps({"task_id": task_id, "target": {"type": "scenario", "id": "recipes"}}),
+        encoding="utf-8",
+    )
     (output_dir / "codex-live.jsonl").write_text(
         '{"type":"item.completed"}\n', encoding="utf-8"
     )

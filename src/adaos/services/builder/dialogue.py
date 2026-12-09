@@ -116,6 +116,14 @@ the people, outcome and observable behavior. Ask only for a decision that would 
 For a prototype review identify its recorded revision and relevant visible acceptance criteria.
 An offered retry_automation resumes the original request or retained checkpoint. Use null
 input_text for that choice. Put a proposed change of scope in the plan for review first.
+When the author supplies concrete failed-check evidence or correction instructions, distinguish
+repair of the agreed result from additional product scope. Offer the available builder.change.extend
+with the exact technical acceptance checks (preserving all earlier requirements) before retry.
+For example, a failed manifest contract and a rejected valid Client request identity need reviewed
+checks for those two defects, not a new project or an unconditional validation-only retry.
+After the checks have been recorded, continue the same Change using retry_automation with null
+input_text. The typed worker failure and retained checkpoint determine whether a repair model turn
+or validation-only continuation is required.
 Separate opening a preview, recording feedback, editing the prototype, approving it and starting
 implementation. When asked to record a requirement, carry the user's actual wording into the
 offered action. For work in progress report the recorded stage and the most recent observation;

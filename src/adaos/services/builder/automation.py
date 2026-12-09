@@ -177,6 +177,20 @@ def _failure_requires_model_rerun(failure: Mapping[str, Any]) -> bool:
     )
 
 
+def _retained_retry_brief(session: Mapping[str, Any], checkpoint: Mapping[str, Any] | None) -> str | None:
+    brief = str(session.get("last_execution_brief") or "").strip()
+    if (
+        brief == _PRESERVED_VALIDATION_INSTRUCTION
+        and isinstance(checkpoint, Mapping)
+        and checkpoint.get("mode") == "resume_preserved_candidate"
+    ):
+        # The validation-only descendant did not own a new implementation
+        # request. Restore the approved brief; the canonical Change supplies
+        # the current acceptance criteria during compilation below.
+        brief = str(session.get("implementation_brief") or "").strip()
+    return brief or None
+
+
 def _interrupted_model_candidate_failure(failure: Mapping[str, Any]) -> bool:
     """Admit only the durable worker's exact interrupted-candidate boundary."""
 
@@ -6906,7 +6920,7 @@ class BuilderAutomationService:
                     or isinstance(session.get("pending_browser_feedback"), Mapping)
                 ),
                 execution_brief_override=(
-                    str(session.get("last_execution_brief") or "").strip() or None
+                    _retained_retry_brief(session, continuation_checkpoint)
                     if instruction == _UNCHANGED_RETRY_INSTRUCTION
                     else feedback_retry_brief or None
                 ),
@@ -7269,9 +7283,15 @@ class BuilderAutomationService:
                         source_task = {}
                     validate_retained = bool(retained_validation_expiry(run_root, source_task))
                 else:
-                    validate_retained = _retained_validation_boundary(run_root, observed_failure) or bool(
-                        recovered_terminal_outcome_message(run_root, observed_failure)
-                    )
+                    # A retained candidate is a source checkpoint, not proof
+                    # that another identical validation can satisfy its
+                    # failed checks. Respect the owner's typed classification.
+                    # A recovered terminal model result is independently
+                    # qualified by its evidence contract.
+                    validate_retained = (
+                        not _failure_requires_model_rerun(observed_failure)
+                        and _retained_validation_boundary(run_root, observed_failure)
+                    ) or bool(recovered_terminal_outcome_message(run_root, observed_failure))
             if validate_retained:
                 # The mutation already ran. An ordinary retry must validate its
                 # exact retained result, rather than apply the old patch twice.
@@ -7500,7 +7520,13 @@ class BuilderAutomationService:
         trigger_failure_id: str | None = None
         if not _is_codex_budget_boundary(failure_message):
             retry_reason = None
-            if "large declarative manifest rewrite is not admitted" in failure_message:
+            if (
+                "large declarative manifest rewrite is not admitted" in failure_message
+                and not (
+                    "Generated project validation failed:" in failure_message
+                    and _failure_requires_model_rerun(failure)
+                )
+            ):
                 retry_reason = "manifest_scope_requalified_after_guard"
             elif "Generated project validation failed:" in failure_message:
                 retry_reason = "deterministic_validation_failure"
@@ -7847,9 +7873,24 @@ class BuilderAutomationService:
         )
         continuation_contract = _continuation_contract()
         source_continuation_contract = source_artifacts.get("continuation_contract")
+        # A classified source repair must run against current SDK contracts.
+        # Reuse the old uncommitted source only as input to that new model
+        # turn; the Worker separately checks its exact editable base, imports
+        # only admitted paths and validates the entire result anew.
+        refresh_for_source_repair = (
+            reason == "deterministic_validation_failure"
+            and _failure_requires_model_rerun(source_failure)
+            and isinstance(source_continuation_contract, Mapping)
+            and bool(source_continuation_contract.get("sdk_contract_digest"))
+            and {
+                **source_continuation_contract,
+                "sdk_contract_digest": continuation_contract["sdk_contract_digest"],
+            } == continuation_contract
+        )
         if (
             reason != "blocking_development_feedback"
             and source_continuation_contract != continuation_contract
+            and not refresh_for_source_repair
         ):
             return None
         if reason == "blocking_development_feedback" and not isinstance(
@@ -7885,8 +7926,17 @@ class BuilderAutomationService:
             "required_external_tool_ids": retained_external_tool_ids(run_root, source_artifacts),
             "source_continuation_contract": source_continuation_contract,
             "allow_large_manifest_rewrite": bool(
-                source_artifacts.get("allow_large_manifest_rewrite") is True
-                or reason == "manifest_scope_requalified_after_guard"
+                (
+                    source_artifacts.get("allow_large_manifest_rewrite") is True
+                    or reason == "manifest_scope_requalified_after_guard"
+                )
+                and not (
+                    _failure_requires_model_rerun(source_failure)
+                    and reason in {
+                        "deterministic_validation_failure",
+                        "manifest_scope_requalified_after_guard",
+                    }
+                )
             ),
             "continuation_contract": continuation_contract,
             "created_at": _now_iso(),
@@ -8136,6 +8186,7 @@ class BuilderAutomationService:
                     key: value
                     for key, value in receipt.items()
                     if key != "resumed_by_task_id"
+                    and not (source_requires_model and key == "model_policy")
                 },
                 "mode": (
                     "resume_preserved_candidate"
@@ -8146,8 +8197,17 @@ class BuilderAutomationService:
                 "reason": reason,
                 "source_changed_paths": changed_paths,
                 "allow_large_manifest_rewrite": bool(
-                    receipt.get("allow_large_manifest_rewrite") is True
-                    or reason == "manifest_scope_requalified_after_guard"
+                    (
+                        receipt.get("allow_large_manifest_rewrite") is True
+                        or reason == "manifest_scope_requalified_after_guard"
+                    )
+                    and not (
+                        source_requires_model
+                        and reason in {
+                            "deterministic_validation_failure",
+                            "manifest_scope_requalified_after_guard",
+                        }
+                    )
                 ),
                 "recovered_through_task_ids": descendant_ids,
                 "continuation_contract": continuation_contract,
