@@ -63,6 +63,7 @@ def _valid_resource_revision(value: Any) -> bool:
 
 
 def _valid_reason_code(value: Any) -> bool:
+    """Check shared syntax/bounds only; owners choose semantically safe codes."""
     return (
         isinstance(value, str)
         and len(value) <= MAX_REGISTRY_REASON_CODE_LENGTH
