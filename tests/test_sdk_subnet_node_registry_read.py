@@ -6,6 +6,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
 )
+from adaos.services.policy.skill_capabilities import SkillCapabilityAdmissionError
 from adaos.sdk import subnet_nodes
 from adaos.sdk.core.exporter import export
 from adaos.sdk.data import root_mcp
@@ -174,6 +175,35 @@ def test_sdk_node_registry_rejects_invalid_bounds_before_bridge(
             reader(after, **kwargs)
         else:
             reader(**kwargs)
+
+    assert calls == []
+
+
+def test_sdk_node_registry_rejects_undeclared_skill_capability_before_bridge(
+    monkeypatch, tmp_path
+):
+    skill_root = tmp_path / "node_reader"
+    skill_root.mkdir()
+    (skill_root / "skill.yaml").write_text(
+        "name: node_reader\ncapabilities:\n  - applications.read\n",
+        encoding="utf-8",
+    )
+    context = SimpleNamespace(
+        skill_ctx=SimpleNamespace(
+            get=lambda: SimpleNamespace(name="node_reader", path=skill_root)
+        ),
+        paths=SimpleNamespace(state_dir=lambda: tmp_path / "state"),
+    )
+    calls = []
+    monkeypatch.setattr(subnet_nodes, "require_ctx", lambda *_args: context)
+    monkeypatch.setattr(
+        root_mcp,
+        "call_local_root_mcp_tool",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    with pytest.raises(SkillCapabilityAdmissionError, match="subnet.nodes.read"):
+        subnet_nodes.read_subnet_node_catalog_page(limit=1)
 
     assert calls == []
 
