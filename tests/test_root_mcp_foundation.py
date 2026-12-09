@@ -183,6 +183,42 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
         item.id.startswith("applications.")
         for item in list_tool_contracts(plane_id="applications")
     )
+    listed_planes = client.post(
+        "/v1/root/mcp/call",
+        headers=scoped_headers,
+        json={"tool_id": "development.list_planes", "arguments": {}},
+    )
+    assert listed_planes.status_code == 200
+    assert any(
+        item["plane_id"] == "subnet_nodes"
+        for item in listed_planes.json()["response"]["result"]["planes"]
+    )
+    selected_plane = client.post(
+        "/v1/root/mcp/call",
+        headers=scoped_headers,
+        json={
+            "tool_id": "development.get_plane",
+            "arguments": {"plane_id": "subnet_nodes"},
+        },
+    )
+    assert selected_plane.status_code == 200
+    assert (
+        selected_plane.json()["response"]["result"]["plane"]["plane_id"]
+        == "subnet_nodes"
+    )
+    plane_contracts = client.post(
+        "/v1/root/mcp/call",
+        headers=scoped_headers,
+        json={
+            "tool_id": "development.list_contracts",
+            "arguments": {"plane_id": "subnet_nodes", "limit": 64},
+        },
+    )
+    assert plane_contracts.status_code == 200
+    assert {
+        item["id"]
+        for item in plane_contracts.json()["response"]["result"]["contracts"]
+    } == {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
     nlu_plane = next(
         item
         for item in plane_registry_payload["planes"]
