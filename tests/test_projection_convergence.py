@@ -237,6 +237,33 @@ def test_rejected_preflight_without_verified_previous_is_terminal_but_not_ready(
         'request_id': 'nav:missing', 'scenario_id': None}
 
 
+def test_failed_commit_is_terminal_and_never_certifies_a_previous_or_late_projection():
+    convergence.publish("failed", contract() | {"navigation_id": "nav:old"})
+    assert convergence.claim_navigation("failed", "nav:attempt")
+    assert convergence.fail_navigation_commit("failed", "nav:attempt")
+    assert convergence.navigation_is_current("failed", "nav:attempt")
+    assert not convergence.navigation_can_commit("failed", "nav:attempt")
+    assert not convergence.claim_navigation("failed", "nav:attempt")
+    assert not convergence.complete_retained_navigation("failed", "nav:attempt", "applications")
+    assert not convergence.reject_navigation_before_materialization(
+        "failed", "nav:attempt", previous_scenario="applications")
+    with pytest.raises(convergence.NavigationSuperseded):
+        with convergence.navigation_commit("failed", "nav:attempt"):
+            pytest.fail("terminal navigation cannot commit")
+
+    # Even if a prior publication was visible or a worker had published before
+    # persistence failed, it cannot establish readiness for this intent.
+    convergence.publish("failed", contract("g2") | {"navigation_id": "nav:attempt"})
+    assert convergence.current_navigation_projection("failed") == {
+        "ready": False, "reason": "navigation_commit_failed",
+        "request_id": "nav:attempt", "scenario_id": None,
+    }
+    assert convergence.claim_navigation("failed", "nav:new")
+    assert not convergence.fail_navigation_commit("failed", "nav:attempt")
+    assert convergence.navigation_can_commit("failed", "nav:new")
+    assert convergence.current_navigation_projection("failed")["reason"] == "navigation_in_progress"
+
+
 def test_persisted_ready_navigation_can_complete_after_core_restart():
     assert convergence.claim_navigation('cold', 'nav:reopen')
     assert convergence.complete_retained_navigation('cold', 'nav:reopen', 'site-studio')

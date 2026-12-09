@@ -5279,6 +5279,13 @@ def _set_webspace_rebuild_status_if_current(webspace_id: str, request_id: str | 
     request_token = str(request_id or "").strip()
     if request_token:
         current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
+        from adaos.services.yjs.projection_convergence import navigation_can_commit, navigation_is_current
+
+        if request_token.startswith("nav:") and not navigation_is_current(target, request_token):
+            return current
+        if (request_token.startswith("nav:") and fields.get("status") in {"scheduled", "running", "ready"}
+                and not navigation_can_commit(target, request_token)):
+            return current
         current_request = str(current.get("request_id") or "").strip()
         if current_request and current_request != request_token:
             return current
@@ -5302,9 +5309,9 @@ def _raise_if_rebuild_request_superseded(webspace_id: str, request_id: str | Non
     request_token = str(request_id or "").strip()
     if not request_token:
         return
-    from adaos.services.yjs.projection_convergence import navigation_is_current
+    from adaos.services.yjs.projection_convergence import navigation_can_commit
 
-    if request_token.startswith("nav:") and not navigation_is_current(webspace_id, request_token):
+    if request_token.startswith("nav:") and not navigation_can_commit(webspace_id, request_token):
         raise _StaleRebuildRequestError(webspace_id, request_token, "newer_navigation")
     current_request = str(describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip()
     if current_request and current_request != request_token:
@@ -7444,6 +7451,8 @@ def _materialization_scenario_from_environment(environment: Any) -> str | None:
 def _materialization_scenario_from_rebuild_state(rebuild_state: Mapping[str, Any] | None) -> str | None:
     state = _coerce_dict(rebuild_state)
     materialization = _coerce_dict(state.get("materialization"))
+    if materialization.get("ready") is not True or materialization.get("stale") is True:
+        return None
     candidates = (
         materialization.get("current_scenario"),
         materialization.get("scenario_id"),
@@ -8811,18 +8820,28 @@ async def _complete_scenario_switch_rebuild(
     switch_mode: str | None = None,
     switch_timings_ms: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return await rebuild_webspace_from_sources(
-        webspace_id,
-        action="scenario_switch_rebuild",
-        scenario_id=scenario_id,
-        scenario_resolution=scenario_resolution,
-        source_of_truth="scenario_switch",
-        reseed_from_scenario=False,
-        request_id=request_id,
-        switch_mode=switch_mode,
-        switch_timings_ms=switch_timings_ms,
-        skill_source_mode=skill_source_mode,
-    )
+    from adaos.services.yjs.projection_convergence import fail_navigation_commit
+
+    try:
+        result = await rebuild_webspace_from_sources(
+            webspace_id,
+            action="scenario_switch_rebuild",
+            scenario_id=scenario_id,
+            scenario_resolution=scenario_resolution,
+            source_of_truth="scenario_switch",
+            reseed_from_scenario=False,
+            request_id=request_id,
+            switch_mode=switch_mode,
+            switch_timings_ms=switch_timings_ms,
+            skill_source_mode=skill_source_mode,
+        )
+    except (asyncio.CancelledError, Exception):
+        if request_id:
+            fail_navigation_commit(webspace_id, request_id)
+        raise
+    if request_id and (result.get("ok") is False or result.get("accepted") is not True):
+        fail_navigation_commit(webspace_id, request_id)
+    return result
 
 
 def _schedule_scenario_switch_rebuild(

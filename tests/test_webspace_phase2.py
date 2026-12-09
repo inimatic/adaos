@@ -2203,6 +2203,7 @@ def _patch_switch_dependencies(monkeypatch, *, state: dict[str, _FakeMap] | None
             "interactive": 1.5,
         }
         runtime._last_materialized_payload = {
+            "scenario_id": scenario,
             "ui": {"current_scenario": scenario, "application": {}},
             "data": {"catalog": {"apps": []}, "installed": {}, "desktop": {}, "webio": {}, "routing": {}},
             "registry": {"merged": {}},
@@ -2272,6 +2273,88 @@ def _patch_switch_dependencies(monkeypatch, *, state: dict[str, _FakeMap] | None
     monkeypatch.setattr(webspace_runtime_module, "get_ctx", lambda: fake_ctx)
     fake_state["_meta"] = _FakeMap({"rebuilds": rebuilds, "workflows": workflows, "listing_syncs": sync_listing_calls})
     return fake_state
+
+
+@pytest.mark.parametrize("failure", ["missing", "wrong_target", "owner_rejected"])
+def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch, failure):
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = f"phase2-switch-commit-{failure}"
+    target = "prompt_engineer_scenario"
+    request_id = f"nav:commit-{failure}"
+    ensure_workspace(webspace_id)
+    fake_state = _patch_switch_dependencies(monkeypatch)
+    events, calls = [], []
+    monkeypatch.setattr(webspace_runtime_module, "emit", lambda _bus, topic, *_: events.append(topic))
+    real_fake_materialize = webspace_runtime_module.WebspaceScenarioRuntime.resolve_materialized_payload_async
+
+    async def _materialize(runtime, *args, **kwargs):
+        result = await real_fake_materialize(runtime, *args, **kwargs)
+        if failure == "missing":
+            runtime._last_materialized_payload = None
+        elif failure == "wrong_target":
+            runtime._last_materialized_payload["scenario_id"] = "web_desktop"
+        return result
+
+    async def _reject(webspace, **kwargs):
+        calls.append((webspace, kwargs["materialized_payload"]))
+        return {"ok": False, "materialized_payload_applied": False,
+                "error": "fixture owner failure", "room_present": True}
+
+    monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "resolve_materialized_payload_async", _materialize)
+    monkeypatch.setitem(sys.modules, "adaos.services.yjs.gateway",
+                        types.SimpleNamespace(apply_materialized_payload_to_live_room=_reject))
+    result = asyncio.run(webspace_runtime_module.switch_webspace_scenario(
+        webspace_id, target, request_id=request_id,
+    ))
+    assert result["ok"] is False
+    assert result["accepted"] is False
+    assert result["request_id"] == request_id
+    assert result["scenario_id"] == target
+    assert result["phase_timings_ms"] is None
+    expected_error = ("scenario_materialization_commit_failed" if failure == "owner_rejected"
+                      else "scenario_materialization_target_unavailable")
+    assert result["error"] == expected_error
+    assert "desktop.webspace.reloaded" not in events
+    status = webspace_runtime_module.describe_webspace_rebuild_state(webspace_id)
+    assert status["status"] == "failed"
+    assert status["pending"] is False
+    assert status["request_id"] == request_id
+    assert status["error"] == expected_error
+    assert status["materialization"]["ready"] is False
+    assert status["phase_timings_ms"] is None
+    assert convergence.current_navigation_projection(webspace_id)["reason"] == "navigation_commit_failed"
+    assert not convergence.navigation_can_commit(webspace_id, request_id)
+    # Late owner feedback is not allowed to turn the terminal operation ready.
+    webspace_runtime_module._set_webspace_rebuild_status_if_current(
+        webspace_id, request_id, status="ready", pending=False, error=None,
+    )
+    assert webspace_runtime_module.describe_webspace_rebuild_state(webspace_id)["status"] == "failed"
+    assert fake_state["ui"].get("current_scenario") != target
+    if failure == "owner_rejected":
+        assert len(calls) == 1
+        assert calls[0][1]["navigation_id"] == request_id
+    else:
+        assert calls == []
+
+    if failure == "owner_rejected":
+        # The previous implementation persisted the desired selector before
+        # apply; the failed status also names the target. A new Open must
+        # actually retry, not deduplicate on those two equal strings.
+        async def _recover(webspace, **kwargs):
+            calls.append((webspace, kwargs["materialized_payload"]))
+            fake_state["ui"]["current_scenario"] = target
+            return {"ok": True, "materialized_payload_applied": True}
+
+        monkeypatch.setitem(sys.modules, "adaos.services.yjs.gateway",
+                            types.SimpleNamespace(apply_materialized_payload_to_live_room=_recover))
+        retry = asyncio.run(webspace_runtime_module.switch_webspace_scenario(
+            webspace_id, target, request_id=f"{request_id}-retry",
+        ))
+        assert retry["ok"] is True
+        assert not retry.get("switch_skipped")
+        assert len(calls) == 2
+        assert fake_state["ui"]["current_scenario"] == target
 
 
 def test_switch_webspace_scenario_can_persist_home_scenario(monkeypatch) -> None:
@@ -3725,6 +3808,8 @@ def test_background_scenario_switch_rebuild_superseded_request_keeps_newer_statu
 
 
 def test_background_scenario_switch_retains_redacted_failure_for_the_original_navigation(monkeypatch) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
     webspace_id = "phase2-background-failure-detail"
 
     async def _failed_rebuild(*_args, **_kwargs):
@@ -3738,6 +3823,7 @@ def test_background_scenario_switch_retains_redacted_failure_for_the_original_na
     _clear_scenario_switch_task_state()
 
     async def _run() -> None:
+        assert convergence.claim_navigation(webspace_id, "nav:failed")
         webspace_runtime_module._schedule_scenario_switch_rebuild(
             webspace_id, scenario_id="scenario_a", scenario_resolution="explicit", request_id="nav:failed",
         )
@@ -3750,9 +3836,45 @@ def test_background_scenario_switch_retains_redacted_failure_for_the_original_na
     assert failure["request_id"] == "nav:failed"
     assert failure["error"] == "webspace_rebuild_failed"
     assert failure["error_detail"] == "RuntimeError: unavailable token=[redacted]"
+    assert not convergence.navigation_can_commit(webspace_id, "nav:failed")
 
     webspace_runtime_module._set_webspace_rebuild_status(webspace_id, status="running", error=None)
     assert "error_detail" not in webspace_runtime_module.describe_webspace_rebuild_state(webspace_id)
+
+
+def test_background_navigation_timeout_fences_delayed_commit(monkeypatch):
+    from adaos.services.scenario.webspace_components import task_scheduling
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = "phase2-background-terminal-timeout"
+    request_id = "nav:timeout"
+    monkeypatch.setattr(task_scheduling, "_scenario_switch_background_timeout_s", lambda: 0.01)
+    monkeypatch.setattr(webspace_runtime_module, "_scenario_switch_background_route_yield_s", lambda: 0)
+
+    async def _delayed(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(webspace_runtime_module, "_complete_scenario_switch_rebuild", _delayed)
+    _clear_scenario_switch_task_state()
+
+    async def _run():
+        assert convergence.claim_navigation(webspace_id, request_id)
+        webspace_runtime_module._schedule_scenario_switch_rebuild(
+            webspace_id, scenario_id="scenario_a", scenario_resolution="explicit", request_id=request_id,
+        )
+        state = webspace_runtime_module._RUNTIME.tasks
+        await state.get_task(state.SCENARIO_SWITCH, webspace_id)
+    asyncio.run(_run())
+
+    status = webspace_runtime_module.describe_webspace_rebuild_state(webspace_id)
+    assert status["status"] == "failed"
+    assert status["error"] == "scenario_switch_timeout"
+    assert status["request_id"] == request_id
+    assert status["materialization"]["ready"] is False
+    assert not convergence.navigation_can_commit(webspace_id, request_id)
+    with pytest.raises(convergence.NavigationSuperseded):
+        with convergence.navigation_commit(webspace_id, request_id):
+            pytest.fail("late durable completion after timeout")
 
 
 def test_scenario_switch_rebuild_can_defer_listing_sync(monkeypatch) -> None:
@@ -3796,7 +3918,7 @@ def test_scenario_switch_rebuild_can_defer_listing_sync(monkeypatch) -> None:
         return None
 
     async def _fake_live_refresh(webspace_id: str, **_kwargs):
-        return {"ok": True, "webspace_id": webspace_id}
+        return {"ok": True, "webspace_id": webspace_id, "materialized_payload_applied": True}
 
     monkeypatch.setattr(webspace_runtime_module, "_sync_webspace_listing", _fake_sync_listing)
     monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", _fake_refresh)

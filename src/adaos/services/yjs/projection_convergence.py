@@ -21,7 +21,7 @@ _lock = threading.RLock()
 _projections: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _repairs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _navigations: OrderedDict[str, str] = OrderedDict()
-_navigation_requests: OrderedDict[tuple[str, str], str | _RejectedNavigation | None] = OrderedDict()
+_navigation_requests: OrderedDict[tuple[str, str], str | _NavigationFailure | None] = OrderedDict()
 _browser_navigation_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
 _BROWSER_NAVIGATION_ID = re.compile(r"nav:browser:([0-9a-f]{32}):([1-9][0-9]{0,15})")
 _MAX_NAVIGATION_REQUESTS = 1024
@@ -39,7 +39,8 @@ class NavigationSuperseded(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
-class _RejectedNavigation:
+class _NavigationFailure:
+    reason: str
     retained_scenario: str | None
 
 
@@ -59,7 +60,7 @@ def navigation_commit(webspace: str, request_id: str | None):
         yield
         return
     with _navigation_gate(webspace):
-        if not navigation_is_current(webspace, request_id):
+        if not navigation_can_commit(webspace, request_id):
             raise NavigationSuperseded()
         yield
 
@@ -86,6 +87,11 @@ def claim_navigation(webspace: str, request_id: str) -> bool:
     with _navigation_gate(webspace), _lock:
         key = (webspace, request_id)
         if key in _navigation_requests and _navigations.get(webspace) != request_id:
+            return False
+        prior = _navigation_requests.get(key)
+        if isinstance(prior, _NavigationFailure) and prior.reason == "navigation_commit_failed":
+            # A terminal/uncertain commit must be observed or retried with a
+            # new intent. An old worker must not become current again.
             return False
         browser_intent = _BROWSER_NAVIGATION_ID.fullmatch(request_id)
         if browser_intent:
@@ -116,6 +122,14 @@ def navigation_is_current(webspace: str, request_id: str) -> bool:
         return _navigations.get(webspace, request_id) == request_id
 
 
+def navigation_can_commit(webspace: str, request_id: str) -> bool:
+    with _lock:
+        if _navigations.get(webspace, request_id) != request_id:
+            return False
+        settlement = _navigation_requests.get((webspace, request_id))
+        return not (isinstance(settlement, _NavigationFailure) and settlement.reason == "navigation_commit_failed")
+
+
 def complete_retained_navigation(webspace: str, request_id: str, scenario_id: str) -> bool:
     """Complete a Core-validated no-op reopen without inventing a new payload.
 
@@ -124,7 +138,7 @@ def complete_retained_navigation(webspace: str, request_id: str, scenario_id: st
     """
     with _navigation_gate(webspace), _lock:
         if (not scenario_id or _navigations.get(webspace) != request_id
-                or isinstance(_navigation_requests.get((webspace, request_id)), _RejectedNavigation)):
+                or isinstance(_navigation_requests.get((webspace, request_id)), _NavigationFailure)):
             return False
         _navigation_requests[(webspace, request_id)] = scenario_id
         return True
@@ -143,13 +157,25 @@ def reject_navigation_before_materialization(
     with _navigation_gate(webspace), _lock:
         if _navigations.get(webspace) != request_id:
             return False
+        existing = _navigation_requests.get((webspace, request_id))
+        if isinstance(existing, _NavigationFailure) and existing.reason == "navigation_commit_failed":
+            return False
         published = _projections.get(webspace) or {}
         retained = (
             previous_scenario if previous_scenario
             and published.get("complete") is True
             and published.get("scenario_id") == previous_scenario else None
         )
-        _navigation_requests[(webspace, request_id)] = _RejectedNavigation(retained)
+        _navigation_requests[(webspace, request_id)] = _NavigationFailure("navigation_rejected", retained)
+        return True
+
+
+def fail_navigation_commit(webspace: str, request_id: str) -> bool:
+    """A failed/uncertain commit is terminal; late work cannot publish it."""
+    with _navigation_gate(webspace), _lock:
+        if _navigations.get(webspace) != request_id:
+            return False
+        _navigation_requests[(webspace, request_id)] = _NavigationFailure("navigation_commit_failed", None)
         return True
 
 
@@ -176,13 +202,13 @@ def current_navigation_projection(webspace: str) -> dict[str, Any]:
         published_navigation = str(published.get("navigation_id") or "").strip() or None
         scenario_id = str(published.get("scenario_id") or "").strip() or None
         settlement = _navigation_requests.get((webspace, claimed)) if claimed else None
-        if isinstance(settlement, _RejectedNavigation):
+        if isinstance(settlement, _NavigationFailure):
             retained = (settlement.retained_scenario is not None
                         and settlement.retained_scenario == scenario_id
                         and published.get("complete") is True)
             return {
                 "ready": retained,
-                "reason": "navigation_rejected_retained" if retained else "navigation_rejected",
+                "reason": f"{settlement.reason}_retained" if retained else settlement.reason,
                 "request_id": claimed,
                 "scenario_id": scenario_id if retained else None,
             }

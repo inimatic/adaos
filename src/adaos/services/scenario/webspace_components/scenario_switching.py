@@ -122,6 +122,11 @@ class WebspaceScenarioSwitchingService:
         if (pending and rebuild_matches and request_id
                 and str(rebuild_state.get("request_id") or "") == request_id):
             return ScenarioSwitchDecision(action="join", reason="already_pending_rebuild")
+        if rebuild_matches and status in {"failed", "cancelled", "invalidated"}:
+            # A pending snapshot names the requested target too. It is not a
+            # successful commit, even if the durable desired selector or an
+            # unqualified YDoc marker happens to name that same target.
+            return ScenarioSwitchDecision(action="switch")
         # Rebuild status is process-local diagnostic state.  After a Core
         # restart it can be empty even though the persisted YDoc carries a
         # ready materialization marker for the requested scenario.  Requiring
@@ -318,14 +323,14 @@ class WebspaceScenarioSwitchingService:
         request_client = request.request_client
         from adaos.services.yjs.projection_convergence import (
             NavigationSuperseded, claim_navigation, complete_retained_navigation,
-            navigation_commit, navigation_is_current, reject_navigation_before_materialization,
+            navigation_can_commit, navigation_commit, reject_navigation_before_materialization,
         )
 
         if request_id and not claim_navigation(webspace_id, request_id):
             raise NavigationSuperseded()
 
         def assert_current_navigation() -> None:
-            if request_id and not navigation_is_current(webspace_id, request_id):
+            if request_id and not navigation_can_commit(webspace_id, request_id):
                 raise NavigationSuperseded()
 
         overlay_persistence: dict[str, Any] = {"state": "ready", "pending": False}
@@ -416,6 +421,9 @@ class WebspaceScenarioSwitchingService:
                 "accepted": True,
                 "webspace_id": webspace_id,
                 "scenario_id": scenario_id,
+                "request_id": request_id,
+                "request_source": request_source,
+                "request_client": request_client,
                 "kind": row.effective_kind,
                 "source_mode": row.effective_source_mode,
                 "current_scenario_before": state_before.current_scenario,
@@ -793,15 +801,10 @@ class WebspaceScenarioSwitchingService:
             **({"request_id": request_id} if request_id else {}),
         )
         operations.record_timing(timings_ms, "wait_rebuild", stage_started)
-        if not bool(rebuild_result.get("accepted")):
+        if not bool(rebuild_result.get("accepted")) or rebuild_result.get("ok") is False:
             final_switch_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             rebuild_result["switch_timings_ms"] = final_switch_timings
-            rebuild_result["phase_timings_ms"] = operations.derive_phase_timings(
-                switch_timings_ms=final_switch_timings,
-                rebuild_timings_ms=rebuild_result.get("timings_ms"),
-                semantic_rebuild_timings_ms=rebuild_result.get("semantic_rebuild_timings_ms"),
-                switch_mode=switch_mode,
-            )
+            rebuild_result["phase_timings_ms"] = None
             return rebuild_result
 
         finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
@@ -825,6 +828,9 @@ class WebspaceScenarioSwitchingService:
             "accepted": True,
             "webspace_id": webspace_id,
             "scenario_id": scenario_id,
+            "request_id": request_id,
+            "request_source": request_source,
+            "request_client": request_client,
             "kind": row.effective_kind,
             "source_mode": row.effective_source_mode,
             "current_scenario_before": state_before.current_scenario,

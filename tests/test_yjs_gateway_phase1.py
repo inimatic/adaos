@@ -3464,6 +3464,37 @@ def test_live_room_refresh_waits_for_client_delivery_by_default() -> None:
     assert gateway_module._LIVE_ROOM_REFRESH_CLIENT_SYNC_WAIT_MS > 0.0
 
 
+@pytest.mark.parametrize("explicit", [True, False])
+def test_explicit_switch_failure_cannot_fall_back_to_semantic_repair(monkeypatch, explicit):
+    key = "gateway-explicit-switch-failure"
+    repairs = []
+    monkeypatch.setitem(gateway_module.y_server.rooms, key, SimpleNamespace(ystore=None, clients=[]))
+
+    async def _failed_apply(*_args, **_kwargs):
+        return b"", "direct_owner_context", {"ok": False, "ready": False}
+
+    async def _repair(*args, **_kwargs):
+        repairs.append(args[0])
+        return b"unrelated-repair", "direct_owner_context"
+
+    monkeypatch.setattr(gateway_module, "_apply_room_materialized_payload_on_owner_loop", _failed_apply)
+    monkeypatch.setattr(gateway_module, "_repair_room_effective_branches_on_owner_loop", _repair)
+    result = asyncio.run(gateway_module.apply_materialized_payload_to_live_room(
+        key, materialized_payload={"scenario_id": "target"},
+        reason="semantic_rebuild:scenario_switch_rebuild" if explicit else "compatibility_refresh",
+    ))
+    assert result["materialized_payload_applied"] is False
+    assert result["fallback_repair"] is (not explicit)
+    assert result["semantic_repair"] is (not explicit)
+    assert result["ok"] is (not explicit)
+    if explicit:
+        assert repairs == []
+        assert result["error"] == "scenario_materialization_commit_failed"
+        assert result["repair_bytes"] == 0
+    else:
+        assert repairs == [key]
+
+
 def test_apply_materialized_payload_client_sync_wait_can_be_disabled(monkeypatch) -> None:
     key = "gateway-client-sync-wait-disabled"
     update = b"wait-disabled-update"

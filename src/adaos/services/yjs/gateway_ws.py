@@ -9074,7 +9074,8 @@ async def _update_live_webspace_effective_branches(
             phase_timings_ms["durable_snapshot_schedule"] = 0.0
             phase_timings_ms["client_sync_wait"] = 0.0
             _ylog.warning(
-                "materialized payload did not refresh live Yjs room; falling back to semantic repair webspace=%s reason=%s result=%s",
+                "materialized payload did not refresh live Yjs room; %s webspace=%s reason=%s result=%s",
+                "explicit scenario switch failed" if scenario_switch_boundary else "falling back to semantic repair",
                 key,
                 reason,
                 json.dumps(
@@ -9088,7 +9089,12 @@ async def _update_live_webspace_effective_branches(
         phase_timings_ms["materialized_owner_apply"] = 0.0
         phase_timings_ms["client_sync_wait"] = 0.0
 
-    semantic_repair = not bool((direct_result or {}).get("ready"))
+    direct_ready = bool((direct_result or {}).get("ready"))
+    # An explicit switch is an exact-selector command, not an invitation to
+    # resolve another selector. General reconciliation may repair an ordinary
+    # refresh, but must not masquerade as completion of this navigation.
+    switch_failed = scenario_switch_boundary and not direct_ready
+    semantic_repair = not scenario_switch_boundary and not direct_ready
     fallback_repair = bool(direct_result) and bool(semantic_repair)
     if semantic_repair:
         stage_started = time.perf_counter()
@@ -9126,7 +9132,8 @@ async def _update_live_webspace_effective_branches(
         json.dumps(phase_timings_ms, ensure_ascii=True, sort_keys=True),
     )
     return {
-        "ok": True,
+        "ok": not switch_failed,
+        **({"error": "scenario_materialization_commit_failed"} if switch_failed else {}),
         "webspace_id": key,
         "reason": reason,
         "room_present": True,
@@ -9136,7 +9143,7 @@ async def _update_live_webspace_effective_branches(
         "repair_bytes": update_size,
         "repair_persisted": bool(persist_repair and update_size > 0),
         "force_full_state_update": bool(force_full_state_update),
-        "materialized_payload_applied": bool(direct_result and direct_result.get("ready")),
+        "materialized_payload_applied": direct_ready,
         "materialized_payload_update_bytes": direct_update_size,
         "materialized_payload": direct_result,
         "broadcast_diagnostics": broadcast_diagnostics,
