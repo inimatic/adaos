@@ -11,6 +11,8 @@ from adaos.services.root_mcp import sessions, tokens
 from adaos.services.root_mcp.policy import DEFAULT_BEARER_CAPABILITIES, list_capability_classes
 from adaos.services.root_mcp import registry_read
 from adaos.services.registry.subnet_repo import SubnetRepo
+from adaos.sdk import subnet_nodes as sdk
+from adaos.sdk.data import root_mcp as sdk_root_mcp
 
 
 class _FakePaths:
@@ -182,6 +184,85 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
         arguments={"node_id": "member-b", "read": {"mode": "exact", "cut": show_cut}},
     )
     assert not stale_show.ok and stale_show.error.code == "registry_resync_required"
+
+
+def test_sdk_node_registry_reads_cross_authenticated_local_root_ingress(
+    registry, monkeypatch
+):
+    actor = "skill:node_reader"
+    auth = {
+        "method": "root_token",
+        "actor": actor,
+        "local_control_authenticated": True,
+        "capabilities": ["subnet.nodes.read"],
+        "capability_profile": "SubnetObserver",
+        "grant_source": "local_capability_profile",
+        "allowed_target_ids": ["hub:alpha"],
+        "subnet_id": "alpha",
+    }
+    context = SimpleNamespace(
+        skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="node_reader"))
+    )
+    capability_checks = []
+    calls = []
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
+    monkeypatch.setattr(
+        sdk,
+        "require_skill_capability",
+        lambda _ctx, capability: capability_checks.append(capability),
+    )
+
+    def local_bridge(tool_id, *, arguments, capability_profile, actor, **_kwargs):
+        assert capability_profile == "SubnetObserver"
+        calls.append((tool_id, dict(arguments), actor))
+        response = mcp_service.invoke_tool(
+            tool_id,
+            actor=actor,
+            auth_method="root_token",
+            auth_context=dict(auth),
+            scope={"subnet_id": "alpha", "target_id": "hub:alpha"},
+            arguments=dict(arguments),
+        )
+        return {"ok": response.ok, "response": response.to_dict()}
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", local_bridge)
+
+    page = sdk.read_subnet_node_catalog_page(limit=1)
+
+    assert page["ok"] is True
+    assert page["result"]["nodes"][0]["node_id"] == "member-a"
+    cut = page["result"]["page"]["cut"]
+    assert page["result"]["page"]["read_mode"] == "current"
+    assert calls[0][0] == "subnet.nodes.list"
+    assert calls[0][2] == actor
+
+    registry.upsert_node(_node("member-c"))
+    changes = sdk.read_subnet_node_changes(cut, limit=10)
+    assert changes["ok"] is True
+    assert [item["resource_ref"] for item in changes["result"]["changes"]] == [
+        "subnet.node:member-c"
+    ]
+    assert calls[1][0] == "subnet.nodes.changes"
+
+    auth["capabilities"] = ["applications.read"]
+    denied = sdk.read_subnet_node_catalog_page(limit=1)
+    assert denied["ok"] is False
+    assert denied["error"]["code"] == "forbidden"
+    assert capability_checks == ["subnet.nodes.read"] * 3
+
+    auth["capabilities"] = ["subnet.nodes.read"]
+    auth["local_control_authenticated"] = False
+    unverified = mcp_service.invoke_tool(
+        "subnet.nodes.list",
+        actor=actor,
+        auth_method="root_token",
+        auth_context=dict(auth),
+        scope={"subnet_id": "alpha", "target_id": "hub:alpha"},
+        arguments={"limit": 1},
+    )
+    assert unverified.ok is False
+    assert unverified.error.code == "registry_read_unsupported"
+    assert not unverified.result
 
 
 def test_application_read_grant_and_wrong_subnet_do_not_admit_node_registry(registry, monkeypatch):

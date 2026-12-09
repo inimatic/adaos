@@ -16,9 +16,13 @@ import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
-from adaos.ports.resource_registry import (
-    MAX_REGISTRY_CUT_REF_LENGTH,
-    MAX_REGISTRY_CUT_TOKEN_LENGTH,
+from adaos.sdk._registry_read import (
+    DEFAULT_REGISTRY_READ as _DEFAULT_REGISTRY_READ,
+    RegistryCutInput,
+    RegistryReadError as ApplicationRegistryReadError,
+    RegistryReadInput,
+    call_skill_registry_tool,
+    registry_read_payload as _registry_read_payload,
 )
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.core.contracts import public_contract
@@ -66,35 +70,6 @@ from adaos.services.project_deployment import (
 )
 from adaos.services.providers.configuration import ProviderConfigurationService
 from adaos.services.workspaces import index as workspace_index
-
-
-class RegistryCutInput(TypedDict):
-    authority_ref: Annotated[
-        str,
-        {"minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
-    ]
-    collection_ref: Annotated[
-        str,
-        {"minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
-    ]
-    token: Annotated[
-        str,
-        {"minLength": 1, "maxLength": MAX_REGISTRY_CUT_TOKEN_LENGTH},
-    ]
-
-
-class RegistryReadInput(TypedDict, total=False):
-    mode: Literal["current", "at_least", "exact", "last_known"]
-    cut: RegistryCutInput
-
-
-_DEFAULT_REGISTRY_READ: RegistryReadInput = {"mode": "current"}
-
-
-class ApplicationRegistryReadError(TypedDict, total=False):
-    code: Required[str]
-    message: Required[str]
-    details: dict[str, Any]
 
 
 class ApplicationCatalogEntryMetadata(TypedDict):
@@ -2215,47 +2190,18 @@ def list_applications(
     return models
 
 
-def _application_registry_skill_actor() -> str:
-    ctx = require_ctx("sdk.applications")
-    skill = ctx.skill_ctx.get()
-    skill_id = str(getattr(skill, "name", "") or "").strip()
-    if not skill_id:
-        raise PermissionError("Application registry reads require an active skill caller")
-    require_skill_capability(ctx, "applications.read")
-    return f"skill:{skill_id}"
-
-
-def _registry_read_payload(read: RegistryReadInput | None) -> dict[str, Any]:
-    from adaos.ports.resource_registry import RegistryReadConstraint
-
-    constraint = RegistryReadConstraint.from_mapping(read if read is not None else {})
-    payload: dict[str, Any] = {"mode": constraint.mode}
-    if constraint.cut is not None:
-        payload["cut"] = {
-            "authority_ref": constraint.cut.authority_ref,
-            "collection_ref": constraint.cut.collection_ref,
-            "token": constraint.cut.token,
-        }
-    return payload
-
-
 def _call_application_registry_tool(
     tool_id: str, *, arguments: Mapping[str, Any]
 ) -> dict[str, Any]:
-    from adaos.sdk.data.root_mcp import call_local_root_mcp_tool
-
-    payload = call_local_root_mcp_tool(
+    return call_skill_registry_tool(
         tool_id,
         arguments=arguments,
+        capability="applications.read",
         capability_profile="ApplicationsCatalogReader",
-        actor=_application_registry_skill_actor(),
+        context_name="sdk.applications",
+        context_loader=require_ctx,
+        capability_checker=require_skill_capability,
     )
-    envelope = payload.get("response") if isinstance(payload, Mapping) else None
-    if not isinstance(envelope, Mapping):
-        envelope = payload
-    if not isinstance(envelope, Mapping):
-        raise RuntimeError("Application registry Root MCP response is not an object")
-    return dict(envelope)
 
 
 @public_contract(

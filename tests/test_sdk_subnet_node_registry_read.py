@@ -1,0 +1,215 @@
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CUT_REF_LENGTH,
+    MAX_REGISTRY_CUT_TOKEN_LENGTH,
+)
+from adaos.sdk import subnet_nodes
+from adaos.sdk.core.exporter import export
+from adaos.sdk.data import root_mcp
+
+
+@pytest.fixture
+def registry_sdk(monkeypatch):
+    calls = []
+    capabilities = []
+    ctx = SimpleNamespace(
+        skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="node_reader"))
+    )
+    monkeypatch.setattr(subnet_nodes, "require_ctx", lambda *_args: ctx)
+    monkeypatch.setattr(
+        subnet_nodes,
+        "require_skill_capability",
+        lambda _ctx, capability: capabilities.append(capability),
+    )
+
+    def call(tool_id, *, arguments, capability_profile, actor, **_kwargs):
+        calls.append((tool_id, dict(arguments), capability_profile, actor))
+        if tool_id == "subnet.nodes.list":
+            return {
+                "response": {
+                    "ok": True,
+                    "result": {
+                        "nodes": [{"node_id": "member-a", "subnet_id": "alpha"}],
+                        "page": {
+                            "read_mode": arguments["read"]["mode"],
+                            "cut": arguments["read"].get("cut")
+                            or {
+                                "authority_ref": "subnet:alpha",
+                                "collection_ref": "subnet.nodes",
+                                "token": "page-cut",
+                            },
+                        },
+                    },
+                }
+            }
+        if tool_id == "subnet.nodes.show":
+            return {
+                "response": {
+                    "ok": False,
+                    "error": {
+                        "code": "registry_resync_required",
+                        "message": "The node registry changed.",
+                    },
+                }
+            }
+        return {
+            "response": {
+                "ok": True,
+                "result": {
+                    "after": arguments["after"],
+                    "next_cut": arguments["after"],
+                    "changes": [],
+                    "has_more": False,
+                },
+            }
+        }
+
+    monkeypatch.setattr(root_mcp, "call_local_root_mcp_tool", call)
+    return calls, capabilities
+
+
+def test_sdk_node_page_uses_subnet_profile_and_returns_owner_cut(registry_sdk):
+    calls, capabilities = registry_sdk
+    cut = {
+        "authority_ref": "subnet:alpha",
+        "collection_ref": "subnet.nodes",
+        "token": "signed-subnet-cut",
+    }
+
+    response = subnet_nodes.read_subnet_node_catalog_page(
+        limit=10,
+        cursor="opaque-next-page",
+        read={"mode": "at_least", "cut": cut},
+    )
+
+    assert response["ok"] is True
+    assert response["result"]["page"]["cut"] == cut
+    assert calls == [
+        (
+            "subnet.nodes.list",
+            {"read": {"mode": "at_least", "cut": cut}, "limit": 10, "cursor": "opaque-next-page"},
+            "SubnetObserver",
+            "skill:node_reader",
+        )
+    ]
+    assert capabilities == ["subnet.nodes.read"]
+
+
+def test_sdk_node_entry_preserves_root_resync_error(registry_sdk):
+    calls, capabilities = registry_sdk
+
+    response = subnet_nodes.read_subnet_node_catalog_entry(
+        "member-a",
+        read={
+            "mode": "exact",
+            "cut": {
+                "authority_ref": "subnet:alpha",
+                "collection_ref": "subnet.nodes",
+                "token": "old-cut",
+            },
+        },
+    )
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "registry_resync_required"
+    assert calls[0][0] == "subnet.nodes.show"
+    assert calls[0][2:] == ("SubnetObserver", "skill:node_reader")
+    assert capabilities == ["subnet.nodes.read"]
+
+
+def test_sdk_node_changes_validates_and_forwards_opaque_after_cut(registry_sdk):
+    calls, capabilities = registry_sdk
+    cut = {
+        "authority_ref": "subnet:alpha",
+        "collection_ref": "subnet.nodes",
+        "token": "current-cut",
+    }
+
+    response = subnet_nodes.read_subnet_node_changes(cut, limit=50)
+
+    assert response["ok"] is True
+    assert response["result"]["after"] == cut
+    assert calls[0][:3] == (
+        "subnet.nodes.changes",
+        {"after": cut, "limit": 50},
+        "SubnetObserver",
+    )
+    assert capabilities == ["subnet.nodes.read"]
+
+
+@pytest.mark.parametrize(
+    ("reader", "kwargs", "message"),
+    [
+        (subnet_nodes.read_subnet_node_catalog_page, {"limit": 0}, "limit"),
+        (subnet_nodes.read_subnet_node_catalog_page, {"cursor": "x" * 4097}, "cursor"),
+        (subnet_nodes.read_subnet_node_catalog_entry, {"node_id": " "}, "node_id"),
+        (
+            subnet_nodes.read_subnet_node_changes,
+            {
+                "after": {
+                    "authority_ref": "subnet:alpha",
+                    "collection_ref": "subnet.nodes",
+                    "token": "cut",
+                },
+                "limit": 1001,
+            },
+            "limit",
+        ),
+    ],
+)
+def test_sdk_node_registry_rejects_invalid_bounds_before_bridge(
+    registry_sdk, reader, kwargs, message
+):
+    calls, _capabilities = registry_sdk
+    kwargs = dict(kwargs)
+
+    with pytest.raises(ValueError, match=message):
+        if reader is subnet_nodes.read_subnet_node_catalog_entry:
+            reader(kwargs.pop("node_id"))
+        elif reader is subnet_nodes.read_subnet_node_changes:
+            after = kwargs.pop("after")
+            reader(after, **kwargs)
+        else:
+            reader(**kwargs)
+
+    assert calls == []
+
+
+def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
+    metadata = export(level="std", query="subnet node descriptor page", limit=100)
+    tools = {
+        item["name"]: item
+        for item in metadata["tools"]
+        if "read_subnet_node" in item["name"]
+    }
+    page = tools["adaos.sdk.subnet_nodes.read_subnet_node_catalog_page"]
+    read_schema = page["input_schema"]["properties"]["read"]
+
+    assert read_schema["properties"]["cut"]["required"] == [
+        "authority_ref",
+        "collection_ref",
+        "token",
+    ]
+    assert read_schema["properties"]["cut"]["properties"]["authority_ref"][
+        "maxLength"
+    ] == MAX_REGISTRY_CUT_REF_LENGTH
+    assert read_schema["properties"]["cut"]["properties"]["token"][
+        "maxLength"
+    ] == MAX_REGISTRY_CUT_TOKEN_LENGTH
+    assert page["output_schema"]["properties"]["result"]["properties"][
+        "nodes"
+    ]["maxItems"] == 100
+
+    changes = tools["adaos.sdk.subnet_nodes.read_subnet_node_changes"]
+    assert changes["input_schema"]["properties"]["after"]["required"] == [
+        "authority_ref",
+        "collection_ref",
+        "token",
+    ]
+    assert changes["output_schema"]["properties"]["result"]["properties"][
+        "changes"
+    ]["maxItems"] == 1000
+    assert page["contract"]["capabilities"] == ["subnet.nodes.read"]

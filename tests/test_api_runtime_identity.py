@@ -1166,6 +1166,50 @@ def test_admin_root_mcp_call_uses_least_privilege_application_reader_profile(
     assert calls[0]["auth_context"]["local_control_authenticated"] is True
 
 
+def test_admin_root_mcp_call_uses_least_privilege_subnet_observer_profile(
+    monkeypatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    class _Resp:
+        ok = True
+
+        def to_dict(self) -> dict[str, object]:
+            return {"ok": True, "status": "ok", "result": {"nodes": []}}
+
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: types.SimpleNamespace(config=types.SimpleNamespace(subnet_id="sn-test")),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "invoke_root_mcp_tool",
+        lambda requested_tool_id, **kwargs: calls.append(
+            {"tool_id": requested_tool_id, **kwargs}
+        )
+        or _Resp(),
+    )
+
+    payload = asyncio.run(
+        api_server.admin_root_mcp_call(
+            api_server.AdminRootMcpCallRequest(
+                tool_id="subnet.nodes.list",
+                arguments={"limit": 10, "read": {"mode": "current"}},
+                capability_profile="SubnetObserver",
+                actor="skill:node_reader",
+            )
+        )
+    )
+
+    assert payload["ok"] is True
+    assert calls[0]["actor"] == "skill:node_reader"
+    assert calls[0]["auth_context"]["capabilities"] == ["subnet.nodes.read"]
+    assert calls[0]["auth_context"]["capability_profile"] == "SubnetObserver"
+    assert calls[0]["auth_context"]["grant_source"] == "local_capability_profile"
+    assert calls[0]["auth_context"]["local_control_authenticated"] is True
+
+
 def test_admin_root_mcp_call_rejects_non_skill_delegated_actor() -> None:
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
