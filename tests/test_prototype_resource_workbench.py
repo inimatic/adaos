@@ -299,6 +299,22 @@ def _query(service: ResourceWorkbenchService, **values) -> dict:
     )
 
 
+def test_workbench_reports_effective_prototype_query_capabilities(tmp_path):
+    bundle = _bundle()
+    bundle["resource_definition"]["query"]["cursor"] = True
+    bundle["resource_definition"]["query"]["include"] = ["history"]
+    prototype = PrototypeResourceService(state_dir=tmp_path)
+    resource_type = prototype.materialize(bundle)["state"]["resource_type"]
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+
+    definition = workbench.definition(resource_type)
+    assert definition["query"]["cursor"] is False
+    assert definition["query"]["include"] == []
+    assert definition["query"]["sort"] == ["title", "priority"]
+    with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
+        _query(workbench, cursor="next-page")
+
+
 def _operate(service: ResourceWorkbenchService, operation_id: str, **values) -> dict:
     return service.operate(
         {
