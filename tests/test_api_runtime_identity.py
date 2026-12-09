@@ -489,8 +489,10 @@ def test_application_registry_start_rejects_supervisor_forced_stop_marker(
     assert startup["previous_snapshot_trust"]["supervisor_forced_stop"]["stage"] == "forced_kill"
     assert runtime_start_trust["trusted_snapshot"] is False
     assert runtime_start_trust["reason"] == "supervisor_forced_termination"
-    assert diagnostics["startup_status"] == "untrusted_rebuild"
-    assert diagnostics["startup_status_reason"] == "supervisor_forced_termination"
+    # The receiving branch exposes the persisted runtime-start trust directly;
+    # the later navigation registry's aggregate status is not a dependency.
+    assert diagnostics["runtime_start_snapshot_trust"]["projection_status"] == "untrusted_rebuild"
+    assert diagnostics["runtime_start_snapshot_trust"]["reason"] == "supervisor_forced_termination"
     assert marker.exists() is False
 
 

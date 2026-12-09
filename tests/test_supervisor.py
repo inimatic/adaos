@@ -5656,6 +5656,7 @@ def test_ensure_runtime_stopped_retains_plan_while_kernel_exit_is_pending(
     manager = supervisor.SupervisorManager(
         runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token"
     )
+    manager._managed_runtime_instance_id = "runtime.pending-exit"
     timeline = {"now": 0.0}
 
     class _Proc:
@@ -5703,6 +5704,7 @@ def test_ensure_runtime_stopped_retains_plan_while_kernel_exit_is_pending(
 def test_terminate_proc_locked_waits_after_process_group_kill(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.process-group-stop"
     timeline = {"now": 0.0}
 
     class _Proc:
