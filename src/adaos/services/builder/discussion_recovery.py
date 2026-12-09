@@ -49,7 +49,8 @@ def observe(plans, app, project_ref, change_ref):
         return attempt, None
     replan = {"attempt_id": attempt_id, "change_id": change_id, "iteration_id": iteration["iteration_id"],
               "application_id": app.application_id, "review_digest": record["review_digest"],
-              "generation": state["generation"], "count": len(record["items"]), "project_ref": project_ref}
+              "generation": state["generation"], "count": len(record["items"]), "project_ref": project_ref,
+              "failure_detail": attempt.get("detail", "")}
     return attempt, replan
 
 

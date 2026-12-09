@@ -299,6 +299,8 @@ def present(turn, result, *, transport, review_snapshot=None):
             details.append(f"{'Задание' if locale == 'ru' else 'Task'} · {menu['metadata']['clarification']['run_id']}")
         if action["value"] == "builder.change.replan":
             details.append(f"{'Неудачная попытка' if locale == 'ru' else 'Failed attempt'} · {replan['attempt_id']}")
+            if replan.get("failure_detail"):
+                details.append(f"{'Результат проверки' if locale == 'ru' else 'Verification result'} · {replan['failure_detail']}")
             details.append((f"Все {replan['count']} согласованных требований и их критерии будут перенесены в план реализации. "
                             "Неудачная итерация останется в истории. Работа не запустится до утверждения нового плана."
                             if locale == "ru" else

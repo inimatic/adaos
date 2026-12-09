@@ -297,32 +297,38 @@ def invoke_confirmed_workflow(response_id):
 def _apply_discussion_plan(choice, response):
     from adaos.sdk import development_tickets
     from adaos.sdk.builder import workflow
+    from adaos.sdk.core.authoring import development_context
     from .work_plans import PlanRevisionConflict
 
-    plans = development_tickets._publisher_plans("applications.develop")
-    app = plans.publisher_application(choice["application_id"])
     review = choice["discussion_plan"]
     launch = choice["operation"] == "builder.change.plan_and_start"
     change_id = "CH-" + hashlib.sha256(choice["response_id"].encode()).hexdigest()[:20]
-    try:
-        iteration = plans.reserve_discussion_plan(app.application_id, review, response_id=choice["response_id"],
-            actor=choice["user_ref"], target=choice["project_ref"], change_id=change_id, goal=choice["input_text"], launch=launch)
-    except PlanRevisionConflict as exc:
-        return {"status": "input_required", "reason_code": "review_current_discussion", "message": str(exc)}
-    iteration_id = iteration["iteration_id"]
-    kind, _, identity = choice["project_ref"].partition(":")
-    result = workflow.invoke_interaction_response(kind, identity, response, actor=choice["actor_ref"],
-        metadata={"webspace_id": choice["webspace_id"]})
-    receipt = result["decision_receipt"]
-    if receipt["status"] != "succeeded":
-        plans.record_discussion_dispatch(app.application_id, iteration_id, "reconcile_change", receipt=receipt)
-        return receipt
-    plans.record_discussion_dispatch(app.application_id, iteration_id, "change_recorded", receipt=receipt)
-    if not launch:
-        return receipt
-    plans.record_discussion_dispatch(app.application_id, iteration_id, "dispatching")
+    # The plan and Change are publisher state. Enter that authority only for
+    # the owner operations; first-stage execution below must still use the
+    # exact admitted Builder package and its model connection.
+    with development_context("builder.discussion.admit_plan"):
+        plans = development_tickets._publisher_plans("applications.develop")
+        app = plans.publisher_application(choice["application_id"])
+        try:
+            iteration = plans.reserve_discussion_plan(app.application_id, review, response_id=choice["response_id"],
+                actor=choice["user_ref"], target=choice["project_ref"], change_id=change_id, goal=choice["input_text"], launch=launch)
+        except PlanRevisionConflict as exc:
+            return {"status": "input_required", "reason_code": "review_current_discussion", "message": str(exc)}
+        iteration_id = iteration["iteration_id"]
+        kind, _, identity = choice["project_ref"].partition(":")
+        result = workflow.invoke_interaction_response(kind, identity, response, actor=choice["actor_ref"],
+            metadata={"webspace_id": choice["webspace_id"]})
+        receipt = result["decision_receipt"]
+        if receipt["status"] != "succeeded":
+            plans.record_discussion_dispatch(app.application_id, iteration_id, "reconcile_change", receipt=receipt)
+            return receipt
+        plans.record_discussion_dispatch(app.application_id, iteration_id, "change_recorded", receipt=receipt)
+        if not launch:
+            return receipt
+        plans.record_discussion_dispatch(app.application_id, iteration_id, "dispatching")
     outcome = _start_discussion_change(choice, app, change_id, review)
-    plans.record_discussion_dispatch(app.application_id, iteration_id, outcome["status"], receipt=outcome)
+    with development_context("builder.discussion.record_dispatch"):
+        plans.record_discussion_dispatch(app.application_id, iteration_id, outcome["status"], receipt=outcome)
     return outcome
 
 

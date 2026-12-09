@@ -101,6 +101,43 @@ def test_native_trial_uses_router_topic_and_keeps_model_and_callback_in_trial(tm
         assert discussion_recovery.execute({"change_ref": "change:admitted"})["receipt_ref"] == "change:admitted"
         assert get_ctx() is trial
 
+        from adaos.services.builder.work_plans import BuilderWorkPlans
+
+        def owner_state():
+            assert get_ctx() is owner
+            return SimpleNamespace(lifecycle_state=lambda *_: {"change": {"change_id": "old", "status": "superseded"},
+                                                                "active_phase": "prototype"})
+        monkeypatch.setattr(BuilderWorkflowService, "from_context", owner_state)
+        plans = BuilderWorkPlans(tmp_path / "workplans", "subnet:publisher")
+        observed = plans._conversation_status({"conversation": {"target": "scenario:recipes", "change_id": "old", "dispatch": {}}})
+        assert observed["status"] == "superseded"
+        assert get_ctx() is trial
+
+        from adaos.services.builder import dialogue_decisions
+        from adaos.sdk.builder import workflow as workflow_sdk
+
+        receipts = []
+        def owner_call(result):
+            assert get_ctx() is owner
+            return result
+        fake_plans = SimpleNamespace(
+            publisher_application=lambda _id: owner_call(SimpleNamespace(application_id="recipes")),
+            reserve_discussion_plan=lambda *a, **k: owner_call({"iteration_id": "iteration.new"}),
+            record_discussion_dispatch=lambda _app, _iteration, state, **kw: owner_call(receipts.append(state)),
+        )
+        monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans", lambda *_: fake_plans)
+        monkeypatch.setattr(workflow_sdk, "invoke_interaction_response", lambda *a, **k:
+                            owner_call({"decision_receipt": {"status": "succeeded", "receipt_ref": "new"}}))
+        def start_in_trial(*args):
+            assert get_ctx() is trial
+            return {"status": "dispatched", "attempt_id": "native"}
+        monkeypatch.setattr(dialogue_decisions, "_start_discussion_change", start_in_trial)
+        choice = {"application_id": "recipes", "discussion_plan": {}, "operation": "builder.change.plan_and_start",
+                  "response_id": response_id, "user_ref": actor.ref(), "actor_ref": actor.ref(),
+                  "project_ref": "scenario:recipes", "input_text": "Approved", "webspace_id": ws}
+        assert dialogue_decisions._apply_discussion_plan(choice, {})["attempt_id"] == "native"
+        assert receipts == ["change_recorded", "dispatching", "dispatched"] and get_ctx() is trial
+
 
 def _proposal(turn, frame, command, argument=None, target=None, *, title=None, requirements=None):
     row = next(r for r in frame["actions"] if r["command"] == command and (not target or target == r["target_ref"]))
@@ -509,6 +546,7 @@ def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkey
             frame["actions"].append(discussion_recovery.offered(recovery, frame["generation"], "ru"))
             decision = conversation.prepare_reply(_proposal(turn, frame, discussion_recovery.REPLAN))["response_envelope"]
             assert "Все 1 согласованных требований" in decision["content"][0]["text"]
+            assert "Missing runtime contracts" in decision["content"][0]["text"]
             assert decision["actions"][0]["confirmation_required"]
             assert owner.describe("scenario", "recipes")["change"]["status"] != "superseded"
             clicked = interactions.submit_action_token(decision["actions"][0]["token"], actor_id=turn["actor_ref"],

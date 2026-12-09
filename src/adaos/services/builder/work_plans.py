@@ -242,8 +242,13 @@ class BuilderWorkPlans:
         record = iteration["conversation"]
         kind, _, identity = record["target"].partition(":")
         try:
+            from adaos.sdk.core.authoring import development_context
             from .workflow import BuilderWorkflowService
-            state = BuilderWorkflowService.from_context().lifecycle_state(kind, identity)
+            # Work plans are publisher authority even when their consumer is
+            # an isolated Builder Trial. A Trial-local selection failure is
+            # not evidence that a superseded Change still owns the line.
+            with development_context("builder.work_plan.observe_change"):
+                state = BuilderWorkflowService.from_context().lifecycle_state(kind, identity)
             change = state.get("change") or state.get("change_set") or {}
             if (change.get("change_set_id") or change.get("change_id")) != record["change_id"]:
                 selected = (state.get("change_portfolio") or {}).get(record["change_id"]) or {}
