@@ -26,6 +26,11 @@ Use the observed project name when available. If only a reference is known, labe
 Read process for phase, last check, run status and checkpoint. Read project for focus, name
 and delivery route. Read actions for available commands. For a terminal run report its recorded outcome. For a
 paused run propose its exact available command only when there is a checkpoint.
+The process requirement list is a bounded window of the approved Change, prioritizing unfinished
+requirements. The counts include requirements not displayed. Do not infer that omitted requirements
+were lost, and do not ask to add an already recorded amendment again. If a successful worker is
+followed by automation_ready and an offered implementation start, that is a new run of the approved
+amended plan, not a retry of the completed worker.
 When reporting a recorded check, include its check identifier so the user can locate it.
 An instruction to continue the current work requests that command. Deferring a
 different operation does not turn the first one into a plan. The owner will
@@ -116,7 +121,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
         focus["project_matches"] = list(dict.fromkeys(project_matches))
     status = frame.get("status", {})
     state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation", "prototype_review",
-                             "development_route", "requirement_count", "change_brief", "review_feedback", "publication_status",
+                             "development_route", "requirement_count", "open_requirement_count", "omitted_requirement_count",
+                             "change_brief", "review_feedback", "publication_status",
                              "last_published_version", "prototype_behavior_checks", "prototype_visual_checks"))
     if "requirements" in status:
         state["requirements"] = _rows(status["requirements"], ("issue_id", "title", "acceptance", "lane", "status"), 8)

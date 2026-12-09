@@ -5249,6 +5249,17 @@ class BuilderWorkflowService:
         seen_surface_commands: set[str] = set()
         for canonical in canonical_action_list:
             workflow_command = str(canonical.get("command") or "")
+            if (
+                workflow_command == "retry_automation"
+                and workflow_state == "automation_ready"
+                and automation_status == "completed"
+                and "start_automation" in canonical_actions
+            ):
+                # An approved amendment after a successful implementation is
+                # a successor run of the reviewed plan, not a retry of a failed
+                # worker. Both statechart commands can exist in automation_ready,
+                # but retry without input cannot execute a completed session.
+                continue
             surface = canonical_surface.get(workflow_command)
             if surface is None:
                 continue
@@ -5407,10 +5418,19 @@ class BuilderWorkflowService:
         # from this Change, including its route, independently of chat history.
         issues = [issue for issue in (change or {}).get("issues", ())
                   if issue.get("status") != "deferred" and issue.get("structural_status") == "active"]
+        unfinished = [issue for issue in issues if issue.get("status") != "resolved"]
+        # The compact dialogue window must not hide a newly approved amendment
+        # behind already resolved requirements. Keep the full authoritative
+        # Change for execution and make the bounded read projection explicit.
+        visible_issues = issues
+        if len(issues) > 8:
+            current = unfinished[-8:]
+            settled = [issue for issue in issues if issue.get("status") == "resolved"]
+            visible_issues = [*current, *settled[:8 - len(current)]]
         requirements = [{"issue_id": issue["issue_id"], "lane": issue["lane"], "status": issue["status"],
                          "title": issue["title"][:180],
                          "acceptance": " · ".join(issue.get("acceptance_criteria", ())[:3])[:480]}
-                        for issue in issues[:8]]
+                        for issue in visible_issues]
         from .run_observability import prototype_run_summaries
         prototype_runs = prototype_run_summaries(change)
         prototype = _mapping(projection.get("prototype"))
@@ -5451,6 +5471,8 @@ class BuilderWorkflowService:
                 "development_route": (change or {}).get("route"),
                 "requirements": requirements,
                 "requirement_count": len(issues),
+                "open_requirement_count": len(unfinished),
+                "omitted_requirement_count": len(issues) - len(requirements),
                 "change_brief": (change or {}).get("request", "")[:1000] or None,
                 "change": change.get("status") if change else None,
                 "gate": change.get("gate") if change else None,

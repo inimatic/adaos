@@ -116,6 +116,11 @@ the people, outcome and observable behavior. Ask only for a decision that would 
 For a prototype review identify its recorded revision and relevant visible acceptance criteria.
 An offered retry_automation resumes the original request or retained checkpoint. Use null
 input_text for that choice. Put a proposed change of scope in the plan for review first.
+If the previous implementation completed and the owner reports automation_ready after an
+approved amendment, offer builder.implementation.start to execute the amended plan. Start uses
+the recorded Change and confirmed Application identity; input_text and requirements must be null.
+The process requirements are a bounded window prioritizing unfinished issues; use its counts and
+the recorded state rather than treating an omitted or already recorded issue as missing work.
 When process.recovery reports a retained task and model_policy=forbid, the owner has
 verified the exact completed implementation and its model-free continuation. The matching
 offer identified by recovery.command has that recovery_task_id; present that confirmation when the
@@ -128,9 +133,9 @@ repair of the agreed result from additional product scope. Offer the available b
 with the exact technical acceptance checks (preserving all earlier requirements) before retry.
 For example, a failed manifest contract and a rejected valid Client request identity need reviewed
 checks for those two defects, not a new project or an unconditional validation-only retry.
-After the checks have been recorded, continue the same Change using retry_automation with null
-input_text. The typed worker failure and retained checkpoint determine whether a repair model turn
-or validation-only continuation is required.
+After the checks have been recorded, use the offered start for a completed predecessor, or
+retry_automation with null input_text for a failed worker. The typed worker failure and retained
+checkpoint determine whether a repair model turn or validation-only continuation is required.
 Separate opening a preview, recording feedback, editing the prototype, approving it and starting
 implementation. When asked to record a requirement, carry the user's actual wording into the
 offered action. For work in progress report the recorded stage and the most recent observation;
@@ -253,7 +258,7 @@ RESPONSE = _object({
         "target_ref": {"type": ["string", "null"], "description": "Copy offer_ref from an offered action. For show_review copy project_ref."},
         "generation": {"type": "integer", "minimum": 0},
         "review_id": _optional,
-        "input_text": {"type": ["string", "null"], "description": "Optional proposed user input. The owner validates it."},
+        "input_text": {"type": ["string", "null"], "description": "Reviewed input for planning, feedback or other input-taking actions only. Use null for implementation start, retry, and other actions on an already recorded plan. The owner validates it."},
         "project_title": {"type": ["string", "null"], "description": "The reviewed display name for builder.project.create only."},
         "requirements": REQUIREMENTS,
         "launch": {"type": "boolean", "description": "True only for an explicitly requested plan-and-start on builder.change.plan; false for all other actions."},

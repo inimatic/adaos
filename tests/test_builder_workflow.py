@@ -871,6 +871,49 @@ def test_dependent_surface_exposes_only_registered_canonical_continuation(
     assert described["workflow_description"]["executor_readiness"]["blocked"] == 0
 
 
+def test_amended_completed_change_offers_new_work_and_shows_unfinished_requirements(
+    workflow_project: tuple[BuilderWorkflowService, Path],
+) -> None:
+    from adaos.services.builder.conversation_turn import turn_view
+
+    service, _root = workflow_project
+    original_issues = [
+        {"issue_id": f"original-{index}", "title": f"Original requirement {index}",
+         "lane": "automation", "acceptance_criteria": [f"Behavior {index} remains covered."]}
+        for index in range(8)
+    ]
+    service.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": "CH-amended", "request": "Implement eight requirements.",
+        "issues": original_issues,
+    })
+    service.transition("scenario", "recipes", "automation_started",
+                       metadata=_confirmed({"task_id": "task.original"}))
+    service.transition("scenario", "recipes", "automation_completed",
+                       metadata={"task_id": "task.original"})
+    service.transition("scenario", "recipes", "change_issues_added", metadata={
+        "change_set_id": "CH-amended", "request": "Repair a release-sensitive test.",
+        "issues": [{"issue_id": "release-test", "title": "Qualify the stamped descriptor",
+                    "lane": "automation", "acceptance_criteria": ["The complete plan passes after stamping."]}],
+    })
+
+    frame = service.interaction_frame("scenario", "recipes")
+    state = turn_view(frame)["process"]
+    assert state["workflow_state"] == "automation_ready"
+    assert state["implementation"] == "completed"
+    assert state["requirement_count"] == 9
+    assert state["open_requirement_count"] == 1
+    assert state["omitted_requirement_count"] == 1
+    assert len(state["requirements"]) == 8
+    assert state["requirements"][0]["issue_id"] == "release-test"
+    assert state["requirements"][0]["status"] == "open"
+    actions = {row.get("workflow_command") for row in frame["actions"]}
+    assert "start_automation" in actions
+    assert "retry_automation" not in actions
+    issues = service.describe("scenario", "recipes")["change"]["issues"]
+    assert [row["issue_id"] for row in issues] == [*[row["issue_id"] for row in original_issues], "release-test"]
+    assert all(row["status"] == "resolved" for row in issues[:-1])
+
+
 def test_reselecting_preview_preserves_authoring_generation_and_emits_no_event(
     workflow_project: tuple[BuilderWorkflowService, Path],
 ) -> None:
