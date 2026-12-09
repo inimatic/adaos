@@ -46,6 +46,7 @@ def build_local_realtime_ingress(
     enabled: bool,
     expected_ports: dict[str, int],
     now: float,
+    supervised: bool = False,
 ) -> dict[str, Any] | None:
     """Build a bounded discovery contract without publishing URLs or secrets."""
     node = _identity(node_id)
@@ -113,7 +114,15 @@ def build_local_realtime_ingress(
         and not isinstance(binding_observed, bool)
         and 0 <= now - binding_observed <= MAX_OBSERVATION_AGE_S
     )
-    if not (nats_binding or supervisor_binding):
+    observation = _mapping(record.get("runtime_binding_observation"))
+    if observation and (observation.get("route_admitted") is not True
+                        or observation.get("runtime_instance_id") != instance
+                        or _port(observation.get("runtime_port")) != upstream_port):
+        supervisor_binding = False
+    # On supervised nodes the sidecar tunnel admits using the independent
+    # active-writer binding. A connected NATS client cannot overrule the
+    # Supervisor's recovering, stopped, expired or unverified observation.
+    if not (supervisor_binding if supervised else nats_binding):
         return result
     if (
         type(record.get("pid")) is not int
@@ -162,6 +171,7 @@ def current_local_realtime_ingress(
     *, identity: dict[str, Any], runtime: dict[str, Any], runtime_port: int | None
 ) -> dict[str, Any] | None:
     """Project only cached sidecar evidence; never wait on a filesystem worker."""
+    from adaos.services.env_policy import env_bool
     from adaos.services.realtime_sidecar import (
         _route_tunnel_listener_port,
         realtime_sidecar_diag_cache_snapshot,
@@ -190,6 +200,7 @@ def current_local_realtime_ingress(
             kind: _route_tunnel_listener_port(kind) for kind in ("ws", "yws")
         },
         now=time.time(),
+        supervised=env_bool("ADAOS_SUPERVISOR_ENABLED"),
     )
 
 
