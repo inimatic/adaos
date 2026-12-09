@@ -29,6 +29,15 @@ def record_review_source(state: dict, session: Mapping | None, ready: Mapping, t
         raise ValueError("Builder review identity changed for an existing Candidate")
     if previous.get("source_operation_id"):
         # A mutable Builder session cannot take ownership of an already addressed Project review.
+        # A canonical workflow that originated the same operation can report
+        # its exact verdict without replacing source custody or reviewer identity.
+        verdict = trial.get("decision")
+        if (previous.get("workflow_component") == [session.get("object_type"), session.get("object_id")]
+                and previous.get("change_set_id") in {session.get("change_set_id"), session.get("canonical_change_id")}
+                and verdict in {"accept_result", "accept", "revise", "rollback"}
+                and not previous.get("verdict")):
+            previous["verdict"] = verdict
+            return True
         return False
     verdict = trial.get("decision") or previous.get("verdict")
     if not previous and (trial.get("status") != "trial" or activation.get("status") != "active" or verdict):

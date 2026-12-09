@@ -39,6 +39,14 @@ Keep target_ref as the observed project reference. Run, change and review
 identifiers belong to the process or decision within that project.
 For a question about a Trial or what the owner must review, read reviews. A review names
 the version and desktop of its own Trial, which can run alongside the current development task.
+process.trial_operation is the current Application operation for this exact Change and checkpoint.
+It supersedes an older start-Trial interaction receipt, not the implementation result. Report
+awaiting_permission as an outstanding decision in Pending Actions and explain its permissions.
+If awaiting_permission_projection, explain that the recorded decision request is being reconciled;
+do not claim an available card. Planned or applying means the same operation is continuing.
+Succeeded proves the Trial operation finished; use the observed Application selection and reviews
+to describe the actual Beta and result review. Do not confuse permission with result acceptance.
+Do not offer to start another Trial while this operation is waiting or running.
 For a short reply inspect reviews. If there is exactly one matching awaiting_input review,
 use a review act to show that specific decision. With multiple current reviews and no bound
 reply, ask which decision the user means. A superseded or absent review needs clarification.
@@ -176,6 +184,15 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
             "alpha_application_version", "alpha_source_version", "alpha_source_digest", "alpha_matches_retained_prototype",
             "history_publication_version", "history_publication_project", "history_publication_kind",
             "history_publication_at", "preview_status", "preview_url"))
+    if (run or {}).get("trial_operation") is not None:
+        source = run["trial_operation"]
+        state["trial_operation"] = _fields(source, ("operation_id", "status", "stage", "version", "candidate_id",
+            "release_digest", "ticket_id", "error_code", "pending_action_id", "permission_decision", "webspace_id"))
+        permissions = source.get("permissions", [])
+        if not isinstance(permissions, list) or len(permissions) > 32 or any(
+                not isinstance(value, str) or len(value) > 128 for value in permissions):
+            raise ValueError("Invalid Trial permission observation")
+        state["trial_operation"]["permissions"] = list(permissions)
     browser = (run or {}).get("browser_verification")
     if browser is not None:
         state["browser_verification"] = _fields(browser, ("status", "attribution"))

@@ -421,11 +421,11 @@ class ComponentUpdateService:
                     raise ValueError("A different decision has already been recorded")
             elif source.get("review_intent") or not current_review(self.root.parent, notice, source):
                 raise ValueError("This Trial is no longer available for review")
-            if source.get("source_operation_id"):
+            if source.get("source_operation_id") and not source.get("workflow_component"):
                 source.update(review_intent=intent, verdict="accept_result", review_receipt=receipt)
                 self._write(state)
                 return receipt
-            kind, identifier = source.get("source_component") or (None, None)
+            kind, identifier = source.get("workflow_component") or source.get("source_component") or (None, None)
             if kind not in {"skill", "scenario", "project"} or not identifier:
                 raise ValueError("The review has no originating Builder change")
             source["review_intent"] = intent
@@ -442,6 +442,8 @@ class ComponentUpdateService:
             source = state["review_sources"][candidate_id]
             if source.get("review_intent") != intent:
                 raise ValueError("The originating review changed")
+            if source.get("workflow_component"):
+                source["verdict"] = "accept_result"
             source["review_receipt"] = receipt
             self._write(state)
         return receipt
@@ -456,7 +458,7 @@ class ComponentUpdateService:
             state = self._read()
             source = state.get("review_sources", {}).get(subject["candidate_id"], {})
             notice = state["notices"].get(subject["notice_id"], {})
-            if (not operation_id or source.get("source_operation_id") != operation_id
+            if (not operation_id or source.get("source_operation_id") != operation_id or source.get("workflow_component")
                     or source.get("change_set_id") != change_id or source.get("reviewer_ref") != actor
                     or source["candidate_ref"]["package_digest"] != subject["package_digest"]
                     or review_notice_id(source) != subject["notice_id"]):

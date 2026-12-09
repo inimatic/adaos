@@ -213,6 +213,14 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
                         run["last_result"] = f"{run['last_result']} · {fact}"[:768]
         if (frame.get("status") or {}).get("workflow_state") == "automation_waiting":
             frame = {**frame, "status": {**frame["status"], "reason": run.get("last_result")}}
+    from . import dialogue_trial
+    if focus.get("project_ref") == project_ref:
+        operation = dialogue_trial.observe(plans, app, project_ref, focus.get("change_ref"), run)
+        if operation:
+            run["trial_operation"] = operation
+            if operation["status"] in {"planned", "applying", "awaiting_permission", "awaiting_permission_projection"}:
+                frame = {**frame, "actions": [a for a in frame.get("actions", ())
+                         if a.get("workflow_command") not in {"start_trial", "retry_automation"}]}
     reviews = (_trial_reviews(plans, app, project_ref, candidate_id, (session or {}).get("change_set_id"))
                if focus.get("project_ref") == project_ref else [])
     run["planning"] = plans.conversation_tracks(app.application_id)

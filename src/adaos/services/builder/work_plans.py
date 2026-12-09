@@ -802,7 +802,7 @@ class BuilderWorkPlans:
     def _current_trial_review(self, app, head, session):
         target = head.get("review_trial")
         if (not target or session.get("status") != "completed" or head.get("change_set_status") != "trial"
-                or session.get("change_set_id") != head["change_set_id"]):
+                or (session.get("canonical_change_id") or session.get("change_set_id")) != head["change_set_id"]):
             return None
         from .automation import BuilderAutomationService
         ready = (session.get("completion_readiness") or {}).get("aprobation") or {}
@@ -810,6 +810,13 @@ class BuilderWorkPlans:
         activated = (ready.get("activation") or {}).get("candidate_ref") or {}
         if (trial.get("status") != "trial" or trial.get("decision") or not trial.get("version")
                 or not ready.get("webspace_id") or not BuilderAutomationService._aprobation_trial_ready(ready)):
+            from adaos.services.component_updates import ComponentUpdateService
+            review = ComponentUpdateService(self.state_dir).trial_review_for_candidate(target.get("candidate_id"))
+            if (review and review.get("workflow_component") == [session.get("object_type"), session.get("object_id")]
+                    and review.get("change_set_id") == head["change_set_id"]
+                    and review.get("application_id") == app.application_id and review.get("candidate_ref") == target):
+                return {**target, "notice_id": review["notice_id"], "version": review["version"],
+                        "webspace_id": review["target"]["webspace_id"]}
             return None
         for field, stamp in (("candidate_id", "candidate_id"), ("package_digest", "candidate_digest"), ("release_digest", "release_digest")):
             if not target.get(field) or not target[field] == activated.get(field) == trial.get(stamp):
@@ -859,6 +866,8 @@ class BuilderWorkPlans:
                         review["candidate_ref"][key] != subject[key] for key in ("candidate_id", "package_digest")
                     ):
                         raise ValueError("This Trial is no longer awaiting review")
+                    if review.get("reviewer_ref") and review["reviewer_ref"] != actor:
+                        raise TrialDecisionConflict("This Trial is addressed to its publisher")
                     package = next((p for p in iteration["packages"] if
                         (p.get("dispatch") or {}).get("reason") == "review_current_trial"
                         and p["dispatch"].get("change_id") == review["change_set_id"]
@@ -876,7 +885,9 @@ class BuilderWorkPlans:
                         "requested_at": _now(), "change_id": review["change_set_id"], "package_id": package["package_id"],
                         "ticket_ids": [card["ticket_id"] for card in package["cards"]],
                     }
-                    if review.get("source_operation_id"):
+                    if review.get("workflow_component"):
+                        iteration["trial_rework"]["workflow_component"] = review["workflow_component"]
+                    elif review.get("source_operation_id"):
                         iteration["trial_rework"]["source_operation_id"] = review["source_operation_id"]
                     state["revision"] += 1
                     atomic_write_json(path, state)
@@ -894,7 +905,7 @@ class BuilderWorkPlans:
     def _record_trial_handoff(self, path, iteration, automation):
         receipt = iteration["trial_rework"]
         package = next(p for p in iteration["packages"] if p["package_id"] == receipt["package_id"])
-        kind, identifier = package["target"]
+        kind, identifier = receipt.get("workflow_component") or package["target"]
         subject = receipt["subject"]
         try:
             if receipt.get("source_operation_id"):

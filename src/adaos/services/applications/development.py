@@ -303,7 +303,9 @@ class ApplicationDevelopmentCoordinator:
                     or summary["application_id"] not in applications):
                 continue
             path = self._path(summary["operation_id"])
-            facts = stat_bound_projection(path, self.root_path / "source-review-cache" / path.name,
+            # Both explicit Project checkpoints and frozen Automation bases
+            # are completed source Trials. Retire the old empty projections.
+            facts = stat_bound_projection(path, self.root_path / "source-review-cache-v2" / path.name,
                                           lambda: completed_checkpoint(self._read(path)))
             if (facts and facts["subnet_id"] == subnet_id
                     and (facts["application_id"], facts["activation_target"]["webspace_id"]) in scopes):

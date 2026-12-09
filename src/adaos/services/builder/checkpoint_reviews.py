@@ -38,7 +38,8 @@ def reconcile(service, state: dict, ctx) -> None:
         target = facts["activation_target"]
         source = {**facts, "reviewer_ref": owner_ref(ctx),
                   "target": {**target, "zone": target.get("zone") or scope["zone"], "subnet_id": scope["subnet_id"]},
-                  "changes": list(notice.get("changes") or []), "ticket_ids": list(notice.get("ticket_ids") or []),
+                  "changes": list(dict.fromkeys([*(notice.get("changes") or []), *facts.get("changes", [])]))[:12],
+                  "ticket_ids": list(dict.fromkeys([*(notice.get("ticket_ids") or []), *facts.get("ticket_ids", [])]))[:50],
                   "tests": "passed", "changed_path_count": None, "verdict": None}
         if (activation.get("project_ref") or {}).get("kind") == "skill":
             source["presentation"] = sealed_skill_modal(root, activation)

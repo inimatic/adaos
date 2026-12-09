@@ -2313,8 +2313,18 @@ class BuilderAutomationService:
         session = self.get_session(object_type, object_id) or {}
         trial = ((session.get("completion_readiness") or {}).get("aprobation") or {}).get("trial") or {}
         head = self.current_workflow_head(**target)
-        if (session.get("change_set_id") != change_id or head.get("change_set_id") != change_id
-                or trial.get("candidate_id") != candidate_id or trial.get("candidate_digest") != package_digest):
+        if ((session.get("canonical_change_id") or session.get("change_set_id")) != change_id
+                or head.get("change_set_id") != change_id):
+            raise TrialDecisionConflict("The current change no longer matches the reviewed Trial")
+        # A conversational Trial may finish in the Application operation
+        # without updating the worker's earlier completion receipt. The
+        # canonical head can witness that exact Candidate; decide_aprobation
+        # reconstructs the receipt before making any lifecycle decision.
+        if not trial:
+            observed = head.get("review_trial") or {}
+            if (observed.get("candidate_id"), observed.get("package_digest")) == (candidate_id, package_digest):
+                trial = {"candidate_id": candidate_id, "candidate_digest": package_digest, "status": "trial"}
+        if trial.get("candidate_id") != candidate_id or trial.get("candidate_digest") != package_digest:
             raise TrialDecisionConflict("The current change no longer matches the reviewed Trial")
         if trial.get("decision") != "revise":
             if trial.get("decision") or trial.get("status") != "trial" or head.get("change_set_status") not in {"trial", "changes_requested"}:

@@ -662,15 +662,47 @@ def test_checkpoint_trial_uses_approved_component_iteration_and_its_own_verdict(
                          "iteration_id": iteration, "package_id": package["package_id"]})]
 
 
-def test_only_the_reviewed_rejected_change_releases_its_writer():
+def test_workflow_trial_routes_the_plan_to_its_canonical_change(planning, monkeypatch):
+    from adaos.services.component_updates import ComponentUpdateService
+
+    plans, ids = planning
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Check release"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check recovery"})
+    iteration = command(plans, "approve", 2, {})["iteration_id"]
+    command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": False})
+    package = plans.board("app_recipes")["tracks"]["development"]["iterations"][0]["packages"][0]
+    source = {"application_id": "app_recipes", "change_set_id": "approved", "source_operation_id": "op.1",
+              "candidate_ref": {"candidate_id": "c1", "package_digest": DIGEST_B, "release_digest": DIGEST_A},
+              "source_component": ["scenario", "primary"], "workflow_component": ["scenario", "primary"],
+              "reviewer_ref": "publisher", "rework_targets": [":".join(package["target"])]}
+    monkeypatch.setattr(ComponentUpdateService, "trial_review", lambda *_: source)
+    monkeypatch.setattr(ComponentUpdateService, "request_checkpoint_rework", lambda *_, **__: pytest.fail("wrong decision owner"))
+    calls = []
+    args = dict(application_id="app_recipes", track="development", iteration_id=iteration, notice_id="cupdate.1",
+                candidate_id="c1", package_digest=DIGEST_B, expected_revision=4, actor="publisher")
+    with pytest.raises(ValueError, match="addressed to its publisher"):
+        plans.request_trial_changes(**dict(args, actor="other"))
+    receipt = plans.request_trial_changes(**args)
+    assert receipt["workflow_component"] == ["scenario", "primary"]
+    plans.dispatch_pending(SimpleNamespace(handoff_reviewed_trial=lambda **kw: calls.append(kw)))
+    assert plans.request_trial_changes(**args)["status"] == "recorded"
+    assert len(calls) == 1 and calls[0]["object_type"] == "scenario" and calls[0]["object_id"] == "primary"
+    assert calls[0]["change_id"] == "approved" and calls[0]["candidate_id"] == "c1"
+
+
+@pytest.mark.parametrize("worker_receipt", [True, False])
+def test_only_the_reviewed_rejected_change_releases_its_writer(worker_receipt):
     from adaos.services.builder.automation import BuilderAutomationService
     calls = []
     trial = {"candidate_id": "c", "candidate_digest": DIGEST_B, "status": "trial"}
-    session = {"change_set_id": "reviewed", "completion_readiness": {"aprobation": {"trial": trial}}}
+    session = {"change_set_id": "reviewed", "completion_readiness": {"aprobation": {"trial": trial}} if worker_receipt else {}}
     head = {"change_set_id": "reviewed", "change_set_status": "trial", "workflow_generation": 8}
+    if not worker_receipt:
+        head["review_trial"] = {"candidate_id": "c", "package_digest": DIGEST_B}
     def decide(**kw):
         assert kw["expected_candidate_id"] == "c" and kw["expected_candidate_digest"] == DIGEST_B
         trial.update(status="rejected", decision="revise")
+        session["completion_readiness"] = {"aprobation": {"trial": trial}}
         head.update(change_set_status="changes_requested", workflow_generation=9)
         calls.append("verdict")
     def transition(*args, **kw):

@@ -8,26 +8,87 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.development_tickets import DevelopmentTicketService
 
 
+def workflow_checkpoint(intent: Mapping) -> dict:
+    """The admitted Automation Change, not the later mutable authoring head."""
+    basis = intent.get("workflow_basis") or {}
+    if not isinstance(basis, Mapping):
+        return {}
+    change, delivery = basis.get("change") or {}, basis.get("delivery") or {}
+    if not isinstance(change, Mapping) or not isinstance(delivery, Mapping):
+        return {}
+    change_id = change.get("change_id") or change.get("change_set_id")
+    source_ref = delivery.get("checkpoint_ref") or ""
+    if not isinstance(source_ref, str):
+        return {}
+    kind, _, name = source_ref.partition(":")
+    revision, checkpoint_id = delivery.get("source_revision"), delivery.get("checkpoint_change_id")
+    if (not all(isinstance(value, str) and value for value in (change_id, revision, checkpoint_id))
+            or change.get("change_set_id") not in {None, change_id}
+            or kind not in {"scenario", "skill"} or not name
+            or delivery.get("status") not in {"checkpoint", "activating"}):
+        return {}
+    change_ids = list(dict.fromkeys(str(item).strip() for item in
+                                   [*(change.get("member_change_ids") or []), checkpoint_id] if str(item).strip()))
+    return {"change_set_id": change_id, "source_kind": kind, "source_name": name,
+            "source_revision": revision, "change_ids": change_ids}
+
+
 def completed_checkpoint(operation: Mapping) -> dict:
     """Keep only the review identity from the admitted operation and its verified receipts."""
     intent, result = operation.get("intent") or {}, operation.get("result") or {}
     checkpoint = intent.get("source_checkpoint")
     if (operation.get("action") != "create_trial" or operation.get("status") != "succeeded"
-            or not isinstance(checkpoint, Mapping) or result.get("ok") is not True
-            or checkpoint != result.get("source_checkpoint_identity")):
+            or result.get("ok") is not True):
         return {}
     custody, candidate = result.get("source_checkpoint") or {}, result.get("candidate") or {}
-    placement = result.get("placement") or {}
+    workflow_origin = {}
+    if isinstance(checkpoint, Mapping):
+        if checkpoint != result.get("source_checkpoint_identity"):
+            return {}
+        placement = result.get("placement") or {}
+        change = checkpoint.get("change_id")
+        if (checkpoint.get("operation_id") != custody.get("operation_id") or change != custody.get("change_id")
+                or custody.get("snapshot_digest") != checkpoint.get("source_snapshot_digest")):
+            return {}
+        canonical_change = change
+    else:
+        # The conversational Application operation also captures and validates
+        # one whole Project. Its Forge change is derived from the frozen
+        # Automation basis, not the human-facing Change identifier.
+        workflow_origin = workflow_checkpoint(intent)
+        if not workflow_origin:
+            return {}
+        canonical_change = workflow_origin["change_set_id"]
+        expected_basis = {"project_id": custody.get("project_id"), **{
+            key: workflow_origin[key] for key in ("source_kind", "source_name", "source_revision", "change_ids")}}
+        change = "trial-" + canonical_payload_digest({"project_id": expected_basis["project_id"],
+            "change_ids": expected_basis["change_ids"]}).split(":")[1][:48]
+        workflow = result.get("workflow") or {}
+        delivered = workflow.get("delivery") or {}
+        observed_change = workflow.get("change") or workflow.get("change_set") or {}
+        evidence = candidate.get("validation_evidence") or []
+        # The finalized Candidate must retain that immutable source custody.
+        # The environment may be revalidated later, so compare source identity
+        # rather than requiring reuse of its first validation receipt.
+        custody_proven = any(isinstance(item, Mapping) and all(
+            (item.get("source_custody") or {}).get(key) == custody.get(key) and custody.get(key)
+            for key in ("operation_id", "snapshot_digest", "commit")) for item in evidence)
+        if (result.get("automation_source_basis") != expected_basis or custody.get("change_id") != change
+                or not custody_proven or delivered.get("status") != "trial"
+                or (observed_change.get("change_id") or observed_change.get("change_set_id")) != canonical_change
+                or any(not candidate.get(key) or delivered.get(key) != candidate[key]
+                       for key in ("candidate_id", "release_digest", "package_digest"))):
+            return {}
+        placement = result
     selection, activation = placement.get("runtime_selection") or {}, placement.get("trial_activation") or {}
     ref, target = activation.get("candidate_ref") or {}, activation.get("target") or {}
-    digest, change, snapshot = candidate.get("release_digest"), checkpoint.get("change_id"), custody.get("snapshot_digest")
+    digest, snapshot = candidate.get("release_digest"), custody.get("snapshot_digest")
     commit, subnet = custody.get("commit"), custody.get("subnet_id")
     release = result.get("release") or {}
     if (not change or not snapshot or not commit or not subnet or not custody.get("project_id")
             or custody.get("state") != "remote_confirmed"
             or operation.get("subnet_ref") != "subnet:" + subnet
-            or checkpoint.get("operation_id") != custody.get("operation_id") or change != custody.get("change_id")
-            or snapshot != checkpoint.get("source_snapshot_digest") or commit != (candidate.get("source_ref") or {}).get("revision")):
+            or commit != (candidate.get("source_ref") or {}).get("revision")):
         return {}
     if (not digest or not candidate.get("version") or candidate.get("project_id") != custody.get("project_id")
             or release.get("release_digest") != digest or release.get("project_id") != custody.get("project_id")
@@ -45,10 +106,20 @@ def completed_checkpoint(operation: Mapping) -> dict:
     # A queued iteration can target an owned component of the whole Project, including its primary scenario.
     members = (release.get("composition_lock") or {}).get("members") or []
     targets = [row["ref"] for row in members if isinstance(row, Mapping) and row.get("ref") and row.get("lifecycle") == "bound"]
-    return {"source_operation_id": operation["operation_id"], "application_id": operation["application_id"],
+    facts = {"source_operation_id": operation["operation_id"], "application_id": operation["application_id"],
             "rework_targets": ["project:" + candidate["project_id"], *targets], "subnet_id": subnet, "candidate_ref": ref,
-            "activation_target": target, "change_set_id": change, "commit_hash": commit,
+            "activation_target": target, "change_set_id": canonical_change, "commit_hash": commit,
             "version": candidate["version"], "started_at": operation["created_at"]}
+    if workflow_origin:
+        facts["workflow_component"] = [workflow_origin["source_kind"], workflow_origin["source_name"]]
+        # Show the completed Change's own issue titles when there is no separate
+        # authored release note. Never include raw prompts or session history.
+        issues = (intent["workflow_basis"].get("change") or {}).get("issues") or []
+        facts["changes"] = list(dict.fromkeys(str(item["title"])[:450] for item in issues
+            if isinstance(item, Mapping) and item.get("status") == "resolved" and item.get("title")))[:12]
+        facts["ticket_ids"] = list(dict.fromkeys(str(item["issue_id"]) for item in issues
+            if isinstance(item, Mapping) and str(item.get("issue_id", "")).startswith("dticket.")))[:50]
+    return facts
 
 
 def prepare_ticket(state_dir, operation: Mapping, rejection: dict) -> None:

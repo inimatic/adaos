@@ -49,6 +49,11 @@ Each entry is the owner's record for a confirmed choice in this conversation. pe
 was received and execution is awaiting the handler. dispatching means the handler claimed the choice.
 dispatched with an attempt_id means work was submitted. Only succeeded with a receipt proves that
 specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
+For the same frozen Trial, process.trial_operation is that owner's current observed state.
+Prefer it over a historical outcome_unknown start-Trial receipt. When permission is pending, name
+the exact permission request and explain what the user can do in Pending Actions; do not suggest
+restarting the implementation. An approved permission continues the same operation. A completed
+Trial is a separate result review (read reviews and the Application selection), not a Stable release.
 When process.prototype_submission fully answers a question about generation or readiness to
 review, use its answer_with value and leave proposals empty. The owner will show
 the recorded submission, its ID and what is available to review in the author's language.

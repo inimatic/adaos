@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.sdk import navigation
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.development import ApplicationDevelopmentCoordinator
 from adaos.services.applications.source_trial_review import completed_checkpoint
@@ -129,6 +130,147 @@ def test_unqualified_operation_cannot_create_review(trial, path, value):
         part = part[key]
     part[path[-1]] = value
     assert completed_checkpoint(operation) == {}
+
+
+@pytest.fixture
+def workflow_trial(trial):
+    operation = trial.operation
+    result = operation["result"]
+    revision = "b" * 40
+    change = {"change_id": "CH-1", "member_change_ids": ["CH-1", "check-1"],
+              "issues": [{"issue_id": "dticket.one", "title": "Check recovery", "status": "resolved"},
+                         {"issue_id": "other", "title": "Not completed", "status": "open"}]}
+    basis = {"change": change, "delivery": {"status": "checkpoint", "checkpoint_ref": "scenario:player",
+             "source_revision": revision, "checkpoint_change_id": "check-1"}}
+    operation["intent"].pop("source_checkpoint")
+    operation["intent"]["workflow_basis"] = basis
+    source = {"project_id": "music", "source_kind": "scenario", "source_name": "player",
+              "source_revision": revision, "change_ids": ["CH-1", "check-1"]}
+    frozen = "trial-" + canonical_payload_digest({"project_id": "music", "change_ids": source["change_ids"]})[7:55]
+    result["source_checkpoint"]["change_id"] = frozen
+    result["candidate"]["change_ids"] = [frozen]
+    result["candidate"]["validation_evidence"] = [{"source_custody": {key: result["source_checkpoint"][key]
+        for key in ("operation_id", "snapshot_digest", "commit")}}]
+    result.pop("source_checkpoint_identity")
+    result.update(result.pop("placement"), automation_source_basis=source,
+                  workflow={"change": {**change, "status": "trial"}, "delivery": {"status": "trial", **trial.ref}})
+    coordinator = ApplicationDevelopmentCoordinator(trial.service.state_dir)
+    atomic_write_json(coordinator._path(operation["operation_id"]), operation)
+    return trial
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    (("intent", "workflow_basis", "delivery", "source_revision"), "unrelated"),
+    (("result", "automation_source_basis", "source_name"), "unrelated"),
+    (("result", "source_checkpoint", "change_id"), "other"),
+    (("result", "source_checkpoint", "snapshot_digest"), "different"),
+    (("result", "workflow", "change", "change_id"), "previous"),
+    (("result", "workflow", "delivery", "candidate_id"), "replacement"),
+    (("result", "trial_activation", "candidate_ref", "package_digest"), "different"),
+])
+def test_automation_trial_must_prove_its_frozen_change_and_candidate(workflow_trial, path, value):
+    operation = deepcopy(workflow_trial.operation)
+    part = operation
+    for key in path[:-1]:
+        part = part[key]
+    part[path[-1]] = value
+    assert completed_checkpoint(operation) == {}
+
+
+def test_automation_trial_reconciles_review_and_retains_canonical_decision_owner(workflow_trial, monkeypatch):
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    trial = workflow_trial
+    service, nid = trial.service, trial.notice
+    ctx = get_ctx()
+    actor = owner_ref(ctx)
+    assert completed_checkpoint(trial.operation)["change_set_id"] == "CH-1"
+    delivered = service.reconcile_trial_reviews(ctx, recover=True)
+    assert len(delivered) == 1
+    assert ComponentUpdateService(service.state_dir).reconcile_trial_reviews(ctx, recover=True) == delivered
+    review = service.trial_review_page(nid, actor=actor, subnet_id=trial.subnet)["review"]
+    assert review["source_operation_id"] == trial.operation["operation_id"]
+    assert review["workflow_component"] == ["scenario", "player"]
+    assert review["changes"] == ["Check recovery"] and review["ticket_ids"] == ["dticket.one"]
+    assert service.trial_review_page(nid, actor="user:other", subnet_id=trial.subnet) is None
+    args = dict(candidate_id=trial.ref["candidate_id"], candidate_digest=trial.ref["package_digest"], webspace_id="desk", actor=actor)
+    with pytest.raises(TrialDecisionConflict):
+        service.request_checkpoint_rework({"notice_id": nid, "candidate_id": args["candidate_id"], "package_digest": args["candidate_digest"]},
+            operation_id=trial.operation["operation_id"], change_id="CH-1", actor=actor, iteration_id="i", package_id="p")
+    calls = []
+    receipt = {"ok": True, "status": "reviewed", "candidate_id": args["candidate_id"],
+               "candidate_digest": args["candidate_digest"], "workspace_committed": False}
+    def decide(**kw):
+        calls.append(kw)
+        return receipt
+    monkeypatch.setattr(BuilderAutomationService, "from_context", lambda: SimpleNamespace(decide_aprobation=decide))
+    assert service.accept_review(nid, **args) == receipt
+    assert service.accept_review(nid, **args) == receipt
+    assert calls == [dict(object_type="scenario", object_id="player", actor=actor, decision="accept_result",
+        expected_candidate_id=args["candidate_id"], expected_candidate_digest=args["candidate_digest"])]
+    assert trial.selection["source"] == "local_trial"
+
+
+def test_chat_observes_current_permission_and_completed_trial_instead_of_stale_receipt(workflow_trial, monkeypatch):
+    from adaos.sdk import access
+    from adaos.services.builder.dialogue_trial import observe
+    from adaos.services.builder.conversation_turn import TurnTools, turn_view
+    from adaos.services.development_tickets import PUBLICATION_PERMISSION_PENDING_ACTION_KIND
+
+    trial = workflow_trial
+    actor = owner_ref(get_ctx())
+    caller = {"kind": "user", "id": actor.removeprefix("user:")}
+    monkeypatch.setattr(access, "caller", lambda: caller)
+    coordinator = ApplicationDevelopmentCoordinator(trial.service.state_dir)
+    operation = deepcopy(trial.operation)
+    operation["actor_ref"] = actor
+    operation["intent"]["verification_evidence"] = {"task_id": "worker-1"}
+    completed = deepcopy(operation)
+    operation.update(status="failed", stage="awaiting_permission", result={"ok": False,
+        "development_ticket_id": "ticket.one", "recovery": {"action": "review_trial_permissions"},
+        "error": {"code": "trial_permission_approval_required", "requirements": ["workspace.read"],
+                  "review": {**trial.ref, "version": "1.2"}}})
+    identity = operation["operation_id"]
+    path = coordinator._path(identity)
+    atomic_write_json(path, operation)
+    ticket = {"ticket_id": "ticket.one", "source": "builder_publication_gate", "status": "waiting_for_user",
+              "target_scope": {"type": "scenario", "id": "player"},
+              "metadata": {"requires_user_decision": True, "decision_kind": "trial_permission", "task_id": identity,
+                           "package_digest": trial.ref["package_digest"], "webspace_id": "desk",
+                           "declared_permissions": ["workspace.read"]},
+              "pending_action_refs": [{"id": "pa.one", "kind": PUBLICATION_PERMISSION_PENDING_ACTION_KIND,
+                                       "status": "pending", "task_id": identity, "package_digest": trial.ref["package_digest"]}]}
+    plans = SimpleNamespace(state_dir=trial.service.state_dir, tickets=SimpleNamespace(get_ticket=lambda _: ticket))
+    app = SimpleNamespace(application_id="music", publisher_ref="subnet:" + trial.subnet)
+    run = {"run_id": "worker-1", "checkpoint": "b" * 40}
+    def read():
+        return observe(plans, app, "scenario:player", "change:CH-1", run)
+    row = read()
+    assert row["status"] == "awaiting_permission" and row["pending_action_id"] == "pa.one"
+    assert row["permissions"] == ["workspace.read"] and row["operation_id"] == identity
+    # The durable facts survive the provider boundary, while older unknown
+    # interaction history cannot become the current operation again.
+    view = TurnTools(turn_view({}, run={"trial_operation": row, "recent_actions": [
+        {"operation": "builder.trial.begin", "status": "outcome_unknown"}]})).view
+    assert view["process"]["trial_operation"]["pending_action_id"] == "pa.one"
+    ticket["pending_action_refs"][0]["status"] = "responded"
+    assert read()["status"] == "awaiting_permission_projection" and "pending_action_id" not in read()
+    operation.update(status="planned", stage="queued", result={}, source_trial_permission={"approved": True})
+    atomic_write_json(path, operation)
+    assert read()["status"] == "planned" and read()["permission_decision"] is True
+    completed["source_trial_permission"] = {"approved": True}
+    atomic_write_json(path, completed)
+    assert read()["status"] == "succeeded" and read()["release_digest"] == trial.ref["release_digest"]
+    newer = deepcopy(completed)
+    newer.update(operation_id="other", created_at="2026-12-10")
+    newer["intent"]["workflow_basis"]["delivery"]["source_revision"] = "newer"
+    atomic_write_json(coordinator._path("other"), newer)
+    assert read()["operation_id"] == identity
+    run["checkpoint"] = "different"
+    assert read() is None
+    run["checkpoint"] = "b" * 40
+    caller["id"] = "another-user"
+    assert read() is None
 
 
 def test_project_chat_observes_the_addressed_checkpoint_trial_without_a_current_change(trial, monkeypatch):
