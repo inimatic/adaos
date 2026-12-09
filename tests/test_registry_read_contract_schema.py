@@ -53,6 +53,10 @@ def test_root_mcp_page_and_addressed_read_witnesses_share_one_shape():
         "properties"]["page"]["properties"]
     subnet_page = subnet["subnet.nodes.list"].output_schema["properties"]["result"][
         "properties"]["page"]["properties"]
+    app_page_required = applications["applications.list"].output_schema[
+        "properties"]["result"]["properties"]["page"]["required"]
+    subnet_page_required = subnet["subnet.nodes.list"].output_schema[
+        "properties"]["result"]["properties"]["page"]["required"]
     app_show = applications["applications.show"].output_schema["properties"]["result"][
         "properties"]["registry"]["properties"]
     subnet_show = subnet["subnet.nodes.show"].output_schema["properties"]["result"][
@@ -61,6 +65,10 @@ def test_root_mcp_page_and_addressed_read_witnesses_share_one_shape():
     for field in REGISTRY_READ_WITNESS_FIELDS:
         assert app_page[field] == subnet_page[field]
         assert app_page[field] == app_show[field] == subnet_show[field]
+    # Application offset compatibility responses may omit the current-read
+    # witness; Subnet pages always come from the cut-pinned registry provider.
+    assert set(REGISTRY_READ_WITNESS_FIELDS).isdisjoint(app_page_required)
+    assert set(REGISTRY_READ_WITNESS_FIELDS).issubset(subnet_page_required)
     assert app_show["resource_ref"] == subnet_show["resource_ref"]
     assert app_show["resource_revision"] == subnet_show["resource_revision"]
 

@@ -1688,7 +1688,12 @@ def contracts() -> list[RootMcpToolContract]:
             id="applications.list",
             title="List Applications",
             surface=RootMcpSurface.OPERATIONS,
-            summary="List bounded installed and Catalog Application models. An optional read constraint checks a prior registry cut; the result includes the current cut. Reuse its filters and next_cursor to continue a traversal. Changed or unsupported cuts fail explicitly.",
+            summary=(
+                "List bounded installed and Catalog Application models. Explicit read constraints and "
+                "current-summary cursor traversals use the verified indexed registry profile and return its "
+                "current membership cut. Plain offset calls may omit the registry witness. Reuse the same "
+                "filters and returned next_cursor to continue a traversal; changed or unsupported cuts fail explicitly."
+            ),
             input_schema=schema_object(
                 properties={
                     "installed_only": {"type": "boolean"},
