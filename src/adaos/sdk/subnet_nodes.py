@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, Required, TypedDict
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     DEFAULT_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_PAGE_ITEMS,
 )
@@ -36,7 +37,7 @@ class SubnetNodePageMetadata(TypedDict):
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
     returned: Annotated[int, {"minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
     has_more: bool
-    next_cursor: Annotated[str | None, {"maxLength": 4096}]
+    next_cursor: Annotated[str | None, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}]
     consistency: Literal["current"]
     read_mode: Literal["current", "at_least", "exact"]
     cut: RegistryCutInput
@@ -155,15 +156,19 @@ def read_subnet_node_catalog_page(
         },
     ] = DEFAULT_REGISTRY_READ,
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
-    cursor: Annotated[str | None, {"maxLength": 4096}] = None,
+    cursor: Annotated[str | None, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] = None,
 ) -> SubnetNodeCatalogPageEnvelope:
     """Read one bounded page of stable node descriptors from the local subnet."""
     if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
         raise ValueError(
             f"limit must be an integer from 1 through {MAX_REGISTRY_PAGE_ITEMS}"
         )
-    if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
-        raise ValueError("cursor must be an opaque string of at most 4096 characters")
+    if cursor is not None and (
+        not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH
+    ):
+        raise ValueError(
+            f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters"
+        )
     arguments: dict[str, Any] = {
         "read": registry_read_payload(read),
         "limit": limit,

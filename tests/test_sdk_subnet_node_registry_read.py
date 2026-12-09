@@ -8,6 +8,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
 )
 from adaos.services.policy.skill_capabilities import SkillCapabilityAdmissionError
@@ -149,7 +150,11 @@ def test_sdk_node_changes_validates_and_forwards_opaque_after_cut(registry_sdk):
     ("reader", "kwargs", "message"),
     [
         (subnet_nodes.read_subnet_node_catalog_page, {"limit": 0}, "limit"),
-        (subnet_nodes.read_subnet_node_catalog_page, {"cursor": "x" * 4097}, "cursor"),
+        (
+            subnet_nodes.read_subnet_node_catalog_page,
+            {"cursor": "x" * (MAX_REGISTRY_CURSOR_LENGTH + 1)},
+            "cursor",
+        ),
         (subnet_nodes.read_subnet_node_catalog_entry, {"node_id": " "}, "node_id"),
         (
             subnet_nodes.read_subnet_node_changes,
@@ -221,6 +226,7 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     }
     page = tools["adaos.sdk.subnet_nodes.read_subnet_node_catalog_page"]
     assert page["input_schema"]["properties"]["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
+    assert page["input_schema"]["properties"]["cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     read_schema = page["input_schema"]["properties"]["read"]
 
     assert read_schema["properties"]["cut"]["required"] == [
@@ -245,6 +251,7 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     page_schema = page["output_schema"]["properties"]["result"]["properties"][
         "page"
     ]["properties"]
+    assert page_schema["next_cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     assert page_schema["limit"]["minimum"] == 1
     assert page_schema["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
     assert page_schema["returned"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
