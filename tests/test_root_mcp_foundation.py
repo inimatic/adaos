@@ -179,8 +179,12 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
     assert "SubnetObserver" in subnet_nodes_plane["capability_profiles"]
     from adaos.services.root_mcp.service import list_tool_contracts
     from adaos.services.root_mcp.sessions import DEFAULT_CAPABILITY_PROFILES
+    from adaos.services.root_mcp.registry import list_descriptor_sets
 
     all_contracts = list_tool_contracts()
+    descriptor_ids = {
+        item["descriptor_id"] for item in list_descriptor_sets()
+    }
     contracts_by_id = {contract.id: contract for contract in all_contracts}
     listed_planes_schema = contracts_by_id[
         "development.list_planes"
@@ -202,6 +206,7 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
 
     for plane in plane_registry_payload["planes"]:
         plane_id = plane["plane_id"]
+        assert set(plane["descriptor_ids"]) <= descriptor_ids, plane_id
         plane_contracts_for_owner = list_tool_contracts(plane_id=plane_id)
         if not plane_contracts_for_owner:
             assert plane["enabled"] is False
