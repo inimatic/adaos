@@ -97,6 +97,26 @@ def _core_input_digest(source: Path) -> str:
     return 'sha256:' + core.hexdigest()
 
 
+def _dependency_inventory(distributions) -> list[list[str]]:
+    """Fail with an actionable environment diagnostic, not an unknown outcome."""
+    rows = []
+    for distribution in distributions:
+        try:
+            info = distribution.metadata
+            name = str(info.get("Name") or "").strip() if info is not None else ""
+            version = str(distribution.version or "").strip() if name else ""
+            if not name or not version:
+                raise ValueError("missing distribution metadata")
+        except (OSError, UnicodeError, TypeError, ValueError, AttributeError, KeyError) as exc:
+            entry = Path(str(getattr(distribution, "_path", "") or "unknown distribution")).name[:160]
+            raise SourceValidationUnavailable(
+                f"Test environment has incomplete installed distribution metadata ({entry}). "
+                "Restore the locked dependency environment and repeat qualification; the source checkpoint is retained."
+            ) from exc
+        rows.append([name, version])
+    return sorted(rows)
+
+
 def validation_environment() -> dict:
     """Bind reuse to interpreter, installed dependencies, Core code and config.
 
@@ -118,7 +138,7 @@ def validation_environment() -> dict:
             "python": sys.version, "interpreter": sys.executable,
             "platform": platform.platform(), "core_digest": _core_input_digest(source),
             "core_build_configuration_digest": canonical_payload_digest(build_configuration),
-            "dependencies": sorted([d.metadata.get("Name", ""), d.version] for d in distributions),
+            "dependencies": _dependency_inventory(distributions),
             "configuration_digest": canonical_payload_digest(config)}
 
 

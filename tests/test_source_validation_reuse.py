@@ -74,6 +74,18 @@ def test_editable_core_build_configuration_invalidates_environment_identity(tmp_
     assert before['core_build_configuration_digest'] != after['core_build_configuration_digest']
 
 
+def test_incomplete_distribution_metadata_is_a_known_environment_blocker(tmp_path):
+    from types import SimpleNamespace
+
+    healthy = SimpleNamespace(metadata={"Name": "locked-dependency"}, version="1.0.0")
+    broken = SimpleNamespace(metadata=None, _path=tmp_path / "broken-1.0.0.dist-info")
+    assert validation._dependency_inventory([healthy]) == [["locked-dependency", "1.0.0"]]
+    with pytest.raises(validation.SourceValidationUnavailable, match="Restore the locked dependency environment") as e:
+        validation._dependency_inventory([healthy, broken])
+    assert "broken-1.0.0.dist-info" in str(e.value)
+    assert str(tmp_path) not in str(e.value)
+
+
 def test_core_skills_cannot_change_the_test_process_inputs(source, tmp_path, monkeypatch):
     workspace, _, _ = source
     monkeypatch.setattr(validation, '_TEST_PROCESS_ENV', None)
