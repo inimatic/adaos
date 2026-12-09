@@ -611,7 +611,9 @@ class SubnetRepo:
         return sequence
 
     def upsert_node(self, node: Dict[str, Any]) -> None:
-        node_id = str(node.get("node_id"))
+        node_id = str(node.get("node_id") or "").strip()
+        if not node_id:
+            raise ValueError("node_id is required")
         subnet_id = str(node.get("subnet_id") or "")
         role_items = [str(item or "").strip().lower() for item in list(node.get("roles") or []) if str(item or "").strip()]
         roles = json.dumps(role_items, ensure_ascii=False)

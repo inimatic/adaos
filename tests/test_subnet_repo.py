@@ -204,6 +204,15 @@ def test_node_registry_keyset_page_requires_complete_and_bounded_cut(
         repo.node_registry_page(limit=101)
 
 
+def test_node_registry_rejects_blank_stable_identity(tmp_path: Path) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    with pytest.raises(ValueError, match="node_id is required"):
+        repo.upsert_node({"node_id": " ", "subnet_id": "alpha"})
+    snapshot = repo.node_registry_snapshot()
+    assert snapshot["sequence"] == 0
+    assert snapshot["records"] == ()
+
+
 def test_node_registry_retention_requires_resync_for_expired_cut(
     monkeypatch, tmp_path: Path,
 ) -> None:
