@@ -29,6 +29,7 @@ from aiohttp import (
     WSServerHandshakeError,
     WSMsgType,
 )
+from adaos.services.realtime_close_reason import safe_realtime_close_reason
 
 SCHEMA = "adaos.realtime.root-route.v1"
 MAX_CHUNK = 300_000
@@ -136,10 +137,9 @@ def _safe_close(code: Any, reason: Any) -> tuple[int, str]:
         )
         else 1012
     )
-    reason = str(reason or "")
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,123}", reason):
-        reason = "desktop_access_denied" if code == 1008 else "upstream_closed"
-    return code, reason
+    return code, safe_realtime_close_reason(
+        reason, fallback="desktop_access_denied" if code == 1008 else "upstream_closed",
+    )
 
 
 class RouteAttachment:

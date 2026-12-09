@@ -31,6 +31,7 @@ from urllib.request import urlopen
 from adaos.services.bounded_io import env_int, rotate_file_if_needed
 from adaos.services.env_policy import TRUE_VALUES, env_bool, env_int as runtime_env_int
 from adaos.services.log_redaction import redact_log_text, redact_log_value
+from adaos.services.realtime_close_reason import safe_realtime_close_reason
 from adaos.services.nats_config import (
     normalize_nats_ws_url,
     nats_url_uses_websocket,
@@ -4326,16 +4327,10 @@ class RealtimeSidecarServer:
             return False
         if code == 1000 or 4000 <= code <= 4999:
             return True
-        return code in {1002, 1003, 1007, 1008, 1009, 1010}
-
-    @staticmethod
-    def _route_tunnel_downstream_close_reason(reason: str, *, fallback: str) -> str:
-        value = str(reason or fallback or "upstream_closed").strip() or "upstream_closed"
-        # Close reasons also enter diagnostics. Do not propagate arbitrary
-        # upstream payloads which might include a credential or URL.
-        if value.startswith("adaos-desktop-v1.") or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", value) or redact_log_text(value) != value:
-            return fallback
-        return value
+        # 1013 is an authoritative retry/guard decision for this attachment.
+        # Neither an opaque carrier nor a session-aware subnet tunnel may
+        # hide it behind a generic restart or immediately retry it upstream.
+        return code in {1002, 1003, 1007, 1008, 1009, 1010, 1013}
 
     async def _handle_route_tunnel_websocket(
         self,
@@ -4578,7 +4573,7 @@ class RealtimeSidecarServer:
                     upstream_ws,
                     errors,
                 )
-                close_reason = self._route_tunnel_downstream_close_reason(
+                close_reason = safe_realtime_close_reason(
                     close_reason, fallback="upstream_closed",
                 ) if close_reason else ""
                 terminal_close = self._route_tunnel_upstream_close_is_terminal(close_code)
@@ -4614,7 +4609,7 @@ class RealtimeSidecarServer:
                     with contextlib.suppress(Exception):
                         await websocket.close(
                             code=int(close_code or 1000),
-                            reason=self._route_tunnel_downstream_close_reason(
+                            reason=safe_realtime_close_reason(
                                 close_reason,
                                 fallback="upstream_terminal_close",
                             ),

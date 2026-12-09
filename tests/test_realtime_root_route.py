@@ -72,7 +72,13 @@ async def _until(predicate):
 
 
 @pytest.mark.asyncio
-async def test_independent_route_serializes_one_attachment_and_fences_epoch():
+@pytest.mark.parametrize(("close_code", "close_reason", "expected_reason"), [
+    (1008, "desktop_access_denied", "desktop_access_denied"),
+    (1013, "browser_control_busy;retry_after_ms=3000", "browser_control_busy;retry_after_ms=3000"),
+    (1013, "yws_guard_reconnect_storm;retry_after_ms=249000", "yws_guard_reconnect_storm;retry_after_ms=249000"),
+    (1013, "browser_control_busy;token=fixture", "upstream_closed"),
+])
+async def test_independent_route_serializes_one_attachment_and_fences_epoch(close_code, close_reason, expected_reason):
     received = []
     opened = 0
 
@@ -87,7 +93,7 @@ async def test_independent_route_serializes_one_attachment_and_fences_epoch():
             if message.type == WSMsgType.BINARY:
                 received.append(message.data)
                 if message.data == b"deny":
-                    await ws.close(code=1008, message=b"desktop_access_denied")
+                    await ws.close(code=close_code, message=close_reason.encode())
                 else:
                     await ws.send_bytes(message.data)
         return ws
@@ -149,8 +155,8 @@ async def test_independent_route_serializes_one_attachment_and_fences_epoch():
             assert received == [b"abcdef"]
             await deliver({"t": "frame", "kind": "bin", "data_b64": "ZGVueQ=="})
             await _until(lambda: bool(replies("close")))
-            assert replies("close")[-1]["code"] == 1008
-            assert replies("close")[-1]["reason"] == "desktop_access_denied"
+            assert replies("close")[-1]["code"] == close_code
+            assert replies("close")[-1]["reason"] == expected_reason
             await deliver(_open())
             assert opened == 1
             assert session.pending_bytes == 0 and session.partial_bytes == 0

@@ -1911,6 +1911,47 @@ def test_realtime_sidecar_protocol_opaque_proxy_fails_closed_when_upstream_is_un
 
 
 @pytest.mark.parametrize(("kind", "path"), [("ws", "/ws"), ("yws", "/yws/default")])
+@pytest.mark.parametrize(("reason", "forwarded"), [
+    ("browser_control_busy;retry_after_ms=3000", "browser_control_busy;retry_after_ms=3000"),
+    ("yws_guard_reconnect_storm;retry_after_ms=249000", "yws_guard_reconnect_storm;retry_after_ms=249000"),
+    ("browser_control_busy;retry_after_ms=3000;token=fixture", "upstream_closed"),
+])
+def test_realtime_sidecar_preserves_typed_upstream_retry(monkeypatch, kind, path, reason, forwarded):
+    runtime_port, ws_port, yws_port = _free_port(), _free_port(), _free_port()
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "0")
+    monkeypatch.setenv("ADAOS_RUNTIME_PORT", str(runtime_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_port))
+
+    async def run():
+        websockets = pytest.importorskip("websockets")
+
+        async def upstream_close(peer, _path=None):
+            await peer.close(code=1013, reason=reason)
+
+        upstream = await websockets.serve(upstream_close, "127.0.0.1", runtime_port)
+        server = RealtimeSidecarServer(host="127.0.0.1", port=0)
+        await server.start()
+        try:
+            port = ws_port if kind == "ws" else yws_port
+            async with websockets.connect(f"ws://127.0.0.1:{port}{path}") as peer:
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as closed:
+                    await asyncio.wait_for(peer.recv(), timeout=3)
+                assert closed.value.rcvd.code == 1013
+                assert closed.value.rcvd.reason == forwarded
+            sessions = realtime_sidecar_mod.realtime_sidecar_route_tunnel_listeners()[kind]["sessions"]
+            assert sessions["upstream_terminal_close_total"] == 1
+            assert sessions["last_upstream_close_reason"] == forwarded
+        finally:
+            await server.close()
+            upstream.close()
+            await upstream.wait_closed()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("kind", "path"), [("ws", "/ws"), ("yws", "/yws/default")])
 def test_realtime_sidecar_missing_runtime_binding_has_short_retry_hint(
     monkeypatch: pytest.MonkeyPatch, kind: str, path: str,
 ) -> None:
