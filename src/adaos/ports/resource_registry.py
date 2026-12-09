@@ -79,7 +79,12 @@ class RegistryCut:
 
 @dataclass(frozen=True, slots=True)
 class RegistryReadConstraint:
-    """A requested guarantee; an adapter must not silently relax it."""
+    """A requested guarantee; an adapter must not silently relax it.
+
+    ``exact`` asks for data at the supplied cut. A provider may satisfy this by
+    proving that cut is still current or by reading a retained snapshot. The
+    mode itself does not promise that historical snapshots are retained.
+    """
 
     mode: RegistryReadMode = "current"
     cut: RegistryCut | None = None

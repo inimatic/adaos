@@ -62,9 +62,10 @@ def test_current_scoped_cursor_and_resource_revision_are_distinct(reader):
     same = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
                             read=RegistryReadConstraint("at_least", first.cut))
     assert same.status == "ready" and same.cut == first.cut
-    # No retained full-payload claim or change stream is invented.
-    assert r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
-                            read=RegistryReadConstraint("exact", first.cut)).status == "unsupported"
+    # Exact current-cut reads do not imply retained historical payloads.
+    exact = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
+                             read=RegistryReadConstraint("exact", first.cut))
+    assert exact.status == "ready" and exact.cut == first.cut
     assert r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=10).status == "unsupported"
 
 
@@ -80,6 +81,9 @@ def test_cursor_resyncs_after_owner_commit_or_different_query(reader):
     assert result.status == "resync_required" and not result.records and result.next_cursor is None
     result = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
                               read=RegistryReadConstraint("at_least", first.cut))
+    assert result.status == "resync_required" and not result.records
+    result = r.provider.query({"limit": 1}, actor=r.actor, scope=r.scope,
+                              read=RegistryReadConstraint("exact", first.cut))
     assert result.status == "resync_required" and not result.records
 
 
@@ -112,6 +116,11 @@ def test_exact_application_get_is_addressed_and_current_pending_is_not_empty(rea
     monkeypatch.setattr(r.store, "list_applications", lambda: pytest.fail("exact lookup scanned definitions"))
     found = r.provider.get("application:alpha", actor=r.actor, scope=r.scope, read=RegistryReadConstraint())
     assert found.status == "ready" and [x.resource_ref for x in found.records] == ["application:alpha"]
+    exact_found = r.provider.get(
+        "application:alpha", actor=r.actor, scope=r.scope,
+        read=RegistryReadConstraint("exact", found.cut),
+    )
+    assert exact_found.status == "ready" and exact_found.cut == found.cut
     assert r.provider.get("application:beta", actor=r.actor, scope=r.scope, read=RegistryReadConstraint()).status == "unavailable"
     assert page(r).status == "unavailable"
     r.projection.navigation.recover_pending(r.store, older_than_seconds=0)
@@ -165,6 +174,8 @@ def test_committed_aggregate_changes_are_ordered_bounded_and_resume_from_exact_c
     r = reader
     first = aggregate_page(r)
     assert first.status == "ready" and first.cut.collection_ref == "applications:aggregate_catalog"
+    exact = aggregate_page(r, read=RegistryReadConstraint("exact", first.cut))
+    assert exact.status == "ready" and exact.cut == first.cut
     assert all(record.resource_ref.startswith("application:") for record in first.records)
     app = r.store.get_application("alpha")
     r.store.save_application(replace(app, revision=2), expected_revision=1)
@@ -184,6 +195,8 @@ def test_committed_aggregate_changes_are_ordered_bounded_and_resume_from_exact_c
     assert empty.status == "ready" and not empty.changes and empty.next_cut == final.next_cut
     current = aggregate_page(r, read=RegistryReadConstraint("at_least", first.cut))
     assert current.status == "ready" and current.cut == final.next_cut
+    stale_exact = aggregate_page(r, read=RegistryReadConstraint("exact", first.cut))
+    assert stale_exact.status == "resync_required" and not stale_exact.records
 
 
 def test_change_obligation_before_effect_does_not_emit_a_false_event(reader):

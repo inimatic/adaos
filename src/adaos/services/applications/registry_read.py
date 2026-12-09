@@ -50,8 +50,9 @@ class ApplicationRegistryReadProvider:
     Authorization is checked before source access and again before any result
     is returned. The delegate must belong to trusted ingress; no default
     authorization exists. The current cursor binds the query, actor, scope,
-    policy visibility and epoch/generation. A superseded cut requires resync.
-    Retained exact payloads are explicitly unsupported. The first change
+    policy visibility and epoch/generation. An ``exact`` request succeeds only
+    while its supplied cut is still current; a superseded cut requires resync.
+    This provider does not retain historical exact payloads. The first change
     profile is the unfiltered aggregate collection, not a filtered visibility
     stream or a snapshot of independent placement/operation observations.
     """
@@ -159,7 +160,7 @@ class ApplicationRegistryReadProvider:
         read: RegistryReadConstraint, policy: RegistryPolicyObservation,
         exact_application_id: str | None = None,
     ) -> RegistryPage[dict[str, Any]]:
-        if read.mode in ("exact", "last_known"):
+        if read.mode == "last_known":
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
         options = dict(options)
         aggregate_only = options.pop("aggregate_only")
@@ -221,6 +222,8 @@ class ApplicationRegistryReadProvider:
                 if read.cut is not None:
                     prior = self.cursor_codec.decode(read.cut.token, namespace=_CHANGE_NAMESPACE, query=change_binding,
                         field_mask="aggregate-membership", content_digest=page.change_epoch_id)
+                    if read.mode == "exact" and prior != page.change_sequence:
+                        return self._failure("resync_required", "registry_cut_changed")
                     if prior > page.change_sequence:
                         return self._failure("resync_required", "registry_cut_changed")
             except (OSError, RuntimeError, ValueError, TypeError):
