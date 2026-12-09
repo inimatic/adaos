@@ -153,6 +153,8 @@ def test_ready_empty_and_unavailable_are_not_the_same_read():
         RegistryPage("resync_required", cut, next_cursor="old")
     with pytest.raises(ValueError, match="requires a collection cut"):
         RegistryPage("ready", next_cursor="unbound")
+    with pytest.raises(ValueError, match="ready registry page requires a collection cut"):
+        RegistryPage("ready")
     assert RegistryPage("ready", cut, position=12).position == 12
     with pytest.raises(ValueError, match="display page position"):
         RegistryPage("ready", cut, position=-1)

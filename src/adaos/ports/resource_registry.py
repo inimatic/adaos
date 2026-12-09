@@ -195,6 +195,8 @@ class RegistryPage(Generic[T_co]):
             raise ValueError("failed/resync read cannot expose records or continuation")
         if self.next_cursor is not None and self.cut is None:
             raise ValueError("page continuation requires a collection cut")
+        if self.status == "ready" and self.cut is None:
+            raise ValueError("ready registry page requires a collection cut")
         if self.position is not None and (
             type(self.position) is not int or self.position < 0 or self.status not in ("ready", "stale", "partial")
         ):
