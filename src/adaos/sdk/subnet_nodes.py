@@ -148,7 +148,7 @@ def read_subnet_node_catalog_page(
             "default": {"mode": "current"},
         },
     ] = DEFAULT_REGISTRY_READ,
-    limit: int = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": 100}] = 100,
     cursor: Annotated[str | None, {"maxLength": 4096}] = None,
 ) -> SubnetNodeCatalogPageEnvelope:
     """Read one bounded page of stable node descriptors from the local subnet."""
@@ -182,7 +182,7 @@ def read_subnet_node_catalog_page(
     since="1.5.0",
 )
 def read_subnet_node_catalog_entry(
-    node_id: str,
+    node_id: Annotated[str, {"minLength": 1, "maxLength": 300}],
     *,
     read: Annotated[
         RegistryReadInput,
@@ -221,7 +221,7 @@ def read_subnet_node_catalog_entry(
 def read_subnet_node_changes(
     after: RegistryCutInput,
     *,
-    limit: int = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": 1000}] = 100,
 ) -> SubnetNodeChangesEnvelope:
     """Read bounded descriptor invalidations after a prior page cut."""
     if type(limit) is not int or not 1 <= limit <= 1000:

@@ -202,6 +202,12 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     assert page["output_schema"]["properties"]["result"]["properties"][
         "nodes"
     ]["maxItems"] == 100
+    assert page["input_schema"]["properties"]["limit"]["minimum"] == 1
+    assert page["input_schema"]["properties"]["limit"]["maximum"] == 100
+
+    entry = tools["adaos.sdk.subnet_nodes.read_subnet_node_catalog_entry"]
+    assert entry["input_schema"]["properties"]["node_id"]["minLength"] == 1
+    assert entry["input_schema"]["properties"]["node_id"]["maxLength"] == 300
 
     changes = tools["adaos.sdk.subnet_nodes.read_subnet_node_changes"]
     assert changes["input_schema"]["properties"]["after"]["required"] == [
@@ -212,4 +218,6 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     assert changes["output_schema"]["properties"]["result"]["properties"][
         "changes"
     ]["maxItems"] == 1000
+    assert changes["input_schema"]["properties"]["limit"]["minimum"] == 1
+    assert changes["input_schema"]["properties"]["limit"]["maximum"] == 1000
     assert page["contract"]["capabilities"] == ["subnet.nodes.read"]
