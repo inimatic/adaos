@@ -1980,6 +1980,83 @@ def _new_shutdown_request_id(prefix: str = "runtime.shutdown") -> str:
     return f"{token}.{uuid.uuid4().hex}"
 
 
+def _read_supervisor_forced_stop_marker() -> dict[str, Any] | None:
+    raw_path = str(os.getenv("ADAOS_RUNTIME_FORCED_STOP_MARKER") or "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "path": path,
+            "valid": False,
+            "error": f"{type(exc).__name__}: {exc}"[:500],
+        }
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != "adaos.supervisor.forced_runtime_stop.v1"
+        or not str(payload.get("runtime_instance_id") or "").strip()
+        or payload.get("stage") not in {"forced_terminate", "forced_kill"}
+    ):
+        return {"path": path, "valid": False, "error": "forced_stop_marker_contract_invalid"}
+    return {"path": path, "valid": True, "payload": payload}
+
+
+def _apply_supervisor_forced_stop_marker(
+    snapshot_trust: dict[str, Any], marker: dict[str, Any] | None,
+) -> tuple[dict[str, Any], bool]:
+    if marker is None:
+        return snapshot_trust, False
+    payload = marker.get("payload") if isinstance(marker.get("payload"), dict) else {}
+    previous_runtime_instance_id = str(snapshot_trust.get("runtime_instance_id") or "")
+    matches_previous_runtime = (
+        marker.get("valid") is not True
+        or not previous_runtime_instance_id
+        or str(payload.get("runtime_instance_id") or "") == previous_runtime_instance_id
+    )
+    if not matches_previous_runtime:
+        return snapshot_trust, False
+    reason = (
+        "supervisor_forced_termination"
+        if marker.get("valid") is True
+        else "supervisor_forced_stop_marker_invalid"
+    )
+    result = {
+        **snapshot_trust,
+        "trusted_snapshot": False,
+        "reason": reason,
+        "projection_status": "untrusted_rebuild",
+        "supervisor_forced_stop": (
+            {
+                "runtime_instance_id": payload.get("runtime_instance_id"),
+                "stage": payload.get("stage"),
+                "marked_at": payload.get("marked_at"),
+                "reason": payload.get("reason"),
+            }
+            if marker.get("valid") is True
+            else {"status": "invalid"}
+        ),
+    }
+    return result, True
+
+
+def _consume_supervisor_forced_stop_marker(marker: dict[str, Any] | None) -> None:
+    if marker is None or marker.get("valid") is not True:
+        return
+    path = marker.get("path")
+    if not isinstance(path, Path):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logging.getLogger("adaos.application.registry_projection").warning(
+            "failed to consume supervisor forced-stop marker path=%s", path,
+        )
+
+
 def _application_registry_projection_service():
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
@@ -1989,6 +2066,10 @@ def _application_registry_projection_service():
 def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]:
     service = _application_registry_projection_service()
     previous_trust = service.snapshot_trust_state()
+    forced_stop_marker = _read_supervisor_forced_stop_marker()
+    previous_trust, forced_stop_applied = _apply_supervisor_forced_stop_marker(
+        previous_trust, forced_stop_marker,
+    )
     runtime = _runtime_identity_public_payload()
     epoch = service.start_epoch(
         runtime_instance_id=runtime.get("runtime_instance_id"),
@@ -2002,8 +2083,10 @@ def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]
     app.state.application_registry_projection_epoch_id = epoch["epoch_id"]
     app.state.application_registry_projection_startup = payload
     app.state.application_registry_projection_previous_snapshot_trust = previous_trust
+    app.state.application_registry_projection_forced_stop = forced_stop_applied
     app.state.application_registry_projection_seal_receipt = None
     app.state.application_registry_projection_seal_error = None
+    _consume_supervisor_forced_stop_marker(forced_stop_marker)
     return payload
 
 
