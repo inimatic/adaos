@@ -168,6 +168,11 @@ def _stop_test_family(process):
                                                reason="requires the exact private Go sidecar build")),
 ])
 def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
+    from concurrent.futures import ThreadPoolExecutor
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import connect
+    from adaos.services.realtime_runtime_binding import read_active_binding
+
     source_before = checkout_snapshot()
     assert all(source_before["entrypoints"].values())
 
@@ -255,8 +260,39 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
         return binding[0] if binding else None
 
     def ready(value):
+        admitted = read_active_binding(base / "state/supervisor/realtime-binding.json")
         return (value.get("runtime_state") == "ready" and value.get("managed_matches_source") is True
-                and value.get("runtime_instance_id") and sidecar_pid(value))
+                and value.get("runtime_instance_id") and sidecar_pid(value)
+                and admitted is not None and admitted["runtime_instance_id"] == value["runtime_instance_id"])
+
+    def unavailable_carrier(target):
+        port, path = target
+        started = time.monotonic()
+        with connect(f"ws://127.0.0.1:{port}{path}?token={TOKEN}",
+                     proxy=None, open_timeout=5, close_timeout=1) as peer:
+            # A physical ingress listener may be open even though the current
+            # writer lease has expired. It must not admit a stale Core route.
+            with pytest.raises(ConnectionClosed) as closed:
+                peer.recv(timeout=15)
+            assert closed.value.rcvd is not None
+            assert closed.value.rcvd.code == 1013
+            assert closed.value.rcvd.reason == "runtime_binding_unavailable;retry_after_ms=3000"
+        return {"path": path, "close_code": 1013, "elapsed_ms": round((time.monotonic() - started)*1000)}
+
+    def read_only_command_receipt():
+        started = time.monotonic()
+        with connect(f"ws://127.0.0.1:{ws}/ws?token={TOKEN}",
+                     proxy=None, open_timeout=5, close_timeout=1) as peer:
+            command_id = "fixture.after-supervisor-recovery"
+            peer.send(json.dumps({"ch": "events", "t": "cmd", "id": command_id,
+                                  "kind": "platform.notifications.get", "payload": {"webspace_id": "desktop"}}))
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                message = json.loads(peer.recv(timeout=max(0.1, deadline-time.monotonic())))
+                if message.get("ch") == "events" and message.get("t") == "ack" and message.get("id") == command_id:
+                    assert message.get("ok") is True, "the recovered carrier must deliver a real Core read receipt"
+                    return round((time.monotonic() - started)*1000)
+        pytest.fail("No read receipt through the recovered sidecar carrier")
 
     def core_listener_pid():
         for conn in psutil.net_connections(kind="tcp"):
@@ -336,12 +372,23 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             victim.kill()
             victim.wait(timeout=10)
             process.wait(timeout=10)
+            # Reproduce the missing-Supervisor incident, not just a fast
+            # handover inside the prior eight-second verified binding lease.
+            wait_until(lambda: read_active_binding(base / "state/supervisor/realtime-binding.json"),
+                       lambda value: value is None, seconds=15, label="unrenewed binding expiry")
+            assert core_listener_pid() == previous_core
+            assert fixture_owns(sidecar) and psutil.Process(sidecar).is_running()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                denied = list(pool.map(unavailable_carrier, [(ws, "/ws"), (yws, "/yws/default")]))
+            assert core_listener_pid() == previous_core
+            receipt["binding_expiry"] = {"same_core": True, "same_sidecar": True, "denied": denied}
             process = launch_supervisor()
             inherited = wait_until(status, ready, label="Supervisor crash recovery")
             assert inherited["runtime_instance_id"] == previous["runtime_instance_id"]
             assert sidecar_binding(inherited) == binding
             assert core_listener_pid() == previous_core
-            receipt["steps"].append({**evidence(inherited), "supervisor_recovered": True})
+            receipt["steps"].append({**evidence(inherited), "supervisor_recovered": True,
+                                     "recovered_ws_ack_ms": read_only_command_receipt()})
             previous = inherited
 
             # Kill only the actual fixture-owned child listener. The common
