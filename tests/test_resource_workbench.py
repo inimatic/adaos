@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
@@ -75,6 +76,18 @@ def test_resource_definitions_validate_and_include_dev_tickets_and_demo_metrics(
         assert definition["i18n"]["default_locale"] == "en"
         assert "access" in definition
         assert "privacy" in definition
+
+
+def test_resource_query_does_not_advertise_or_ignore_cursor_pagination(tmp_path: Path) -> None:
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+
+    assert all(definition["query"]["cursor"] is False for definition in service.definitions())
+    with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
+        service.query({"resource_type": "demo.metric", "cursor": "next-page"})
+
+    trace = service.traces(limit=1)[0]
+    assert trace["status"] == "unsupported_query"
+    assert trace["readiness"]["unsupported_fields"] == ["cursor"]
 
 
 def test_resource_workbench_exposes_development_feedback_triage(tmp_path: Path) -> None:

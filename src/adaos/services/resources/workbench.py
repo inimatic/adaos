@@ -61,6 +61,15 @@ def _clone(value: Any) -> Any:
     return json.loads(json.dumps(value, ensure_ascii=False, default=str))
 
 
+def _effective_query_definition(definition: Mapping[str, Any]) -> dict[str, Any]:
+    result = _clone(definition)
+    query = result.get("query")
+    if isinstance(query, dict):
+        # ResourceWorkbenchService has no snapshot/page-cursor implementation.
+        query["cursor"] = False
+    return result
+
+
 def _schema(name: str) -> dict[str, Any]:
     path = Path(__file__).resolve().parents[2] / "abi" / f"{name}.schema.json"
     return json.loads(path.read_text(encoding="utf-8"))
@@ -225,7 +234,7 @@ def _dev_ticket_definition() -> dict[str, Any]:
                 "search",
             ],
             "sort": ["updated_at", "severity", "relevance"],
-            "cursor": True,
+            "cursor": False,
             "include": ["evidence", "artifacts", "history", "comments", "traces"],
         },
         "operations": [
@@ -372,7 +381,7 @@ def _demo_metric_note_definition() -> dict[str, Any]:
             "default": "normal",
             "filters": ["id", "metric_id", "status", "search", "fixture", "role"],
             "sort": ["updated_at", "metric_id"],
-            "cursor": True,
+            "cursor": False,
             "include": ["history", "trace"],
         },
         "operations": [
@@ -436,7 +445,7 @@ def _demo_metric_event_definition() -> dict[str, Any]:
             "default": "latest",
             "filters": ["semantic_type", "resource_type", "record_ref", "search", "role"],
             "sort": ["occurred_at"],
-            "cursor": True,
+            "cursor": False,
             "include": ["payload"],
         },
         "operations": [
@@ -489,7 +498,7 @@ def _development_feedback_definition() -> dict[str, Any]:
                 "role",
             ],
             "sort": ["updated_at", "category", "impact"],
-            "cursor": True,
+            "cursor": False,
             "include": ["evidence", "relations", "comments", "history", "promotion"],
         },
         "operations": [
@@ -585,7 +594,7 @@ def _context_resource_definition(
             "default": "latest",
             "filters": [*filters, "search", "role"],
             "sort": ["updated_at", "created_at", "recorded_at"],
-            "cursor": True,
+            "cursor": False,
             "include": ["provenance", "access_decisions", "cost", "content_ref"],
         },
         "operations": [dict(item) for item in operations],
@@ -722,24 +731,26 @@ class ResourceWorkbenchService:
         return self.root / ".workbench.lock"
 
     def definitions(self) -> list[dict[str, Any]]:
+        definitions = [
+            _dev_ticket_definition(),
+            _development_feedback_definition(),
+            _demo_metric_definition(),
+            _demo_metric_note_definition(),
+            _demo_metric_event_definition(),
+            *_context_resource_definitions(),
+            *self._locals().definitions(),
+            *self._prototypes().definitions(),
+        ]
         return sorted(
-            [
-                _dev_ticket_definition(),
-                _development_feedback_definition(),
-                _demo_metric_definition(),
-                _demo_metric_note_definition(),
-                _demo_metric_event_definition(),
-                *_context_resource_definitions(),
-                *self._locals().definitions(),
-                *self._prototypes().definitions(),
-            ],
+            (_effective_query_definition(item) for item in definitions),
             key=lambda item: item["resource_type"],
         )
 
     def definition(self, resource_type: str) -> dict[str, Any] | None:
         token = _text(resource_type)
         if token.startswith("prototype."):
-            return self._prototypes().definition(token)
+            definition = self._prototypes().definition(token)
+            return _effective_query_definition(definition) if definition else None
         for definition in self.definitions():
             if definition["resource_type"] == token:
                 return _clone(definition)
@@ -770,6 +781,7 @@ class ResourceWorkbenchService:
         filters = _mapping(request.get("filters"))
         search = _text(request.get("search") or filters.get("search"))
         unsupported = sorted(set(filters) - _query_filter_set(definition))
+        unsupported_fields = ["cursor"] if request.get("cursor") else []
         started_at = _now()
         trace_base = {
             "schema": RESOURCE_TRACE_SCHEMA,
@@ -782,16 +794,26 @@ class ResourceWorkbenchService:
             "request": request,
             "started_at": started_at,
         }
-        if unsupported:
+        if unsupported or unsupported_fields:
+            readiness = {"state": "unsupported_query"}
+            result: dict[str, Any] = {}
+            if unsupported:
+                readiness["unsupported_filters"] = unsupported
+                result["unsupported_filters"] = unsupported
+            if unsupported_fields:
+                readiness["unsupported_fields"] = unsupported_fields
+                result["unsupported_fields"] = unsupported_fields
             trace = {
                 **trace_base,
                 "status": "unsupported_query",
-                "readiness": {"state": "unsupported_query", "unsupported_filters": unsupported},
-                "result": {"unsupported_filters": unsupported},
+                "readiness": readiness,
+                "result": result,
                 "completed_at": _now(),
             }
             self._append_trace(trace)
-            raise ValueError(f"unsupported resource query filters: {', '.join(unsupported)}")
+            if unsupported:
+                raise ValueError(f"unsupported resource query filters: {', '.join(unsupported)}")
+            raise ValueError(f"unsupported resource query fields: {', '.join(unsupported_fields)}")
         try:
             items = self._query_items(
                 resource_type,
