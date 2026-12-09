@@ -9,6 +9,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
     MAX_REGISTRY_REVISION_LENGTH,
+    MAX_REGISTRY_VISIBILITY_REF_LENGTH,
     RegistryChange,
     RegistryChangeBatch,
     RegistryCursorCodec,
@@ -23,10 +24,15 @@ from adaos.ports.resource_registry import (
 def test_registry_policy_and_cursor_dependencies_have_common_shapes():
     assert RegistryPolicyObservation(False).allowed is False
     assert RegistryPolicyObservation(True, "visibility:owner-v1").visibility_ref == "visibility:owner-v1"
+    assert len(RegistryPolicyObservation(
+        True, "v" * MAX_REGISTRY_VISIBILITY_REF_LENGTH
+    ).visibility_ref) == MAX_REGISTRY_VISIBILITY_REF_LENGTH
     with pytest.raises(ValueError):
         RegistryPolicyObservation(1, "visibility:owner-v1")
     with pytest.raises(ValueError):
         RegistryPolicyObservation(True, " ")
+    with pytest.raises(ValueError, match="maximum length"):
+        RegistryPolicyObservation(False, "v" * (MAX_REGISTRY_VISIBILITY_REF_LENGTH + 1))
     codec = RegistryCursorCodec(lambda **_: "cursor", lambda **_: 0)
     assert callable(codec.encode) and callable(codec.decode)
     with pytest.raises(ValueError):

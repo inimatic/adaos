@@ -32,6 +32,7 @@ MAX_REGISTRY_CURSOR_LENGTH = 4096
 MAX_REGISTRY_EVENT_REF_LENGTH = 200
 MAX_REGISTRY_RESOURCE_REF_LENGTH = 320
 MAX_REGISTRY_REVISION_LENGTH = 200
+MAX_REGISTRY_VISIBILITY_REF_LENGTH = 200
 MAX_REGISTRY_PAGE_ITEMS = 100
 DEFAULT_REGISTRY_PAGE_ITEMS = 100
 MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
@@ -65,6 +66,8 @@ class RegistryPolicyObservation:
             raise ValueError("registry policy decision must be boolean")
         if not isinstance(self.visibility_ref, str):
             raise ValueError("registry policy visibility ref must be a string")
+        if len(self.visibility_ref) > MAX_REGISTRY_VISIBILITY_REF_LENGTH:
+            raise ValueError("registry policy visibility ref exceeds the maximum length")
         if self.allowed and not self.visibility_ref.strip():
             raise ValueError("allowed registry policy requires a visibility ref")
 
