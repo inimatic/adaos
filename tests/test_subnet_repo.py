@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
+
 from adaos.adapters.db.sqlite_store import (
     SQLite,
     SQLiteKV,
@@ -30,6 +32,215 @@ def test_reopening_current_schemas_does_not_issue_ddl(tmp_path: Path) -> None:
 
     after = sqlite_connection_diagnostics_snapshot()["write_statement_total"]
     assert after == before
+
+
+def test_node_registry_cut_and_revision_track_only_stable_descriptor_changes(
+    tmp_path: Path,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    node = {
+        "node_id": "member-1",
+        "subnet_id": "alpha",
+        "roles": ["member", "worker"],
+        "hostname": "kitchen",
+        "base_url": "http://member-1.local",
+        "node_state": "ready",
+        "last_seen": 1.0,
+    }
+
+    repo.upsert_node(node)
+    initial = repo.node_registry_snapshot()
+    assert initial["sequence"] == 1
+    assert initial["records"] == ({
+        "node_id": "member-1",
+        "subnet_id": "alpha",
+        "roles": ("member", "worker"),
+        "hostname": "kitchen",
+        "resource_revision": 1,
+    },)
+    first = repo.node_registry_changes(
+        epoch_id=initial["epoch_id"], after_sequence=0, limit=1,
+    )
+    assert first["status"] == "ready"
+    assert first["sequence"] == first["current_sequence"] == 1
+    assert first["changes"][0]["kind"] == "upsert"
+    assert first["changes"][0]["resource_revision"] == 1
+
+    # Ordering, endpoint and liveness are observations; they do not revise the
+    # stable owner descriptor or create a synthetic registry event.
+    repo.upsert_node({
+        **node,
+        "roles": ["worker", "member"],
+        "base_url": "http://member-2.local",
+        "node_state": "limited",
+        "last_seen": 2.0,
+    })
+    unchanged = repo.node_registry_snapshot()
+    assert unchanged["sequence"] == 1
+    assert unchanged["records"][0]["resource_revision"] == 1
+
+    repo.upsert_node({**node, "roles": ["member", "worker", "admin"]})
+    changed = repo.node_registry_snapshot()
+    assert changed["sequence"] == 2
+    assert changed["records"][0]["resource_revision"] == 2
+    second = repo.node_registry_changes(
+        epoch_id=changed["epoch_id"], after_sequence=1, limit=1,
+    )
+    assert second["status"] == "ready"
+    assert second["changes"][0]["sequence"] == 2
+    assert second["changes"][0]["resource_revision"] == 2
+
+
+def test_node_registry_clear_rotates_epoch_and_old_cut_requires_resync(
+    tmp_path: Path,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    repo.upsert_node({
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "kitchen", "last_seen": 1.0,
+    })
+    previous = repo.node_registry_snapshot()
+
+    repo.clear_all()
+
+    current = repo.node_registry_snapshot()
+    assert current["epoch_id"] != previous["epoch_id"]
+    assert current["sequence"] == 0
+    assert current["records"] == ()
+    result = repo.node_registry_changes(
+        epoch_id=previous["epoch_id"], after_sequence=previous["sequence"], limit=10,
+    )
+    assert result["status"] == "resync_required"
+    assert result["changes"] == ()
+
+
+def test_node_registry_change_pages_advance_and_change_failure_rolls_back_owner(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    node = {
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "kitchen", "last_seen": 1.0,
+    }
+    repo.upsert_node(node)
+    initial = repo.node_registry_snapshot()
+    repo.upsert_node({**node, "node_id": "member-2"})
+    repo.upsert_node({**node, "node_id": "member-3"})
+
+    first = repo.node_registry_changes(
+        epoch_id=initial["epoch_id"], after_sequence=1, limit=1,
+    )
+    assert first["status"] == "ready"
+    assert first["sequence"] == 2
+    assert first["has_more"] is True
+    second = repo.node_registry_changes(
+        epoch_id=initial["epoch_id"], after_sequence=first["sequence"], limit=1,
+    )
+    assert second["status"] == "ready"
+    assert second["sequence"] == 3
+    assert second["has_more"] is False
+
+    def fail_append(*_args, **_kwargs):
+        raise OSError("change ledger unavailable")
+
+    monkeypatch.setattr(repo, "_append_node_registry_change", fail_append)
+    with pytest.raises(OSError, match="change ledger unavailable"):
+        repo.upsert_node({**node, "roles": ["member", "admin"]})
+    after_failure = repo.node_registry_snapshot()
+    assert after_failure["sequence"] == 3
+    assert after_failure["records"][0]["roles"] == ("member",)
+    assert after_failure["records"][0]["resource_revision"] == 1
+
+
+def test_node_registry_retention_requires_resync_for_expired_cut(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    from adaos.services.registry import subnet_repo as subnet_repo_module
+
+    monkeypatch.setattr(subnet_repo_module, "_NODE_CHANGE_RETENTION", 2)
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    for index in range(3):
+        repo.upsert_node({
+            "node_id": f"member-{index}", "subnet_id": "alpha",
+            "roles": ["member"], "hostname": f"member-{index}",
+            "last_seen": float(index),
+        })
+
+    snapshot = repo.node_registry_snapshot()
+    expired = repo.node_registry_changes(
+        epoch_id=snapshot["epoch_id"], after_sequence=0, limit=10,
+    )
+    assert expired["status"] == "resync_required"
+    retained = repo.node_registry_changes(
+        epoch_id=snapshot["epoch_id"], after_sequence=1, limit=10,
+    )
+    assert retained["status"] == "ready"
+    assert [item["sequence"] for item in retained["changes"]] == [2, 3]
+
+
+def test_node_registry_change_gap_requires_resync(tmp_path: Path) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    repo = SubnetRepo(sql)
+    for index in range(3):
+        repo.upsert_node({
+            "node_id": f"member-{index}", "subnet_id": "alpha",
+            "roles": ["member"], "hostname": f"member-{index}",
+            "last_seen": float(index),
+        })
+    snapshot = repo.node_registry_snapshot()
+    with sql.connect() as con:
+        con.execute("DELETE FROM subnet_node_registry_changes WHERE sequence=2")
+        con.commit()
+
+    result = repo.node_registry_changes(
+        epoch_id=snapshot["epoch_id"], after_sequence=0, limit=10,
+    )
+    assert result["status"] == "resync_required"
+    assert result["changes"] == ()
+
+
+def test_legacy_node_rows_migrate_without_fabricating_historical_changes(
+    tmp_path: Path,
+) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    repo = SubnetRepo(sql)
+    node = {
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "kitchen", "last_seen": 1.0,
+    }
+    repo.upsert_node(node)
+    with sql.connect() as con:
+        con.execute("DROP TABLE subnet_node_registry_changes")
+        con.execute("DROP TABLE subnet_node_registry_state")
+        con.execute("ALTER TABLE subnet_nodes DROP COLUMN resource_revision")
+        con.commit()
+
+    migrated = SubnetRepo(sql)
+    snapshot = migrated.node_registry_snapshot()
+    assert snapshot["sequence"] == 0
+    assert snapshot["records"][0]["resource_revision"] == 1
+    assert migrated.node_registry_changes(
+        epoch_id=snapshot["epoch_id"], after_sequence=0, limit=10,
+    )["changes"] == ()
+
+    migrated.upsert_node({**node, "roles": ["member", "admin"]})
+    after_update = migrated.node_registry_snapshot()
+    assert after_update["sequence"] == 1
+    assert after_update["records"][0]["resource_revision"] == 2
+
+
+@pytest.mark.parametrize(
+    ("epoch_id", "after_sequence", "limit"),
+    [("", 0, 1), ("epoch", True, 1), ("epoch", -1, 1), ("epoch", 0, 0), ("epoch", 0, 1001)],
+)
+def test_node_registry_change_request_is_bounded(
+    tmp_path: Path, epoch_id: str, after_sequence: int, limit: int,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    with pytest.raises(ValueError):
+        repo.node_registry_changes(
+            epoch_id=epoch_id, after_sequence=after_sequence, limit=limit,
+        )
 
 
 def test_touch_heartbeat_does_not_rewrite_unchanged_capacity(tmp_path: Path) -> None:

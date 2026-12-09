@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 from adaos.adapters.db.sqlite_store import SQLite
@@ -18,6 +19,7 @@ def _sqlite_locked(exc: BaseException) -> bool:
 
 
 _DURABLE_HEARTBEAT_INTERVAL_S = 120.0
+_NODE_CHANGE_RETENTION = 10_000
 
 
 def _configure_reconstructible_projection_write(con: Any) -> None:
@@ -355,6 +357,11 @@ class SubnetRepo:
             "accent_index",
             "created_at",
             "updated_at",
+            "resource_revision",
+        },
+        "subnet_node_registry_state": {"singleton", "epoch_id", "sequence"},
+        "subnet_node_registry_changes": {
+            "sequence", "node_id", "kind", "resource_revision", "changed_at",
         },
         "subnet_capacity_io": {
             "node_id",
@@ -424,10 +431,17 @@ class SubnetRepo:
                   node_state  TEXT NOT NULL DEFAULT 'ready',
                   last_seen   REAL,
                   created_at  REAL NOT NULL,
-                  updated_at  REAL NOT NULL
+                  updated_at  REAL NOT NULL,
+                  resource_revision INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
+            try:
+                con.execute(
+                    "ALTER TABLE subnet_nodes ADD COLUMN resource_revision INTEGER NOT NULL DEFAULT 1"
+                )
+            except Exception:
+                pass
             try:
                 con.execute("ALTER TABLE subnet_nodes ADD COLUMN node_state TEXT NOT NULL DEFAULT 'ready'")
             except Exception:
@@ -504,6 +518,30 @@ class SubnetRepo:
                 )
                 """
             )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS subnet_node_registry_state (
+                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                  epoch_id TEXT NOT NULL,
+                  sequence INTEGER NOT NULL CHECK (sequence >= 0)
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS subnet_node_registry_changes (
+                  sequence INTEGER PRIMARY KEY,
+                  node_id TEXT NOT NULL,
+                  kind TEXT NOT NULL CHECK (kind IN ('upsert', 'remove')),
+                  resource_revision INTEGER NOT NULL CHECK (resource_revision >= 1),
+                  changed_at REAL NOT NULL
+                )
+                """
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO subnet_node_registry_state(singleton, epoch_id, sequence) VALUES(1, ?, 0)",
+                (uuid.uuid4().hex,),
+            )
             con.commit()
 
     def _next_display_index(self, con) -> int:
@@ -538,6 +576,40 @@ class SubnetRepo:
         return existing_index, existing_accent
 
     # -------------------- nodes --------------------
+    @staticmethod
+    def _node_descriptor(
+        node_id: str, subnet_id: str, roles: list[str], hostname: Any,
+    ) -> tuple[Any, ...]:
+        # Liveness, runtime, capacity and endpoint observations have independent
+        # freshness. This owner revision covers only stable directory identity.
+        return (node_id, subnet_id, tuple(sorted(set(roles))), str(hostname or "").strip())
+
+    @staticmethod
+    def _append_node_registry_change(
+        con: Any, *, node_id: str, kind: str, resource_revision: int, changed_at: float,
+    ) -> int:
+        row = con.execute(
+            "SELECT epoch_id, sequence FROM subnet_node_registry_state WHERE singleton=1"
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("subnet node registry state is unavailable")
+        sequence = int(row[1]) + 1
+        con.execute(
+            "UPDATE subnet_node_registry_state SET sequence=? WHERE singleton=1",
+            (sequence,),
+        )
+        con.execute(
+            "INSERT INTO subnet_node_registry_changes("
+            "sequence, node_id, kind, resource_revision, changed_at) VALUES(?,?,?,?,?)",
+            (sequence, node_id, kind, resource_revision, changed_at),
+        )
+        if sequence > _NODE_CHANGE_RETENTION:
+            con.execute(
+                "DELETE FROM subnet_node_registry_changes WHERE sequence<=?",
+                (sequence - _NODE_CHANGE_RETENTION,),
+            )
+        return sequence
+
     def upsert_node(self, node: Dict[str, Any]) -> None:
         node_id = str(node.get("node_id"))
         subnet_id = str(node.get("subnet_id") or "")
@@ -549,16 +621,34 @@ class SubnetRepo:
         last_seen = float(node.get("last_seen") or 0.0)
         now = _now()
         with self.sql.connect() as con:
+            _configure_reconstructible_projection_write(con)
+            con.execute("BEGIN IMMEDIATE")
+            previous = con.execute(
+                "SELECT subnet_id, roles_json, hostname, resource_revision FROM subnet_nodes WHERE node_id=?",
+                (node_id,),
+            ).fetchone()
+            previous_descriptor = None
+            previous_revision = 0
+            if previous is not None:
+                previous_roles = json.loads(previous[1] or "[]")
+                previous_descriptor = self._node_descriptor(
+                    node_id, str(previous[0] or ""), previous_roles, previous[2],
+                )
+                previous_revision = int(previous[3] or 1)
+            descriptor = self._node_descriptor(node_id, subnet_id, role_items, hostname)
+            changed = previous_descriptor != descriptor
+            resource_revision = (
+                1 if previous is None else previous_revision + (1 if changed else 0)
+            )
             display_index, accent_index = self._assigned_display_fields(
                 con,
                 node_id=node_id,
                 roles=role_items,
             )
-            _configure_reconstructible_projection_write(con)
             con.execute(
                 """
-                INSERT INTO subnet_nodes(node_id, subnet_id, roles_json, hostname, base_url, node_state, last_seen, display_index, accent_index, created_at, updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO subnet_nodes(node_id, subnet_id, roles_json, hostname, base_url, node_state, last_seen, display_index, accent_index, created_at, updated_at, resource_revision)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(node_id) DO UPDATE SET
                   subnet_id=excluded.subnet_id,
                   roles_json=excluded.roles_json,
@@ -568,7 +658,8 @@ class SubnetRepo:
                   last_seen=excluded.last_seen,
                   display_index=COALESCE(subnet_nodes.display_index, excluded.display_index),
                   accent_index=COALESCE(subnet_nodes.accent_index, excluded.accent_index),
-                  updated_at=excluded.updated_at
+                  updated_at=excluded.updated_at,
+                  resource_revision=excluded.resource_revision
                 """,
                 (
                     node_id,
@@ -582,9 +673,108 @@ class SubnetRepo:
                     accent_index,
                     now,
                     now,
+                    resource_revision,
                 ),
             )
+            if changed:
+                self._append_node_registry_change(
+                    con,
+                    node_id=node_id,
+                    kind="upsert",
+                    resource_revision=resource_revision,
+                    changed_at=now,
+                )
             con.commit()
+
+    def node_registry_snapshot(self) -> dict[str, Any]:
+        """Read stable node descriptors and their owner cut in one SQLite snapshot."""
+        with self.sql.connect(read_only=True) as con:
+            con.execute("BEGIN")
+            state = con.execute(
+                "SELECT epoch_id, sequence FROM subnet_node_registry_state WHERE singleton=1"
+            ).fetchone()
+            rows = con.execute(
+                "SELECT node_id, subnet_id, roles_json, hostname, resource_revision "
+                "FROM subnet_nodes ORDER BY node_id"
+            ).fetchall()
+            if state is None:
+                raise RuntimeError("subnet node registry state is unavailable")
+        return {
+            "epoch_id": str(state[0]),
+            "sequence": int(state[1]),
+            "records": tuple(
+                {
+                    "node_id": str(row[0]),
+                    "subnet_id": str(row[1]),
+                    "roles": tuple(sorted(set(json.loads(row[2] or "[]")))),
+                    "hostname": str(row[3] or "").strip() or None,
+                    "resource_revision": int(row[4]),
+                }
+                for row in rows
+            ),
+        }
+
+    def node_registry_changes(
+        self, *, epoch_id: str, after_sequence: int, limit: int,
+    ) -> dict[str, Any]:
+        """Read a bounded owner-local change slice; stale cuts require resync."""
+        if not isinstance(epoch_id, str) or not epoch_id.strip():
+            raise ValueError("node registry epoch is required")
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("invalid node registry sequence")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid node registry change limit")
+        with self.sql.connect(read_only=True) as con:
+            con.execute("BEGIN")
+            state = con.execute(
+                "SELECT epoch_id, sequence FROM subnet_node_registry_state WHERE singleton=1"
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("subnet node registry state is unavailable")
+            current_epoch, current_sequence = str(state[0]), int(state[1])
+            minimum = con.execute(
+                "SELECT MIN(sequence) FROM subnet_node_registry_changes"
+            ).fetchone()[0]
+            if current_epoch != epoch_id or after_sequence > current_sequence:
+                resync = True
+            elif minimum is not None and after_sequence < int(minimum) - 1:
+                resync = True
+            else:
+                resync = False
+                rows = con.execute(
+                    "SELECT sequence, node_id, kind, resource_revision, changed_at "
+                    "FROM subnet_node_registry_changes WHERE sequence>? ORDER BY sequence LIMIT ?",
+                    (after_sequence, limit + 1),
+                ).fetchall()
+                expected_rows = min(limit + 1, current_sequence - after_sequence)
+                if len(rows) != expected_rows:
+                    resync = True
+                expected_sequence = after_sequence + 1
+                for row in rows:
+                    if int(row[0]) != expected_sequence or int(row[0]) > current_sequence:
+                        resync = True
+                        break
+                    expected_sequence += 1
+                if not rows and after_sequence < current_sequence:
+                    resync = True
+        if resync:
+            return {
+                "status": "resync_required", "epoch_id": current_epoch,
+                "sequence": current_sequence, "current_sequence": current_sequence,
+                "changes": (), "has_more": False,
+            }
+        has_more = len(rows) > limit
+        changes = rows[:limit]
+        next_sequence = int(changes[-1][0]) if changes else after_sequence
+        return {
+            "status": "ready", "epoch_id": current_epoch,
+            "sequence": next_sequence, "current_sequence": current_sequence,
+            "changes": tuple({
+                "sequence": int(row[0]), "node_id": str(row[1]), "kind": str(row[2]),
+                "resource_revision": int(row[3]), "changed_at": float(row[4]),
+            } for row in changes),
+            "has_more": has_more,
+        }
 
     def touch_heartbeat(
         self,
@@ -969,11 +1159,17 @@ class SubnetRepo:
 
     def clear_all(self) -> None:
         with self.sql.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             con.execute("DELETE FROM subnet_capacity_io")
             con.execute("DELETE FROM subnet_capacity_skills")
             con.execute("DELETE FROM subnet_capacity_scenarios")
             con.execute("DELETE FROM subnet_runtime_projection")
             con.execute("DELETE FROM subnet_nodes")
+            con.execute("DELETE FROM subnet_node_registry_changes")
+            con.execute(
+                "UPDATE subnet_node_registry_state SET epoch_id=?, sequence=0 WHERE singleton=1",
+                (uuid.uuid4().hex,),
+            )
             con.commit()
         self._runtime_projection_cache.clear()
         self._io_capacity_cache.clear()
