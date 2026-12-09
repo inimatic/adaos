@@ -100,6 +100,35 @@ def _bounded_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"[:2000]
 
 
+def _application_registry_startup_status(
+    snapshot_trust: Mapping[str, Any],
+    runtime_start_trust: Mapping[str, Any],
+    navigation: Mapping[str, Any],
+) -> tuple[str, str | None]:
+    """Summarize current navigation readiness without conflating snapshot trust."""
+    if str(snapshot_trust.get("projection_status") or "") == "invalid":
+        return "invalid", str(snapshot_trust.get("reason") or "projection_invalid")
+
+    navigation_status = str(navigation.get("status") or "")
+    if navigation_status == "ready":
+        pending = navigation.get("pending_intents")
+        if type(pending) is not int or pending < 0:
+            return "degraded", "navigation_pending_state_invalid"
+        if pending:
+            return "degraded", "navigation_authority_obligations_pending"
+        if navigation.get("operations_ready") is not True:
+            return "degraded", "operation_projection_unprepared"
+        return "ready", None
+
+    if navigation_status in {"unprepared", "rebuilding"}:
+        if runtime_start_trust.get("trusted_snapshot") is True:
+            return "warming", "navigation_profile_not_ready"
+        reason = str(runtime_start_trust.get("reason") or "").strip()
+        return "untrusted_rebuild", reason or "prior_snapshot_untrusted"
+
+    return "degraded", "navigation_status_unknown"
+
+
 def _record_payload(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -2163,6 +2192,10 @@ class ApplicationRegistryProjection:
             and str(epoch.get("shutdown_kind") or "") == "graceful"
             else None
         )
+        navigation = self.navigation.diagnostics()
+        startup_status, startup_status_reason = _application_registry_startup_status(
+            trust, runtime_start_trust, navigation,
+        )
         return {
             "schema": "adaos.application.registry_projection.diagnostics.v1",
             "db_path": str(self.db_path),
@@ -2170,7 +2203,9 @@ class ApplicationRegistryProjection:
             "trusted_snapshot": trust,
             "runtime_start_snapshot_trust": runtime_start_trust,
             "projection_status": trust.get("projection_status", "warming"),
-            "navigation": self.navigation.diagnostics(),
+            "startup_status": startup_status,
+            "startup_status_reason": startup_status_reason,
+            "navigation": navigation,
             "epoch": epoch,
             "seal_receipt": seal_receipt,
             "source_counts": [

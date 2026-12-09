@@ -5,10 +5,13 @@ from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from adaos.apps.api import application_registry_projection as registry_api
 from adaos.apps.api.auth import require_token
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.application_registry_projection import _application_registry_startup_status
+from adaos.services.applications.store import ApplicationStore
 
 
 def test_application_registry_projection_diagnostics_api_uses_runtime_state(
@@ -35,3 +38,73 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     assert payload["epoch"]["epoch_id"] == epoch["epoch_id"]
     assert payload["seal_receipt"]["shutdown_request_id"] == "shutdown.api"
     assert payload["query_sources"]["application_installed_summaries"] == "sqlite_projection"
+    assert payload["startup_status"] == "untrusted_rebuild"
+
+
+def test_application_registry_diagnostics_require_prepared_operations(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    service = ApplicationRegistryProjection(state_dir)
+    service.start_epoch(runtime_instance_id="runtime.ready")
+    service.navigation.rebuild(ApplicationStore(state_dir))
+
+    rebuilding = service.diagnostics()
+
+    assert rebuilding["trusted_snapshot"]["projection_status"] == "untrusted_rebuild"
+    assert rebuilding["navigation"]["status"] == "ready"
+    assert rebuilding["navigation"]["operations_ready"] is False
+    assert rebuilding["startup_status"] == "degraded"
+    assert rebuilding["startup_status_reason"] == "operation_projection_unprepared"
+
+    service.navigation.rebuild_operations(ApplicationStore(state_dir))
+    ready = service.diagnostics()
+
+    assert ready["trusted_snapshot"]["projection_status"] == "untrusted_rebuild"
+    assert ready["navigation"]["operations_ready"] is True
+    assert ready["startup_status"] == "ready"
+    assert ready["startup_status_reason"] is None
+
+
+def test_application_registry_diagnostics_report_warming_from_trusted_snapshot(
+    tmp_path: Path,
+) -> None:
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    previous_epoch = service.start_epoch(runtime_instance_id="runtime.previous")
+    service.seal_epoch(previous_epoch["epoch_id"], shutdown_request_id="shutdown.previous")
+    previous_trust = service.snapshot_trust_state()
+
+    service.start_epoch(
+        runtime_instance_id="runtime.current",
+        previous_snapshot_trust=previous_trust,
+    )
+    diagnostics = service.diagnostics()
+
+    assert diagnostics["trusted_snapshot"]["reason"] == "epoch_open"
+    assert diagnostics["runtime_start_snapshot_trust"]["trusted_snapshot"] is True
+    assert diagnostics["navigation"]["status"] == "unprepared"
+    assert diagnostics["startup_status"] == "warming"
+    assert diagnostics["startup_status_reason"] == "navigation_profile_not_ready"
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "runtime_start", "navigation", "expected"),
+    [
+        ({"projection_status": "invalid", "reason": "sqlite_integrity_failed"}, {}, {},
+         ("invalid", "sqlite_integrity_failed")),
+        ({"projection_status": "untrusted_rebuild"}, {},
+         {"status": "ready", "pending_intents": 0, "operations_ready": True},
+         ("ready", None)),
+        ({}, {}, {"status": "ready", "pending_intents": 1, "operations_ready": True},
+         ("degraded", "navigation_authority_obligations_pending")),
+        ({}, {}, {"status": "ready", "pending_intents": 0, "operations_ready": False},
+         ("degraded", "operation_projection_unprepared")),
+        ({}, {"trusted_snapshot": True}, {"status": "unprepared"},
+         ("warming", "navigation_profile_not_ready")),
+        ({}, {"trusted_snapshot": False, "reason": "seal_incomplete"}, {"status": "rebuilding"},
+         ("untrusted_rebuild", "seal_incomplete")),
+        ({}, {}, {"status": "unexpected"}, ("degraded", "navigation_status_unknown")),
+    ],
+)
+def test_application_registry_startup_status_maps_owner_observations(
+    snapshot, runtime_start, navigation, expected,
+) -> None:
+    assert _application_registry_startup_status(snapshot, runtime_start, navigation) == expected
