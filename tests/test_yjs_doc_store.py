@@ -52,6 +52,36 @@ async def test_async_get_ydoc_uses_diff_writeback() -> None:
         reset_ystore_for_webspace(webspace_id)
 
 
+async def test_detached_navigation_store_fence_is_after_metadata_await(monkeypatch):
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = _webspace_id("detached-navigation-fence")
+    store = get_ystore_for_webspace(webspace_id)
+    first, newer = "nav:first", "nav:newer"
+    assert convergence.claim_navigation(webspace_id, first)
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        doc.get_map("ui").set(txn, "current_scenario", "first")
+    update = bytes(Y.encode_state_as_update(doc))
+
+    async def metadata():
+        assert convergence.claim_navigation(webspace_id, newer)
+        return b""
+
+    monkeypatch.setattr(store, "get_metadata", metadata)
+    try:
+        async with ystore_write_metadata(governed=True):
+            with pytest.raises(convergence.NavigationSuperseded):
+                await store.write_update(update, update_kind="diff", notify=False,
+                                         expected_navigation_id=first)
+            assert store.runtime_snapshot()["update_log_entries"] == 0
+            assert await store.write_update(update, update_kind="diff", notify=False,
+                                            expected_navigation_id=newer)
+        assert store.runtime_snapshot()["update_log_entries"] == 1
+    finally:
+        reset_ystore_for_webspace(webspace_id)
+
+
 async def test_pending_action_history_survives_room_eviction_before_observer_write(monkeypatch, tmp_path) -> None:
     from adaos.services import pending_actions
 

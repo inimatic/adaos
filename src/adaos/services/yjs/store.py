@@ -1040,6 +1040,7 @@ class AdaosMemoryYStore(BaseYStore):
         update_kind: str = "raw",
         notify: bool = True,
         state_vector: bytes | None = None,
+        expected_navigation_id: str | None = None,
     ) -> bool:
         """
         Append one already-encoded Yjs update to the in-memory log.
@@ -1050,6 +1051,7 @@ class AdaosMemoryYStore(BaseYStore):
         from adaos.services.yjs.sidecar_authority import (
             assert_python_yjs_write_authority,
         )
+        from adaos.services.yjs.projection_convergence import navigation_commit
 
         await assert_python_yjs_write_authority(self.path)
         payload = bytes(data or b"")
@@ -1085,7 +1087,12 @@ class AdaosMemoryYStore(BaseYStore):
                 _log.debug("failed to apply YStore primary-doc governance webspace=%s", self.path, exc_info=True)
         auto_backup_reason: str | None = None
         auto_backup_debounce_override: float | None = None
-        with self._lock:
+        # A detached navigation stages an independent document. Its update
+        # must acquire the latest-intent fence at the actual store mutation,
+        # after any metadata/authority awaits, not only before dispatch.
+        with navigation_commit(self.path, expected_navigation_id), self._lock:
+            if expected_navigation_id and self._evicted:
+                return False
             was_empty = not self._updates
             self._write_total += 1
             if update_kind == "diff":

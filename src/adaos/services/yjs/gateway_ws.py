@@ -8243,7 +8243,7 @@ async def _apply_room_materialized_payload(
         import y_py as Y  # pylint: disable=import-outside-toplevel
         from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
             WebspaceScenarioRuntime, commit_materialization_publication,
-            _raise_if_rebuild_request_superseded,
+            _raise_if_rebuild_request_superseded, validate_materialization_publication,
         )
 
         stage_started = time.perf_counter()
@@ -8331,6 +8331,10 @@ async def _apply_room_materialized_payload(
                 "apply_summary": apply_summary,
                 "phase_timings_ms": phase_timings_ms,
             }
+        if navigation_id:
+            validate_materialization_publication(
+                publication, request_id=navigation_id, scenario_id=payload_scenario,
+            )
         payload_ui = payload.get("ui") if isinstance(payload.get("ui"), Mapping) else {}
         committed_scenario = str(
             payload_ui.get("current_scenario")
@@ -8623,6 +8627,7 @@ def _apply_materialized_payload_detached_sync(
     phase_timings_ms: dict[str, float] = {}
     ydoc_timings_ms: dict[str, float] = {}
     worker_thread_id = threading.get_ident()
+    navigation_id = str(payload.get("navigation_id") or "").strip()
     try:
         import y_py as Y  # pylint: disable=import-outside-toplevel
         from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime  # pylint: disable=import-outside-toplevel
@@ -8633,6 +8638,7 @@ def _apply_materialized_payload_detached_sync(
         snapshot: dict[str, Any] = {"ready": False}
         with get_ydoc(
             webspace_id,
+            read_only=bool(navigation_id),
             timings=ydoc_timings_ms,
             timing_prefix="detached_",
             load_mark_roots=["ui", "data", "registry", "runtime"],
@@ -8655,7 +8661,7 @@ def _apply_materialized_payload_detached_sync(
                     webspace_id,
                     payload,
                     materialization_identity=materialization_identity,
-                    **({"expected_request_id": str(payload["navigation_id"])} if payload.get("navigation_id") else {}),
+                    **({"expected_request_id": navigation_id, "defer_publication": True} if navigation_id else {}),
                 )
             phase_timings_ms["branch_apply"] = _elapsed_ms_since(stage_started)
 
@@ -8665,7 +8671,9 @@ def _apply_materialized_payload_detached_sync(
             if snapshot is None:
                 snapshot = _room_effective_branch_snapshot(ydoc)
             phase_timings_ms["effective_snapshot"] = _elapsed_ms_since(stage_started)
-            if not bool(snapshot.get("ready")):
+            publication = getattr(runtime, "_last_projection_publication", None)
+            if (not bool(snapshot.get("ready"))
+                    or (navigation_id and (publication is None or not publication.materialization.get("ready")))):
                 phase_timings_ms["total"] = _elapsed_ms_since(total_started)
                 return b"", {
                     "ok": False,
@@ -8694,17 +8702,20 @@ def _apply_materialized_payload_detached_sync(
             update = bytes(Y.encode_state_as_update(ydoc, before) or b"")
             phase_timings_ms["encode_update"] = _elapsed_ms_since(stage_started)
 
-            # Detached startup hydration has no live room that can own a
-            # later compaction.  Returning only the incremental update leaves
-            # the next cold room to replay the previous snapshot plus this
-            # diff and makes a stale/corrupt history part of first paint.
-            # Carry a self-contained snapshot back to the async owner so it
-            # can atomically replace the persisted update log after the
-            # synchronous get_ydoc() context has flushed its diff.
-            stage_started = time.perf_counter()
-            full_state_update = bytes(Y.encode_state_as_update(ydoc) or b"")
-            state_vector = bytes(Y.encode_state_vector(ydoc) or b"")
-            phase_timings_ms["encode_full_state_update"] = _elapsed_ms_since(stage_started)
+            # An explicit navigation is staged read-only and returns only its
+            # causal diff. Replacing the store with this private snapshot
+            # could discard unrelated updates committed after the replay.
+            # The async owner admits its update-log append and publication.
+            if navigation_id:
+                full_state_update = state_vector = b""
+                phase_timings_ms["encode_full_state_update"] = 0.0
+            else:
+                # Compatibility startup hydration retains its self-contained
+                # snapshot path after get_ydoc has flushed its diff.
+                stage_started = time.perf_counter()
+                full_state_update = bytes(Y.encode_state_as_update(ydoc) or b"")
+                state_vector = bytes(Y.encode_state_vector(ydoc) or b"")
+                phase_timings_ms["encode_full_state_update"] = _elapsed_ms_since(stage_started)
 
         phase_timings_ms["total"] = _elapsed_ms_since(total_started)
         return update, {
@@ -8722,6 +8733,7 @@ def _apply_materialized_payload_detached_sync(
             "snapshot_bytes": len(full_state_update),
             "_snapshot_update": full_state_update,
             "_state_vector": state_vector,
+            **({"_publication": publication} if navigation_id else {}),
         }
     except BaseException as exc:
         if _is_control_flow_base_exception(exc):
@@ -8735,6 +8747,73 @@ def _apply_materialized_payload_detached_sync(
             "phase_timings_ms": phase_timings_ms,
             "worker_thread_id": worker_thread_id,
         }
+
+
+async def _commit_detached_navigation_update(
+    webspace_id: str, scenario_id: str, navigation_id: str, update: bytes,
+    publication: Any, result: dict[str, Any], phase_timings_ms: dict[str, float], *,
+    reason: str,
+) -> None:
+    """Admit one staged detached update at the store and publish its receipt."""
+    from adaos.services.scenario.webspace_runtime import (
+        _raise_if_rebuild_request_superseded, commit_materialization_publication,
+        validate_materialization_publication,
+    )
+
+    result["update_log_committed"] = False
+    result["durable_snapshot_scheduled"] = False
+    if not result.get("ready"):
+        return
+    stage_started = time.perf_counter()
+    try:
+        _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
+        publication = validate_materialization_publication(
+            publication, request_id=navigation_id, scenario_id=scenario_id,
+        )
+        if not update:
+            raise RuntimeError("detached_navigation_update_missing")
+        ystore = get_ystore_for_webspace(webspace_id)
+        async with ystore_write_metadata(
+            root_names=["ui", "data", "registry", "runtime"],
+            source=f"yjs.gateway_ws.{reason}.detached_navigation_update",
+            owner="core:yjs_gateway",
+            channel="core.yjs.gateway.detached_navigation_update",
+            governed=True,
+        ):
+            if not await ystore.write_update(
+                update, update_kind="diff", notify=False, expected_navigation_id=navigation_id,
+            ):
+                raise RuntimeError("detached_navigation_update_not_committed")
+        result["update_log_committed"] = True
+        phase_timings_ms["persist_detached_update"] = _elapsed_ms_since(stage_started)
+        # Appending the causal update is the local owner commit. If a newer
+        # navigation arrived since that append, it may consume the log but
+        # this obsolete receipt must not establish public readiness.
+        with navigation_commit(webspace_id, navigation_id):
+            commit_materialization_publication(
+                webspace_id, publication, request_id=navigation_id, scenario_id=scenario_id,
+            )
+            note_authoritative_current_scenario(
+                webspace_id, scenario_id, reason=f"{reason}:detached_commit",
+            )
+            invalidate_live_map_value_cache(webspace_id)
+        stage_started = time.perf_counter()
+        request_compaction = getattr(ystore, "request_runtime_compaction", None)
+        if callable(request_compaction):
+            try:
+                result["durable_snapshot_scheduled"] = bool(await request_compaction(
+                    reason="scenario_switch_materialization", min_quiet_sec=0.0,
+                ))
+            except Exception:
+                _ylog.warning("failed to schedule detached navigation snapshot webspace=%s", webspace_id)
+        phase_timings_ms["durable_snapshot_schedule"] = _elapsed_ms_since(stage_started)
+    except Exception as exc:
+        result.update(ok=False, ready=False,
+                      error="navigation_superseded" if isinstance(exc, NavigationSuperseded)
+                      else "detached_navigation_commit_failed")
+        phase_timings_ms.setdefault("persist_detached_update", _elapsed_ms_since(stage_started))
+        _ylog.info("detached navigation commit not established webspace=%s reason=%s error_type=%s",
+                   webspace_id, reason, type(exc).__name__)
 
 
 def _detached_live_refresh_response(
@@ -8834,8 +8913,9 @@ async def _update_live_webspace_effective_branches(
                     )
 
                 payload_scenario = str(materialized_payload.get("scenario_id") or "").strip()
+                navigation_id = str(materialized_payload.get("navigation_id") or "").strip()
                 previous_authoritative_scenario = _authoritative_current_scenario(key)
-                if payload_scenario:
+                if payload_scenario and not navigation_id:
                     note_authoritative_current_scenario(
                         key,
                         payload_scenario,
@@ -8851,9 +8931,16 @@ async def _update_live_webspace_effective_branches(
                 )
                 snapshot_update = bytes(detached_result.pop("_snapshot_update", b"") or b"")
                 state_vector = bytes(detached_result.pop("_state_vector", b"") or b"")
+                publication = detached_result.pop("_publication", None)
                 snapshot_persisted = False
                 snapshot_result: dict[str, Any] | None = None
-                if bool(detached_result.get("ready")) and snapshot_update:
+                if navigation_id:
+                    await _commit_detached_navigation_update(
+                        key, payload_scenario, navigation_id, update, publication,
+                        detached_result, phase_timings_ms, reason=reason,
+                    )
+                    phase_timings_ms["persist_detached_snapshot"] = 0.0
+                elif bool(detached_result.get("ready")) and snapshot_update:
                     snapshot_started = time.perf_counter()
                     try:
                         ystore = get_ystore_for_webspace(key)
@@ -8893,14 +8980,14 @@ async def _update_live_webspace_effective_branches(
                     phase_timings_ms["persist_detached_snapshot"] = 0.0
                 detached_result["snapshot_persisted"] = snapshot_persisted
                 detached_result["snapshot_persist_result"] = snapshot_result
-                if bool(detached_result.get("ready")) and snapshot_update and not snapshot_persisted:
+                if not navigation_id and bool(detached_result.get("ready")) and snapshot_update and not snapshot_persisted:
                     detached_result["ready"] = False
                     detached_result["ok"] = False
                     detached_result["error"] = "detached_materialized_snapshot_not_persisted"
                 phase_timings_ms["room_create"] = 0.0
                 phase_timings_ms["detached_apply"] = _elapsed_ms_since(stage_started)
                 phase_timings_ms["total"] = _elapsed_ms_since(total_started)
-                if bool(detached_result.get("ready")):
+                if not navigation_id and bool(detached_result.get("ready")):
                     committed_scenario = str(detached_result.get("committed_scenario") or payload_scenario).strip()
                     if committed_scenario:
                         note_authoritative_current_scenario(
@@ -8909,7 +8996,7 @@ async def _update_live_webspace_effective_branches(
                             reason=f"{reason}:detached_commit",
                         )
                     invalidate_live_map_value_cache(key)
-                elif payload_scenario and _authoritative_current_scenario(key) == payload_scenario:
+                elif not navigation_id and payload_scenario and _authoritative_current_scenario(key) == payload_scenario:
                     if previous_authoritative_scenario:
                         note_authoritative_current_scenario(
                             key,

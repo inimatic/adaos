@@ -5333,11 +5333,9 @@ def _projection_basis_in_doc(ydoc: Any) -> tuple[str, str]:
     return scenario, str(marker.get("generation") or "")
 
 
-def commit_materialization_publication(
-    webspace_id: str, publication: MaterializationPublication | None, *,
-    request_id: str, scenario_id: str,
-) -> None:
-    """Establish the exact resolver receipt only after owner write confirmation."""
+def validate_materialization_publication(
+    publication: MaterializationPublication | None, *, request_id: str, scenario_id: str,
+) -> MaterializationPublication:
     if (not isinstance(publication, MaterializationPublication)
             or publication.request_id != request_id
             or publication.contract.get("navigation_id") != request_id
@@ -5346,6 +5344,17 @@ def commit_materialization_publication(
             or publication.materialization.get("current_scenario") != scenario_id
             or publication.materialization.get("ready") is not True):
         raise RuntimeError("materialization_publication_mismatch")
+    return publication
+
+
+def commit_materialization_publication(
+    webspace_id: str, publication: MaterializationPublication | None, *,
+    request_id: str, scenario_id: str,
+) -> None:
+    """Establish the exact resolver receipt only after owner write confirmation."""
+    publication = validate_materialization_publication(
+        publication, request_id=request_id, scenario_id=scenario_id,
+    )
     publish_materialization_observation(_resolution_operations(), webspace_id, publication)
 
 
