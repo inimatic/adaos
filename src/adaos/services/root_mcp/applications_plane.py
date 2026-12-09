@@ -8,6 +8,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
 )
 
 from .model import (
@@ -1773,7 +1774,7 @@ def contracts() -> list[RootMcpToolContract]:
             summary="Read bounded ordered aggregate-catalog invalidations after the cut from applications.list (aggregate_only=true). Re-read upserts with applications.show (view=summary); this is not a lifecycle operation log. On resync, start a new snapshot.",
             input_schema=schema_object(properties={
                 "after": _registry_cut_schema(),
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS, "default": 100},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS, "default": DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS},
             }, required=["after"]),
             output_schema=result_response(_registry_change_batch_schema(
                 cut_schema=_registry_cut_schema(),
@@ -3659,7 +3660,7 @@ def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
 
 def _handle_registry_changes(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     from adaos.ports.resource_registry import RegistryCut
-    from .registry_read import current_application_registry_reader
+    from .registry_read import current_application_registry_reader, registry_change_batch_limit
 
     binding = current_application_registry_reader()
     if binding is None:
@@ -3671,8 +3672,12 @@ def _handle_registry_changes(arguments: dict[str, Any], *, dry_run: bool) -> dic
         after = RegistryCut.from_mapping(raw)
     except (KeyError, TypeError, ValueError) as exc:
         raise RootMcpToolError("invalid_request", "Invalid collection checkpoint.") from exc
-    batch = binding.provider.changes(after=after, actor=binding.actor, scope=binding.scope,
-                                     limit=int(arguments.get("limit") or 100))
+    batch = binding.provider.changes(
+        after=after,
+        actor=binding.actor,
+        scope=binding.scope,
+        limit=registry_change_batch_limit(arguments),
+    )
     if batch.status != "ready":
         raise _registry_read_error(batch.status, batch.reason_code)
     return {"after": _registry_cut_payload(batch.after), "next_cut": _registry_cut_payload(batch.next_cut),

@@ -18,10 +18,16 @@ from typing import Any, Iterator
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
-from adaos.ports.resource_registry import RegistryCursorCodec, RegistryPolicyObservation, RegistryReadPort
+from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    RegistryCursorCodec,
+    RegistryPolicyObservation,
+    RegistryReadPort,
+)
 from adaos.services.applications.registry_read import ApplicationRegistryReadProvider
 
-from .model import RootMcpToolContract
+from .model import RootMcpToolContract, RootMcpToolError
 from .policy import RootMcpPolicyDecision, evaluate_tool_access, has_capability
 
 
@@ -211,6 +217,17 @@ def _current_auth(ingress: _Ingress) -> dict[str, Any] | None:
 
 def _subnet_id(value: Any) -> str:
     return str(value or "").strip().removeprefix("subnet:")
+
+
+def registry_change_batch_limit(arguments: Mapping[str, Any]) -> int:
+    """Validate the common MCP change-batch limit, including its default."""
+    limit = arguments.get("limit", DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS)
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+        raise RootMcpToolError(
+            "invalid_request",
+            f"limit must be an integer from 1 through {MAX_REGISTRY_CHANGE_BATCH_ITEMS}.",
+        )
+    return limit
 
 
 def _root_mcp_registry_scope_matches(

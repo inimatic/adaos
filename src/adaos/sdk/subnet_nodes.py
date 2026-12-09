@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Required, TypedDict
 
 from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_PAGE_ITEMS,
 )
@@ -227,7 +228,7 @@ def read_subnet_node_catalog_entry(
 def read_subnet_node_changes(
     after: RegistryCutInput,
     *,
-    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
 ) -> SubnetNodeChangesEnvelope:
     """Read bounded descriptor invalidations after a prior page cut."""
     if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 
 from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
@@ -114,7 +115,7 @@ def contracts() -> list[RootMcpToolContract]:
             required_capability=_CAPABILITY,
             input_schema=schema_object(properties={
                 "after": _cut_schema(),
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS, "default": 100},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS, "default": DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS},
             }, required=["after"]),
             output_schema=root_mcp_response_schema(_change_batch_schema(
                 cut_schema=_cut_schema(),
@@ -225,6 +226,8 @@ def _handle_show(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
 
 
 def _handle_changes(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from .registry_read import registry_change_batch_limit
+
     raw = arguments.get("after")
     if not isinstance(raw, Mapping):
         raise RootMcpToolError("invalid_request", "A subnet node collection cut is required.")
@@ -234,11 +237,13 @@ def _handle_changes(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, An
         after = RegistryCut.from_mapping(raw)
     except (KeyError, TypeError, ValueError) as exc:
         raise RootMcpToolError("invalid_request", "Invalid subnet node collection cut.") from exc
-    raw_limit = arguments.get("limit", 100)
-    if type(raw_limit) is not int:
-        raise RootMcpToolError("invalid_request", "limit must be an integer from 1 to 1000.")
     binding = _binding()
-    batch = binding.provider.changes(after=after, actor=binding.actor, scope=binding.scope, limit=raw_limit)
+    batch = binding.provider.changes(
+        after=after,
+        actor=binding.actor,
+        scope=binding.scope,
+        limit=registry_change_batch_limit(arguments),
+    )
     if batch.status != "ready":
         raise _read_error(batch.status, batch.reason_code)
     return {

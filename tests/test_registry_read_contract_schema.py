@@ -1,4 +1,7 @@
+import pytest
+
 from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
@@ -12,6 +15,8 @@ from adaos.ports.resource_registry import (
 from adaos.services.root_mcp.applications_plane import contracts as application_contracts
 from adaos.services.root_mcp.subnet_registry_plane import contracts as subnet_contracts
 from adaos.services.root_mcp.registry_read_schema import REGISTRY_READ_WITNESS_FIELDS
+from adaos.services.root_mcp.registry_read import registry_change_batch_limit
+from adaos.services.root_mcp_errors import RootMcpToolError
 
 
 def test_root_mcp_registry_read_schemas_share_one_bounded_shape():
@@ -85,6 +90,7 @@ def test_root_mcp_registry_change_batches_share_bounded_envelope():
     for batch, contract in zip(batches, contracts, strict=True):
         assert batch["properties"]["changes"]["maxItems"] == MAX_REGISTRY_CHANGE_BATCH_ITEMS
         assert contract.input_schema["properties"]["limit"]["maximum"] == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+        assert contract.input_schema["properties"]["limit"]["default"] == DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS
     assert batches[0]["properties"]["changes"]["items"]["properties"]["revision"]["type"] == "integer"
     assert batches[1]["properties"]["changes"]["items"]["properties"]["revision"]["type"] == [
         "integer", "null",
@@ -108,6 +114,16 @@ def test_root_mcp_registry_change_batches_share_bounded_envelope():
     subnet_show_ref = subnet["subnet.nodes.show"].output_schema["properties"]["result"][
         "properties"]["registry"]["properties"]["resource_ref"]
     assert app_show_ref["maxLength"] == subnet_show_ref["maxLength"] == MAX_REGISTRY_RESOURCE_REF_LENGTH
+
+
+def test_root_mcp_registry_change_limit_has_one_strict_default_and_bound():
+    assert registry_change_batch_limit({}) == DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS
+    assert registry_change_batch_limit({"limit": 1}) == 1
+    assert registry_change_batch_limit({"limit": MAX_REGISTRY_CHANGE_BATCH_ITEMS}) == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+    for value in (None, True, 0, -1, MAX_REGISTRY_CHANGE_BATCH_ITEMS + 1, "10"):
+        with pytest.raises(RootMcpToolError) as error:
+            registry_change_batch_limit({"limit": value})
+        assert error.value.code == "invalid_request"
 
 
 def test_root_mcp_registry_pages_share_maximum_item_count():

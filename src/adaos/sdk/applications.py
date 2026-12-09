@@ -17,6 +17,7 @@ import uuid
 from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
@@ -2445,7 +2446,7 @@ def read_application_catalog_change_snapshot(
 def read_application_catalog_changes(
     after: RegistryCutInput,
     *,
-    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
 ) -> ApplicationCatalogChangesEnvelope:
     """Read bounded catalog invalidations after a complete snapshot cut."""
     if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:

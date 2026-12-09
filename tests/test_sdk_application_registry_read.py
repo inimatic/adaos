@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
@@ -424,6 +425,7 @@ def test_sdk_application_change_contracts_match_root_mcp_bounds():
     assert changes_input["after"] == root_change_input["after"]
     assert changes_input["limit"]["minimum"] == root_change_input["limit"]["minimum"] == 1
     assert changes_input["limit"]["maximum"] == root_change_input["limit"]["maximum"] == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+    assert changes_input["limit"]["default"] == root_change_input["limit"]["default"] == DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS
     sdk_result = changes["output_schema"]["properties"]["result"]["properties"]
     root_result = root_change.output_schema["properties"]["result"]["properties"]
     assert sdk_result["changes"]["maxItems"] == root_result["changes"]["maxItems"] == MAX_REGISTRY_CHANGE_BATCH_ITEMS

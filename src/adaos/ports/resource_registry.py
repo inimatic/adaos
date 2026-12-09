@@ -34,6 +34,7 @@ MAX_REGISTRY_RESOURCE_REF_LENGTH = 320
 MAX_REGISTRY_REVISION_LENGTH = 200
 MAX_REGISTRY_PAGE_ITEMS = 100
 MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
+DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS = 100
 RegistryReadStatus = Literal[
     "ready", "stale", "partial", "unknown", "unavailable", "invalid",
     "not_found", "denied", "unsupported", "resync_required",

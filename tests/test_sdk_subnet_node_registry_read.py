@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
@@ -267,4 +268,5 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     assert revision_schema["minimum"] == 1
     assert changes["input_schema"]["properties"]["limit"]["minimum"] == 1
     assert changes["input_schema"]["properties"]["limit"]["maximum"] == MAX_REGISTRY_CHANGE_BATCH_ITEMS
+    assert changes["input_schema"]["properties"]["limit"]["default"] == DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS
     assert page["contract"]["capabilities"] == ["subnet.nodes.read"]
