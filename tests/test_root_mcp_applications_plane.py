@@ -1498,6 +1498,17 @@ def test_applications_contract_descriptor_and_capability_profile_are_published()
         "applications.publisher.triage",
         "applications.recover",
     } <= set(DEFAULT_CAPABILITY_PROFILES["ApplicationsOperator"])
+    assert DEFAULT_CAPABILITY_PROFILES["ApplicationsCatalogReader"] == [
+        "applications.read"
+    ]
+    applications_plane_descriptor = next(
+        plane
+        for plane in plane_registry()["planes"]
+        if plane["plane_id"] == "applications"
+    )
+    assert "ApplicationsCatalogReader" in applications_plane_descriptor[
+        "capability_profiles"
+    ]
 
 
 def test_plane_handler_signatures_match_root_mcp_dispatch() -> None:

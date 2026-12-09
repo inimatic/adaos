@@ -18,6 +18,7 @@ MAX_SESSION_TTL_SECONDS = 24 * 60 * 60
 
 DEFAULT_CAPABILITY_PROFILES: dict[str, list[str]] = {
     "SubnetObserver": ["subnet.nodes.read"],
+    "ApplicationsCatalogReader": ["applications.read"],
     "CompanionOperator": [
         *DEFAULT_BEARER_CAPABILITIES,
         "companion.read",

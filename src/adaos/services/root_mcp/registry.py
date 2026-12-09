@@ -95,7 +95,7 @@ def _plane_registry_payload() -> dict[str, Any]:
                 "preferred_for": ["applications", "builder", "application_operations"],
                 "descriptor_ids": ["sdk_metadata", "application_contracts"],
                 "tool_prefixes": ["applications."],
-                "capability_profiles": ["ApplicationsOperator"],
+                "capability_profiles": ["ApplicationsCatalogReader", "ApplicationsOperator"],
                 "backing_store": "Application Core + Artifact Pipeline + ProjectDeployment",
             },
             {
