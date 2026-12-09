@@ -18,6 +18,43 @@ from test_builder_workflow import (
 )
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_retained_recovery_choice_signs_exact_task_and_uses_model_free_label(monkeypatch, stale):
+    from adaos.services.builder import dialogue_observation
+    recovery = {"task_id": "task.validated", "command": "retry_automation",
+                "operation": "builder.implementation.iterate", "recovery_command": "reconcile_checkpoint",
+                "model_policy": "forbid", "failed_stage": "forge_checkpoint",
+                "write_outcome": "not_started", "confirmation_required": True}
+    turn = {"scope": "application", "project_ref": "scenario:recipes", "application_id": "recipes",
+            "actor_ref": "user:owner", "source_message_id": "message:1", "conversation_id": "chat:one",
+            "thread_id": "prompt-project:scenario:recipes", "webspace_id": "desktop", "locale": "ru"}
+    binding = {"command": recovery["operation"], "project_ref": turn["project_ref"], "change_ref": "change:one",
+               "expected_generation": 3, "target_ref": "change:one", "risk": "isolated_write",
+               "model_policy": "forbid", "recovery_task_id": recovery["task_id"],
+               "recovery_command": recovery["recovery_command"]}
+    menu = {"metadata": {"project_ref": turn["project_ref"], "change_ref": "change:one", "frame_generation": 3},
+            "actions": [{"action_id": "retry", "command": "retry_automation", "value": recovery["operation"],
+                         "target_ref": {"kind": "change", "id": "one"}, "risk": "isolated_write",
+                         "label": "Retry", "confirmation_required": True}]}
+    monkeypatch.setattr(dialogue_choices, "_current_menu", lambda *_a, **_kw: menu)
+    monkeypatch.setattr(dialogue_observation, "current_retained_recovery", lambda *_a: None if stale else recovery)
+    captured = {}
+    def create(**kw):
+        captured.update(kw)
+        return {**kw, "status": "created", "expires_at": "2999-01-01T00:00:00+00:00"}
+    monkeypatch.setattr(interactions, "create_interaction", create)
+    monkeypatch.setattr(chat, "prepare_presentation", lambda *_a, **_kw: {"response_envelope": {"ok": True}})
+    result = dialogue_choices.present(turn, {"source_message_id": turn["source_message_id"],
+        "proposals": [{"binding": binding, "input_text": None}]}, transport="web")
+    if stale:
+        assert result["disposition"] == "context_changed" and not captured
+    else:
+        assert result["response_envelope"]["ok"]
+        assert captured["metadata"]["decision_context"]["retained_recovery"] == recovery
+        assert "task.validated" in captured["prompt"] and "Codex" in captured["prompt"]
+        assert captured["actions"][0]["label_ref"] == "builder.action.recovery_checkpoint"
+
+
 def test_native_trial_uses_router_topic_and_keeps_model_and_callback_in_trial(tmp_path, monkeypatch, request):
     from adaos.adapters.sdk.inproc_skill_context import _current_skill
     from adaos.domain.personalization_access import SubjectRef

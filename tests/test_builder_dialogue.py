@@ -66,6 +66,37 @@ def test_model_can_copy_a_project_offer_without_reconstructing_the_review_target
         assert not dialogue.inspect_reply(encoded, dialogue.DialogueTools(turn_view(different), HISTORY))["proposals"]
 
 
+def test_owner_recovery_evidence_survives_bounded_dialogue_projection_and_offer_binding():
+    from adaos.services.builder.dialogue_observation import _recorded_run
+
+    task = "task.validated"
+    session = {"status": "failed", "current_task_id": task,
+               "last_failure": {"stage": "forge_checkpoint"},
+               "completion_readiness": {"task_id": task, "stage": "forge_checkpoint", "ok": False}}
+    run = _recorded_run(session, task)
+    assert run["failure_stage"] == "forge_checkpoint"
+    recovery = {"task_id": task, "command": "retry_automation", "operation": "builder.implementation.iterate",
+                "recovery_command": "reconcile_checkpoint", "model_policy": "forbid",
+                "failed_stage": "forge_checkpoint", "write_outcome": "not_started", "confirmation_required": True}
+    run["recovery"] = recovery
+    frame = {**FRAME, "context": {"project_ref": "project:p", "change_ref": "change:c"},
+             "actions": [{"command": "builder.implementation.iterate", "workflow_command": "retry_automation",
+                          "label": "Resume retained checkpoint", "target_ref": "change:c", "risk": "isolated_write",
+                          "expected_generation": 5, "model_policy": "forbid",
+                          "recovery_task_id": task, "recovery_command": "reconcile_checkpoint"}]}
+    tools = dialogue.DialogueTools(turn_view(frame, run=run), HISTORY)
+    observed = tools.execute(dialogue.READ["name"], {"sections": ["process", "actions"]})
+    assert observed["process"]["recovery"] == recovery
+    action, = observed["actions"]
+    result = dialogue.inspect_reply(json.dumps({"reply": "Continue saved result", "proposals": [{
+        "operation": action["command"], "target_ref": action["offer_ref"], "generation": 0,
+        "review_id": None, "input_text": None}]}), tools)
+    assert result["proposals"][0]["binding"]["recovery_task_id"] == task
+    assert result["proposals"][0]["binding"]["model_policy"] == "forbid"
+    session["completion_readiness"]["task_id"] = "task.older"
+    assert "failure_stage" not in _recorded_run(session, task)
+
+
 def test_current_worker_observation_survives_a_heartbeat_without_reusing_an_old_failure():
     from adaos.services.builder.dialogue_observation import _recorded_run
     from adaos.services.builder.conversation_turn import TurnTools

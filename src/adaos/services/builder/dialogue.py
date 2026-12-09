@@ -116,6 +116,11 @@ the people, outcome and observable behavior. Ask only for a decision that would 
 For a prototype review identify its recorded revision and relevant visible acceptance criteria.
 An offered retry_automation resumes the original request or retained checkpoint. Use null
 input_text for that choice. Put a proposed change of scope in the plan for review first.
+When process.recovery reports a retained task and model_policy=forbid, the owner has
+verified the exact completed implementation and its model-free continuation. The matching
+retry_automation offer has that recovery_task_id; present that confirmation when the
+author asks to continue. It will observe or reconcile the recorded stage, not run Codex.
+The recovery offer is not a claim that an unavailable external service has recovered.
 When the author supplies concrete failed-check evidence or correction instructions, distinguish
 repair of the agreed result from additional product scope. Offer the available builder.change.extend
 with the exact technical acceptance checks (preserving all earlier requirements) before retry.

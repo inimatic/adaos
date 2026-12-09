@@ -869,9 +869,13 @@ def invoke_activity_command(
             execution_budget=details.get("execution_budget"),
         )
     if token == "retry_automation":
+        if details.get("expected_retained_recovery") is not None and str(details.get("implementation_brief") or "").strip():
+            raise ValueError("A confirmed retained recovery cannot start new model work")
         if not str(details.get("implementation_brief") or "").strip():
             return automation.retry_failed(object_type=object_type, object_id=object_id,
-                webspace_id=webspace_id, conversation_id=conversation_id)
+                webspace_id=webspace_id, conversation_id=conversation_id,
+                **({"expected_retained_recovery": details["expected_retained_recovery"]}
+                   if details.get("expected_retained_recovery") is not None else {}))
         return automation.submit(
             str(details["implementation_brief"]),
             object_type=object_type,

@@ -128,6 +128,10 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
             "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input", "change_ref", "base_revision"), 3)
     if (run or {}).get("prototype_attempt"):
         state["prototype_attempt"] = _fields(run["prototype_attempt"], ("attempt_id", "status", "finished_at", "detail", "source"))
+    if (run or {}).get("recovery"):
+        state["recovery"] = _fields(run["recovery"], (
+            "task_id", "command", "operation", "recovery_command", "model_policy",
+            "failed_stage", "write_outcome", "confirmation_required"))
     if (run or {}).get("clarification"):
         form = run["clarification"]
         row = _fields(form, ("total", "answered", "can_resume", "question", "reason"))
@@ -174,7 +178,8 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                                                        "validation_timeout_seconds"))},
             "actions": _rows([row for row in frame.get("actions", []) if chat_action_available(
                                 row.get("command"), status.get("prototype_review"), status.get("phase"))], ("command", "label", "risk", "workflow_command",
-                              "expected_generation", "workflow_generation", "target_ref"), 64),
+                              "expected_generation", "workflow_generation", "target_ref",
+                              "model_policy", "recovery_task_id", "recovery_command"), 64),
             "reviews": _rows(reviews, ("review_id", "project_ref", "generation", "status", "prompt", "version", "webspace_id"), 16)}
 
 

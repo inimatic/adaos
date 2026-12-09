@@ -7247,11 +7247,23 @@ class BuilderAutomationService:
         conversation_id: str | None = None,
         execution_budget: Mapping[str, Any] | None = None,
         agent_profile: Mapping[str, Any] | None = None,
+        expected_retained_recovery: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Retry the unchanged governed request after a terminal executor failure."""
 
         kind, project_id = self._project_ref(object_type, object_id)
         observed = self.get_session(kind, project_id)
+        if expected_retained_recovery is not None:
+            actual = self.retained_recovery_offer(kind, project_id, session=observed or {})
+            if not actual or actual != dict(expected_retained_recovery):
+                raise ValueError("The retained recovery changed; review the current task")
+            # The signed offer promises no model work. Never fall through
+            # to the generic source retry if its original effect changed.
+            recover = (self.reconcile_checkpoint if actual["recovery_command"] == "reconcile_checkpoint"
+                       else self.recover_validated_result)
+            recovered = recover(object_type=kind, object_id=project_id, expected_retained_recovery=actual)
+            recovered.update(retried_unchanged_request=True, model_started=False)
+            return recovered
         if observed:
             observed = self.refresh_session(observed)
             observed_failure = (
@@ -8589,8 +8601,52 @@ class BuilderAutomationService:
                 return prior_task_id, prior_failure, prior_run_root
         return None
 
+    def retained_recovery_offer(self, object_type: str, object_id: str, *, session=None) -> dict[str, Any] | None:
+        """Current owner evidence for an explicitly model-free retry."""
+        session = session if session is not None else self.get_session(object_type, object_id)
+        if not isinstance(session, Mapping) or session.get("status") != "failed":
+            return None
+        task_id = session.get("current_task_id")
+        task = session.get("task") or {}
+        result = session.get("last_result") or {}
+        ready = session.get("completion_readiness") or {}
+        failure = session.get("last_failure") or {}
+        if not (
+            task_id and task.get("task_id") == task_id and task.get("status") == "completed"
+            and result.get("task_id") == task_id and result.get("commit_hash")
+            and (task.get("result") or {}).get("commit_hash") == result["commit_hash"]
+            and ready.get("task_id") == task_id and not ready.get("ok")
+        ):
+            return None
+        stage = failure.get("stage")
+        if stage == "forge_checkpoint" and ready.get("stage") == stage:
+            details = failure.get("details") or {}
+            failed = [row for row in ready.get("vcs_checkpoints") or [] if not row.get("ok")]
+            if (not failed or not session.get("change_id")
+                    or details.get("preserved_task_id") != task_id
+                    or details.get("recovery_command") != "reconcile_checkpoint"
+                    or details.get("model_rerun_required") is not False):
+                return None
+            write_outcome = ("not_started" if len(failed) == len(ready.get("vcs_checkpoints") or [])
+                             and all((row.get("recovery") or {}).get("write_outcome") == "not_started" for row in failed)
+                             else "reconcile_required")
+            recovery_command = "reconcile_checkpoint"
+        elif _retained_finalization_pending(session):
+            retained = ((task.get("realize_request") or {}).get("artifacts") or {}).get("change_set")
+            current = self._workflow().describe(object_type, object_id)
+            scope = _reviewed_change_scope(retained)
+            if scope is None or scope != _reviewed_change_scope(current.get("change") or current.get("change_set")):
+                return None
+            recovery_command, write_outcome = "recover_validated_result", "not_applicable"
+        else:
+            return None
+        return {"task_id": task_id, "command": "retry_automation", "operation": "builder.implementation.iterate",
+                "recovery_command": recovery_command, "model_policy": "forbid",
+                "failed_stage": stage, "write_outcome": write_outcome, "confirmation_required": True}
+
     def reconcile_checkpoint(
-        self, *, object_type: str, object_id: str
+        self, *, object_type: str, object_id: str,
+        expected_retained_recovery: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Explicitly reconcile failed Forge checkpoints for a validated task.
 
@@ -8604,6 +8660,10 @@ class BuilderAutomationService:
             if not session:
                 raise ValueError("automation_session_not_found")
             current = self.refresh_session(session)
+            if expected_retained_recovery is not None and self.retained_recovery_offer(
+                object_type, object_id, session=current
+            ) != dict(expected_retained_recovery):
+                raise ValueError("The retained recovery changed; review the current task")
             failure = (
                 current.get("last_failure")
                 if isinstance(current.get("last_failure"), Mapping)
@@ -8973,6 +9033,7 @@ class BuilderAutomationService:
         object_type: str,
         object_id: str,
         permission_decision: Mapping[str, Any] | None = None,
+        expected_retained_recovery: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Activate a preserved validated task result without rerunning Codex."""
 
@@ -8981,6 +9042,10 @@ class BuilderAutomationService:
             if not session:
                 raise ValueError("automation_session_not_found")
             current = self.refresh_session(session)
+            if expected_retained_recovery is not None and self.retained_recovery_offer(
+                object_type, object_id, session=current
+            ) != dict(expected_retained_recovery):
+                raise ValueError("The retained recovery changed; review the current task")
             current = self._restore_cancelled_browser_feedback_source(current)
             if permission_decision is not None:
                 current["trial_permission_decision"] = (
@@ -15653,6 +15718,7 @@ class BuilderAutomationService:
             current.pop("pending_workflow_transition", None)
             current.pop("rebind_confirmed_checkpoint", None)
             current["last_failure"] = {
+                "task_id": current.get("current_task_id"),
                 "stage": failed_gate,
                 "message": readiness["error"],
                 "updated_at": readiness["completed_at"],

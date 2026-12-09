@@ -183,6 +183,17 @@ def present(turn, result, *, transport, review_snapshot=None):
     actions, inputs = _selected_actions(menu, proposals, turn["actor_ref"])
     if not actions:
         return unavailable(locale)
+    recovery = None
+    if any(p["binding"].get("model_policy") == "forbid" for p in proposals):
+        if len(actions) != 1 or actions[0]["command"] != "retry_automation" or inputs:
+            return unavailable(locale)
+        from .dialogue_observation import current_retained_recovery
+        kind, _, identity = turn["project_ref"].partition(":")
+        recovery = current_retained_recovery(kind, identity, menu["metadata"].get("change_ref"))
+        binding = proposals[0]["binding"]
+        if (not recovery or recovery["task_id"] != binding.get("recovery_task_id")
+                or recovery["recovery_command"] != binding.get("recovery_command")):
+            return unavailable(locale)
     replan = menu["metadata"].get("replan")
     if needs_replan and (not replan or len(actions) != 1):
         return unavailable(locale, "discussion_review_required")
@@ -273,6 +284,9 @@ def present(turn, result, *, transport, review_snapshot=None):
     for action in actions:
         if action["value"] == "builder.prototype.edit" and menu["metadata"].get("prototype_review") == "scaffold_only":
             _presentation_label(action, "builder.prototype.create_first", locale)
+        if recovery:
+            _presentation_label(action, "builder.recovery.checkpoint" if recovery["recovery_command"] == "reconcile_checkpoint"
+                                else "builder.recovery.finalize", locale)
         label = action["label"]
         value = inputs.get(action["action_id"])
         details = [label]
@@ -299,6 +313,10 @@ def present(turn, result, *, transport, review_snapshot=None):
             details.append(menu["metadata"]["clarification"]["facts"]["question"])
         if action["value"] == "builder.clarification.resume":
             details.append(f"{'Задание' if locale == 'ru' else 'Task'} · {menu['metadata']['clarification']['run_id']}")
+        if recovery:
+            details.append(f"{'Задание' if locale == 'ru' else 'Task'} · {recovery['task_id']}")
+            details.append("Проверенный результат сохранён. Продолжение не запускает новый Codex."
+                           if locale == "ru" else "The validated result is retained. No new Codex run will start.")
         if action["value"] == "builder.change.replan":
             details.append(f"{'Неудачная попытка' if locale == 'ru' else 'Failed attempt'} · {replan['attempt_id']}")
             if replan.get("failure_detail"):
@@ -338,7 +356,7 @@ def present(turn, result, *, transport, review_snapshot=None):
     signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else []),
                          *([signed_requirements] if signed_requirements else []), *([start_identity] if start_identity else []),
                          *([plan_review] if plan_review else []), *([execution_budget] if execution_budget else []),
-                         *([replan] if replan else [])])
+                         *([replan] if replan else []), *([recovery] if recovery else [])])
     ws = turn["webspace_id"]
     decision = {key: menu["metadata"].get(key) for key in
                 ("project_ref", "change_ref", "candidate_id", "prototype_revision", "prototype_review_ref", "frame_generation", "workflow_type")}
@@ -353,6 +371,8 @@ def present(turn, result, *, transport, review_snapshot=None):
         decision.update(discussion_plan=plan_review, application_id=turn["application_id"])
     if replan:
         decision["replan"] = replan
+    if recovery:
+        decision["retained_recovery"] = recovery
     if execution_budget:
         decision["execution_budget"] = execution_budget
     record = interactions.create_interaction(

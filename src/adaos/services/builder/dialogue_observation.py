@@ -51,7 +51,17 @@ def _recorded_run(session, task_id, *, runs_root=None):
     if progress.get("task_id") == task_id:
         run.update(stage=progress.get("stage"), observed_at=progress.get("updated_at"))
     failure = session.get("last_failure") or {}
-    if run["status"] in {"failed", "blocked", "expired"} and failure.get("task_id") == task_id:
+    ready = session.get("completion_readiness") or {}
+    # Older finalization records omitted the task_id on last_failure; the
+    # matching current completion gate remains their owner witness.
+    legacy_finalization = (
+        not failure.get("task_id") and session.get("current_task_id") == task_id
+        and ready.get("task_id") == task_id and not ready.get("ok")
+        and ready.get("stage") == failure.get("stage")
+    )
+    if run["status"] in {"failed", "blocked", "expired"} and (
+        failure.get("task_id") == task_id or legacy_finalization
+    ):
         run.update(failure_stage=failure.get("stage"), failure_class=failure.get("failure_class"),
                    retryable=failure.get("retryable"))
         if failure.get("stage") == "deterministic_validation" and runs_root is not None:
@@ -61,7 +71,6 @@ def _recorded_run(session, task_id, *, runs_root=None):
                 timeout = retained_test_timeout_seconds(Path(runs_root) / task_id)
                 if timeout:
                     run["validation_timeout_seconds"] = timeout
-    ready = session.get("completion_readiness") or {}
     if ready.get("task_id") != task_id:
         return run
     browser = _browser_observation(ready.get("browser_feedback"), task_id)
@@ -83,6 +92,19 @@ def _recorded_run(session, task_id, *, runs_root=None):
             run["checkpoint"] = str(revision)[:180]
             break
     return run
+
+
+def current_retained_recovery(kind, identity, change_ref, *, automation=None, session=None):
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    automation = automation or BuilderAutomationService.from_context()
+    session = session if session is not None else automation.get_session(kind, identity)
+    if not session:
+        return None
+    change_id = session.get("canonical_change_id") or session.get("change_set_id")
+    if not change_id or change_ref != "change:" + change_id:
+        return None
+    return automation.retained_recovery_offer(kind, identity, session=session)
 
 
 def _trial_reviews(plans, app, project_ref, candidate_id, change_set_id):
@@ -145,6 +167,22 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     if (change_id and focus["change_ref"] == "change:" + change_id
             and focus.get("project_ref") == project_ref and (task_id := session.get("current_task_id"))):
         run = _recorded_run(session, task_id, runs_root=getattr(automation, "runs_root", None))
+        if any(a.get("workflow_command") == "retry_automation" for a in frame.get("actions", [])):
+            recovery = current_retained_recovery(kind, identity, focus["change_ref"], automation=automation, session=session)
+            if recovery:
+                from .surface import builder_action_label
+                run["recovery"] = recovery
+                label = builder_action_label(
+                    "builder.recovery.checkpoint" if recovery["recovery_command"] == "reconcile_checkpoint"
+                    else "builder.recovery.finalize",
+                    locale=(frame.get("locale_context") or {}).get("locale"),
+                )
+                frame = {**frame, "actions": [
+                    {**a, "label": label, "model_policy": recovery["model_policy"],
+                     "recovery_task_id": recovery["task_id"], "recovery_command": recovery["recovery_command"]}
+                    if a.get("workflow_command") == "retry_automation" else a
+                    for a in frame["actions"]
+                ]}
         if (session.get("last_failure") or {}).get("failure_class") == "user_input_required":
             from adaos.services.policy.caller import current_caller
             from . import dialogue_clarification

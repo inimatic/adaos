@@ -5346,6 +5346,40 @@ def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_
         assert outcome["model_started"] is False
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_signed_forge_recovery_cannot_fall_through_to_model_retry(tmp_path, monkeypatch, changed):
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    session = {
+        "status": "failed", "current_task_id": task_id, "change_id": "checkpoint-original",
+        "task": {"task_id": task_id, "status": "completed", "result": result},
+        "last_result": result,
+        "last_failure": {"stage": "forge_checkpoint", "details": {
+            "preserved_task_id": task_id, "recovery_command": "reconcile_checkpoint", "model_rerun_required": False}},
+        "completion_readiness": {"task_id": task_id, "stage": "forge_checkpoint", "ok": False,
+                                 "vcs_checkpoints": [{"ok": False, "recovery": {"write_outcome": "not_started"}}]},
+    }
+    offer = service.retained_recovery_offer("scenario", "recipes", session=session)
+    assert offer["task_id"] == task_id and offer["model_policy"] == "forbid"
+    assert offer["write_outcome"] == "not_started"
+    if changed:
+        session["current_task_id"] = "task.other"
+    monkeypatch.setattr(type(service), "get_session", lambda *_: session)
+    calls = []
+    monkeypatch.setattr(type(service), "reconcile_checkpoint", lambda _self, **kw:
+                        calls.append(kw) or {"status": "automation_recovery_queued"})
+    monkeypatch.setattr(type(service), "submit_turn", lambda *_a, **_kw: pytest.fail("New model work is forbidden"))
+    if changed:
+        with pytest.raises(ValueError, match="retained recovery changed"):
+            service.retry_failed(object_type="scenario", object_id="recipes", expected_retained_recovery=offer)
+        assert calls == []
+    else:
+        receipt = service.retry_failed(object_type="scenario", object_id="recipes", expected_retained_recovery=offer)
+        assert receipt["model_started"] is False
+        assert calls[0]["expected_retained_recovery"] == offer
+
+
 @pytest.mark.parametrize("retained_scope", [False, True])
 @pytest.mark.parametrize("repair", [False, True])
 def test_preserved_candidate_validation_submits_successor_with_no_model_policy(

@@ -282,6 +282,7 @@ def retry_failed(
     conversation_id: str | None = None,
     execution_budget: Mapping[str, Any] | None = None,
     agent_profile: Mapping[str, Any] | None = None,
+    expected_retained_recovery: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Retry a failed run without accepting a replacement user instruction."""
 
@@ -294,6 +295,7 @@ def retry_failed(
             conversation_id=conversation_id,
             execution_budget=execution_budget,
             agent_profile=agent_profile,
+            **({"expected_retained_recovery": expected_retained_recovery} if expected_retained_recovery is not None else {}),
         )
         or {}
     )

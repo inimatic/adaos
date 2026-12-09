@@ -47,6 +47,11 @@ def _choice_still_offered(decision, action, original):
         if any(frame["context"].get(key) != decision.get(key) for key in
                ("change_ref", "candidate_id", "prototype_revision", "prototype_review_ref")):
             return False
+        if decision.get("retained_recovery"):
+            from .dialogue_observation import current_retained_recovery
+            if (action.get("command") != "retry_automation"
+                    or current_retained_recovery(kind, identity, decision["change_ref"]) != decision["retained_recovery"]):
+                return False
         if action["value"] in {"builder.clarification.answer", "builder.clarification.resume", "builder.implementation.iterate"}:
             from . import dialogue_clarification
             record = dialogue_clarification.current(component, decision["change_ref"], decision["user_ref"])
@@ -178,6 +183,7 @@ def _read_decision(response_id, invocation, unavailable):
             **({"discussion_plan": decision["discussion_plan"], "application_id": decision["application_id"]}
                if decision.get("discussion_plan") else {}),
             **({"replan": decision["replan"]} if decision.get("replan") else {}),
+            **({"retained_recovery": decision["retained_recovery"]} if decision.get("retained_recovery") else {}),
             **{key: decision.get(key) for key in ("scope", "project_ref", "change_ref", "frame_generation",
                                                   "prototype_revision", "candidate_id")}}
 
@@ -288,7 +294,9 @@ def invoke_confirmed_workflow(response_id):
         if verified.get("discussion_plan"):
             return _apply_discussion_plan(verified, response)
         result = workflow.invoke_interaction_response(kind, identity, response, actor=verified["actor_ref"],
-                                                      metadata={"webspace_id": verified["webspace_id"]})
+                                                      metadata={"webspace_id": verified["webspace_id"],
+                                                                **({"expected_retained_recovery": verified["retained_recovery"]}
+                                                                   if verified.get("retained_recovery") else {})})
         return result["decision_receipt"]
 
     return handle_confirmed_action(response_id, invoke, expected_operation=choice["operation"])
