@@ -13,7 +13,9 @@ from adaos.services.builder.workflow import BuilderWorkflowService
 from adaos.services.conversation_response import _tool_result_response
 from adaos.services.agent_context import get_ctx
 from adaos.services.policy.invocation import verified_invocation
-from test_builder_workflow import workflow_project
+from test_builder_workflow import (
+    _apply_evidence, _confirmed, _prepare_candidate, _publish_candidate, workflow_project,
+)
 
 
 def test_native_trial_uses_router_topic_and_keeps_model_and_callback_in_trial(tmp_path, monkeypatch, request):
@@ -365,6 +367,62 @@ def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(wor
     repeated = conversation.prepare_reply(_proposal(turn, frame, "builder.change.extend", note, requirements=[requirement]))
     assert "уже записаны" in repeated["message"] and not repeated.get("response_envelope") and repeated["effects"] == []
     assert len(owner.describe("scenario", "recipes")["change"]["issues"]) == 2
+
+
+@pytest.mark.parametrize("lane", ["prototype", "automation"])
+def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkeypatch, lane):
+    owner, _ = workflow_project
+    component = "scenario:recipes"
+    previous = "CH-published-recipes"
+    prior_issue = {"title": "Published recipe list", "lane": "automation",
+                   "acceptance_criteria": ["The saved list opens"]}
+    owner.transition("scenario", "recipes", "plan_change_set",
+                     metadata={"change_set_id": previous, "request": prior_issue["title"], "issues": [prior_issue]})
+    owner.transition("scenario", "recipes", "automation_started",
+                     metadata=_confirmed({"task_id": "task.prior", "change_id": "previous-implementation"}))
+    owner.transition("scenario", "recipes", "automation_completed",
+                     metadata={"task_id": "task.prior", "change_id": "previous-implementation"})
+    digest = "sha256:" + "3" * 64
+    _prepare_candidate(owner, {"candidate_id": "candidate-prior", "release_digest": "sha256:" + "2" * 64,
+                               "package_digest": digest})
+    owner.transition("scenario", "recipes", "candidate_accepted",
+                     metadata={"candidate_id": "candidate-prior", "candidate_digest": digest})
+    published = _publish_candidate(owner, {"candidate_id": "candidate-prior", "candidate_digest": digest,
+                                           "version": "0.2.0", "apply_evidence": _apply_evidence()})
+    assert published["governed"]["state"] == "published"
+    assert not published["workflow_description"]["allowed_commands"]
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component",
+                        lambda ref: {"id": "p", "primary_ref": component})
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": component,
+            "actor_ref": "user:owner", "webspace_id": "desktop", "thread_id": "prompt-project:" + component,
+            "conversation_id": "chat:" + uuid4().hex, "locale": "ru", "source_message_id": "note:" + uuid4().hex}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    note = "Запланируй доработку календаря и покупок"
+    _receiver(monkeypatch, turn, [{"project_ref": "project:p", "name": "Recipes"}], text=note)
+    frame = owner.interaction_frame("scenario", "recipes", locale="ru")
+    requirements = [{"title": "Календарь и покупки", "lane": lane,
+                     "acceptance_criteria": ["Выбранный день сохранён", "Список сгруппирован по отделам"]}]
+    response = conversation.prepare_reply(_proposal(turn, frame, "builder.change.plan", note,
+                                                    requirements=requirements))["response_envelope"]
+    action, = response["actions"]
+    assert action["command"] == "plan_" + lane + "_change"
+    assert note in response["content"][0]["text"]
+    confirmed = interactions.submit_action_token(action["token"], actor_id=turn["actor_ref"],
+                                                  idempotency_key="successor", metadata={"io_type": "web"})
+    response_id = confirmed["response"]["response_id"]
+    with _callback(turn, response_id):
+        receipt = conversation.invoke_confirmed_workflow(response_id)
+        assert receipt["outcome"]["status"] == "succeeded", receipt
+        assert conversation.invoke_confirmed_workflow(response_id)["outcome"] == receipt["outcome"]
+    current = owner.describe("scenario", "recipes")
+    assert current["change"]["change_id"] != published["change"]["change_id"]
+    assert current["governed"]["instance_id"] != published["governed"]["instance_id"]
+    assert current["change"]["issues"][0]["acceptance_criteria"] == requirements[0]["acceptance_criteria"]
+    assert current["change"]["issues"][0]["source_message_ids"] == [turn["source_message_id"]]
+    assert not current["automation"].get("current_task_id")
+    assert any(row["change_id"] == published["change"]["change_id"] and row["status"] == "published"
+               for row in current["project"]["changes"])
 
 
 def test_chat_acceptance_check_can_recur_on_a_different_feature_or_lane():

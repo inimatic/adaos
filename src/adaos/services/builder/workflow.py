@@ -5374,7 +5374,9 @@ class BuilderWorkflowService:
             presentation="panel",
             fallback="compact_status",
         )
-        if workflow_state == "published":
+        if workflow_state == "published" and any(
+            item.get("command") == "builder.change.plan" for item in project_commands
+        ):
             add_action(
                 "builder.change.plan",
                 "Refine project",
@@ -5558,6 +5560,16 @@ class BuilderWorkflowService:
             }
 
         actions: list[dict[str, Any]] = []
+        allowed_workflow_commands = {
+            row["command"] for row in projection["workflow_description"]["allowed_commands"]
+        }
+        can_plan_successor = (
+            projection["capabilities"]["can_plan_change_set"]
+            and any(
+                row.get("command") == "builder.change.plan"
+                for row in projection["project_summary"]["commands"]
+            )
+        )
         for index, raw in enumerate(frame.get("actions") or []):
             item = _mapping(raw)
             surface_command = str(item.get("command") or "").strip()
@@ -5566,8 +5578,15 @@ class BuilderWorkflowService:
                 action = "plan_change_set" if surface_command == "builder.change.plan" else "change_issues_added"
                 issues = additions if surface_command == "builder.change.extend" and additions else reviewed_requirements[surface_command]
                 desired = canonical_command(action, projection, {"issues": issues})
-                allowed = {row["command"] for row in projection["workflow_description"]["allowed_commands"]}
-                if desired not in allowed:
+                # Planning a successor is admitted by the Project. The current
+                # workflow instance is only the signed source precondition.
+                # plan_change_set creates a new governed Change instance.
+                project_plan = (
+                    surface_command == "builder.change.plan"
+                    and not workflow_command
+                    and can_plan_successor
+                )
+                if desired not in allowed_workflow_commands and not project_plan:
                     continue
                 workflow_command = desired
             command = (
