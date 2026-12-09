@@ -2,6 +2,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_PAGE_ITEMS,
     REGISTRY_READ_MODES,
 )
 from adaos.services.root_mcp.applications_plane import contracts as application_contracts
@@ -49,3 +50,25 @@ def test_root_mcp_registry_change_batches_share_bounded_envelope():
     ]
     assert batches[0]["properties"]["changes"]["items"]["properties"]["resource_ref"]["maxLength"] == 200
     assert "maxLength" not in batches[1]["properties"]["changes"]["items"]["properties"]["resource_ref"]
+
+
+def test_root_mcp_registry_pages_share_maximum_item_count():
+    applications = {item.id: item for item in application_contracts()}
+    subnet = {item.id: item for item in subnet_contracts()}
+    app_list = applications["applications.list"]
+    subnet_list = subnet["subnet.nodes.list"]
+
+    assert app_list.input_schema["properties"]["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
+    assert app_list.output_schema["properties"]["result"]["properties"][
+        "applications"
+    ]["maxItems"] == MAX_REGISTRY_PAGE_ITEMS
+    assert app_list.output_schema["properties"]["result"]["properties"][
+        "page"
+    ]["properties"]["returned"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
+    assert subnet_list.input_schema["properties"]["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
+    assert subnet_list.output_schema["properties"]["result"]["properties"][
+        "nodes"
+    ]["maxItems"] == MAX_REGISTRY_PAGE_ITEMS
+    assert subnet_list.output_schema["properties"]["result"]["properties"][
+        "page"
+    ]["properties"]["returned"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS

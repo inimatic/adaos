@@ -4,7 +4,10 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Callable, Mapping
 
-from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_PAGE_ITEMS,
+)
 
 from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
@@ -1713,8 +1716,8 @@ def contracts() -> list[RootMcpToolContract]:
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 100,
-                        "default": 100,
+                        "maximum": MAX_REGISTRY_PAGE_ITEMS,
+                        "default": MAX_REGISTRY_PAGE_ITEMS,
                     },
                     "webspace_id": {"type": "string", "minLength": 1, "maxLength": 160},
                 }
@@ -1725,13 +1728,13 @@ def contracts() -> list[RootMcpToolContract]:
                         "applications": {
                             "type": "array",
                             "items": application_record,
-                            "maxItems": 100,
+                            "maxItems": MAX_REGISTRY_PAGE_ITEMS,
                         },
                         "page": schema_object(
                             properties={
                                 "offset": {"type": "integer", "minimum": 0, "maximum": 2**63 - 102},
-                                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                                "returned": {"type": "integer", "minimum": 0, "maximum": 100},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS},
+                                "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
                                 "has_more": {"type": "boolean"},
                                 "next_cursor": {"type": ["string", "null"], "maxLength": 4096},
                                 "consistency": {"const": "current"},

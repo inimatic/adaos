@@ -6,6 +6,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_PAGE_ITEMS,
 )
 from adaos.sdk import applications
 from adaos.sdk.core.exporter import export
@@ -388,7 +389,7 @@ def test_sdk_application_read_bounds_match_root_mcp_contracts():
     )
     sdk_page_result = sdk_page["output_schema"]["properties"]["result"]["properties"]
     root_page_result = root_list.output_schema["properties"]["result"]["properties"]
-    assert sdk_page_result["applications"]["maxItems"] == root_page_result["applications"]["maxItems"] == 100
+    assert sdk_page_result["applications"]["maxItems"] == root_page_result["applications"]["maxItems"] == MAX_REGISTRY_PAGE_ITEMS
     for field in ("offset", "limit", "returned"):
         assert sdk_page_result["page"]["properties"][field] == root_page_result["page"]["properties"][field]
     assert string_constraints(sdk_page_result["page"]["properties"]["next_cursor"]) == (
@@ -412,7 +413,7 @@ def test_sdk_application_change_contracts_match_root_mcp_bounds():
     snapshot_input = snapshot["input_schema"]["properties"]
     root_list_input = root["applications.list"].input_schema["properties"]
     assert snapshot_input["limit"]["minimum"] == root_list_input["limit"]["minimum"] == 1
-    assert snapshot_input["limit"]["maximum"] == root_list_input["limit"]["maximum"] == 100
+    assert snapshot_input["limit"]["maximum"] == root_list_input["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
     assert snapshot_input["cursor"]["maxLength"] == root_list_input["cursor"]["maxLength"] == 4096
     assert snapshot_input["read"]["default"] == {"mode": "current"}
 

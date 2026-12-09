@@ -26,6 +26,7 @@ RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
 REGISTRY_READ_MODES = ("current", "at_least", "exact", "last_known")
 MAX_REGISTRY_CUT_REF_LENGTH = 200
 MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
+MAX_REGISTRY_PAGE_ITEMS = 100
 MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
 RegistryReadStatus = Literal[
     "ready", "stale", "partial", "unknown", "unavailable", "invalid",
@@ -178,6 +179,8 @@ class RegistryPage(Generic[T_co]):
             not isinstance(item, RegistryRecord) for item in self.records
         ):
             raise ValueError("registry page records must be an immutable record tuple")
+        if len(self.records) > MAX_REGISTRY_PAGE_ITEMS:
+            raise ValueError("registry page exceeds the maximum item count")
         if self.next_cursor is not None and (
             not isinstance(self.next_cursor, str) or not self.next_cursor.strip()
         ):

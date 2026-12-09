@@ -4,6 +4,7 @@ import pytest
 
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_PAGE_ITEMS,
     RegistryChange,
     RegistryChangeBatch,
     RegistryCursorCodec,
@@ -157,6 +158,18 @@ def test_ready_empty_and_unavailable_are_not_the_same_read():
         RegistryPage("ready", cut, position=-1)
     with pytest.raises(ValueError, match="display page position"):
         RegistryPage("denied", position=0)
+
+
+def test_registry_page_enforces_shared_maximum():
+    cut = RegistryCut("hub:owner", "applications", "checkpoint")
+    records = tuple(
+        RegistryRecord(f"application:demo-{index}", index + 1, {})
+        for index in range(MAX_REGISTRY_PAGE_ITEMS + 1)
+    )
+    accepted = RegistryPage("ready", cut, records=records[:-1])
+    assert len(accepted.records) == MAX_REGISTRY_PAGE_ITEMS
+    with pytest.raises(ValueError, match="maximum item count"):
+        RegistryPage("ready", cut, records=records)
 
 
 def test_registry_read_containers_reject_malformed_mutable_shapes():

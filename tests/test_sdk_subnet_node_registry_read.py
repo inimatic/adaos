@@ -6,6 +6,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_PAGE_ITEMS,
 )
 from adaos.services.policy.skill_capabilities import SkillCapabilityAdmissionError
 from adaos.sdk import subnet_nodes
@@ -232,7 +233,7 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
     ] == MAX_REGISTRY_CUT_TOKEN_LENGTH
     assert page["output_schema"]["properties"]["result"]["properties"][
         "nodes"
-    ]["maxItems"] == 100
+    ]["maxItems"] == MAX_REGISTRY_PAGE_ITEMS
     node_schema = page["output_schema"]["properties"]["result"]["properties"][
         "nodes"
     ]["items"]
@@ -242,10 +243,10 @@ def test_sdk_node_contract_exports_exact_cut_and_bounded_result_shapes():
         "page"
     ]["properties"]
     assert page_schema["limit"]["minimum"] == 1
-    assert page_schema["limit"]["maximum"] == 100
-    assert page_schema["returned"]["maximum"] == 100
+    assert page_schema["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
+    assert page_schema["returned"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
     assert page["input_schema"]["properties"]["limit"]["minimum"] == 1
-    assert page["input_schema"]["properties"]["limit"]["maximum"] == 100
+    assert page["input_schema"]["properties"]["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
 
     entry = tools["adaos.sdk.subnet_nodes.read_subnet_node_catalog_entry"]
     assert entry["input_schema"]["properties"]["node_id"]["minLength"] == 1

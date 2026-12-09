@@ -16,7 +16,10 @@ import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
-from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_PAGE_ITEMS,
+)
 from adaos.sdk._registry_read import (
     DEFAULT_REGISTRY_READ as _DEFAULT_REGISTRY_READ,
     RegistryCutInput,
@@ -84,8 +87,8 @@ class ApplicationCatalogEntryMetadata(TypedDict):
 
 class ApplicationCatalogPageMetadata(TypedDict):
     offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}]
-    limit: Annotated[int, {"minimum": 1, "maximum": 100}]
-    returned: Annotated[int, {"minimum": 0, "maximum": 100}]
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
+    returned: Annotated[int, {"minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
     has_more: bool
     consistency: Literal["current"]
     read_mode: Literal["current", "at_least", "exact"]
@@ -94,7 +97,7 @@ class ApplicationCatalogPageMetadata(TypedDict):
 
 
 class ApplicationCatalogPageResult(TypedDict):
-    applications: Annotated[list[dict[str, Any]], {"maxItems": 100}]
+    applications: Annotated[list[dict[str, Any]], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
     page: ApplicationCatalogPageMetadata
 
 
@@ -2244,7 +2247,7 @@ def _call_application_registry_tool(
         "invalid_request",
         "forbidden",
     ),
-    boundedness={"kind": "bounded_page", "maximum_items": 100},
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
     pagination={
         "supported": True,
         "arguments": ["limit", "offset", "cursor"],
@@ -2268,7 +2271,7 @@ def read_application_catalog_page(
     include_projects: bool = False,
     owner_application_id: Annotated[str, {"minLength": 1, "maxLength": 128}] | None = None,
     query: Annotated[str, {"maxLength": 200}] | None = None,
-    limit: Annotated[int, {"minimum": 1, "maximum": 100}] = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
     offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}] = 0,
     cursor: Annotated[str, {"maxLength": 4096}] | None = None,
 ) -> ApplicationCatalogPageEnvelope:
@@ -2278,8 +2281,10 @@ def read_application_catalog_page(
     locally hydrated model list. This explicit page API routes through Root
     MCP so actor, scope, consistency and resynchronization stay authoritative.
     """
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("limit must be an integer from 1 through 100")
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_PAGE_ITEMS}"
+        )
     if type(offset) is not int or not 0 <= offset < 2**63 - 101:
         raise ValueError("offset must be a bounded nonnegative integer")
     if any(type(value) is not bool for value in (
@@ -2371,7 +2376,7 @@ def read_application_catalog_entry(
         "invalid_request",
         "forbidden",
     ),
-    boundedness={"kind": "bounded_page", "maximum_items": 100},
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
     pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
     stability="experimental",
     since="1.5.0",
@@ -2385,7 +2390,7 @@ def read_application_catalog_change_snapshot(
             "default": {"mode": "current"},
         },
     ] = _DEFAULT_REGISTRY_READ,
-    limit: Annotated[int, {"minimum": 1, "maximum": 100}] = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, {"maxLength": 4096}] = "",
 ) -> ApplicationCatalogPageEnvelope:
     """Start or continue the unfiltered snapshot consumed by catalog changes.
@@ -2394,8 +2399,10 @@ def read_application_catalog_change_snapshot(
     feed. An empty cursor starts the snapshot; after a page with ``has_more``,
     continue with its ``next_cursor`` and exact ``page.cut``.
     """
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("limit must be an integer from 1 through 100")
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_PAGE_ITEMS}"
+        )
     if not isinstance(cursor, str) or len(cursor) > 4096:
         raise ValueError("cursor must be an opaque string of at most 4096 characters")
     return _call_application_registry_tool(

@@ -7,7 +7,10 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from adaos.adapters.db.sqlite_store import SQLite
-from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_PAGE_ITEMS,
+)
 from adaos.services.node_display import node_color_palette
 
 
@@ -834,7 +837,7 @@ class SubnetRepo:
 
     def node_registry_page(
         self, *, epoch_id: str | None = None, sequence: int | None = None,
-        after_node_id: str | None = None, limit: int = 100,
+        after_node_id: str | None = None, limit: int = MAX_REGISTRY_PAGE_ITEMS,
         subnet_id: str | None = None,
     ) -> dict[str, Any]:
         """Read a bounded keyset page pinned to one owner descriptor cut.
@@ -845,7 +848,7 @@ class SubnetRepo:
         the cut remains owner-local and therefore invalidates on any descriptor
         mutation in this SubnetRepo.
         """
-        if type(limit) is not int or not 1 <= limit <= 100:
+        if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
             raise ValueError("invalid node registry page limit")
         if (epoch_id is None) != (sequence is None):
             raise ValueError("node registry page cut is incomplete")
@@ -1043,13 +1046,13 @@ class SubnetRepo:
         epoch_id: str | None = None,
         sequence: int | None = None,
         after_node_id: str | None = None,
-        limit: int = 100,
+        limit: int = MAX_REGISTRY_PAGE_ITEMS,
     ) -> dict[str, Any]:
         """Read a bounded subnet-local page pinned to its own change sequence."""
         scope = str(subnet_id or "").strip()
         if not scope:
             raise ValueError("node registry subnet scope is required")
-        if type(limit) is not int or not 1 <= limit <= 100:
+        if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
             raise ValueError("invalid node registry page limit")
         if (epoch_id is None) != (sequence is None):
             raise ValueError("node registry page cut is incomplete")

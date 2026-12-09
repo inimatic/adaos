@@ -5,6 +5,7 @@ from typing import Any, Callable, Mapping
 
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_PAGE_ITEMS,
     RegistryReadConstraint,
 )
 from adaos.services.root_mcp_errors import RootMcpToolError
@@ -51,7 +52,8 @@ def _base_metadata(read_profile: str) -> dict[str, str]:
 def contracts() -> list[RootMcpToolContract]:
     descriptor = _descriptor_schema()
     page = schema_object(properties={
-        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
+        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS,
+                  "default": MAX_REGISTRY_PAGE_ITEMS},
         "cursor": {"type": "string", "maxLength": 4096,
                        "description": "Opaque current-cut cursor returned by the prior page."},
         "read": {**_read_schema(),
@@ -68,10 +70,10 @@ def contracts() -> list[RootMcpToolContract]:
             required_capability=_CAPABILITY,
             input_schema=page,
             output_schema=_response({
-                "nodes": {"type": "array", "maxItems": 100, "items": descriptor},
+                "nodes": {"type": "array", "maxItems": MAX_REGISTRY_PAGE_ITEMS, "items": descriptor},
                 "page": schema_object(properties={
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                    "returned": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS},
+                    "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
                     "has_more": {"type": "boolean"},
                     "next_cursor": {"type": ["string", "null"]},
                     "consistency": {"const": "current"},

@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Required, TypedDict
 
-from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
+from adaos.ports.resource_registry import (
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_PAGE_ITEMS,
+)
 from adaos.sdk._registry_read import (
     DEFAULT_REGISTRY_READ,
     RegistryCutInput,
@@ -28,8 +31,8 @@ class SubnetNodeDescriptor(TypedDict):
 
 
 class SubnetNodePageMetadata(TypedDict):
-    limit: Annotated[int, {"minimum": 1, "maximum": 100}]
-    returned: Annotated[int, {"minimum": 0, "maximum": 100}]
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
+    returned: Annotated[int, {"minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
     has_more: bool
     next_cursor: Annotated[str | None, {"maxLength": 4096}]
     consistency: Literal["current"]
@@ -53,7 +56,7 @@ class SubnetNodeChange(TypedDict):
 
 
 class SubnetNodeCatalogPageResult(TypedDict):
-    nodes: Annotated[list[SubnetNodeDescriptor], {"maxItems": 100}]
+    nodes: Annotated[list[SubnetNodeDescriptor], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
     page: SubnetNodePageMetadata
 
 
@@ -135,7 +138,7 @@ def _call_subnet_node_registry_tool(
         "invalid_request",
         "forbidden",
     ),
-    boundedness={"kind": "bounded_page", "maximum_items": 100},
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
     pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
     stability="beta",
     since="1.5.0",
@@ -149,12 +152,14 @@ def read_subnet_node_catalog_page(
             "default": {"mode": "current"},
         },
     ] = DEFAULT_REGISTRY_READ,
-    limit: Annotated[int, {"minimum": 1, "maximum": 100}] = 100,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str | None, {"maxLength": 4096}] = None,
 ) -> SubnetNodeCatalogPageEnvelope:
     """Read one bounded page of stable node descriptors from the local subnet."""
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("limit must be an integer from 1 through 100")
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_PAGE_ITEMS}"
+        )
     if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
         raise ValueError("cursor must be an opaque string of at most 4096 characters")
     arguments: dict[str, Any] = {
