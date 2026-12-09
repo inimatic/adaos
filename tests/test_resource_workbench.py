@@ -4,19 +4,30 @@ import json
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
 from adaos.apps.api import resources as resources_api
+from adaos.domain.personalization_access import SubjectRef
 from adaos.services.development_tickets import DevelopmentTicketService
 from adaos.services.resources import ResourceAccessDenied, ResourceConflict, ResourceWorkbenchService
 
 
-def _client(service: ResourceWorkbenchService) -> TestClient:
+def _client(
+    service: ResourceWorkbenchService,
+    *,
+    verified_owner: SubjectRef | None = None,
+) -> TestClient:
     app = FastAPI()
     app.include_router(resources_api.router, prefix="/api/resources")
     app.dependency_overrides[resources_api._get_service] = lambda: service
+    if verified_owner is not None:
+        async def verify_owner(request: Request) -> None:
+            request.state.adaos_verified_caller = verified_owner
+            request.state.adaos_owner_node_credential = True
+
+        app.dependency_overrides[resources_api.require_token] = verify_owner
     return TestClient(app)
 
 
@@ -544,3 +555,40 @@ def test_resource_api_query_and_operation(tmp_path: Path) -> None:
         json={"resource_type": "demo.metric_note", "filters": {"unknown": "x"}},
     )
     assert unsupported.status_code == 400
+
+
+def test_resource_api_uses_verified_caller_for_query_and_operation_audit(tmp_path: Path) -> None:
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    client = _client(service, verified_owner=SubjectRef("user", "verified"))
+
+    queried = client.post(
+        "/api/resources/query",
+        headers=_headers(),
+        json={
+            "resource_type": "demo.metric_note",
+            "actor": {"id": "forged:actor", "role": "guest"},
+            "subject": {"id": "forged:subject"},
+        },
+    )
+    assert queried.status_code == 200, queried.text
+    query_trace = service.traces(resource_type="demo.metric_note", limit=1)[0]
+    assert query_trace["actor"] == {"id": "user:verified", "role": "owner"}
+    assert query_trace["subject"] == {"id": "user:verified", "kind": "user"}
+    assert query_trace["request"]["actor"] == query_trace["actor"]
+
+    operated = client.post(
+        "/api/resources/operate",
+        headers=_headers(),
+        json={
+            "resource_type": "demo.metric_note",
+            "operation_id": "create",
+            "payload": {"metric_id": "identity", "title": "Verified actor"},
+            "actor": {"id": "forged:actor", "role": "guest"},
+            "subject": {"id": "forged:subject"},
+        },
+    )
+    assert operated.status_code == 200, operated.text
+    operation_trace = service.traces(resource_type="demo.metric_note", limit=1)[0]
+    assert operation_trace["actor"] == {"id": "user:verified", "role": "owner"}
+    assert operation_trace["subject"] == {"id": "user:verified", "kind": "user"}
+    assert operated.json()["event"]["actor"] == operation_trace["actor"]
