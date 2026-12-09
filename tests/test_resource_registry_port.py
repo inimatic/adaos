@@ -222,6 +222,9 @@ def test_registry_read_containers_reject_malformed_mutable_shapes():
     with pytest.raises(ValueError, match="invalid registry continuation"):
         RegistryPage("ready", cut, next_cursor=" ")
     assert RegistryPage("unavailable", reason_code="registry_read_failed").reason_code == "registry_read_failed"
+    assert len(RegistryPage(
+        "unavailable", reason_code="r" * MAX_REGISTRY_REASON_CODE_LENGTH
+    ).reason_code) == MAX_REGISTRY_REASON_CODE_LENGTH
     for reason in (
         " ",
         "Private path C:\\secret",
