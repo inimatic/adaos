@@ -5598,18 +5598,23 @@ class WebspaceScenarioRuntime:
         if space == "dev":
             manifest_roots.append(Path(self.ctx.paths.dev_scenarios_dir()))
         from adaos.services.workspace_registry import workspace_registry_path
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
+        catalog_cut = ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space)
         for parent in manifest_roots:
             registry_path = workspace_registry_path(parent.parent)
             add(str(registry_path), registry_path.stat)
+            if catalog_cut is not None:
+                # The committed Application/Project membership is the launcher
+                # candidate set. Source manifests for those candidates are
+                # exact read dependencies of the catalog below.
+                continue
             for child in scan(parent):
                 if child.is_dir():
                     for entry in scan(child.path):
                         if entry.name in {"scenario.yaml", "scenario.json"}:
                             add(entry.path, entry.stat)
-        from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
-        catalog_cut = ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space)
         if catalog_cut is not None:
             # Current launcher facts and project projections are already
             # aggregated. An unrelated release, operation tick or unpublished
@@ -5675,6 +5680,7 @@ class WebspaceScenarioRuntime:
             catalog_generation = _RUNTIME.cache.desktop_scenarios_generation()
             cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
             stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space)
+            current_cut = next((row[0] for row in stamp if row[0].startswith("apreg:desktop:")), None)
             if (
                 cached is not None
                 and cached.cached_at <= now < cached.expires_at
@@ -5684,7 +5690,10 @@ class WebspaceScenarioRuntime:
                 and catalog_generation == _RUNTIME.cache.desktop_scenarios_generation()
             ):
                 return list(cached.entries)
-            children = [child for child in root.iterdir() if child.is_dir()] if root.is_dir() else []
+            children = (
+                [child for child in root.iterdir() if child.is_dir()]
+                if current_cut is None and root.is_dir() else []
+            )
             cacheable = True
             dependencies: dict[str, tuple[str, int, int, int]] = {}
 
@@ -5899,7 +5908,8 @@ class WebspaceScenarioRuntime:
                         application_by_scenario[component_id] = (rank, project)
 
             children_by_id = {child.name: child for child in children}
-            scenario_ids = sorted(set(children_by_id) | immutable_scenarios)
+            scenario_ids = sorted(application_by_scenario if current_cut is not None
+                                  else set(children_by_id) | immutable_scenarios)
             for scenario_id in scenario_ids:
                 if scenario_id == "web_desktop":
                     continue
@@ -5908,16 +5918,30 @@ class WebspaceScenarioRuntime:
                     continue
                 project = selected_project[1]
                 manifest: Mapping[str, Any] = {}
-                if scenario_id in children_by_id and scenario_id not in immutable_scenarios:
+                if scenario_id not in immutable_scenarios:
+                    manifest_options = {}
+                    if current_cut is not None:
+                        # Preserve the workspace-child requirement of the
+                        # legacy launcher contract without enumerating unrelated
+                        # directories. Missing candidates must also invalidate
+                        # their exact witness if they later appear.
+                        if (scenario_id in {".", ".."} or Path(scenario_id).name != scenario_id
+                                or "/" in scenario_id or "\\" in scenario_id):
+                            continue
+                        candidate = root / scenario_id
+                        observe_dependency(candidate)
+                        if not candidate.is_dir():
+                            continue
+                        manifest_options["observe_candidate"] = observe_dependency
                     if space == "dev":
-                        manifest = scenarios_loader.read_manifest(scenario_id, space="dev")
+                        manifest = scenarios_loader.read_manifest(scenario_id, space="dev", **manifest_options)
                         if not isinstance(manifest, dict) or not manifest:
                             manifest = scenarios_loader.read_manifest(
-                                scenario_id, space="workspace"
+                                scenario_id, space="workspace", **manifest_options,
                             )
                     else:
                         manifest = scenarios_loader.read_manifest(
-                            scenario_id, space="workspace"
+                            scenario_id, space="workspace", **manifest_options,
                         )
                     if not isinstance(manifest, dict) or not manifest:
                         continue
@@ -5937,7 +5961,6 @@ class WebspaceScenarioRuntime:
                     entries.append((scenario_id, title, icon, "", str(project["id"])))
             # A concurrent installation or Trial change invalidates the read as
             # a reusable snapshot even if this request completed successfully.
-            current_cut = next((row[0] for row in stamp if row[0].startswith("apreg:desktop:")), None)
             final_stamp = self._desktop_catalog_source_stamp(root, state_dir, space=space) if (
                 cacheable or current_cut is not None) else ()
             if current_cut is not None and current_cut not in {row[0] for row in final_stamp}:

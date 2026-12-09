@@ -105,15 +105,103 @@ def test_desktop_discovery_stamp_does_not_walk_current_application_collections(t
     runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
     original = os.scandir
     forbidden = {store.root / name for name in ("installations", "runtime_selections", "runtime_channels")}
+    scenarios = ctx.paths.scenarios_dir()
 
     def scandir(path):
         if isinstance(path, (str, Path)) and Path(path) in forbidden:
             pytest.fail("current desktop catalog enumerated Application authority files")
+        if isinstance(path, (str, Path)) and (Path(path) == scenarios or scenarios in Path(path).parents):
+            pytest.fail("current desktop catalog enumerated the scenario tree")
         return original(path)
 
     monkeypatch.setattr(os, "scandir", scandir)
     stamp = runtime._desktop_catalog_source_stamp(ctx.paths.scenarios_dir(), store.state_dir, space="workspace")
     assert any(row[0].startswith("apreg:desktop:") for row in stamp)
+
+
+def test_current_desktop_catalog_tracks_only_declared_workspace_manifest_dependencies(tmp_path, monkeypatch):
+    from adaos.sdk.developer import compositions
+    from test_application_registry_projection import _project, _write_project
+
+    store, nav, ctx, _, _ = fixture_state(tmp_path)
+    projects = tmp_path / 'projects'
+    _write_project(projects, _project('legacy', 'scenario:declared'))
+    nav.registry.rebuild_workspace_projects(projects, parser=compositions._parse_project,
+                                             schema_bytes=compositions._schema_path().read_bytes())
+    scenes = ctx.paths.scenarios_dir()
+    orphan = scenes / 'orphan'
+    orphan.mkdir()
+    orphan_manifest = orphan / 'scenario.yaml'
+    orphan_manifest.write_text('id: orphan\ntype: desktop\n', encoding='utf-8')
+    monkeypatch.setattr(webspace_runtime.scenarios_loader, 'get_ctx', lambda: ctx)
+
+    def guard_scan(original):
+        def invoke(path):
+            if isinstance(path, (str, Path)) and (Path(path) == scenes or scenes in Path(path).parents):
+                pytest.fail('prepared catalog enumerated scenario directories')
+            return original(path)
+        return invoke
+
+    monkeypatch.setattr(os, 'scandir', guard_scan(os.scandir))
+    monkeypatch.setattr(os, 'listdir', guard_scan(os.listdir))
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+
+    def ids():
+        return {entry[0] for entry in runtime._list_desktop_scenarios('workspace', webspace_id='desktop')}
+
+    assert ids() == {'editor'}  # declared Project but no scenario directory yet
+    declared = scenes / 'declared'
+    declared.mkdir()
+    assert ids() == {'editor'}  # exact missing-manifest witness is now tracked
+    manifest = declared / 'scenario.yaml'
+    manifest.write_text('id: declared\ntype: widget\n', encoding='utf-8')
+    assert ids() == {'editor'}
+    manifest.write_text('id: declared\ntype: desktop\n', encoding='utf-8')
+    assert ids() == {'editor', 'declared'}
+
+    # A change to a scenario that has no declared launcher is unrelated.
+    orphan_manifest.write_text('id: orphan\ntype: desktop\ntitle: Updated\n', encoding='utf-8')
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationStore, 'get_application',
+                      lambda *_: pytest.fail('unrelated scenario invalidated launcher membership'))
+        assert ids() == {'editor', 'declared'}
+    manifest.unlink()
+    assert ids() == {'editor'}
+    manifest.write_text('id: declared\ntype: desktop\n', encoding='utf-8')
+    assert ids() == {'editor', 'declared'}
+
+
+def test_current_desktop_catalog_observes_missing_primary_and_exact_fallback_manifest(tmp_path, monkeypatch):
+    from adaos.sdk.developer import compositions
+    from test_application_registry_projection import _project, _write_project
+
+    _, nav, ctx, _, _ = fixture_state(tmp_path)
+    projects = tmp_path / 'projects'
+    _write_project(projects, _project('legacy', 'scenario:declared'))
+    nav.registry.rebuild_workspace_projects(projects, parser=compositions._parse_project,
+                                             schema_bytes=compositions._schema_path().read_bytes())
+    primary = ctx.paths.scenarios_dir() / 'declared'
+    primary.mkdir()
+    repo = tmp_path / 'repo'
+    fallback = repo / '.adaos' / 'workspace' / 'scenarios' / 'declared'
+    fallback.mkdir(parents=True)
+    fallback_manifest = fallback / 'scenario.yaml'
+    fallback_manifest.write_text('id: declared\ntype: desktop\n', encoding='utf-8')
+    ctx.paths.repo_root = lambda: repo
+    monkeypatch.setattr(webspace_runtime.scenarios_loader, 'get_ctx', lambda: ctx)
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+
+    def ids():
+        return {entry[0] for entry in runtime._list_desktop_scenarios('workspace', webspace_id='desktop')}
+
+    assert ids() == {'editor', 'declared'}
+    primary_manifest = primary / 'scenario.yaml'
+    primary_manifest.write_text('id: declared\ntype: widget\n', encoding='utf-8')
+    assert ids() == {'editor'}  # the primary now masks the fallback
+    primary_manifest.unlink()
+    assert ids() == {'editor', 'declared'}
+    fallback_manifest.write_text('id: declared\ntype: widget\n', encoding='utf-8')
+    assert ids() == {'editor'}
 
 
 def test_desktop_catalog_reads_current_inventory_and_keeps_exact_release_launcher(tmp_path, monkeypatch):

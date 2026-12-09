@@ -55,6 +55,31 @@ def test_scenario_root_resolves_manifest_id_through_workspace_registry(
     )
 
 
+def test_manifest_observes_missing_primary_and_fallback_before_read(monkeypatch, tmp_path):
+    primary, fallback = tmp_path / 'primary', tmp_path / 'fallback'
+    fallback.mkdir()
+    manifest = fallback / 'scenario.yaml'
+    manifest.write_text('id: fixture\ntype: desktop\n', encoding='utf-8')
+    root_reads, events = [], []
+
+    def roots(*_args):
+        root_reads.append(True)
+        return primary, fallback
+
+    original = scenarios_loader._read_cached_mapping_file
+
+    def read(**kwargs):
+        events.append(('read', kwargs['path']))
+        return original(**kwargs)
+
+    monkeypatch.setattr(scenarios_loader, '_candidate_roots', roots)
+    monkeypatch.setattr(scenarios_loader, '_read_cached_mapping_file', read)
+    result = scenarios_loader.read_manifest('fixture', observe_candidate=lambda path: events.append(('observe', path)))
+    assert result['type'] == 'desktop'
+    assert root_reads == [True]
+    assert events == [('observe', primary / 'scenario.yaml'), ('observe', manifest), ('read', manifest)]
+
+
 def test_resolve_ui_manifest_materializes_application_and_data_defaults(
     tmp_path,
 ) -> None:

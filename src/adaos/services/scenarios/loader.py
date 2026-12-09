@@ -161,15 +161,23 @@ def scenario_root_for_space(scenario_id: str, space: str) -> Path:
     return _scenario_root_for_space(scenario_id, space)
 
 
-def read_manifest(scenario_id: str, *, space: str = "workspace") -> Dict[str, Any]:
+def read_manifest(
+    scenario_id: str, *, space: str = "workspace",
+    observe_candidate: Callable[[Path], None] | None = None,
+) -> Dict[str, Any]:
     """
     Read scenario.yaml for a given scenario id. Returns {} if missing.
 
     When ``space="dev"`` the loader looks under ``dev_scenarios_dir``.
+    An observation records the exact addressed inputs before reading, including
+    missing candidates that could subsequently take precedence.
     """
     key = (str(scenario_id), str(space))
-    for root in _candidate_roots(scenario_id, space):
-        path = root / "scenario.yaml"
+    candidates = tuple(root / "scenario.yaml" for root in _candidate_roots(scenario_id, space))
+    if observe_candidate is not None:
+        for path in candidates:
+            observe_candidate(path)
+    for path in candidates:
         if not path.exists():
             continue
         data = _read_cached_mapping_file(
