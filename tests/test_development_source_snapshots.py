@@ -30,7 +30,9 @@ def test_source_archive_is_deterministic_and_keeps_development_tests(tmp_path):
 
 
 def test_forge_snapshot_retains_authoring_state_only_on_host(tmp_path):
-    from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+    from adaos.services.authoring_source_policy import (
+        LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+    )
     from adaos.services.root.service import RootServiceError
 
     source = tmp_path / "source"
@@ -39,7 +41,7 @@ def test_forge_snapshot_retains_authoring_state_only_on_host(tmp_path):
     (source / "tests/check.py").write_bytes(b"assert True\n")
     for name in LOCAL_AUTHORING_STATE_FILES:
         (source / name).write_bytes(b"local authoring evidence")
-    for name in LOCAL_AUTHORING_STATE_DIRS:
+    for name in LOCAL_AUTHORING_STATE_DIRS | WORKER_CONTEXT_ATTACHMENT_DIRS:
         directory = source / name
         directory.mkdir()
         (directory / "host_record.json").write_bytes(b"local authoring evidence")
@@ -47,7 +49,7 @@ def test_forge_snapshot_retains_authoring_state_only_on_host(tmp_path):
     assert set(dict(snapshot.entries)) == {"skill.yaml", "tests/check.py"}
     for name in LOCAL_AUTHORING_STATE_FILES:
         assert (source / name).read_bytes() == b"local authoring evidence"
-    for name in LOCAL_AUTHORING_STATE_DIRS:
+    for name in LOCAL_AUTHORING_STATE_DIRS | WORKER_CONTEXT_ATTACHMENT_DIRS:
         assert (source / name / "host_record.json").read_bytes() == b"local authoring evidence"
     (source / "prep_result.json").write_bytes(b"later authoring evidence")
     assert SourceSnapshot.from_archive(create_zip_bytes(source)).digest == snapshot.digest

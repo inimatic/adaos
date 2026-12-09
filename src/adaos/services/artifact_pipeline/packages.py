@@ -27,7 +27,9 @@ from adaos.domain.artifact_release import (
     sha256_digest,
 )
 from adaos.domain.capability_binding_state import BindingDelivery
-from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+from adaos.services.authoring_source_policy import (
+    LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+)
 from adaos.services.artifact_pipeline.cbs_authoring import (
     CBS_PROVIDER_COMPILER_ID,
     CBSProviderAuthoringError,
@@ -60,8 +62,7 @@ PACKAGE_MANIFEST_SCHEMA = "adaos.artifact.component_package.v1"
 PACKAGE_BUILDER_ID = "adaos.package_builder.v1"
 _ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 _EXCLUDED_DIRS = {
-    ".builder_current_publication",
-    ".builder_previous_automation",
+    *WORKER_CONTEXT_ATTACHMENT_DIRS,
     ".git",
     ".skill_state",
     ".mypy_cache",

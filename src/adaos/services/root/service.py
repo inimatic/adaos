@@ -66,7 +66,9 @@ from adaos.services.artifact_pipeline import (
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot, SourceSnapshotError
-from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+from adaos.services.authoring_source_policy import (
+    LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+)
 from adaos.services.artifact_pipeline.project_build import (
     DEV_PROJECT_RELEASE_BUILDER,
     project_release_build_evidence,
@@ -662,6 +664,7 @@ class ArtifactPublishResult:
 _SKIP_DIRS = {
     ".git",
     *LOCAL_AUTHORING_STATE_DIRS,
+    *WORKER_CONTEXT_ATTACHMENT_DIRS,
     # Project-owned source artifacts are immutable Builder/LLM inputs, not
     # component source. They are bound separately by artifact-group digest
     # and may be private or non-redistributable.

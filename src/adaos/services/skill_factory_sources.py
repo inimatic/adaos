@@ -8,7 +8,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
-from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+from adaos.services.authoring_source_policy import (
+    LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+)
 from adaos.services.artifact_pipeline.storage import (
     atomic_write_json,
     replace_with_retry,
@@ -18,8 +20,7 @@ from adaos.services.artifact_pipeline.storage import (
 SOURCE_SNAPSHOT_SCHEMA = "adaos.skill_factory.source_snapshot.v1"
 _IGNORED_DIRS = {
     ".tmp",
-    ".builder_current_publication",
-    ".builder_previous_automation",
+    *WORKER_CONTEXT_ATTACHMENT_DIRS,
     ".git",
     ".mypy_cache",
     ".pytest_cache",

@@ -17,3 +17,11 @@ LOCAL_AUTHORING_STATE_FILES = frozenset({
 })
 
 LOCAL_AUTHORING_STATE_DIRS = frozenset({"llm_jobs", "prep", "tz"})
+
+# The worker receives these owner-produced historical references as context,
+# never as authored source. Unlike persistent host authoring state, these
+# attachments must not be preserved/activated into DEV by the source writer.
+WORKER_CONTEXT_ATTACHMENT_DIRS = frozenset({
+    ".builder_current_publication",
+    ".builder_previous_automation",
+})

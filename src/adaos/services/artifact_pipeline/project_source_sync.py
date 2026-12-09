@@ -16,7 +16,9 @@ import yaml
 from jsonschema import Draft202012Validator
 
 from adaos.domain.artifact_release import canonical_payload_digest
-from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+from adaos.services.authoring_source_policy import (
+    LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+)
 from adaos.services.development_source_admission import (
     SourceAdmissionError, assert_project_ownership, project_owned_refs, source_write_admission, ownership_inventory,
 )
@@ -37,7 +39,8 @@ class SourceTransport(Protocol):
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _SHA = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 _SKIP = {'.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
-         'node_modules', '.runtime', '.tmp', '.adaos', 'ui_revisions', *LOCAL_AUTHORING_STATE_DIRS}
+         'node_modules', '.runtime', '.tmp', '.adaos', 'ui_revisions', *LOCAL_AUTHORING_STATE_DIRS,
+         *WORKER_CONTEXT_ATTACHMENT_DIRS}
 _EPHEMERAL = {'.DS_Store', '.mutation.lock', *LOCAL_AUTHORING_STATE_FILES}
 
 

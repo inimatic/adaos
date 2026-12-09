@@ -11,7 +11,9 @@ from typing import Any
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.developer import projects
 from adaos.services.artifact_pipeline.storage import atomic_write_json
-from adaos.services.authoring_source_policy import LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES
+from adaos.services.authoring_source_policy import (
+    LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+)
 
 
 _LOCAL_CHECKPOINT_EXCLUDED_PARTS = {
@@ -27,6 +29,7 @@ _LOCAL_CHECKPOINT_EXCLUDED_PARTS = {
     "node_modules",
     "ui_revisions",
     *LOCAL_AUTHORING_STATE_DIRS,
+    *WORKER_CONTEXT_ATTACHMENT_DIRS,
 }
 _LOCAL_CHECKPOINT_EXCLUDED_NAMES = LOCAL_AUTHORING_STATE_FILES
 _LOCAL_CHECKPOINT_EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
