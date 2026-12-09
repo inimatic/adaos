@@ -190,6 +190,37 @@ def test_node_registry_keyset_pages_use_one_exact_owner_cut(tmp_path: Path) -> N
     assert stale["records"] == ()
 
 
+def test_node_registry_get_is_addressed_and_rejects_a_stale_exact_cut(
+    tmp_path: Path,
+) -> None:
+    repo = SubnetRepo(SQLite(_FakePaths(tmp_path)))
+    repo.upsert_node({
+        "node_id": "member-1", "subnet_id": "alpha", "roles": ["member"],
+        "hostname": "kitchen", "last_seen": 1.0,
+    })
+    cut = repo.node_registry_snapshot()
+
+    found = repo.node_registry_get("member-1")
+    exact = repo.node_registry_get(
+        "member-1", epoch_id=cut["epoch_id"], sequence=cut["sequence"],
+    )
+    missing = repo.node_registry_get("missing")
+    assert found["status"] == "ready"
+    assert exact == found
+    assert missing["status"] == "not_found" and missing["record"] is None
+
+    repo.upsert_node({
+        "node_id": "member-1", "subnet_id": "alpha",
+        "roles": ["member", "admin"], "hostname": "kitchen",
+        "last_seen": 2.0,
+    })
+    stale = repo.node_registry_get(
+        "member-1", epoch_id=cut["epoch_id"], sequence=cut["sequence"],
+    )
+    assert stale["status"] == "resync_required"
+    assert stale["record"] is None
+
+
 def test_node_registry_keyset_page_requires_complete_and_bounded_cut(
     tmp_path: Path,
 ) -> None:

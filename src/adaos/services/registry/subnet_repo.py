@@ -772,6 +772,47 @@ class SubnetRepo:
             "has_more": has_more,
         }
 
+    def node_registry_get(
+        self, node_id: str, *, epoch_id: str | None = None,
+        sequence: int | None = None,
+    ) -> dict[str, Any]:
+        """Address one stable node descriptor at the current or exact owner cut."""
+        identity = str(node_id or "").strip()
+        if not identity:
+            raise ValueError("node_id is required")
+        if (epoch_id is None) != (sequence is None):
+            raise ValueError("node registry get cut is incomplete")
+        if epoch_id is not None and (not isinstance(epoch_id, str) or not epoch_id.strip()):
+            raise ValueError("invalid node registry get epoch")
+        if sequence is not None and (type(sequence) is not int or sequence < 0):
+            raise ValueError("invalid node registry get sequence")
+        with self.sql.connect(read_only=True) as con:
+            con.execute("BEGIN")
+            state = con.execute(
+                "SELECT epoch_id, sequence FROM subnet_node_registry_state WHERE singleton=1"
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("subnet node registry state is unavailable")
+            current_epoch, current_sequence = str(state[0]), int(state[1])
+            if epoch_id is not None and (
+                epoch_id != current_epoch or sequence != current_sequence
+            ):
+                return {
+                    "status": "resync_required", "epoch_id": current_epoch,
+                    "sequence": current_sequence, "record": None,
+                }
+            row = con.execute(
+                "SELECT node_id, subnet_id, roles_json, hostname, resource_revision "
+                "FROM subnet_nodes WHERE node_id=?",
+                (identity,),
+            ).fetchone()
+        record = self._node_registry_records([row])[0] if row is not None else None
+        return {
+            "status": "ready" if record is not None else "not_found",
+            "epoch_id": current_epoch, "sequence": current_sequence,
+            "record": record,
+        }
+
     def node_registry_changes(
         self, *, epoch_id: str, after_sequence: int, limit: int,
     ) -> dict[str, Any]:
