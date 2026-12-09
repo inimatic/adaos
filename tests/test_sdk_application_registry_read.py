@@ -6,6 +6,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
 )
 from adaos.sdk import applications
@@ -414,7 +415,7 @@ def test_sdk_application_change_contracts_match_root_mcp_bounds():
     root_list_input = root["applications.list"].input_schema["properties"]
     assert snapshot_input["limit"]["minimum"] == root_list_input["limit"]["minimum"] == 1
     assert snapshot_input["limit"]["maximum"] == root_list_input["limit"]["maximum"] == MAX_REGISTRY_PAGE_ITEMS
-    assert snapshot_input["cursor"]["maxLength"] == root_list_input["cursor"]["maxLength"] == 4096
+    assert snapshot_input["cursor"]["maxLength"] == root_list_input["cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     assert snapshot_input["read"]["default"] == {"mode": "current"}
 
     root_change = root["applications.changes"]

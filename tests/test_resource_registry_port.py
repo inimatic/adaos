@@ -4,6 +4,7 @@ import pytest
 
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
@@ -168,6 +169,9 @@ def test_ready_empty_and_unavailable_are_not_the_same_read():
         RegistryPage("ready", next_cursor="unbound")
     with pytest.raises(ValueError, match="ready registry page requires a collection cut"):
         RegistryPage("ready")
+    assert len(RegistryPage("ready", cut, next_cursor="c" * MAX_REGISTRY_CURSOR_LENGTH).next_cursor) == MAX_REGISTRY_CURSOR_LENGTH
+    with pytest.raises(ValueError, match="invalid registry continuation"):
+        RegistryPage("ready", cut, next_cursor="c" * (MAX_REGISTRY_CURSOR_LENGTH + 1))
     assert RegistryPage("ready", cut, position=12).position == 12
     with pytest.raises(ValueError, match="display page position"):
         RegistryPage("ready", cut, position=-1)

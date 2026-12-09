@@ -16,6 +16,7 @@ from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
     RegistryChange, RegistryChangeBatch, RegistryCursorCodec, RegistryCut, RegistryPage,
     RegistryPolicyObservation, RegistryReadConstraint, RegistryRecord,
@@ -119,7 +120,7 @@ class ApplicationRegistryReadProvider:
         ):
             raise ValueError("invalid_registry_page")
         cursor = request.get("cursor")
-        if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
+        if cursor is not None and (not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH):
             raise ValueError("invalid_registry_cursor")
         if cursor and offset:
             raise ValueError("registry_cursor_offset_conflict")
@@ -324,6 +325,8 @@ class ApplicationRegistryReadProvider:
                 position_options = {"anchor": records[-1].resource_ref.removeprefix("application:")} if aggregate_only else {}
                 next_cursor = self.cursor_codec.encode(namespace=namespace, offset=offset + limit, query=binding,
                                                        field_mask="summary", content_digest=cut.token, **position_options)
+                if len(next_cursor) > MAX_REGISTRY_CURSOR_LENGTH:
+                    return self._failure("unavailable", "registry_cursor_unavailable")
             except (OSError, RuntimeError, ValueError):
                 return self._failure("unavailable", "registry_cursor_unavailable")
         return RegistryPage("ready", cut=cut, records=records, next_cursor=next_cursor, position=offset)

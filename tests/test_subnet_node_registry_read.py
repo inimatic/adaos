@@ -9,6 +9,7 @@ from adaos.adapters.db.sqlite_store import SQLite
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_EVENT_REF_LENGTH,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
     RegistryCursorCodec,
     RegistryPolicyObservation,
@@ -243,6 +244,7 @@ def test_invalid_query_unknown_view_and_scope_local_ordered_changes(reader):
     r = reader
     r.repo.upsert_node(_node("member-a"))
     assert _page(r, limit=101).status == "invalid"
+    assert _page(r, cursor="c" * (MAX_REGISTRY_CURSOR_LENGTH + 1)).status == "invalid"
     assert r.provider.query(
         {"limit": 1, "include_capacity": True}, actor=r.actor, scope=r.scope,
         read=RegistryReadConstraint(),

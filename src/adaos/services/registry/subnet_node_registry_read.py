@@ -17,6 +17,7 @@ from typing import Any
 from adaos.domain.personalization_access import ActorContext, ScopeRef
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
     RegistryChange,
     RegistryChangeBatch,
@@ -35,7 +36,7 @@ _CUT_NAMESPACE = "subnet.node.registry.cut.v1"
 _PAGE_NAMESPACE = "subnet.node.registry.page.v1"
 _FIELD_MASK = "stable-directory-descriptor"
 _MAX_LIMIT = MAX_REGISTRY_PAGE_ITEMS
-_MAX_CURSOR_LENGTH = 4096
+_MAX_CURSOR_LENGTH = MAX_REGISTRY_CURSOR_LENGTH
 _NODE_ID = re.compile(r"^[^\x00]{1,300}$")
 
 
@@ -357,6 +358,11 @@ class SubnetNodeRegistryReadProvider:
                 result=self._failure("invalid", "node_registry_record_invalid"),
             )
         except (OSError, RuntimeError):
+            return self._finish_read(
+                actor=actor, scope=scope, initial_policy=policy,
+                result=self._failure("unavailable", "registry_cursor_unavailable"),
+            )
+        if next_cursor is not None and len(next_cursor) > _MAX_CURSOR_LENGTH:
             return self._finish_read(
                 actor=actor, scope=scope, initial_policy=policy,
                 result=self._failure("unavailable", "registry_cursor_unavailable"),

@@ -6,6 +6,7 @@ from typing import Any, Callable, Mapping
 
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
@@ -1709,7 +1710,7 @@ def contracts() -> list[RootMcpToolContract]:
                     },
                     "query": {"type": "string", "maxLength": 200},
                     "offset": {"type": "integer", "minimum": 0, "maximum": 2**63 - 102, "default": 0},
-                    "cursor": {"type": "string", "maxLength": 4096,
+                    "cursor": {"type": "string", "maxLength": MAX_REGISTRY_CURSOR_LENGTH,
                                "description": "Optional current-summary cursor. Empty string starts a traversal. Do not combine with nonzero offset or change filters/page size."},
                     "read": {**_registry_read_schema(),
                              "description": "Optional consistency constraint. at_least/exact require a cut from the same query. The response returns the current membership cut."},
@@ -1738,7 +1739,7 @@ def contracts() -> list[RootMcpToolContract]:
                                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS},
                                 "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
                                 "has_more": {"type": "boolean"},
-                                "next_cursor": {"type": ["string", "null"], "maxLength": 4096},
+                                "next_cursor": {"type": ["string", "null"], "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
                                 "consistency": {"const": "current"},
                                 "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
                                 "cut": _registry_cut_schema(),

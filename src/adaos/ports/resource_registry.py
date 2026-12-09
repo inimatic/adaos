@@ -26,6 +26,7 @@ RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
 REGISTRY_READ_MODES = ("current", "at_least", "exact", "last_known")
 MAX_REGISTRY_CUT_REF_LENGTH = 200
 MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
+MAX_REGISTRY_CURSOR_LENGTH = 4096
 MAX_REGISTRY_EVENT_REF_LENGTH = 200
 MAX_REGISTRY_RESOURCE_REF_LENGTH = 320
 MAX_REGISTRY_PAGE_ITEMS = 100
@@ -188,7 +189,9 @@ class RegistryPage(Generic[T_co]):
         if len(self.records) > MAX_REGISTRY_PAGE_ITEMS:
             raise ValueError("registry page exceeds the maximum item count")
         if self.next_cursor is not None and (
-            not isinstance(self.next_cursor, str) or not self.next_cursor.strip()
+            not isinstance(self.next_cursor, str)
+            or not self.next_cursor.strip()
+            or len(self.next_cursor) > MAX_REGISTRY_CURSOR_LENGTH
         ):
             raise ValueError("invalid registry continuation")
         if self.reason_code is not None and (

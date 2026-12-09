@@ -18,7 +18,10 @@ from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
+    MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
 )
 from adaos.sdk._registry_read import (
     DEFAULT_REGISTRY_READ as _DEFAULT_REGISTRY_READ,
@@ -78,7 +81,7 @@ from adaos.services.workspaces import index as workspace_index
 
 
 class ApplicationCatalogEntryMetadata(TypedDict):
-    resource_ref: Annotated[str, {"minLength": 1, "maxLength": 200}]
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
     resource_revision: Annotated[int, {"minimum": 1}]
     consistency: Literal["current"]
     read_mode: Literal["current", "at_least", "exact"]
@@ -92,7 +95,7 @@ class ApplicationCatalogPageMetadata(TypedDict):
     has_more: bool
     consistency: Literal["current"]
     read_mode: Literal["current", "at_least", "exact"]
-    next_cursor: Annotated[str, {"maxLength": 4096}] | None
+    next_cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None
     cut: RegistryCutInput
 
 
@@ -107,8 +110,8 @@ class ApplicationCatalogEntryResult(TypedDict):
 
 
 class ApplicationCatalogChange(TypedDict):
-    event_ref: Annotated[str, {"minLength": 1, "maxLength": 200}]
-    resource_ref: Annotated[str, {"minLength": 1, "maxLength": 200}]
+    event_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_EVENT_REF_LENGTH}]
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
     kind: Literal["upsert", "remove"]
     revision: Annotated[int, {"minimum": 1}]
 
@@ -2275,7 +2278,7 @@ def read_application_catalog_page(
     query: Annotated[str, {"maxLength": 200}] | None = None,
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
     offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}] = 0,
-    cursor: Annotated[str, {"maxLength": 4096}] | None = None,
+    cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
 ) -> ApplicationCatalogPageEnvelope:
     """Read one Applications catalog page with its Root-issued cut envelope.
 
@@ -2301,8 +2304,8 @@ def read_application_catalog_page(
         raise ValueError("owner_application_id must be a nonblank string of at most 128 characters")
     if query is not None and (not isinstance(query, str) or len(query) > 200):
         raise ValueError("query must be a string of at most 200 characters")
-    if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
-        raise ValueError("cursor must be an opaque string of at most 4096 characters")
+    if cursor is not None and (not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH):
+        raise ValueError(f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters")
     if cursor is not None and offset:
         raise ValueError("cursor traversal cannot be combined with a nonzero offset")
     arguments: dict[str, Any] = {
@@ -2393,7 +2396,7 @@ def read_application_catalog_change_snapshot(
         },
     ] = _DEFAULT_REGISTRY_READ,
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = MAX_REGISTRY_PAGE_ITEMS,
-    cursor: Annotated[str, {"maxLength": 4096}] = "",
+    cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] = "",
 ) -> ApplicationCatalogPageEnvelope:
     """Start or continue the unfiltered snapshot consumed by catalog changes.
 
@@ -2405,8 +2408,8 @@ def read_application_catalog_change_snapshot(
         raise ValueError(
             f"limit must be an integer from 1 through {MAX_REGISTRY_PAGE_ITEMS}"
         )
-    if not isinstance(cursor, str) or len(cursor) > 4096:
-        raise ValueError("cursor must be an opaque string of at most 4096 characters")
+    if not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH:
+        raise ValueError(f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters")
     return _call_application_registry_tool(
         "applications.list",
         arguments={

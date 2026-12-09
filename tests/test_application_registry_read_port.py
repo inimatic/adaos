@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
-from adaos.ports.resource_registry import RegistryReadConstraint
+from adaos.ports.resource_registry import MAX_REGISTRY_CURSOR_LENGTH, RegistryReadConstraint
 from adaos.sdk import applications as sdk
 from adaos.sdk.data import root_mcp as sdk_root_mcp
 from adaos.services.applications.registry_read import (
@@ -73,6 +73,7 @@ def test_current_scoped_cursor_and_resource_revision_are_distinct(reader):
 def test_cursor_resyncs_after_owner_commit_or_different_query(reader):
     r = reader
     first = page(r)
+    assert page(r, cursor="c" * (MAX_REGISTRY_CURSOR_LENGTH + 1)).status == "invalid"
     assert page(r, cursor=first.next_cursor, query="alpha").status == "resync_required"
     assert page(r, cursor="invalid-cursor").status == "resync_required"
     assert page(r, cursor=first.next_cursor, offset=1).status == "invalid"

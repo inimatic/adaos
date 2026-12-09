@@ -2,6 +2,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
@@ -32,6 +33,15 @@ def test_root_mcp_registry_read_schemas_share_one_bounded_shape():
     assert cut["properties"]["collection_ref"]["maxLength"] == MAX_REGISTRY_CUT_REF_LENGTH
     assert cut["properties"]["token"]["maxLength"] == MAX_REGISTRY_CUT_TOKEN_LENGTH
     assert normalized[0]["properties"]["mode"]["enum"] == list(REGISTRY_READ_MODES)
+    for contract in (
+        applications["applications.list"],
+        subnet["subnet.nodes.list"],
+    ):
+        assert contract.input_schema["properties"]["cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
+    app_page = applications["applications.list"].output_schema["properties"]["result"]["properties"]["page"]
+    subnet_page = subnet["subnet.nodes.list"].output_schema["properties"]["result"]["properties"]["page"]
+    assert app_page["properties"]["next_cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
+    assert subnet_page["properties"]["next_cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
 
 
 def test_root_mcp_registry_change_batches_share_bounded_envelope():
