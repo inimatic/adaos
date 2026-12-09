@@ -29,6 +29,7 @@ MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
 MAX_REGISTRY_CURSOR_LENGTH = 4096
 MAX_REGISTRY_EVENT_REF_LENGTH = 200
 MAX_REGISTRY_RESOURCE_REF_LENGTH = 320
+MAX_REGISTRY_REVISION_LENGTH = 200
 MAX_REGISTRY_PAGE_ITEMS = 100
 MAX_REGISTRY_CHANGE_BATCH_ITEMS = 1000
 RegistryReadStatus = Literal[
@@ -36,6 +37,16 @@ RegistryReadStatus = Literal[
     "not_found", "denied", "unsupported", "resync_required",
 ]
 T_co = TypeVar("T_co", covariant=True)
+
+
+def _valid_resource_revision(value: Any) -> bool:
+    return (
+        type(value) is int and value >= 1
+    ) or (
+        isinstance(value, str)
+        and bool(value.strip())
+        and len(value) <= MAX_REGISTRY_REVISION_LENGTH
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,9 +159,7 @@ class RegistryRecord(Generic[T_co]):
             or len(self.resource_ref) > MAX_REGISTRY_RESOURCE_REF_LENGTH
         ):
             raise ValueError("registry record requires a bounded resource reference")
-        if type(self.revision) not in (str, int) or (
-            isinstance(self.revision, str) and not self.revision.strip()
-        ):
+        if not _valid_resource_revision(self.revision):
             raise ValueError("invalid registry resource revision")
 
 
@@ -242,10 +251,7 @@ class RegistryChange:
             raise ValueError("unsupported registry change kind")
         if self.kind == "upsert" and self.revision is None:
             raise ValueError("registry upsert requires a resource revision")
-        if self.revision is not None and (
-            type(self.revision) not in (str, int)
-            or (isinstance(self.revision, str) and not self.revision.strip())
-        ):
+        if self.revision is not None and not _valid_resource_revision(self.revision):
             raise ValueError("invalid registry resource revision")
 
 
