@@ -3566,13 +3566,8 @@ def _registry_read_constraint(raw: Any):
     cut = None
     raw_cut = raw.get("cut")
     if raw_cut is not None:
-        if not isinstance(raw_cut, Mapping) or set(raw_cut) != {"authority_ref", "collection_ref", "token"}:
-            raise RootMcpToolError("invalid_request", "Invalid Application registry cut.")
-        values = (raw_cut.get("authority_ref"), raw_cut.get("collection_ref"), raw_cut.get("token"))
-        if any(not isinstance(value, str) for value in values):
-            raise RootMcpToolError("invalid_request", "Invalid Application registry cut.")
         try:
-            cut = RegistryCut(*values)
+            cut = RegistryCut.from_mapping(raw_cut)
         except ValueError as exc:
             raise RootMcpToolError("invalid_request", "Invalid Application registry cut.") from exc
     try:
@@ -3692,7 +3687,7 @@ def _handle_registry_changes(arguments: dict[str, Any], *, dry_run: bool) -> dic
     if not isinstance(raw, Mapping):
         raise RootMcpToolError("invalid_request", "A collection checkpoint is required.")
     try:
-        after = RegistryCut(str(raw["authority_ref"]), str(raw["collection_ref"]), str(raw["token"]))
+        after = RegistryCut.from_mapping(raw)
     except (KeyError, TypeError, ValueError) as exc:
         raise RootMcpToolError("invalid_request", "Invalid collection checkpoint.") from exc
     batch = binding.provider.changes(after=after, actor=binding.actor, scope=binding.scope,

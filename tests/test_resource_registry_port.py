@@ -51,6 +51,17 @@ def test_registry_cut_refs_and_opaque_token_are_bounded():
             RegistryCut(*args)
 
 
+def test_registry_cut_mapping_rejects_coercion_and_unknown_fields():
+    valid = {"authority_ref": "hub:owner", "collection_ref": "applications", "token": "cut"}
+    assert RegistryCut.from_mapping(valid) == RegistryCut("hub:owner", "applications", "cut")
+    for invalid in (
+        {**valid, "authority_ref": 7},
+        {**valid, "extra": "ignored"},
+    ):
+        with pytest.raises(ValueError):
+            RegistryCut.from_mapping(invalid)
+
+
 def test_requested_read_consistency_is_explicit():
     cut = RegistryCut("hub:owner", "applications", "first")
     assert RegistryReadConstraint("exact", cut).cut == cut

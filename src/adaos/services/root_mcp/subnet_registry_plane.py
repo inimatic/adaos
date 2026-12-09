@@ -219,7 +219,7 @@ def _handle_changes(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, An
     try:
         from adaos.ports.resource_registry import RegistryCut
 
-        after = RegistryCut(str(raw["authority_ref"]), str(raw["collection_ref"]), str(raw["token"]))
+        after = RegistryCut.from_mapping(raw)
     except (KeyError, TypeError, ValueError) as exc:
         raise RootMcpToolError("invalid_request", "Invalid subnet node collection cut.") from exc
     raw_limit = arguments.get("limit", 100)

@@ -73,6 +73,17 @@ class RegistryCut:
     collection_ref: str
     token: str
 
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> RegistryCut:
+        """Parse one strict wire-shaped cut without coercing asserted values."""
+        fields = {"authority_ref", "collection_ref", "token"}
+        if not isinstance(value, Mapping) or set(value) != fields:
+            raise ValueError("registry cut mapping has unsupported fields")
+        values = (value["authority_ref"], value["collection_ref"], value["token"])
+        if any(not isinstance(item, str) for item in values):
+            raise ValueError("registry cut mapping values must be strings")
+        return cls(*values)
+
     def __post_init__(self) -> None:
         for value, maximum in (
             (self.authority_ref, MAX_REGISTRY_CUT_REF_LENGTH),
