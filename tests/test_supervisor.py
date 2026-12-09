@@ -5569,6 +5569,56 @@ def test_common_runtime_termination_marks_registry_before_signalling(monkeypatch
     assert marker["stage"] == "forced_terminate"
 
 
+def test_common_runtime_termination_withholds_signal_when_marker_write_fails(
+    monkeypatch, tmp_path,
+) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.common-stop-marker-failure"
+
+    class _Proc:
+        pid = 43
+        _adaos_runtime_instance_id = "runtime.common-stop-marker-failure"
+
+        def __init__(self) -> None:
+            self.alive = True
+            self.terminate_calls = 0
+            self.kill_calls = 0
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self) -> None:
+            self.terminate_calls += 1
+            self.alive = False
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+            self.alive = False
+
+    proc = _Proc()
+    manager._proc = proc
+
+    def _marker_failure(**_kwargs):
+        raise OSError("marker storage unavailable")
+
+    monkeypatch.setattr(manager, "_record_forced_runtime_stop_marker", _marker_failure)
+    monkeypatch.setattr(supervisor, "_runtime_profile_graceful_shutdown_timeout_sec", lambda _mode: (0, 0, 0, 0))
+
+    with pytest.raises(OSError, match="marker storage unavailable"):
+        asyncio.run(
+            manager._terminate_proc_locked(
+                proc=proc,
+                graceful=False,
+                reason="test.common_stop_marker_failure",
+                lifecycle_scope="runtime_retire",
+            )
+        )
+
+    assert proc.terminate_calls == 0
+    assert proc.kill_calls == 0
+
+
 def test_ensure_runtime_stopped_retains_plan_while_kernel_exit_is_pending(
     monkeypatch, tmp_path
 ) -> None:
