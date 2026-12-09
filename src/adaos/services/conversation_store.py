@@ -5052,7 +5052,8 @@ def get_message(message_id: str) -> dict[str, Any] | None:
     return _row_to_message(row) if row is not None else None
 
 
-def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner: str) -> dict[str, Any] | None:
+def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner: str,
+                    include_discussion: bool = False, discussion_source_allowed=None) -> dict[str, Any] | None:
     """Read one committed turn and at most six same-topic predecessors from ledger columns."""
     if not ensure_schema():
         return None
@@ -5074,11 +5075,39 @@ def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner
                  AND message_id NOT LIKE 'm.builder.accepted.%' ORDER BY seq DESC LIMIT 6""",
             (row["conversation_id"], row["thread_id"], webspace_id, owner, channel_id, row["seq"]),
         ).fetchall()
+        discussion = None
+        if include_discussion and callable(discussion_source_allowed) and str(row["thread_id"]).startswith("prompt-project:"):
+            # The transcript remains in its owner. Supply a bounded migration/
+            # recovery window of author evidence, not an unrestricted SQL or
+            # history tool. Distinguish incomplete history from an empty draft.
+            from adaos.services.builder.discussion import MAX_BYTES, MAX_SOURCES
+            predecessors = con.execute(
+                """SELECT message_id AS id, substr(text,1,4000) AS text, length(text)>4000 AS clipped, meta_json
+                   FROM conversation_messages
+                   WHERE conversation_id=? AND thread_id=? AND webspace_id=? AND owner=? AND channel_id=?
+                     AND seq<? AND redaction_state='active' AND role='user'
+                   ORDER BY seq DESC LIMIT ?""",
+                (row["conversation_id"], row["thread_id"], webspace_id, owner, channel_id, row["seq"], MAX_SOURCES + 1),
+            ).fetchall()
+            discussion = {"complete": len(predecessors) <= MAX_SOURCES, "messages": []}
+            for item in predecessors[:MAX_SOURCES]:
+                if not discussion_source_allowed(_json_load(item["meta_json"], {})):
+                    discussion["complete"] = False
+                    continue
+                candidate = {"id": item["id"], "text": item["text"] or ""}
+                if item["clipped"]:
+                    discussion["complete"] = False
+                discussion["messages"].insert(0, candidate)
+                if len(json.dumps(discussion, ensure_ascii=False).encode()) > MAX_BYTES:
+                    discussion["messages"].pop(0)
+                    discussion["complete"] = False
+                    break
     topic = {"conversation_id": row["conversation_id"], "thread_id": row["thread_id"]}
     messages = [dict(item) for item in reversed(history)]
     messages.append({"id": message_id, "role": "user"})
     return {**topic, "source_message_id": message_id, "text": row["text"],
-            "conversation_context": {**topic, "messages": messages}}
+            "conversation_context": {**topic, "messages": messages},
+            **({"discussion_context": discussion} if discussion is not None else {})}
 
 
 def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_id: str,

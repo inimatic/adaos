@@ -866,6 +866,7 @@ def invoke_activity_command(
                 change.get("change_id") or change.get("change_set_id") or ""
             ).strip()
             or None,
+            execution_budget=details.get("execution_budget"),
         )
     if token == "retry_automation":
         if not str(details.get("implementation_brief") or "").strip():

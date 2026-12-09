@@ -6553,9 +6553,16 @@ class RouterService:
             ingress_id = None
             ingress_thread = None
             if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
-                from adaos.services.policy.invocation import dialog_source_message_id
+                from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
+                # Do not trust a client-supplied historical author marker.
+                # The invocation identifies the user who actually owns this
+                # admitted Router turn; future draft recovery can use it.
+                meta.pop("verified_user_ref", None)
                 ingress_id = dialog_source_message_id(ws)
                 if ingress_id:
+                    verified_actor = (current_invocation() or {}).get("conversation_actor_id") or ""
+                    if verified_actor.startswith("user:") and verified_actor[5:]:
+                        meta["verified_user_ref"] = verified_actor
                     from adaos.services.builder.dialogue_ingress import route_thread
                     route_context = _voice_message_dialog_context(ws, {"from": "user", "text": text, "_meta": meta})
                     ingress_thread = await asyncio.to_thread(route_thread, ws, route_context["conversation_id"],

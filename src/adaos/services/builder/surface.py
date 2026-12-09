@@ -139,6 +139,10 @@ _TURN_DECISIONS = {
                                  "ru": "Вы можете открыть результат, который ждёт вашей проверки."},
     "dialogue_invalid_response": {"en": "Builder could not verify the model's answer. Open the project status or repeat the question.",
                                  "ru": "Builder не смог проверить ответ модели. Откройте состояние проекта или повторите вопрос."},
+    "discussion_review_required": {"en": "The reviewed discussion scope is no longer current. Your draft is retained. Ask to see and approve the current plan; no work was started.",
+                                  "ru": "Условия плана обсуждения изменились. Черновик сохранён. Попросите показать и утвердить актуальный план; работа не запущена."},
+    "dialogue_research_unavailable": {"en": "Public search is unavailable with this selected model. No paid fallback or application action was started. Try public research later or select a model that supports web search.",
+                                      "ru": "Публичный поиск недоступен у выбранной модели. Другой тариф и действия приложения не запускались. Повторите поиск позже или выберите модель с поддержкой поиска."},
 }
 
 

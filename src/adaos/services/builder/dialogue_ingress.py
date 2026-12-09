@@ -293,9 +293,30 @@ def current_turn() -> dict:
     except PermissionError:
         return _unavailable("development_access_required", "request_development_access")
     meta = get_current_meta()
+    user_ref = "user:" + user["id"]
+    principals = {}
+    def authored_by_current_user(source_meta):
+        # The shared project topic is not a grant to another person's private
+        # message history. Legacy private messenger rows have an endpoint
+        # binding; resolve it to the same owner even when this turn is Web.
+        if not isinstance(source_meta, dict):
+            return False
+        transport = source_meta.get("io_type")
+        if transport not in {"telegram", "max"}:
+            return source_meta.get("verified_user_ref") == user_ref
+        from adaos.services.notifications.endpoints import EndpointService
+        key = tuple(str(source_meta.get(name) or "") for name in (
+            "io_type", "hub_id", "bot_id", "binding_id", "chat_id", "user_id"))
+        if key not in principals:
+            try:
+                principals[key] = EndpointService().personal_dialog_principal(transport, source_meta)
+            except (ValueError, PermissionError, RuntimeError, OSError):
+                principals[key] = None
+        return principals[key] == user_ref
     with router_topic_context(source_id=source):
         turn = conversation_store.owned_user_turn(source, webspace_id=workspace, channel_id=conversation_links.BUILDER_CHANNEL_ID,
-                                                  owner=conversation_links.BUILDER_OWNER)
+                                                  owner=conversation_links.BUILDER_OWNER, include_discussion=True,
+                                                  discussion_source_allowed=authored_by_current_user)
         if not turn:
             return _unavailable("source_message_unavailable", "reopen_original_topic")
         locale = _turn_locale(meta, user["id"])

@@ -5778,6 +5778,8 @@ class BuilderWorkflowService:
                 if not identity or not invocation["confirmation_required"]:
                     raise BuilderWorkflowError("Starting implementation requires review of the target application")
                 command["input"]["confirmed_technical_application_id"] = identity
+                if decision.get("execution_budget"):
+                    command["input"]["execution_budget"] = copy.deepcopy(decision["execution_budget"])
             if command["command_id"] in {"plan_prototype_change", "plan_automation_change",
                                           "extend_with_prototype_issues", "extend_with_automation_issues"}:
                 from adaos.services.builder.dialogue_decisions import reviewed_change_input

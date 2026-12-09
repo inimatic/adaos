@@ -244,7 +244,8 @@ def _resolve_in_project_chat(automation, source_run, monkeypatch):
         _, apps = _receiver(monkeypatch, turn, [{"project_ref": "project:recipes", "name": "Recipes"}],
                             text=answer or "Continue this task")
         frame = workflow.interaction_frame("scenario", "recipes", locale="en")
-        plans = SimpleNamespace(publisher_applications=lambda: apps, conversation_tracks=lambda _: [])
+        plans = SimpleNamespace(publisher_applications=lambda: apps, conversation_tracks=lambda _: [],
+                                state_dir=workflow.state_dir)
         view = dialogue_observation.observe(plans, apps[0], frame, "scenario", "recipes")["view"]
         form = view["process"]["clarification"]
         assert form["answered"] == index and form["total"] == 2 and form["can_resume"] is (answer is None)

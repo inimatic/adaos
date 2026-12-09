@@ -18,6 +18,7 @@ from adaos.services.applications.service import ApplicationService
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.builder import release_basis
+from adaos.services.builder import discussion
 from adaos.services.builder.work_plan_events import notify_work_plan_changed
 from adaos.services.builder.repair import BuilderRepairService, automation_work_status
 from adaos.services.development_tickets import MAX_BUILDER_PACKAGE_TARGET_FILES, TERMINAL_TICKET_STATES, DevelopmentTicketService
@@ -126,6 +127,136 @@ class BuilderWorkPlans:
         if path.is_file():
             return json.loads(path.read_text(encoding="utf-8"))
         return {"revision": 0, "draft": _draft(), "iterations": [], "receipts": {}}
+
+    def discussion_snapshot(self, application_id: str) -> dict:
+        """Same publisher/track revision as the Kanban draft, no extra project store."""
+        _, path = self._scope(application_id, "development")
+        state = self._read(path)
+        return {"revision": state["revision"], "max_tokens": state["draft"]["max_tokens"],
+                **discussion.observation(state["draft"])}
+
+    def record_discussion_turn(self, application_id: str, *, expected_revision: int, actor: str,
+                               source_id: str, source_packet: dict, delta: list[dict]) -> dict:
+        """Persist structured interpretations of a verified author turn, without dispatching work."""
+        _, path = self._scope(application_id, "development")
+        authorized = discussion.validate_sources(source_packet) | {source_id}
+        if not actor.startswith("user:") or not source_id or len(source_id) > 180:
+            raise ValueError("A verified discussion author and source are required")
+        key = _digest(["discussion", actor, source_id])
+        request = _digest(delta)
+        with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+            state = self._read(path)
+            receipt = state["receipts"].get(key)
+            if receipt:
+                if receipt["request"] != request or receipt["revision"] != state["revision"]:
+                    raise PlanRevisionConflict("The original interpretation has already been recorded; read the current draft")
+            elif delta:
+                if state["revision"] != expected_revision:
+                    raise PlanRevisionConflict("The draft changed while the answer was prepared")
+                current = discussion.observation(state["draft"])
+                state["draft"]["discussion"] = discussion.apply_delta(current, delta, source_id=source_id,
+                    authorized_sources=authorized | set(current["source_message_ids"]))
+                state["application_id"] = application_id
+                state["revision"] += 1
+                state["receipts"][key] = {"action": "discussion", "request": request, "revision": state["revision"],
+                                          "actor": actor, "source_message_id": source_id, "recorded_at": _now()}
+                atomic_write_json(path, state)
+                notify_work_plan_changed(self.state_dir)
+            elif state["revision"] != expected_revision:
+                raise PlanRevisionConflict("The draft changed while the answer was prepared")
+            return {"revision": state["revision"], "max_tokens": state["draft"]["max_tokens"],
+                    **discussion.observation(state["draft"])}
+
+    def review_discussion_plan(self, application_id: str, reference: dict) -> dict:
+        """Freeze only the selected, agreed scope and exact release basis for review."""
+        app, path = self._scope(application_id, "development")
+        state = self._read(path)
+        current = discussion.observation(state["draft"])
+        selected = [item for item in current["items"] if item["state"] == "agreed"]
+        if (reference["revision"] != state["revision"] or
+                reference["item_refs"] != [item["item_ref"] for item in selected] or
+                reference["digest"] != discussion.digest(selected) or
+                reference["max_tokens"] != state["draft"]["max_tokens"] or not selected):
+            raise PlanRevisionConflict("The scope or budget changed. Review the current draft")
+        if len({ref for item in selected for ref in item["source_message_ids"]}) >= 100:
+            raise ValueError("Review a smaller iteration to retain every source message")
+        return {**reference, "items": selected, "basis": self._basis(app, "development"),
+                "other_draft_tickets": len(state["draft"]["cards"])}
+
+    def reserve_discussion_plan(self, application_id: str, review: dict, *, response_id: str, actor: str,
+                                target: str, change_id: str, goal: str, launch: bool) -> dict:
+        """Journal the owner's decision before invoking the canonical Change.
+
+        The iteration does not start a second repair worker. Its only executor is
+        the addressed Builder Change. An interrupted handoff stays observable.
+        """
+        app, path = self._scope(application_id, "development")
+        iteration_id = "iteration." + _digest([application_id, "discussion", response_id])[:32]
+        with mutation_lock(path.parent / "dispatch.lock", timeout_s=30), mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+            state = self._read(path)
+            existing = next((item for item in state["iterations"] if item["iteration_id"] == iteration_id), None)
+            if existing:
+                if existing["conversation"]["review_digest"] != _digest(review):
+                    raise PlanRevisionConflict("The confirmed iteration cannot change its scope")
+                return deepcopy(existing)
+            if self.review_discussion_plan(application_id, review) != review:
+                raise PlanRevisionConflict("The reviewed release basis changed")
+            if any(self._active(item) for item in state["iterations"]):
+                raise PlanRevisionConflict("Another iteration owns the development line. The next draft is retained")
+            record = {"iteration_id": iteration_id, "approved_revision": state["revision"], "goal": goal[:1000],
+                      "basis": review["basis"], "max_tokens": review["max_tokens"], "approved_by": actor,
+                      "approved_at": _now(), "packages": [], "state": "approved", "autostart": launch,
+                      "conversation": {"target": target, "change_id": change_id, "response_id": response_id,
+                                       "review_digest": _digest(review), "items": deepcopy(review["items"]),
+                                       "dispatch": {"status": "awaiting_change", "updated_at": _now()}}}
+            state["application_id"] = application_id
+            state["iterations"].append(record)
+            state["revision"] += 1
+            atomic_write_json(path, state)
+            notify_work_plan_changed(self.state_dir)
+            return deepcopy(record)
+
+    def record_discussion_dispatch(self, application_id: str, iteration_id: str, status: str, **details):
+        """Link a receipt to the one approved iteration, consuming only its reviewed draft items."""
+        _, path = self._scope(application_id, "development")
+        with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+            state = self._read(path)
+            item = next(row for row in state["iterations"] if row["iteration_id"] == iteration_id)
+            conversation = item["conversation"]
+            if status == "change_recorded":
+                if conversation["dispatch"]["status"] not in {"awaiting_change", "reconcile_change"}:
+                    return deepcopy(item)
+                current = discussion.observation(state["draft"])
+                approved = {row["item_ref"]: row for row in conversation["items"]}
+                current["items"] = [row for row in current["items"] if approved.get(row["item_ref"]) != row]
+                state["draft"]["discussion"] = current
+                item["state"] = "queued" if item.get("autostart") else "approved"
+            conversation["dispatch"] = {"status": status, **details, "updated_at": _now()}
+            state["revision"] += 1
+            atomic_write_json(path, state)
+            notify_work_plan_changed(self.state_dir)
+            return deepcopy(item)
+
+    def _conversation_status(self, iteration):
+        """Observe this exact Change, including an older, retained governance record."""
+        record = iteration["conversation"]
+        kind, _, identity = record["target"].partition(":")
+        try:
+            from .workflow import BuilderWorkflowService
+            state = BuilderWorkflowService.from_context().lifecycle_state(kind, identity)
+            change = state.get("change") or state.get("change_set") or {}
+            if (change.get("change_set_id") or change.get("change_id")) != record["change_id"]:
+                selected = (state.get("change_portfolio") or {}).get(record["change_id"]) or {}
+                change = selected.get("change") or selected.get("change_set") or {}
+                if not change:
+                    return {"status": "awaiting_change", "exists": False, "dispatch": record["dispatch"]}
+                state = selected
+            phase = state.get("active_phase")
+            return {"status": change.get("status") or "planned", "exists": True, "phase": phase,
+                    "dispatch": record["dispatch"],
+                    "candidate_id": (state.get("delivery") or {}).get("candidate_id")}
+        except (OSError, ValueError, KeyError, RuntimeError):
+            return {"status": "observation_unavailable", "dispatch": record["dispatch"]}
 
     def _ticket(self, app, ticket_id: str, *, resolve_target: bool = True) -> dict:
         scope = self.tickets.planning_scope(ticket_id, resolve_target=resolve_target)
@@ -310,6 +441,8 @@ class BuilderWorkPlans:
     def _active(self, iteration):
         if iteration["state"] == "withdrawn":
             return False
+        if iteration.get("conversation"):
+            return self._conversation_status(iteration)["status"] not in {"published", "rejected", "superseded", "completed"}
         if iteration["state"] != "queued":
             return True
         for package in iteration["packages"]:
@@ -453,6 +586,15 @@ class BuilderWorkPlans:
                                actor, report_id=reports.get(finding["ticket_id"]))
             elif action in {"configure", "remove", "move"}:
                 self._edit(app, track, state["draft"], action, data, actor)
+            elif action == "review_discussion":
+                if track != "development" or data.get("state") not in discussion.STATES:
+                    raise ValueError("Review an author requirement in the development draft")
+                current = discussion.observation(state["draft"])
+                item = next((row for row in current["items"] if row["item_ref"] == data.get("item_ref")), None)
+                if item is None:
+                    raise PlanRevisionConflict("This discussion item is no longer in the draft")
+                item["state"] = data["state"]
+                state["draft"]["discussion"] = current
             elif action == "approve":
                 if any(self._active(item) for item in state["iterations"]):
                     raise ValueError("this track already has an approved iteration. Edit the next draft or withdraw the unqueued approval")
@@ -470,13 +612,16 @@ class BuilderWorkPlans:
                 if track == "maintenance":
                     iteration["ticket_binding"] = "pending"
                 state["iterations"].append(iteration)
-                state["draft"] = {**_draft(), "cards": [card for card in draft["cards"] if card["ticket_id"] not in chosen]}
+                state["draft"] = {**_draft(), "cards": [card for card in draft["cards"] if card["ticket_id"] not in chosen],
+                                  **({"discussion": draft["discussion"]} if "discussion" in draft else {})}
             elif action == "verify_obligation":
                 self._verify_obligation(app, track, data, actor)
             elif action in {"enqueue", "withdraw", "return_to_draft"}:
                 iteration = next((row for row in state["iterations"] if row["iteration_id"] == data.get("iteration_id")), None)
                 if iteration is None:
                     raise ValueError("select an approved iteration on this track")
+                if iteration.get("conversation"):
+                    raise ValueError("This iteration follows its addressed Builder Change; review or continue it in Builder")
                 if action == "return_to_draft":
                     self._return_to_draft(iteration, state["draft"], actor)
                 elif action == "withdraw":
@@ -835,9 +980,49 @@ class BuilderWorkPlans:
         root = self.state_dir / "builder" / "work_plans"
         for path in root.glob("*/*.json"):
             state = self._read(path)
+            if path.stem == "development" and state.get("application_id") and any(
+                row.get("conversation", {}).get("dispatch", {}).get("status") in {"awaiting_change", "reconcile_change"}
+                for row in state["iterations"]
+            ):
+                self.reconcile_discussion_plans(state["application_id"])
             if state.get("application_id") and any(row.get("autostart") or
                     (row.get("trial_rework") or {}).get("status") == "requested" for row in state["iterations"]):
                 self.dispatch_next(state["application_id"], path.stem, automation)
+
+    def reconcile_discussion_plans(self, application_id):
+        """Recover the plan/Change receipt, never resubmit an uncertain model attempt."""
+        from adaos.services import conversation_store
+        _, path = self._scope(application_id, "development")
+        for item in self._read(path)["iterations"]:
+            record = item.get("conversation")
+            if not record or item["state"] == "withdrawn" or record["dispatch"]["status"] not in {
+                "awaiting_change", "reconcile_change"
+            }:
+                continue
+            observed = self._conversation_status(item)
+            if observed.get("exists"):
+                self.record_discussion_dispatch(application_id, item["iteration_id"], "change_recorded",
+                    receipt={"status": "succeeded", "receipt_ref": "change:" + record["change_id"]})
+                continue
+            # Only a terminal original callback plus a checked absence of
+            # this Change establishes that the retained draft can be reused.
+            if observed.get("exists") is not False:
+                continue
+            receipt = conversation_store.get_interaction_dispatch(response_id=record["response_id"])
+            if not receipt or receipt.get("status") not in {"failed", "rejected", "input_required", "outcome_unknown"}:
+                continue
+            with mutation_lock(path.with_suffix(".lock"), timeout_s=30):
+                state = self._read(path)
+                latest = next(row for row in state["iterations"] if row["iteration_id"] == item["iteration_id"])
+                if (latest["conversation"]["dispatch"]["status"] not in {"awaiting_change", "reconcile_change"}
+                        or self._conversation_status(latest).get("exists") is not False):
+                    continue
+                latest["state"] = "withdrawn"
+                latest["conversation"]["dispatch"] = {"status": "not_started", "reason": "review_current_discussion",
+                                                       "updated_at": _now()}
+                state["revision"] += 1
+                atomic_write_json(path, state)
+                notify_work_plan_changed(self.state_dir)
 
     def compare_editions(self, application_id: str, left_digest: str, right_digest: str, check_ids: list[str]) -> dict:
         from adaos.services.builder.edition_evidence import compare_editions
@@ -872,7 +1057,12 @@ class BuilderWorkPlans:
                                      "trial_version": review.get("version"), "task_id": dispatch.get("task_id")})
                 iterations.append({"iteration_id": item["iteration_id"], "state": item["state"], "goal": item["goal"][:240],
                                    "autostart": bool(item.get("autostart")), "package_count": len(item["packages"]),
-                                   "packages": packages})
+                                   "packages": packages,
+                                   **({"conversation_change": item["conversation"]["change_id"],
+                                       "conversation_status": self._conversation_status(item)["status"],
+                                       "conversation_dispatch": item["conversation"]["dispatch"]["status"],
+                                       "conversation_attempt_id": (item["conversation"]["dispatch"].get("receipt") or {}).get("attempt_id")}
+                                      if item.get("conversation") else {})})
             tracks.append({"track": track, "revision": state["revision"], "draft_goal": draft["goal"][:240],
                            "draft_count": len(draft["cards"]), "iteration_count": len(state["iterations"]),
                            "draft_cards": [{"ticket_id": card["ticket_id"], "outcome": card["outcome"][:240]}
@@ -882,16 +1072,18 @@ class BuilderWorkPlans:
 
     def edition_tracks(self, application_id: str) -> tuple[dict, dict]:
         """Relate exact worker Changes to their approved iteration on either publisher track."""
-        tracks, packages = {}, {}
+        tracks, packages, changes = {}, {}, {}
         for track in TRACKS:
             _, path = self._scope(application_id, track)
             state = self._read(path)
             tracks[track] = {"draft_count": len(state["draft"]["cards"])}
             for iteration in state["iterations"]:
+                if iteration.get("conversation"):
+                    change_id = iteration["conversation"]["change_id"]
+                    changes.setdefault(change_id, []).append((track, iteration["basis"]))
                 for package in iteration["packages"]:
                     if package.get("package_id"):
                         packages[package["package_id"]] = (track, iteration["basis"])
-        changes = {}
         if packages:
             for item in self.repairs.list():
                 position = packages.get(item.get("package_id"))
@@ -902,6 +1094,16 @@ class BuilderWorkPlans:
                     if worker.get(key) and position not in changes.get(worker[key], []):
                         changes.setdefault(worker[key], []).append(position)
         return tracks, changes
+
+    def conversation_execution_budget(self, application_id, change_id):
+        _, path = self._scope(application_id, "development")
+        for item in self._read(path)["iterations"]:
+            if item.get("conversation", {}).get("change_id") == change_id and item["state"] != "withdrawn":
+                if item["max_tokens"]:
+                    return {"schema": "adaos.builder.execution_budget.v1", "source": "publisher_iteration",
+                            "max_tokens": item["max_tokens"], "token_budget_metric": "fresh_plus_output"}
+                return None
+        return None
 
     def board(self, application_id: str) -> dict:
         tracks = {}
@@ -934,6 +1136,9 @@ class BuilderWorkPlans:
             for iteration in state["iterations"]:
                 iteration["available_actions"] = []
                 if iteration["state"] == "withdrawn":
+                    continue
+                if iteration.get("conversation"):
+                    iteration["conversation"]["observation"] = self._conversation_status(iteration)
                     continue
                 can_return = (iteration.get("trial_rework") or {}).get("status") != "requested"
                 partially_enqueued = False
@@ -1005,6 +1210,31 @@ class BuilderWorkPlans:
                 rows.append({**card, "id": ticket_id, "title": ticket["summary"], "track": track,
                              "revision": state["revision"], "ticket_revision": ticket["revision"], "ticket_status": ticket["status"],
                              "pending_action_refs": ticket.get("pending_action_refs", []), "obligation": obligation})
+            if track == "development":
+                def requirement_card(requirement, lane, *, iteration_id=None, editable=False):
+                    return {"id": requirement["item_ref"], "source_kind": "discussion", "title": requirement["title"],
+                            "track": track, "revision": state["revision"], "lane": lane,
+                            "ticket_status": requirement["state"], "outcome": "\n".join(requirement["acceptance_criteria"]),
+                            "allowed_destinations": ["planned", "backlog"] if editable else [],
+                            **({"iteration_id": iteration_id} if iteration_id else {})}
+                archived = {}
+                for iteration in state["iterations"]:
+                    if not iteration.get("conversation") or iteration["state"] == "withdrawn":
+                        continue
+                    observed = iteration["conversation"]["observation"]
+                    status, phase = observed["status"], observed.get("phase")
+                    if status in {"rejected", "superseded"}:
+                        continue
+                    lane = ("verified" if status in {"published", "completed"} else
+                            "in_verification" if phase in {"trial", "publication"} else
+                            "in_progress" if status in {"active", "in_progress", "running"} else
+                            "queued" if iteration.get("autostart") else "planned")
+                    for requirement in iteration["conversation"]["items"]:
+                        archived[requirement["item_ref"]] = requirement_card(requirement, lane, iteration_id=iteration["iteration_id"])
+                for requirement in discussion.observation(state["draft"])["items"]:
+                    archived[requirement["item_ref"]] = requirement_card(requirement,
+                        "planned" if requirement["state"] == "agreed" else "backlog", editable=True)
+                rows.extend(archived.values())
             tracks[track] = {**{key: state[key] for key in ("revision", "draft", "iterations")}, "cards": rows}
             if track == "maintenance" and maintenance_notice:
                 tracks[track]["admission_notice"] = maintenance_notice

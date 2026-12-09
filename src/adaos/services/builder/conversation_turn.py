@@ -139,11 +139,22 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
         rows = _rows(planning, ("track", "revision", "draft_goal", "draft_count", "iteration_count"), 2)
         for track, row in zip(planning, rows):
             row["draft_cards"] = _rows(track["draft_cards"], ("ticket_id", "outcome"), 3)
-            row["iterations"] = _rows(track["iterations"], ("iteration_id", "state", "goal", "autostart", "package_count"), 2)
+            row["iterations"] = _rows(track["iterations"], ("iteration_id", "state", "goal", "autostart", "package_count",
+                                                            "conversation_change", "conversation_status", "conversation_dispatch",
+                                                            "conversation_attempt_id"), 2)
             for source, item in zip(track["iterations"], row["iterations"]):
                 item["packages"] = _rows(source["packages"], ("package_id", "dispatch", "reason", "waiting_for_change",
                                                               "trial_version", "task_id"), 3)
         state["planning"] = rows
+    if (run or {}).get("discussion") is not None:
+        from .discussion import validate_observation
+        state["discussion"] = validate_observation(run["discussion"])
+    if (run or {}).get("application") is not None:
+        state["application"] = _fields(run["application"], (
+            "application_id", "webspace_id", "observation", "selected", "selected_version",
+            "selected_release_digest", "selected_source", "installed_stable_version", "installed_stable_digest",
+            "admission", "reason", "integrity", "selected_open_url", "selected_component_version",
+            "selected_ui_evidence", "alpha_revision", "alpha_ui_evidence", "preview_status", "preview_url"))
     browser = (run or {}).get("browser_verification")
     if browser is not None:
         state["browser_verification"] = _fields(browser, ("status", "attribution"))
@@ -189,6 +200,10 @@ class TurnTools:
         # of the project, workflow or review decision that was offered.
         decision = {**self.view, "process": {key: value for key, value in self.view["process"].items()
                                              if key not in {"observed_at", "planning", "prototype_runs"}}}
+        if "application" in decision["process"]:
+            decision["process"]["application"] = {key: value for key, value in
+                decision["process"]["application"].items() if key in {"application_id", "webspace_id",
+                    "selected_release_digest", "selected_source", "alpha_revision"}}
         self.decision_digest = "sha256:" + hashlib.sha256(
             json.dumps(decision, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 

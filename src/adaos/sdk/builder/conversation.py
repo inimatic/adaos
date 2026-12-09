@@ -107,6 +107,17 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError("Builder dialogue cancelled")
         result = dialogue.inspect_reply(output, tools, locale=language)
+        if result.get("research_query"):
+            from adaos.services.builder.dialogue_research import research
+            query = result.pop("research_query")
+            try:
+                found = research(query, request_id=request_id, model=model, profile=profile, locale=language,
+                                 cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id)
+                result.update(found)
+                receipt["research"] = found["research_receipt"]
+            except (AccountError, RootHttpError, LlmJobWaitTimeout, TimeoutError, TransportError, ValueError):
+                result["message"] = builder_turn_decision("dialogue_research_unavailable", language)
+                result["research_receipt"] = {"status": "unavailable"}
     except InterruptedError:
         return unavailable("dialogue_cancelled")
     except RootHttpError as exc:
@@ -200,7 +211,15 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
         frame["context"] = {**focus, **navigation["context"]}
         frame["actions"] = [*frame["actions"], *({**row, "expected_generation": focus["generation"]}
                                                  for row in navigation["actions"])]
-    result = respond(text, frame=frame, project=(kind, identity), projects=projects, run=view["process"],
+    observed_discussion = None
+    run = view["process"]
+    if scoped and turn.get("text") == text and turn.get("user_ref") and turn.get("discussion_context") is not None:
+        from adaos.sdk import development_tickets
+        from adaos.services.builder import discussion
+        plans = development_tickets._publisher_plans("applications.develop")
+        observed_discussion = discussion.model_observation(plans.discussion_snapshot(application_id), turn)
+        run = {**run, "discussion": observed_discussion}
+    result = respond(text, frame=frame, project=(kind, identity), projects=projects, run=run,
                      reviews=view["reviews"], route=focus.get("route"), reply_to=focus, locale=locale,
                      evidence=snapshot.get("evidence", ()),
                      project_matches=frame["context"].get("project_matches"), request_id=request_id,
@@ -231,11 +250,29 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
                                      if locale == "ru" else f"While I was replying, Builder saved revision {revision}. You can ask to see it here.")
             else:
                 result.update(message=builder_turn_decision("unavailable", locale), disposition="context_changed")
-    elif result["proposals"]:
+    elif result["proposals"] or result.get("scope_delta"):
         current = get_conversation_context(application_id, locale, **selection)
         if current.get("decision_digest", current["context_digest"]) != snapshot.get("decision_digest", snapshot["context_digest"]):
             result.pop("proposal_text", None)
+            result.pop("scope_delta", None)
             result.update(message=builder_turn_decision("unavailable", locale), proposals=[], disposition="context_changed")
+    if observed_discussion is not None and result.get("ok", True):
+        from adaos.services.builder.work_plans import PlanRevisionConflict
+        from jsonschema import ValidationError
+        try:
+            result = discussion.prepare_result(plans, turn, observed_discussion, result)
+        except (ValueError, PlanRevisionConflict, ValidationError):
+            result.pop("scope_delta", None)
+            result.pop("proposal_text", None)
+            result.update(proposals=[], disposition="input_required", reason="discussion_review_required",
+                message=("План обсуждения пока нельзя подтвердить. Ранее записанные требования сохранены. "
+                         "Попросите показать текущий план и уточните только его недостающую часть; работа не запущена."
+                         if locale == "ru" else
+                         "The discussion draft needs review. Earlier requirements are retained. "
+                         "Ask to see the current plan and clarify only the missing part. No work was started."))
+    else:
+        # Only an authenticated application turn may persist a discussion.
+        result.pop("scope_delta", None)
     return result
 
 
@@ -358,7 +395,8 @@ def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope
         definitions = tools.first_definitions if step == 0 else tools.definitions
         choice = "required" if step == 0 else ("auto" if may_read else "none")
         result = send_response(history, model=model, profile_scope="development",
-                               max_tokens=1700, timeout=60, request_id=f"{request_id}.dialogue.{step}",
+                               max_tokens=5000 if tools.view["process"].get("discussion") else 1700,
+                               timeout=60, request_id=f"{request_id}.dialogue.{step}",
                                durable=True, cancelled=cancelled,
                                on_admission=conversation_inference.observer(request_id, step=step, locale=locale,
                                    dialogue_transport="root", context_read=any(r["name"] == dialogue.READ["name"] for r in reads)),

@@ -23,7 +23,8 @@ def _choice_still_offered(decision, action, original):
     from adaos.services.builder.dialogue_ingress import intake_frame, turn_portfolio
     from adaos.services.builder.workflow import BuilderWorkflowService
 
-    definitions = development_tickets._publisher_plans("applications.develop").publisher_applications()
+    plans = development_tickets._publisher_plans("applications.develop")
+    definitions = plans.publisher_applications()
     workspace, thread = decision["source_webspace_id"], decision["thread_id"]
     target = action["target_ref"]
     ref = f"{target['kind']}:{target['id']}"
@@ -58,8 +59,21 @@ def _choice_still_offered(decision, action, original):
             frame = {**frame, "actions": portfolio["actions"]}
     else:
         return False
+    operation, risk = action["value"], action["risk"]
+    if operation == "builder.change.plan_and_start":
+        if not decision.get("discussion_plan") or risk != "isolated_write" or not action.get("confirmation_required"):
+            return False
+        operation, risk = "builder.change.plan", "local_reversible"
+    if decision.get("discussion_plan"):
+        review = decision["discussion_plan"]
+        if decision.get("scope") != "application" or operation != "builder.change.plan" or not any(
+            app.application_id == decision.get("application_id") and app.legacy_project_id == project["id"] for app in definitions
+        ):
+            return False
+        if plans.review_discussion_plan(decision["application_id"], review) != review:
+            return False
     return (frame["generation"] == decision.get("frame_generation") and
-            any(row["command"] == action["value"] and row["target_ref"] == ref and row["risk"] == action["risk"]
+            any(row["command"] == operation and row["target_ref"] == ref and row["risk"] == risk
                 for row in frame["actions"]))
 
 
@@ -143,12 +157,14 @@ def _read_decision(response_id, invocation, unavailable):
             return {**topic, "status": "unavailable", "reason": "choice_changed"}
     except PermissionError:
         return {**topic, "status": "unavailable", "reason": "development_access_required"}
-    except (WorkflowExecutionError, BuilderWorkflowError, ProjectOwnershipAmbiguous, KeyError):
+    except (WorkflowExecutionError, BuilderWorkflowError, ProjectOwnershipAmbiguous, KeyError, ValueError):
         return {**topic, "status": "unavailable", "reason": "choice_changed"}
     return {**topic, "status": "ready", "action_id": action_id, "operation": action["value"],
             "command": action["command"], "target_ref": action["target_ref"],
             "input_text": decision["proposal_inputs"].get(action_id),
             "project_title": (decision.get("proposal_titles") or {}).get(action_id),
+            **({"discussion_plan": decision["discussion_plan"], "application_id": decision["application_id"]}
+               if decision.get("discussion_plan") else {}),
             **{key: decision.get(key) for key in ("scope", "project_ref", "change_ref", "frame_generation",
                                                   "prototype_revision", "candidate_id")}}
 
@@ -210,11 +226,20 @@ def reviewed_change_input(invocation, decision, action_id):
         lane = "prototype" if "prototype" in command else "automation"
         issues = [{"title": text[:240], "lane": lane, "acceptance_criteria": [text]}]
     change_id = "CH-" + token
+    review = decision.get("discussion_plan") if planned else None
+    sources = [[source] for _ in issues]
+    if review:
+        from .discussion import plan_requirements
+        if issues != plan_requirements(review["items"]):
+            raise ValueError("The signed scope no longer matches the approved discussion")
+        sources = [list(dict.fromkeys([*item["source_message_ids"], source])) for item in review["items"]]
     result = {"request": text, "change_id": change_id, "change_set_id": change_id if planned else target["id"],
-              "source_message_ids": [source], "issues": [
-                  {**issue, "issue_id": f"I-{token}-{index}", "source_message_ids": [source]}
-                  for index, issue in enumerate(issues, 1)]}
-    if command == "plan_automation_change":
+              "source_message_ids": list(dict.fromkeys([ref for refs in sources for ref in refs])),
+              "issues": [{**issue, "issue_id": f"I-{token}-{index}", "source_message_ids": refs}
+                         for index, (issue, refs) in enumerate(zip(issues, sources, strict=True), 1)]}
+    if review:
+        result["input_refs"] = [review["basis"]["ref"]]
+    elif command == "plan_automation_change":
         from adaos.sdk.developer import compositions
         from adaos.services.builder.release_basis import capture
         from adaos.services.runtime_paths import current_authority_state_dir
@@ -242,11 +267,109 @@ def invoke_confirmed_workflow(response_id):
         kind, _, identity = verified["project_ref"].partition(":")
         with router_topic_context(response_id=response_id):
             response = conversation_store.get_interaction_response(response_id)
+        if verified.get("discussion_plan"):
+            return _apply_discussion_plan(verified, response)
         result = workflow.invoke_interaction_response(kind, identity, response, actor=verified["actor_ref"],
                                                       metadata={"webspace_id": verified["webspace_id"]})
         return result["decision_receipt"]
 
     return handle_confirmed_action(response_id, invoke, expected_operation=choice["operation"])
+
+
+def _apply_discussion_plan(choice, response):
+    from adaos.sdk import development_tickets
+    from adaos.sdk.builder import workflow
+    from .work_plans import PlanRevisionConflict
+
+    plans = development_tickets._publisher_plans("applications.develop")
+    app = plans.publisher_application(choice["application_id"])
+    review = choice["discussion_plan"]
+    launch = choice["operation"] == "builder.change.plan_and_start"
+    change_id = "CH-" + hashlib.sha256(choice["response_id"].encode()).hexdigest()[:20]
+    try:
+        iteration = plans.reserve_discussion_plan(app.application_id, review, response_id=choice["response_id"],
+            actor=choice["user_ref"], target=choice["project_ref"], change_id=change_id, goal=choice["input_text"], launch=launch)
+    except PlanRevisionConflict as exc:
+        return {"status": "input_required", "reason_code": "review_current_discussion", "message": str(exc)}
+    iteration_id = iteration["iteration_id"]
+    kind, _, identity = choice["project_ref"].partition(":")
+    result = workflow.invoke_interaction_response(kind, identity, response, actor=choice["actor_ref"],
+        metadata={"webspace_id": choice["webspace_id"]})
+    receipt = result["decision_receipt"]
+    if receipt["status"] != "succeeded":
+        plans.record_discussion_dispatch(app.application_id, iteration_id, "reconcile_change", receipt=receipt)
+        return receipt
+    plans.record_discussion_dispatch(app.application_id, iteration_id, "change_recorded", receipt=receipt)
+    if not launch:
+        return receipt
+    plans.record_discussion_dispatch(app.application_id, iteration_id, "dispatching")
+    outcome = _start_discussion_change(choice, app, change_id, review)
+    plans.record_discussion_dispatch(app.application_id, iteration_id, outcome["status"], receipt=outcome)
+    return outcome
+
+
+def _start_discussion_change(choice, app, change_id, review):
+    """Dispatch only the first admitted stage of the signed plan through the native SDK."""
+    from adaos.sdk.builder import workflow
+    kind, _, identity = choice["project_ref"].partition(":")
+    state = workflow.get_state(kind, identity)
+    change = state.get("change") or state.get("change_set") or {}
+    if (change.get("change_set_id") or change.get("change_id")) != change_id:
+        return {"status": "input_required", "reason_code": "review_current_discussion"}
+    if choice["command"] == "plan_automation_change":
+        from adaos.sdk.builder import lifecycle
+        result = lifecycle.invoke_activity_command("start_automation", kind, identity, actor=choice["user_ref"],
+            idempotency_key="discussion:" + choice["response_id"], input_value={
+                "confirmed_technical_application_id": app.legacy_project_id,
+                "execution_budget": ({"schema": "adaos.builder.execution_budget.v1", "source": "publisher_iteration",
+                                      "max_tokens": review["max_tokens"], "token_budget_metric": "fresh_plus_output"}
+                                     if review["max_tokens"] else None)},
+            metadata={"webspace_id": choice["webspace_id"], "conversation_id": choice["conversation_id"]})
+        session = result.get("session") or {}
+        if session.get("current_task_id") and session.get("status") in {"queued", "assigned", "running", "processing", "completed"}:
+            return {"status": "dispatched", "attempt_id": session["current_task_id"]}
+        return {"status": "input_required", "reason_code": "continue_current_implementation"}
+    if choice["command"] != "plan_prototype_change" or kind != "scenario":
+        return {"status": "input_required", "reason_code": "continue_current_prototype"}
+    from adaos.sdk.builder import prototype
+    from adaos.sdk.developer import prompt_context
+    from .semantic_request_scope import confirmed_decision
+    frame = workflow.get_interaction_frame(kind, identity, locale=choice["locale"])
+    revision = frame["context"].get("prototype_revision")
+    if not revision or frame["context"].get("change_ref") != "change:" + change_id:
+        return {"status": "input_required", "reason_code": "prototype_revision_required"}
+    profile = (prompt_context.get(kind, identity) or {}).get("llm_profile") or {}
+    fields = {"resource_ref": "builder_ai_resource_ref", "binding_ref": "builder_ai_expected_binding",
+              "subscription_output_policy": "builder_subscription_output_policy", "model": "builder_llm_model"}
+    metadata = {"conversation_id": choice["conversation_id"], "thread_id": choice["thread_id"],
+                "message_id": choice["response_id"], "source_message_id": choice["source_message_id"],
+                "builder_selected_target": {"object_type": kind, "object_id": identity},
+                "builder_change_ref": "change:" + change_id}
+    if any(key in profile for key in ("resource_ref", "binding_ref", "subscription_output_policy")):
+        if not all(isinstance(profile.get(key), str) and profile[key] for key in fields):
+            return {"status": "input_required", "reason_code": "personal_profile_incomplete"}
+        metadata.update({dest: profile[key] for key, dest in fields.items()})
+    elif profile.get("model"):
+        metadata["builder_llm_model"] = profile["model"]
+    else:
+        return {"status": "input_required", "reason_code": "llm_profile_required"}
+    # The brief is a deterministic derivative of the exact reviewed scope.
+    # Implementation-only items remain in the Change for the later handoff.
+    ru = choice["locale"] == "ru"
+    lines = ["Доработай существующий прототип по утверждённым условиям. Сохрани остальное поведение." if ru
+             else "Revise the existing prototype against the approved checks. Preserve other behavior."]
+    for item in review["items"]:
+        if item["lane"] == "prototype":
+            lines.extend([item["title"], *("- " + criterion for criterion in item["acceptance_criteria"])])
+    statement = "\n".join(lines)
+    edit = {**choice, "operation": "builder.prototype.edit", "input_text": statement,
+            "change_ref": "change:" + change_id, "prototype_revision": revision}
+    with confirmed_decision(edit):
+        result = prototype.submit_request(statement, webspace_id=choice["webspace_id"], locale=choice["locale"],
+            source_kind="chat", expected_ui_revision=revision, metadata=metadata,
+            conversation_context={key: choice[key] for key in ("conversation_id", "thread_id")})
+    return (result.get("sdk") or {}).get("decision_outcome") or {
+        "status": "input_required", "reason_code": "prototype_result_unconfirmed"}
 
 
 def handle_confirmed_action(response_id, apply, *, expected_operation=None):

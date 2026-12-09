@@ -175,6 +175,13 @@ def observe(plans, app, frame, kind, identity, *, reference_projects=()):
     reviews = (_trial_reviews(plans, app, project_ref, candidate_id, (session or {}).get("change_set_id"))
                if focus.get("project_ref") == project_ref else [])
     run["planning"] = plans.conversation_tracks(app.application_id)
+    from adaos.services.policy.invocation import current_invocation
+    from .dialogue_application import observe_application
+    webspace_id = (current_invocation() or {}).get("webspace_id") or "desktop"
+    if hasattr(plans, "applications"):
+        application, selected_evidence = observe_application(plans, app, project_ref, focus, webspace_id=webspace_id)
+        run["application"] = application
+        evidence = [*selected_evidence, *evidence]
     tools = TurnTools(turn_view(frame, projects=projects, run=run, reviews=reviews))
     return {"application_id": app.application_id, "project_id": app.legacy_project_id,
             "context_digest": tools.digest, "decision_digest": tools.decision_digest,

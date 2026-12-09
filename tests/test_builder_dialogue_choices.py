@@ -370,7 +370,8 @@ def test_chat_author_can_plan_and_amend_the_exact_change_without_starting_it(wor
 
 
 @pytest.mark.parametrize("lane", ["prototype", "automation"])
-def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkeypatch, lane):
+@pytest.mark.parametrize("combined", [False, True])
+def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkeypatch, lane, combined, tmp_path):
     owner, _ = workflow_project
     component = "scenario:recipes"
     previous = "CH-published-recipes"
@@ -403,17 +404,43 @@ def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkey
     frame = owner.interaction_frame("scenario", "recipes", locale="ru")
     requirements = [{"title": "Календарь и покупки", "lane": lane,
                      "acceptance_criteria": ["Выбранный день сохранён", "Список сгруппирован по отделам"]}]
-    response = conversation.prepare_reply(_proposal(turn, frame, "builder.change.plan", note,
-                                                    requirements=requirements))["response_envelope"]
+    proposal = _proposal(turn, frame, "builder.change.plan", note, requirements=requirements)
+    started = []
+    if combined:
+        from dataclasses import replace
+        from adaos.services.builder import discussion, dialogue_decisions
+        from adaos.services.builder.work_plans import BuilderWorkPlans
+        from test_development_report_service import _application
+        plans = BuilderWorkPlans(tmp_path / "workplans", "subnet:publisher")
+        plans.applications.save_application(replace(_application(), application_id="recipes", legacy_project_id="p"),
+                                            expected_revision=0)
+        monkeypatch.setattr(plans, "_basis", lambda *_: {"ref": "implementation_basis:observed", "digest": "observed"})
+        monkeypatch.setattr(dialogue_ingress.development_tickets, "_publisher_plans", lambda *_: plans)
+        turn.update(user_ref="user:owner", text=note, discussion_context={"complete": True, "messages": []})
+        observed = discussion.model_observation(plans.discussion_snapshot("recipes"), turn)
+        proposal["proposals"][0]["launch"] = True
+        proposal = discussion.prepare_result(plans, turn, observed, proposal)
+        def start(choice, app, change_id, review):
+            assert not started
+            assert owner.describe("scenario", "recipes")["change"]["change_id"] == change_id
+            assert review["items"][0]["acceptance_criteria"] == requirements[0]["acceptance_criteria"]
+            started.append(change_id)
+            return {"status": "dispatched", "attempt_id": "native-builder-job"}
+        monkeypatch.setattr(dialogue_decisions, "_start_discussion_change", start)
+    response = conversation.prepare_reply(proposal)["response_envelope"]
     action, = response["actions"]
     assert action["command"] == "plan_" + lane + "_change"
     assert note in response["content"][0]["text"]
+    assert not started
+    if combined:
+        assert action["confirmation_required"] and action["risk"] == "isolated_write"
+        assert action["value"] == "builder.change.plan_and_start"
     confirmed = interactions.submit_action_token(action["token"], actor_id=turn["actor_ref"],
                                                   idempotency_key="successor", metadata={"io_type": "web"})
     response_id = confirmed["response"]["response_id"]
     with _callback(turn, response_id):
         receipt = conversation.invoke_confirmed_workflow(response_id)
-        assert receipt["outcome"]["status"] == "succeeded", receipt
+        assert receipt["outcome"]["status"] == ("dispatched" if combined else "succeeded"), receipt
         assert conversation.invoke_confirmed_workflow(response_id)["outcome"] == receipt["outcome"]
     current = owner.describe("scenario", "recipes")
     assert current["change"]["change_id"] != published["change"]["change_id"]
@@ -423,6 +450,11 @@ def test_chat_plans_a_successor_of_the_published_change(workflow_project, monkey
     assert not current["automation"].get("current_task_id")
     assert any(row["change_id"] == published["change"]["change_id"] and row["status"] == "published"
                for row in current["project"]["changes"])
+    if combined:
+        assert started == [current["change"]["change_id"]]
+        assert not plans.discussion_snapshot("recipes")["items"]
+        item, = plans.board("recipes")["tracks"]["development"]["iterations"]
+        assert item["conversation"]["dispatch"]["receipt"]["attempt_id"] == "native-builder-job"
 
 
 def test_chat_acceptance_check_can_recur_on_a_different_feature_or_lane():

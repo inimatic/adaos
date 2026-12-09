@@ -1,0 +1,150 @@
+"""Bounded, exact Application and UI observations for the Builder conversation.
+
+Workflow history is not runtime identity. Package and Prototype declarations
+are evidence of their own revisions, never proof of a browser interaction.
+"""
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from functools import lru_cache
+from pathlib import Path
+
+
+def _labels(widget):
+    names = []
+    for key in ("title", "label"):
+        value = widget.get(key)
+        if isinstance(value, str) and value.strip():
+            names.append(value.strip()[:100])
+    config = widget.get("config")
+    config = config if isinstance(config, dict) else {}
+    # Labels in declared actions/forms are useful UI evidence. Do not include
+    # initial state, user records, arbitrary expressions, prompts or handlers.
+    for source in (widget, config):
+        for key in ("actions", "buttons", "fields", "items", "tabs"):
+            for item in (source.get(key) if isinstance(source.get(key), list) else [])[:20]:
+                if isinstance(item, dict):
+                    label = item.get("label") or item.get("title")
+                    if isinstance(label, str) and label.strip():
+                        names.append(label.strip()[:100])
+    return list(dict.fromkeys(names))[:12]
+
+
+def outline(document, *, project_ref, revision, source_ref, edition):
+    """Describe static UI declarations, with explicit bounds on screen and widget count."""
+    ui = (document.get("ui") or {}).get("application") or {}
+    pages = []
+    for key in ("desktop", "mobile"):
+        page = (ui.get(key) or {}).get("pageSchema")
+        if isinstance(page, dict):
+            pages.append((key, page))
+    rows = []
+    for layout, page in pages:
+        widgets = page.get("widgets") or []
+        if not isinstance(widgets, list):
+            continue
+        prefix = f"{edition}; {layout}; page {str(page.get('title') or page.get('id') or '')[:100]}; "
+        entries = []
+        for widget in widgets[:60]:
+            if not isinstance(widget, dict):
+                continue
+            name = str(widget.get("id") or "")[:80]
+            kind = str(widget.get("type") or "")[:40]
+            labels = _labels(widget)
+            entries.append(f"{name} ({kind})" + (": " + ", ".join(labels) if labels else ""))
+        chunks = []
+        chunk = prefix
+        for entry in entries:
+            if len(chunk) + len(entry) + 2 > 740:
+                chunks.append(chunk)
+                chunk = f"{edition}; {layout} (continued): "
+            chunk += entry[:min(500, 740-len(chunk))] + "; "
+        chunks.append(chunk)
+        for index, summary in enumerate(chunks[:4]):
+            rows.append({"project_ref": project_ref, "revision": revision,
+                         "source_ref": f"{source_ref}#ui:{layout}:{index}", "summary": summary[:768]})
+    return rows[:6]
+
+
+@lru_cache(maxsize=32)
+def _verified_webui(path, digest, size, mtime_ns):
+    from adaos.services.artifact_pipeline.packages import verify_artifact_package
+    raw = Path(path).read_bytes()
+    verified = verify_artifact_package(raw, expected_digest=digest)
+    if "webui.json" not in verified.file_names:
+        return None
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        info = archive.getinfo("webui.json")
+        if info.file_size > 2 * 1024 * 1024:
+            return None
+        return json.loads(archive.read(info).decode("utf-8-sig"))
+
+
+def observe_application(plans, app, project_ref, focus, *, webspace_id):
+    from adaos.sdk import applications, navigation
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.prototype_history import PrototypeHistoryService
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+
+    result = {"application_id": app.application_id, "webspace_id": webspace_id,
+              "observation": "unavailable"}
+    evidence = []
+    kind, _, identity = project_ref.partition(":")
+    try:
+        lifecycle = applications.get_lifecycle(app.application_id, webspace_id=webspace_id)
+        runtime, install = lifecycle["runtime"], lifecycle["installation"]
+        result.update(observation="observed", selected=bool(runtime["selected"]), selected_version=runtime.get("version"),
+                      selected_release_digest=runtime.get("release_digest"), selected_source=runtime.get("source"),
+                      installed_stable_version=install.get("stable_version"), installed_stable_digest=install.get("stable_release_digest"),
+                      admission=runtime.get("admission"), reason=runtime.get("reason"), integrity=runtime.get("integrity"))
+        open_action = lifecycle.get("actions", {}).get("open") or {}
+        if open_action.get("eligible") and kind == "scenario":
+            scope = navigation.runtime_scope()
+            if scope.get("zone") and scope.get("subnet_id"):
+                result["selected_open_url"] = navigation.build_url(navigation.webspace_destination(
+                    zone=scope["zone"], subnet_id=scope["subnet_id"], webspace_id=webspace_id,
+                    space_kind="workspace", expected_scenario_id=identity))
+        if runtime.get("release_digest") and kind == "scenario":
+            release = plans.applications.get_release(app.application_id, runtime["release_digest"])
+            component = next((item for item in release.project_release.components
+                              if item.kind == kind and item.artifact_id == identity), None)
+            if component:
+                result["selected_component_version"] = component.version
+                store = ContentAddressedPackageStore(plans.state_dir / "artifact_pipeline/packages")
+                path = store.package_path(component.digest)
+                stat = path.stat()
+                if stat.st_size <= 4 * 1024 * 1024:
+                    document = _verified_webui(str(path), component.digest, stat.st_size, stat.st_mtime_ns)
+                    if isinstance(document, dict):
+                        evidence.extend(outline(document, project_ref=project_ref, revision=component.version,
+                            source_ref="release:" + runtime["release_digest"], edition="Selected Application package declaration"))
+                        result["selected_ui_evidence"] = "package_declaration"
+                if "selected_ui_evidence" not in result:
+                    result["selected_ui_evidence"] = "not_available_within_read_budget"
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        # Keep independently observed identity even if its optional UI package
+        # is unavailable. Do not substitute a different revision.
+        if result["observation"] == "observed":
+            result["selected_ui_evidence"] = "unavailable"
+    revision = focus.get("prototype_revision")
+    if revision and kind == "scenario":
+        result["alpha_revision"] = revision
+        try:
+            retained = PrototypeHistoryService(BuilderWorkflowService.from_context()).read(kind, identity, revision)
+            if isinstance(retained.get("after_webui"), dict):
+                evidence.extend(outline(retained["after_webui"], project_ref=project_ref, revision=revision,
+                    source_ref=f"prototype:{identity}:{revision}", edition="Exact retained Alpha/Prototype declaration")[:4])
+                result["alpha_ui_evidence"] = "retained_snapshot"
+        except (OSError, ValueError, RuntimeError, KeyError):
+            result["alpha_ui_evidence"] = "unavailable"
+        try:
+            preview = BuilderWorkbenchService().observed_prototype_preview(webspace_id, identity, revision)
+            result["preview_status"] = preview["status"]
+            if preview["status"] == "ready":
+                result["preview_url"] = preview["url"]
+        except (OSError, ValueError, RuntimeError, KeyError):
+            result["preview_status"] = "unavailable"
+    return {key: value for key, value in result.items() if value is not None}, evidence[:10]

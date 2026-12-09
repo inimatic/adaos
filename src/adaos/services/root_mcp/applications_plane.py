@@ -78,6 +78,7 @@ def _builder_contracts() -> list[RootMcpToolContract]:
         "admission_notice": {"type": "string"},
         "draft": schema_object(properties={
             "goal": {"type": "string"}, "max_tokens": revision, "cards": {"type": "array", "items": {"type": "object"}},
+            "discussion": {"type": "object"},
         }, required=["goal", "max_tokens", "cards"]),
         "cards": {"type": "array", "items": {"type": "object"}},
         "iterations": {"type": "array", "items": {"type": "object"}},
@@ -221,11 +222,13 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             summary="Read the track revision with applications.development.work_plan first. Add edits the draft. Only an explicit enqueue can start approved work.",
             input_schema=schema_object(properties={
                 **application_id, "track": {"enum": ["development", "maintenance"]},
-                "action": {"enum": ["configure", "add", "add_review_findings", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation"]},
+                "action": {"enum": ["configure", "add", "add_review_findings", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation", "review_discussion"]},
                 "expected_revision": {"type": "integer", "minimum": 0},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
                 "data": schema_object(properties={
                     "goal": {"type": "string", "maxLength": 1000}, "max_tokens": {"type": "integer", "minimum": 1},
+                    "item_ref": {"type": "string", "maxLength": 80},
+                    "state": {"enum": ["proposed", "agreed", "deferred"]},
                     "ticket_id": {"type": "string", "maxLength": 180}, "outcome": {"type": "string", "maxLength": 500},
                     "ticket_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 180},
                                    "minItems": 1, "maxItems": 50, "uniqueItems": True},

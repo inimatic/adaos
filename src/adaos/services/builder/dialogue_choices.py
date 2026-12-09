@@ -180,6 +180,22 @@ def present(turn, result, *, transport, review_snapshot=None):
               if action["value"] == "builder.project.create" and isinstance(proposal.get("project_title"), str)
               and 1 <= len(proposal["project_title"].strip()) <= 180}
     signed_requirements = {a["action_id"]: requirements[a["value"]] for a in actions if a["value"] in requirements}
+    plan_review = None
+    launch = any(p.get("launch") for p in proposals)
+    if result.get("discussion_plan"):
+        from adaos.sdk import development_tickets
+        from . import discussion
+        if (len(actions) != 1 or actions[0]["value"] != "builder.change.plan" or turn["scope"] != "application"):
+            return unavailable(locale, "discussion_review_required")
+        try:
+            plans = development_tickets._publisher_plans("applications.develop")
+            plan_review = plans.review_discussion_plan(turn["application_id"], result["discussion_plan"])
+        except (ValueError, OSError, RuntimeError):
+            return unavailable(locale, "discussion_review_required")
+        if discussion.plan_requirements(plan_review["items"]) != signed_requirements.get(actions[0]["action_id"]):
+            return unavailable(locale, "discussion_review_required")
+    if launch and (not plan_review or len(actions) != 1 or actions[0]["value"] != "builder.change.plan"):
+        return unavailable(locale, "discussion_review_required")
     for action in actions:
         if action["command"] == "retry_automation" and action["action_id"] in inputs:
             return {"ok": True, "disposition": "input_required", "effects": [], "proposals": [],
@@ -204,6 +220,13 @@ def present(turn, result, *, transport, review_snapshot=None):
         start_identity = turn.get("technical_application_id")
         if not start_identity:
             return unavailable(locale)
+    execution_budget = result.get("execution_budget")
+    if execution_budget:
+        from adaos.sdk import development_tickets
+        plans = development_tickets._publisher_plans("applications.develop")
+        change_id = (menu["metadata"].get("change_ref") or "").removeprefix("change:")
+        if not start_identity or plans.conversation_execution_budget(turn["application_id"], change_id) != execution_budget:
+            return unavailable(locale, "discussion_review_required")
     prompts = []
     lanes = {"prototype": "Прототип", "automation": "Реализация"} if locale == "ru" else {
         "prototype": "Prototype", "automation": "Implementation"}
@@ -241,6 +264,19 @@ def present(turn, result, *, transport, review_snapshot=None):
         for issue in signed_requirements.get(action["action_id"], ()):
             details.append(f"{lanes[issue['lane']]} · {issue['title']}")
             details.extend("• " + criterion for criterion in issue["acceptance_criteria"])
+        if plan_review:
+            details.append("Линия · Разработка" if locale == "ru" else "Track · Development")
+            budget = plan_review["max_tokens"]
+            details.append((f"Бюджет реализации: {budget:,} токенов (новые + выходные)" if locale == "ru"
+                            else f"Implementation budget: {budget:,} fresh + output tokens") if budget else
+                           ("Бюджет · действующий профиль Builder; отдельного лимита итерации нет" if locale == "ru"
+                            else "Budget · configured Builder profile; no separate iteration cap"))
+            if plan_review["other_draft_tickets"]:
+                details.append((f"Других тикетов в черновике: {plan_review['other_draft_tickets']}. Они останутся в плане."
+                    if locale == "ru" else f"Other draft tickets retained separately: {plan_review['other_draft_tickets']}"))
+            if launch:
+                details.append("После подтверждения будет запущен первый этап; приёмка результата остаётся отдельным решением."
+                               if locale == "ru" else "Confirmation starts the first stage; result acceptance remains separate.")
         prompts.append("\n".join(details))
     if len("\n\n".join(prompts)) > 8000:
         return {"ok": True, "disposition": "input_required", "effects": [], "proposals": [],
@@ -248,8 +284,14 @@ def present(turn, result, *, transport, review_snapshot=None):
                             if locale == "ru" else "Split this change into smaller decisions to review every condition.")}
     identity = _digest([BUILDER_OWNER, turn["webspace_id"], turn["conversation_id"], turn["thread_id"],
                         turn["actor_ref"], turn["source_message_id"]])
+    if launch:
+        # This choice includes an isolated authoring effect, unlike recording
+        # an ordinary reversible draft. Do not let the model lower its risk.
+        actions[0].update(value="builder.change.plan_and_start", risk="isolated_write", confirmation_required=True,
+                          label="Утвердить и запустить" if locale == "ru" else "Approve and start")
     signature = _digest([menu["metadata"]["frame_generation"], actions, inputs, *([titles] if titles else []),
-                         *([signed_requirements] if signed_requirements else []), *([start_identity] if start_identity else [])])
+                         *([signed_requirements] if signed_requirements else []), *([start_identity] if start_identity else []),
+                         *([plan_review] if plan_review else []), *([execution_budget] if execution_budget else [])])
     ws = turn["webspace_id"]
     decision = {key: menu["metadata"].get(key) for key in
                 ("project_ref", "change_ref", "candidate_id", "prototype_revision", "prototype_review_ref", "frame_generation", "workflow_type")}
@@ -260,6 +302,10 @@ def present(turn, result, *, transport, review_snapshot=None):
                     user_ref=turn.get("user_ref") or turn["actor_ref"],
                     principal_route=turn.get("principal_route"), proposal_inputs=inputs, proposal_titles=titles,
                     proposal_requirements=signed_requirements)
+    if plan_review:
+        decision.update(discussion_plan=plan_review, application_id=turn["application_id"])
+    if execution_budget:
+        decision["execution_budget"] = execution_budget
     record = interactions.create_interaction(
         interaction_id="interaction.builder." + identity[:40], owner=BUILDER_OWNER, conversation_id=turn["conversation_id"],
         thread_id=turn["thread_id"], prompt="\n\n".join(prompts), locale_context=builder_surface_locale_context(locale),

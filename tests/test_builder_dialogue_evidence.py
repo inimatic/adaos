@@ -1,0 +1,88 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.services.builder import dialogue_application, dialogue_research
+
+
+def _webui():
+    return {"ui": {"application": {"desktop": {"pageSchema": {
+        "id": "recipes", "title": "Recipes", "initialState": {"private_note": "do-not-export"},
+        "widgets": [
+            {"id": "sections", "type": "ui.actions", "config": {"actions": [{"label": "Week"}, {"label": "Recipes"}]}},
+            {"id": "inventory", "type": "ui.form", "title": "Stock", "config": {"fields": [{"label": "Quantity"}]}},
+        ]}}}}}
+
+
+def test_ui_outline_has_scoped_static_controls_not_private_state():
+    evidence = dialogue_application.outline(_webui(), project_ref="scenario:recipes", revision="0.3.1",
+        source_ref="release:sha256:" + "a"*64, edition="Selected package")
+    text = " ".join(row["summary"] for row in evidence)
+    assert "Week" in text and "Stock" in text and "Quantity" in text
+    assert "do-not-export" not in text
+    assert all(row["revision"] == "0.3.1" and row["source_ref"].startswith("release:") for row in evidence)
+
+
+def test_installed_app_version_is_not_current_workflow_or_component_version(tmp_path, monkeypatch):
+    from adaos.sdk import applications, navigation
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+    digest = "sha256:" + "a"*64
+    package_digest = "sha256:" + "b"*64
+    application = SimpleNamespace(application_id="app_recipes")
+    release = SimpleNamespace(project_release=SimpleNamespace(components=[
+        SimpleNamespace(kind="scenario", artifact_id="recipes", version="0.3.1", digest=package_digest)]))
+    store = SimpleNamespace(get_release=lambda app, ref: release if ref == digest else pytest.fail("wrong edition"))
+    plans = SimpleNamespace(state_dir=tmp_path, applications=store)
+    package_path = ContentAddressedPackageStore(tmp_path / "artifact_pipeline/packages").package_path(package_digest)
+    package_path.parent.mkdir(parents=True)
+    package_path.write_bytes(b"test fixture")
+    monkeypatch.setattr(dialogue_application, "_verified_webui", lambda *args: _webui())
+    monkeypatch.setattr(applications, "get_lifecycle", lambda *_args, **kw: {
+        "runtime": {"selected": True, "version": "0.1.1", "release_digest": digest,
+                    "source": "stable_installation", "admission": "admitted"},
+        "installation": {"stable_version": "0.1.1", "stable_release_digest": digest},
+        "actions": {"open": {"eligible": True}}})
+    monkeypatch.setattr(navigation, "runtime_scope", lambda: {"zone": "ru", "subnet_id": "sn_recipes"})
+    result, evidence = dialogue_application.observe_application(plans, application, "scenario:recipes",
+        {"last_published_version": "0.2.3"}, webspace_id="desktop")
+    assert result["selected_version"] == "0.1.1"
+    assert result["selected_component_version"] == "0.3.1"
+    assert result["selected_ui_evidence"] == "package_declaration"
+    assert "expected_scenario_id=recipes" in result["selected_open_url"]
+    assert evidence and all(digest in row["source_ref"] for row in evidence)
+
+
+@pytest.mark.parametrize("personal", [True, False])
+def test_external_research_reuses_the_selected_funding_and_only_provider_citations(monkeypatch, personal):
+    from adaos.sdk import ai
+    from adaos.sdk.llm import llm_client
+    calls = []
+    citation = {"url": "https://example.org/recipe-design", "title": "Recipe design"}
+    def personal_search(**kwargs):
+        calls.append(kwargs)
+        assert kwargs["web_search"] and kwargs["expected_binding"] == "personal"
+        kwargs["on_citations"]([citation, {"url": "file:///private", "title": "private"}])
+        return iter(["A cited comparison"])
+    def root_search(*args, **kwargs):
+        calls.append(kwargs)
+        assert kwargs["tools"] == [{"type": "web_search"}]
+        return {"output_text": "A cited comparison", "response": {"output": [
+            {"type": "message", "content": [{"annotations": [{"type": "url_citation", **citation}]}]}]}}
+    monkeypatch.setattr(ai, "stream", personal_search if personal else lambda **_: pytest.fail("Unexpected personal spend"))
+    monkeypatch.setattr(llm_client, "send_response", root_search if not personal else lambda *a, **k: pytest.fail("Paid fallback"))
+    result = dialogue_research.research("recipe planning public UX", request_id="author.turn",
+        model="selected", profile={"resource_ref": "chatgpt", "binding_ref": "personal"} if personal else {}, locale="ru")
+    assert len(calls) == 1 and calls[0]["model"] == "selected"
+    assert result["research_receipt"]["status"] == "observed"
+    assert result["research_receipt"]["sources"] == [citation]
+    assert "https://example.org/recipe-design" in result["message"] and "file://" not in result["message"]
+
+
+def test_no_provider_citations_never_claims_web_evidence(monkeypatch):
+    from adaos.sdk import ai
+    monkeypatch.setattr(ai, "stream", lambda **_: iter(["Unverified claim"]))
+    result = dialogue_research.research("topic", request_id="author.turn", model="personal",
+        profile={"resource_ref": "chatgpt", "binding_ref": "personal"}, locale="en")
+    assert result["research_receipt"]["status"] == "unverified"
+    assert "Unverified claim" not in result["message"]
