@@ -6,10 +6,15 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
     REGISTRY_READ_MODES,
 )
 
 from .model import schema_object
+
+
+REGISTRY_READ_WITNESS_FIELDS = ("consistency", "read_mode", "cut")
+_REGISTRY_READ_RESULT_MODES = ("current", "at_least", "exact")
 
 
 def registry_cut_schema() -> dict[str, object]:
@@ -48,6 +53,26 @@ def registry_read_schema() -> dict[str, object]:
             "cut": registry_cut_schema(),
         }
     )
+
+
+def registry_read_witness_properties(*, addressed: bool = False) -> dict[str, object]:
+    """Return the common owner-issued witness fields on a successful read."""
+    properties: dict[str, object] = {
+        "consistency": {"const": "current"},
+        "read_mode": {"type": "string", "enum": list(_REGISTRY_READ_RESULT_MODES)},
+        "cut": registry_cut_schema(),
+    }
+    if addressed:
+        properties = {
+            "resource_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH,
+            },
+            "resource_revision": {"type": "integer", "minimum": 1},
+            **properties,
+        }
+    return properties
 
 
 def registry_change_batch_schema(

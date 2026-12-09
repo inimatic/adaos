@@ -10,6 +10,7 @@ from adaos.ports.resource_registry import (
 )
 from adaos.services.root_mcp.applications_plane import contracts as application_contracts
 from adaos.services.root_mcp.subnet_registry_plane import contracts as subnet_contracts
+from adaos.services.root_mcp.registry_read_schema import REGISTRY_READ_WITNESS_FIELDS
 
 
 def test_root_mcp_registry_read_schemas_share_one_bounded_shape():
@@ -42,6 +43,25 @@ def test_root_mcp_registry_read_schemas_share_one_bounded_shape():
     subnet_page = subnet["subnet.nodes.list"].output_schema["properties"]["result"]["properties"]["page"]
     assert app_page["properties"]["next_cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     assert subnet_page["properties"]["next_cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
+
+
+def test_root_mcp_page_and_addressed_read_witnesses_share_one_shape():
+    applications = {item.id: item for item in application_contracts()}
+    subnet = {item.id: item for item in subnet_contracts()}
+    app_page = applications["applications.list"].output_schema["properties"]["result"][
+        "properties"]["page"]["properties"]
+    subnet_page = subnet["subnet.nodes.list"].output_schema["properties"]["result"][
+        "properties"]["page"]["properties"]
+    app_show = applications["applications.show"].output_schema["properties"]["result"][
+        "properties"]["registry"]["properties"]
+    subnet_show = subnet["subnet.nodes.show"].output_schema["properties"]["result"][
+        "properties"]["registry"]["properties"]
+
+    for field in REGISTRY_READ_WITNESS_FIELDS:
+        assert app_page[field] == subnet_page[field]
+        assert app_page[field] == app_show[field] == subnet_show[field]
+    assert app_show["resource_ref"] == subnet_show["resource_ref"]
+    assert app_show["resource_revision"] == subnet_show["resource_revision"]
 
 
 def test_root_mcp_registry_change_batches_share_bounded_envelope():

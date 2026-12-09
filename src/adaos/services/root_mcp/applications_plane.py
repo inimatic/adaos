@@ -20,9 +20,11 @@ from .model import (
     schema_object,
 )
 from .registry_read_schema import (
+    REGISTRY_READ_WITNESS_FIELDS as _registry_read_witness_fields,
     registry_cut_schema as _registry_cut_schema,
     registry_change_batch_schema as _registry_change_batch_schema,
     registry_read_schema as _registry_read_schema,
+    registry_read_witness_properties as _registry_read_witness_properties,
 )
 
 
@@ -1740,9 +1742,7 @@ def contracts() -> list[RootMcpToolContract]:
                                 "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
                                 "has_more": {"type": "boolean"},
                                 "next_cursor": {"type": ["string", "null"], "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
-                                "consistency": {"const": "current"},
-                                "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
-                                "cut": _registry_cut_schema(),
+                                **_registry_read_witness_properties(),
                             },
                             required=["offset", "limit", "returned", "has_more"],
                         ),
@@ -1804,12 +1804,8 @@ def contracts() -> list[RootMcpToolContract]:
                 schema_object(
                     properties={"application": application_record,
                                 "registry": schema_object(properties={
-                                    "resource_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH},
-                                    "resource_revision": {"type": "integer", "minimum": 1},
-                                    "consistency": {"const": "current"},
-                                    "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
-                                    "cut": _registry_cut_schema(),
-                                }, required=["resource_ref", "resource_revision", "consistency", "read_mode", "cut"])},
+                                    **_registry_read_witness_properties(addressed=True),
+                                }, required=["resource_ref", "resource_revision", *_registry_read_witness_fields])},
                     required=["application"],
                 )
             ),

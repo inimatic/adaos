@@ -20,9 +20,11 @@ from .model import (
     schema_object,
 )
 from .registry_read_schema import (
+    REGISTRY_READ_WITNESS_FIELDS as _read_witness_fields,
     registry_cut_schema as _cut_schema,
     registry_change_batch_schema as _change_batch_schema,
     registry_read_schema as _read_schema,
+    registry_read_witness_properties as _read_witness_properties,
 )
 
 
@@ -79,10 +81,8 @@ def contracts() -> list[RootMcpToolContract]:
                     "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
                     "has_more": {"type": "boolean"},
                     "next_cursor": {"type": ["string", "null"], "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
-                    "consistency": {"const": "current"},
-                    "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
-                    "cut": _cut_schema(),
-                }, required=["limit", "returned", "has_more", "next_cursor", "consistency", "read_mode", "cut"]),
+                    **_read_witness_properties(),
+                }, required=["limit", "returned", "has_more", "next_cursor", *_read_witness_fields]),
             }, ["nodes", "page"]),
             metadata={**_base_metadata("subnet_node_descriptor_page"), "handler": "subnet_nodes_list"},
         ),
@@ -101,12 +101,8 @@ def contracts() -> list[RootMcpToolContract]:
             output_schema=_response({
                 "node": descriptor,
                 "registry": schema_object(properties={
-                    "resource_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH},
-                    "resource_revision": {"type": "integer", "minimum": 1},
-                    "consistency": {"const": "current"},
-                    "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
-                    "cut": _cut_schema(),
-                }, required=["resource_ref", "resource_revision", "consistency", "read_mode", "cut"]),
+                    **_read_witness_properties(addressed=True),
+                }, required=["resource_ref", "resource_revision", *_read_witness_fields]),
             }, ["node", "registry"]),
             metadata={**_base_metadata("subnet_node_descriptor_get"), "handler": "subnet_nodes_show"},
         ),
