@@ -21,11 +21,11 @@ class _FakePaths:
         return self._root
 
 
-def _node(node_id: str, *, subnet_id: str = "alpha") -> dict:
+def _node(node_id: str, *, subnet_id: str = "alpha", roles: list[str] | None = None) -> dict:
     return {
         "node_id": node_id,
         "subnet_id": subnet_id,
-        "roles": ["member"],
+        "roles": roles or ["member"],
         "hostname": f"{node_id}.local",
         "base_url": f"http://{node_id}.local",
         "node_state": "ready",
@@ -114,7 +114,7 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     assert first.ok, first.to_dict()
     assert [item["node_id"] for item in first.result["nodes"]] == ["member-a"]
     page = first.result["page"]
-    assert page["consistency"] == "current" and page["next_cursor"]
+    assert page["consistency"] == "current" and page["read_mode"] == "current" and page["next_cursor"]
     assert page["cut"]["authority_ref"] == "subnet:alpha"
 
     second = _call(
@@ -135,6 +135,7 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     )
     assert shown.ok and shown.result["node"]["node_id"] == "member-b"
     assert shown.result["registry"]["resource_ref"] == "subnet.node:member-b"
+    show_cut = shown.result["registry"]["cut"]
 
     registry.upsert_node(_node("member-c"))
     changes = _call(
@@ -147,6 +148,40 @@ def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     assert [(item["resource_ref"], item["kind"]) for item in changes.result["changes"]] == [
         ("subnet.node:member-c", "upsert"),
     ]
+
+    at_least_list = _call(
+        "subnet.nodes.list",
+        capabilities=["subnet.nodes.read"],
+        scope={"subnet_id": "alpha"},
+        arguments={"limit": 1, "read": {"mode": "at_least", "cut": page["cut"]}},
+    )
+    assert at_least_list.ok, at_least_list.to_dict()
+    assert at_least_list.result["page"]["read_mode"] == "at_least"
+    assert at_least_list.result["page"]["cut"] != page["cut"]
+    stale_list = _call(
+        "subnet.nodes.list",
+        capabilities=["subnet.nodes.read"],
+        scope={"subnet_id": "alpha"},
+        arguments={"limit": 1, "read": {"mode": "exact", "cut": page["cut"]}},
+    )
+    assert not stale_list.ok and stale_list.error.code == "registry_resync_required"
+
+    registry.upsert_node(_node("member-b", roles=["member", "worker"]))
+    at_least_show = _call(
+        "subnet.nodes.show",
+        capabilities=["subnet.nodes.read"],
+        scope={"subnet_id": "alpha"},
+        arguments={"node_id": "member-b", "read": {"mode": "at_least", "cut": show_cut}},
+    )
+    assert at_least_show.ok, at_least_show.to_dict()
+    assert at_least_show.result["registry"]["resource_revision"] == 2
+    stale_show = _call(
+        "subnet.nodes.show",
+        capabilities=["subnet.nodes.read"],
+        scope={"subnet_id": "alpha"},
+        arguments={"node_id": "member-b", "read": {"mode": "exact", "cut": show_cut}},
+    )
+    assert not stale_show.ok and stale_show.error.code == "registry_resync_required"
 
 
 def test_application_read_grant_and_wrong_subnet_do_not_admit_node_registry(registry, monkeypatch):

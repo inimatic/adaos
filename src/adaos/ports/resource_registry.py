@@ -20,6 +20,7 @@ from adaos.domain.personalization_access import ActorContext, ScopeRef
 
 ResourceRevision = str | int
 RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
+REGISTRY_READ_MODES = ("current", "at_least", "exact", "last_known")
 MAX_REGISTRY_CUT_REF_LENGTH = 200
 MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
 RegistryReadStatus = Literal[
@@ -106,8 +107,17 @@ class RegistryReadConstraint:
     mode: RegistryReadMode = "current"
     cut: RegistryCut | None = None
 
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> RegistryReadConstraint:
+        """Parse the bounded public shape without guessing or coercion."""
+        if not isinstance(value, Mapping) or set(value) - {"mode", "cut"}:
+            raise ValueError("registry read constraint has unsupported fields")
+        mode = value.get("mode", "current")
+        cut = RegistryCut.from_mapping(value["cut"]) if "cut" in value else None
+        return cls(mode, cut)
+
     def __post_init__(self) -> None:
-        if self.mode not in ("current", "at_least", "exact", "last_known"):
+        if self.mode not in REGISTRY_READ_MODES:
             raise ValueError("unsupported registry read mode")
         if self.cut is not None and not isinstance(self.cut, RegistryCut):
             raise ValueError("invalid registry read cut")

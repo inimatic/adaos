@@ -7,6 +7,7 @@ from typing import Any, Callable, Mapping
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    REGISTRY_READ_MODES,
 )
 
 from .model import (
@@ -34,7 +35,7 @@ def _registry_cut_schema() -> dict[str, Any]:
 
 def _registry_read_schema() -> dict[str, Any]:
     return schema_object(properties={
-        "mode": {"type": "string", "enum": ["current", "at_least", "exact", "last_known"],
+        "mode": {"type": "string", "enum": list(REGISTRY_READ_MODES),
                  "default": "current"},
         "cut": _registry_cut_schema(),
     })
@@ -3556,22 +3557,10 @@ def _registry_cut_payload(cut) -> dict[str, str]:
 
 
 def _registry_read_constraint(raw: Any):
-    from adaos.ports.resource_registry import RegistryCut, RegistryReadConstraint
-
-    if not isinstance(raw, Mapping) or set(raw) - {"mode", "cut"}:
-        raise RootMcpToolError("invalid_request", "Invalid Application registry read constraint.")
-    mode = raw.get("mode", "current")
-    if not isinstance(mode, str):
-        raise RootMcpToolError("invalid_request", "Invalid Application registry read mode.")
-    cut = None
-    raw_cut = raw.get("cut")
-    if raw_cut is not None:
-        try:
-            cut = RegistryCut.from_mapping(raw_cut)
-        except ValueError as exc:
-            raise RootMcpToolError("invalid_request", "Invalid Application registry cut.") from exc
     try:
-        return RegistryReadConstraint(mode, cut)
+        from adaos.ports.resource_registry import RegistryReadConstraint
+
+        return RegistryReadConstraint.from_mapping(raw)
     except (TypeError, ValueError) as exc:
         raise RootMcpToolError("invalid_request", "Invalid Application registry read constraint.") from exc
 

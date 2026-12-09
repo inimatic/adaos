@@ -75,6 +75,21 @@ def test_requested_read_consistency_is_explicit():
         RegistryReadConstraint("current", cut)
 
 
+def test_registry_read_constraint_mapping_is_typed_and_strict():
+    raw_cut = {"authority_ref": "hub:owner", "collection_ref": "applications", "token": "cut"}
+    parsed = RegistryReadConstraint.from_mapping({"mode": "at_least", "cut": raw_cut})
+    assert parsed == RegistryReadConstraint("at_least", RegistryCut.from_mapping(raw_cut))
+    assert RegistryReadConstraint.from_mapping({}).mode == "current"
+    for invalid in (
+        {"mode": "at_least"},
+        {"mode": "current", "cut": None},
+        {"mode": "other"},
+        {"mode": "current", "extra": False},
+    ):
+        with pytest.raises(ValueError):
+            RegistryReadConstraint.from_mapping(invalid)
+
+
 def test_resync_does_not_advance_checkpoint_or_expose_changes():
     cut = RegistryCut("hub:owner", "applications", "first")
     change = RegistryChange("event:opaque", "application:demo", "remove")

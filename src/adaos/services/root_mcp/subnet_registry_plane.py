@@ -6,6 +6,7 @@ from typing import Any, Callable, Mapping
 from adaos.ports.resource_registry import (
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
+    REGISTRY_READ_MODES,
     RegistryReadConstraint,
 )
 from adaos.services.root_mcp_errors import RootMcpToolError
@@ -28,6 +29,13 @@ def _cut_schema() -> dict[str, Any]:
         "collection_ref": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH},
         "token": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_TOKEN_LENGTH},
     }, required=["authority_ref", "collection_ref", "token"])
+
+
+def _read_schema() -> dict[str, Any]:
+    return schema_object(properties={
+        "mode": {"type": "string", "enum": list(REGISTRY_READ_MODES), "default": "current"},
+        "cut": _cut_schema(),
+    })
 
 
 def _response(result: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -58,6 +66,8 @@ def contracts() -> list[RootMcpToolContract]:
         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
         "cursor": {"type": "string", "maxLength": 4096,
                        "description": "Opaque current-cut cursor returned by the prior page."},
+        "read": {**_read_schema(),
+                 "description": "Optional consistency constraint. at_least/exact require a subnet.nodes cut; the response returns the current cut."},
     })
     return [
         RootMcpToolContract(
@@ -77,8 +87,9 @@ def contracts() -> list[RootMcpToolContract]:
                     "has_more": {"type": "boolean"},
                     "next_cursor": {"type": ["string", "null"]},
                     "consistency": {"const": "current"},
+                    "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
                     "cut": _cut_schema(),
-                }, required=["limit", "returned", "has_more", "next_cursor", "consistency", "cut"]),
+                }, required=["limit", "returned", "has_more", "next_cursor", "consistency", "read_mode", "cut"]),
             }, ["nodes", "page"]),
             metadata={**_base_metadata("subnet_node_descriptor_page"), "handler": "subnet_nodes_list"},
         ),
@@ -87,18 +98,22 @@ def contracts() -> list[RootMcpToolContract]:
             title="Show stable subnet node descriptor",
             surface=RootMcpSurface.OPERATIONS,
             stability="experimental",
-            summary="Read one stable node descriptor by ID inside the explicitly scoped local subnet.",
+            summary="Read one stable node descriptor by ID inside the explicitly scoped local subnet. Optional at_least/exact constraints check a prior subnet.nodes cut.",
             required_capability=_CAPABILITY,
             input_schema=schema_object(properties={
                 "node_id": {"type": "string", "minLength": 1, "maxLength": 300},
+                "read": {**_read_schema(),
+                         "description": "Optional consistency constraint. at_least/exact require a cut from subnet.nodes."},
             }, required=["node_id"]),
             output_schema=_response({
                 "node": descriptor,
                 "registry": schema_object(properties={
                     "resource_ref": {"type": "string"},
                     "resource_revision": {"type": "integer", "minimum": 1},
+                    "consistency": {"const": "current"},
+                    "read_mode": {"type": "string", "enum": ["current", "at_least", "exact"]},
                     "cut": _cut_schema(),
-                }, required=["resource_ref", "resource_revision", "cut"]),
+                }, required=["resource_ref", "resource_revision", "consistency", "read_mode", "cut"]),
             }, ["node", "registry"]),
             metadata={**_base_metadata("subnet_node_descriptor_get"), "handler": "subnet_nodes_show"},
         ),
@@ -155,9 +170,18 @@ def _read_error(status: str, reason: str | None) -> RootMcpToolError:
     }.get(status, "subnet_node_registry_unavailable")
     return RootMcpToolError(
         code,
-        "Current subnet node descriptor registry data is not available for this request.",
+        "Subnet node descriptor registry read is not available for this request.",
         details={"reason_code": reason, "read_status": status, "retryable": status == "unavailable"},
     )
+
+
+def _read_constraint(arguments: Mapping[str, Any]) -> RegistryReadConstraint:
+    if "read" not in arguments:
+        return RegistryReadConstraint()
+    try:
+        return RegistryReadConstraint.from_mapping(arguments["read"])
+    except (TypeError, ValueError) as exc:
+        raise RootMcpToolError("invalid_request", "Invalid subnet node registry read constraint.") from exc
 
 
 def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
@@ -168,12 +192,13 @@ def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     if raw_cursor is not None and not isinstance(raw_cursor, str):
         raise RootMcpToolError("invalid_request", "cursor must be an opaque string.")
     cursor = raw_cursor or None
+    read = _read_constraint(arguments)
     binding = _binding()
     page = binding.provider.query(
         {"limit": raw_limit, **({"cursor": cursor} if cursor is not None else {})},
         actor=binding.actor,
         scope=binding.scope,
-        read=RegistryReadConstraint(),
+        read=read,
     )
     if page.status != "ready":
         raise _read_error(page.status, page.reason_code)
@@ -185,6 +210,7 @@ def _handle_list(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
             "has_more": page.next_cursor is not None,
             "next_cursor": page.next_cursor,
             "consistency": "current",
+            "read_mode": read.mode,
             "cut": _cut_payload(page.cut),
         },
     }
@@ -194,10 +220,11 @@ def _handle_show(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     node_id = arguments.get("node_id")
     if not isinstance(node_id, str) or not node_id.strip():
         raise RootMcpToolError("invalid_request", "node_id is required.")
+    read = _read_constraint(arguments)
     binding = _binding()
     page = binding.provider.get(
         f"subnet.node:{node_id}", actor=binding.actor, scope=binding.scope,
-        read=RegistryReadConstraint(),
+        read=read,
     )
     if page.status != "ready":
         raise _read_error(page.status, page.reason_code)
@@ -207,6 +234,8 @@ def _handle_show(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
         "registry": {
             "resource_ref": record.resource_ref,
             "resource_revision": record.revision,
+            "consistency": "current",
+            "read_mode": read.mode,
             "cut": _cut_payload(page.cut),
         },
     }
