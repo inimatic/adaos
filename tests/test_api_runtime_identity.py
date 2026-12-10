@@ -34,6 +34,7 @@ if "ypy_websocket" not in sys.modules:
 
 from adaos.apps.api import server as api_server
 from adaos.apps.api import node_api
+from adaos.apps.api.response_work import WorkerGZipMiddleware
 from adaos.services.system_model import service as system_model_service
 
 
@@ -41,10 +42,11 @@ def test_api_compresses_large_json_responses() -> None:
     middleware = [
         item
         for item in api_server.app.user_middleware
-        if item.cls is GZipMiddleware
+        if issubclass(item.cls, GZipMiddleware)
     ]
 
     assert len(middleware) == 1
+    assert middleware[0].cls is WorkerGZipMiddleware
     assert middleware[0].kwargs["minimum_size"] == 1024
     assert middleware[0].kwargs["compresslevel"] == 5
 
