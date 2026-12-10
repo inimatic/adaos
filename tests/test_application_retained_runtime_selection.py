@@ -123,12 +123,22 @@ def test_completed_trial_can_be_installed_while_stable_remains_selected(verified
     selected_stable = selected_beta.advance(expected_revision=selected_beta.revision,
         source="stable_installation", release_digest=stable.release_digest, runtime_root_ref="workspace")
     channel.select(selected_stable, expected_revision=selected_beta.revision)
-    expected = channel.read()
+    # The fixture has already advanced the native channel. A placements-only
+    # review is deliberately insufficient after that history; retain the
+    # complete owner cut just as the real lifecycle transition does.
+    reviewed = channel.read_snapshot()
+    expected = reviewed.placements
     target = expected[0].advance(expected_revision=expected[0].revision, source="local_trial",
         release_digest=candidate.release_digest, runtime_root_ref=f"trial:{candidate.candidate_id}")
     transition_id = f"application-beta:example:{candidate.candidate_id}"
+    with pytest.raises(RuntimeChannelConflict, match="Channel changed before transition"):
+        ApplicationRuntimeTransition(channel).run(
+            transition_id, contract_digest="sha256:" + "b" * 64, expected=expected, target=target,
+            steps=[TransitionStep("prepare", lambda _key: pytest.fail("Unreviewed effect"))])
+    assert channel.read_snapshot() == reviewed
     transition = ApplicationRuntimeTransition(channel).run(
         transition_id, contract_digest="sha256:" + "b" * 64, expected=expected, target=target,
+        expected_channel=reviewed.review_payload(),
         steps=[TransitionStep("prepare", lambda _key: {"ok": True})])
     root = trial_workspace_root(ops.workspace, candidate.candidate_id)
     binding = {"schema":"adaos.application.local_data_binding.v1", "application_id":"example",
