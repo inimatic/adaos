@@ -225,17 +225,44 @@ def _retained_finalization_pending(session: Mapping[str, Any]) -> bool:
     result = session.get("last_result")
     task_id = session.get("current_task_id")
     task_result = task.get("result") if isinstance(task, Mapping) else None
+    failure = session.get("last_failure") or {}
     return bool(
         session.get("status") == "failed" and task_id
         and isinstance(task, Mapping) and isinstance(readiness, Mapping)
         and task.get("status") == "completed" and task.get("task_id") == task_id
-        and readiness.get("stage") in {"activation", "candidate_materialization"}
-        and (session.get("last_failure") or {}).get("stage") == readiness.get("stage")
+        and (
+            readiness.get("stage") in {"activation", "candidate_materialization"}
+            or _trial_validation_environment_changed(session)
+        )
+        and failure.get("stage") == readiness.get("stage")
         and readiness.get("task_id") == task_id
         and not readiness.get("ok")
         and isinstance(result, Mapping) and result.get("task_id") == task_id
         and result.get("commit_hash")
         and isinstance(task_result, Mapping) and task_result.get("commit_hash") == result["commit_hash"]
+    )
+
+
+def _trial_validation_environment_changed(session: Mapping[str, Any]) -> bool:
+    """A rejected validation receipt is not an application source defect."""
+    readiness = session.get("completion_readiness") or {}
+    failure = session.get("last_failure") or {}
+    if readiness.get("stage") != "trial_projection" or failure.get("stage") != "trial_projection":
+        return False
+    details = failure.get("details") or {}
+    if (
+        details.get("reason") == "project_source_validation_environment_changed"
+        and details.get("preserved_task_id") == session.get("current_task_id")
+        and details.get("model_rerun_required") is False
+    ):
+        return True
+    # Older finalizers recorded the typed exception only as an error string.
+    # Match both of their owner-persisted records, never a caller's error text.
+    error = readiness.get("error")
+    return (
+        isinstance(error, str)
+        and error.startswith("SourceValidationEnvironmentChanged:")
+        and error == failure.get("message")
     )
 
 
@@ -15889,6 +15916,24 @@ class BuilderAutomationService:
                     "recovery_command": "reconcile_checkpoint", "model_rerun_required": False,
                     "checkpoints": copy.deepcopy(readiness.get("vcs_checkpoints") or []),
                 }
+            from adaos.services.artifact_pipeline.source_validation import SourceValidationEnvironmentChanged
+
+            if failed_gate == "trial_projection" and isinstance(exc, SourceValidationEnvironmentChanged):
+                current["last_failure"].update(
+                    failure_class="validation_environment_changed",
+                    retryable=True,
+                    details={
+                        "reason": exc.code,
+                        "requires_user_action": False,
+                        "preserved_task_id": current.get("current_task_id"),
+                        "recovery_command": "recover_validated_result",
+                        "model_rerun_required": False,
+                    },
+                )
+                current["progress"]["message"] = (
+                    "Core or the test environment changed. Repeat independent checks "
+                    "for the saved implementation; no model work is required."
+                )
             environment_reason = environment_interruption(exc)
             if environment_reason:
                 reason, instruction = environment_reason["reason"], environment_reason["instruction"]
@@ -17184,6 +17229,7 @@ class BuilderAutomationService:
             in str(error or "").lower()
         )
         environment_wait = dict(session.get("last_failure") or {}).get("failure_class") == "environment_interruption"
+        validation_retry = _trial_validation_environment_changed(session)
         permission_ids = list(introduced_trial_permissions or ())
         if permission_decision_required and introduced_trial_permissions is None:
             permission_ids = self._declared_trial_permission_ids(session)
@@ -17219,17 +17265,23 @@ class BuilderAutomationService:
             session_id=str(session.get("session_id") or "").strip() or None,
             webspace_id=str(session.get("webspace_id") or "desktop").strip()
             or "desktop",
-            autonomous_repair_eligible=not (permission_decision_required or environment_wait),
-            design_time_fixable=not (permission_decision_required or environment_wait),
+            autonomous_repair_eligible=not (permission_decision_required or environment_wait or validation_retry),
+            design_time_fixable=not (permission_decision_required or environment_wait or validation_retry),
             run_policy=(
                 "await_user_permission_decision"
                 if permission_decision_required
                 else "await_environment_recovery" if environment_wait
+                else "retry_validation" if validation_retry
                 else "block_publication"
             ),
             metadata={
                 "requires_user_decision": permission_decision_required,
                 "requires_user_action": permission_decision_required or environment_wait,
+                "validation_recovery": {
+                    "command": "recover_validated_result",
+                    "task_id": session.get("current_task_id"),
+                    "model_rerun_required": False,
+                } if validation_retry else None,
                 "environment_interruption": copy.deepcopy(dict(session.get("last_failure") or {}).get("details")) if environment_wait else None,
                 "decision_kind": (
                     "trial_permission"

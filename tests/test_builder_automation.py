@@ -5307,7 +5307,7 @@ def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_pa
 
 
 @pytest.mark.parametrize("amended", [False, True])
-@pytest.mark.parametrize("stage", ["activation", "candidate_materialization"])
+@pytest.mark.parametrize("stage", ["activation", "candidate_materialization", "trial_projection"])
 def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_reviewed_scope(tmp_path, monkeypatch, amended, stage):
     service = _service(tmp_path)
     task_id = "task.validated"
@@ -5329,6 +5329,10 @@ def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_
                  "realize_request": {"artifacts": {"change_set": prior_change}}},
         "completion_readiness": {"stage": stage, "task_id": task_id, "ok": False},
     }
+    if stage == "trial_projection":
+        error = "SourceValidationEnvironmentChanged: Core or test environment changed during validation; package result not reusable"
+        session["last_failure"]["message"] = error
+        session["completion_readiness"]["error"] = error
     monkeypatch.setattr(type(service), "get_session", lambda *_: session)
     monkeypatch.setattr(type(service), "refresh_session", lambda _self, value: value)
     monkeypatch.setattr(type(service), "_workflow", lambda _self:
@@ -5344,6 +5348,67 @@ def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_
     assert outcome["status"] == ("automation_queued" if amended else "automation_recovery_queued")
     if not amended:
         assert outcome["model_started"] is False
+
+
+@pytest.mark.parametrize("failure_kind", ["structured_environment", "legacy_environment", "source_tests"])
+def test_trial_recovery_offer_distinguishes_changed_environment_from_source_defect(tmp_path, monkeypatch, failure_kind):
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    change = {"change_id": "CH-1", "issues": [{
+        "issue_id": "I-1", "title": "Keep period data", "lane": "automation",
+        "acceptance_criteria": ["Preserve existing periods."], "status": "resolved",
+    }]}
+    error = (
+        "SourceValidationTestsFailed: Frozen Project tests failed"
+        if failure_kind == "source_tests" else
+        "SourceValidationEnvironmentChanged: Core or test environment changed during validation; package result not reusable"
+    )
+    failure = {"stage": "trial_projection", "message": error}
+    if failure_kind == "structured_environment":
+        failure["details"] = {
+            "reason": "project_source_validation_environment_changed",
+            "preserved_task_id": task_id, "model_rerun_required": False,
+        }
+        # The structured reason remains authoritative when the user-facing
+        # message is translated or shortened.
+        failure["message"] = "Repeat checks for saved candidate"
+    session = {
+        "status": "failed", "current_task_id": task_id, "last_result": result,
+        "task": {"task_id": task_id, "status": "completed", "result": result,
+                 "realize_request": {"artifacts": {"change_set": change}}},
+        "completion_readiness": {"stage": "trial_projection", "task_id": task_id,
+                                 "ok": False, "error": error},
+        "last_failure": failure,
+    }
+    monkeypatch.setattr(type(service), "_workflow", lambda _self:
+                        SimpleNamespace(describe=lambda *_: {"change": change}))
+    offer = service.retained_recovery_offer("scenario", "recipes", session=session)
+    if failure_kind == "source_tests":
+        assert offer is None
+    else:
+        assert offer["task_id"] == task_id and offer["model_policy"] == "forbid"
+        assert offer["recovery_command"] == "recover_validated_result"
+        assert offer["failed_stage"] == "trial_projection"
+
+
+def test_changed_trial_validation_gate_does_not_request_source_repair(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    monkeypatch.setattr(type(service), "_workflow", lambda self:
+                        SimpleNamespace(describe=lambda *_: {}))
+    error = "SourceValidationEnvironmentChanged: Core or test environment changed during validation; package result not reusable"
+    session = {
+        "object_type": "scenario", "object_id": "recipes", "current_task_id": "task.validated",
+        "completion_readiness": {"stage": "trial_projection", "error": error},
+        "last_failure": {"stage": "trial_projection", "message": error},
+    }
+    report = service._report_publication_gate_failure(session, gate="trial_projection", error=error)
+    ticket = report["ticket"]
+    assert ticket["policy"]["run_policy"] == "retry_validation"
+    assert ticket["policy"]["autonomous_repair_eligible"] is False
+    assert ticket["policy"]["design_time_fixable"] is False
+    assert ticket["metadata"]["requires_user_action"] is False
+    assert ticket["metadata"]["validation_recovery"]["model_rerun_required"] is False
 
 
 @pytest.mark.parametrize("changed", [False, True])
