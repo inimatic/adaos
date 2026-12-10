@@ -50,7 +50,7 @@ from .model import (
     root_mcp_response_schema,
     schema_object,
 )
-from .output_profile import audit_search_contracts, measure_output, profile_audit_events
+from .output_profile import DEFAULT_REVIEW_CHARS, audit_search_contracts, measure_output, profile_audit_events
 from .memory_reports import (
     get_memory_profile_artifact,
     get_memory_profile_report,
@@ -3044,10 +3044,22 @@ def _handle_list_contracts(
     contracts = _visible_contracts_for_discovery(
         arguments, surface=surface, plane_id=plane_id
     )
-    page = contracts[offset : offset + limit]
+    # A fixed item count cannot enforce a budget as schemas grow. Account for
+    # the actual serialized contracts and keep a small reserve for pagination
+    # metadata. A single unusually large contract still makes forward progress
+    # rather than being silently omitted.
+    page: list[dict[str, Any]] = []
+    chars = 256
+    for item in contracts[offset : offset + limit]:
+        entry = item.to_dict()
+        entry_chars = len(json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str)) + 1
+        if page and chars + entry_chars > DEFAULT_REVIEW_CHARS:
+            break
+        page.append(entry)
+        chars += entry_chars
     has_more = offset + len(page) < len(contracts)
     return {
-        "contracts": [item.to_dict() for item in page],
+        "contracts": page,
         "count": len(page),
         "total_count": len(contracts),
         "limit": limit,

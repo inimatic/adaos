@@ -155,7 +155,7 @@ except Exception:
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Request
 from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.gzip import GZipMiddleware
+from adaos.apps.api.response_work import WorkerGZipMiddleware
 from adaos.apps.api.notification_relay_http import NotificationRelayEgress
 from contextlib import asynccontextmanager
 
@@ -3228,7 +3228,7 @@ app = FastAPI(title="AdaOS API", lifespan=lifespan, version=BUILD_INFO.version)
 # Materialization snapshots and bounded SDK projections are JSON-heavy. The
 # browser advertises gzip support, so transferring their repeated schema keys
 # uncompressed wastes startup latency and routed-hub bandwidth.
-app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+app.add_middleware(WorkerGZipMiddleware, minimum_size=1024, compresslevel=5)
 
 app.add_middleware(
     CORSMiddleware,

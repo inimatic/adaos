@@ -712,9 +712,18 @@ def _tool_call_idempotency_release_unaccepted(entry: dict[str, Any], exc: HTTPEx
 
 
 def _tool_call_idempotency_store_result(entry: dict[str, Any], result: Any) -> None:
+    from adaos.apps.api.response_work import encode_json_bytes
+
+    # Retain compact immutable wire data, not a second graph of lists/dicts.
+    # Encoding happens on the response worker, before the short cache lock.
+    try:
+        encoded = encode_json_bytes(result)
+    except Exception as exc:
+        _tool_call_idempotency_store_runtime_error(entry, exc)
+        raise
     with _TOOL_CALL_IDEMPOTENCY_LOCK:
         entry["kind"] = "result"
-        entry["result"] = copy.deepcopy(result)
+        entry["result_bytes"] = encoded
         entry["done"] = True
         entry["expires_at"] = time.time() + _TOOL_CALL_IDEMPOTENCY_TTL_S
         event = entry.get("event")
@@ -753,7 +762,7 @@ def _tool_call_idempotency_replay(entry: dict[str, Any], response: Response) -> 
     except Exception:
         pass
     if kind == "result":
-        return copy.deepcopy(entry.get("result"))
+        return json.loads(entry["result_bytes"])
     if kind == "http_error":
         headers = copy.deepcopy(entry.get("headers") or {}) or {}
         headers["X-AdaOS-Idempotency-Replay"] = "1"
@@ -773,12 +782,16 @@ def _tool_call_idempotency_replay(entry: dict[str, Any], response: Response) -> 
 
 
 async def _tool_call_idempotency_wait(entry: dict[str, Any], response: Response, *, timeout_s: float | None = None) -> Any:
+    from adaos.apps.api.response_work import run_response_work
+
     event = entry.get("event")
     if not isinstance(event, threading.Event):
         raise HTTPException(status_code=409, detail={"error": "tool_call_idempotency_in_progress"})
     wait_seconds = _TOOL_CALL_IDEMPOTENCY_WAIT_S if timeout_s is None else min(_TOOL_CALL_IDEMPOTENCY_WAIT_S, max(0.0, timeout_s))
-    done = await anyio.to_thread.run_sync(event.wait, wait_seconds)
-    if not done:
+    deadline = time.monotonic() + wait_seconds
+    while not event.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    if not event.is_set():
         raise HTTPException(
             status_code=425,
             detail={
@@ -787,7 +800,7 @@ async def _tool_call_idempotency_wait(entry: dict[str, Any], response: Response,
                 "retry_after_s": min(5.0, _TOOL_CALL_IDEMPOTENCY_WAIT_S),
             },
         )
-    return _tool_call_idempotency_replay(entry, response)
+    return await run_response_work(_tool_call_idempotency_replay, entry, response)
 
 
 def _tool_call_forward_payload(body: "ToolCall", payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2989,7 +3002,6 @@ def _apply_application_runtime_headers(
         response.headers["X-AdaOS-Package-Digest"] = package_digest
 
 
-@router.post("/tools/call", dependencies=[Depends(require_tool_caller)])
 async def call_tool(body: ToolCall, request: Request, response: Response, ctx: AgentContext = Depends(get_ctx)):
     from adaos.services.policy.caller import verified_caller
     from adaos.services.policy.application import clear_application
@@ -3025,6 +3037,21 @@ async def call_tool(body: ToolCall, request: Request, response: Response, ctx: A
             return await _call_tool_with_identity(body, request, response, ctx)
         finally:
             clear_application()
+
+
+@router.post("/tools/call", dependencies=[Depends(require_tool_caller)], name="call_tool")
+async def _http_call_tool(body: ToolCall, request: Request, response: Response, ctx: AgentContext = Depends(get_ctx)):
+    from adaos.apps.api.response_work import materialize_json_response
+
+    # Keep the internal callable's plain result contract for continuation and
+    # binary egress callers. HTTP alone needs fully rendered response bytes;
+    # returning those bytes avoids FastAPI's recursive owner-loop encoder.
+    result = await call_tool(body, request, response, ctx)
+    if isinstance(result, Response):
+        return result
+    return await materialize_json_response(
+        result, status_code=response.status_code or 200, raw_headers=list(response.raw_headers),
+    )
 
 
 def _tool_attachment_result(value: Any) -> dict[str, Any]:
@@ -3802,6 +3829,7 @@ async def _call_tool_from_launch(
 
 
 async def _call_tool_with_identity(body: ToolCall, request: Request, response: Response, ctx: AgentContext):
+    from adaos.apps.api.response_work import run_response_work
     try:
         ref = _requested_invocation_context_ref(body, request)
         if ref is not None:
@@ -3954,9 +3982,10 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
     # A Core-owned continuation reconciles one existing operation. Returning
     # its initial transport receipt forever would prevent observing remote
     # completion. This switch cannot be supplied in application arguments.
-    mode, key, entry = ("continuation", "", None) if is_replay() else _tool_call_idempotency_begin(body, request)
+    mode, key, entry = (("continuation", "", None) if is_replay() else
+                        await run_response_work(_tool_call_idempotency_begin, body, request))
     if mode == "cached" and entry is not None:
-        return _tool_call_idempotency_replay(entry, response)
+        return await run_response_work(_tool_call_idempotency_replay, entry, response)
     if mode == "wait" and entry is not None:
         return await _tool_call_idempotency_wait(entry, response)
     if mode != "owner" or entry is None:
@@ -3997,7 +4026,8 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
     except Exception as exc:
         _tool_call_idempotency_store_runtime_error(entry, exc)
         raise
-    _tool_call_idempotency_store_result(entry, result)
+    with anyio.CancelScope(shield=True):
+        await run_response_work(_tool_call_idempotency_store_result, entry, result)
     return result
 
 
@@ -4186,6 +4216,7 @@ def _remember_exact_execution(request: Request, response: Response, envelope: In
 async def _durable_invocation_replay(journal, observation, response: Response, *, deadline: float | None):
     """Resume delivery/status, never execute an accepted business mutation."""
     from adaos.services.invocation_journal import invocation_responses
+    from adaos.apps.api.response_work import run_response_work
 
     invocation_id = observation.attempt.invocation_id
     # Same-process callers can wait for the original response. Across a
@@ -4194,7 +4225,7 @@ async def _durable_invocation_replay(journal, observation, response: Response, *
     while invocation_responses.active(journal, invocation_id):
         if observation.attempt.outcome not in {"started", "accepted", "completed"}:
             break
-        if observation.attempt.outcome == "completed" and invocation_responses.get(journal, invocation_id) is not None:
+        if observation.attempt.outcome == "completed" and invocation_responses.retains(journal, invocation_id):
             break
         if deadline is not None and time.time() >= deadline:
             break
@@ -4202,7 +4233,8 @@ async def _durable_invocation_replay(journal, observation, response: Response, *
         observation = await anyio.to_thread.run_sync(journal.current, invocation_id) or observation
     observation = await anyio.to_thread.run_sync(journal.current, invocation_id) or observation
     attempt = observation.attempt
-    result = invocation_responses.get(journal, invocation_id) if attempt.outcome == "completed" else None
+    result = (await run_response_work(invocation_responses.get, journal, invocation_id)
+              if attempt.outcome == "completed" else None)
     response.headers["X-AdaOS-Idempotency-Replay"] = "1"
     if result is not None:
         return result
@@ -4234,6 +4266,7 @@ async def _execute_exact_local_invocation(
     from adaos.services.applications.invocation_execution import verify_current_invocation_access
     from adaos.services.applications.runtime_selection import application_execution
     from adaos.services.invocation_journal import InvocationJournal, invocation_responses
+    from adaos.apps.api.response_work import run_response_work
     from adaos.services.policy.invocation import admitted_invocation
     from adaos.services.tool_continuations import admitted_tool
     from adaos.sdk.data.preview_binding import _bind_preview_data_binding
@@ -4261,6 +4294,13 @@ async def _execute_exact_local_invocation(
     now = time.time()
     if prepared.deadline_at is not None and now >= prepared.deadline_at:
         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_admission")
+    decision_digest, input_digest = await run_response_work(lambda: (
+        canonical_payload_digest({
+            "decision": decision, "grant_revision": verified["grant_revision"],
+            "grant_set_digest": verified["grant_set_digest"], "approval_ref": approval_ref,
+        }),
+        canonical_payload_digest(payload),
+    ))
     invocation_id = "inv:" + uuid4().hex
     envelope = InvocationEnvelope(
         invocation_id=invocation_id, root_invocation_id=invocation_id, parent_invocation_id=None,
@@ -4268,12 +4308,9 @@ async def _execute_exact_local_invocation(
         origin=prepared.launch.origin, effective_scope=ScopeRef("webspace", prepared.launch.origin.webspace_id),
         permission_id=str(decision["permission_id"]),
         app_capability=str(decision["app_capability"]),
-        decision_digest=canonical_payload_digest({
-            "decision": decision, "grant_revision": verified["grant_revision"],
-            "grant_set_digest": verified["grant_set_digest"], "approval_ref": approval_ref,
-        }),
+        decision_digest=decision_digest,
         grant_ref=str(decision["grant_id"]), approval_ref=approval_ref, binding=prepared.binding,
-        input_digest=canonical_payload_digest(payload), effect=effect,
+        input_digest=input_digest, effect=effect,
         control=InvocationControl(
             prepared.request.request_id or "req:" + uuid4().hex, key, prepared.deadline_at,
         ),
@@ -4281,7 +4318,7 @@ async def _execute_exact_local_invocation(
         grant_revision=int(verified["grant_revision"]), grant_set_digest=str(verified["grant_set_digest"]),
     )
     skill, _, public_tool = body.tool.partition(":")
-    fingerprint = _exact_idempotency_fingerprint(envelope, payload)
+    fingerprint = await run_response_work(_exact_idempotency_fingerprint, envelope, payload)
     journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
     durable = journal if mutating else None
     attempt = LocalInvocationAttempt(envelope, journal=durable)
@@ -4322,15 +4359,15 @@ async def _execute_exact_local_invocation(
     else:
         if key and await anyio.to_thread.run_sync(journal.has_intent, principal, envelope.effective_scope, key):
             raise InvocationAdmissionError("idempotency_conflict", "durable_intent_already_exists")
-        mode, idempotency_key, entry = _tool_call_idempotency_begin(
-            body, request, admitted_fingerprint=fingerprint,
+        mode, idempotency_key, entry = await run_response_work(
+            _tool_call_idempotency_begin, body, request, admitted_fingerprint=fingerprint,
         )
     if idempotency_key:
         response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
 
     if mode in {"cached", "wait"} and entry is not None:
         result = (
-            _tool_call_idempotency_replay(entry, response)
+            await run_response_work(_tool_call_idempotency_replay, entry, response)
             if mode == "cached" else await _tool_call_idempotency_wait(entry, response, timeout_s=remaining())
         )
         # A waiting result is not a grant. Revocation or cutover while the
@@ -4365,9 +4402,12 @@ async def _execute_exact_local_invocation(
         if not attempt.accepted():
             raise InvocationAdmissionError("authority_invalid", "attempt_acceptance_missing")
         _reject_obsolete_projection_read(body, mutating=mutating)
-        from fastapi.encoders import jsonable_encoder
-        result_value = jsonable_encoder(result_value)
-        result_digest = canonical_payload_digest({"result": result_value})
+        def normalize_result(value):
+            from fastapi.encoders import jsonable_encoder
+            plain = jsonable_encoder(value)
+            return plain, canonical_payload_digest({"result": plain})
+
+        result_value, result_digest = await run_response_work(normalize_result, result_value)
         observed = (await anyio.to_thread.run_sync(
             lambda: attempt.finish("completed", result_digest=result_digest),
         ) if durable is not None else attempt.finish("completed", result_digest=result_digest))
@@ -4376,7 +4416,8 @@ async def _execute_exact_local_invocation(
             "invocation": envelope.projection(), "attempt": observed.projection(),
         }
         if durable is not None:
-            invocation_responses.put(durable, envelope.invocation_id, result)
+            with anyio.CancelScope(shield=True):
+                await run_response_work(invocation_responses.put, durable, envelope.invocation_id, result)
     except BaseException as exc:
         accepted = attempt.cancel()
         if accepted and mutating:
@@ -4452,7 +4493,8 @@ async def _execute_exact_local_invocation(
         if durable is not None:
             invocation_responses.active(durable, envelope.invocation_id, False)
     if mode == "owner" and entry is not None:
-        _tool_call_idempotency_store_result(entry, result)
+        with anyio.CancelScope(shield=True):
+            await run_response_work(_tool_call_idempotency_store_result, entry, result)
     _remember_exact_execution(request, response, envelope, manager, result)
     response.headers["Server-Timing"] = ", ".join([
         f"runtime-selection;dur={float(phase_timings.get('runtime_selection_ms') or 0):.1f}",

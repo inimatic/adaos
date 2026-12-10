@@ -425,7 +425,10 @@ class InvocationResponseBuffer:
                 self._entries.pop(key, None)
                 self._size -= len(entry[1])
                 return None
-            return json.loads(entry[1])
+            raw = entry[1]
+        # The cached body is immutable; never hold the cross-request lock
+        # while decoding a potentially large result.
+        return json.loads(raw)
 
     def retains(self, journal: InvocationJournal, invocation_id: str) -> bool:
         key = self._key(journal, invocation_id)

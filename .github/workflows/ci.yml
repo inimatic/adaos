@@ -313,7 +313,12 @@ jobs:
       run: >-
         uv run python -m pytest -q
         tests/test_operation_registry.py
+        tests/test_api_response_work.py
+        tests/test_invocation_journal.py
+        tests/test_exact_invocation_ingress.py
         tests/test_tool_continuations.py
+        tests/test_tool_continuation_readmission.py
+        tests/test_tool_bridge.py
         tests/test_application_auto_update.py
         tests/test_application_auto_update_runtime.py
         --basetemp=.tmp/ci-durable-operations

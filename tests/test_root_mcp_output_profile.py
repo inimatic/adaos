@@ -6,6 +6,7 @@ from adaos.services.root_mcp.model import RootMcpSurface, RootMcpToolContract
 from adaos.services.root_mcp import descriptor_search
 from adaos.services.root_mcp import service as root_mcp_service
 from adaos.services.root_mcp.output_profile import (
+    DEFAULT_REVIEW_CHARS,
     audit_search_contracts,
     context_curator_decision,
     context_pressure_stage,
@@ -189,6 +190,29 @@ def test_large_root_catalog_lists_are_bounded_and_continuable() -> None:
     assert descriptors["total_count"] > 1
     assert descriptors["has_more"] is True
     assert descriptors["next_offset"] == 1
+
+
+def test_root_contract_page_budget_tracks_schema_size_and_preserves_all_entries(monkeypatch) -> None:
+    contracts = [
+        _contract(f"development.list_fixture_{index}", {
+            "filter": {"type": "string", "description": "x" * 6000},
+        })
+        for index in range(7)
+    ]
+    monkeypatch.setattr(root_mcp_service, "_visible_contracts_for_discovery", lambda *args, **kwargs: contracts)
+    seen = []
+    offset = 0
+    while True:
+        page = root_mcp_service._handle_list_contracts({"offset": offset, "limit": 8}, dry_run=True)
+        assert 0 < page["count"] < 8
+        assert measure_output(page)["serialized_chars"] <= DEFAULT_REVIEW_CHARS
+        seen.extend(item["id"] for item in page["contracts"])
+        if not page["has_more"]:
+            assert page["next_offset"] is None
+            break
+        assert page["next_offset"] > offset
+        offset = page["next_offset"]
+    assert seen == [item.id for item in contracts]
 
 
 def test_public_registry_is_a_compact_cursor_index_with_separate_detail(monkeypatch) -> None:

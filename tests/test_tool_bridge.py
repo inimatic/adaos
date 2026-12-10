@@ -22,6 +22,20 @@ if "ypy_websocket" not in sys.modules:
     sys.modules["ypy_websocket.ystore"] = ystore_mod
 
 from adaos.apps.api import tool_bridge as tool_bridge_module
+from adaos.apps.api import response_work
+
+
+def _patch_tool_execution_worker(monkeypatch, fake) -> None:
+    # These fixtures describe the tool execution lane, not response encoding.
+    # Preserve the independent, bounded response worker (including its limiter).
+    real = tool_bridge_module.anyio.to_thread.run_sync
+
+    async def run_sync(function, *args, **kwargs):
+        if kwargs.get("limiter") is response_work._RESPONSE_WORK:
+            return await real(function, *args, **kwargs)
+        return await fake(function, *args, **kwargs)
+
+    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", run_sync)
 
 
 class _BinaryRequest:
@@ -732,7 +746,7 @@ def test_call_tool_offloads_local_execution_to_worker(monkeypatch) -> None:
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -1059,7 +1073,7 @@ def test_call_tool_allows_trusted_reads_but_rejects_mutations_while_draining(mon
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-read")
     monkeypatch.setattr(tool_bridge_module, "_enforce_runtime_action_gate", _safe_action)
     monkeypatch.setattr(tool_bridge_module, "_should_autosync_workspace_runtime", lambda **_kwargs: False)
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(
         tool_bridge_module,
         "_declared_tool_contract",
@@ -1116,7 +1130,7 @@ def test_call_tool_replays_idempotent_result_without_reexecuting(monkeypatch) ->
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
     monkeypatch.setattr(tool_bridge_module, "_enforce_runtime_action_gate", _allow_action)
     monkeypatch.setattr(tool_bridge_module, "_should_autosync_workspace_runtime", lambda **_kwargs: False)
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     body = tool_bridge_module.ToolCall(
         tool="notebook_skill:save_note",
@@ -1167,7 +1181,7 @@ def test_call_tool_rejects_reused_idempotency_key_with_different_payload(monkeyp
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
     monkeypatch.setattr(tool_bridge_module, "_enforce_runtime_action_gate", _allow_action)
     monkeypatch.setattr(tool_bridge_module, "_should_autosync_workspace_runtime", lambda **_kwargs: False)
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     asyncio.run(
         tool_bridge_module.call_tool(
@@ -1636,7 +1650,7 @@ def test_call_tool_infers_dev_runtime_from_registered_webspace(monkeypatch) -> N
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
     monkeypatch.setattr(tool_bridge_module, "_webspace_uses_dev_runtime", _webspace_uses_dev_runtime)
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -1696,7 +1710,7 @@ def test_call_tool_infers_dev_runtime_from_http_context(monkeypatch) -> None:
         lambda _ctx, webspace_id, *_args: trial_selections.append(webspace_id),
     )
     monkeypatch.setattr(tool_bridge_module, "_maybe_sync_dev_runtime", lambda *_args: None)
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -2803,7 +2817,7 @@ def test_call_tool_uses_installed_runtime_for_dev_webspace_without_dev_skill(mon
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
     monkeypatch.setattr(tool_bridge_module, "_webspace_uses_dev_runtime", lambda payload: True)
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -2855,7 +2869,7 @@ def test_call_tool_allows_operator_ui_device_control_without_pending_action(
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "publish_pending_action_async", _publish_pending_action)
 
     result = asyncio.run(
@@ -3018,7 +3032,7 @@ def test_call_tool_allows_notebook_upload_attachment_without_approval(monkeypatc
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "publish_pending_action_async", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("notebook uploads must not require approval")))
 
     result = asyncio.run(
@@ -3196,7 +3210,7 @@ def test_call_tool_allows_high_risk_runtime_action_with_approval(monkeypatch) ->
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -3259,7 +3273,7 @@ def test_call_tool_allows_approved_runtime_pending_action_retry(monkeypatch) -> 
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "list_pending_actions_async", _list_pending_actions)
     monkeypatch.setattr(tool_bridge_module, "publish_pending_action_async", _publish_pending_action)
 
@@ -3800,7 +3814,7 @@ def test_call_tool_keeps_prompt_project_selection_local_and_approval_free(monkey
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "publish_pending_action_async", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("selection must not require approval")))
 
     result = asyncio.run(
@@ -3851,7 +3865,7 @@ def test_call_tool_projects_bounded_conversation_context_into_meta(monkeypatch) 
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-context")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -3916,7 +3930,7 @@ def test_call_tool_uses_timeout_header_for_local_runtime(monkeypatch) -> None:
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-timeout")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(
         tool_bridge_module,
         "_declared_tool_contract",
@@ -3960,7 +3974,7 @@ def test_call_tool_allows_prompt_project_file_save_without_approval(monkeypatch)
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "publish_pending_action_async", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("file save must not require approval")))
 
     result = asyncio.run(
@@ -4121,7 +4135,7 @@ def test_call_tool_skips_workspace_autosync_for_readonly_snapshots(monkeypatch, 
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -4190,7 +4204,7 @@ def test_call_tool_skips_workspace_autosync_for_readonly_tools(monkeypatch, tmp_
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     result = asyncio.run(
         tool_bridge_module.call_tool(
@@ -4259,7 +4273,7 @@ def test_call_tool_keeps_repeated_readonly_calls_outside_workspace_autosync(monk
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     body = tool_bridge_module.ToolCall(tool="prompt_engineer_skill:prompt_list_project_files", arguments={})
     first = asyncio.run(tool_bridge_module.call_tool(body, SimpleNamespace(headers={}), Response(), ctx=ctx))
@@ -4335,7 +4349,7 @@ def test_call_tool_prepares_missing_workspace_runtime_before_single_mutation(mon
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "default_webspace_id", lambda: "default")
     monkeypatch.setattr(tool_bridge_module, "_enforce_runtime_action_gate", _mutating_action_gate)
 
@@ -4435,7 +4449,7 @@ def test_call_tool_prepares_broken_workspace_runtime_before_single_mutation(monk
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "default_webspace_id", lambda: "default")
     monkeypatch.setattr(tool_bridge_module, "_enforce_runtime_action_gate", _mutating_action_gate)
 
@@ -4471,7 +4485,7 @@ def test_call_tool_returns_gateway_timeout_when_worker_times_out(monkeypatch) ->
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
 
     with pytest.raises(HTTPException) as excinfo:
         asyncio.run(
@@ -4643,7 +4657,7 @@ def test_call_tool_keeps_hub_owned_tools_local_on_hub(monkeypatch, tool_name: st
     monkeypatch.setattr(tool_bridge_module, "SkillManager", _FakeSkillManager)
     monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tool_bridge_module, "attach_http_trace_headers", lambda _req, _resp: "trace-123")
-    monkeypatch.setattr(tool_bridge_module.anyio.to_thread, "run_sync", _fake_run_sync)
+    _patch_tool_execution_worker(monkeypatch, _fake_run_sync)
     monkeypatch.setattr(tool_bridge_module, "get_directory", lambda: _FakeDirectory())
     monkeypatch.setattr(tool_bridge_module, "get_hub_link_manager", lambda: _FakeLinkManager())
     monkeypatch.setattr(tool_bridge_module, "_enforce_runtime_action_gate", admitted_action)
