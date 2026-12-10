@@ -5072,7 +5072,8 @@ def test_process_events_command_traces_scenario_source_and_forwards_navigation_i
     gateway_module._COMMAND_TRACE_HISTORY.clear()
     gateway_module._COMMAND_TRACE_SEQ = 0
     monkeypatch.setattr(webspace_runtime_module, "switch_webspace_scenario", _fake_switch)
-    release_fields = {"expected_application_id": "site_studio", "expected_release_digest": "sha256:" + "a" * 64} if bound else {}
+    release_fields = {"expected_application_id": "site_studio", "expected_release_digest": "sha256:" + "a" * 64,
+                      "expected_runtime_authority_digest": "sha256:" + "b" * 64} if bound else {}
 
     asyncio.run(
         gateway_module.process_events_command(

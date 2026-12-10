@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping, TYPE_CHECKING
 
 from adaos.domain.application import ApplicationContractError, ApplicationReleaseChanged, ApplicationReleaseExpectation
@@ -83,6 +83,7 @@ class WebspaceScenarioSwitchingService:
         request_client: str | None,
         expected_application_id: str | None = None,
         expected_release_digest: str | None = None,
+        expected_runtime_authority_digest: str | None = None,
     ) -> ScenarioSwitchRequest:
         normalized_webspace_id = str(webspace_id or "").strip()
         normalized_scenario_id = str(scenario_id or "").strip()
@@ -98,7 +99,8 @@ class WebspaceScenarioSwitchingService:
             request_id=str(request_id or "").strip() or None,
             request_source=str(request_source or "").strip() or None,
             request_client=str(request_client or "").strip() or None,
-            release_expectation=ApplicationReleaseExpectation.optional(expected_application_id, expected_release_digest),
+            release_expectation=ApplicationReleaseExpectation.optional(expected_application_id, expected_release_digest,
+                                                                       expected_runtime_authority_digest),
         )
 
     @staticmethod
@@ -246,6 +248,7 @@ class WebspaceScenarioSwitchingService:
         request_client: str | None = None,
         expected_application_id: str | None = None,
         expected_release_digest: str | None = None,
+        expected_runtime_authority_digest: str | None = None,
     ) -> dict[str, Any]:
         if not request_id:
             from uuid import uuid4
@@ -254,13 +257,15 @@ class WebspaceScenarioSwitchingService:
             request = self.normalize_request(webspace_id, scenario_id, set_home=set_home,
                 wait_for_rebuild=wait_for_rebuild, request_id=request_id,
                 request_source=request_source, request_client=request_client,
-                expected_application_id=expected_application_id, expected_release_digest=expected_release_digest)
+                expected_application_id=expected_application_id, expected_release_digest=expected_release_digest,
+                expected_runtime_authority_digest=expected_runtime_authority_digest)
         except ApplicationContractError as exc:
             return {"ok": False, "accepted": False, "error": str(exc), "request_id": request_id,
                     "webspace_id": webspace_id, "scenario_id": scenario_id}
         options = dict(set_home=set_home, wait_for_rebuild=wait_for_rebuild,
             request_id=request_id, request_source=request_source, request_client=request_client,
-            expected_application_id=expected_application_id, expected_release_digest=expected_release_digest)
+            expected_application_id=expected_application_id, expected_release_digest=expected_release_digest,
+            expected_runtime_authority_digest=expected_runtime_authority_digest)
 
         async def admitted() -> dict[str, Any]:
             from adaos.services.yjs.projection_convergence import (
@@ -314,6 +319,7 @@ class WebspaceScenarioSwitchingService:
         request_client: str | None = None,
         expected_application_id: str | None = None,
         expected_release_digest: str | None = None,
+        expected_runtime_authority_digest: str | None = None,
     ) -> dict[str, Any]:
         request = self.normalize_request(
             webspace_id,
@@ -325,6 +331,7 @@ class WebspaceScenarioSwitchingService:
             request_client=request_client,
             expected_application_id=expected_application_id,
             expected_release_digest=expected_release_digest,
+            expected_runtime_authority_digest=expected_runtime_authority_digest,
         )
         webspace_id = request.webspace_id
         scenario_id = request.scenario_id
@@ -334,6 +341,7 @@ class WebspaceScenarioSwitchingService:
         request_client = request.request_client
         from adaos.services.yjs.projection_convergence import (
             NavigationSuperseded, NavigationTarget, claim_navigation, complete_retained_navigation,
+            bind_navigation_runtime_authority, navigation_runtime_authority_digest,
             confirm_navigation_selection, mark_navigation_selector_persistence,
             navigation_can_commit, navigation_commit, navigation_selector_persistence,
             reject_navigation_before_materialization,
@@ -417,6 +425,8 @@ class WebspaceScenarioSwitchingService:
 
         expectation = request.release_expectation
         open_observation: RuntimeAuthorityObservation | None = None
+        bound_runtime_authority = navigation_runtime_authority_digest(webspace_id, request_id)
+        open_digest = None
         if expectation is not None:
             stage_started = time.perf_counter()
             verify = operations.verify_scenario_release
@@ -424,6 +434,12 @@ class WebspaceScenarioSwitchingService:
             matches = bool(verified)
             if isinstance(verified, RuntimeAuthorityObservation):
                 open_observation = verified
+                open_digest = verified.digest
+                requested_runtime_authority = bound_runtime_authority or expectation.runtime_authority_digest
+                if requested_runtime_authority is not None and open_digest != requested_runtime_authority:
+                    matches = False
+            elif expectation.runtime_authority_digest is not None or bound_runtime_authority is not None:
+                matches = False  # no typed owner observation can certify this precondition
             assert_current_navigation()
             operations.record_timing(timings_ms, "verify_application_release", stage_started)
             if not matches:
@@ -433,9 +449,11 @@ class WebspaceScenarioSwitchingService:
         if prepare_runtime is not None and self.loader_space(row) != "dev":
             stage_started = time.perf_counter()
             try:
+                effect_expectation = (replace(expectation, runtime_authority_digest=open_digest)
+                                      if open_observation is not None else expectation)
                 placement_changed = await run_runtime_interactive(
                     prepare_runtime, webspace_id, scenario_id, workspace=row,
-                    **({"release_expectation": expectation} if expectation is not None else {}),
+                    **({"release_expectation": effect_expectation} if effect_expectation is not None else {}),
                     **({"open_observation": open_observation} if open_observation is not None else {}),
                 )
             except ApplicationReleaseChanged:
@@ -446,6 +464,30 @@ class WebspaceScenarioSwitchingService:
                 placement_error = exc
             assert_current_navigation()
             operations.record_timing(timings_ms, "prepare_scenario_runtime", stage_started)
+        if open_observation is not None and placement_error is None:
+            admitted = open_observation
+            admitted_digest = open_digest
+            if placement_changed:
+                stage_started = time.perf_counter()
+                post = await run_runtime_interactive(operations.verify_scenario_release,
+                                                     webspace_id, scenario_id, expectation)
+                assert_current_navigation()
+                operations.record_timing(timings_ms, "verify_attached_runtime_authority", stage_started)
+                if not isinstance(post, RuntimeAuthorityObservation) or not open_observation.matches_attachment(post):
+                    return reject_preflight(ApplicationReleaseChanged.code)
+                admitted = post
+                admitted_digest = post.digest
+            from adaos.domain.application import SelectedRuntimeEdition
+            if isinstance(admitted.authority, SelectedRuntimeEdition):
+                # A logical edition is not the actual materialized placement.
+                return reject_preflight(ApplicationReleaseChanged.code)
+            if request_id:
+                try:
+                    bound_runtime_authority = bind_navigation_runtime_authority(
+                        webspace_id, request_id, scenario_id, admitted_digest,
+                    )
+                except ApplicationReleaseChanged:
+                    return reject_preflight(ApplicationReleaseChanged.code)
         stage_started = time.perf_counter()
         rebuild_state_before = operations.describe_rebuild_state(webspace_id)
         operations.record_timing(timings_ms, "describe_rebuild_before", stage_started)
@@ -499,6 +541,7 @@ class WebspaceScenarioSwitchingService:
                 "request_id": request_id,
                 "request_source": request_source,
                 "request_client": request_client,
+                **({"runtime_authority_digest": bound_runtime_authority} if bound_runtime_authority else {}),
                 "kind": row.effective_kind,
                 "source_mode": row.effective_source_mode,
                 "current_scenario_before": state_before.current_scenario,
@@ -694,6 +737,7 @@ class WebspaceScenarioSwitchingService:
                 "request_id": str(request_id or "").strip() or str(current_status.get("request_id") or "").strip() or None,
                 "request_source": str(request_source or "").strip() or None,
                 "request_client": str(request_client or "").strip() or None,
+                **({"runtime_authority_digest": bound_runtime_authority} if bound_runtime_authority else {}),
                 "kind": row.effective_kind,
                 "source_mode": row.effective_source_mode,
                 "current_scenario_before": state_before.current_scenario,
@@ -758,6 +802,7 @@ class WebspaceScenarioSwitchingService:
             "request_id": request_id,
             "request_source": request_source,
             "request_client": request_client,
+            **({"runtime_authority_digest": bound_runtime_authority} if bound_runtime_authority else {}),
             "kind": row.effective_kind,
             "source_mode": row.effective_source_mode,
             "current_scenario_before": state_before.current_scenario,

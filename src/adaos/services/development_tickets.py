@@ -19,7 +19,7 @@ from adaos.domain.development_escalations import (
     CORE_IMPACT_CLASSES,
     normalize_development_escalations,
 )
-from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_json_file_identity, atomic_write_json, mutation_lock, read_atomic_json
 from adaos.services.builder.repair import BuilderRepairService
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_authority_state_dir
@@ -126,7 +126,7 @@ RECEIVER_COMPATIBILITY_REASONS = {
     "stream_receiver_not_declared",
 }
 _LOCK = threading.RLock()
-_STATE_READ_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_STATE_READ_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
 _log = logging.getLogger("adaos.development_tickets")
 
 
@@ -8085,6 +8085,11 @@ class DevelopmentTicketService:
         ticket = self._read_snapshot()["tickets"].get(_text(ticket_id))
         return _normalized_ticket(ticket) if ticket else None
 
+    def get_ticket_revision(self, ticket_id: str) -> int | None:
+        """Read the native version fence without hydrating a second ticket detail."""
+        ticket = self._read_snapshot()["tickets"].get(_text(ticket_id))
+        return ticket["revision"] if isinstance(ticket, Mapping) else None
+
     def list_tickets(
         self,
         *,
@@ -10748,16 +10753,22 @@ class DevelopmentTicketService:
         continue to use ``_read`` so a caller can never modify the shared cache.
         """
 
-        if not self.state_path.is_file():
-            return {"schema": STATE_SCHEMA, "signals": {}, "tickets": {}, "command_receipts": {}}
-        cache_key = str(self.state_path.resolve())
-        stat = self.state_path.stat()
-        fingerprint = (int(stat.st_mtime_ns), int(stat.st_size))
-        with _LOCK:
-            cached = _STATE_READ_CACHE.get(cache_key)
-            if cached is not None and cached[0] == fingerprint:
-                return cached[1]
-        value = json.loads(self.state_path.read_text(encoding="utf-8"))
+        path = self.state_path
+        cache_key = str(path.resolve())
+        for _ in range(2):
+            try:
+                fingerprint = atomic_json_file_identity(path)
+            except FileNotFoundError:
+                return {"schema": STATE_SCHEMA, "signals": {}, "tickets": {}, "command_receipts": {}}
+            with _LOCK:
+                cached = _STATE_READ_CACHE.get(cache_key)
+                if cached is not None and cached[0] == fingerprint:
+                    return cached[1]
+            value = read_atomic_json(path)
+            if atomic_json_file_identity(path) == fingerprint:
+                break
+        else:
+            raise ValueError("development ticket state changed during observation")
         if not isinstance(value, Mapping):
             raise ValueError("development ticket state is corrupt")
         signals = value.get("signals")

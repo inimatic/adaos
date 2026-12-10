@@ -172,27 +172,36 @@ class ApplicationReleaseChanged(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class ApplicationReleaseExpectation:
-    """An exact release precondition, not a selection or access grant."""
+    """Exact release and optional observed runtime precondition, not a grant."""
 
     application_id: str
     release_digest: str
+    runtime_authority_digest: str | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.application_id, str) or not _ID_RE.fullmatch(self.application_id)
-                or not isinstance(self.release_digest, str) or not _DIGEST_RE.fullmatch(self.release_digest)):
+                or not isinstance(self.release_digest, str) or not _DIGEST_RE.fullmatch(self.release_digest)
+                or (self.runtime_authority_digest is not None and (
+                    not isinstance(self.runtime_authority_digest, str)
+                    or not _DIGEST_RE.fullmatch(self.runtime_authority_digest)))):
             raise ApplicationContractError("invalid_application_release_expectation")
 
     @classmethod
-    def optional(cls, application_id: Any, release_digest: Any) -> ApplicationReleaseExpectation | None:
-        if application_id is None and release_digest is None:
+    def optional(cls, application_id: Any, release_digest: Any,
+                 runtime_authority_digest: Any = None) -> ApplicationReleaseExpectation | None:
+        if application_id is None and release_digest is None and runtime_authority_digest is None:
             return None
-        return cls(application_id, release_digest)
+        return cls(application_id, release_digest, runtime_authority_digest)
 
     def matches(self, application_id: Any, release_digest: Any) -> bool:
         return self.application_id == application_id and self.release_digest == release_digest
 
     def require(self, application_id: Any, release_digest: Any) -> None:
         if not self.matches(application_id, release_digest):
+            raise ApplicationReleaseChanged()
+
+    def require_runtime_authority(self, digest: Any) -> None:
+        if self.runtime_authority_digest is not None and self.runtime_authority_digest != digest:
             raise ApplicationReleaseChanged()
 
 

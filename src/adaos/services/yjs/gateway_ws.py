@@ -12409,6 +12409,8 @@ async def _process_events_command_impl(
                     **({"expected_application_id": payload.get("expected_application_id"),
                         "expected_release_digest": payload.get("expected_release_digest")}
                        if "expected_application_id" in payload or "expected_release_digest" in payload else {}),
+                    **({"expected_runtime_authority_digest": payload.get("expected_runtime_authority_digest")}
+                       if "expected_runtime_authority_digest" in payload else {}),
                 )
                 accepted = bool(result.get("accepted", result.get("ok", True)))
                 _ylog.info(

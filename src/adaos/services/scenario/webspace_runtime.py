@@ -5753,8 +5753,11 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
 
     error_detail = str(current.get("error_detail") or "").strip()
     overlay_persistence = None
+    bound_runtime_authority = None
     if current.get("action") == "scenario_switch_rebuild" and current.get("request_id"):
-        from adaos.services.yjs.projection_convergence import navigation_selector_persistence
+        from adaos.services.yjs.projection_convergence import navigation_selector_persistence, navigation_runtime_authority_digest
+
+        bound_runtime_authority = navigation_runtime_authority_digest(target, str(current["request_id"]))
 
         overlay_persistence = navigation_selector_persistence(target, str(current["request_id"])) or {
             "request_id": str(current["request_id"]),
@@ -5769,6 +5772,7 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
         "background": bool(current.get("background")),
         "action": str(current.get("action") or "") or None,
         "request_id": str(current.get("request_id") or "") or None,
+        **({"runtime_authority_digest": bound_runtime_authority} if bound_runtime_authority else {}),
         "request_source": str(current.get("request_source") or "") or None,
         "request_client": str(current.get("request_client") or "") or None,
         "source_of_truth": str(current.get("source_of_truth") or "") or None,
@@ -9811,6 +9815,7 @@ async def switch_webspace_scenario(
     home_navigation: bool = False,
     expected_application_id: str | None = None,
     expected_release_digest: str | None = None,
+    expected_runtime_authority_digest: str | None = None,
 ) -> dict[str, Any]:
     return await _RUNTIME.scenario_switching.switch(
         _scenario_switch_operations(webspace_id, home_navigation=home_navigation),
@@ -9823,6 +9828,7 @@ async def switch_webspace_scenario(
         request_client=request_client,
         expected_application_id=expected_application_id,
         expected_release_digest=expected_release_digest,
+        expected_runtime_authority_digest=expected_runtime_authority_digest,
     )
 
 

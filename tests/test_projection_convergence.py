@@ -134,6 +134,38 @@ def test_release_bound_navigation_cannot_change_release_or_publish_wrong_target(
     assert convergence.snapshot("desk")["identity"]["application_release_digest"] == second.release_digest
 
 
+def test_navigation_runtime_witness_binds_post_effect_without_changing_request_identity():
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+
+    release = "sha256:" + "a"*64
+    logical = "sha256:" + "b"*64
+    placed = "sha256:" + "c"*64
+    expectation = ApplicationReleaseExpectation("applications", release, logical)
+    target = convergence.NavigationTarget("applications", release_expectation=expectation)
+    assert convergence.claim_navigation("desk", "nav:exact", target=target)
+    def identity(digest):
+        return {"schema": "adaos.materialization.identity.v1", "webspace_id": "desk",
+                "scenario_id": "applications", "application_id": "applications",
+                "application_release_digest": release, "runtime_authority_digest": digest}
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.require_navigation_release_identity("desk", "nav:exact", "applications", identity(logical))
+    assert convergence.bind_navigation_runtime_authority("desk", "nav:exact", "applications", placed) == placed
+    assert convergence.navigation_target("desk", "nav:exact") == target
+    assert convergence.claim_navigation("desk", "nav:exact", target=target)
+    assert convergence.navigation_runtime_authority_digest("desk", "nav:exact") == placed
+    convergence.require_navigation_release_identity("desk", "nav:exact", "applications", identity(placed))
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.require_navigation_release_identity("desk", "nav:exact", "applications", identity(logical))
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.bind_navigation_runtime_authority("desk", "nav:exact", "applications", logical)
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:exact", target=convergence.NavigationTarget("applications",
+            release_expectation=ApplicationReleaseExpectation("applications", release, placed)))
+    assert convergence.claim_navigation("desk", "nav:new", target=convergence.NavigationTarget("other"))
+    with pytest.raises(convergence.NavigationSuperseded):
+        convergence.bind_navigation_runtime_authority("desk", "nav:exact", "applications", placed)
+
+
 @pytest.mark.parametrize("application_id,release", [
     (None, "sha256:" + "a" * 64), ("app", None), ("", "sha256:" + "a" * 64),
     ("app", "sha256:invalid"), ("APP", "sha256:" + "a" * 64), ([], "sha256:" + "a" * 64),

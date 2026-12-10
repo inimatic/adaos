@@ -4032,6 +4032,7 @@ class WebspaceYjsActionRequest(BaseModel):
     scenario_id: str | None = None
     expected_application_id: str | None = Field(default=None, max_length=128)
     expected_release_digest: str | None = Field(default=None, max_length=71)
+    expected_runtime_authority_digest: str | None = Field(default=None, max_length=71)
     scenario_ref: dict[str, Any] | None = None
     home_scenario_ref: dict[str, Any] | None = None
     set_home: bool | None = None
@@ -7933,6 +7934,8 @@ async def node_yjs_switch_scenario(
             **({"expected_application_id": payload.expected_application_id,
                 "expected_release_digest": payload.expected_release_digest}
                if payload.expected_application_id is not None or payload.expected_release_digest is not None else {}),
+            **({"expected_runtime_authority_digest": payload.expected_runtime_authority_digest}
+               if payload.expected_runtime_authority_digest is not None else {}),
         )
     except NavigationSuperseded as exc:
         _log.info(

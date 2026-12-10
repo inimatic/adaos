@@ -95,6 +95,17 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def atomic_json_file_identity(path: Path) -> tuple[int, int, int, int, int]:
+    """Observe a local atomic owner commit, including a same-size/time replacement.
+
+    This identifies the actual file instance, not a domain revision, access
+    grant or proof of the contents of an externally modified file.
+    """
+    stat = path.stat()
+    return (int(stat.st_dev), int(stat.st_ino), int(stat.st_mtime_ns),
+            int(stat.st_ctime_ns), int(stat.st_size))
+
+
 def read_atomic_json(path: Path, *, attempts: int = 8) -> Any:
     """Read a replaced document, retrying only transient Windows sharing failures.
 
@@ -131,6 +142,7 @@ __all__ = [
     "MutationLockTimeout",
     "atomic_write_bytes",
     "atomic_write_json",
+    "atomic_json_file_identity",
     "mutation_lock",
     "replace_with_retry",
     "read_atomic_json",

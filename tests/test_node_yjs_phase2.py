@@ -480,15 +480,18 @@ def test_node_yjs_switch_scenario_endpoint_forwards_exact_release_precondition(m
     monkeypatch.setattr(node_api_module, "switch_webspace_scenario", switch)
     monkeypatch.setattr(node_api_module, "_publish_yjs_control_event", lambda **_: None)
     release = "sha256:" + "a" * 64
+    runtime_authority = "sha256:" + "b" * 64
     result = asyncio.run(node_api_module.node_yjs_switch_scenario(
         "phase2-node", node_api_module.WebspaceYjsActionRequest(scenario_id="editor",
-            expected_application_id="actual_app", expected_release_digest=release, navigation_id="nav:bound"),
+            expected_application_id="actual_app", expected_release_digest=release,
+            expected_runtime_authority_digest=runtime_authority, navigation_id="nav:bound"),
         _fake_request(port=8899),
     ))
     assert not result["accepted"] and result["error"] == "application_release_changed"
     assert captured[0][0:2] == ("phase2-node", "editor")
     assert captured[0][2]["expected_application_id"] == "actual_app"
     assert captured[0][2]["expected_release_digest"] == release
+    assert captured[0][2]["expected_runtime_authority_digest"] == runtime_authority
     assert captured[0][2]["request_id"] == "nav:bound"
 
 

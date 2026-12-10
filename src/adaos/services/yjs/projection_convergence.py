@@ -64,6 +64,9 @@ class _NavigationRequest:
     target: NavigationTarget | None = None
     settlement: str | _NavigationFailure | None = None
     projected: bool = False
+    # The admitted actual runtime witness is distinct from the immutable
+    # caller intent (which may have named a not-yet-placed logical edition).
+    runtime_authority_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,11 +206,36 @@ def navigation_target(webspace: str, request_id: str | None) -> NavigationTarget
         return record.target if record is not None else None
 
 
+def navigation_runtime_authority_digest(webspace: str, request_id: str | None) -> str | None:
+    with _lock:
+        record = _navigation_requests.get((webspace, request_id)) if request_id else None
+        return record.runtime_authority_digest if record is not None else None
+
+
+def bind_navigation_runtime_authority(webspace: str, request_id: str, scenario_id: str,
+                                      digest: str) -> str:
+    """Bind the verified post-effect owner cut once, under current admission."""
+    with navigation_commit(webspace, request_id), _lock:
+        key = (webspace, request_id)
+        record = _navigation_requests[key]
+        if isinstance(record.settlement, _NavigationFailure):
+            raise NavigationSuperseded()
+        if (record.target is None or record.target.release_expectation is None
+                or record.target.scenario_id != scenario_id or not isinstance(digest, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or record.runtime_authority_digest not in (None, digest)):
+            raise ApplicationReleaseChanged()
+        _navigation_requests[key] = replace(record, runtime_authority_digest=digest)
+        return digest
+
+
 def require_navigation_release_identity(
     webspace: str, request_id: str | None, scenario_id: str | None, identity: Any,
 ) -> None:
     """Check a bound Open's actual resolver identity, not its caller metadata."""
-    target = navigation_target(webspace, request_id)
+    with _lock:
+        record = _navigation_requests.get((webspace, request_id)) if request_id else None
+    target = record.target if record else None
     if target is None or target.release_expectation is None:
         return
     if (scenario_id != target.scenario_id or not isinstance(identity, Mapping)
@@ -215,6 +243,10 @@ def require_navigation_release_identity(
             or identity.get("webspace_id") != webspace or identity.get("scenario_id") != scenario_id):
         raise ApplicationReleaseChanged()
     target.release_expectation.require(identity.get("application_id"), identity.get("application_release_digest"))
+    bound = record.runtime_authority_digest
+    if (bound is not None and identity.get("runtime_authority_digest") != bound
+            or bound is None and target.release_expectation.runtime_authority_digest is not None):
+        raise ApplicationReleaseChanged()
 
 
 @contextmanager

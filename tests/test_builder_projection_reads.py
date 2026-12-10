@@ -61,7 +61,7 @@ def test_addressed_projection_uses_compact_snapshot_without_hydrating_task_artif
     def forbidden(*args, **kwargs):
         pytest.fail('Render read must not hydrate the full execution history')
     cached = {'ok': True, 'session': {'object_type': 'scenario', 'object_id': 'example'},
-              'automation': {'status': 'completed'}}
+              'automation': {'status': 'completed', 'model_activity': {}}}
     service = SimpleNamespace(_read_compact_status=lambda *args: cached, get_session=forbidden)
     assert BuilderAutomationService.projection(service, object_type='scenario', object_id='example') == cached
 
@@ -95,6 +95,7 @@ def test_trial_permission_wait_is_actionable_in_the_authoring_workbench(tmp_path
     cache_path = service._compact_status_path("scenario", "example")
     if cache_kind == "legacy":
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        cached.pop("source_witness")
         cached["session"].pop("publication_permission_ticket_id")
         cache_path.write_text(json.dumps(cached), encoding="utf-8")
 
