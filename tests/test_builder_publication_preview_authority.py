@@ -75,16 +75,30 @@ def preview(prepared, operations):
 
 def test_committed_preview_cannot_be_replaced_by_same_revision_legacy_file(committed):
     _, root, prepared, operations = committed
-    expected = prototype.generation_publication_projection(
+    projection = prototype.generation_publication_projection(
         publication_ref=prepared["publication_ref"]
-    )["webui"]
+    )
+    expected = projection["webui"]
     before = (root / "ui_revisions" / (prepared["revision"] + ".json")).read_bytes()
     rendered, space = preview(prepared, operations)
     page = rendered["ui"]["application"]["desktop"]["pageSchema"]
-    assert (
-        page["widgets"]
-        == expected["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
-    )
+    # Runtime-only inline translations are the one additional presentation
+    # enrichment from the exact retained publication; owner bytes stay exact.
+    def without_projection(row, original):
+        if isinstance(row, list):
+            return [without_projection(a,b) for a,b in zip(row,original,strict=True)]
+        if isinstance(row, dict):
+            result={}
+            for key,value in row.items():
+                if key=="translations" and key not in original:
+                    assert all(projection["locale_dictionaries"][locale][row["key"]]==text for locale,text in value.items())
+                else:
+                    result[key]=without_projection(value,original[key])
+            return result
+        return row
+    original_widgets=expected["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
+    assert without_projection(page["widgets"],original_widgets)==original_widgets
+    assert prototype.generation_publication_projection(publication_ref=prepared["publication_ref"])==projection
     assert page["_adaos"]["releaseStage"] == "ALPHA" and space == "dev"
     assert (
         root / "ui_revisions" / (prepared["revision"] + ".json")
@@ -137,3 +151,18 @@ def test_inconsistent_committed_head_cannot_downgrade_to_unpinned_dev_source(com
             label=None,
             operations=operations,
         )
+
+def test_exact_preview_uses_retained_locale_projection_not_mutable_dev_sidecar(committed):
+    _,root,prepared,operations=committed
+    projection=prototype.generation_publication_projection(publication_ref=prepared["publication_ref"])
+    history=prototype.read_revision("scenario","recipes",prepared["revision"])
+    assert history["locale_dictionaries"]==projection["locale_dictionaries"]
+    assert history["after_webui"]==projection["webui"]
+    title=projection["webui"]["ui"]["application"]["desktop"]["pageSchema"]["title_i18n"]
+    (root/"assets/i18n").mkdir(parents=True,exist_ok=True)
+    (root/"assets/i18n/ru.json").write_text(json.dumps({title["key"]:"Forged locale"}),encoding="utf-8")
+    content,_=preview(prepared,operations)
+    actual=content["ui"]["application"]["desktop"]["pageSchema"]["title_i18n"]["translations"]
+    expected={locale:dictionary[title["key"]] for locale,dictionary in projection["locale_dictionaries"].items()
+              if title["key"] in dictionary}
+    assert actual==expected and "Forged locale" not in actual.values()

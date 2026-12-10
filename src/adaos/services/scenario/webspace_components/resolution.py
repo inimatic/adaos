@@ -845,6 +845,20 @@ class WebspaceResolutionService:
                 scenario_dir = inputs.verified_scenario_root
             elif raw_scenario_resources:
                 scenario_dir = selected.verified_source(selected.component("scenario", scenario_id))
+        # Semantic compiler sidecars are part of the selected source/package.
+        # Project their exact display text refs without changing authored
+        # WebUI or fetching mutable locale files for a historical Preview.
+        source_page = operations.coerce_dict(scenario_desktop.get("pageSchema") or {})
+        semantic_meta = operations.coerce_dict(operations.coerce_dict(source_page.get("meta") or {}).get("builder") or {})
+        if (scenario_dir is not None and (inputs.scenario_source.startswith("loader:") or inputs.scenario_source == "application_trial")
+                and str(semantic_meta.get("semantic_source") or "").startswith("adaos.webui.semantic.")
+                and semantic_meta.get("semantic_digest")):
+            from adaos.services.builder.semantic_locale_projection import read_semantic_locale_dictionaries, apply_display_localizations
+            dictionaries = read_semantic_locale_dictionaries(Path(scenario_dir))
+            if dictionaries:
+                scenario_application = operations.coerce_dict(operations.clone_json_like(scenario_application))
+                apply_display_localizations(scenario_application, dictionaries)
+                scenario_desktop = operations.coerce_dict(scenario_application.get("desktop") or {})
         for key, value in raw_scenario_resources.items():
             token = str(key or "").strip()
             if token:

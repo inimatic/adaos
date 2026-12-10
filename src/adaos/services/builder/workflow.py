@@ -9850,7 +9850,7 @@ class BuilderWorkflowService:
         copied: list[str] = []
         components: list[dict[str, Any]] = []
         names = (
-            ("webui.json", "scenario.yaml", "scenario.json")
+            ("webui.json", "scenario.yaml", "scenario.json", "assets/i18n/en.json", "assets/i18n/ru.json")
             if kind == "scenario"
             else ("skill.yaml",)
         )
@@ -9859,7 +9859,13 @@ class BuilderWorkflowService:
                 source = root / name
                 if not source.is_file():
                     continue
-                shutil.copy2(source, temporary / name)
+                if name.startswith("assets/i18n/"):
+                    if (source.is_symlink() or not source.resolve().is_relative_to(root.resolve())
+                            or source.stat().st_size > 1024*1024):
+                        raise BuilderWorkflowError("cannot snapshot an unowned or oversized locale sidecar")
+                target = temporary / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
                 copied.append(name)
             project_token = str(project_ref or "").strip()
             if project_token.startswith("project:"):

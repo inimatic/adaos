@@ -36,3 +36,26 @@ def test_changed_snapshot_never_receives_old_task_label(snapshot):
     (root / "webui.json").write_text('{}', encoding="utf-8")
     with pytest.raises(ValueError, match="content changed"):
         read_automation_ui(root, "example", "task.current")
+
+
+def test_runtime_locale_projection_is_exact_and_does_not_change_authored_snapshot(snapshot):
+    root, ui = snapshot
+    page=ui["ui"]["application"]["desktop"]["pageSchema"]
+    page["title_i18n"]={"key":"page.title","fallback":"Original"}
+    raw=json.dumps(ui).encode()
+    (root/"webui.json").write_bytes(raw)
+    relative="assets/i18n/ru.json"
+    path=root/relative;path.parent.mkdir(parents=True)
+    locale=json.dumps({"page.title":"Длинное название"}).encode()
+    path.write_bytes(locale)
+    meta=json.loads((root/"snapshot.json").read_text(encoding="utf-8"))
+    meta["file_digests"]["webui.json"]=hashlib.sha256(raw).hexdigest()
+    meta["file_digests"][relative]=hashlib.sha256(locale).hexdigest()
+    (root/"snapshot.json").write_text(json.dumps(meta),encoding="utf-8")
+    assert read_automation_ui(root,"example","task.current")==ui
+    runtime=read_automation_ui(root,"example","task.current",runtime_presentation=True)
+    assert runtime["ui"]["application"]["desktop"]["pageSchema"]["title_i18n"]["translations"]=={"ru":"Длинное название"}
+    assert (root/"webui.json").read_bytes()==raw
+    path.write_text('{"page.title":"wrong"}',encoding="utf-8")
+    with pytest.raises(ValueError,match="locale snapshot content changed"):
+        read_automation_ui(root,"example","task.current",runtime_presentation=True)

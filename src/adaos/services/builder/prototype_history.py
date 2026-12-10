@@ -6,6 +6,8 @@ Only an explicit authoring/maintenance write retains a verified UI snapshot.
 """
 from __future__ import annotations
 
+import copy
+
 import json
 import hashlib
 import re
@@ -316,7 +318,8 @@ class PrototypeHistoryService:
                     'revision': revision, 'after_webui': value['compiled']['webui'],
                     'created_at': publication['created_at'],
                     'publication_ref': publication['publication_ref'],
-                    'webui_digest': value['webui_digest'], 'availability': 'retained'}
+                    'webui_digest': value['webui_digest'], 'availability': 'retained',
+                    'locale_dictionaries': copy.deepcopy(value['compiled'].get('locale_dictionaries') or {})}
         if publications and int(revision) > min(int(row['seed']['base_revision'] or 0) for row in publications.values()):
             raise FileNotFoundError('Prototype revision is not in the committed publication lineage')
         retained = store / 'snapshots' / f'{revision}.json'

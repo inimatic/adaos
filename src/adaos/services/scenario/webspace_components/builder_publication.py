@@ -317,6 +317,7 @@ class WebspaceBuilderPublicationService:
             "publication": "workspace",
         }[stage_token]
         content: Mapping[str, Any] | None = None
+        locale_dictionaries: Mapping[str, Any] = {}
         revision_token = str(revision or "").strip()
         if stage_token == "prototype" and not revision_token:
             committed_revision = self._current_committed_prototype_revision(scenario_id)
@@ -361,6 +362,8 @@ class WebspaceBuilderPublicationService:
                 if isinstance(revision_payload, Mapping)
                 else None
             )
+            if isinstance(revision_payload, Mapping):
+                locale_dictionaries = revision_payload.get("locale_dictionaries") or {}
         elif stage_token == "automation":
             from adaos.services.runtime_paths import current_state_dir
             from adaos.services.builder.automation_snapshot import read_automation_ui
@@ -374,7 +377,7 @@ class WebspaceBuilderPublicationService:
                 / "automation"
                 / "webui.json"
             )
-            content = read_automation_ui(snapshot_path.parent, scenario_id, revision_token or None)
+            content = read_automation_ui(snapshot_path.parent, scenario_id, revision_token or None, runtime_presentation=True)
         elif stage_token == "trial":
             _, selected_root = self.trial_workspace_for_preview(
                 scenario_id,
@@ -431,6 +434,9 @@ class WebspaceBuilderPublicationService:
             )
 
         override = operations.clone_json_like(content)
+        if locale_dictionaries:
+            from adaos.services.builder.semantic_locale_projection import apply_display_localizations
+            apply_display_localizations(override, locale_dictionaries)
         if stage_token == "automation":
             def without_prototype_fixtures(value: Any) -> Any:
                 if isinstance(value, Mapping):
