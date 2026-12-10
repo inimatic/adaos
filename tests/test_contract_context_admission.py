@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from adaos.services.contract_context_admission import ContractInputRejected, admit_contract_input, prepare_component_input
+from adaos.services.contract_context_admission import (
+    ContractInputRejected,
+    admit_contract_input,
+    dependency_closure,
+    prepare_component_input,
+)
 from adaos.services.context_control import ContextControlService
 from adaos.services.ui_component_contracts import load_component_contract, project_component_contract
 
@@ -16,6 +21,40 @@ def envelope():
 
 def packet_of(payload):
     return json.loads(payload["messages"][-1]["content"])["platform_contracts"]
+
+
+def _dependency_snapshot(edges):
+    return {"retrieval_units": [
+        {"id": unit_id, "dependencies": dependencies} for unit_id, dependencies in edges.items()
+    ]}
+
+
+@pytest.mark.parametrize("roots,expected", [
+    pytest.param([], [], id="empty-roots"),
+    pytest.param(["z", "z"], ["a", "b", "z"], id="repeats-cycle-and-self-reference"),
+])
+def test_dependency_closure_returns_sorted_unique_ids(roots, expected):
+    snapshot = _dependency_snapshot({"z": ["b", "b"], "b": ["a"], "a": ["z", "a"]})
+
+    assert dependency_closure(snapshot, roots) == expected
+
+
+@pytest.mark.parametrize("edges,roots,expected_missing", [
+    pytest.param(
+        {"root": ["later"]}, ["root", "missing_root"], ["missing_root"], id="missing-root",
+    ),
+    pytest.param(
+        {"root": ["middle"], "middle": ["z_missing", "side", "a_missing"], "side": ["later"]},
+        ["root"], ["a_missing", "z_missing"], id="first-incomplete-transitive-step",
+    ),
+])
+def test_dependency_closure_reports_only_first_missing_step(edges, roots, expected_missing):
+    with pytest.raises(ContractInputRejected) as raised:
+        dependency_closure(_dependency_snapshot(edges), roots)
+
+    assert type(raised.value) is ContractInputRejected
+    assert str(raised.value) == "Contract input rejected: contract.required_missing"
+    assert raised.value.findings == [{"code": "contract.required_missing", "refs": expected_missing}]
 
 
 def test_final_admission_pins_messages_schema_tools_and_dependency_closure():
