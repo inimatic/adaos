@@ -5268,6 +5268,56 @@ def test_retry_after_validation_stop_revalidates_without_reapplying_edits(tmp_pa
     assert result["model_started"] is False and result["retried_unchanged_request"] is True
 
 
+@pytest.mark.parametrize("mixed_failure", [False, True])
+@pytest.mark.parametrize("reuse_profile", [False, True])
+def test_retry_prefers_exact_packaged_timeout_report_over_generic_classification(
+    tmp_path, monkeypatch, mixed_failure, reuse_profile
+):
+    service = _service(tmp_path)
+    task = "task.packaged-timeout"
+    path = "scenarios/recipes/tests"
+    message = f"Generated project validation failed: {path}: packaged pytest timed out after 60 seconds:"
+    classification = {"schema": "adaos.builder.failure_classification.v1",
+                      "candidate_checkpoint_ready": True, "model_rerun_required": True}
+    failure = {"stage": "deterministic_validation", "failure_class": "application_failure",
+               "message": message, "details": {"classification": classification}}
+    run = service.runs_root / task
+    (run / "runtime").mkdir(parents=True)
+    (run / "output").mkdir()
+    (run / "runtime" / "state.json").write_text(json.dumps({
+        "status": "failed", "stage": "deterministic_validation", "error": message,
+        "classification": classification}), encoding="utf-8")
+    checks = [{"path": path, "kind": "pytest.packaged", "status": "timeout",
+               "ok": False, "timeout_seconds": 60}]
+    errors = [f"{path}: packaged pytest timed out after 60 seconds:"]
+    if mixed_failure:
+        checks.append({"kind": "source.contract", "path": "scenarios/recipes/webui.json", "ok": False})
+        errors.append("source contract changed")
+    (run / "output" / "test_report.json").write_text(json.dumps({
+        "ok": False, "checks": checks, "errors": errors}), encoding="utf-8")
+    profile = {"model": "retained-model", "reasoning_effort": "medium"}
+    observed = {"status": "failed", "current_task_id": task, "last_failure": failure,
+                "last_execution_brief": "Approved scope", "agent_profile": profile}
+    monkeypatch.setattr(type(service), "get_session", lambda *_: observed)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _, value: value)
+    monkeypatch.setattr(type(service), "_workflow", lambda _:
+                        SimpleNamespace(describe=lambda *_: {"active_phase": "automation"}))
+    monkeypatch.setattr(type(service), "_save_session", lambda *_: None)
+    validation, repair = [], []
+    monkeypatch.setattr(type(service), "validate_preserved_candidate",
+                        lambda _, **kwargs: validation.append(kwargs) or {"status": "automation_queued", "model_policy": "forbid"})
+    monkeypatch.setattr(type(service), "submit_turn",
+                        lambda _, **kwargs: repair.append(kwargs) or {"status": "automation_queued"})
+    result = service.retry_failed(object_type="scenario", object_id="recipes",
+                                  agent_profile=profile if reuse_profile else None)
+    if mixed_failure:
+        assert not validation and len(repair) == 1
+        assert repair[0]["text"] == _UNCHANGED_RETRY_INSTRUCTION
+    else:
+        assert not repair and validation == [{"object_type": "scenario", "object_id": "recipes", "source_task_id": task}]
+        assert result["model_started"] is False and result["model_policy"] == "forbid"
+
+
 def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_path, monkeypatch):
     service = _service(tmp_path)
     classification = {

@@ -7406,7 +7406,10 @@ class BuilderAutomationService:
                 return recovered
             task_id = str(observed.get("current_task_id") or "").strip()
             validate_retained = False
-            if task_id and observed.get("status") in {"failed", "expired"} and execution_budget is None and agent_profile is None:
+            unchanged_profile = agent_profile is None or (
+                isinstance(agent_profile, Mapping) and dict(agent_profile) == observed.get("agent_profile")
+            )
+            if task_id and observed.get("status") in {"failed", "expired"} and execution_budget is None and unchanged_profile:
                 run_root = Path(self.runs_root) / _safe_token(task_id)
                 if observed["status"] == "expired":
                     try:
@@ -7420,10 +7423,19 @@ class BuilderAutomationService:
                     # failed checks. Respect the owner's typed classification.
                     # A recovered terminal model result is independently
                     # qualified by its evidence contract.
+                    boundary = _retained_validation_boundary(run_root, observed_failure)
+                    # A complete worker report containing only packaged-test
+                    # timeouts proves an exhausted check allowance, not an
+                    # application-code defect. Older/generic failure
+                    # classifications may conservatively request a model
+                    # repair; first re-admit the exact retained candidate with
+                    # the bounded validation allowance. Mixed/actual findings
+                    # still follow the typed repair decision.
+                    exact_timeout = boundary and retained_test_timeout_seconds(run_root) is not None
                     validate_retained = (
-                        not _failure_requires_model_rerun(observed_failure)
-                        and _retained_validation_boundary(run_root, observed_failure)
-                    ) or bool(recovered_terminal_outcome_message(run_root, observed_failure))
+                        exact_timeout or (boundary and not _failure_requires_model_rerun(observed_failure))
+                        or bool(recovered_terminal_outcome_message(run_root, observed_failure))
+                    )
             if validate_retained:
                 # The mutation already ran. An ordinary retry must validate its
                 # exact retained result, rather than apply the old patch twice.
