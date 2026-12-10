@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, TYPE_CHECKING
 
 from adaos.domain.application import ApplicationInstallation, RuntimeSelection, SelectedRuntimeEdition
 from adaos.domain.application_access import canonical_payload_digest
@@ -22,6 +22,9 @@ from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialR
 from adaos.services.applications.operation_flights import keyed_operation_flight
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelObservation
 from .read_observation import observe_read, read_phase
+
+if TYPE_CHECKING:
+    from .registry_navigation import ComponentCandidates
 
 
 _SELECTED_TRIAL_CACHE_LOCK = threading.Lock()
@@ -451,6 +454,7 @@ def selected_application(
     require_addressed: bool = False,
     component_observation: list[Any] | None = None,
     authority_observation: list[RuntimeAuthorityObservation] | None = None,
+    candidate_observation: ComponentCandidates | None = None,
 ):
     """Resolve one selected Application which delivers a materialized component."""
 
@@ -464,13 +468,27 @@ def selected_application(
     if workspace_is_dev:
         return None
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
-    with read_phase("component_candidates"):
-        indexed = _indexed_component_candidates(
-            state_dir, kind, component_id, webspace_id=target_webspace,
-            installed_compatibility=installed_compatibility,
-            include_runtime_entrypoints=component_observation is not None,
-            include_placements=bool(target_webspace),
-        )
+    if candidate_observation is not None:
+        from .registry_navigation import ComponentCandidates
+
+        if (not require_addressed or component_observation is None or authority_observation is None
+                or not isinstance(candidate_observation, ComponentCandidates)
+                or candidate_observation.component_ref != f"{kind}:{component_id}"
+                or candidate_observation.webspace_id != target_webspace
+                or candidate_observation.installed_compatibility != installed_compatibility
+                or candidate_observation.trial_only
+                or candidate_observation.include_placements != bool(target_webspace)
+                or candidate_observation.runtime_entrypoint_ids is None):
+            raise TrialRuntimeUnavailable("Application candidate observation scope changed")
+        indexed = candidate_observation
+    else:
+        with read_phase("component_candidates"):
+            indexed = _indexed_component_candidates(
+                state_dir, kind, component_id, webspace_id=target_webspace,
+                installed_compatibility=installed_compatibility,
+                include_runtime_entrypoints=component_observation is not None,
+                include_placements=bool(target_webspace),
+            )
     if indexed is not None:
         if component_observation is not None:
             component_observation.append(indexed)

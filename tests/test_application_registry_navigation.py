@@ -145,6 +145,52 @@ def test_shared_render_cut_tracks_launcher_and_access_owner_not_unpublished_hist
     assert r.nav.shared_render_cut() not in (None, after_grant)
 
 
+def test_bounded_menu_component_candidates_share_the_exact_cut(registry, monkeypatch):
+    from contextlib import contextmanager
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    r = registry
+    other = application("other_app", "other_screen")
+    value = release(other, "other_screen")
+    r.store.save_application(other, expected_revision=0)
+    r.store.put_release(value)
+    r.store.save_installation(installation(value), expected_revision=0)
+    unpublished = application("unpublished", "pending_screen")
+    r.nav.begin_definition(unpublished.application_id, unpublished)
+    cut = r.nav.materialization_cut(space="workspace")
+    refs = ("scenario:editor", "scenario:other_screen", "scenario:absent", "scenario:pending_screen")
+    expected = tuple(r.nav.component_candidates(ref, webspace_id="desktop", include_runtime_entrypoints=True)
+                     for ref in refs[:3])
+    reads = []
+    original = ApplicationNavigationProjection._read
+    @contextmanager
+    def counted(owner):
+        reads.append(True)
+        with original(owner) as con:
+            yield con
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationNavigationProjection, "_read", counted)
+        result = r.nav.scenario_open_candidates(refs, webspace_id="desktop", expected_cut=cut)
+    assert reads == [True]
+    assert result.records == expected and result.unavailable_refs == (refs[-1],)
+    assert expected[0].selections and expected[1].installations and not expected[2].selections
+
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: r.state))
+    # Candidate reuse is a private observation, bound to the exact scope
+    # and query shape; the selected native/release authority is still read.
+    with pytest.raises(TrialRuntimeUnavailable, match="observation scope changed"):
+        runtime_selection.selected_application(ctx, "other-room", "scenario", "editor",
+            workspace_is_dev=False, require_addressed=True, candidate_observation=expected[0],
+            component_observation=[], authority_observation=[])
+    with pytest.raises(TrialRuntimeUnavailable, match="observation scope changed"):
+        runtime_selection.selected_application(ctx, "desktop", "scenario", "other_screen",
+            workspace_is_dev=False, require_addressed=True, candidate_observation=expected[0],
+            component_observation=[], authority_observation=[])
+    assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    with pytest.raises(NavigationProjectionUnavailable, match="component_projection_changed"):
+        r.nav.scenario_open_candidates(refs, webspace_id="desktop", expected_cut=cut)
+
+
 def test_addressed_identities_separate_target_from_shared_desktop_context(tmp_path, monkeypatch):
     from datetime import datetime, timezone
     import time

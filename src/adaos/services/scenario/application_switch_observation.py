@@ -200,8 +200,25 @@ def observe_application_switches(
 
     entries = []
     warm_witnesses = {}
+    candidate_reads = {}
+    if candidates:
+        stage_started = time.perf_counter()
+        try:
+            batch = registry.scenario_open_candidates(
+                tuple(f"scenario:{scenario}" for scenario in candidates),
+                webspace_id=webspace_id, expected_cut=basis.registry_cut,
+            )
+            candidate_reads = {item.component_ref: item for item in batch.records}
+        except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
+            return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
+        finally:
+            mark("candidate_discovery_batch", stage_started)
     unqualified = 0
     for scenario in candidates:
+        candidate = candidate_reads.get(f"scenario:{scenario}")
+        if candidate is None:
+            unqualified += 1
+            continue
         authority: dict[str, Any] = {}
         identity_timings: dict[str, float] = {}
         stage_started = time.perf_counter()
@@ -210,6 +227,7 @@ def observe_application_switches(
                 webspace_id=webspace_id, scenario_id=scenario,
                 source_mode=basis.source_mode, basis=basis, require_addressed=True,
                 authority_sink=authority, timing_sink=identity_timings,
+                candidate_observation=candidate,
             )
         except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
             identity = None

@@ -20,7 +20,7 @@ import time
 import y_py as Y
 
 if TYPE_CHECKING:
-    from adaos.services.applications.registry_navigation import MaterializationReadCut
+    from adaos.services.applications.registry_navigation import ComponentCandidates, MaterializationReadCut
     from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
 
 from adaos.domain.project_events import (
@@ -4131,6 +4131,7 @@ def _scenario_switch_materialization_identity(
     basis: ScenarioSwitchIdentityBasis | None = None,
     authority_sink: dict[str, Any] | None = None,
     retention_sink: dict[str, Any] | None = None,
+    candidate_observation: ComponentCandidates | None = None,
 ) -> dict[str, Any] | None:
     started = time.perf_counter()
     phases_ms = timing_sink if timing_sink is not None else {}
@@ -4143,6 +4144,12 @@ def _scenario_switch_materialization_identity(
         return None
     if basis is not None and (basis.webspace_id != target_webspace or basis.source_mode != source_mode):
         raise ValueError("scenario identity basis scope mismatch")
+    if candidate_observation is not None:
+        if not require_addressed or basis is None or authority_sink is None:
+            raise ValueError("candidate observation requires the current shared owner basis")
+        if (candidate_observation.generation, candidate_observation.epoch_id) != (
+                basis.registry_cut.generation, basis.registry_cut.epoch_id):
+            return None
     phase_started = time.perf_counter()
     skill_fingerprint = basis.skill_fingerprint if basis is not None else _skill_sources_fingerprint_for_materialization(source_mode)
     phases_ms["skill_sources"] = _elapsed_ms(phase_started)
@@ -4219,6 +4226,7 @@ def _scenario_switch_materialization_identity(
             **({"require_addressed": True} if require_addressed else {}),
             **({"component_observation": open_observations} if require_addressed and authority_sink is not None else {}),
             **({"authority_observation": owner_observations} if addressed else {}),
+            **({"candidate_observation": candidate_observation} if candidate_observation is not None else {}),
         )
         if open_observations and (open_observations[0].generation, open_observations[0].epoch_id) != (
                 current_generation, registry_cut.epoch_id if addressed else None):
