@@ -500,6 +500,46 @@ def test_later_stable_requires_current_exact_prerelease(tmp_path: Path) -> None:
     }
 
 
+def test_public_beta_distribution_does_not_adopt_the_desktop_edition(tmp_path: Path) -> None:
+    """Publish the exact tested package through the local distribution owner.
+
+    The trusted attestation/test adapters and the remote are this test's
+    existing isolated fixtures; the release/cache/channel writes are real.
+    """
+    from adaos.domain.application import ApplicationInstallation, RuntimeSelection
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    distribution, candidates, releases, packages, remote, admission = _service(tmp_path)
+    first, base = _accepted_candidate(tmp_path, version="0.0.9", base=None,
+        candidates=candidates, releases=releases, packages=packages, admission=admission)
+    distribution.publish_trial("app_recipes", first.candidate_id, publisher_ref="subnet:publisher", mode="link_only")
+    distribution.promote_stable("app_recipes", first.candidate_id, publisher_ref="subnet:publisher", expected_stable_digest=None)
+    store = distribution.applications.store
+    installation = store.save_installation(ApplicationInstallation(
+        installation_id="installation:recipes", application_id="app_recipes",
+        installed_release_digest=first.release_digest, component_refs=({"component_ref":"scenario:recipes",
+            "package_digest":first.package_digest,"lifecycle":"bound"},),
+        data_policy="retain",status="active",revision=1), expected_revision=0)
+    selected = store.save_runtime_selection(RuntimeSelection(webspace_id="desktop",application_id="app_recipes",
+        source="stable_installation",release_digest=first.release_digest,runtime_root_ref="workspace",revision=1),
+        expected_revision=0)
+    channel = ApplicationRuntimeChannel(store.state_dir,"app_recipes")
+    before = channel.read_snapshot()
+    beta, beta_plan = _accepted_candidate(tmp_path, version="0.1.0", base=base,
+        candidates=candidates, releases=releases, packages=packages, admission=admission)
+    published = distribution.publish_trial("app_recipes", beta.candidate_id,
+        publisher_ref="subnet:publisher", mode="prerelease")
+    assert published["channel"]["pointer"]["release_digest"] == beta.release_digest
+    assert remote.get_release("recipes", beta.release_digest) == beta_plan
+    assert remote.get_channel("recipes","stable").release_digest == first.release_digest
+    assert remote.get_channel("recipes","prerelease").release_digest == beta.release_digest
+    assert store.get_channels("app_recipes")["channels"] == {
+        "stable":first.release_digest, "prerelease":beta.release_digest}
+    assert store.get_installation("app_recipes") == installation
+    assert store.get_runtime_selection("desktop","app_recipes") == selected
+    assert channel.read_snapshot() == before
+
+
 def test_adopts_compatibility_published_stable_into_application_channel(
     tmp_path: Path,
 ) -> None:
