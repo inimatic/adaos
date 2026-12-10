@@ -42,7 +42,9 @@ def _status_marker(status: Mapping[str, Any]) -> tuple[Any, ...]:
     return tuple(status.get(key) for key in ("request_id", "scenario_id", "status", "pending"))
 
 
-def observe_application_switches(webspace_id: str) -> dict[str, Any]:
+def observe_application_switches(
+    webspace_id: str, *, timing_sink: dict[str, float] | None = None,
+) -> dict[str, Any]:
     """Observe only currently admitted primary launchers in a verified desktop.
 
     The ingress is responsible for the caller's Webspace/subject visibility.
@@ -61,23 +63,33 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
     from adaos.services.skill.service_supervisor import observe_application_service_execution
     from adaos.services.yjs import projection_convergence as convergence
 
+    timings = timing_sink if timing_sink is not None else {}
+
+    def mark(name: str, started: float) -> None:
+        timings[name] = round(timings.get(name, 0.0) + (time.perf_counter() - started) * 1000, 3)
+
+    stage_started = time.perf_counter()
     webspace_id = str(webspace_id or "").strip()
     row = workspaces.get_workspace(webspace_id)
+    mark("workspace", stage_started)
     if row is None or row.is_dev:
         return unavailable_application_switches(webspace_id, "workspace_profile_unavailable")
     ctx = runtime.get_ctx()
     state_dir = Path(ctx.paths.state_dir())
     registry = ApplicationRegistryProjection(state_dir).navigation
+    stage_started = time.perf_counter()
     try:
         basis = runtime.prepare_scenario_switch_identity_basis(webspace_id, row.effective_source_mode)
     except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
         basis = None
+    mark("shared_basis", stage_started)
     if basis is None:
         return unavailable_application_switches(webspace_id, "addressed_launcher_cut_unavailable")
 
     # primary desktop entries are the existing admitted launcher projection;
     # never enumerate Application definitions or infer a launcher from a
     # cached page name alone.
+    stage_started = time.perf_counter()
     visible = {item[0]: item for item in basis.desktop_scenarios if len(item) >= 5 and item[4]}
     by_application = {item[4]: item[0] for item in visible.values()}
     projected = convergence.snapshot(webspace_id)
@@ -89,7 +101,10 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
     cache = runtime._RUNTIME.cache
     resident = cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)
     recent = convergence.recent_confirmed_navigation_targets(webspace_id, limit=8)
+    mark("projection_and_residency", stage_started)
+    stage_started = time.perf_counter()
     services, service_truncated = observe_application_service_execution(state_dir)
+    mark("service_execution", stage_started)
     execution_by_identity = defaultdict(list)
     for service in services:
         execution_by_identity[(service.application_id, service.release_digest, service.runtime_root_ref)].append(service.state)
@@ -122,6 +137,7 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
     unqualified = 0
     for scenario in candidates:
         authority: dict[str, Any] = {}
+        stage_started = time.perf_counter()
         try:
             identity = runtime._scenario_switch_materialization_identity(
                 webspace_id=webspace_id, scenario_id=scenario,
@@ -130,6 +146,8 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
             )
         except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
             identity = None
+        finally:
+            mark("candidate_identity", stage_started)
         item = visible[scenario]
         if (not _guest_shared(identity, webspace_id) or identity["application_id"] != item[4]):
             unqualified += 1
@@ -142,6 +160,7 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
             # destination differ for an installed Stable whose Beta channel
             # is selected in another desktop. The same placement owner that
             # Open uses supplies the intended release, without attaching it.
+            stage_started = time.perf_counter()
             try:
                 intended = addressed_scenario_release_authority(ctx, webspace_id, scenario, workspace_is_dev=False)
                 if intended is None or intended.application_id != item[4]:
@@ -156,6 +175,8 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
             except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
                 unqualified += 1
                 continue
+            finally:
+                mark("candidate_open_authority", stage_started)
         payload_qualifies = not placement_needed and identity["application_release_digest"] == release
         key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
         in_memory = bool(payload_qualifies and key and cache.resident_payload_matches(key, identity))
@@ -196,6 +217,7 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
 
     # A read spanning a changed authority or intent is not a coherent switch
     # observation. Actual Open still goes through normal admission.
+    stage_started = time.perf_counter()
     try:
         current_workspace = workspaces.get_workspace(webspace_id)
         current = (
@@ -209,6 +231,7 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
         )
     except (OSError, RuntimeError, ValueError):
         current = False
+    mark("current_cut_recheck", stage_started)
     if not current:
         return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
 

@@ -37,14 +37,14 @@ def test_application_switch_observation_requires_qualified_owner_visibility(monk
     principal = SimpleNamespace(actor="guest")
     policy = SimpleNamespace(
         access=SimpleNamespace(owner="owner"),
-        require=lambda actor, desktop: calls.append(("scope", actor.actor, desktop)),
+        require=lambda *_: pytest.fail("attachment already checks the current scope"),
         require_attachment=lambda actor, desktop: calls.append(("attachment", actor.actor, desktop)),
     )
     monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
     monkeypatch.setattr(node_api_module, "current_desktop_principal", lambda: principal)
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
     monkeypatch.setattr(application_switch_observation, "observe_application_switches",
-                        lambda desktop: calls.append(("observe", desktop)) or {"entries": [{"scenario_id": "warm"}]})
+                        lambda desktop, **_: calls.append(("observe", desktop)) or {"entries": [{"scenario_id": "warm"}]})
     result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
     assert result["state"] == "unavailable"
     assert result["reason"] == "visibility_profile_unqualified" and result["entries"] == []
@@ -54,8 +54,7 @@ def test_application_switch_observation_requires_qualified_owner_visibility(monk
     result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
     assert result["entries"] == [{"scenario_id": "warm"}]
     assert calls == [
-        ("scope", "owner", "desktop"), ("attachment", "owner", "desktop"), ("observe", "desktop"),
-        ("scope", "owner", "desktop"), ("attachment", "owner", "desktop"),
+        ("attachment", "owner", "desktop"), ("observe", "desktop"), ("attachment", "owner", "desktop"),
     ]
 
 

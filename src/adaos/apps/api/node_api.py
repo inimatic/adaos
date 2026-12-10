@@ -6566,21 +6566,38 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
     if str(getattr(load_config(), "role", "") or "").strip().lower() != "hub":
         return unavailable_application_switches(target, "hub_role_required")
 
+    submitted = time.perf_counter()
+    timings: dict[str, float] = {}
+
     def read():
+        timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
+        started = time.perf_counter()
         policy = DesktopAccessService()
         # This first local profile has only owner/guest-shared materialization
         # evidence. A delegated session must not learn another subject's
         # execution state until application-level visibility is qualified.
         if principal.actor != policy.access.owner:
             return unavailable_application_switches(target, "visibility_profile_unqualified")
-        policy.require(principal, target)
+        # Attachment already performs the ordinary current policy check.
+        # Keep the before/after checks, not two copies of each.
         policy.require_attachment(principal, target)
-        result = observe_application_switches(target)
-        policy.require(principal, target)
+        timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
+        result = observe_application_switches(target, timing_sink=timings)
+        started = time.perf_counter()
         policy.require_attachment(principal, target)
+        timings["access_after"] = round((time.perf_counter() - started) * 1000, 3)
+        if principal.actor != policy.access.owner:
+            return unavailable_application_switches(target, "visibility_profile_unqualified")
         return result
 
-    return await run_runtime_interactive(read)
+    result = await run_runtime_interactive(read)
+    elapsed = (time.perf_counter() - submitted) * 1000
+    if elapsed >= 250:
+        _log.info(
+            "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f phases_ms=%s",
+            target, result.get("state"), len(result.get("entries", ())), elapsed, timings,
+        )
+    return result
 
 
 @router.get("/yjs/webspaces/{webspace_id}/materialization", dependencies=[Depends(require_desktop_caller)])
