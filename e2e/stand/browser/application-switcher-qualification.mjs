@@ -203,6 +203,11 @@ async function switchTo(target, warmup, index) {
       observation.rebuild?.apply_summary?.branch_apply_modes
     row.projectionRetentionScope=observation.rebuild?.live_room_refresh?.materialized_payload?.apply_summary?.projection_retention_scope ||
       observation.rebuild?.apply_summary?.projection_retention_scope || null
+    row.componentUpdateAttention=await page.locator(compact
+      ? '.mobile-header-toggle.has-component-updates'
+      : '.component-updates-btn.has-unread').isVisible()
+    assert.ok(!(await page.locator('.component-updates-backdrop').isVisible()),
+      'an unsolicited update review interrupted ordinary navigation')
     row.ready=true
     console.log(JSON.stringify({index,warmup,target:row.target,view:row.viewState,
       menuMs:Math.round(row.menuReadyMs),visibleTargetMs:Math.round(row.visibleTargetMs),
@@ -264,6 +269,20 @@ try {
   for(let i=0;i<warmupPairs+pairs;i++) {
     await switchTo(first,i<warmupPairs,index++)
     await switchTo(second,i<warmupPairs,index++)
+  }
+  // Verify that a real background notice stays reachable on a phone
+  // without acknowledging/dismissing any user's update or review.
+  if (compact && await page.locator('.mobile-header-toggle.has-component-updates').isVisible()) {
+    const toggle=page.locator('.mobile-header-toggle')
+    if (await toggle.getAttribute('aria-expanded')!=='true') await toggle.click()
+    const shortcut=page.locator('.mobile-component-updates-btn')
+    await shortcut.waitFor({state:'visible',timeout:5000})
+    const bounds=await shortcut.boundingBox()
+    assert.ok(bounds && bounds.x>=-1 && bounds.y>=-1 &&
+      bounds.x+bounds.width<=viewport.width+1 && bounds.y+bounds.height<=viewport.height+1,
+      'compact update shortcut is outside the viewport')
+    report.compactUpdateShortcut={visible:true,bounds}
+    await toggle.click()
   }
   const final=await core('/api/ping')
   assert.equal(final.runtime?.runtime_instance_id,report.runtimeInstanceId,'Core restarted during the cohort')
