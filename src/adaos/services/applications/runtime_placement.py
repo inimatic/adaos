@@ -5,7 +5,7 @@ from pathlib import Path
 
 from adaos.domain.application import ApplicationReleaseExpectation, utc_now
 from adaos.services.agent_context import use_ctx
-from adaos.services.workspaces.index import WebspaceManifest, get_workspace
+from adaos.services.workspaces.index import WebspaceManifest, get_workspace, is_workspace_deleted, workspace_lifecycle_lock
 
 from .lifecycle import observe_runtime_admission, trial_launcher_blocker
 from .runtime_channel import RuntimeChannelConflict
@@ -93,18 +93,66 @@ def attach_scenario_runtime(
     if blocker := trial_launcher_blocker(admission):
         raise TrialRuntimeUnavailable(blocker)
     target = replace(selected, webspace_id=webspace_id, revision=1, updated_at=utc_now())
-    try:
-        # The channel's transaction rejects a concurrent cutover: joining a
-        # desktop must never switch the edition selected by another desktop.
-        store.save_runtime_selection(target, expected_revision=0, join_existing=True)
-    except ApplicationRevisionConflict:
-        current = store.get_runtime_selection(webspace_id, selected.application_id)
-        if ((current.source, current.release_digest, current.runtime_root_ref)
-                != (target.source, target.release_digest, target.runtime_root_ref)):
-            raise RuntimeChannelConflict("Application channel changed while opening the desktop")
-        # Both callers observed a previously unbound desktop. Its old page
-        # still needs rebuilding even when the other opener won the CAS.
+    with use_ctx(ctx), workspace_lifecycle_lock(webspace_id):
+        # Deletion and placement attachment share the existing Workspace
+        # lifecycle fence. A stale caller's earlier row cannot resurrect a
+        # placement after the owner has committed a tombstone.
+        current_workspace = get_workspace(webspace_id)
+        if current_workspace is None or current_workspace.is_dev or is_workspace_deleted(webspace_id):
+            raise TrialRuntimeUnavailable("Workspace no longer admits an Application placement")
+        try:
+            # The channel's transaction rejects a concurrent cutover:
+            # joining a desktop cannot switch another desktop's edition.
+            store.save_runtime_selection(target, expected_revision=0, join_existing=True)
+        except ApplicationRevisionConflict:
+            current = store.get_runtime_selection(webspace_id, selected.application_id)
+            if ((current.source, current.release_digest, current.runtime_root_ref)
+                    != (target.source, target.release_digest, target.runtime_root_ref)):
+                raise RuntimeChannelConflict("Application channel changed while opening the desktop")
+            # Both callers observed a previously unbound desktop. Its old
+            # page still needs rebuilding even when the other won the CAS.
     from .runtime_selection import invalidate_placement_observation
 
     invalidate_placement_observation(state, webspace_id, selected.application_id)
     return True
+
+
+def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool = False) -> dict:
+    """Scoped maintenance of a tombstoned Workspace's redundant placements.
+
+    Deleting a desktop must never accept/revoke an edition or retire the
+    Application-wide channel. Unresolved or last-anchor placements are
+    returned explicitly; the operator can retry this exact owner repair.
+    """
+    from .registry_navigation import NavigationProjectionUnavailable
+    from .runtime_selection import invalidate_placement_observation
+
+    target = str(webspace_id or "").strip()
+    if not target:
+        raise ValueError("An exact deleted Workspace id is required")
+    state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
+    store = ApplicationStore(state)
+    receipts = []
+    with use_ctx(ctx), workspace_lifecycle_lock(target):
+        if get_workspace(target) is not None or not is_workspace_deleted(target):
+            raise ValueError("Workspace is not a committed deletion tombstone")
+        candidates = store.list_webspace_runtime_selections(target, require_addressed=True)
+        for expected in candidates:
+            try:
+                if apply:
+                    status = store.detach_redundant_runtime_placement(expected)
+                    if status == "detached":
+                        invalidate_placement_observation(state, target, expected.application_id)
+                else:
+                    values = store.list_application_runtime_selections(expected.application_id, require_addressed=True)
+                    actual = next((item for item in values if item.webspace_id == target), None)
+                    if actual != expected:
+                        raise RuntimeChannelConflict("Application placement changed during observation")
+                    status = "detachable" if len(values) > 1 else "channel_anchor_retained"
+            except (NavigationProjectionUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
+                status = "reconciliation_required"
+            receipts.append({"application_id": expected.application_id, "release_digest": expected.release_digest,
+                             "revision": expected.revision, "status": status})
+    complete = all(item["status"] in {"detached", "absent"} for item in receipts)
+    return {"schema": "adaos.workspace.placement_cleanup.v1", "ok": True, "webspace_id": target,
+            "applied": apply, "complete": complete, "placements": receipts}

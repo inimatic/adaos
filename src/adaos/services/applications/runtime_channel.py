@@ -237,6 +237,36 @@ class ApplicationRuntimeChannel:
             self._assert_available(connection)
             self._commit_selection(connection, ())
 
+    def detach_redundant_placement(
+        self, expected: RuntimeSelection, *, legacy: Sequence[RuntimeSelection] = (),
+    ) -> str:
+        """Remove one exact redundant placement, never retire the chosen edition.
+
+        The compatibility channel still represents its selected edition through
+        at least one placement. Until that selection has its independent
+        authority, the last placement is an explicit retained anchor.
+        """
+        if expected.application_id != self.application_id:
+            raise RuntimeChannelConflict("Placement belongs to a different Application")
+        if not self.path.is_file() and not legacy:
+            return "absent"
+        with self._connection() as connection:
+            self._initialize(connection, legacy)
+            connection.execute("BEGIN EXCLUSIVE")
+            self._assert_available(connection)
+            values = self._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            current = next((item for item in values if item.webspace_id == expected.webspace_id), None)
+            if current is None:
+                connection.rollback()
+                return "absent"
+            if current != expected:
+                raise RuntimeChannelConflict("Application placement changed before detachment")
+            if len(values) <= 1:
+                connection.rollback()
+                return "channel_anchor_retained"
+            self._commit_selection(connection, [item for item in values if item.webspace_id != expected.webspace_id])
+            return "detached"
+
     def pending_transitions(self) -> tuple[dict, ...]:
         """Read persisted execution fences without creating channel state."""
         if not self.path.is_file():

@@ -445,5 +445,7 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
 
     expectation = ApplicationReleaseExpectation(app.application_id, beta.release_digest)
     assert webspace_runtime._verify_expected_scenario_release(room, "editor", expectation)
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
     assert runtime_placement.attach_scenario_runtime(ctx, room, "editor", workspace=row, release_expectation=expectation)
     assert store.get_runtime_selection(room, app.application_id).release_digest == beta.release_digest

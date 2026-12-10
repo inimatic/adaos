@@ -1151,13 +1151,17 @@ class ApplicationStore:
     def list_runtime_selections(self) -> tuple[RuntimeSelection, ...]:
         return self.runtime_selection_snapshot(include_pending=False)[0]
 
-    def list_webspace_runtime_selections(self, webspace_id: str) -> tuple[RuntimeSelection, ...]:
+    def list_webspace_runtime_selections(
+        self, webspace_id: str, *, require_addressed: bool = False,
+    ) -> tuple[RuntimeSelection, ...]:
         """Read and verify only the placements belonging to one Webspace."""
         from .registry_navigation import NavigationProjectionUnavailable
 
         navigation = self._navigation_projection()
         candidates = navigation.selections_for_webspace(webspace_id)
         if candidates is None:
+            if require_addressed:
+                raise NavigationProjectionUnavailable("workspace_selection_projection_unprepared")
             # Compatibility for bootstrap/standalone stores with no prepared
             # profile. A dirty current scope raises rather than using it.
             started = time.perf_counter()
@@ -1172,6 +1176,25 @@ class ApplicationStore:
         if values != candidates or navigation.selections_for_webspace(webspace_id) != candidates:
             raise NavigationProjectionUnavailable("workspace_selection_authority_changed")
         return values
+
+    def detach_redundant_runtime_placement(self, expected: RuntimeSelection) -> str:
+        """Owner CAS for a single placement; retain an application-wide edition."""
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            channel = ApplicationRuntimeChannel(self.state_dir, expected.application_id)
+            values = self.list_application_runtime_selections(expected.application_id, require_addressed=True)
+            current = next((item for item in values if item.webspace_id == expected.webspace_id), None)
+            if current is None:
+                return "absent"
+            if current != expected:
+                raise RuntimeChannelConflict("Application placement changed before detachment")
+            if len(values) <= 1:
+                return "channel_anchor_retained"
+            # The current channel owns its transaction. Migration-era
+            # selections, when present, initialize it from the verified
+            # addressed Application cut, never a global scan.
+            return channel.detach_redundant_placement(expected, legacy=values)
 
     def list_application_runtime_selections(
         self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,

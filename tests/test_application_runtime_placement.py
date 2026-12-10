@@ -118,11 +118,72 @@ def test_open_ignores_locked_channel_of_unrelated_application(tmp_path, editor_a
     monkeypatch.setattr(runtime_placement, "observe_runtime_admission", lambda *_args, **_kwargs: {
         "admission": "admitted", "admission_kind": "installed_local_beta",
     })
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(is_dev=False))
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     with sqlite3.connect(other_channel.path) as lock:
         lock.execute("BEGIN EXCLUSIVE")
         assert runtime_placement.attach_scenario_runtime(ctx, "second", "editor", workspace=SimpleNamespace(is_dev=False))
     assert store.get_runtime_selection("second", "sample").release_digest == selected.release_digest
+
+
+def test_join_cannot_resurrect_a_tombstoned_workspace(placement, monkeypatch):
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: True)
+    with pytest.raises(TrialRuntimeUnavailable, match="Workspace no longer admits"):
+        runtime_placement.attach_scenario_runtime(
+            placement.ctx, "deleted", "editor", workspace=SimpleNamespace(is_dev=False),
+        )
+    assert placement.calls == []
+    assert [item.webspace_id for item in placement.channel.read()] == ["desktop"]
+
+
+def test_deleted_workspace_reconciliation_detaches_only_redundant_exact_placements(editor_application, monkeypatch):
+    from pathlib import Path
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.workspaces import index
+    from test_application_registry_navigation import release, selection
+
+    ctx = get_ctx()
+    store = ApplicationStore(Path(ctx.paths.state_dir()))
+    store.save_application(editor_application, expected_revision=0)
+    value = release(editor_application)
+    store.put_release(value)
+    keep = selection(value, room="retained")
+    removed = selection(value, room="deleted")
+    store.save_runtime_selection(keep, expected_revision=0)
+    store.save_runtime_selection(removed, expected_revision=0)
+    ApplicationRegistryProjection(store.state_dir).navigation.rebuild(store)
+    index.ensure_workspace("retained")
+    index.ensure_workspace("deleted")
+    with pytest.raises(ValueError, match="not a committed deletion"):
+        runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted", apply=True)
+    index.delete_workspace("deleted")
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections",
+                        lambda *_: pytest.fail("scoped cleanup enumerated unrelated channels"))
+    preview = runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted")
+    assert preview["applied"] is False and preview["placements"][0]["status"] == "detachable"
+    assert store.get_runtime_selection("deleted", editor_application.application_id) == removed
+    result = runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted", apply=True)
+    assert result["complete"] is True and result["placements"][0]["status"] == "detached"
+    assert store.list_webspace_runtime_selections("deleted", require_addressed=True) == ()
+    assert store.list_application_runtime_selections(editor_application.application_id, require_addressed=True) == (keep,)
+    assert runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted", apply=True)["complete"]
+
+    # The existing channel model cannot represent a selected edition with
+    # zero placements. Preserve that anchor rather than revoke the edition.
+    index.delete_workspace("retained")
+    last = runtime_placement.reconcile_deleted_workspace_placements(ctx, "retained", apply=True)
+    assert not last["complete"] and last["placements"][0]["status"] == "channel_anchor_retained"
+    assert store.get_runtime_selection("retained", editor_application.application_id) == keep
+
+
+def test_redundant_detach_rejects_changed_exact_selection(placement):
+    first = placement.channel.read()[0]
+    second = replace(first, webspace_id="second", revision=1)
+    placement.channel.select(second, expected_revision=0, join_existing=True)
+    with pytest.raises(RuntimeChannelConflict, match="changed before detachment"):
+        placement.channel.detach_redundant_placement(replace(second, revision=2))
+    assert len(placement.channel.read()) == 2
 
 
 def test_targeted_admission_preserves_ambiguity(placement, monkeypatch):

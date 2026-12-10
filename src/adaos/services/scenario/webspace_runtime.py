@@ -8506,6 +8506,21 @@ class WebspaceService:
             _log.warning("failed to delete webspace %s: %s", webspace_id, exc)
             return False
         try:
+            from adaos.services.applications.runtime_placement import reconcile_deleted_workspace_placements
+
+            placement_cleanup = await asyncio.to_thread(
+                reconcile_deleted_workspace_placements, self.ctx, webspace_id, apply=True,
+            )
+            if not placement_cleanup.get("complete"):
+                _log.warning(
+                    "deleted webspace placements require reconciliation webspace=%s observations=%s",
+                    webspace_id, placement_cleanup.get("placements"),
+                )
+        except Exception:
+            # The Workspace tombstone is already committed. Do not report
+            # an undeletion or retire a global edition to hide cleanup debt.
+            _log.warning("deleted webspace placement cleanup unavailable webspace=%s", webspace_id, exc_info=True)
+        try:
             from adaos.services.yjs.gateway import reset_live_webspace_room  # pylint: disable=import-outside-toplevel
             from adaos.services.yjs.store import reset_ystore_for_webspace_async  # pylint: disable=import-outside-toplevel
  
