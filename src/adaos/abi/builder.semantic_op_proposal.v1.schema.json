@@ -10,6 +10,9 @@
     "message": {"type": "string", "maxLength": 512},
     "ops": {"type": "array", "maxItems": 16, "items": {"anyOf": [
       {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "value"],
+       "properties": {"kind": {"const": "surface.inspection.selection.set"}, "ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9_.-]+$", "maxLength": 250},
+         "value": {"anyOf": [{"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}, {"type": "null"}]}}},
+      {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "value"],
        "properties": {"kind": {"const": "command.guard.value.set"}, "ref": {"type": "string", "pattern": "^command:[A-Za-z0-9_.-]+$", "maxLength": 250},
          "value": {"type": ["string", "number", "boolean"], "maxLength": 128}}},
       {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "locale", "text"],

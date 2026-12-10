@@ -8,7 +8,7 @@ from typing import Any
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA, proposal_contract, compiler_digest
-from .semantic_graph import _read, digest
+from .semantic_graph import INSPECTION_PROPERTY, INSPECTION_SELECTION, _read, digest
 from .run_observability import execution_metrics_from_llm
 from .workflow import BuilderWorkflowError
 
@@ -22,6 +22,9 @@ Read-only dependency descriptors explain current labels; they grant no write aut
 command.guard.value.set edits only the value of an admitted existing simple equals
 predicate within its declared typed domain. Preserve its field, operator, required
 inputs, fixed effects, confirmation and every other command obligation.
+An admitted fixture inspection selection changes only its exact local default
+among the declared eligible ids (or null); it does not change owner observations
+or acceptance. Core derives the matching proof. Never invent a fixture or owner.
 Do not change ids, records, relationships or other unadmitted properties.
 If the request is ambiguous, return clarification and no operations. If it requires
 an unadmitted operation, return unsupported and no operations. Do not guess a target.
@@ -42,6 +45,22 @@ def provider_contract(admission: Mapping[str, Any]) -> dict[str, Any]:
         if kind not in admission['operation_kinds']:
             continue
         props['kind'].update(type='string', enum=[kind])
+        if kind == INSPECTION_SELECTION:
+            for mask in admission['write_masks']:
+                if INSPECTION_PROPERTY not in mask['properties']:
+                    continue
+                selected = copy.deepcopy(variant)
+                fields = selected['properties']
+                fields['ref'] = {'type': 'string', 'enum': [mask['ref']]}
+                target = next(item for item in admission['context']['targets'] if item['ref'] == mask['ref'])
+                values = target['allowed_values'][INSPECTION_PROPERTY]
+                choices = [value for value in values if value is not None]
+                fields['value'] = {'anyOf': [
+                    *([{'type': 'string', 'enum': choices}] if choices else []),
+                    {'type': 'null'},
+                ]}
+                admitted.append(selected)
+            continue
         if kind == 'view.scope.value.set':
             for mask in admission['write_masks']:
                 for prop in mask['properties']:

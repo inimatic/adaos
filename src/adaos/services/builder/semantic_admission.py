@@ -14,7 +14,11 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
-from .semantic_graph import SemanticGraphService, _read, _label, _view, digest, reduce_graph, verify_baseline, scope_filter, scope_property, scope_values, guard_condition, guard_values
+from .semantic_graph import (
+    INSPECTION_PROPERTY, INSPECTION_SELECTION, SemanticGraphService, _read, _label, _view,
+    digest, reduce_graph, verify_baseline, scope_filter, scope_property, scope_values,
+    guard_condition, guard_values, inspection_surface, inspection_values, operation_property,
+)
 from .semantic_inspector import semantic_refs, dependency_refs
 from .semantic_ui import _operation_root
 from .workflow import BuilderWorkflowError, _LOCK
@@ -22,7 +26,8 @@ from .workflow import BuilderWorkflowError, _LOCK
 ADMISSION_SCHEMA = 'adaos.builder.semantic_admission.v1'
 PROPOSAL_SCHEMA = 'adaos.builder.semantic_op_proposal.v1'
 OPTION_SET_SCHEMA = 'adaos.builder.semantic_option_set.v1'
-SUPPORTED = ('label.set', 'view.fields.reorder', 'view.scope.value.set', 'command.guard.value.set')
+DEFAULT_SUPPORTED = ('label.set', 'view.fields.reorder', 'view.scope.value.set', 'command.guard.value.set')
+SUPPORTED = (*DEFAULT_SUPPORTED, INSPECTION_SELECTION)
 
 
 def compiler_digest():
@@ -97,7 +102,7 @@ class SemanticAdmissionService:
 
     def begin(self, *, project_ref: str, instruction: str, source_message_id: str,
               write_refs: Sequence[str] | None = None, write_properties: Mapping[str, Sequence[str]] | None = None,
-              operation_kinds: Sequence[str] = SUPPORTED,
+              operation_kinds: Sequence[str] = DEFAULT_SUPPORTED,
               max_ops: int = 1) -> dict[str, Any]:
         if (not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1000
                 or not isinstance(source_message_id, str) or not source_message_id.strip() or len(source_message_id) > 240):
@@ -132,10 +137,15 @@ class SemanticAdmissionService:
             for node in nodes:
                 if requested_refs is not None and node['ref'] not in requested_refs:
                     continue
+                # Expanding the inspector's read inventory never implicitly
+                # widens an established label/column write admission.
+                if node['kind'] == 'surface' and (requested_properties is None or node['ref'] not in requested_properties):
+                    continue
                 properties = [value for value in node['supported_writes']
                               if (value == 'field_refs' and 'view.fields.reorder' in kinds)
                               or (value.startswith('scope_filters.') and 'view.scope.value.set' in kinds)
                               or (value == 'guard.when.value' and 'command.guard.value.set' in kinds)
+                              or (value == INSPECTION_PROPERTY and INSPECTION_SELECTION in kinds)
                               or (value.startswith(('title.', 'label.')) and 'label.set' in kinds)]
                 if not properties:
                     continue
@@ -152,6 +162,8 @@ class SemanticAdmissionService:
                         values[prop] = copy.deepcopy(scope_filter(document, node['ref'], prop[len('scope_filters.'):-len('.value')])['value'])
                     elif prop == 'field_refs':
                         values[prop] = copy.deepcopy(_view(document, node['ref'])['field_refs'])
+                    elif prop == INSPECTION_PROPERTY:
+                        values[prop] = inspection_surface(document, node['ref'])['fixture']['initial_selection_ref']
                     else:
                         values[prop] = _label(document, node['ref'])[prop.partition('.')[2]]
                 masks.append({'ref': node['ref'], 'properties': properties})
@@ -159,6 +171,8 @@ class SemanticAdmissionService:
                     for prop in properties if prop.startswith('scope_filters.')}
                 if 'guard.when.value' in properties:
                     allowed_values['guard.when.value'] = guard_values(document, node['ref'])
+                if INSPECTION_PROPERTY in properties:
+                    allowed_values[INSPECTION_PROPERTY] = inspection_values(document, node['ref'])
                 descriptors.append({**node, 'values': values, **({'allowed_values': allowed_values} if allowed_values else {})})
             if not masks or (requested_refs is not None and {row['ref'] for row in masks} != set(requested_refs)):
                 raise BuilderWorkflowError('requested write scope includes unsupported or unknown semantic refs')
@@ -179,8 +193,11 @@ class SemanticAdmissionService:
                     'read_scope': 'descriptors_for_existing_labels_table_field_order_and_permanent_scope',
                     'preservation': 'Core validates the complete source, runtime, locales and protected semantics.'}}
             record['admission_digest'] = digest(record)
-            from adaos.services.ui_component_contracts import project_component_contract
-            record['component_snapshot'] = project_component_contract()
+            from adaos.services.ui_component_contracts import component_family_snapshot, project_component_contract
+            surface_edit = any(mask['ref'].startswith('surface:') for mask in masks)
+            if surface_edit:
+                record['context']['read_scope'] = 'descriptors_for_admitted_fixture_surface_and_existing_properties'
+            record['component_snapshot'] = component_family_snapshot() if surface_edit else project_component_contract()
             from .authoring_discovery import component_authoring_discovery
             record['authoring_discovery'] = component_authoring_discovery(document, masks, record['component_snapshot'],
                 editable=gate['capabilities']['can_edit_prototype'])
@@ -238,9 +255,7 @@ class SemanticAdmissionService:
         working = copy.deepcopy(document)
         for seq, proposed in enumerate(proposal['ops'], 1):
             kind, ref = proposed['kind'], proposed['ref']
-            prop = (('title' if ref.startswith('view:') else 'label') + '.' + proposed.get('locale', '') if kind == 'label.set'
-                else 'guard.when.value' if kind == 'command.guard.value.set'
-                else scope_property(proposed['field_ref']) if kind == 'view.scope.value.set' else 'field_refs')
+            prop = operation_property(proposed)
             if kind not in retained['operation_kinds'] or prop not in masks.get(ref, set()):
                 raise BuilderWorkflowError('proposal is outside the Core-admitted property write set')
             op = {'seq': seq, 'kind': kind, 'ref': ref}
@@ -250,6 +265,8 @@ class SemanticAdmissionService:
                 op.update(field_ref=proposed['field_ref'], expected=copy.deepcopy(scope_filter(working, ref, proposed['field_ref'])['value']), value=copy.deepcopy(proposed['value']))
             elif kind == 'command.guard.value.set':
                 op.update(expected=copy.deepcopy(guard_condition(working, ref)['value']), value=copy.deepcopy(proposed['value']))
+            elif kind == INSPECTION_SELECTION:
+                op.update(expected=inspection_surface(working, ref)['fixture']['initial_selection_ref'], value=proposed['value'])
             else:
                 op.update(expected=copy.deepcopy(_view(working, ref)['field_refs']), field_refs=copy.deepcopy(proposed['field_refs']))
             working = reduce_graph(working, [dict(op, seq=1)], write_refs=[ref])['semantic_document']
@@ -424,6 +441,14 @@ class SemanticAdmissionService:
                     if original != updated:
                         _view(expected, ref)['field_refs'] = copy.deepcopy(updated)
                         ops.append({'kind': 'view.fields.reorder', 'ref': ref, 'field_refs': copy.deepcopy(updated)})
+                elif prop == INSPECTION_PROPERTY:
+                    original = inspection_surface(before, ref)['fixture']['initial_selection_ref']
+                    updated = inspection_surface(after, ref)['fixture']['initial_selection_ref']
+                    if original != updated:
+                        target = inspection_surface(expected, ref)
+                        target['fixture']['initial_selection_ref'] = updated
+                        target['proof']['selected_ref'] = updated
+                        ops.append({'kind': INSPECTION_SELECTION, 'ref': ref, 'value': updated})
                 elif prop.startswith('scope_filters.'):
                     field_ref = prop[len('scope_filters.'):-len('.value')]
                     original, updated = scope_filter(before, ref, field_ref)['value'], scope_filter(after, ref, field_ref)['value']

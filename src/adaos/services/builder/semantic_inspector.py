@@ -19,7 +19,8 @@ def field_ref(resource_id: str, identity: str) -> str:
 
 
 def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
-    from .semantic_graph import supports_field_order, scope_property
+    from .semantic_graph import INSPECTION_PROPERTY, supports_field_order, scope_property
+    from .semantic_surfaces import load_workspace_component_contract
     from .semantic_graph_model import semantic_document_to_graph
     nodes = []
     keys = Counter()
@@ -99,6 +100,14 @@ def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
             [f"view:{view['id']}", *[field_ref(view['resource_ref'], ref) for ref in fields]],
             ['guard.when.value'] if isinstance(guard.get('when'), Mapping) and set(guard['when']) == {'field_ref', 'operator', 'value'}
                 and guard['when']['operator'] == 'equals' else [])
+    mappings = load_workspace_component_contract()["surface_mappings"]
+    for surface in document.get("capability_surfaces", []):
+        if surface.get("binding_mode") != "fixture" or surface["capability_ref"] not in mappings:
+            continue
+        writes = label_writes(surface["title"], "title")
+        if surface["capability_ref"] == "ui.list":
+            writes.append(INSPECTION_PROPERTY)
+        add("surface:" + surface["id"], "surface", surface["title"], writes=writes)
     # The public inspector intentionally exposes only the currently editable
     # bounded subset, but its read dependencies come from the same canonical
     # graph used by compilation and reduction.  Graph-only nodes (layout,

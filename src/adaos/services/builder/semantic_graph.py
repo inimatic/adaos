@@ -1,6 +1,8 @@
 """Core-owned, bounded semantic edits and retained transaction recovery.
 
-This slice supports existing labels and table column order. It does not execute
+This slice supports bounded presentation and fixture-local edits. Workspace
+composition topology operations are pure candidates for a reviewed design
+revision, never an implicit change of an accepted Brief. It does not execute
 Application commands, alter resource schemas, or provide distributed authorship.
 """
 from __future__ import annotations
@@ -25,6 +27,11 @@ SCHEMA = "adaos.builder.semantic_graph_change.v1"
 JOURNAL_SCHEMA = "adaos.builder.semantic_graph_transaction.v1"
 REDUCER = "semantic_graph.labels.v1"
 BOUNDED_REDUCER = "semantic_graph.bounded.v1"
+INSPECTION_SELECTION = "surface.inspection.selection.set"
+INSPECTION_PROPERTY = "fixture.initial_selection_ref"
+WORKSPACE_LAYOUT_OPERATIONS = frozenset({
+    "workspace.group.members.reorder", "workspace.mode.regions.set", "workspace.initial_mode.set",
+})
 _BASELINE_COMPILE_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
 
@@ -98,15 +105,70 @@ def guard_values(document, ref):
         not any(scope_value_equal(value, other) for other in values[:index])]
 
 
+def fixture_surface(document: Mapping[str, Any], ref: str) -> dict[str, Any]:
+    kind, _, identity = ref.partition(":")
+    from .semantic_surfaces import load_workspace_component_contract
+    mappings = load_workspace_component_contract()["surface_mappings"]
+    matches = [surface for surface in document.get("capability_surfaces", [])
+               if kind == "surface" and surface["id"] == identity
+               and surface.get("binding_mode") == "fixture" and surface["capability_ref"] in mappings]
+    if len(matches) != 1:
+        raise BuilderWorkflowError("semantic surface ref must resolve to an admitted fixture surface")
+    return matches[0]
+
+
+def inspection_surface(document: Mapping[str, Any], ref: str) -> dict[str, Any]:
+    surface = fixture_surface(document, ref)
+    if surface["capability_ref"] != "ui.list":
+        raise BuilderWorkflowError("inspection edit requires an admitted fixture inspection")
+    return surface
+
+
+def inspection_values(document: Mapping[str, Any], ref: str) -> list[str | None]:
+    surface = inspection_surface(document, ref)
+    return [None, *[item["id"] for item in surface["fixture"]["items"] if item["eligible"]]]
+
+
+def label_property(ref: str) -> str:
+    return "title" if ref.startswith(("view:", "surface:")) else "label"
+
+
+def operation_property(operation: Mapping[str, Any]) -> str:
+    kind = operation["kind"]
+    if kind == "label.set":
+        return label_property(operation["ref"]) + "." + operation["locale"]
+    if kind == "command.guard.value.set":
+        return "guard.when.value"
+    if kind == "view.scope.value.set":
+        return scope_property(operation["field_ref"])
+    if kind == INSPECTION_SELECTION:
+        return INSPECTION_PROPERTY
+    if kind == "workspace.group.members.reorder":
+        return "members"
+    if kind == "workspace.mode.regions.set":
+        return "region_refs"
+    if kind == "workspace.initial_mode.set":
+        return "mode_switcher.initial_mode"
+    return "field_refs"
+
+
 def operation_write_set(ops: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Derive actual property writes from checked operations, never caller claims."""
-    return [{"seq": item["seq"], "kind": item["kind"], "ref": item["ref"],
-             "property": ("title" if item["ref"].startswith("view:") else "label") + "." + item["locale"]
-                         if item["kind"] == "label.set" else 'guard.when.value' if item['kind'] == 'command.guard.value.set'
-                         else scope_property(item['field_ref']) if item['kind'] == 'view.scope.value.set' else "field_refs",
-             "before": copy.deepcopy(item["expected"]),
-             "after": copy.deepcopy(item["text"] if item["kind"] == "label.set" else item['value'] if item['kind'] in ('view.scope.value.set', 'command.guard.value.set') else item["field_refs"])}
-            for item in ops]
+    rows = []
+    for item in ops:
+        kind = item["kind"]
+        value_key = {"label.set": "text", "view.fields.reorder": "field_refs",
+                     "workspace.group.members.reorder": "member_refs",
+                     "workspace.mode.regions.set": "region_refs"}.get(kind, "value")
+        row = {"seq": item["seq"], "kind": kind, "ref": item["ref"],
+               "property": operation_property(item), "before": copy.deepcopy(item["expected"]),
+               "after": copy.deepcopy(item[value_key])}
+        if kind == INSPECTION_SELECTION:
+            # The representative proof is a deterministic consequence of the
+            # same local selection, never a separate model-supplied write.
+            row["derived_properties"] = ["proof.selected_ref"]
+        rows.append(row)
+    return rows
 
 
 def digest(value: Any) -> str:
@@ -131,6 +193,8 @@ def _label(document: Mapping[str, Any], ref: str) -> dict[str, Any]:
     kind, _, identity = ref.partition(":")
     if kind == "view":
         candidates = [item["title"] for item in document["views"] if item["id"] == identity]
+    elif kind == "surface":
+        candidates = [fixture_surface(document, ref)["title"]]
     elif kind == "field":
         candidates = [field["label"] for resource in document["resources"] for field in resource["fields"]
                       if (field['id'] if str(field['id']).startswith(f"{resource['id']}.")
@@ -183,6 +247,58 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             raise BuilderWorkflowError("semantic operation sequence must be contiguous")
         if operation["ref"] not in write_refs:
             raise BuilderWorkflowError("semantic operation is outside the admitted write scope")
+        kind = operation["kind"]
+        if kind == INSPECTION_SELECTION:
+            surface = inspection_surface(document, operation["ref"])
+            current = surface["fixture"]["initial_selection_ref"]
+            if current != operation["expected"]:
+                raise BuilderWorkflowError("semantic inspection precondition failed")
+            value = operation["value"]
+            if value not in inspection_values(document, operation["ref"]):
+                raise BuilderWorkflowError("inspection selection must retain an eligible exact fixture identity")
+            inverse.append({**operation, "expected": value, "value": current})
+            target = nodes[operation["ref"]]["payload"]
+            target["fixture"]["initial_selection_ref"] = value
+            target["proof"]["selected_ref"] = value
+            result = canonicalize_semantic_graph(result)
+            continue
+        if kind in WORKSPACE_LAYOUT_OPERATIONS:
+            # Pure graph edits preserve all owner payloads. A modified accepted
+            # design is validated/reviewed through the full candidate path
+            # before it can become the current Prototype.
+            node = nodes.get(operation["ref"])
+            if not node:
+                raise BuilderWorkflowError("workspace graph ref must resolve exactly once")
+            target = node["payload"]
+            if kind == "workspace.group.members.reorder":
+                if node["kind"] != "workspace_group":
+                    raise BuilderWorkflowError("workspace edit requires an existing group")
+                members = {member["ref"]: member for member in target["members"]}
+                order = list(members)
+                if order != operation["expected"]:
+                    raise BuilderWorkflowError("semantic group order precondition failed")
+                if set(order) != set(operation["member_refs"]):
+                    raise BuilderWorkflowError("group reorder must preserve exactly the existing members and slots")
+                inverse.append({**operation, "expected": list(operation["member_refs"]), "member_refs": order})
+                target["members"] = [members[ref] for ref in operation["member_refs"]]
+            elif kind == "workspace.mode.regions.set":
+                if node["kind"] != "workspace_mode":
+                    raise BuilderWorkflowError("workspace edit requires an existing mode")
+                current = list(target["region_refs"])
+                if current != operation["expected"]:
+                    raise BuilderWorkflowError("semantic mode region precondition failed")
+                inverse.append({**operation, "expected": list(operation["region_refs"]), "region_refs": current})
+                target["region_refs"] = list(operation["region_refs"])
+            else:
+                if node["kind"] != "workspace_composition" or target.get("mode_switcher") is None:
+                    raise BuilderWorkflowError("workspace edit requires an existing mode switcher")
+                current = target["mode_switcher"]["initial_mode"]
+                if current != operation["expected"]:
+                    raise BuilderWorkflowError("semantic initial mode precondition failed")
+                inverse.append({**operation, "expected": operation["value"], "value": current})
+                target["mode_switcher"]["initial_mode"] = operation["value"]
+            result = canonicalize_semantic_graph(result)
+            continue
         if operation['kind'] == 'command.guard.value.set':
             condition = guard_condition(document, operation['ref'])
             if digest(condition['value']) != digest(operation['expected']):
@@ -235,7 +351,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
         if not operation["text"].strip():
             raise BuilderWorkflowError("semantic label cannot be blank")
         inverse.append({**operation, "expected": operation["text"], "text": label[locale]})
-        property_name = "title" if operation["ref"].startswith("view:") else "label"
+        property_name = label_property(operation["ref"])
         if operation["ref"] not in nodes or property_name not in nodes[operation["ref"]]["payload"]:
             raise BuilderWorkflowError("semantic graph label node is missing")
         nodes[operation["ref"]]["payload"][property_name][locale] = operation["text"]
@@ -487,6 +603,11 @@ class SemanticGraphService:
                 revision = self.workflow.current_prototype_revision("scenario", object_id)
                 packet.update(status="verified", source_revision=revision, base_hash=digest(document),
                               refs=refs, ref_count=len(refs), read_refs=sorted(item["ref"] for item in refs))
+                if any(item["kind"] == "surface" for item in refs):
+                    packet["inventory_scope"] = "resources_fields_views_relationships_commands_surfaces"
+                    if any(INSPECTION_PROPERTY in item["supported_writes"] for item in refs):
+                        packet["supported_operations"].append(INSPECTION_SELECTION)
+                        packet["supported_operations_text"] += ", " + INSPECTION_SELECTION
                 path = self._file(root, f"ui_revisions/{revision}.json")
                 retained = _read(path) if path.is_file() else {}
                 receipt = retained.get("semantic_transaction") or {}
@@ -634,6 +755,10 @@ class SemanticGraphService:
             Draft202012Validator(_contract()).validate(value)
         except ValidationError as exc:
             raise BuilderWorkflowError(f"invalid semantic transaction: {exc.message}") from exc
+        if any(op["kind"] in WORKSPACE_LAYOUT_OPERATIONS for op in value["ops"]):
+            raise BuilderWorkflowError("workspace composition changes require a reviewed accepted design through the full candidate path")
+        if any(op["ref"].startswith("surface:") for op in value["ops"]) and "admission" not in value:
+            raise BuilderWorkflowError("fixture surface edits require an explicit Core-issued property admission")
         object_id = value["project_ref"].partition(":")[2]
         root = self.workflow.project_root("scenario", object_id)
         operation_root = _operation_root(self.workflow, value["project_ref"])

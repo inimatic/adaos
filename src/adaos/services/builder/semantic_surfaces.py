@@ -109,6 +109,8 @@ def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]
             selected = fixture["initial_selection_ref"]
             if len(ids) != len(set(ids)) or selected is not None and selected not in ids:
                 report("inspection_identity_invalid", "Inspection uses distinct record identities and an exact retained selection")
+            if selected is not None and not any(item["id"] == selected and item["eligible"] for item in fixture["items"]):
+                report("inspection_selection_ineligible", "Initial inspection must select an eligible retained record or be empty")
             if proof["selected_ref"] != selected or proof["item_count"] != len(ids):
                 report("state_proof_mismatch", "Inspection proof must match the fixture selection and count")
         elif kind == "metric_value":

@@ -115,6 +115,7 @@ def admit(*, project_ref: str, instruction: str, source_message_id: str, write_r
         selected = [prop for properties in (write_properties or {}).values() for prop in properties]
         operation_kinds = (sorted({('view.scope.value.set' if prop.startswith('scope_filters.') else
             'command.guard.value.set' if prop == 'guard.when.value' else
+            'surface.inspection.selection.set' if prop == 'fixture.initial_selection_ref' else
             'view.fields.reorder' if prop == 'field_refs' else 'label.set') for prop in selected})
             if selected else ['label.set', 'view.fields.reorder'])
     return SemanticAdmissionService.from_context().begin(project_ref=project_ref, instruction=instruction,

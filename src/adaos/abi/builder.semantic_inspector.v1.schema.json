@@ -15,8 +15,8 @@
     "ref_count": {"type": "integer", "minimum": 0, "maximum": 1024},
     "write_count": {"type": "integer", "minimum": 0, "maximum": 16},
     "read_scope": {"const": "full_semantic_source_and_effective_compiled_ui"},
-    "inventory_scope": {"const": "resources_fields_views_relationships_commands"},
-    "supported_operations": {"type": "array", "items": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set"]}, "maxItems": 4, "uniqueItems": true},
+    "inventory_scope": {"enum": ["resources_fields_views_relationships_commands", "resources_fields_views_relationships_commands_surfaces"]},
+    "supported_operations": {"type": "array", "items": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set", "surface.inspection.selection.set"]}, "maxItems": 5, "uniqueItems": true},
     "supported_operations_text": {"type": "string", "maxLength": 240},
     "read_refs": {"$ref": "#/$defs/refs"},
     "dependency_refs": {"$ref": "#/$defs/refs"},
@@ -31,15 +31,15 @@
   },
   "$defs": {
     "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-    "ref": {"type": "string", "pattern": "^(resource|field|view|relationship|command):[A-Za-z0-9_.-]+$", "maxLength": 250},
+    "ref": {"type": "string", "pattern": "^(resource|field|view|relationship|command|surface):[A-Za-z0-9_.-]+$", "maxLength": 250},
     "refs": {"type": "array", "maxItems": 1024, "uniqueItems": true, "items": {"$ref": "#/$defs/ref"}},
-    "property": {"anyOf": [{"enum": ["title.en", "title.ru", "label.en", "label.ru", "field_refs", "guard.when.value"]}, {"type": "string", "pattern": "^scope_filters\\.[A-Za-z0-9_.-]+\\.value$"}]},
+    "property": {"anyOf": [{"enum": ["title.en", "title.ru", "label.en", "label.ru", "field_refs", "guard.when.value", "fixture.initial_selection_ref"]}, {"type": "string", "pattern": "^scope_filters\\.[A-Za-z0-9_.-]+\\.value$"}]},
     "node": {
       "type": "object", "additionalProperties": false,
       "required": ["ref", "kind", "label_en", "label_ru", "dependencies", "supported_writes", "dependencies_text", "writes_text"],
       "properties": {
         "ref": {"$ref": "#/$defs/ref"},
-        "kind": {"enum": ["resource", "field", "identity_field", "view", "relationship", "command"]},
+        "kind": {"enum": ["resource", "field", "identity_field", "view", "relationship", "command", "surface"]},
         "label_en": {"type": "string", "maxLength": 240},
         "label_ru": {"type": "string", "maxLength": 240},
         "dependencies": {"$ref": "#/$defs/refs"},
@@ -53,13 +53,14 @@
       "required": ["seq", "kind", "ref", "property", "before", "after", "before_text", "after_text"],
       "properties": {
         "seq": {"type": "integer", "minimum": 1, "maximum": 16},
-        "kind": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set"]},
+        "kind": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set", "surface.inspection.selection.set"]},
         "ref": {"$ref": "#/$defs/ref"}, "property": {"$ref": "#/$defs/property"},
         "before": {"$ref": "#/$defs/value"}, "after": {"$ref": "#/$defs/value"},
-        "before_text": {"type": "string", "maxLength": 5000}, "after_text": {"type": "string", "maxLength": 5000}
+        "before_text": {"type": "string", "maxLength": 5000}, "after_text": {"type": "string", "maxLength": 5000},
+        "derived_properties": {"const": ["proof.selected_ref"]}
       }
     },
-    "value": {"oneOf": [{"type": "string", "maxLength": 240}, {"type": "number"}, {"type": "boolean"}, {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 160}}]},
+    "value": {"oneOf": [{"type": "string", "maxLength": 240}, {"type": "number"}, {"type": "boolean"}, {"type": "null"}, {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 160}}]},
     "transaction": {
       "type": "object", "additionalProperties": false,
       "required": ["transaction_id", "change_id", "source_revision", "revision", "base_hash", "semantic_digest", "reducer", "status"],
