@@ -3871,7 +3871,7 @@ class SkillManager:
             self._load_runtime_data_projections(data, skill_name=name)
         else:
             from adaos.services.applications.invocation_execution import (
-                verify_component_binding, verify_current_invocation_access,
+                validate_component_input, verify_component_binding, verify_current_invocation_access,
             )
 
             verify_component_binding(self, envelope.binding, status=status, manifest=data)
@@ -3884,6 +3884,12 @@ class SkillManager:
         if not tool_spec:
             available = ", ".join(sorted(tools)) or "<none>"
             raise KeyError(f"tool '{target_tool}' not found (available: {available})")
+
+        if envelope is not None:
+            # Validate the actual argument mapping against the same sealed
+            # manifest used for admission. Invalid inputs must never cross
+            # the durable acceptance/effect boundary.
+            validate_component_input(data, target_tool, payload)
 
         module = tool_spec.get("module")
         attr = tool_spec.get("callable") or target_tool

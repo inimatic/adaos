@@ -99,6 +99,7 @@
         "deadline_exceeded",
         "execution_failed",
         "idempotency_conflict",
+        "invalid_input",
         "not_authorized",
         "outcome_unknown",
         "result_unavailable",

@@ -4420,9 +4420,20 @@ async def _execute_exact_local_invocation(
                        if accepted else journal_failure)
             observed = attempt.finish("outcome_unknown" if accepted else "failed",
                                       failure_code=failure.code, persist=False)
+        # Retain the actual failure site for diagnosis without storing the
+        # exception message, source path, argument values or traceback locals.
+        failure_frame = exc.__traceback__
+        while failure_frame is not None and failure_frame.tb_next is not None:
+            failure_frame = failure_frame.tb_next
+        failure_site = (
+            f"{Path(failure_frame.tb_frame.f_code.co_filename).name}:"
+            f"{failure_frame.tb_frame.f_code.co_name}:{failure_frame.tb_lineno}"
+            if failure_frame is not None else "-"
+        )
         _log.warning(
-            "admitted invocation failed invocation=%s attempt=%s accepted=%s failure=%s reason=%s exception=%s",
-            envelope.invocation_id, observed.attempt_id, accepted, failure.code, failure.reason, type(exc).__name__,
+            "admitted invocation failed invocation=%s attempt=%s accepted=%s failure=%s reason=%s exception=%s site=%s",
+            envelope.invocation_id, observed.attempt_id, accepted, failure.code, failure.reason,
+            type(exc).__name__, failure_site[:160],
         )
         error = invocation_failure_http(failure)
         error.detail = {**error.detail, "invocation_id": envelope.invocation_id,

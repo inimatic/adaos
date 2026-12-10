@@ -57,6 +57,7 @@ def invocation_failure_http(exc: InvocationAdmissionError) -> HTTPException:
         "deadline_exceeded": 408,
         "cancelled": 409,
         "idempotency_conflict": 409,
+        "invalid_input": 422,
         "outcome_unknown": 409,
         "result_unavailable": 409,
         "execution_failed": 500,

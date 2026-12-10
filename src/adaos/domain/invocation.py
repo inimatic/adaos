@@ -33,7 +33,7 @@ FailureCode = Literal[
     "context_missing", "context_stale", "context_ambiguous",
     "authority_invalid", "not_authorized", "binding_unavailable",
     "binding_mismatch", "deadline_exceeded", "cancelled",
-    "idempotency_conflict", "outcome_unknown", "result_unavailable", "execution_failed",
+    "idempotency_conflict", "invalid_input", "outcome_unknown", "result_unavailable", "execution_failed",
 ]
 FAILURE_CODES = frozenset(get_args(FailureCode))
 

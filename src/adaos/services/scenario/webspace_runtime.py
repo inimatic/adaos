@@ -5760,11 +5760,29 @@ def observe_invocation_materialization(
     from adaos.services.yjs.projection_convergence import invocation_surface
 
     current = _RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, webspace_id)
+    committed_navigation_id = None
     if isinstance(current, Mapping) and (
         current.get("pending") or current.get("status") not in {None, "ready"}
     ):
-        raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
-    return invocation_surface(webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id)
+        # Navigation publication commits the exact Application generation
+        # before listing synchronization, workflow and final diagnostics.
+        # Those trailing phases must not reject the new page's first reads.
+        # Invalidation, reseed, failure and uncommitted navigation still fence
+        # invocations. The projection owner checks this request under its lock.
+        if (
+            current.get("status") == "running"
+            and current.get("action") == "scenario_switch_rebuild"
+            and current.get("scenario_id") == scenario_id
+            and isinstance(current.get("request_id"), str)
+            and current["request_id"]
+        ):
+            committed_navigation_id = current["request_id"]
+        else:
+            raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
+    return invocation_surface(
+        webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
+        committed_navigation_id=committed_navigation_id,
+    )
 
 
 async def commit_cached_startup_materializations_after_promotion() -> dict[str, Any]:

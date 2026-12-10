@@ -579,6 +579,7 @@ def snapshot(webspace: str) -> dict[str, Any]:
 def invocation_surface(
     webspace: str, generation: str, scenario_id: str, *,
     modal_id: str | None = None, launcher_id: str | None = None,
+    committed_navigation_id: str | None = None,
 ) -> MaterializationLaunchObservation:
     """Read one actual resolver publication, never browser/room metadata.
 
@@ -595,6 +596,16 @@ def invocation_surface(
         navigation = current_navigation_projection(webspace)
         if not navigation["ready"] or navigation["scenario_id"] != scenario_id:
             raise InvocationAdmissionError("context_stale", "navigation_pending")
+        if committed_navigation_id is not None and (
+            navigation["reason"] != "projected_navigation"
+            or navigation["request_id"] != committed_navigation_id
+            or current.get("navigation_id") != committed_navigation_id
+            or current.get("complete") is not True
+        ):
+            # A scenario switch may still be doing post-publication work.
+            # Only its own committed resolver receipt qualifies, not the
+            # previous retained scenario or an earlier navigation.
+            raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
         surfaces = current.get("_launch_surfaces")
         if surfaces is None:
             raise InvocationAdmissionError("context_missing", "materialization_origin_unqualified")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 from pathlib import Path
 from typing import Any, Mapping
@@ -22,6 +23,119 @@ from .invocation_authority import ComponentRequirement, SelectedAuthority
 
 
 _MAX_RESOLVED_MANIFEST_BYTES = 8 * 1024 * 1024
+# The UI and tool bridge still attach these routing/context fields to the
+# argument mapping. A closed application input schema does not have to repeat
+# them. If the application declares a field, validate it like any other input.
+_TRANSPORT_INPUT_FIELDS = frozenset({
+    "_meta", "webspace_id", "workspace_id", "scenario_id", "current_scenario",
+    "node_id", "target_node_id", "controller_endpoint_id",
+    "controller_surface_instance_id", "controller_device_ref",
+    "controller_playback_target_id",
+})
+
+
+def _input_validation_reason(error: Any) -> str:
+    """Report only schema-owned field names and the failed constraint."""
+    import re
+
+    path = list(error.absolute_schema_path)
+    fields = [
+        str(path[index + 1])
+        for index, part in enumerate(path[:-1])
+        if part == "properties"
+    ]
+    if error.validator == "required" and isinstance(error.instance, Mapping):
+        missing = next((field for field in error.validator_value if field not in error.instance), None)
+        if missing is not None:
+            fields.append(str(missing))
+    # Do not expose input values, dynamic map keys, or instance reprs.
+    field = ".".join(fields) if fields else "arguments"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", field):
+        field = "arguments"
+    constraint = str(error.validator or "invalid")
+    if not re.fullmatch(r"[A-Za-z0-9_]+", constraint):
+        constraint = "invalid"
+    return f"input_schema_invalid:{field[:45]}:{constraint[:25]}"
+
+
+def _compile_input_contract(schema: dict[str, Any] | bool):
+    from jsonschema import Draft202012Validator, FormatChecker
+    from referencing import Registry
+    from referencing.jsonschema import DRAFT202012
+
+    Draft202012Validator.check_schema(schema)
+    registry = Registry()
+    resolver = registry.resolver_with_root(DRAFT202012.create_resource(schema))
+    declared = set()
+    branches = [(schema, resolver)]
+    seen = set()
+    def enqueue(item, current):
+        branches.append((item, current.in_subresource(DRAFT202012.create_resource(item))))
+
+    while branches:
+        branch, current = branches.pop()
+        if not isinstance(branch, Mapping) or id(branch) in seen:
+            continue
+        seen.add(id(branch))
+        declared.update((branch.get("properties") or {}).keys())
+        declared.update(branch.get("required") or ())
+        for key in ("allOf", "anyOf", "oneOf"):
+            for item in branch.get(key) or ():
+                enqueue(item, current)
+        for key in ("if", "then", "else"):
+            if key in branch:
+                enqueue(branch[key], current)
+        for item in (branch.get("dependentSchemas") or {}).values():
+            enqueue(item, current)
+        for key in ("$ref", "$dynamicRef"):
+            if key in branch:
+                resolved = current.lookup(branch[key])
+                branches.append((resolved.contents, resolved.resolver))
+    return Draft202012Validator(
+        schema, registry=registry, format_checker=FormatChecker(),
+    ), frozenset(declared)
+
+
+@lru_cache(maxsize=128)
+def _cached_input_contract(schema_bytes: bytes):
+    return _compile_input_contract(json.loads(schema_bytes))
+
+
+def validate_component_input(
+    manifest: Mapping[str, Any], public_tool: str, payload: Mapping[str, Any],
+) -> None:
+    """Validate the resolved package's declared inputs before durable acceptance.
+
+    Older packages with no declared input schema keep their existing behavior.
+    Format checks use the local standard checker; references may resolve within
+    this schema, never by fetching a document from the network.
+    """
+    from jsonschema.exceptions import SchemaError
+    from referencing.exceptions import Unresolvable
+
+    tool = manifest["tools"][public_tool]
+    schema = (tool.get("schema") or {}).get("input")
+    if schema is None or schema == {}:
+        return
+    if not isinstance(schema, (dict, bool)):
+        raise InvocationAdmissionError("binding_unavailable", "input_schema_invalid")
+    try:
+        encoded = json.dumps(schema, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        # Bound the cache by both entry count and input bytes. Schema contents
+        # are part of the key; a changed package cannot inherit old validation.
+        validator, declared = (
+            _cached_input_contract(encoded) if len(encoded) <= 64 * 1024
+            else _compile_input_contract(schema)
+        )
+        arguments = {
+            key: value for key, value in payload.items()
+            if key not in _TRANSPORT_INPUT_FIELDS or key in declared
+        }
+        error = next(validator.iter_errors(arguments), None)
+    except (SchemaError, Unresolvable, TypeError, ValueError, RecursionError) as exc:
+        raise InvocationAdmissionError("binding_unavailable", "input_schema_invalid") from exc
+    if error is not None:
+        raise InvocationAdmissionError("invalid_input", _input_validation_reason(error))
 
 
 @dataclass(frozen=True, slots=True)

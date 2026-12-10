@@ -452,6 +452,34 @@ def test_concurrent_exact_mutation_delivery_reuses_one_durable_acceptance(execut
     assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
 
 
+@pytest.mark.parametrize(("period", "reason"), [
+    ("$form.period", "input_schema_invalid:period:type"),
+    ({"start": None, "end": "2026-12-16"}, "input_schema_invalid:period.start:type"),
+    ({"start": "2026-12-10"}, "input_schema_invalid:period.end:required"),
+    ({"start": "2026-02-30", "end": "2026-12-16"}, "input_schema_invalid:period.start:format"),
+])
+def test_invalid_form_payload_is_rejected_before_durable_acceptance(executor, period, reason):
+    ref = issue_modal(executor.world).ref
+    rejected = call(executor, ref, tool="write", args={"period": period}, request_id="period-write")
+    assert rejected.status_code == 422, rejected.text
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "invalid_input" and detail["reason"] == reason
+    assert detail["attempt"]["accepted"] is False
+    assert detail["attempt"]["outcome"] == "failed"
+    assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
+    # The owner can explicitly correct a pre-acceptance rejection. A closed
+    # schema still permits the client's legacy routing/context envelope.
+    valid_period = {"start": "2026-12-10", "end": "2026-12-16"}
+    accepted = call(executor, ref, tool="write", args={
+        "period": valid_period, "webspace_id": "desktop", "scenario_id": "web_desktop",
+        "_meta": {"action_source": "operator_ui"},
+    }, request_id="period-write-corrected")
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["result"]["period"] == valid_period
+    assert accepted.json()["attempt"]["accepted"] is True
+    assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+
+
 def test_cancel_a_durable_reservation_before_worker_acceptance(executor, monkeypatch):
     ref = issue_modal(executor.world).ref
     actual = executor.manager.run_tool

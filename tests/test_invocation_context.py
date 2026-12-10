@@ -82,6 +82,22 @@ def world(tmp_path):
             "name": tool, "entry": f"handlers.main:{tool}", "side_effects": effect,
             "permissions": [permission, "storage.blob"],
             "application_access": {"permission": permission, "capability": capability},
+            **({"input_schema": {
+                "type": "object",
+                "properties": {
+                    "value": {},
+                    "delay": {"type": "number"},
+                    "period": {
+                        "type": "object", "required": ["start", "end"],
+                        "properties": {
+                            "start": {"type": "string", "format": "date"},
+                            "end": {"type": "string", "format": "date"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "additionalProperties": False,
+            }} if tool == "write" else {}),
         })
     # JSON is also a valid YAML document. Build and materialize the actual
     # immutable package rather than testing a fabricated tool-manager result.
@@ -108,14 +124,14 @@ def read(value=None, require_other=False):
             "provider": app["provider_application_id"], "invocation_id": invocation["invocation_id"],
             "modal_ref": invocation["modal_ref"], "caller": access.caller()}
 
-def write(value=None, delay=0):
+def write(value=None, delay=0, period=None):
     access.require("workspace.write")
     path = get_ctx().paths.state_dir() / "fixture-write-count.txt"
     count = int(path.read_text() or "0") if path.is_file() else 0
     path.write_text(str(count + 1))
     if delay:
         time.sleep(float(delay))
-    return {"count": count + 1, "value": value, "invocation_id": access.invocation()["invocation_id"]}
+    return {"count": count + 1, "value": value, "period": period, "invocation_id": access.invocation()["invocation_id"]}
 
 def upload():
     access.require("workspace.write")
@@ -267,6 +283,37 @@ def test_navigation_fence_and_current_installation_invalidate_reference(world):
     world.store.save_installation(installation(world.release, revision=2), expected_revision=1)
     with pytest.raises(InvocationAdmissionError, match="application_runtime_changed"):
         world.service.resolve(issued.ref, principal(), webspace_id="desktop")
+
+
+def test_first_reads_use_the_committed_navigation_while_rebuild_finishes(world, monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+
+    record = {"pending": True, "status": "running", "action": "scenario_switch_rebuild",
+              "scenario_id": "web_desktop", "request_id": "new-navigation"}
+    monkeypatch.setattr(webspace_runtime._RUNTIME.tasks, "get_record", lambda *_: record)
+    observe = webspace_runtime.observe_invocation_materialization
+    convergence.claim_navigation("desktop", "new-navigation")
+    # The previous render remains unqualified until the new navigation commits.
+    with pytest.raises(InvocationAdmissionError, match="navigation_pending"):
+        observe("desktop", "g1", "web_desktop")
+    committed = {**world.contract, "generation": "g2", "navigation_id": "new-navigation"}
+    convergence.publish("desktop", committed, launch_surfaces=[world.surface.to_dict()])
+    assert observe("desktop", "g2", "web_desktop").generation == "g2"
+    assert observe("desktop", "g2", "web_desktop", modal_id=world.surface.modal_id).launcher == world.surface
+    with pytest.raises(InvocationAdmissionError, match="materialization_changed"):
+        observe("desktop", "g1", "web_desktop")
+    # No bypass for an unrelated invalidation, reload, failed rebuild or a
+    # later pending navigation, even if that navigation retains this page.
+    for status, action in (("invalidated", "scenario_switch_rebuild"),
+                           ("running", "reload"), ("failed", "scenario_switch_rebuild")):
+        record.update(status=status, action=action)
+        with pytest.raises(InvocationAdmissionError, match="materialization_rebuilding"):
+            observe("desktop", "g2", "web_desktop")
+    record.update(status="running", action="scenario_switch_rebuild", request_id="later")
+    convergence.claim_navigation("desktop", "later")
+    assert convergence.complete_retained_navigation("desktop", "later", "web_desktop")
+    with pytest.raises(InvocationAdmissionError, match="materialization_rebuilding"):
+        observe("desktop", "g2", "web_desktop")
 
 
 def test_rejected_navigation_retains_projection_but_rechecks_current_application(world):
