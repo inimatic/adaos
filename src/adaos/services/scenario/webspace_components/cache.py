@@ -222,6 +222,7 @@ class WebspaceCacheState:
         self._webui_declarations: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         self._skill_declarations: dict[str, tuple[float, str, list[dict[str, Any]]]] = {}
         self._skill_declaration_dependencies: dict[str, frozenset[str]] = {}
+        self._skill_declarations_generation = 0
         self._skill_source_fingerprints: dict[str, tuple[float, str]] = {}
         self._resolved_webspaces: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._materialized_webspaces: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -261,8 +262,16 @@ class WebspaceCacheState:
     def get_skill_declarations(
         self,
         key: str,
+        *,
+        expected_generation: int | None = None,
     ) -> tuple[float, str, list[dict[str, Any]]] | None:
+        if expected_generation is not None and expected_generation != self._skill_declarations_generation:
+            return None
         return self._skill_declarations.get(key)
+
+    @_source_cache_locked
+    def skill_declarations_generation(self) -> int:
+        return self._skill_declarations_generation
 
     @_source_cache_locked
     def put_skill_declarations(
@@ -273,7 +282,10 @@ class WebspaceCacheState:
         declarations: list[dict[str, Any]],
         *,
         dependency_refs: frozenset[str] | None = None,
-    ) -> None:
+        expected_generation: int | None = None,
+    ) -> bool:
+        if expected_generation is not None and expected_generation != self._skill_declarations_generation:
+            return False
         self._skill_declarations[key] = (
             float(cached_at),
             str(fingerprint),
@@ -283,9 +295,11 @@ class WebspaceCacheState:
             self._skill_declaration_dependencies[key] = dependency_refs
         else:
             self._skill_declaration_dependencies.pop(key, None)
+        return True
 
     @_source_cache_locked
     def clear_skill_declarations(self) -> None:
+        self._skill_declarations_generation += 1
         self._skill_declarations.clear()
         self._skill_declaration_dependencies.clear()
 
@@ -318,6 +332,9 @@ class WebspaceCacheState:
                 removed += 1
         fingerprints = len(self._skill_source_fingerprints) if skills else 0
         if skills:
+            # A cold catalog builder holding a pre-activation selection cut
+            # must not republish it after the owner's invalidation event.
+            self._skill_declarations_generation += 1
             self.clear_skill_source_fingerprints()
         desktop = 0
         if scenarios:

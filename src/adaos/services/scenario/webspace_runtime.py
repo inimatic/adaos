@@ -27,7 +27,7 @@ from adaos.domain.project_events import (
 )
 from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection
 from adaos.services.agent_context import AgentContext, get_ctx
-from adaos.services.capacity import get_local_capacity, get_local_skill_capacity
+from adaos.services.capacity import get_local_skill_capacity
 from adaos.services.node_config import load_config
 from adaos.services.node_display import node_display_from_config, node_display_from_directory_node
 from adaos.services.yjs.doc import (
@@ -207,7 +207,7 @@ def _skill_catalog_operations(ctx: Any | None = None) -> WebspaceSkillCatalogOpe
         coerce_dict=_coerce_dict,
         detached_member_node_ids=_detached_member_node_ids,
         fingerprint_json_like=_fingerprint_json_like,
-        get_local_capacity=get_local_capacity,
+        get_local_skill_capacity=get_local_skill_capacity,
         load_config=lambda: _runtime_node_config(ctx),
         local_node_id=_local_node_id,
         logger=_log,

@@ -334,8 +334,10 @@ class SkillRuntimeEnvironment:
 
     def resolve_active_version(self) -> Optional[str]:
         marker = self.active_version_marker()
-        if marker.exists():
+        try:
             return marker.read_text(encoding="utf-8").strip() or None
+        except FileNotFoundError:
+            pass
         versions = self.list_versions()
         return versions[-1] if versions else None
 
@@ -511,10 +513,12 @@ class SkillRuntimeEnvironment:
 
     def read_active_slot(self, version: str) -> str:
         marker = self.active_marker(version)
-        if marker.exists():
+        try:
             value = marker.read_text(encoding="utf-8").strip().upper()
             if value in _SLOT_NAMES:
                 return value
+        except FileNotFoundError:
+            pass
         return _SLOT_NAMES[0]
 
     def select_inactive_slot(self, version: str) -> str:

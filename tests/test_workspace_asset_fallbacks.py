@@ -440,8 +440,8 @@ def test_collect_skill_decls_materializes_catalog_from_active_runtime_slot(
     runtime = WebspaceScenarioRuntime(fake_ctx)
     monkeypatch.setattr(
         webspace_runtime_module,
-        "get_local_capacity",
-        lambda: {"skills": [{"name": "infrastate_skill", "active": True}]},
+        "get_local_skill_capacity",
+        lambda: [{"name": "infrastate_skill", "active": True}],
     )
     webspace_runtime_module._RUNTIME.cache.clear_skill_declarations()
 
@@ -451,6 +451,74 @@ def test_collect_skill_decls_materializes_catalog_from_active_runtime_slot(
     assert decls[0]["apps"][0]["id"] == "infrastate"
     assert decls[0]["widgets"][0]["id"] == "infrastate.summary"
     assert decls[0]["source_authority"] == "active_runtime_slot"
+
+
+def test_skill_catalog_observes_each_current_slot_once_and_fences_desktop_slot(tmp_path, monkeypatch):
+    from adaos.services.scenario.webspace_components.container import WebspaceRuntimeContainer
+
+    runtime_base = tmp_path / "runtime"
+    skills_root = runtime_base / "workspace" / "skills"
+    for name in ("provider", "web_desktop_skill"):
+        _write_active_skill_runtime(skills_root, name, webui={"apps": [{"id": f"{name}.a"}]}, slot="A")
+    monkeypatch.setattr(webspace_runtime_module, "_RUNTIME", WebspaceRuntimeContainer.create_default())
+    monkeypatch.setattr(webspace_runtime_module, "_local_node_id", lambda: "fixture")
+    # Built-in desktop is intentionally not in the capacity list.
+    monkeypatch.setattr(webspace_runtime_module, "get_local_skill_capacity",
+                        lambda: [{"name": "provider", "active": True}])
+    monkeypatch.setattr(webspace_runtime_module, "_skill_decls_cache_ttl_s", lambda: 60.0)
+    runtime = WebspaceScenarioRuntime(SimpleNamespace(paths=_PathsStub(
+        base_dir=runtime_base, repo_root=tmp_path / "repo",
+    )))
+    versions, slots = [], []
+    original_version = SkillRuntimeEnvironment.resolve_active_version
+    original_slot = SkillRuntimeEnvironment.read_active_slot
+
+    def version(self):
+        versions.append(self.skill_name)
+        return original_version(self)
+
+    def slot(self, number):
+        slots.append(self.skill_name)
+        return original_slot(self, number)
+
+    monkeypatch.setattr(SkillRuntimeEnvironment, "resolve_active_version", version)
+    monkeypatch.setattr(SkillRuntimeEnvironment, "read_active_slot", slot)
+    def collect():
+        versions.clear(); slots.clear()
+        result = runtime._collect_skill_decls("workspace", include_remote=False, include_component_updates=False)
+        assert versions == slots == ["provider", "web_desktop_skill"]
+        return {item["skill"]: item for item in result}
+
+    first = collect()
+    assert first["web_desktop_skill"]["runtime_slot"] == "A"
+    assert collect() == first
+    _write_active_skill_runtime(skills_root, "web_desktop_skill",
+                               webui={"apps": [{"id": "desktop.b"}]}, slot="B")
+    # No TTL expiry or synthetic invalidation needed to detect a different
+    # actual marker selection for an omitted built-in contribution.
+    changed = collect()
+    assert changed["provider"] == first["provider"]
+    assert changed["web_desktop_skill"]["runtime_slot"] == "B"
+    assert changed["web_desktop_skill"]["apps"][0]["id"] == "desktop.b"
+
+
+def test_skill_declarations_cannot_republish_a_pre_invalidation_generation():
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+
+    cache = WebspaceCacheState()
+    original = cache.skill_declarations_generation()
+    assert cache.put_skill_declarations("separate", 1, "fp", [],
+                                        dependency_refs=frozenset({"skill:unrelated"}), expected_generation=original)
+    cache.invalidate_catalog_dependencies(("skill:provider",))
+    assert not cache.put_skill_declarations("changed", 1, "old", [{"skill": "provider"}],
+                                            dependency_refs=frozenset({"skill:provider"}), expected_generation=original)
+    assert cache.get_skill_declarations("changed") is None
+    assert cache.get_skill_declarations("separate") is not None
+    assert cache.put_skill_declarations("changed", 2, "new", [{"skill": "provider"}],
+                                        dependency_refs=frozenset({"skill:provider"}),
+                                        expected_generation=cache.skill_declarations_generation())
+    assert cache.get_skill_declarations("changed", expected_generation=original) is None
+    assert cache.get_skill_declarations("changed")[1] == "new"
 
 
 def test_webspace_runtime_load_webui_reads_shared_ui_owner_from_skill_manifest(tmp_path: Path, monkeypatch) -> None:
@@ -518,8 +586,8 @@ def test_collect_skill_decls_treats_missing_skill_webui_as_optional(
     runtime = WebspaceScenarioRuntime(fake_ctx)
     monkeypatch.setattr(
         webspace_runtime_module,
-        "get_local_capacity",
-        lambda: {"skills": [{"name": "service_doctor_skill", "active": True}]},
+        "get_local_skill_capacity",
+        lambda: [{"name": "service_doctor_skill", "active": True}],
     )
     caplog.set_level(logging.DEBUG, logger="adaos.scenario.webspace_runtime")
 
@@ -628,9 +696,9 @@ def test_skill_catalog_hydrates_current_notices_once_without_reloading_sources(
     monkeypatch.setattr("adaos.services.component_updates.ComponentUpdateService", lambda: service)
     monkeypatch.setattr(webspace_runtime_module, "_RUNTIME", WebspaceRuntimeContainer.create_default())
     monkeypatch.setattr(webspace_runtime_module, "_local_node_id", lambda: "fixture-node")
-    monkeypatch.setattr(webspace_runtime_module, "get_local_capacity", lambda: {
-        "skills": [{"name": name, "active": True} for name in (*names, "no-webui")],
-    })
+    monkeypatch.setattr(webspace_runtime_module, "get_local_skill_capacity", lambda: [
+        {"name": name, "active": True} for name in (*names, "no-webui")
+    ])
     monkeypatch.setattr(webspace_runtime_module, "_skill_decls_cache_ttl_s", lambda: 60.0)
     runtime = WebspaceScenarioRuntime(SimpleNamespace(paths=_PathsStub(
         base_dir=runtime_base, repo_root=tmp_path / "repo",
