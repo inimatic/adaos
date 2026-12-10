@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import time
 import threading
-from typing import Any, Callable, Iterable, Mapping, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, TypeVar
 
 from adaos.domain.application import (
     Application,
@@ -24,6 +24,9 @@ from adaos.domain.application import (
 )
 from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+
+if TYPE_CHECKING:
+    from .runtime_channel import RuntimeChannelSnapshot
 
 
 _log = logging.getLogger(__name__)
@@ -1204,38 +1207,82 @@ class ApplicationStore:
 
         values = ApplicationRuntimeChannel(self.state_dir, application_id).read()
         if values is None:
-            candidates = None if authority_only else self._navigation_projection().selections_for_application(application_id)
-            if candidates is None:
-                if require_addressed:
-                    from .registry_navigation import NavigationProjectionUnavailable
-
-                    raise NavigationProjectionUnavailable("application_selection_projection_unprepared")
-                values = tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                               if item.application_id == application_id)
-            else:
-                # Migration-era JSON selections are addressed by Webspace
-                # and Application after indexed discovery. Verify only those
-                # authority records instead of opening every legacy file.
-                values = tuple(self.get_runtime_selection(item.webspace_id, application_id) for item in candidates)
-                if values != candidates:
-                    raise ApplicationStoreError("RuntimeSelection changed during indexed lookup")
+            values = self._legacy_application_runtime_selections(
+                application_id, authority_only=authority_only, require_addressed=require_addressed,
+            )
         return tuple(sorted(values, key=lambda item: item.webspace_id))
+
+    def _legacy_application_runtime_selections(
+        self, application_id: str, *, authority_only: bool, require_addressed: bool,
+    ) -> tuple[RuntimeSelection, ...]:
+        candidates = None if authority_only else self._navigation_projection().selections_for_application(application_id)
+        if candidates is None:
+            if require_addressed:
+                from .registry_navigation import NavigationProjectionUnavailable
+
+                raise NavigationProjectionUnavailable("application_selection_projection_unprepared")
+            return tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
+                         if item.application_id == application_id)
+        # Migration-era JSON selections are addressed by Webspace and
+        # Application after indexed discovery, never a prepared global scan.
+        values = tuple(self.get_runtime_selection(item.webspace_id, application_id) for item in candidates)
+        if values != candidates:
+            raise ApplicationStoreError("RuntimeSelection changed during indexed lookup")
+        return values
+
+    def read_application_runtime_channel(
+        self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
+    ) -> RuntimeChannelSnapshot:
+        """Read the exact edition and its real placements, including retirement."""
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
+
+        channel = ApplicationRuntimeChannel(self.state_dir, application_id)
+        snapshot = channel.read_snapshot()
+        if snapshot is not None:
+            return snapshot
+        values = self._legacy_application_runtime_selections(
+            application_id, authority_only=authority_only, require_addressed=require_addressed,
+        )
+        # An initializer may have installed a native authority while the
+        # migration records were read. Its real cut takes precedence.
+        snapshot = channel.read_snapshot()
+        return snapshot if snapshot is not None else RuntimeChannelSnapshot.from_legacy(application_id, values)
 
     def runtime_selection_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
+        channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...]]:
         """Combine live channels and legacy projections with one channel scan."""
-        from .runtime_channel import ApplicationRuntimeChannel
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 
         channels, pending, application_ids = ApplicationRuntimeChannel.read_catalog_snapshot(
             self.state_dir, include_pending=include_pending,
             **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}),
+            **({"channel_snapshots": channel_snapshots} if channel_snapshots is not None else {}),
         )
         # An empty channel is an authoritative removal tombstone and must mask
         # legacy JSON projections just as a selected channel does.
-        values = [item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                  if item.application_id not in application_ids] + list(channels)
+        legacy = [item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
+                  if item.application_id not in application_ids]
+        if channel_snapshots is not None:
+            grouped: dict[str, list[RuntimeSelection]] = {}
+            for value in legacy:
+                grouped.setdefault(value.application_id, []).append(value)
+            channel_snapshots.update((identity, RuntimeChannelSnapshot.from_legacy(identity, items))
+                                     for identity, items in grouped.items())
+        values = legacy + list(channels)
         return tuple(sorted(values, key=lambda item: (item.webspace_id, item.application_id))), pending
+
+    def runtime_channel_catalog_snapshot(
+        self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
+    ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection, ...]]:
+        """Maintenance discovery reads each native channel once; not a hot-path registry scan."""
+        snapshots: dict[str, RuntimeChannelSnapshot] = {}
+        _, pending = self.runtime_selection_snapshot(
+            include_pending=include_pending, pending_application_ids=pending_application_ids,
+            channel_snapshots=snapshots,
+        )
+        return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 
     def save_runtime_selection(self, value: RuntimeSelection, *, expected_revision: int,
                                join_existing: bool = False) -> RuntimeSelection:

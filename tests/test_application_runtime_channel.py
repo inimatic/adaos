@@ -1,16 +1,18 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 import multiprocessing
 from pathlib import Path
+import sqlite3
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from adaos.domain.application import RuntimeSelection
+from adaos.domain.application import ApplicationContractError, RuntimeSelection, SelectedRuntimeEdition
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
-from adaos.services.applications.store import ApplicationRevisionConflict
+from adaos.services.applications.store import ApplicationRevisionConflict, ApplicationStore
 
 
 DIGEST = "sha256:" + "a" * 64
@@ -54,6 +56,129 @@ def test_idle_legacy_selection_is_adopted_without_changing_revision(tmp_path):
     current = selection()
     with channel.execution("workspace", DIGEST, legacy=[current]):
         assert channel.read() == (current,)
+
+
+def test_native_edition_revision_changes_only_when_edition_changes(tmp_path):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    first = channel.select(selection(), expected_revision=0)
+    initial = channel.read_snapshot()
+    assert not initial.legacy
+    assert initial.edition_revision == 1
+    assert initial.selected_edition.matches(first)
+    assert "webspace_id" not in initial.selected_edition.to_dict()
+    second = channel.select(selection("mobile"), expected_revision=0, join_existing=True)
+    attached = channel.read_snapshot()
+    assert attached.selected_edition == initial.selected_edition
+    assert attached.placements == (first, second)
+    assert attached.placements_revision == initial.placements_revision + 1
+    assert channel.detach_redundant_placement(second) == "detached"
+    detached = channel.read_snapshot()
+    assert detached.selected_edition == initial.selected_edition and detached.placements == initial.placements
+    assert detached.placements_revision == initial.placements_revision + 2
+    # Last-anchor removal stays disabled until all zero-placement consumers
+    # (especially retention and reviewed effects) are able to represent it.
+    assert channel.detach_redundant_placement(first) == "channel_anchor_retained"
+    beta = channel.select(selection(beta=True, revision=2), expected_revision=1)
+    changed = channel.read_snapshot()
+    assert changed.edition_revision == 2 and changed.selected_edition.matches(beta)
+    channel.retire()
+    retired = ApplicationRuntimeChannel(tmp_path, "sample").read_snapshot()
+    assert retired.placements == () and retired.selected_edition is None
+    assert retired.edition_revision == 3
+    channel.retire()
+    assert channel.read_snapshot() == retired
+    channel.select(selection(), expected_revision=0)
+    assert channel.read_snapshot().edition_revision == 4
+
+
+def test_legacy_native_document_is_observed_then_migrated_at_owner_write(tmp_path):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    first = replace(selection(revision=5), updated_at="2026-05-01T10:00:00+02:00")
+    second = replace(selection("mobile", revision=7), updated_at="2026-05-01T09:00:00Z")
+    raw = json.dumps({"schema": "adaos.application.runtime_channel.v1",
+                      "application_id": "sample", "selections": [first.to_dict(), second.to_dict()]})
+    channel.path.parent.mkdir(parents=True)
+    with sqlite3.connect(channel.path) as con:
+        con.execute("CREATE TABLE channel (id INTEGER PRIMARY KEY, document TEXT NOT NULL)")
+        con.execute("INSERT INTO channel VALUES (1,?)", (raw,))
+    observed = channel.read_snapshot()
+    assert observed.legacy and observed.edition_revision == 1
+    assert observed.selected_edition.updated_at == second.updated_at
+    with sqlite3.connect(channel.path) as con:
+        assert con.execute("SELECT document FROM channel").fetchone()[0] == raw
+    third = channel.select(selection("third"), expected_revision=0, join_existing=True)
+    migrated = channel.read_snapshot()
+    assert not migrated.legacy and migrated.selected_edition == observed.selected_edition
+    assert migrated.placements == (first, second, third)
+    # The v1 placement representation remains readable by older code.
+    with sqlite3.connect(channel.path) as con:
+        doc = json.loads(con.execute("SELECT document FROM channel").fetchone()[0])
+        assert doc["schema"] == "adaos.application.runtime_channel.v1"
+        assert tuple(RuntimeSelection.from_mapping(item) for item in doc["selections"]) == migrated.placements
+
+
+@pytest.mark.parametrize("mutation", ["missing_header", "revision", "owner", "root", "retired_with_placement",
+                                     "extra_webspace", "missing_placement_cut", "unplaced_v1"])
+def test_explicit_edition_header_never_falls_back_to_conflicting_placements(tmp_path, mutation):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    channel.select(selection(beta=True), expected_revision=0)
+    with sqlite3.connect(channel.path) as con:
+        doc = json.loads(con.execute("SELECT document FROM channel").fetchone()[0])
+        if mutation == "missing_header":
+            del doc["selected_edition"]
+        elif mutation == "revision":
+            doc["edition_revision"] += 1
+        elif mutation == "owner":
+            doc["selected_edition"]["application_id"] = "another"
+        elif mutation == "root":
+            doc["selected_edition"]["runtime_root_ref"] = "trial:different-candidate"
+        elif mutation == "retired_with_placement":
+            doc["selected_edition"] = None
+        elif mutation == "extra_webspace":
+            doc["selected_edition"]["webspace_id"] = "desktop"
+        elif mutation == "missing_placement_cut":
+            del doc["placements_revision"]
+        else:
+            doc["selections"] = []
+        con.execute("UPDATE channel SET document=?", (json.dumps(doc),))
+    with pytest.raises(RuntimeChannelConflict):
+        channel.read()
+    with pytest.raises(RuntimeChannelConflict):
+        with channel.execution("trial:candidate", DIGEST):
+            pytest.fail("Inconsistent channel must never be an execution authority")
+
+
+def test_catalog_snapshot_preserves_native_retirement_and_legacy_identity(tmp_path, monkeypatch):
+    store = ApplicationStore(tmp_path)
+    current = ApplicationRuntimeChannel(tmp_path, "sample")
+    current.select(selection(), expected_revision=0)
+    retirement = ApplicationRuntimeChannel(tmp_path, "retired")
+    retired_selection = replace(selection(), application_id="retired")
+    retirement.select(retired_selection, expected_revision=0)
+    retirement.retire()
+    legacy = replace(selection(), application_id="migration")
+    monkeypatch.setattr(store, "_list_current", lambda *_args: (retired_selection, legacy))
+    snapshots, pending = store.runtime_channel_catalog_snapshot()
+    by_id = {item.application_id: item for item in snapshots}
+    assert not pending
+    assert by_id["sample"] == current.read_snapshot()
+    assert by_id["retired"] == retirement.read_snapshot()
+    assert by_id["retired"].edition_revision == 2 and by_id["retired"].placements == ()
+    assert by_id["migration"].legacy and by_id["migration"].placements == (legacy,)
+    assert store.read_application_runtime_channel("retired") == by_id["retired"]
+    assert store.read_application_runtime_channel("migration", authority_only=True) == by_id["migration"]
+    assert set(store.list_runtime_selections()) == {current.read()[0], legacy}
+
+
+def test_edition_payload_has_identity_not_a_synthetic_placement():
+    item = selection(beta=True, revision=4)
+    edition = SelectedRuntimeEdition.from_selection(item, revision=2)
+    assert SelectedRuntimeEdition.from_mapping(edition.to_dict()) == edition
+    assert edition.place("mobile", revision=7, updated_at=item.updated_at) == replace(
+        item, webspace_id="mobile", revision=7,
+    )
+    with pytest.raises(ApplicationContractError):
+        SelectedRuntimeEdition.from_mapping({**edition.to_dict(), "webspace_id": "desktop"})
 
 
 def test_list_selections_does_not_realpath_each_channel(tmp_path, monkeypatch):

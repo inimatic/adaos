@@ -7,14 +7,15 @@ across processes. A caller timeout does not release the executing thread's lease
 from __future__ import annotations
 
 from contextlib import contextmanager, closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterator, Sequence
+from typing import Iterator, Mapping, Sequence
 
-from adaos.domain.application import RuntimeSelection
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
 
 
 class RuntimeChannelConflict(RuntimeError):
@@ -43,6 +44,65 @@ def selected_edition(selections: Sequence[RuntimeSelection], webspace_id: str) -
                 selections[0] if selections else None)
 
 
+RUNTIME_CHANNEL_SCHEMA = "adaos.application.runtime_channel.v1"
+# Old placement-only readers reject this native format instead of mistaking
+# an independently selected edition for an empty retired channel.
+UNPLACED_RUNTIME_CHANNEL_SCHEMA = "adaos.application.runtime_channel.v2"
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeChannelSnapshot:
+    """One native owner cut: logical edition plus actual room placements."""
+
+    application_id: str
+    edition_revision: int
+    selected_edition: SelectedRuntimeEdition | None
+    placements: tuple[RuntimeSelection, ...]
+    placements_revision: int
+    legacy: bool = False
+
+    def __post_init__(self) -> None:
+        edition = self.selected_edition
+        if (type(self.edition_revision) is not int or self.edition_revision < 0
+                or type(self.placements_revision) is not int or self.placements_revision < 0
+                or (self.placements and self.placements_revision < 1)
+                or (edition is not None and (edition.application_id != self.application_id
+                                             or edition.revision != self.edition_revision))
+                or (edition is None and self.placements)
+                or len({item.webspace_id for item in self.placements}) != len(self.placements)
+                or any(edition is None or not edition.matches(item) for item in self.placements)):
+            raise RuntimeChannelConflict("Conflicting Application channels require explicit reconciliation")
+
+    @classmethod
+    def from_legacy(cls, application_id: str, placements: Sequence[RuntimeSelection]) -> RuntimeChannelSnapshot:
+        values = tuple(placements)
+        # Revision 1 is the migration observation, not an invented history of
+        # selection changes. Placement revisions retain their actual meaning.
+        edition = (SelectedRuntimeEdition.from_selection(
+            max(values, key=lambda item: (datetime.fromisoformat(item.updated_at.replace("Z", "+00:00")),
+                                          item.webspace_id)),
+            revision=1,
+        ) if values else None)
+        return cls(application_id, 1 if edition else 0, edition, values, 1 if values else 0, legacy=True)
+
+    def placement(self, webspace_id: str) -> RuntimeSelection | None:
+        return next((item for item in self.placements if item.webspace_id == webspace_id), None)
+
+    def with_placements(self, placements: Sequence[RuntimeSelection]) -> RuntimeChannelSnapshot:
+        """Compatibility writer until zero-placement consumers are qualified."""
+        values = tuple(placements)
+        edition = self.selected_edition
+        placements_revision = self.placements_revision + int(not same_runtime_selections(values, self.placements))
+        if values and edition is not None and edition.matches(values[0]):
+            return RuntimeChannelSnapshot(self.application_id, self.edition_revision, edition, values, placements_revision)
+        if not values and edition is None:
+            return RuntimeChannelSnapshot(self.application_id, self.edition_revision, None, (), placements_revision)
+        revision = self.edition_revision + 1
+        edition = (SelectedRuntimeEdition.from_selection(values[0], revision=revision, updated_at=utc_now())
+                   if values else None)
+        return RuntimeChannelSnapshot(self.application_id, revision, edition, values, placements_revision)
+
+
 class ApplicationRuntimeChannel:
     def __init__(self, state_dir: Path, application_id: str):
         if not application_id:
@@ -52,13 +112,28 @@ class ApplicationRuntimeChannel:
         self.path = self.state_dir / "applications/runtime_channels" / (
             hashlib.sha256(application_id.encode("utf-8")).hexdigest() + ".sqlite3")
 
-    def _decode(self, raw: str) -> tuple[RuntimeSelection, ...]:
-        document = json.loads(raw)
-        if document.get("schema") != "adaos.application.runtime_channel.v1" or document.get("application_id") != self.application_id:
+    def _decode_snapshot(self, raw: str | Mapping) -> RuntimeChannelSnapshot:
+        document = json.loads(raw) if isinstance(raw, str) else raw
+        if (not isinstance(document, Mapping)
+                or document.get("schema") not in {RUNTIME_CHANNEL_SCHEMA, UNPLACED_RUNTIME_CHANNEL_SCHEMA}
+                or document.get("application_id") != self.application_id):
             raise RuntimeChannelConflict("Application channel identity mismatch")
-        values = tuple(RuntimeSelection.from_mapping(item) for item in document["selections"])
-        self._validate(values)
-        return values
+        try:
+            values = tuple(RuntimeSelection.from_mapping(item) for item in document["selections"])
+            header_fields = {"selected_edition", "edition_revision", "placements_revision"}
+            if document["schema"] == RUNTIME_CHANNEL_SCHEMA and not header_fields.intersection(document):
+                return RuntimeChannelSnapshot.from_legacy(self.application_id, values)
+            raw_edition = document["selected_edition"]
+            edition = SelectedRuntimeEdition.from_mapping(raw_edition) if raw_edition is not None else None
+            if (edition is not None and not values) != (document["schema"] == UNPLACED_RUNTIME_CHANNEL_SCHEMA):
+                raise RuntimeChannelConflict("Application channel format does not describe its placement state")
+            return RuntimeChannelSnapshot(self.application_id, document["edition_revision"], edition, values,
+                                          document["placements_revision"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeChannelConflict("Application channel document is invalid") from exc
+
+    def _decode(self, raw: str) -> tuple[RuntimeSelection, ...]:
+        return self._decode_snapshot(raw).placements
 
     def _validate(self, values: Sequence[RuntimeSelection]) -> None:
         if (any(item.application_id != self.application_id for item in values)
@@ -67,9 +142,18 @@ class ApplicationRuntimeChannel:
             raise RuntimeChannelConflict("Conflicting Application channels require explicit reconciliation")
 
     def _encode(self, values: Sequence[RuntimeSelection]) -> str:
-        self._validate(values)
-        return json.dumps({"schema": "adaos.application.runtime_channel.v1", "application_id": self.application_id,
-                           "selections": [item.to_dict() for item in values]}, ensure_ascii=False)
+        return self._encode_snapshot(RuntimeChannelSnapshot.from_legacy(self.application_id, values))
+
+    def _encode_snapshot(self, snapshot: RuntimeChannelSnapshot) -> str:
+        if snapshot.application_id != self.application_id:
+            raise RuntimeChannelConflict("Application channel identity mismatch")
+        edition = snapshot.selected_edition
+        schema = UNPLACED_RUNTIME_CHANNEL_SCHEMA if edition is not None and not snapshot.placements else RUNTIME_CHANNEL_SCHEMA
+        return json.dumps({"schema": schema, "application_id": self.application_id,
+                           "edition_revision": snapshot.edition_revision,
+                           "placements_revision": snapshot.placements_revision,
+                           "selected_edition": edition.to_dict() if edition is not None else None,
+                           "selections": [item.to_dict() for item in snapshot.placements]}, ensure_ascii=False)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -115,7 +199,11 @@ class ApplicationRuntimeChannel:
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from .registry_navigation import NavigationProjectionUnavailable
 
-        self._validate(values)
+        row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+        if row is None:
+            raise RuntimeChannelConflict("Application channel record is missing")
+        current = self._decode_snapshot(row[0])
+        snapshot = current.with_placements(values) if write_document else current
         projection = ApplicationRegistryProjection(self.state_dir).navigation
         try:
             descriptor = projection.prepare_selection_interface(self.application_id, values)
@@ -123,11 +211,11 @@ class ApplicationRuntimeChannel:
         except NavigationProjectionUnavailable as exc:
             raise RuntimeChannelConflict("Application registry update obligation unavailable") from exc
         if write_document:
-            connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode(values),))
+            connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode_snapshot(snapshot),))
         connection.commit()
         projection.finish_selection(intent, values, descriptor)
 
-    def read(self) -> tuple[RuntimeSelection, ...] | None:
+    def read_snapshot(self) -> RuntimeChannelSnapshot | None:
         if not self.path.is_file():
             return None
         with self._connection() as connection:
@@ -137,7 +225,15 @@ class ApplicationRuntimeChannel:
             row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
             if row is None:
                 raise RuntimeChannelConflict("Application channel record is missing")
-            return self._decode(row[0])
+            return self._decode_snapshot(row[0])
+
+    def read(self) -> tuple[RuntimeSelection, ...] | None:
+        snapshot = self.read_snapshot()
+        return snapshot.placements if snapshot is not None else None
+
+    def read_edition(self) -> SelectedRuntimeEdition | None:
+        snapshot = self.read_snapshot()
+        return snapshot.selected_edition if snapshot is not None else None
 
     @classmethod
     def list_selections(cls, state_dir: Path, *, include_pending: bool = False) -> tuple[RuntimeSelection, ...]:
@@ -148,6 +244,7 @@ class ApplicationRuntimeChannel:
     def read_catalog_snapshot(
         cls, state_dir: Path, *, include_pending: bool = False,
         pending_application_ids: set[str] | None = None,
+        channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...], frozenset[str]]:
         """Read selections, transition targets and empty-channel identities once.
 
@@ -159,6 +256,8 @@ class ApplicationRuntimeChannel:
         identities = set()
         if pending_application_ids is not None:
             pending_application_ids.clear()
+        if channel_snapshots is not None:
+            channel_snapshots.clear()
         # The channel root is local authority, not an untrusted path.  Resolve
         # it lexically once; resolving every SQLite file performs avoidable
         # filesystem realpath work and was visible as an owner-loop stall.
@@ -172,11 +271,15 @@ class ApplicationRuntimeChannel:
                     row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
                     if row is None:
                         raise RuntimeChannelConflict("Application channel record is missing")
-                    identity = json.loads(row[0]).get("application_id")
+                    document = json.loads(row[0])
+                    identity = document.get("application_id")
                     channel = cls(state_dir, identity)
                     if channel.path.name != path.name:
                         raise RuntimeChannelConflict("Application channel path identity mismatch")
-                    values.extend(channel._decode(row[0]))
+                    snapshot = channel._decode_snapshot(document)
+                    values.extend(snapshot.placements)
+                    if channel_snapshots is not None:
+                        channel_snapshots[identity] = snapshot
                     identities.add(identity)
                     if (include_pending or pending_application_ids is not None) and connection.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'"
@@ -215,15 +318,17 @@ class ApplicationRuntimeChannel:
             self._initialize(connection, legacy)
             connection.execute("BEGIN EXCLUSIVE")
             self._assert_available(connection)
-            values = self._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-            if join_existing and not values:
+            snapshot = self._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            values = snapshot.placements
+            edition = snapshot.selected_edition
+            if join_existing and edition is None:
                 raise RuntimeChannelConflict("Application channel was retired while opening the desktop")
-            current = next((item for item in values if item.webspace_id == value.webspace_id), None)
+            current = snapshot.placement(value.webspace_id)
             observed = current.revision if current else 0
             if observed != expected_revision or value.revision != observed + 1:
                 raise ApplicationRevisionConflict(expected=expected_revision, observed=observed)
             target = (value.source, value.release_digest, value.runtime_root_ref)
-            if current is None and values and target != (values[0].source, values[0].release_digest, values[0].runtime_root_ref):
+            if current is None and edition is not None and not edition.matches(value):
                 raise RuntimeChannelConflict("Another Webspace selected this Application channel; review it before switching")
             projected = []
             for item in values:
