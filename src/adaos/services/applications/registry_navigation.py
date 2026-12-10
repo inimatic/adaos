@@ -1150,15 +1150,21 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "desktop_cut", outcome)] += 1
 
-    def desktop_inventory(self):
-        from .registry_catalog import desktop_inventory, desktop_projection_pending
+    @observe_read("application_registry.desktop_inventory")
+    def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = ""):
+        from .registry_catalog import desktop_catalog_cut, desktop_inventory, desktop_projection_pending
 
-        with self._read() as con:
-            if self._current_state(con) is None:
-                return None
-            if desktop_projection_pending(con):
-                raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
-            return desktop_inventory(con)
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None:
+                    return None
+                if desktop_projection_pending(con):
+                    raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
+                return desktop_inventory(con, space=space, webspace_id=webspace_id,
+                    cut=desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION))
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
+            raise NavigationProjectionUnavailable("desktop_inventory_inconsistent") from exc
 
     @observe_read("application_registry.lifecycle_definition_facts")
     def lifecycle_definition_facts(self):
@@ -1259,23 +1265,10 @@ class ApplicationNavigationProjection:
                            WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='placement') LIMIT 1""",
                 ).fetchone():
                     raise NavigationProjectionUnavailable("workspace_selection_projection_pending")
-                result = []
-                for row in con.execute(
-                    """SELECT p.application_id,p.revision,s.release_digest,s.selections_json
-                       FROM application_selected_placement_index p
-                       LEFT JOIN application_selected_release_index s ON s.application_id=p.application_id
-                       WHERE p.webspace_id=? ORDER BY p.application_id""", (webspace_id,),
-                ):
-                    if row["selections_json"] is None:
-                        raise NavigationProjectionUnavailable("workspace_selection_projection_incomplete")
-                    values = [RuntimeSelection.from_mapping(item) for item in json.loads(row["selections_json"])
-                              if item.get("webspace_id") == webspace_id]
-                    if (len(values) != 1 or values[0].application_id != row["application_id"]
-                            or values[0].revision != row["revision"] or values[0].release_digest != row["release_digest"]):
-                        raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
-                    result.append(values[0])
+                from .registry_catalog import workspace_selection_records
+                result = workspace_selection_records(con, webspace_id)
                 outcome = "indexed"
-                return tuple(result)
+                return result
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise NavigationProjectionUnavailable("workspace_selection_read_failed") from exc
         finally:

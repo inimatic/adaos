@@ -16,6 +16,7 @@ from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.application_registry_projection import (
     APPLICATION_STORE_RECORD_SOURCE_KIND,
     APPLICATION_STORE_SOURCE_KIND,
+    DEVELOPMENT_PROJECT_SOURCE_KIND,
     WORKSPACE_PROJECT_SOURCE_KIND,
     _source_identity,
 )
@@ -56,8 +57,24 @@ class DesktopInstallationFact:
 
 @dataclass(frozen=True, slots=True)
 class DesktopInventory:
+    """One prepared launcher cut, not a replication of all placements."""
     installations: tuple[DesktopInstallationFact, ...]
     selections: tuple[RuntimeSelection, ...]
+    channel_application_ids: tuple[str, ...]
+    definitions: dict[str, DesktopDefinitionFact]
+    releases: dict[tuple[str, str], dict[str, Any]]
+    workspace_projects: tuple[dict[str, Any], ...]
+    development_projects: tuple[dict[str, Any], ...]
+    cut: str
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopDefinitionFact:
+    application_id: str
+    legacy_project_id: str
+    lifecycle: str
+    entrypoints: tuple[dict[str, Any], ...]
+    display: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,17 +418,150 @@ def desktop_projection_pending(con: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-def desktop_inventory(con: sqlite3.Connection) -> DesktopInventory:
-    return DesktopInventory(
-        installations=tuple(DesktopInstallationFact(
-            row["application_id"], row["release_digest"], row["revision"], row["status"],
-        ) for row in con.execute("SELECT * FROM application_installation_index ORDER BY application_id")),
-        selections=tuple(
-            RuntimeSelection.from_mapping(item)
-            for row in con.execute("SELECT selections_json FROM application_selected_release_index ORDER BY application_id")
-            for item in json.loads(row[0])
-        ),
-    )
+def workspace_selection_records(con: sqlite3.Connection, webspace_id: str) -> tuple[RuntimeSelection, ...]:
+    """Hydrate only the matching row from each addressed current channel."""
+    from .registry_navigation import NavigationProjectionUnavailable
+    result = []
+    seen: set[str] = set()
+    # Keep the placement edge's revision as a witness, but let SQLite select
+    # the one matching JSON record. A channel's other rooms are not decoded
+    # into RuntimeSelection objects by a read of this Workspace.
+    for row in con.execute("""SELECT p.application_id,p.revision,s.release_digest,j.value AS record
+        FROM application_selected_placement_index p
+        LEFT JOIN application_selected_release_index s ON s.application_id=p.application_id
+        LEFT JOIN json_each(s.selections_json) j ON json_extract(j.value,'$.webspace_id')=p.webspace_id
+        WHERE p.webspace_id=? ORDER BY p.application_id""", (webspace_id,)):
+        if row["record"] is None:
+            raise NavigationProjectionUnavailable("workspace_selection_projection_incomplete")
+        value = RuntimeSelection.from_mapping(json.loads(row["record"]))
+        if (value.application_id in seen or value.application_id != row["application_id"]
+                or value.webspace_id != webspace_id or value.revision != row["revision"]
+                or value.release_digest != row["release_digest"]):
+            raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
+        seen.add(value.application_id)
+        result.append(value)
+    return tuple(result)
+
+
+def _desktop_definitions(con: sqlite3.Connection, application_ids: set[str]) -> dict[str, DesktopDefinitionFact]:
+    result = {}
+    identities = tuple(sorted(application_ids))
+    for start in range(0, len(identities), 500):
+        batch = identities[start:start + 500]
+        for row in con.execute("""SELECT application_id,legacy_project_id,definition_revision,
+            json_extract(payload_json,'$.application.application_id') AS bound_id,
+            json_extract(payload_json,'$.application.revision') AS bound_revision,
+            json_extract(payload_json,'$.application.lifecycle') AS lifecycle,
+            json_extract(payload_json,'$.application.entrypoints') AS entrypoints,
+            json_extract(payload_json,'$.application.display.icon') AS icon
+            FROM application_index WHERE source_kind=? AND validation_status='valid'
+            AND application_id IN (""" + ",".join("?" for _ in batch) + ")",
+            (APPLICATION_STORE_SOURCE_KIND, *batch)):
+            if (row["application_id"] != row["bound_id"]
+                    or type(row["definition_revision"]) is not int
+                    or row["definition_revision"] != row["bound_revision"]
+                    or not isinstance(row["lifecycle"], str) or not row["lifecycle"]):
+                raise ValueError("desktop definition identity differs from current header")
+            entries = json.loads(row["entrypoints"] or "[]")
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise ValueError("invalid current desktop entrypoint declaration")
+            result[row["application_id"]] = DesktopDefinitionFact(
+                row["application_id"], str(row["legacy_project_id"] or row["application_id"]),
+                str(row["lifecycle"] or ""), tuple(entries), {"icon": row["icon"]},
+            )
+    return result
+
+
+def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> dict[tuple[str, str], dict[str, Any]]:
+    from .release_interface import RELEASE_INTERFACE_COMPILER_VERSION
+    result = {}
+    identities = tuple(sorted(refs))
+    for start in range(0, len(identities), 250):
+        batch = identities[start:start + 250]
+        placeholders = ",".join("(?,?)" for _ in batch)
+        for row in con.execute(f"""WITH wanted(application_id,release_digest) AS (VALUES {placeholders})
+            SELECT r.application_id,r.release_digest,r.descriptor_digest,r.source_record_digest,
+                json_extract(r.payload_json,'$.application_id') AS bound_id,
+                json_extract(r.payload_json,'$.release_digest') AS bound_release,
+                json_extract(r.payload_json,'$.descriptor_digest') AS bound_descriptor,
+                json_extract(r.payload_json,'$.source_record_digest') AS bound_source,
+                json_extract(r.payload_json,'$.entrypoint_status') AS entrypoint_status,
+                json_extract(r.payload_json,'$.entrypoints') AS entrypoints,
+                json_extract(r.payload_json,'$.desktop_launcher') AS launcher
+            FROM wanted w JOIN application_release_interface r
+              ON r.application_id=w.application_id AND r.release_digest=w.release_digest
+            WHERE r.compiler_version=?""",
+            (*(value for ref in batch for value in ref), RELEASE_INTERFACE_COMPILER_VERSION)):
+            if (row["application_id"] != row["bound_id"] or row["release_digest"] != row["bound_release"]
+                    or row["descriptor_digest"] != row["bound_descriptor"]
+                    or row["source_record_digest"] != row["bound_source"]):
+                raise ValueError("desktop release identity differs from prepared interface")
+            launcher = json.loads(row["launcher"] or "null")
+            entries = json.loads(row["entrypoints"] or "[]")
+            if (not isinstance(launcher, dict) or not isinstance(entries, list)
+                    or any(not isinstance(item, dict) for item in entries)
+                    or not isinstance(launcher.get("scenario_components"), list)
+                    or not isinstance(launcher.get("title"), str)
+                    or not isinstance(launcher.get("icon"), str)
+                    or row["entrypoint_status"] not in {"exact", "legacy", "invalid"}):
+                raise ValueError("invalid prepared desktop release metadata")
+            component_keys = []
+            for component in launcher["scenario_components"]:
+                if not isinstance(component, str) or not component.startswith("scenario:") or not component[9:]:
+                    raise ValueError("invalid prepared desktop scenario membership")
+                component_keys.append(("scenario", component[9:]))
+            result[(row["application_id"], row["release_digest"])] = {
+                "catalog": {"title": launcher.get("title"), "icon": launcher.get("icon")},
+                "entrypoint_status": row["entrypoint_status"],
+                "entrypoints": entries,
+                "component_keys": tuple(component_keys),
+            }
+    return result
+
+
+def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str) -> DesktopInventory:
+    installations = tuple(DesktopInstallationFact(
+        row["application_id"], row["release_digest"], row["revision"], row["status"],
+    ) for row in con.execute("SELECT * FROM application_installation_index ORDER BY application_id"))
+    # A RuntimeChannel already has one effective edition. For the desktop
+    # catalog, Trial admission is Application-wide, not one check for each
+    # placement. The last canonical placement is just its existing witness.
+    # Independent selected-edition authority (including zero placements) is
+    # a separate native-channel migration, not inferred from this projection.
+    channel_ids = []
+    witnesses: dict[tuple[str, str], RuntimeSelection] = {}
+    for row in con.execute("""SELECT application_id,release_digest,
+        CASE WHEN json_array_length(selections_json)>0
+         THEN json_extract(selections_json,'$['||(json_array_length(selections_json)-1)||']')
+         ELSE NULL END AS representative
+        FROM application_selected_release_index ORDER BY application_id"""):
+        channel_ids.append(row["application_id"])
+        if row["representative"] is None:
+            raise ValueError("selected edition has no placement witness")
+        selected = RuntimeSelection.from_mapping(json.loads(row["representative"]))
+        if selected.application_id != row["application_id"] or selected.release_digest != row["release_digest"]:
+            raise ValueError("selected edition witness differs from current channel")
+        if not webspace_id or (space != "dev" and selected.source == "local_trial"):
+            witnesses[(selected.application_id, selected.webspace_id)] = selected
+    if webspace_id:
+        for selected in workspace_selection_records(con, webspace_id):
+            witnesses[(selected.application_id, selected.webspace_id)] = selected
+    selections = tuple(witnesses[key] for key in sorted(witnesses))
+    application_ids = {item.application_id for item in installations} | {item.application_id for item in selections}
+    refs = {(item.application_id, item.installed_release_digest) for item in installations if item.status == "active"}
+    refs.update((item.application_id, item.release_digest) for item in selections)
+    workspace_projects = tuple(json.loads(row[0]) for row in con.execute(
+        """SELECT payload_json FROM application_index WHERE source_kind=? AND validation_status='valid'
+           AND visibility!='hidden' ORDER BY application_id COLLATE NOCASE LIMIT 5000""",
+        (WORKSPACE_PROJECT_SOURCE_KIND,)))
+    development_projects = tuple(json.loads(row[0]) for row in con.execute(
+        """SELECT ai.payload_json FROM application_index ai LEFT JOIN projection_source ps ON ps.source_id=ai.source_id
+           WHERE ai.source_kind=? AND ai.validation_status='valid'
+           ORDER BY COALESCE(ps.mtime_ns,0) DESC,ai.application_id COLLATE NOCASE LIMIT 5000""",
+        (DEVELOPMENT_PROJECT_SOURCE_KIND,))) if space == "dev" else ()
+    return DesktopInventory(installations, selections, tuple(channel_ids),
+                            _desktop_definitions(con, application_ids), _desktop_releases(con, refs),
+                            workspace_projects, development_projects, cut)
 
 
 def application_launcher_witness(con: sqlite3.Connection, application_id: str) -> tuple | None:

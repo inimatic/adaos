@@ -6139,6 +6139,7 @@ class WebspaceScenarioRuntime:
             immutable_scenarios: set[str] = set()
             authoritative_applications: set[str] = set()
             application_records: dict[str, Any] = {}
+            indexed_inventory = None
             # Stable Applications and selected local Trials may live only in
             # immutable archives. Their ApplicationRelease is the launcher
             # authority; materializing Home must not require copying Beta code
@@ -6150,7 +6151,8 @@ class WebspaceScenarioRuntime:
                 )
 
                 application_store = ApplicationStore(state_dir)
-                indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory()
+                indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory(
+                    space=space, webspace_id=target_webspace)
                 if indexed_inventory is None:
                     if require_addressed:
                         raise NavigationProjectionUnavailable("desktop_inventory_unprepared")
@@ -6158,13 +6160,15 @@ class WebspaceScenarioRuntime:
                     runtime_selections = application_store.list_runtime_selections()
                     shared_admission_qualified = False
                 else:
+                    if current_cut != "apreg:desktop:" + indexed_inventory.cut:
+                        raise NavigationProjectionUnavailable("desktop_catalog_changed_during_read")
                     installations = indexed_inventory.installations
                     runtime_selections = indexed_inventory.selections
                     # Pending transition fences are still channel-authority
                     # facts, not selection revisions. Retain exact matching
                     # channel dependencies until their own projection lands.
                     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
-                    for application_id in {item.application_id for item in runtime_selections}:
+                    for application_id in indexed_inventory.channel_application_ids:
                         channel_path = ApplicationRuntimeChannel(state_dir, application_id).path
                         observe_dependency(channel_path)
                         observe_dependency(channel_path.with_name(channel_path.name + "-wal"))
@@ -6189,12 +6193,15 @@ class WebspaceScenarioRuntime:
                 if application_id in application_records or application_store is None:
                     return
                 try:
-                    # Definition and immutable release metadata participate
-                    # in the owner's committed desktop checkpoint. Keep the
-                    # construction witness, but do not re-stat every installed
-                    # definition/release on a prepared current read.
-                    observe_dependency(application_definition_record_path(state_dir, application_id), owner_prepared=True)
-                    application = application_store.get_application(application_id)
+                    application = indexed_inventory.definitions.get(application_id) if indexed_inventory else None
+                    if application is None:
+                        # An old/unresolved exact metadata projection may
+                        # still be observed from its single native address.
+                        # Unlike prepared facts, retain the actual source
+                        # witness for this explicit compatibility read.
+                        observe_dependency(application_definition_record_path(state_dir, application_id),
+                                           owner_prepared=indexed_inventory is None)
+                        application = application_store.get_application(application_id)
                     application_records[application_id] = application
                     authoritative_applications.add(str(getattr(application, "legacy_project_id", "")))
                 except (OSError, ValueError, RuntimeError):
@@ -6212,14 +6219,21 @@ class WebspaceScenarioRuntime:
                     return
                 try:
                     application = application_records.get(application_id)
-                    if application is None or application.lifecycle != "active":
+                    if application is None:
+                        if require_addressed and indexed_inventory is not None:
+                            raise NavigationProjectionUnavailable("desktop_definition_metadata_unavailable")
+                        return
+                    if application.lifecycle != "active":
                         return
                     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
 
-                    observe_dependency(application_release_record_path(state_dir, application_id, release_digest), owner_prepared=True)
-                    release = application_store.get_verified_release_projection(
-                        application_id, release_digest, include_components=True
-                    )
+                    release = indexed_inventory.releases.get((application_id, release_digest)) if indexed_inventory else None
+                    if release is None:
+                        observe_dependency(application_release_record_path(state_dir, application_id, release_digest),
+                                           owner_prepared=indexed_inventory is None)
+                        release = application_store.get_verified_release_projection(
+                            application_id, release_digest, include_components=True
+                        )
                     primary = primary_scenario_entrypoint(effective_release_entrypoints(
                         application.entrypoints, status=release.get("entrypoint_status", "legacy"),
                         release_entrypoints=release.get("entrypoints", ()),
@@ -6245,7 +6259,11 @@ class WebspaceScenarioRuntime:
                             },
                         )
                     )
-                except Exception:
+                except NavigationProjectionUnavailable:
+                    raise
+                except Exception as exc:
+                    if require_addressed and indexed_inventory is not None:
+                        raise NavigationProjectionUnavailable("desktop_release_metadata_unavailable") from exc
                     cacheable = False
                     _log.debug(
                         "failed to resolve Application release desktop metadata "
@@ -6330,18 +6348,22 @@ class WebspaceScenarioRuntime:
             timings["installed_selection"] = _elapsed_ms(phase_started)
             phase_started = time.perf_counter()
             try:
-                from adaos.services.application_registry_projection import ApplicationRegistryProjection
-
-                projection = ApplicationRegistryProjection(state_dir)
+                if indexed_inventory is not None:
+                    workspace_projects = indexed_inventory.workspace_projects
+                    development_projects = indexed_inventory.development_projects
+                else:
+                    projection = ApplicationRegistryProjection(state_dir)
+                    workspace_projects = projection.list_workspace_projects(include_hidden=False, limit=5000)
+                    development_projects = projection.list_development_projects(limit=5000) if space == "dev" else ()
                 project_rows.extend(
                     (0, project)
-                    for project in projection.list_workspace_projects(include_hidden=False, limit=5000)
+                    for project in workspace_projects
                     if str(project.get("id") or "") not in authoritative_applications
                 )
                 if space == "dev":
                     project_rows.extend(
                         (1, project)
-                        for project in projection.list_development_projects(limit=5000)
+                        for project in development_projects
                     )
             except Exception:
                 cacheable = False
