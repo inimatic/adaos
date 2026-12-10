@@ -156,6 +156,26 @@ def test_webui_actions_reject_nlu_only_context_references() -> None:
     assert validate_declarative_action_references(webui) == []
 
 
+def test_typed_form_submit_uses_event_values_on_scenario_pages_and_modals():
+    from adaos.services.ui_capabilities import validate_webui_capabilities
+
+    action = {"on": "submit", "type": "callSkill", "target": "demo.update",
+              "params": {"period": "$form.period", "constraints": "$form.constraints"}}
+    form = {"id": "range", "type": "ui.form", "actions": [action]}
+    document = {"ui": {"application": {"modals": {"calendar": {
+        "schema": {"id": "calendar", "widgets": [form]}}}}}}
+    issues = validate_declarative_action_references(document)
+    assert len(issues) == 2 and all(issue.code == "webui.action.form_context_reference" for issue in issues)
+    assert all("$event.values" in issue.message for issue in issues)
+    assert all("modals.calendar" in issue.where for issue in issues)
+    findings = validate_webui_capabilities(document)["findings"]
+    assert len([f for f in findings if f["code"] == "webui.action.form_context_reference"]) == 2
+    action["params"] = {"period": "$event.values.period", "constraints": "$event.values.constraints"}
+    assert not validate_declarative_action_references(document)
+    assert not any(f["code"] == "webui.action.form_context_reference" for f in
+                   validate_webui_capabilities(document)["findings"])
+
+
 def test_sdk_helpers_build_valid_addressed_modal_contract() -> None:
     webui = {
         "skill": "demo_skill",

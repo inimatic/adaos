@@ -14486,6 +14486,7 @@ Summarize behavior and checks. The worker records results, provenance and commit
                 )
                 if path.name == "webui.json":
                     from adaos.services.webui_contract import (
+                        validate_declarative_action_references,
                         validate_form_action_bindings,
                     )
 
@@ -14502,6 +14503,17 @@ Summarize behavior and checks. The worker records results, provenance and commit
                     errors.extend(
                         f"{issue.code}: {issue.message} ({issue.where})"
                         for issue in issues
+                    )
+                    reference_issues = validate_declarative_action_references(payload, source=relative)
+                    checks.append({
+                        "kind": "webui.action_references.strict",
+                        "path": relative,
+                        "ok": not reference_issues,
+                        "issues": [issue.to_dict() for issue in reference_issues],
+                    })
+                    errors.extend(
+                        f"{issue.code}: {issue.message} ({issue.where})"
+                        for issue in reference_issues
                     )
             except Exception as exc:
                 errors.append(

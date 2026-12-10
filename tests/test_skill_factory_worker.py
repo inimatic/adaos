@@ -3623,6 +3623,19 @@ def test_worker_rejects_unreachable_form_success_action_before_browser(tmp_path)
         check["kind"] == "webui.form_action_bindings.strict" and check["ok"]
         for check in accepted["checks"]
     )
+    # A syntactically valid JSON scenario must not advance to a Trial with
+    # unresolved form references, even when its form commands are reachable.
+    form["actions"][0]["params"] = {"period": "$form.period"}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    invalid = worker._validate_workspace(assignment, workspace)
+    assert not invalid["ok"]
+    assert any("webui.action.form_context_reference" in error for error in invalid["errors"])
+    assert any(check["kind"] == "webui.action_references.strict" and not check["ok"]
+               for check in invalid["checks"])
+    form["actions"][0]["params"] = {"period": "$event.values.period"}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    valid = worker._validate_workspace(assignment, workspace)
+    assert valid["ok"], valid["errors"]
 
 
 def test_automation_rejects_prototype_fixtures_but_allows_dry_run_reads(

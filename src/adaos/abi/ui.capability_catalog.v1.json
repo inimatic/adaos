@@ -1,6 +1,6 @@
 {
   "schema": "adaos.ui.capability_catalog.v1",
-  "catalog_version": "3.13.0",
+  "catalog_version": "3.13.1",
   "webui_schema": "adaos.webui.v1",
   "navigation_contracts": {
     "local_modal_close": {
@@ -875,6 +875,7 @@
           "commit": "Bind the editor to the selected draft record. A stale, missing or ambiguous match keeps the draft intact. Freeze the reviewed Application ID and rows together with updateState before calling the owning MCP command. Use idempotencyKey=auto and idempotencyKeyStateKey for the reviewed request, pendingStateKey for transport, and resultStateKey for the per-row outcomes. A retry sends the frozen snapshot with its original key. A fresh editing decision starts a new intent.",
           "reconnect": "After a browser restart, read the owning aggregate's declared persisted batch-review receipts. For a contract with review_batches, those receipts contain the authenticated actor's original decisions, idempotency_key and individual results; use its declared cursor parameters to obtain more. Do not replay a write just because a browser reconnected. A new review requires a new key."
         },
+        "submit_values": "Use $event.values.<fieldId> for each submitted parameter or $event.values for the complete typed object. There is no $form namespace. Exact references preserve numbers, booleans, arrays, records and dateRange objects {start,end}; interpolating them into a string changes their type. Verify one real browser submit reaches the declared input contract and returns a successful readback in isolated test data, not just that a form renders.",
         "conditional_required": "Set required=true on the dependent field and use a string visibleIf expression such as $state.result === 'defect'. ui.form evaluates the expression against a snapshot that includes sibling form values and validates visible required fields before submit. Never use an object-shaped condition or synthesize errors with updateState.",
         "record_editor": "A resourceQuery with query.id=$state.<selection> loads the selected record into local fields. Empty selection means create mode, not the first returned record. inputs.buttons[*].id dispatches only matching actions[*].id in declaration order. Post-success steps share that SAME id; on=submit alone does not bind them. False/throw (including cancelled confirmation) stops the sequence. Multiple unrelated submit mutations must never execute together. Declared button enabledIf controls availability. closeOnSuccess dismisses the editor only after a successful command.",
         "dynamic_record_editor": "For trusted provider-projected schemas, inputs.recordsPath selects a record collection from the authenticated dataSource result; fieldsPath selects formField declarations in the chosen record and valuesPath selects their values. selectedStateKey chooses the record. Provider data cannot supply actions, option sources, or upload/read targets; declared package actions use $event.record for immutable identity and expected revision and $event.values for the typed draft. Missing or malformed dynamic fields block submission.",

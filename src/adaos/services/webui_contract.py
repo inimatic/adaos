@@ -16,6 +16,7 @@ _log = logging.getLogger("adaos.webui.contract")
 _PARAM_TOKEN_RE = re.compile(r"\$(?:params|address\.params)\.([A-Za-z0-9_.-]+)")
 _DYNAMIC_TOKEN_RE = re.compile(r"^\$")
 _NLU_CONTEXT_TOKEN_RE = re.compile(r"\$ctx(?:\.|$)")
+_FORM_CONTEXT_TOKEN_RE = re.compile(r"\$form(?:\.|$)")
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _LOG_DEDUP_TTL_S = 300.0
 _LOG_DEDUP: dict[str, float] = {}
@@ -182,6 +183,14 @@ _DIAGNOSTIC_CATALOG: dict[str, dict[str, str]] = {
             "$ctx is reserved for NLU dispatch."
         ),
     },
+    "webui.action.form_context_reference": {
+        "severity": "error",
+        "owner": "skill",
+        "remediation": (
+            "Bind ui.form submit parameters to $event.values.<fieldId> "
+            "(or $event.values for the typed object); $form is not a WebUI namespace."
+        ),
+    },
     "webui.data_source.skill_tool_unknown": {
         "severity": "error",
         "owner": "skill",
@@ -254,13 +263,23 @@ def validate_declarative_action_references(
     """Keep UI action parameters inside the Client expression namespace."""
 
     issues: list[WebUiContractIssue] = []
-    action_types = {"callHost", "callSkill", "callMcp", "updateState"}
+    action_types = {
+        "callHost", "callSkill", "callMcp", "updateState", "mutateState",
+        "resourceOperation", "navigate", "navigateModal", "openModal",
+    }
     for path, action in _walk_mappings(_mapping(webui)):
         if str(action.get("type") or "").strip() not in action_types:
             continue
         if "params" not in action:
             continue
         for value_path, value in _walk_values(action.get("params"), f"{path}.params"):
+            if isinstance(value, str) and _FORM_CONTEXT_TOKEN_RE.search(value):
+                issues.append(_issue(
+                    "error", "webui.action.form_context_reference",
+                    "$form is not resolved by WebUI. Read the typed submitted "
+                    "field from $event.values.<fieldId>, or the entire $event.values object.",
+                    f"{source}:{value_path}", source=source,
+                ))
             if isinstance(value, str) and _NLU_CONTEXT_TOKEN_RE.search(value):
                 issues.append(
                     _issue(
