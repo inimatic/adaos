@@ -2521,6 +2521,12 @@ async def _runtime_context(app: FastAPI):
         while True:
             if not is_draining() and runtime_shared_state_write_authorized():
                 try:
+                    await asyncio.to_thread(service.prepare_current_metadata)
+                except Exception:
+                    logging.getLogger("adaos.builder.reviews").warning(
+                        "Current component metadata projection preparation will retry", exc_info=True,
+                    )
+                try:
                     await asyncio.to_thread(service.reconcile_trial_reviews, ctx, recover=recover)
                     recover = False
                 except Exception:

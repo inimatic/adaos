@@ -487,8 +487,10 @@ def test_current_metadata_batch_reads_one_cut_and_projects_only_requested_curren
         [*refs, (" SCENARIO ", " infra ")], placement_webspace_id="desktop",
     )
     assert observed == baseline
-    assert reads == [True]
-    assert sorted(projected) == sorted(row["notice_id"] for row in baseline.values())
+    # The current metadata partition was prepared by the notice owner at
+    # commit. Do not decode history or re-project its immutable base facts.
+    assert reads == []
+    assert projected == []
     assert all(not {"viewer_state", "unread", "auto_prompt"} & row.keys() for row in observed.values())
 
     state["notices"][created["new"]]["updated_at"] = "2026-02-01"
@@ -501,6 +503,127 @@ def test_current_metadata_batch_reads_one_cut_and_projects_only_requested_curren
     assert service.current_component_metadata_batch(refs, placement_webspace_id="dev")[
         ("scenario", "infra")]["notice_id"] == created["other-room"]
     assert projection_rooms == ["dev"]
+
+
+def test_legacy_notice_metadata_is_read_only_until_owner_prepares_current_view(tmp_path, monkeypatch):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    notice = service.record_aprobation(component_type="skill", component_id="demo", aprobation=_aprobation())
+    state = service._read()
+    # An older/migration writer has no prepared view revision.
+    atomic_write_json(service.state_path, state)
+    original = service.state_path.read_bytes()
+    reads = []
+    read = ComponentUpdateService._read
+    monkeypatch.setattr(ComponentUpdateService, "_read",
+                        lambda self: reads.append(True) or read(self))
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == notice["notice_id"]
+    assert reads == [True] and service.state_path.read_bytes() == original
+    assert service.prepare_current_metadata()
+    reads.clear()
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == notice["notice_id"]
+    assert reads == []
+
+
+def test_current_notice_projection_never_serves_a_superseded_owner_revision(tmp_path, monkeypatch):
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    old = service.record_aprobation(component_type="skill", component_id="demo",
+                                     aprobation=_aprobation(candidate_id="old"))
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == old["notice_id"]
+    with monkeypatch.context() as patch:
+        def interrupted(*_, **__):
+            raise OSError("synthetic projection publication failure")
+        patch.setattr(CurrentNoticeProjection, "publish", interrupted)
+        new = service.record_aprobation(component_type="skill", component_id="demo",
+                                         aprobation=_aprobation(candidate_id="new"))
+        # The actual notice mutation committed even if its disposable
+        # current projection did not. The old view cannot certify absence
+        # or return the old notice.
+        assert service.current_component_metadata("skill", "demo")["notice_id"] == new["notice_id"]
+    assert service.prepare_current_metadata()
+    monkeypatch.setattr(ComponentUpdateService, "_read",
+                        lambda *_: pytest.fail("repaired metadata read decoded history"))
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == new["notice_id"]
+
+
+def test_current_notice_view_is_independent_of_acknowledgement_state_and_rebuilds_corruption(tmp_path, monkeypatch):
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    notice = service.record_aprobation(component_type="skill", component_id="demo", aprobation=_aprobation())
+    before = service.current_component_metadata("skill", "demo")
+    projection = CurrentNoticeProjection(service.root)
+    initial_revision = projection.source_revision(service.state_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(CurrentNoticeProjection, "publish",
+                      lambda *_: pytest.fail("viewer-only change rebuilt the current metadata view"))
+        patch.setattr(ComponentUpdateService, "_compile_current_metadata",
+                      lambda *_: pytest.fail("viewer-only change recompiled current metadata"))
+        service.respond(notice["notice_id"], action="review_started", actor="browser", webspace_id="another")
+        service.respond(notice["notice_id"], action="dismiss_auto", actor="browser", webspace_id="another")
+    assert projection.source_revision(service.state_path) == initial_revision
+    assert service.current_component_metadata("skill", "demo") == before
+    # Disposable derived corruption falls back to the actual owner. Its
+    # repair is performed by the explicit owner preparation, not the reader.
+    projection.path.write_bytes(b"not a sqlite database")
+    assert service.current_component_metadata("skill", "demo") == before
+    assert service.prepare_current_metadata()
+    monkeypatch.setattr(ComponentUpdateService, "_read",
+                        lambda *_: pytest.fail("prepared metadata decoded history"))
+    assert service.current_component_metadata("skill", "demo") == before
+
+
+def test_current_notice_projection_rechecks_source_revision_after_read(tmp_path, monkeypatch):
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    old = service.record_aprobation(component_type="skill", component_id="demo",
+                                     aprobation=_aprobation(candidate_id="old"))
+    read = CurrentNoticeProjection.read
+    committed = []
+
+    def replaced(self, revision, refs, **kwargs):
+        rows = read(self, revision, refs, **kwargs)
+        assert rows[("skill", "demo")]["notice_id"] == old["notice_id"]
+        committed.append(service.record_aprobation(component_type="skill", component_id="demo",
+                                                   aprobation=_aprobation(candidate_id="new")))
+        return rows
+
+    monkeypatch.setattr(CurrentNoticeProjection, "read", replaced)
+    observed = service.current_component_metadata("skill", "demo")
+    assert observed["notice_id"] == committed[0]["notice_id"]
+
+
+def test_current_notice_projection_batches_addressed_rows_instead_of_scanning(tmp_path):
+    from contextlib import closing
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    projection = CurrentNoticeProjection(tmp_path)
+    refs = [("skill", f"skill-{i:04}") for i in range(501)]
+    rows = tuple((kind, identifier, "room", "desktop", json.dumps({
+        "component": {"type": kind, "id": identifier}, "webspace_id": "desktop",
+        "status": "active", "notice_id": identifier,
+    }, sort_keys=True)) for kind, identifier in refs)
+    revision = projection.revision(rows)
+    projection.publish(revision, rows)
+    # More than two batches, including exact absence and another placement.
+    requested = [*refs[::2], ("skill", "missing")]
+    observed = projection.read(revision, requested, placement_webspace_id="desktop")
+    assert set(observed) == set(refs[::2])
+    assert projection.read(revision, refs, placement_webspace_id="another") == {}
+    assert projection.is_current(revision, verify=True)
+    with closing(projection._read_connection()) as connection:
+        plan = connection.execute("""EXPLAIN QUERY PLAN
+            WITH requested(kind,id) AS (VALUES (?,?),(?,?))
+            SELECT m.kind,m.component_id,m.payload,m.payload_digest
+            FROM requested r CROSS JOIN current_notice m
+            ON m.kind=r.kind AND m.component_id=r.id
+            WHERE m.scope=? AND m.room=?""", (*refs[0], *refs[1], "room", "desktop")).fetchall()
+        assert any("SEARCH m USING PRIMARY KEY" in step[3] for step in plan)
+        assert not any("SCAN m" in step[3] for step in plan)
 
 
 def test_component_update_keeps_failed_publication_in_beta(tmp_path: Path) -> None:

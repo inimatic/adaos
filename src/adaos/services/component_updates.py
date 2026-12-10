@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,6 +14,7 @@ from typing import Any
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.builder.trial_presentation import primary_skill, review_component, review_notice_id
 from adaos.services.runtime_paths import current_state_dir
+from adaos.services.component_update_projection import CurrentNoticeProjection, CurrentNoticeRow
 
 
 STATE_SCHEMA = "adaos.component_updates.state.v1"
@@ -19,6 +22,7 @@ NOTICE_SCHEMA = "adaos.component_update.v1"
 VIEW_SCHEMA = "adaos.component_update.viewer_state.v1"
 ACTIVE_NOTICE_STATES = frozenset({"active"})
 CURRENT_NOTICE_STATES = frozenset({"active", "accepted"})
+_log = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -861,22 +865,45 @@ class ComponentUpdateService:
         *,
         placement_webspace_id: str | None = None,
     ) -> dict[tuple[str, str], dict[str, Any]]:
-        """Project an exact component set from one owner notice-state read.
+        """Observe addressed current notice metadata from one owner revision.
 
         Component metadata has no viewer filter: only the latest current
         notice per requested component contributes. The release cutover is
         still observed from its owner, not inferred from notice history.
-        This is a request-local cut, not a cached grant or a new authority.
+        The prepared base relation is published by the journal owner. Live
+        cutover facts are still hydrated at effect; no cached grant or new
+        authority is introduced.
         """
         refs = {(_text(kind).lower(), _text(identifier)) for kind, identifier in component_refs}
         refs = {ref for ref in refs if all(ref)}
         if not refs:
             return {}
 
+        placement = _text(placement_webspace_id)
+        projection = CurrentNoticeProjection(self.root)
+        revision = projection.source_revision(self.state_path)
+        prepared = projection.read(
+            revision, refs,
+            placement_webspace_id=placement if placement_webspace_id is not None else None,
+        )
+        if (
+            prepared is not None
+            and all(_text(item.get("status")).lower() in CURRENT_NOTICE_STATES for item in prepared.values())
+            and projection.source_revision(self.state_path) == revision
+        ):
+            # Only immutable/base notice metadata is prepared. The current
+            # runtime transition and actual placement readiness still belong
+            # to their own owners and are observed for the requested rows.
+            for item in prepared.values():
+                self._project_core_transition(item, webspace_id=placement or "desktop")
+            return prepared
+
+        # Explicit compatibility/error path. A missing, changed or damaged
+        # derived snapshot is not an empty current collection. This reader
+        # never repairs persistent state or publishes a new revision.
         state = self._read()
         latest: dict[tuple[str, str], Mapping[str, Any]] = {}
         orders: dict[tuple[str, str], tuple[str, str]] = {}
-        placement = _text(placement_webspace_id)
         for notice in state["notices"].values():
             if not isinstance(notice, Mapping):
                 continue
@@ -972,7 +999,10 @@ class ComponentUpdateService:
             view["component_preferences"] = preferences
             view["updated_at"] = now
             view_states[viewer_key] = view
-            self._write(state)
+            # Viewer acknowledgement changes do not alter the owner current
+            # metadata relation (including its review sources). Preserve its
+            # published revision without decoding/projecting current rows.
+            self._write(state, viewer_only=True)
             projected = self._project_notice(dict(notice), state=state, actor=actor, webspace_id=webspace_id)
         return projected
 
@@ -1093,8 +1123,94 @@ class ComponentUpdateService:
             "review_sources": dict(value.get("review_sources") or {}),
         }
 
-    def _write(self, state: Mapping[str, Any]) -> None:
-        atomic_write_json(self.state_path, dict(state))
+    def _compile_current_metadata(self, state: Mapping[str, Any]) -> tuple[CurrentNoticeRow, ...]:
+        """Prepare the latest base notice per exact component/placement.
+
+        An unscoped legacy ambient view has its own latest relation;
+        neither that nor a scoped room view includes viewer receipts.
+        """
+        latest: dict[tuple[str, str, str, str], Mapping[str, Any]] = {}
+        orders: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+        for notice in (state.get("notices") or {}).values():
+            if not isinstance(notice, Mapping) or _text(notice.get("status")).lower() not in CURRENT_NOTICE_STATES:
+                continue
+            component = notice.get("component")
+            if not isinstance(component, Mapping):
+                continue
+            kind, identifier = _text(component.get("type")), _text(component.get("id"))
+            if not kind or not identifier:
+                continue
+            placement = _text(notice.get("webspace_id"))
+            order = (_text(notice.get("updated_at")), _text(notice.get("notice_id")))
+            for key in ((kind, identifier, "all", ""), (kind, identifier, "room", placement)):
+                if key not in orders or order > orders[key]:
+                    orders[key] = order
+                    latest[key] = notice
+
+        encoded: dict[int, str] = {}
+        review_state = {"review_sources": state.get("review_sources") or {}}
+        rows = []
+        for key, notice in sorted(latest.items()):
+            # The same base notice can be the room's and the unscoped
+            # latest value. Compile it once, not once per observer or scope.
+            identity = id(notice)
+            if identity not in encoded:
+                base = self._metadata_without_viewer(self._project_notice(
+                    dict(notice), state=review_state, actor="user:local",
+                    webspace_id=_text(notice.get("webspace_id")) or "desktop",
+                    include_core_transition=False,
+                ))
+                encoded[identity] = json.dumps(base, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            rows.append((*key, encoded[identity]))
+        return tuple(rows)
+
+    def prepare_current_metadata(self) -> bool:
+        """Owner maintenance/repair, never executed by a passive reader."""
+        projection = CurrentNoticeProjection(self.root)
+        if not self.state_path.is_file():
+            return True
+        if projection.is_current(projection.source_revision(self.state_path), verify=True):
+            return True
+        with mutation_lock(self.lock_path, timeout_s=5.0):
+            if not self.state_path.is_file():
+                return True
+            if projection.is_current(projection.source_revision(self.state_path), verify=True):
+                return True
+            self._write(self._read(), force_current_projection=True)
+            return projection.is_current(projection.source_revision(self.state_path), verify=True)
+
+    def _write(
+        self, state: Mapping[str, Any], *, force_current_projection: bool = False, viewer_only: bool = False,
+    ) -> None:
+        projection = CurrentNoticeProjection(self.root)
+        rows = ()
+        revision = None
+        if viewer_only:
+            # Only respond() uses this path, while holding the journal lock.
+            # Missing/obsolete legacy publication is still unknown and the
+            # owner preparation loop, not an acknowledgement, repairs it.
+            revision = projection.source_revision(self.state_path)
+        else:
+            try:
+                rows = self._compile_current_metadata(state)
+                revision = projection.revision(rows)
+            except (ValueError, TypeError, KeyError, OSError, RuntimeError, AttributeError) as exc:
+                # A derived metadata failure must not reject or misreport the
+                # authoritative journal mutation.
+                _log.warning("ComponentUpdate current metadata compilation unavailable error_type=%s", type(exc).__name__)
+        # Keep the compact semantic revision at the start of the existing
+        # atomic owner document. Prior readers ignore this additive field.
+        payload = {"schema": STATE_SCHEMA, "current_metadata_revision": revision}
+        payload.update({key: value for key, value in state.items()
+                        if key not in {"schema", "current_metadata_revision"}})
+        atomic_write_json(self.state_path, payload)
+        if not viewer_only and revision is not None and (force_current_projection or not projection.is_current(revision)):
+            try:
+                projection.publish(revision, rows)
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as exc:
+                # Source is committed; an old/missing projection cannot
+                # match its revision and will fall back to the owner read.
+                _log.warning("ComponentUpdate current metadata publication unavailable error_type=%s", type(exc).__name__)
 
 
 __all__ = [

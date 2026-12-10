@@ -651,7 +651,7 @@ def test_skill_catalog_hydrates_current_notices_once_without_reloading_sources(
     monkeypatch.setattr(Path, "read_bytes", tracked_bytes)
     first = runtime._collect_skill_decls("workspace", include_remote=False)
     assert len(first) == 4  # retain the existing built-in desktop contribution
-    assert len(reads) == 1
+    assert not reads
     assert len(source_reads) == len(names)
     assert all(d["component_update"]["candidate"]["id"] == f"{d['skill']}-first" for d in first)
     fingerprint = runtime._last_skill_decls_fingerprint
@@ -663,7 +663,7 @@ def test_skill_catalog_hydrates_current_notices_once_without_reloading_sources(
     reads.clear()
     source_reads.clear()
     observed = runtime._collect_skill_decls("workspace", include_remote=False)
-    assert len(reads) == 1 and not source_reads
+    assert not reads and not source_reads
     assert next(d for d in observed if d["skill"] == "one")["component_update"]["candidate"]["id"] == "one-second"
     assert next(d for d in first if d["skill"] == "one")["component_update"]["candidate"]["id"] == "one-first"
     assert runtime._last_skill_decls_fingerprint != fingerprint
@@ -679,7 +679,7 @@ def test_skill_catalog_hydrates_current_notices_once_without_reloading_sources(
 
     single = runtime._load_webui("one", "default")
     assert single["component_update"]["candidate"]["id"] == "one-second"
-    assert len(reads) == 1 and not source_reads
+    assert not reads and not source_reads
     assert "component_update" not in runtime._load_webui("one", "default", include_component_updates=False)
 
 
