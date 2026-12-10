@@ -685,7 +685,9 @@ async def _yjs_owner_gc_worker(app: FastAPI) -> None:
     owner_thread_id = threading.get_ident()
     interval_sec = _yjs_owner_gc_interval_sec()
     poll_sec = min(0.1, interval_sec)
-    young_threshold = max(128, min(1024, int(gc.get_threshold()[0] or 700)))
+    thresholds = gc.get_threshold()
+    young_threshold = max(128, min(1024, int(thresholds[0] or 700)))
+    middle_threshold = max(10, int(thresholds[1] or 10))
     schedule = OwnerGcSchedule.start(now=time.monotonic(), base_interval=interval_sec)
     app.state.yjs_owner_gc = {
         "active": True,
@@ -693,6 +695,7 @@ async def _yjs_owner_gc_worker(app: FastAPI) -> None:
         "interval_sec": interval_sec,
         "poll_sec": poll_sec,
         "young_threshold": young_threshold,
+        "middle_threshold": middle_threshold,
         "collections": 0,
         "collected": 0,
     }
@@ -705,7 +708,7 @@ async def _yjs_owner_gc_worker(app: FastAPI) -> None:
         control_busy = runtime_control_work_pending()
         decision = schedule.choose(
             now=now, young_count=counts[0], young_threshold=young_threshold,
-            control_busy=control_busy,
+            control_busy=control_busy, middle_count=counts[1], middle_threshold=middle_threshold,
         )
         if decision is None:
             continue

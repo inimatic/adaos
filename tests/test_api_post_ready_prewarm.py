@@ -526,3 +526,10 @@ def test_yjs_owner_gc_uses_allocation_threshold_and_age_bounded_old_generations(
     # Continuous traffic cannot indefinitely suppress old-cycle collection.
     assert choose(1261, 0, True) == (0, "idle_age")
     assert choose(1262, 0, True) == (2, "age_bound")
+
+    promoted = OwnerGcSchedule.start(now=0, base_interval=30)
+    assert promoted.choose(now=4, young_count=700, young_threshold=700, middle_count=40, control_busy=True) == (0, "allocation_pressure")
+    assert promoted.choose(now=5, young_count=0, young_threshold=700, middle_count=40, control_busy=True) == (1, "promotion_bound")
+    promoted.collected(1, now=5)
+    assert promoted.choose(now=10, young_count=0, young_threshold=700, middle_count=10, control_busy=False) is None
+    assert promoted.choose(now=11, young_count=0, young_threshold=700, middle_count=10, control_busy=False) == (1, "quiet_promoted")

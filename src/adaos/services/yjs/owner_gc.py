@@ -24,7 +24,7 @@ class OwnerGcSchedule:
         return cls(base_interval, now, now, now)
 
     def choose(self, *, now: float, young_count: int, young_threshold: int,
-               control_busy: bool) -> tuple[int, str] | None:
+               control_busy: bool, middle_count: int = 0, middle_threshold: int = 10) -> tuple[int, str] | None:
         if control_busy:
             self.quiet_since = None
         elif self.quiet_since is None:
@@ -33,6 +33,11 @@ class OwnerGcSchedule:
         interval = self.base_interval
         full_age = now - self.last_full
         middle_age = now - self.last_middle
+        # Frequent young scans promote surviving objects into generation 1.
+        # Bound that accumulated work as well, without deriving the expensive
+        # full-heap cadence from the new, much faster young schedule.
+        promotion_due = middle_count >= middle_threshold and middle_age >= min(5.0, interval)
+        promotion_bound = middle_count >= 4 * middle_threshold and middle_age >= min(5.0, interval)
 
         if full_age >= 20 * interval:
             if full_age >= 22 * interval:
@@ -41,11 +46,13 @@ class OwnerGcSchedule:
                 return 2, "quiet_aged"
             # A due full scan supersedes a middle-generation scan; do not
             # produce two long pauses during the same pressure episode.
-        elif middle_age >= 4 * interval:
+        elif middle_age >= 4 * interval or promotion_due:
             if middle_age >= 5 * interval:
                 return 1, "age_bound"
+            if promotion_bound:
+                return 1, "promotion_bound"
             if quiet:
-                return 1, "quiet_aged"
+                return 1, "quiet_promoted" if promotion_due else "quiet_aged"
 
         if young_count >= young_threshold:
             return 0, "allocation_pressure"
