@@ -46,7 +46,8 @@ def compiler_digest():
         'prototype_additive_evolution.py'))
     paths.extend(abi / name for name in ('builder.prototype_brief.v1.schema.json', 'builder.task_interpretation.v1.schema.json',
         'builder.semantic_prototype_candidate.v1.schema.json', 'builder.semantic_prototype_candidate.v2.schema.json'))
-    paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.workspace_observation.contract.v1.json',
+    paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.collection_editor.contract.v1.5.0.json',
+                  abi / 'ui.workspace_observation.contract.v1.json',
                   abi / 'ui.component_contract.v1.schema.json', abi / 'webui.v1.schema.json', abi / 'ui.task_progress.v1.schema.json',
                   source.parent / 'ui_component_contracts.py'])
     from adaos.services.ui_component_contracts import project_component_contract, project_workspace_component_contract
@@ -316,9 +317,11 @@ class SemanticAdmissionService:
                 option_id = 'option-' + candidate_digest.removeprefix('sha256:')[:32]
                 if option_id in requests:
                     continue
-                compiled = compile_semantic_prototype(
-                    candidate, project_ref=compilation_ref, primary_locale=baseline['primary_locale'],
-                )
+                from adaos.services.ui_component_contracts import component_contract_for_webui
+                with component_contract_for_webui(runtime):
+                    compiled = compile_semantic_prototype(
+                        candidate, project_ref=compilation_ref, primary_locale=baseline['primary_locale'],
+                    )
                 if compiled['semantic_digest'] != candidate_digest:
                     raise BuilderWorkflowError('option compilation changed semantics outside the admitted write set')
                 requests[option_id] = request

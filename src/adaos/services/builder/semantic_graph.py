@@ -466,7 +466,15 @@ def _scenario_title_projection(project_ref: str, runtime_root: Path | None, page
 
 def verify_baseline(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str,
                     runtime_root: Path | None = None) -> dict[str, Any]:
-    """Compare the effective UI with recompilation; a digest marker is insufficient."""
+    """Compare the effective UI with recompilation under its admitted profile."""
+    from adaos.services.ui_component_contracts import component_contract_for_webui
+    with component_contract_for_webui(webui) as projection:
+        result = _verify_baseline_profile(document, webui, project_ref=project_ref, runtime_root=runtime_root)
+        return {**result, "component_contract": projection["provenance"]}
+
+
+def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str,
+                             runtime_root: Path | None = None) -> dict[str, Any]:
     if document.get("schema") != "adaos.webui.semantic.v2":
         raise BuilderWorkflowError("semantic baseline requires v2 source")
     from .semantic_admission import compiler_digest
@@ -790,8 +798,10 @@ class SemanticGraphService:
             baseline = verify_baseline(document, before_ui, project_ref=compilation_ref, runtime_root=root)
             self.verify_locale_assets(root, baseline)
             reduced = reduce_graph(document, value["ops"], write_refs=value["write_refs"])
-            compiled = compile_semantic_prototype(reduced["semantic_document"], project_ref=compilation_ref,
-                                                  primary_locale=baseline["primary_locale"])
+            from adaos.services.ui_component_contracts import component_contract_for_webui
+            with component_contract_for_webui(before_ui):
+                compiled = compile_semantic_prototype(reduced["semantic_document"], project_ref=compilation_ref,
+                                                      primary_locale=baseline["primary_locale"])
             if compiled["semantic_digest"] != reduced["semantic_digest"]:
                 raise BuilderWorkflowError("semantic operation changes compiler normalization outside the admitted write set")
             after_ui = copy.deepcopy(compiled["webui"])

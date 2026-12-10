@@ -213,7 +213,12 @@ def compile_capability_surfaces(
 ) -> list[dict[str, Any]]:
     page = webui["ui"]["application"]["desktop"]["pageSchema"]
     widgets = page["widgets"]
-    widget_ids = {str(widget.get("id") or "") for widget in widgets}
+    from adaos.services.ui_widget_inputs import flatten_widgets
+    application = webui["ui"]["application"]
+    existing = [*flatten_widgets(widgets), *[widget
+        for modal in (application.get("modals") or {}).values()
+        for widget in flatten_widgets((modal.get("schema") or {}).get("widgets") or [])]]
+    widget_ids = {str(widget.get("id") or "") for widget in existing}
     checks: list[dict[str, Any]] = []
     workspace_projection = project_workspace_component_contract() if any(
         surface.get("capability_ref") != "visual.sitePreview" for surface in document.get("capability_surfaces") or []) else None

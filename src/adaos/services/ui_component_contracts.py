@@ -19,6 +19,9 @@ from adaos.services.webui_interaction import webui_interaction_identity
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "abi" / "ui.collection_editor.contract.v1.json"
 WORKSPACE_CONTRACT_PATH = CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.json")
+_RETAINED_COLLECTION_CONTRACTS = {
+    "1.5.0": CONTRACT_PATH.with_name("ui.collection_editor.contract.v1.5.0.json"),
+}
 _DECLARATION_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar("component_declaration_scope", default=None)
 
 
@@ -368,6 +371,36 @@ def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str
     return {"snapshot": snapshot, "required_ids": required, "pin": pin}
 
 
+def retained_collection_contract(provenance: Any) -> dict[str, Any] | None:
+    """Only an exact shipped, previously qualified declaration is compatible."""
+    if not isinstance(provenance, Mapping) or provenance.get("contract_id") != "ui.collection_editor":
+        return None
+    path = _RETAINED_COLLECTION_CONTRACTS.get(provenance.get("version"))
+    if not path:
+        return None
+    declaration = _validated_source(path.read_text(encoding="utf-8"),
+                                    CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json").read_text(encoding="utf-8"))
+    projected = project_component_contract(declaration)
+    return copy.deepcopy(declaration) if projected["provenance"] == provenance else None
+
+
+@contextmanager
+def component_contract_for_webui(webui: Mapping[str, Any]):
+    """Recompile a verified old artifact under its exact retained profile.
+
+    A new workspace cannot silently adopt the old collection declaration
+    which did not qualify scoped List/Cards selection.
+    """
+    meta = webui.get("ui", {}).get("application", {}).get("desktop", {}).get("pageSchema", {}).get("meta", {}).get("builder", {})
+    declared = meta.get("component_contract")
+    retained = retained_collection_contract(declared)
+    if retained and not meta.get("workspace_component_contract"):
+        with component_contract_scope(retained) as projection:
+            yield projection
+    else:
+        yield project_component_contract()
+
+
 def semantic_realization_choices() -> dict[str, Any]:
     contract = load_component_contract()
     return {
@@ -466,9 +499,17 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
     findings = []
     builder = webui.get("ui", {}).get("application", {}).get("desktop", {}).get("pageSchema", {}).get("meta", {}).get("builder", {})
     declared = builder.get("component_contract")
+    retained = retained_collection_contract(declared)
     if declared is not None and declared != project_component_contract()["provenance"]:
-        findings.append({"code": "component.projection_snapshot_incompatible", "severity": "error", "path": "$.ui.application.desktop.pageSchema.meta.builder.component_contract", "message": "Rebuild this projection under a new explicit admission; retain the running snapshot."})
+        if retained and not builder.get("workspace_component_contract"):
+            index = project_component_contract(retained)["validation_index"]
+        else:
+            findings.append({"code": "component.projection_snapshot_incompatible", "severity": "error", "path": "$.ui.application.desktop.pageSchema.meta.builder.component_contract", "message": "Rebuild this projection under a new explicit admission; retain the running snapshot."})
     declared_workspace = builder.get("workspace_component_contract")
+    if declared_workspace is not None and retained:
+        findings.append({"code": "component.workspace_base_profile_incompatible", "severity": "error",
+                         "path": "$.ui.application.desktop.pageSchema.meta.builder.component_contract",
+                         "message": "Workspace observation requires the admitted scoped collection family, not its retained legacy profile."})
     if declared_workspace is not None:
         workspace = project_workspace_component_contract()
         if declared_workspace != workspace["provenance"]:
@@ -497,6 +538,8 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
                     if name in inputs and not Draft202012Validator({"type": "array", "items": schema}).is_valid(inputs[name]):
                         findings.append({"code": "component.item_shape_incompatible", "severity": "error", "path": path + ".inputs." + name, "message": "Item disagrees with the owned component declaration."})
             for key, child in value.items():
+                if key == "value" and value.get("kind") == "static" and value.get("literal") is True:
+                    continue  # data, not an executable widget tree
                 visit(child, path + "." + str(key))
         elif isinstance(value, list):
             for number, child in enumerate(value):

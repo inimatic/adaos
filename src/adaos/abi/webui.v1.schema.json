@@ -2513,8 +2513,8 @@
         "showLabel": {"type": "boolean", "description": "For an icon-bearing command, false hides its label on the toolbar while keeping tooltip and accessible name."},
         "kind": {
           "type": "string",
-          "enum": ["primary", "secondary", "danger"],
-          "description": "Semantic button intent. Use danger for destructive or irreversible commands; presentation remains theme-controlled."
+          "enum": ["primary", "secondary", "warning", "danger"],
+          "description": "Semantic appearance only: warning for attention or recovery, danger for destructive or irreversible commands. Owner guards and confirmation remain independent."
         },
         "fill": {
           "type": "string",

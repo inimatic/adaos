@@ -412,7 +412,7 @@ export interface WebUiListMetaField {
   falseLabel?: string
 }
 
-export type WebUiActionButtonKind = 'primary' | 'secondary' | 'danger'
+export type WebUiActionButtonKind = 'primary' | 'secondary' | 'warning' | 'danger'
 export type WebUiActionButtonFill = 'solid' | 'outline' | 'clear'
 
 export type WebUiI18nTextSpec = string | {

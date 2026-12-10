@@ -49,6 +49,8 @@ def compact_peer_findings(config: Mapping[str, Any], widgets: list[Any], *, repo
     if not isinstance(peers, Mapping):
         report("ui.layout.compact_peers_invalid", prefix, "Compact peers must be an object")
         return
+    if not isinstance(peers.get("id"), str) or not peers["id"].strip():
+        report("ui.layout.compact_peers_invalid", prefix + ".id", "Compact peers need a stable nonempty identity")
     if config.get("pattern") not in {"workbench", "master-detail", "collection-detail"}:
         report("ui.layout.compact_peers_pattern", prefix, "Compact peers require a shared split/workbench layout")
     members = peers.get("regionIds")

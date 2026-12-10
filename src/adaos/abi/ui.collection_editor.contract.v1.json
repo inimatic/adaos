@@ -1,7 +1,7 @@
 {
   "schema": "adaos.ui.component_contract.v1",
   "contract_id": "ui.collection_editor",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "owner": "adaos.core.ui",
   "projection_version": "1",
   "applicability": {
@@ -81,7 +81,7 @@
       "required": [
         "id"
       ],
-      "properties": {
+      "properties": { "kind": {"enum": ["primary", "secondary", "warning", "danger"]},
         "id": {
           "type": "string"
         },
