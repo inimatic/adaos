@@ -4059,6 +4059,7 @@ class BuilderRevisionMaterializationRequest(BaseModel):
     draft_id: str | None = Field(default=None, max_length=256)
     request_id: str | None = Field(default=None, max_length=256)
     prewarm_room: bool = False
+    exact_preview_operation: bool = False
 
 
 class WebspaceMaterializationRepairRequest(BaseModel):
@@ -7451,7 +7452,19 @@ async def node_yjs_builder_materialize(
         meta["cmd_id"] = str(payload.request_id)
         meta["trace_id"] = str(payload.request_id)
     event_payload["_meta"] = meta
+    operation = None
     try:
+        if payload.exact_preview_operation:
+            from adaos.services.builder.workbench import BuilderWorkbenchService
+
+            if not payload.source_webspace_id:
+                raise ValueError("Exact Preview requires its source Webspace")
+            service = BuilderWorkbenchService.from_context()
+            operation = service.begin_exact_preview_materialization(
+                source_webspace_id=payload.source_webspace_id, preview_webspace_id=target_webspace_id,
+                scenario_id=scenario_id, stage=payload.preview_stage, revision=payload.revision,
+            )
+            event_payload["operation_id"] = operation["operation_id"]
         result = await apply_builder_revision_materialization(
             target_webspace_id,
             scenario_id=scenario_id,
@@ -7467,10 +7480,15 @@ async def node_yjs_builder_materialize(
     except ValueError as exc:
         # An unavailable/invalid pinned revision is an admission conflict,
         # not an internal server failure or permission to use another revision.
+        if operation is not None:
+            service.reconciler.fail_exact_request(payload.source_webspace_id,operation["operation_id"],str(exc))
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     response = dict(result) if isinstance(result, Mapping) else {}
     response.setdefault("ok", True)
     response["accepted"] = bool(response.get("ok"))
+    if operation is not None and not response["accepted"]:
+        service.reconciler.fail_exact_request(payload.source_webspace_id,operation["operation_id"],
+                                              str(response.get("error") or "exact Preview rejected"))
     response.setdefault("webspace_id", target_webspace_id)
     response.setdefault("scenario_id", scenario_id)
     response.setdefault("revision", str(payload.revision or "").strip() or None)
@@ -7482,6 +7500,8 @@ async def node_yjs_builder_materialize(
             timeout_s=60.0,
         )
     response["delivery"] = "owner_control_api"
+    if operation is not None:
+        response["preview_operation_id"] = operation["operation_id"]
     return response
 
 
@@ -7509,8 +7529,27 @@ async def node_yjs_builder_materialization_observe(
     if payload.preview_stage != "automation" or not revision.startswith("task."):
         raise HTTPException(status_code=409, detail="exact_automation_revision_required")
     workbench = BuilderWorkbenchService.from_context()
+    source = str(payload.source_webspace_id or "").strip()
+
+    async def exact_operation() -> str | None:
+        if not source:
+            raise HTTPException(status_code=409, detail="exact_preview_source_required")
+        try:
+            selection = await asyncio.to_thread(workbench.exact_preview_selection,
+                source_webspace_id=source, preview_webspace_id=target, scenario_id=scenario)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        operation = await asyncio.to_thread(workbench.reconciler.describe, source)
+        if (operation.get("preview_webspace_id") != target
+                or operation.get("selected_project") != selection
+                or operation.get("desired_scenario") != scenario
+                or operation.get("exact_target") != {"stage": "automation", "revision": revision}):
+            return None
+        return operation.get("operation_id")
 
     async def current_pin() -> bool:
+        if payload.exact_preview_operation:
+            return bool(operation_id and await exact_operation() == operation_id)
         pin = await asyncio.to_thread(workbench.existing_preview_target, target)
         source = str(payload.source_webspace_id or "").strip()
         if source and await asyncio.to_thread(workbench.resolve_source_webspace_id, target) != source:
@@ -7522,9 +7561,14 @@ async def node_yjs_builder_materialization_observe(
             and pin.get("revision") == revision
         )
 
+    absent = {"ok": False, "accepted": False, "status": "not_observed", "webspace_id": target}
+    operation_id = await exact_operation() if payload.exact_preview_operation else None
+    if payload.exact_preview_operation and not operation_id:
+        # A new explicit selection has no correlated delivery yet. This is
+        # not permission to accept an older materialization with other pins.
+        return absent
     if not await current_pin():
         raise HTTPException(status_code=409, detail="builder_preview_target_changed")
-    absent = {"ok": False, "accepted": False, "status": "not_observed", "webspace_id": target}
     rebuild = describe_webspace_rebuild_state(target)
     receipt = rebuild.get("builder_preview_receipt") or {}
     identity = receipt.get("identity") or {}
@@ -7534,6 +7578,7 @@ async def node_yjs_builder_materialization_observe(
         return {**absent, "status": "pending"}
     if (
         rebuild.get("status") != "ready"
+        or (payload.exact_preview_operation and receipt.get("operation_id") != operation_id)
         or identity.get("scenario_id") != scenario
         or identity.get("revision") != revision
         or (not payload.source_fingerprint and not str(identity.get("source_fingerprint") or "").startswith("automation_"))
@@ -7568,6 +7613,7 @@ async def node_yjs_builder_materialization_observe(
         "status": "observed",
         "retained_owner_materialization": True,
         "delivery": "owner_control_api",
+        **({"preview_operation_id": operation_id} if operation_id else {}),
     }
 
 

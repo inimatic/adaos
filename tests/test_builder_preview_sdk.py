@@ -97,6 +97,7 @@ def test_revision_selection_persists_actual_target_and_keeps_project_identity(mo
     assert selections[0][1]["prepare_runtime"] is False
     assert len(renders) == 1
     assert renders[0]["revision"] == revision
+    assert renders[0]["event_payload"]["exact_preview_operation"] is True
     assert renders[0]["scenario_id"] == workflows[0][1]
     assert result["delivery_timings_ms"]["materialize_requested_revision"] >= 0
     assert result["delivery_timings_ms"]["total"] >= result["delivery_timings_ms"]["select_project_topology"]
@@ -391,6 +392,7 @@ def test_materialize_revision_via_owner_uses_active_local_control(monkeypatch) -
         event_payload={
             "source_webspace_id": "desktop",
             "draft_id": "draft.applications",
+            "exact_preview_operation": True,
             "_meta": {"cmd_id": "builder.ui.applications.027"},
         },
     )
@@ -409,6 +411,7 @@ def test_materialize_revision_via_owner_uses_active_local_control(monkeypatch) -
     assert captured["json"]["preview_stage"] == "prototype"
     assert captured["json"]["preview_label"] == "Preview 027"
     assert captured["json"]["request_id"] == "builder.ui.applications.027"
+    assert captured["json"]["exact_preview_operation"] is True
     assert captured["json"]["prewarm_room"] is True
     assert captured["trust_env"] is False
     assert captured["closed"] is True

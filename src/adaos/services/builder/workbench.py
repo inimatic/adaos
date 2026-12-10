@@ -1796,6 +1796,52 @@ class BuilderWorkbenchService:
         self.set_preview_target(source_webspace_id=source, target=target)
         return target
 
+    def exact_preview_selection(
+        self, *, source_webspace_id: str, preview_webspace_id: str, scenario_id: str,
+    ) -> dict[str, Any]:
+        """Verify the current relation and logical component without changing either."""
+        source = safe_source_webspace_id(source_webspace_id)
+        relation = self.relationships.require_preview_target(preview_webspace_id)
+        if relation.purpose != BUILDER_PROJECT_PREVIEW or relation.source_webspace_id != source:
+            raise ValueError("Exact Preview source does not own the destination")
+        selection = self.get_workspace_binding(source).get("selection") or {}
+        kind, identity = selection.get("object_type"), str(selection.get("object_id") or "").strip()
+        if kind == "scenario":
+            selected_scenario = identity
+        elif kind == "project" and identity:
+            from .authoring_scope import resolve_authoring_scope
+            from .workflow import BuilderWorkflowService
+
+            scope = resolve_authoring_scope(BuilderWorkflowService.from_context(), f"project:{identity}")
+            if scope["object_type"] != "scenario" or scope["object_id"] != scenario_id:
+                raise ValueError("Exact Preview requires the current owned primary scenario")
+            selected_scenario = scenario_id
+            if selection.get("primary_ref") not in {None, f"scenario:{scenario_id}"}:
+                raise ValueError("Exact Preview selected Project changed")
+        else:
+            raise ValueError("Exact Preview requires a selected scenario-backed Project")
+        if not identity or selected_scenario != scenario_id:
+            raise ValueError("Exact Preview differs from the selected Project")
+        return {"kind": kind, "id": identity}
+
+    def begin_exact_preview_materialization(
+        self, *, source_webspace_id: str, preview_webspace_id: str,
+        scenario_id: str, stage: str, revision: str,
+    ) -> dict[str, Any]:
+        """Admit a synchronous owner delivery, never caller-asserted readiness."""
+        source = safe_source_webspace_id(source_webspace_id)
+        if stage not in {"prototype", "automation"} or not str(revision or "").strip():
+            raise ValueError("Exact Preview requires a development stage and revision")
+        selection = self.exact_preview_selection(source_webspace_id=source,
+            preview_webspace_id=preview_webspace_id, scenario_id=scenario_id)
+        operation, _ = self.reconciler.request(
+            source_webspace_id=source, preview_webspace_id=preview_webspace_id,
+            project_kind=selection["kind"], project_id=selection["id"], desired_scenario=scenario_id,
+            target_stage=stage, target_revision=revision,
+        )
+        return operation
+
+
     def review_preview_destination(
         self, source_webspace_id: str, operation_id: str, *, base_url: str | None = None
     ) -> dict[str, Any]:

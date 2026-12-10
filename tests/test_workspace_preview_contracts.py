@@ -87,3 +87,51 @@ def test_preview_owner_read_allows_only_the_exact_scoped_desktop_owner(monkeypat
         assert response.status_code == 200 and response.json()["destination"] == projection["destination"]
         assert called == [("desktop",projection["operation_id"])]
         assert client.get("/api/builder/workbench/binding",headers=owner).status_code == 403
+
+
+@pytest.mark.parametrize("kind", ["scenario", "project"])
+def test_synchronous_owner_preview_admits_only_selected_exact_operation(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+    from adaos.services.workspaces.relations import BUILDER_PROJECT_PREVIEW
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    relation = SimpleNamespace(source_webspace_id="desktop", purpose=BUILDER_PROJECT_PREVIEW)
+    selection = {"object_type": kind, "object_id": "primary" if kind == "scenario" else "logical",
+                 "primary_ref": "scenario:primary"}
+    service = SimpleNamespace(relationships=SimpleNamespace(require_preview_target=lambda _: relation),
+                              reconciler=reconciler, get_workspace_binding=lambda _: {"selection": selection})
+    service.exact_preview_selection = lambda **kwargs: BuilderWorkbenchService.exact_preview_selection(service, **kwargs)
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: object())
+    monkeypatch.setattr("adaos.services.builder.authoring_scope.resolve_authoring_scope",
+                        lambda workflow, ref: {"object_type": "scenario", "object_id": "primary"})
+    def admit(**kwargs):
+        return BuilderWorkbenchService.begin_exact_preview_materialization(service, **{
+            "source_webspace_id": "desktop", "preview_webspace_id": "desktop-dev",
+            "scenario_id": "primary", "stage": "prototype", "revision": "002", **kwargs})
+    for wrong in ({"source_webspace_id": "other"}, {"scenario_id": "other"}, {"revision": ""},
+                  {"stage": "trial"}):
+        with pytest.raises(ValueError):
+            admit(**wrong)
+    assert reconciler.describe("desktop")["generation"] == 0
+    operation = admit()
+    assert operation["status"] == "requested" and not operation.get("review_evidence")
+    assert operation["selected_project"] == {"kind": kind, "id": selection["object_id"]}
+    assert admit()["operation_id"] == operation["operation_id"]  # no duplicate request
+    def observe(op, rev):
+        return reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+            observed_scenario="primary", operation_id=op, materialization_identity={
+                "schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+                "scenario_id": "primary", "revision": rev, "source_fingerprint": "prototype_sha256_" + "a"*64})
+    assert observe("stale", "002")["status"] == "requested"
+    assert observe(operation["operation_id"], "001")["status"] == "requested"
+    actual = observe(operation["operation_id"], "002")
+    assert actual["status"] == "ready" and actual["review_evidence"]["ui_digest"] == "sha256:"+"a"*64
+    successor = admit(revision="003")
+    assert successor["operation_id"] != operation["operation_id"] and not successor.get("review_evidence")
+    assert observe(operation["operation_id"], "002")["status"] == "requested"
+    assert reconciler.fail_exact_request("desktop",operation["operation_id"],"old rejection")["status"]=="requested"
+    assert reconciler.fail_exact_request("desktop",successor["operation_id"],"actual rejection")["status"]=="failed"
+    assert not reconciler.describe("desktop").get("review_evidence")

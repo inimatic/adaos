@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import re
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -852,11 +853,24 @@ def select_target(
             "source_webspace_id": source,
             "preview_stage": stage_token,
             "preview_revision": target_revision or None,
+            **({"exact_preview_operation": True} if target_revision and via_owner else {}),
         },
     )
     delivery_timings["materialize_requested_revision"] = round((time.perf_counter() - stage_started) * 1000, 3)
     if materialized.get("ok") is False or materialized.get("accepted") is False:
         return {"ok": False, "materialization": materialized, "preview_webspace_id": preview_id}
+    if materialized.get("preview_operation_id"):
+        owner = _service()
+        current_operation = owner.reconciler.describe(source)
+        try:
+            current_selection = owner.exact_preview_selection(source_webspace_id=source,
+                preview_webspace_id=preview_id, scenario_id=scenario_id)
+        except ValueError:
+            current_selection = {}
+        if (current_operation.get("operation_id") != materialized["preview_operation_id"]
+                or current_selection != {"kind": kind, "id": project_id}):
+            return {"ok": False, "reason": "preview_operation_superseded",
+                    "materialization": materialized, "preview_webspace_id": preview_id}
     target = {
         "schema": "adaos.builder.preview_target.v1",
         "object_type": kind,
@@ -1006,7 +1020,9 @@ def deliver_generation_publication(
     def target_is_current() -> bool:
         current = get_binding(source)
         current_target = _plain(current.get("preview_target"))
-        return (str(current.get("preview_webspace_id") or current.get("dev_webspace_id") or "").strip() == preview_id
+        selection = _plain(current.get("selection"))
+        return ((not selection.get("object_type") or (selection.get("object_type")==target_kind and selection.get("object_id")==target_id))
+                and str(current.get("preview_webspace_id") or current.get("dev_webspace_id") or "").strip() == preview_id
                 and current_target.get("object_type") == target_kind
                 and current_target.get("object_id") == target_id
                 and current_target.get("stage") == "prototype"
@@ -1026,7 +1042,7 @@ def deliver_generation_publication(
             webspace_id=preview_id, scenario_id=scenario_id, revision=revision,
             preview_stage="prototype", preview_label=_plain(refreshed.get("target")).get("label"),
             event_payload={"source": "sdk.builder.preview.deliver_generation_publication",
-                           "source_webspace_id": source},
+                           "source_webspace_id": source, "exact_preview_operation": True},
         )
     except (OSError, RuntimeError, ValueError) as exc:
         return {**result, "error": "preview_owner_delivery_unconfirmed", "error_type": type(exc).__name__}
@@ -1038,11 +1054,12 @@ def deliver_generation_publication(
                  and identity.get("webspace_id") == preview_id
                  and identity.get("scenario_id") == scenario_id
                  and identity.get("revision") == revision
-                 and str(identity.get("source_fingerprint") or "").startswith("prototype:sha256:")
+                 and re.fullmatch(r"prototype(?:_sha256_|:sha256:)[a-f0-9]{64}",
+                                  str(identity.get("source_fingerprint") or "")) is not None
                  and not owner.get("scheduled") and target_is_current())
     receipt = {key: owner[key] for key in (
         "ok", "accepted", "action", "webspace_id", "scenario_id", "request_id",
-        "materialization_identity", "source_of_truth", "switch_mode",
+        "materialization_identity", "source_of_truth", "switch_mode", "preview_operation_id",
     ) if key in owner}
     return {**result, "delivered": confirmed, "preview_webspace_id": preview_id,
             "owner_receipt": receipt,
@@ -1294,6 +1311,7 @@ def match_retained_preview_materialization(
         or rebuild.get("status") != "ready"
         or not receipt.get("request_id")
         or receipt["request_id"] != rebuild.get("request_id")
+        or (request.get("exact_preview_operation") is True and not receipt.get("operation_id"))
         or not fingerprint
         or fingerprint != active.get("source_fingerprint")
         or (request.get("source_fingerprint") is not None and request["source_fingerprint"] != fingerprint)
@@ -1312,6 +1330,8 @@ def match_retained_preview_materialization(
         "scenario_id": scenario_id,
         "request_id": receipt["request_id"],
         "materialization_identity": active,
+        **({"preview_operation_id": receipt["operation_id"]}
+           if request.get("exact_preview_operation") is True else {}),
     }
 
 
@@ -1375,6 +1395,8 @@ def materialize_revision_via_owner(
         "request_id": str(meta.get("cmd_id") or "").strip() or None,
         "prewarm_room": bool(prewarm_room),
     }
+    if source_event.get("exact_preview_operation") is True:
+        body["exact_preview_operation"] = True
     session = requests.Session()
     session.trust_env = False
     try:

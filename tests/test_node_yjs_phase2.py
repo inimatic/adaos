@@ -818,6 +818,57 @@ def test_node_yjs_builder_materialize_runs_in_owner_runtime(monkeypatch) -> None
     assert captured[0]["event_payload"]["_meta"]["cmd_id"] == "builder.ui.applications.027"
 
 
+def test_exact_sync_builder_materialization_passes_owner_operation_to_materializer(monkeypatch):
+    calls, rendered = [], []
+    operation = "preview-" + "a"*16
+    def admit(**kwargs):
+        calls.append(kwargs)
+        if kwargs["source_webspace_id"] != "desktop":
+            raise ValueError("Exact source differs")
+        return {"operation_id": operation}
+    async def materialize(webspace_id, **kwargs):
+        rendered.append((webspace_id, kwargs))
+        return {"ok": True, "materialization_identity": {"revision": kwargs["revision"]}}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
+                        lambda: SimpleNamespace(begin_exact_preview_materialization=admit))
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", materialize)
+    request = SimpleNamespace(url=SimpleNamespace(path="/api/node/yjs/webspaces/desktop-dev/builder-materialize"),
+        headers={}, client=SimpleNamespace(host="127.0.0.1",port=1))
+    async def run(source):
+        return await node_api_module.node_yjs_builder_materialize("desktop-dev",
+            node_api_module.BuilderRevisionMaterializationRequest(
+                scenario_id="target", revision="002", preview_stage="prototype",
+                source_webspace_id=source, exact_preview_operation=True), request)
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as rejected:
+        asyncio.run(run("other"))
+    assert rejected.value.status_code == 409 and not rendered
+    result = asyncio.run(run("desktop"))
+    assert result["preview_operation_id"] == operation
+    assert rendered[0][1]["event_payload"]["operation_id"] == operation
+    assert calls[-1] == {"source_webspace_id":"desktop", "preview_webspace_id":"desktop-dev",
+                         "scenario_id":"target", "stage":"prototype", "revision":"002"}
+
+
+def test_new_exact_automation_selection_cannot_borrow_unrelated_rebuild(monkeypatch):
+    from types import SimpleNamespace
+    class Owner:
+        reconciler=SimpleNamespace(describe=lambda _: {"preview_webspace_id":"desktop-dev",
+            "selected_project":{"kind":"scenario","id":"target"},"desired_scenario":"target",
+            "exact_target":{"stage":"automation","revision":"task.other"},"operation_id":"preview-old"})
+        def exact_preview_selection(self, **kwargs):
+            assert kwargs == {"source_webspace_id":"desktop","preview_webspace_id":"desktop-dev","scenario_id":"target"}
+            return {"kind":"scenario","id":"target"}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda:Owner())
+    monkeypatch.setattr(node_api_module,"describe_webspace_rebuild_state",lambda *_:pytest.fail("No current exact operation"))
+    result=asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="target",revision="task.fixed",
+            preview_stage="automation",source_webspace_id="desktop",exact_preview_operation=True)))
+    assert result["status"]=="not_observed" and result["accepted"] is False
+
+
 def test_builder_materialization_unavailable_revision_is_conflict_not_server_error(monkeypatch) -> None:
     from fastapi import HTTPException
 

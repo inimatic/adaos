@@ -68,10 +68,21 @@ def test_exact_accepted_publication_is_delivered_as_prototype_without_duplicate_
     assert calls[0][2]["publish_event"] is False
     assert calls[1][1]["revision"] == "002"
     assert calls[1][1]["preview_stage"] == "prototype"
+    assert calls[1][1]["event_payload"]["exact_preview_operation"] is True
     assert binding["preview_target"]["object_type"] == "project"
     assert publication == before  # A projection is not another generation/head write.
     assert deliver(publication)["delivered"] is True
     assert [call[0] for call in calls] == ["refresh", "owner", "refresh", "owner"]
+
+
+def test_owner_normalized_fingerprint_is_exact_delivery_not_unconfirmed(delivery):
+    publication, _, response, _ = delivery
+    response["materialization_identity"]["source_fingerprint"] = "prototype_sha256_"+"a"*64
+    response["preview_operation_id"] = "preview-"+"b"*16
+    actual = deliver(publication)
+    assert actual["delivered"] and actual["owner_receipt"]["preview_operation_id"] == response["preview_operation_id"]
+    response["materialization_identity"]["source_fingerprint"] = "prototype_sha256_not-a-digest"
+    assert not deliver(publication)["delivered"]
 
 
 @pytest.mark.parametrize("fault", ["historical", "stage", "owner", "no_revision"])

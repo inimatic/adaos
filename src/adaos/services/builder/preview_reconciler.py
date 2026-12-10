@@ -230,6 +230,26 @@ class BuilderPreviewReconciler:
             self._publish_transition(current, event="transition")
             return current, True
 
+    def fail_exact_request(self, source_webspace_id: str, operation_id: str, error: str) -> dict[str, Any]:
+        """Record an explicit owner rejection without settling another generation.
+
+        A transport timeout is not an owner rejection and never calls this.
+        A previously proved same-address result is not invalidated solely by
+        a refused repeat of that exact request.
+        """
+        source = str(source_webspace_id or "").strip()
+        with _source_lock(_STATE_LOCKS, source, threading.RLock):
+            current = self.describe(source)
+            if (current.get("operation_id") != operation_id or not current.get("exact_target")
+                    or current.get("status") in _TERMINAL_STATUSES):
+                return current
+            now = time.time()
+            current.update(status="failed", error=str(error or "owner rejected exact Preview")[:500],
+                           completed_at=now, updated_at=now, review_evidence=None)
+            _write_json(self.state_path(source), current)
+            self._publish_transition(current, event="transition")
+            return current
+
     def observe(
         self,
         *,
