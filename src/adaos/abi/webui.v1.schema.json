@@ -655,6 +655,7 @@
         "ui.projectConversation",
         "item.conversationContext",
         "visual.sitePreview",
+        "visual.workspacePreview",
         "visual.image",
         "visual.imageCompare",
         "visual.metricTile",
@@ -929,6 +930,14 @@
           "then": {
             "properties": {
               "inputs": { "$ref": "#/$defs/serviceFrameInputs" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "visual.workspacePreview" } } },
+          "then": {
+            "properties": {
+              "inputs": { "$ref": "#/$defs/workspacePreviewInputs" }
             }
           }
         },
@@ -1470,6 +1479,14 @@
           }
         },
         {
+          "if": { "properties": { "type": { "const": "visual.workspacePreview" } } },
+          "then": {
+            "properties": {
+              "inputs": { "$ref": "#/$defs/workspacePreviewInputs" }
+            }
+          }
+        },
+        {
           "if": { "properties": { "type": { "const": "visual.sitePreview" } } },
           "then": {
             "properties": {
@@ -1675,6 +1692,13 @@
         "layoutGroup": {
           "type": "string"
         }
+      }
+    },
+    "workspacePreviewInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minHeight": { "type": "integer", "minimum": 280, "maximum": 960, "description": "Minimum inline viewport height; may expand within its region." }
       }
     },
     "taskProgressInputs": {

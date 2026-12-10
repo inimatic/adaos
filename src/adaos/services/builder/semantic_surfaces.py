@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from adaos.domain.artifact_release import canonical_payload_digest
-from adaos.services.ui_component_contracts import load_workspace_component_contract, project_workspace_component_contract
+from adaos.services.ui_component_contracts import load_workspace_component_contract, project_workspace_component_contract, workspace_profile_version
 
 from .workflow import BuilderWorkflowError
 
@@ -25,7 +25,7 @@ SURFACE_DEFINITIONS = (
     "workspaceOperationStage", "workspaceOperationProof", "workspaceInspectionFixture", "workspaceInspectionItem",
     "workspaceInspectionProof", "workspaceSummaryFixture", "workspaceSummaryProof", "workspaceMetricFixture",
     "workspaceMetricProof", "workspaceConversationSurface", "workspaceOperationSurface", "workspaceInspectionSurface",
-    "workspaceSummarySurface", "workspaceMetricSurface",
+    "workspaceSummarySurface", "workspaceMetricSurface", "workspacePreviewFixture", "workspacePreviewProof", "workspacePreviewSurface",
 )
 
 
@@ -69,10 +69,11 @@ def surface_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] 
     for name in SURFACE_DEFINITIONS:
         if name not in closure:
             definitions.pop(name, None)
-    text = definitions["surfaceText"]
-    text.pop("anyOf", None)
-    text["required"] = list(locales)
-    text["properties"] = {locale: text["properties"][locale] for locale in locales}
+    if "surfaceText" in definitions:
+        text = definitions["surfaceText"]
+        text.pop("anyOf", None)
+        text["required"] = list(locales)
+        text["properties"] = {locale: text["properties"][locale] for locale in locales}
 
 
 def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -113,6 +114,9 @@ def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]
                 report("inspection_selection_ineligible", "Initial inspection must select an eligible retained record or be empty")
             if proof["selected_ref"] != selected or proof["item_count"] != len(ids):
                 report("state_proof_mismatch", "Inspection proof must match the fixture selection and count")
+        elif kind == "preview_availability":
+            if proof["status"] != fixture["status"]:
+                report("state_proof_mismatch", "Preview proof must match the explicitly unavailable fixture status")
         elif kind == "metric_value":
             if not math.isfinite(fixture["value"]) or proof["value"] != fixture["value"]:
                 report("state_proof_mismatch", "Metric proof requires the exact finite fixture value")
@@ -249,6 +253,9 @@ def _render_fixture(surface, page, document_id, dictionaries, localize):
         def markdown_literal(value):
             return re.sub(r"([\\`*_{}\[\]<>#!|])", r"\\\1", value)
         return {**base, "type": capability, "dataSource": literal("**" + markdown_literal(title) + "**\n\n" + markdown_literal(content))}, []
+    if capability == "visual.workspacePreview":
+        return {**base,"type":capability,"inputs":{"minHeight":surface["min_height_px"]},
+            "dataSource":literal({"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":"fixture","status":fixture["status"]})}, []
     if capability == "visual.metricTile":
         label = localized(fixture["label"], "metric-label")
         if fixture["unit"] is not None:
@@ -275,7 +282,7 @@ def compile_capability_surfaces(
         for widget in flatten_widgets((modal.get("schema") or {}).get("widgets") or [])]]
     widget_ids = {str(widget.get("id") or "") for widget in existing}
     checks: list[dict[str, Any]] = []
-    workspace_projection = project_workspace_component_contract() if any(
+    workspace_projection = project_workspace_component_contract(workspace_profile_version(surface["capability_ref"] for surface in document.get("capability_surfaces") or [])) if any(
         surface.get("capability_ref") != "visual.sitePreview" for surface in document.get("capability_surfaces") or []) else None
     legacy_surfaces = []
 

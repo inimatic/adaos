@@ -1,7 +1,7 @@
 {
   "schema": "adaos.ui.component_contract.v1",
   "contract_id": "ui.workspace_observation",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "owner": "adaos.core.ui",
   "projection_version": "1",
   "semantic_schema": "adaos.webui.semantic.v2",
@@ -204,6 +204,23 @@
         "workspace.mode",
         "workspace.compact_peers"
       ]
+    },
+    {
+      "id": "visual.workspacePreview",
+      "role": "inspection",
+      "implementation": "WorkspacePreviewWidgetComponent",
+      "module": "../renderer/widgets/workspace-preview.widget.component",
+      "properties": {
+        "minHeight": "number"
+      },
+      "events": [],
+      "effects": [
+        "presentation.inspection"
+      ],
+      "required_inputs": [],
+      "dependencies": [],
+      "loading": "on_demand",
+      "registration": "verified_existing"
     }
   ],
   "surface_mappings": {
@@ -256,6 +273,16 @@
         "fixture"
       ],
       "mapping_id": "workspace.metric"
+    },
+    "visual.workspacePreview": {
+      "definition": "workspacePreviewSurface",
+      "fixture_shape": "workspacePreviewFixture",
+      "proof_shape": "workspacePreviewProof",
+      "binding_contract": "adaos.ui.workspace_preview.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.preview"
     }
   },
   "mappings": [
@@ -399,6 +426,24 @@
         "composition.reachability",
         "composition.local_only"
       ]
+    },
+    {
+      "id": "workspace.preview",
+      "relation": "projection",
+      "source_roles": [
+        "inspection"
+      ],
+      "condition": "binding_mode.fixture",
+      "required": [
+        "visual.workspacePreview"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent",
+        "preview.fixture_unavailable"
+      ]
     }
   ],
   "constraints": {
@@ -430,7 +475,8 @@
     "inspection.exact_subject",
     "composition.source_preserved",
     "composition.reachability",
-    "composition.local_only"
+    "composition.local_only",
+    "preview.fixture_unavailable"
   ],
   "discovery_policy": {
     "inline": "Use only the admitted typed surface and fixture contracts for this workspace.",

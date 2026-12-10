@@ -240,7 +240,7 @@ def _generic_ui_capability_catalog(source_fingerprint: str = "") -> dict[str, An
     contract_units = {unit["id"]: unit for projection in contract_projections for unit in projection["retrieval_units"]}
     workspace = contract_projections[1]
     for component in result["components"]:
-        if component["id"] in {"visual.imageCompare", "layout.group", "feedback.taskProgress"}:
+        if component["id"] in {"visual.imageCompare", "layout.group", "feedback.taskProgress", "visual.workspacePreview"}:
             from adaos.services.ui_widget_inputs import input_contracts
             component["manifest"]["input_contract"] = copy.deepcopy(input_contracts()[component["id"]])
         if component["id"] == "visual.imageCompare":
@@ -248,6 +248,8 @@ def _generic_ui_capability_catalog(source_fingerprint: str = "") -> dict[str, An
         if component["id"] == "feedback.taskProgress":
             component["manifest"]["task_record_schema"] = _read_json(_ABI_ROOT / "ui.task_progress.v1.schema.json")
             component["manifest"]["next_action_schema"] = _read_json(_ABI_ROOT / "ui.task_next_action.v1.schema.json")
+        if component["id"] == "visual.workspacePreview":
+            component["manifest"]["observation_schema"] = _read_json(_ABI_ROOT / "ui.workspace_preview.v1.schema.json")
         if component["id"] in contract_units:
             component["component_contract"] = copy.deepcopy(contract_units[component["id"]])
             if contract_units[component["id"]]["content"].get("registration") != "verified_existing":
@@ -285,6 +287,7 @@ def ui_capability_catalog(
         + (_ABI_ROOT / "image.annotations.v1.schema.json").read_bytes()
         + (_ABI_ROOT / "ui.task_progress.v1.schema.json").read_bytes()
         + (_ABI_ROOT / "ui.task_next_action.v1.schema.json").read_bytes()
+        + (_ABI_ROOT / "ui.workspace_preview.v1.schema.json").read_bytes()
         + json.dumps([projection["provenance"] for projection in component_family_projections()], sort_keys=True).encode()).hexdigest()
     result = copy.deepcopy(_generic_ui_capability_catalog(fingerprint))
     recipes = [

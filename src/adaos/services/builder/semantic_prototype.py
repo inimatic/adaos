@@ -5539,7 +5539,7 @@ def _compile_semantic_prototype_v2(
     compile_workspace_layout(document, webui, source_map, dictionaries, localize=_localized)
     if document["layout"].get("workspace") and "workspace_component_contract" not in page_schema["meta"]["builder"]:
         from adaos.services.ui_component_contracts import project_workspace_component_contract
-        page_schema["meta"]["builder"]["workspace_component_contract"] = project_workspace_component_contract()["provenance"]
+        page_schema["meta"]["builder"]["workspace_component_contract"] = project_workspace_component_contract("1.1.0")["provenance"]
     for check in surface_checks:
         check["observable_runtime_refs"] = copy.deepcopy(source_map.get(f"surface:{check['surface_ref']}") or [])
     for check in state_checks:

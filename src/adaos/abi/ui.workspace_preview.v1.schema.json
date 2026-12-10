@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.ui.workspace_preview.v1",
+  "title": "AdaOS exact workspace preview observation",
+  "description": "A read-only observation of an already materialized exact Prototype or Alpha. Only a ready owner receipt carries a canonical same-scope development destination; never an arbitrary URL or capability grant.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "status",
+        "source_webspace_id"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.ui.workspace_preview.v1"
+        },
+        "status": {
+          "enum": [
+            "not_selected",
+            "preparing",
+            "stale",
+            "unavailable",
+            "denied"
+          ]
+        },
+        "source_webspace_id": {
+          "$ref": "#/$defs/addressId"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "status",
+        "source_webspace_id",
+        "operation_id",
+        "destination"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.ui.workspace_preview.v1"
+        },
+        "status": {
+          "const": "ready"
+        },
+        "source_webspace_id": {
+          "$ref": "#/$defs/addressId"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "destination": {
+          "$ref": "#/$defs/destination"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "addressId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$"
+    },
+    "destination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "intent",
+        "zone",
+        "subnet_id",
+        "webspace_id",
+        "space_kind",
+        "expected_scenario_id",
+        "expected_revision",
+        "expected_ui_digest",
+        "preview_stage"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.navigation.destination.v1"
+        },
+        "intent": {
+          "const": "webspace.open"
+        },
+        "zone": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "subnet_id": {
+          "$ref": "#/$defs/addressId"
+        },
+        "webspace_id": {
+          "$ref": "#/$defs/addressId"
+        },
+        "space_kind": {
+          "enum": [
+            "development",
+            "preview"
+          ]
+        },
+        "expected_scenario_id": {
+          "$ref": "#/$defs/addressId"
+        },
+        "expected_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "expected_ui_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "preview_stage": {
+          "enum": [
+            "prototype",
+            "automation"
+          ]
+        }
+      }
+    }
+  }
+}

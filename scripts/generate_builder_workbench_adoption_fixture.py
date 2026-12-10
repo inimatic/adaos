@@ -73,6 +73,7 @@ def build(registry_root: Path) -> dict[str, Any]:
         "skill:builder_sdk_control_skill.get_workbench": workbench,
         "skill:builder_sdk_control_skill.get_project": {
             "viewing_label": "historical preview r1", "working_label": "working prototype r2",
+            "preview_inspection": {"schema": "adaos.ui.workspace_preview.v1", "status": "not_selected", "source_webspace_id": "cw-adoption-isolated"},
         },
         "skill:builder_sdk_control_skill.get_runtime_revisions": {
             "summary": "Builder own runtime (fixture)", "status": "available",

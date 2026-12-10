@@ -468,6 +468,9 @@
         },
         {
           "$ref": "#/$defs/workspaceMetricSurface"
+        },
+        {
+          "$ref": "#/$defs/workspacePreviewSurface"
         }
       ]
     },
@@ -953,6 +956,98 @@
         },
         "proof": {
           "$ref": "#/$defs/workspaceConversationProof"
+        }
+      }
+    },
+    "workspacePreviewFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "not_selected",
+            "preparing",
+            "stale",
+            "unavailable",
+            "denied"
+          ]
+        }
+      }
+    },
+    "workspacePreviewProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "preview_availability"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "not_selected",
+            "preparing",
+            "stale",
+            "unavailable",
+            "denied"
+          ]
+        }
+      }
+    },
+    "workspacePreviewSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "capability_ref",
+        "region_role",
+        "title",
+        "binding_mode",
+        "binding_contract",
+        "fixture",
+        "proof",
+        "min_height_px"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "capability_ref": {
+          "type": "string",
+          "const": "visual.workspacePreview"
+        },
+        "region_role": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "$ref": "#/$defs/localizedText"
+        },
+        "binding_mode": {
+          "type": "string",
+          "const": "fixture"
+        },
+        "binding_contract": {
+          "type": "string",
+          "const": "adaos.ui.workspace_preview.v1"
+        },
+        "fixture": {
+          "$ref": "#/$defs/workspacePreviewFixture"
+        },
+        "proof": {
+          "$ref": "#/$defs/workspacePreviewProof"
+        },
+        "min_height_px": {
+          "type": "integer",
+          "minimum": 280,
+          "maximum": 960
         }
       }
     },

@@ -1127,6 +1127,12 @@ def ensure_selected_target(source_webspace_id: str | None = None) -> dict[str, A
     return {**result, "recreated": not exists}
 
 
+def inspection_projection(scenario_id: str, *, source_webspace_id: str | None = None) -> dict[str, Any]:
+    """Return the read-only exact selected Preview observation for this workbench."""
+    source = canonical_source_webspace_id(source_webspace_id)
+    return _plain(_service().preview_inspection(source, str(scenario_id or "").strip()))
+
+
 def navigation_link(
     source_webspace_id: str | None = None,
     *,

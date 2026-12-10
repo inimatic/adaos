@@ -25,9 +25,13 @@ def compact_size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8"))
 
 
-def compile_reference(name):
+def compile_reference(name, *, preview=False):
     candidate = json.loads((SOURCE / f"{name}.candidate.json").read_text(encoding="utf-8"))
     brief = json.loads((SOURCE / f"{name}.brief.json").read_text(encoding="utf-8"))
+    if preview:
+        from adaos.e2e.composable_workspace_conformance import workspace_preview_reference
+        candidate, brief = workspace_preview_reference(candidate, brief, name)
+        name += ".preview"
     result = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref=f"fixture:cw-{name}")
     canonical = result["semantic_document"]
     repeated = compile_semantic_prototype(canonical, brief=brief, project_ref=f"fixture:cw-{name}")
@@ -47,8 +51,9 @@ def main() -> int:
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     measurements = []
-    for name in ("builder", "pm"):
-        result, measurement = compile_reference(name)
+    for reference, preview in (("builder", False), ("pm", False), ("builder", True), ("pm", True)):
+        result, measurement = compile_reference(reference, preview=preview)
+        name = measurement["reference"]
         measurements.append(measurement)
         locales = result["locale_dictionaries"]
         if not locales.get("ru") or any(re.search(r"\?{3,}", text) for text in locales["ru"].values()):

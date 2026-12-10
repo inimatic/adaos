@@ -13,6 +13,7 @@ INPUT_DEFINITIONS = {
     "visual.imageCompare": "imageCompareInputs",
     "layout.group": "groupInputs",
     "feedback.taskProgress": "taskProgressInputs",
+    "visual.workspacePreview": "workspacePreviewInputs",
 }
 
 
@@ -23,6 +24,7 @@ def render() -> str:
         "adaos.image_annotations.v1": "image.annotations.v1.schema.json",
         "adaos.ui.task_progress.v1": "ui.task_progress.v1.schema.json",
         "adaos.ui.task_next_action.v1": "ui.task_next_action.v1.schema.json",
+        "adaos.ui.workspace_preview.v1": "ui.workspace_preview.v1.schema.json",
     }.items()}
     canonical = json.dumps([contracts, data_contracts], sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode()).hexdigest()

@@ -1826,6 +1826,38 @@ class BuilderWorkbenchService:
                 "source_webspace_id": source, "preview_webspace_id": preview, "target": selected,
                 "label": selected.get("label") or scenario, "evidence": dict(evidence)}
 
+    def preview_inspection(self, source_webspace_id: str, scenario_id: str) -> dict[str, Any]:
+        """Read the selected exact materialization, without selecting or opening it."""
+        from importlib.resources import files
+        from jsonschema import Draft202012Validator
+
+        source = safe_source_webspace_id(source_webspace_id)
+        status = {"schema": "adaos.ui.workspace_preview.v1", "source_webspace_id": source}
+        binding = self.get_workspace_binding(source)
+        target = binding.get("preview_target") or {}
+        selected = target.get("scenario_id") or target.get("object_id")
+        if (not scenario_id or selected != scenario_id or target.get("stage") not in {"prototype", "automation"}
+                or not target.get("revision")):
+            return {**status, "status": "not_selected"}
+        current = self.reconciler.describe(source)
+        exact = current.get("exact_target") or {}
+        if (current.get("desired_scenario") != scenario_id or exact.get("stage") != target["stage"]
+                or exact.get("revision") != target["revision"]):
+            return {**status, "status": "stale"}
+        if current.get("status") in {"requested", "applying", "preparing", "accepted", "pending"}:
+            return {**status, "status": "preparing"}
+        if current.get("status") != "ready":
+            return {**status, "status": "stale" if current.get("status") in {"drifted", "superseded"} else "unavailable"}
+        try:
+            address = self.review_preview_destination(source, current["operation_id"])["destination"]
+            result = {**status, "status": "ready", "operation_id": current["operation_id"], "destination": address}
+            validator = Draft202012Validator(json.loads(files("adaos.abi").joinpath("ui.workspace_preview.v1.schema.json").read_text(encoding="utf-8")))
+            if not validator.is_valid(result) or address["webspace_id"] == source:
+                return {**status, "status": "unavailable"}
+            return result
+        except (KeyError, ValueError, RuntimeError):
+            return {**status, "status": "stale"}
+
     def observed_prototype_preview(self, source_webspace_id: str, scenario_id: str, revision: str) -> dict[str, Any]:
         """Read the exact review destination without changing which project occupies a shared Preview."""
         source = safe_source_webspace_id(source_webspace_id)

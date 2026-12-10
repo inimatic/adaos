@@ -568,6 +568,11 @@ async def test_review_observer_requires_the_current_materializer_receipt(monkeyp
     assert navigation.parse_url(link["url"]) == link["destination"]
     assert link["destination"]["expected_ui_digest"] == ready["review_evidence"]["ui_digest"]
     assert link["destination"]["webspace_id"] == preview
+    inspection = preview_sdk.inspection_projection("recipes", source_webspace_id="desktop")
+    assert inspection == {"schema":"adaos.ui.workspace_preview.v1", "status":"ready", "source_webspace_id":"desktop",
+                          "operation_id":operation_id,"destination":link["destination"]}
+    assert "url" not in inspection
+    assert preview_sdk.inspection_projection("another-project", source_webspace_id="desktop")["status"] == "not_selected"
     assert service.reconciler.describe("desktop") == ready
     observed = service.observed_prototype_preview("desktop", "recipes", "002")
     assert observed["url"].partition("?")[2] == link["url"].partition("?")[2]
@@ -583,6 +588,8 @@ async def test_review_observer_requires_the_current_materializer_receipt(monkeyp
     service.set_preview_target(source_webspace_id="desktop", target={**target, "revision": "003"})
     with pytest.raises(ValueError, match="selection changed"):
         service.review_preview_destination("desktop", operation_id)
+    stale = preview_sdk.inspection_projection("recipes", source_webspace_id="desktop")
+    assert stale["status"] == "stale" and "destination" not in stale
 
 
 @pytest.mark.asyncio

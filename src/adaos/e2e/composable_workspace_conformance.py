@@ -176,3 +176,27 @@ def native_reference_candidate(candidate: Mapping[str, Any], prepared: Mapping[s
         surface["fulfills"] = []
     Draft202012Validator(prepared["provider_output_schema"]).validate(projected)
     return projected
+
+
+def workspace_preview_reference(candidate: Mapping[str, Any], brief: Mapping[str, Any], name: str):
+    """Extend the visible reference with an explicitly unavailable Preview slot.
+
+    A new reviewed fixture design is sealed; the older reference remains exact.
+    No owner address, live URL, materialization or acceptance is invented.
+    """
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+    result=copy.deepcopy(candidate)
+    interface=copy.deepcopy(brief["interface_context"])
+    identity=f"{name}-preview-slot"
+    result["capability_surfaces"].append({"id":identity,"capability_ref":"visual.workspacePreview","region_role":"result",
+        "title":{"en":"Application Preview","ru":"Предпросмотр приложения"},
+        "binding_mode":"fixture","binding_contract":"adaos.ui.workspace_preview.v1","min_height_px":380,
+        "fixture":{"status":"not_selected"},"proof":{"kind":"preview_availability","status":"not_selected"}})
+    group=next(row for row in result["layout"]["workspace"]["groups"] if row["region_ref"]=="result")
+    group["members"].append({"ref":"surface:"+identity,"slot":"body"})
+    result["requirement_bindings"][0]["semantic_refs"].append({"kind":"surface","id":identity})
+    interface["layout"]=copy.deepcopy(result["layout"])
+    interface["functional_surface_refs"].append("visual.workspacePreview")
+    interface["capability_refs"].append("visual.workspacePreview")
+    reviewed=compile_prototype_brief(capture_intent(brief["problem"]["value"]),interface_context=interface)
+    return result,reviewed

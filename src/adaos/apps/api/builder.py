@@ -805,11 +805,25 @@ def get_workbench_binding(
 
 @router.get("/workbench/review-preview")
 def get_review_preview(
-    source_webspace_id: str, operation_id: str,
+    request: Request, source_webspace_id: str, operation_id: str,
     service: BuilderWorkbenchService = Depends(_get_workbench_service),
 ) -> dict[str, Any]:
+    """Read the exact selected Preview; scoped credentials confer no new grant."""
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    principal = getattr(request.state, "adaos_desktop_principal", None)
+    policy = DesktopAccessService() if principal is not None else None
     try:
-        return {"ok": True, **service.review_preview_destination(source_webspace_id, operation_id)}
+        if policy is not None:
+            policy.require(principal, source_webspace_id, administer=True)
+            policy.require_attachment(principal, source_webspace_id)
+        result = service.review_preview_destination(source_webspace_id, operation_id)
+        if policy is not None:
+            policy.require_attachment(principal, result["preview_webspace_id"])
+        return {"ok": True, **result}
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail="review_preview_access_denied") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail={"code": "review_preview_unavailable", "message": str(exc)}) from exc
 

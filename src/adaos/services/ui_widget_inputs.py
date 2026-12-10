@@ -13,12 +13,19 @@ INPUT_DEFINITIONS = {
     "visual.imageCompare": "imageCompareInputs",
     "layout.group": "groupInputs",
     "feedback.taskProgress": "taskProgressInputs",
+    "visual.workspacePreview": "workspacePreviewInputs",
 }
 
 
 @lru_cache(maxsize=1)
 def _task_record_validator():
     source = Path(__file__).resolve().parents[1] / "abi/ui.task_progress.v1.schema.json"
+    return Draft202012Validator(json.loads(source.read_text(encoding="utf-8")))
+
+
+@lru_cache(maxsize=1)
+def _workspace_preview_validator():
+    source = Path(__file__).resolve().parents[1] / "abi/ui.workspace_preview.v1.schema.json"
     return Draft202012Validator(json.loads(source.read_text(encoding="utf-8")))
 
 
@@ -63,6 +70,14 @@ def static_widget_data_findings(document: Mapping[str, Any]) -> list[dict[str, A
                 if index >= 500:
                     break
                 source = widget.get('dataSource') or {}
+                if (widget.get('type') == 'visual.workspacePreview' and isinstance(source, Mapping)
+                        and source.get('kind') == 'static'):
+                    record = source.get('value')
+                    if (not _workspace_preview_validator().is_valid(record)
+                            or record.get('status') == 'ready'):
+                        findings.append({'code': 'ui.component.data_invalid', 'severity': 'error',
+                            'path': at + '.dataSource.value', 'message': 'A static workspace Preview can represent only a typed unavailable observation; ready requires an exact owner read.'})
+                    continue
                 if (widget.get('type') != 'feedback.taskProgress' or not isinstance(source, Mapping)
                         or source.get('kind') != 'static' or (source.get('literal') is not True and dynamic(source.get('value')))):
                     continue

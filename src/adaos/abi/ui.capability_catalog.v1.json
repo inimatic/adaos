@@ -1,6 +1,6 @@
 {
   "schema": "adaos.ui.capability_catalog.v1",
-  "catalog_version": "3.17.0",
+  "catalog_version": "3.18.0",
   "webui_schema": "adaos.webui.v1",
   "navigation_contracts": {
     "local_modal_close": {
@@ -1265,6 +1265,43 @@
         "Each trigger exposes aria-expanded and owns one labelled region.",
         "Single-open is the default; multiple=true explicitly enables multiple open sections.",
         "A lazy item exposes loading and unavailable states and can preserve the last successful value through its standard dataSource policy."
+      ]
+    },
+    {
+      "id": "visual.workspacePreview",
+      "kind": "component",
+      "title": "Exact workspace Preview",
+      "summary": "An interactive view of an already materialized exact, same-scope development application; explicit unavailable state otherwise.",
+      "aliases": {
+        "en": [
+          "application preview",
+          "interactive prototype",
+          "exact revision preview"
+        ],
+        "ru": [
+          "предпросмотр приложения",
+          "интерактивный прототип",
+          "точная редакция"
+        ]
+      },
+      "manifest": {
+        "widget_type": "visual.workspacePreview",
+        "inputs": {
+          "minHeight": "280–960 px"
+        },
+        "data_contract": "adaos.ui.workspace_preview.v1",
+        "semantic_surface": "Use the explicitly selected workspace Preview fixture availability contract. Prototype cannot emit a ready owner address; Automation must admit the exact owner independently.",
+        "security": "A closed owner observation supplies only the canonical exact Preview destination; the Client derives a same-origin child route, verifies current live materialization and does not select, recreate or advance the target. No URL, token or executable input is allowed."
+      },
+      "data_shape": {
+        "kind": "exact_workspace_preview_observation"
+      },
+      "responsive": {
+        "contract": "inline responsive viewport with explicit unavailable state"
+      },
+      "postconditions": [
+        "Only the exact owner-approved selected revision is rendered; stale, missing, different owner and unavailable observations never substitute another target.",
+        "Opening an inline view does not alter the source Desktop preference or any project lifecycle decision."
       ]
     },
     {

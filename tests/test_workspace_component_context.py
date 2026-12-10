@@ -33,9 +33,18 @@ def fixture_brief(name="builder"):
     return json.loads((FIXTURES / f"{name}.brief.json").read_text(encoding="utf-8"))
 
 
-def workspace_request(name, transport):
+def reference_inputs(name, *, preview=False):
+    candidate = json.loads((FIXTURES / f"{name}.candidate.json").read_text(encoding="utf-8"))
+    brief = fixture_brief(name)
+    if preview:
+        from adaos.e2e.composable_workspace_conformance import workspace_preview_reference
+        candidate, brief = workspace_preview_reference(candidate, brief, name)
+    return candidate, brief
+
+
+def workspace_request(name, transport, *, preview=False):
     from adaos.e2e.composable_workspace_conformance import workspace_generation_inputs
-    return workspace_generation_inputs(fixture_brief(name), transport=transport, model="selected")
+    return workspace_generation_inputs(reference_inputs(name, preview=preview)[1], transport=transport, model="selected")
 
 
 def test_resource_renderer_selection_alone_does_not_admit_fixture_surface_grammar():
@@ -102,10 +111,11 @@ def test_historical_family_set_reuses_constituent_capsules_without_promoting_ano
 
 
 @pytest.mark.parametrize("name", ["builder", "pm"])
-def test_native_adapter_seals_exact_workspace_context_for_root_and_personal(name, tmp_path, monkeypatch):
+@pytest.mark.parametrize("preview", [False, True])
+def test_native_adapter_seals_exact_workspace_context_for_root_and_personal(name, preview, tmp_path, monkeypatch):
     service = context_control.ContextControlService(tmp_path)
     monkeypatch.setattr(context_control, "ContextControlService", lambda: service)
-    root_plan, root_messages, text, context = workspace_request(name, "root")
+    root_plan, root_messages, text, context = workspace_request(name, "root", preview=preview)
     root, _ = llm_client._llm_root_payload(root_messages, model="selected", text=text,
         request_id=f"{name}-root", generation_plan=root_plan)
     scope = workspace_generation_scope(root_messages, root_plan)
@@ -113,10 +123,11 @@ def test_native_adapter_seals_exact_workspace_context_for_root_and_personal(name
     receipt = admit_contract_input(root, snapshot=scope["snapshot"], required_ids=scope["required_ids"])
     assert receipt["binding_availability"] == "not_assessed" and receipt["tool_scope"] == []
     assert set(receipt["required_closure"]) >= {"ui.chat", "feedback.taskProgress", "ui.list", "item.details", "layout.group"}
+    assert ("visual.workspacePreview" in receipt["required_closure"]) is preview
     captures = []
     monkeypatch.setattr(ai, "submit", lambda **value: captures.append(value) or {
         "job_id": "fixture-model-adapter", "status": "queued", "input_digest": "test-transport-only"})
-    personal_plan, personal_messages, personal_text, _ = workspace_request(name, "personal")
+    personal_plan, personal_messages, personal_text, _ = workspace_request(name, "personal", preview=preview)
     PersonalBuilderJobs({"builder_ai_resource_ref": ai.RESOURCE_REF,
         "builder_subscription_output_policy": "provider_default", "builder_ai_expected_binding": "test-only",
         "builder_llm_model": "selected"}).submit(personal_messages, model="selected",
@@ -183,10 +194,11 @@ def test_functional_only_profile_rejects_resource_selection_and_view_group():
 
 
 @pytest.mark.parametrize("name", ["builder", "pm"])
-def test_ordinary_native_task_preparation_preserves_reviewed_workspace_through_replay_and_compiler(name, tmp_path, monkeypatch):
+@pytest.mark.parametrize("preview", [False, True])
+def test_ordinary_native_task_preparation_preserves_reviewed_workspace_through_replay_and_compiler(name, preview, tmp_path, monkeypatch):
     from adaos.e2e.composable_workspace_conformance import native_reference_candidate, native_workspace_generation_inputs
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
-    seed = fixture_brief(name)
+    source, seed = reference_inputs(name, preview=preview)
     prepared, messages, text, submissions = native_workspace_generation_inputs(seed, journal_dir=tmp_path / "journal")
     assert submissions == 1  # Fixture transport only, no model inference.
     assert prepared["interpretation_receipt"]["provider_calls"] == 0
@@ -204,9 +216,9 @@ def test_ordinary_native_task_preparation_preserves_reviewed_workspace_through_r
     scope = workspace_generation_scope(messages, prepared["generation_plan"])
     receipt = admit_contract_input(root, snapshot=scope["snapshot"], required_ids=scope["required_ids"])
     assert receipt["status"] == "admitted" and receipt["tool_scope"] == []
-    candidate = native_reference_candidate(json.loads((FIXTURES / f"{name}.candidate.json").read_text(encoding="utf-8")), prepared)
+    candidate = native_reference_candidate(source, prepared)
     result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"], project_ref=f"fixture:cw-{name}")
-    assert len(result["representative_surface_checks"]) == 7
+    assert len(result["representative_surface_checks"]) == 7 + int(preview)
     assert result["semantic_document"]["layout"]["workspace"] == seed["interface_context"]["layout"]["workspace"]
 
 

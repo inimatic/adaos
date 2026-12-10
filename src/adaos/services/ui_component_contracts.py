@@ -19,6 +19,24 @@ from adaos.services.webui_interaction import webui_interaction_identity
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "abi" / "ui.collection_editor.contract.v1.json"
 WORKSPACE_CONTRACT_PATH = CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.json")
+_RETAINED_WORKSPACE_CONTRACTS = {
+    "1.1.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.1.0.json"),
+}
+
+
+def workspace_profile_version(surface_refs) -> str:
+    """Use the original exact qualified profile unless a reviewed new port needs more."""
+    return "1.2.0" if "visual.workspacePreview" in set(surface_refs) else "1.1.0"
+
+
+def _workspace_contract_path(version: str | None = None) -> Path:
+    if version is None or version == "1.2.0":
+        return WORKSPACE_CONTRACT_PATH
+    path = _RETAINED_WORKSPACE_CONTRACTS.get(version)
+    if path is None:
+        raise ValueError("component_contract.workspace_profile_unknown:" + str(version))
+    return path
+
 _RETAINED_COLLECTION_CONTRACTS = {
     "1.5.0": CONTRACT_PATH.with_name("ui.collection_editor.contract.v1.5.0.json"),
 }
@@ -34,10 +52,10 @@ def load_component_contract() -> dict[str, Any]:
     return copy.deepcopy(_validated_source(content, schema_content))
 
 
-def load_workspace_component_contract() -> dict[str, Any]:
+def load_workspace_component_contract(version: str | None = None) -> dict[str, Any]:
     """The separately owned, bounded functional-surface/composition family."""
     return copy.deepcopy(_validated_source(
-        WORKSPACE_CONTRACT_PATH.read_text(encoding="utf-8"),
+        _workspace_contract_path(version).read_text(encoding="utf-8"),
         CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json").read_text(encoding="utf-8"),
     ))
 
@@ -235,8 +253,8 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
             **({"semantic_surfaces": surface_contracts} if surface_contracts else {})}
 
 
-def project_workspace_component_contract() -> dict[str, Any]:
-    paths = (WORKSPACE_CONTRACT_PATH, CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json"),
+def project_workspace_component_contract(version: str | None = None) -> dict[str, Any]:
+    paths = (_workspace_contract_path(version), CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json"),
              CONTRACT_PATH.with_name("webui.semantic.v2.schema.json"), CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json"),
              CONTRACT_PATH.with_name("builder.prototype_brief.v1.schema.json"))
     return copy.deepcopy(_workspace_projection_cached(*(path.read_text(encoding="utf-8") for path in paths)))
@@ -249,9 +267,9 @@ def _workspace_projection_cached(content: str, schema: str, canonical_schema: st
     return project_component_contract(_validated_source(content, schema))
 
 
-def component_family_projections() -> list[dict[str, Any]]:
+def component_family_projections(workspace_version: str | None = None) -> list[dict[str, Any]]:
     """No duplicate component IDs: cross-family mappings reference realizations."""
-    projections = [project_component_contract(), project_workspace_component_contract()]
+    projections = [project_component_contract(), project_workspace_component_contract(workspace_version)]
     units = [unit for projection in projections for unit in projection["retrieval_units"]]
     by_id = {unit["id"]: unit for unit in units}
     if len(units) != len(by_id):
@@ -275,14 +293,14 @@ def component_family_projections() -> list[dict[str, Any]]:
 COMPONENT_FAMILY_SET_SCHEMA = "adaos.ui.component_family_set.v1"
 
 
-def component_family_snapshot() -> dict[str, Any]:
+def component_family_snapshot(workspace_version: str | None = None) -> dict[str, Any]:
     """A selected context graph, not a new component declaration.
 
     Units keep their original locator, owner, version and content. A run pins
     the union and the requested dependency closure, so a retry cannot use a
     different family revision. The existing single-family snapshot is unchanged.
     """
-    projections = component_family_projections()
+    projections = component_family_projections(workspace_version)
     families = [copy.deepcopy(projection["provenance"]) for projection in projections]
     applicability = families[0]["applicability"]
     if any(item["applicability"] != applicability for item in families):
@@ -345,8 +363,9 @@ def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str
     surfaces = admitted_workspace_surface_refs(brief)
     if not surfaces and not isinstance(composition, Mapping):
         return None
-    declaration = load_workspace_component_contract()
-    snapshot = component_family_snapshot()
+    version = workspace_profile_version(surfaces)
+    declaration = load_workspace_component_contract(version)
+    snapshot = component_family_snapshot(version)
     # Retain the existing resource family because a mixed document may also
     # use ordinary resource views. Add only the needed workspace mapping units.
     roots = (set() if interface.get("functional_only") else {
@@ -512,10 +531,13 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
                          "path": "$.ui.application.desktop.pageSchema.meta.builder.component_contract",
                          "message": "Workspace observation requires the admitted scoped collection family, not its retained legacy profile."})
     if declared_workspace is not None:
-        workspace = project_workspace_component_contract()
-        if declared_workspace != workspace["provenance"]:
+        workspace = next((projection for projection in (project_workspace_component_contract(),
+                         *(project_workspace_component_contract(version) for version in _RETAINED_WORKSPACE_CONTRACTS))
+                          if projection["provenance"] == declared_workspace), None)
+        if workspace is None:
             findings.append({"code": "component.workspace_snapshot_incompatible", "severity": "error", "path": "$.ui.application.desktop.pageSchema.meta.builder.workspace_component_contract", "message": "Rebuild under the explicitly admitted workspace family; retain old snapshots."})
-        index = {**index, **workspace["validation_index"]}
+        else:
+            index = {**index, **workspace["validation_index"]}
     interaction = builder.get("interaction_contract")
     if interaction is not None and interaction != webui_interaction_identity():
         findings.append({
@@ -707,7 +729,7 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
     composition = (document.get("layout") or {}).get("workspace")
     if not surfaces and not composition:
         return None
-    projection = project_workspace_component_contract()
+    projection = project_workspace_component_contract(workspace_profile_version(surface["capability_ref"] for surface in surfaces))
     mappings = {item["id"]: item for item in projection["mappings"]}
     relations = []
     page = webui["ui"]["application"]["desktop"]["pageSchema"]

@@ -170,7 +170,7 @@ def test_functional_only_workspace_compiles_through_ordinary_candidate_graph_and
     assert json.loads(fixture.read_text(encoding='utf-8')) == compiled['webui']
     assert compiled['validation']['ok'] and not component_contract_findings(compiled['webui'])
     page = compiled['webui']['ui']['application']['desktop']['pageSchema']
-    assert page['meta']['builder']['workspace_component_contract'] == project_workspace_component_contract()['provenance']
+    assert page['meta']['builder']['workspace_component_contract'] == project_workspace_component_contract('1.1.0')['provenance']
     widgets = flatten_widgets(page['widgets'])
     assert all(action['type'] == 'updateState' for widget in widgets for action in widget.get('actions', []))
     assert all(widget['dataSource']['literal'] is True for widget in widgets if 'dataSource' in widget)
@@ -221,3 +221,45 @@ def test_workspace_family_receipt_rejects_mismatched_projection_provenance():
     page = result['webui']['ui']['application']['desktop']['pageSchema']
     page['meta']['builder']['workspace_component_contract']['semantic_surface_grammar_digest'] = 'sha256:' + '0' * 64
     assert 'component.workspace_snapshot_incompatible' in {row['code'] for row in component_contract_findings(result['webui'])}
+
+
+@pytest.mark.parametrize("name",["builder","pm"])
+def test_exact_preview_fixture_surface_lowers_through_selected_family_without_owner_address(name):
+    from adaos.e2e.composable_workspace_conformance import workspace_preview_reference
+    from adaos.services.ui_component_contracts import component_context_for_workspace
+    candidate,brief=reference(name)
+    assert component_context_for_workspace(brief)["pin"]["family_sources"][1]["version"]=="1.1.0"
+    candidate,brief=workspace_preview_reference(candidate,brief,name)
+    context=component_context_for_workspace(brief)
+    assert context["pin"]["family_sources"][1]["version"]=="1.2.0"
+    assert "visual.workspacePreview" in context["required_ids"]
+    provider=semantic_prototype_provider_contract(version="v2",brief=brief)
+    assert "workspacePreviewSurface" in provider["$defs"]
+    Draft202012Validator.check_schema(provider)
+    compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref=f"fixture:preview-{name}")
+    page=compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    assert page["meta"]["builder"]["workspace_component_contract"]==project_workspace_component_contract()["provenance"]
+    widget=next(row for row in flatten_widgets(page["widgets"]) if row["id"]==f"{name}-preview-slot")
+    assert widget["type"]=="visual.workspacePreview" and not widget.get("actions")
+    assert widget["dataSource"]=={"kind":"static","literal":True,"value":{"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":"fixture","status":"not_selected"}}
+    assert compiled["contract_lowering"]["workspace_family"]["source"]["version"]=="1.2.0"
+    assert compiled["source_map"][f"surface:{name}-preview-slot"][0].endswith("@"+widget["id"])
+    document=compiled["semantic_document"]
+    graph=semantic_document_to_graph(document,brief=brief)
+    assert semantic_graph_to_document(graph,brief=brief)==document
+    assert compile_semantic_prototype(document,brief=brief,project_ref=f"fixture:preview-{name}")["webui"]==compiled["webui"]
+    assert not component_contract_findings(compiled["webui"])
+
+
+@pytest.mark.parametrize("fault",["ready","address","proof","unadmitted"])
+def test_preview_fixture_cannot_claim_ready_owner_or_different_proof(fault):
+    from adaos.e2e.composable_workspace_conformance import workspace_preview_reference
+    candidate,old_brief=reference("builder")
+    candidate,brief=workspace_preview_reference(candidate,old_brief,"builder")
+    preview=candidate["capability_surfaces"][-1]
+    if fault=="ready":preview["fixture"]["status"]="ready"
+    elif fault=="address":preview["fixture"]["destination"]={"webspace_id":"desktop-dev"}
+    elif fault=="proof":preview["proof"]["status"]="denied"
+    else:brief=old_brief
+    with pytest.raises(BuilderWorkflowError):
+        compile_semantic_prototype_candidate(candidate,brief=brief)
