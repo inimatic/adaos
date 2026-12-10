@@ -28,6 +28,8 @@ assert.equal(cases.length, 2, 'two exact release cases are required')
 for (const entry of cases) {
   assert.match(entry.application_id, /^[a-z0-9][a-z0-9_.-]{0,127}$/)
   assert.match(entry.release_digest, /^sha256:[0-9a-f]{64}$/)
+  if (entry.runtime_authority_digest !== undefined)
+    assert.match(entry.runtime_authority_digest, /^sha256:[0-9a-f]{64}$/)
   assert.ok(entry.scenario_id)
 }
 assert.notEqual(cases[0].scenario_id, cases[1].scenario_id)
@@ -190,8 +192,12 @@ async function switchTo(target, warmup, index) {
     assert.ok(convergence.navigation_id,'exact owner navigation receipt missing')
     assert.equal(identity.application_id,target.application_id)
     assert.equal(identity.application_release_digest,target.release_digest)
+    if (target.runtime_authority_digest !== undefined)
+      assert.equal(identity.runtime_authority_digest,target.runtime_authority_digest,
+        'exact runtime authority changed across the measured switch')
     row.navigationId=convergence.navigation_id
     row.releaseDigest=identity.application_release_digest
+    row.runtimeAuthorityDigest=identity.runtime_authority_digest || null
     row.resolver=observation.rebuild?.resolver
       ? Object.fromEntries(['source','cache_hit','core_cache_hit','materialization_cache_source']
           .filter(key=>key in observation.rebuild.resolver).map(key=>[key,observation.rebuild.resolver[key]])) : {}

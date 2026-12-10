@@ -56,6 +56,8 @@ def main() -> int:
     parser.add_argument("--pairs", type=int, default=20)
     parser.add_argument("--warmup-pairs", type=int, default=2)
     parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--require-runtime-authority", action="store_true",
+                        help="Require the exact prepared native authority witness on every measured Open")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--transport-republish-probe", action="store_true",
                         help="Verify a transport-only repair after the warmup, before measured switches")
@@ -161,6 +163,14 @@ def main() -> int:
                 actual.get("application_id"), actual.get("application_release_digest"),
                 convergence.get("navigation_id"),
             ) == (case["application_id"], case["release_digest"], request_id)
+            if args.require_runtime_authority:
+                witness = actual.get("runtime_authority_digest")
+                if (not isinstance(witness, str) or len(witness) != 71
+                        or not witness.startswith("sha256:")
+                        or any(char not in "0123456789abcdef" for char in witness[7:])):
+                    row["ok"] = False
+                else:
+                    case["runtime_authority_digest"] = witness
             persist()
             print(json.dumps({"target": target, "ok": row["ok"], **benchmark._compact_action(row)}), flush=True)
             if not row["ok"]:
