@@ -216,6 +216,7 @@ jobs:
       timeout-minutes: 8
       env:
         ADAOS_E2E_SUPERVISED_CHECKOUT: '1'
+        ADAOS_E2E_P0_LOAD_S: '35'
       run: >-
         uv run python -m pytest -q
         tests/test_supervised_checkout_integration.py
@@ -663,6 +664,7 @@ jobs:
     - name: Qualify common Supervisor with real Go sidecar and companion
       env:
         ADAOS_E2E_SUPERVISED_CHECKOUT: '1'
+        ADAOS_E2E_P0_LOAD_S: '35'
         ADAOS_E2E_GO_SIDECAR_BINARY: ${{ github.workspace }}/.tmp/private-contract-checks/adaosd
       run: |
         uv run --locked --extra dev --extra e2e python scripts/run_private_contract_check.py --label go-supervisor --require-complete \
