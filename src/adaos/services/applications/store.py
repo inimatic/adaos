@@ -1258,7 +1258,7 @@ class ApplicationStore:
     def runtime_selection_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
-    ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...]]:
+    ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Combine live channels and legacy projections with one channel scan."""
         from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 
@@ -1282,7 +1282,7 @@ class ApplicationStore:
 
     def runtime_channel_catalog_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
-    ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection, ...]]:
+    ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Maintenance discovery reads each native channel once; not a hot-path registry scan."""
         snapshots: dict[str, RuntimeChannelSnapshot] = {}
         _, pending = self.runtime_selection_snapshot(

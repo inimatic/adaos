@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from adaos.domain.application import RuntimeSelection
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeTransitionPending
 from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
 
@@ -247,3 +247,148 @@ def test_recovery_rejects_wrong_contract_and_completed_transition(tmp_path):
         runner.abort("cycle1", contract_digest="sha256:" + "b" * 64, steps=steps)
     with pytest.raises(RuntimeChannelConflict, match="Completed"):
         runner.abort("cycle1", contract_digest=DIGEST, steps=steps)
+
+
+def unplaced(channel):
+    """Synthetic native fixture until the ordinary last-detach gate opens."""
+    before = channel.read_snapshot()
+    snapshot = before.with_edition(before.selected_edition, ())
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(db, snapshot)
+    return snapshot
+
+
+def test_reviewed_channel_rejects_placement_set_aba_even_with_identical_records(tmp_path):
+    channel, stable, beta = initial(tmp_path)
+    before = channel.read_snapshot()
+    cut = unplaced(channel)
+    # The exact same placement value can return after detaching. The native
+    # monotone membership revision still distinguishes the reviewed cut.
+    channel.select(stable, expected_revision=0, join_existing=True,
+                   expected_edition_revision=cut.edition_revision)
+    actual = channel.read_snapshot()
+    assert actual.placements == before.placements
+    assert actual.placements_revision == before.placements_revision + 2
+    runner = ApplicationRuntimeTransition(channel)
+    steps = [TransitionStep("effect", lambda _: pytest.fail("stale membership may not start effects"))]
+    with pytest.raises(RuntimeChannelConflict, match="changed before"):
+        runner.run("stale", contract_digest=DIGEST, expected=before.placements,
+                   expected_channel=before.review_payload(), target=beta, steps=steps)
+    assert runner.get("stale") is None
+
+
+def test_unplaced_transition_fences_logical_target_and_recovers_exact_cut(tmp_path):
+    channel, stable, _beta = initial(tmp_path)
+    original = unplaced(channel)
+    target = SelectedRuntimeEdition("sample", "local_trial", "sha256:" + "b" * 64,
+                                    "trial:candidate", original.edition_revision + 1)
+    runner = ApplicationRuntimeTransition(channel)
+    effects = []
+
+    def interrupt(key):
+        effects.append(key)
+        selected, pending, identities = channel.read_catalog_snapshot(tmp_path, include_pending=True)
+        assert selected == () and pending == (target,) and identities == {"sample"}
+        with pytest.raises(RuntimeTransitionPending):
+            with channel.execution("workspace", stable.release_digest,
+                                   expected_edition=(original.edition_revision, stable.source)):
+                pytest.fail("Logical source must remain fenced")
+        raise SystemExit("lost effect acknowledgement")
+
+    with pytest.raises(RuntimeChannelConflict, match="exact reviewed channel"):
+        runner.run("unreviewed", contract_digest=DIGEST, expected=(), target=target,
+                   steps=[TransitionStep("effect", interrupt)])
+    with pytest.raises(RuntimeChannelConflict, match="changed before"):
+        runner.retire_reviewed("unreviewed-retire", contract_digest=DIGEST, expected=(),
+                               steps=[TransitionStep("effect", interrupt)])
+    with pytest.raises(SystemExit):
+        runner.run("cycle", contract_digest=DIGEST, expected=(), expected_channel=original.review_payload(),
+                   target=target, steps=[TransitionStep("effect", interrupt)])
+    record = runner.get("cycle")
+    assert record["intent"]["expected_channel"] == original.review_payload()
+    assert record["intent"]["expected"] == []
+    assert record["intent"]["target"] == target.to_dict()
+    assert channel.read_snapshot() == original
+    recovered = ApplicationRuntimeTransition(ApplicationRuntimeChannel(tmp_path, "sample"))
+    result = recovered.run("cycle", contract_digest=DIGEST, expected=(),
+        expected_channel=original.review_payload(), target=target,
+        steps=[TransitionStep("effect", lambda key: effects.append(key) or {"ok": True})])
+    assert result["completed"] and effects[0] == effects[1]
+    current = channel.read_snapshot()
+    assert current.selected_edition.matches(target)
+    assert current.edition_revision == target.revision
+    assert current.placements == ()
+    assert current.placements_revision == original.placements_revision
+    assert channel.read_catalog_snapshot(tmp_path, include_pending=True)[1] == ()
+    with channel.execution(target.runtime_root_ref, target.release_digest,
+                           expected_edition=(target.revision, target.source)):
+        pass
+    # The exact completed operation can be read, but a stale empty review
+    # cannot become a fresh retirement of the new edition.
+    with pytest.raises(RuntimeChannelConflict, match="changed before"):
+        runner.retire_reviewed("stale-retire", contract_digest=DIGEST, expected=(),
+            expected_channel=original.review_payload(), steps=[TransitionStep("effect", interrupt)])
+
+
+def test_unplaced_rejection_restores_edition_without_placing_or_replaying(tmp_path):
+    channel, stable, _beta = initial(tmp_path)
+    source = unplaced(channel)
+    target = SelectedRuntimeEdition("sample", "local_trial", "sha256:" + "b" * 64,
+                                    "trial:candidate", source.edition_revision + 1)
+    runner = ApplicationRuntimeTransition(channel)
+    runner.run("beta", contract_digest=DIGEST, expected=(), expected_channel=source.review_payload(),
+               target=target, steps=[TransitionStep("prepare", lambda _: {"ok": True})])
+    beta = channel.read_snapshot()
+    calls = []
+
+    def restore(key):
+        calls.append(key)
+        _, pending, _ = channel.read_catalog_snapshot(tmp_path, include_pending=True)
+        assert len(pending) == 1 and isinstance(pending[0], SelectedRuntimeEdition)
+        assert pending[0].matches(stable) and pending[0].revision == beta.edition_revision + 1
+        assert channel.read_snapshot() == beta
+        return {"ok": True}
+
+    result = runner.reject_completed("beta", contract_digest=DIGEST, expected_current=(),
+        expected_current_channel=beta.review_payload(), steps=[TransitionStep("restore", restore)])
+    assert result["completed"] and result["intent"]["restored"] == []
+    restored = channel.read_snapshot()
+    assert restored.selected_edition.matches(stable)
+    assert restored.edition_revision == source.edition_revision + 2
+    assert restored.placements == () and restored.placements_revision == source.placements_revision
+    assert runner.reject_completed("beta", contract_digest=DIGEST, expected_current=(),
+        expected_current_channel=beta.review_payload(), steps=[TransitionStep("restore", restore)]) == result
+    assert len(calls) == 1
+    # Same edition identity and empty placement membership are not the old source.
+    with pytest.raises(RuntimeChannelConflict, match="changed before"):
+        runner.retire_reviewed("aba", contract_digest=DIGEST, expected=(),
+            expected_channel=source.review_payload(), steps=[TransitionStep("retire", restore)])
+    retired = runner.retire_reviewed("retire", contract_digest=DIGEST, expected=(),
+        expected_channel=restored.review_payload(), steps=[TransitionStep("retire", lambda _: {"ok": True})])
+    assert retired["completed"]
+    assert channel.read_snapshot().selected_edition is None
+    assert channel.read_snapshot().edition_revision == restored.edition_revision + 1
+
+
+def test_retained_legacy_effect_key_is_not_rewritten_when_header_is_adopted(tmp_path):
+    import hashlib
+    from adaos.services.applications.runtime_transition import _json
+    channel, stable, beta = initial(tmp_path)
+    # Pre-header journal written by the original placement-only owner.
+    intent = {"contract_digest": DIGEST, "expected": [stable.to_dict()],
+              "target": beta.to_dict(), "steps": ["effect"]}
+    fingerprint = hashlib.sha256(_json(intent).encode()).hexdigest()
+    record = {"schema": "adaos.application.runtime_transition.v1", "operation_id": "legacy",
+              "fingerprint": fingerprint, "intent": intent, "completed": False,
+              "receipts": {}, "running_step": "effect"}
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        db.execute("CREATE TABLE transitions (operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL, document TEXT NOT NULL)")
+        db.execute("INSERT INTO transitions VALUES (?, 0, ?)", ("legacy", _json(record)))
+        db.commit()
+    keys = []
+    resumed = ApplicationRuntimeTransition(channel).run("legacy", contract_digest=DIGEST, expected=[stable],
+        target=beta, steps=[TransitionStep("effect", lambda key: keys.append(key) or {"ok": True})])
+    assert resumed["completed"] and resumed["fingerprint"] == fingerprint and resumed["intent"] == intent
+    assert keys == [hashlib.sha256(_json(["sample", "legacy", fingerprint, "effect"]).encode()).hexdigest()]

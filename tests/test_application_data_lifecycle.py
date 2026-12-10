@@ -238,6 +238,66 @@ def test_missing_beta_state_file_is_detected_before_any_database_adoption(tmp_pa
     record = ApplicationRuntimeTransition(channel).get('application-stable:sample:candidate1')
     assert record['progress']['state'] == 'recovery_required'
 
+
+def test_stable_data_adoption_retains_zero_placement_selected_edition(tmp_path):
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition
+    state, stable, channel = seed(tmp_path)
+    lifecycle = coordinator(tmp_path, 1)
+    lifecycle.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
+    beta_data = tmp_path / "beta1/data/records.sqlite"
+    sql(beta_data, "INSERT INTO records(id,value) VALUES(2,'reviewed-beta')")
+    before = channel.read_snapshot()
+    unplaced = before.with_edition(before.selected_edition, ())
+    # Native fixture: ordinary last-placement removal is still gated.
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(db, unplaced)
+    calls = []
+    def publish(key):
+        calls.append(key)
+        assert sql(stable / "records.sqlite", "SELECT id,value FROM records ORDER BY id") == [
+            (1, "original"), (2, "reviewed-beta")]
+        assert channel.read_snapshot() == unplaced
+        with pytest.raises(RuntimeChannelConflict, match="fenced"):
+            with channel.execution("trial:candidate1", lifecycle.release_digest,
+                                   expected_edition=(unplaced.edition_revision, "local_trial")):
+                pytest.fail("Unplaced Beta cannot execute during adoption")
+        return {"ok": True}
+    result = lifecycle.accept_beta(webspace_id=None, publish=publish)
+    after = channel.read_snapshot()
+    assert result["completed"] and result["runtime_selection"] is None
+    assert result["selected_edition"] == after.selected_edition.to_dict()
+    assert after.selected_edition.source == "stable_installation"
+    assert after.selected_edition.release_digest == lifecycle.release_digest
+    assert after.edition_revision == unplaced.edition_revision + 1
+    assert not after.placements and after.placements_revision == unplaced.placements_revision
+    record = ApplicationRuntimeTransition(channel).get(lifecycle.stable_operation_id)
+    assert record["intent"]["expected_channel"] == unplaced.review_payload()
+    assert record["intent"]["target"]["schema"] == "adaos.application.selected_runtime_edition.v1"
+    assert "webspace_id" not in record["intent"]["target"]
+    assert lifecycle.accept_beta(webspace_id=None, publish=publish)["completed"]
+    assert len(calls) == 1
+
+
+def test_confirmed_publication_cut_cannot_adopt_after_placement_membership_changes(tmp_path):
+    from adaos.services.applications.publication_attempts import reviewed_publication
+    state, stable, channel = seed(tmp_path)
+    lifecycle = coordinator(tmp_path, 1)
+    lifecycle.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
+    reviewed = channel.read_snapshot()
+    channel.select(reviewed.selected_edition.place("mobile"), expected_revision=0, join_existing=True,
+                   expected_edition_revision=reviewed.edition_revision)
+    review = {"action": "promote_stable", "operation_id": "reviewed-cut", "application_id": "sample",
+              "actor_ref": "user:owner", "plan": {"candidate_id": lifecycle.candidate_id,
+                  "expected_selections": [item.to_dict() for item in reviewed.placements],
+                  "expected_channel": reviewed.review_payload()}}
+    with reviewed_publication(review), pytest.raises(RuntimeChannelConflict, match="changed before data cutover"):
+        lifecycle.accept_beta(webspace_id="desktop", publish=lambda _: pytest.fail("Stale review cannot publish"))
+    assert sql(stable / "records.sqlite", "SELECT id,value FROM records") == [(1, "original")]
+    assert len(channel.read_snapshot().placements) == 2
+    assert channel.pending_transitions() == ()
+
+
 def test_empty_chain_trial_keeps_two_independent_copies_not_a_third_migration_copy(tmp_path):
     state, stable, _channel = seed(tmp_path)
     beta = tmp_path / "beta/data"

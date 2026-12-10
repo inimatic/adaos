@@ -15,7 +15,9 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator, Mapping, Sequence
 
-from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
+from adaos.domain.application import (
+    RuntimeSelection, SelectedRuntimeEdition, SELECTED_RUNTIME_EDITION_SCHEMA, utc_now,
+)
 from adaos.domain.application_access import canonical_payload_digest
 
 
@@ -37,6 +39,13 @@ def same_runtime_selections(left, right) -> bool:
     """Placement order is not authority; every identity/revision still is."""
     key = lambda item: item.webspace_id
     return sorted(left, key=key) == sorted(right, key=key)
+
+
+def decode_runtime_target(value: Mapping) -> RuntimeSelection | SelectedRuntimeEdition:
+    """A transition target is either a real placement or a logical edition."""
+    if value.get("schema") == SELECTED_RUNTIME_EDITION_SCHEMA:
+        return SelectedRuntimeEdition.from_mapping(value)
+    return RuntimeSelection.from_mapping(value)
 
 
 RUNTIME_CHANNEL_SCHEMA = "adaos.application.runtime_channel.v1"
@@ -117,6 +126,24 @@ class RuntimeChannelSnapshot:
             return snapshot
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeChannelConflict("Reviewed Application channel witness is invalid") from exc
+
+    def matches_review(self, placements: Sequence[RuntimeSelection], review: Mapping | None,
+                       *, retained_fence: bool = False) -> bool:
+        """Check a complete owner cut; old list-only journals cannot certify zero.
+
+        A retained legacy transition fence proves that no channel writer ran
+        after its old placement-only review. An unstarted legacy review of
+        an empty channel cannot prove an intervening retire/reselect did not
+        happen. Neither form can name an independently selected unplaced
+        edition; only the explicit header can do so.
+        """
+        if not same_runtime_selections(self.placements, placements):
+            return False
+        if review is not None:
+            return isinstance(review, Mapping) and self.review_payload() == dict(review)
+        if self.selected_edition is not None and not self.placements:
+            return False
+        return bool(placements) or retained_fence or not (self.edition_revision or self.placements_revision)
 
     def with_placements(self, placements: Sequence[RuntimeSelection]) -> RuntimeChannelSnapshot:
         """Compatibility writer until zero-placement consumers are qualified."""
@@ -285,7 +312,8 @@ class ApplicationRuntimeChannel:
         return snapshot.selected_edition if snapshot is not None else None
 
     @classmethod
-    def list_selections(cls, state_dir: Path, *, include_pending: bool = False) -> tuple[RuntimeSelection, ...]:
+    def list_selections(cls, state_dir: Path, *, include_pending: bool = False) -> tuple[RuntimeSelection | SelectedRuntimeEdition, ...]:
+        """Actual placements, optionally with typed pending target references."""
         selected, pending, _identities = cls.read_catalog_snapshot(state_dir, include_pending=include_pending)
         return (*selected, *pending)
 
@@ -294,7 +322,7 @@ class ApplicationRuntimeChannel:
         cls, state_dir: Path, *, include_pending: bool = False,
         pending_application_ids: set[str] | None = None,
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
-    ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...], frozenset[str]]:
+    ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...], frozenset[str]]:
         """Read selections, transition targets and empty-channel identities once.
 
         This is fresh discovery, not an authority cache. Each channel is read
@@ -344,11 +372,17 @@ class ApplicationRuntimeChannel:
                             # has a real transition fence for this channel.
                             pending_application_ids.add(identity)
                         for pending in pending_records if include_pending else ():
-                            if not pending.get("intent", {}).get("target"):
-                                # Retirement/restoration journals fence the
-                                # existing channel but introduce no Trial target.
+                            intent = pending.get("intent") or {}
+                            raw_target = intent.get("target") or intent.get("restored_edition")
+                            if raw_target is None:
+                                # A retained legacy restore can name only its
+                                # actual restored placements. They are pending
+                                # references, never current placement facts.
+                                restored = intent.get("restored") or ()
+                                raw_target = restored[0] if restored else None
+                            if raw_target is None:
                                 continue
-                            target = RuntimeSelection.from_mapping(pending["intent"]["target"])
+                            target = decode_runtime_target(raw_target)
                             if target.application_id != identity:
                                 raise RuntimeChannelConflict("Transition target owner differs from its channel")
                             targets.append(target)

@@ -16,10 +16,12 @@ import os
 import uuid
 from typing import Any
 
-from adaos.domain.application import RuntimeSelection
-from adaos.domain.application import utc_now
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
 from adaos.services.artifact_pipeline.storage import mutation_lock
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, same_runtime_selections
+from .runtime_channel import (
+    ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot,
+    decode_runtime_target,
+)
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,24 @@ class TransitionStep:
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def reviewed_source_channel(application_id: str, intent: Mapping) -> RuntimeChannelSnapshot:
+    """Decode retained source identity, not a fresh execution/admission result."""
+    values = tuple(RuntimeSelection.from_mapping(item) for item in intent["expected"])
+    review = intent.get("expected_channel")
+    return (RuntimeChannelSnapshot.from_review(application_id, values, review)
+            if review is not None else RuntimeChannelSnapshot.from_legacy(application_id, values))
+
+
+def _project_target(values: Sequence[RuntimeSelection],
+                    target: RuntimeSelection | SelectedRuntimeEdition) -> tuple[RuntimeSelection, ...]:
+    """Replace real placements; only an actual placement target may add one."""
+    target_webspace = target.webspace_id if isinstance(target, RuntimeSelection) else None
+    projected = tuple(replace(item, source=target.source, release_digest=target.release_digest,
+                    runtime_root_ref=target.runtime_root_ref, revision=item.revision + 1,
+                    updated_at=target.updated_at) for item in values if item.webspace_id != target_webspace)
+    return (*projected, target) if isinstance(target, RuntimeSelection) else projected
 
 
 class ApplicationRuntimeTransition:
@@ -47,23 +67,23 @@ class ApplicationRuntimeTransition:
             return json.loads(row[0]) if row else None
 
     def run(self, operation_id: str, *, contract_digest: str,
-            expected: Sequence[RuntimeSelection], target: RuntimeSelection,
+            expected: Sequence[RuntimeSelection], target: RuntimeSelection | SelectedRuntimeEdition,
             steps: Sequence[TransitionStep], publication_review: Mapping | None = None,
-            source_guard: Callable = nullcontext) -> dict[str, Any]:
+            expected_channel: Mapping | None = None, source_guard: Callable = nullcontext) -> dict[str, Any]:
         from .transition_observation import transition_worker
         worker_id = uuid.uuid4().hex
         transition_worker(operation_id, worker_id, 1)
         try:
             return self._run(operation_id, contract_digest=contract_digest, expected=expected,
                 target=target, steps=steps, worker_id=worker_id, publication_review=publication_review,
-                source_guard=source_guard)
+                expected_channel=expected_channel, source_guard=source_guard)
         finally:
             transition_worker(operation_id, worker_id, -1)
 
     def _run(self, operation_id: str, *, contract_digest: str,
-             expected: Sequence[RuntimeSelection], target: RuntimeSelection,
+             expected: Sequence[RuntimeSelection], target: RuntimeSelection | SelectedRuntimeEdition,
              steps: Sequence[TransitionStep], worker_id: str, publication_review: Mapping | None = None,
-             source_guard: Callable = nullcontext) -> dict[str, Any]:
+             expected_channel: Mapping | None = None, source_guard: Callable = nullcontext) -> dict[str, Any]:
         """Resume exact immutable intent; commit channel and completion together.
 
         Caller supplies already admitted/verified effects. A failed/unknown effect
@@ -77,17 +97,27 @@ class ApplicationRuntimeTransition:
             raise ValueError("Exact transition identity, contract digest and unique steps are required")
         values = tuple(expected)
         self.channel._validate(values)
-        current = next((item for item in values if item.webspace_id == target.webspace_id), None)
-        if target.application_id != self.channel.application_id or target.revision != (current.revision if current else 0) + 1:
+        if isinstance(target, SelectedRuntimeEdition):
+            if expected_channel is None:
+                raise RuntimeChannelConflict("A logical target requires an exact reviewed channel")
+            source = RuntimeChannelSnapshot.from_review(self.channel.application_id, values, expected_channel)
+            expected_target_revision = source.edition_revision + int(
+                source.selected_edition is None or not source.selected_edition.matches(target))
+        else:
+            current = next((item for item in values if item.webspace_id == target.webspace_id), None)
+            expected_target_revision = (current.revision if current else 0) + 1
+        if target.application_id != self.channel.application_id or target.revision != expected_target_revision:
             raise ValueError("Target identity/revision does not match the reviewed selection")
         intent = {"contract_digest": contract_digest,
                   "expected": sorted([item.to_dict() for item in values], key=lambda item: item["webspace_id"]),
                   "target": target.to_dict(), "steps": [step.step_id for step in steps]}
         if publication_review is not None:
             intent["publication_review"] = dict(publication_review)
-        fingerprint = hashlib.sha256(_json(intent).encode("utf-8")).hexdigest()
+        if expected_channel is not None:
+            intent["expected_channel"] = dict(expected_channel)
         with mutation_lock(self.channel.path.with_suffix(".transition.lock")), source_guard():
-            record = self._begin(operation_id, fingerprint, intent, values)
+            record = self._begin(operation_id, intent, values)
+            fingerprint = record["fingerprint"]
             if record.get("aborted") or record.get("recovery"):
                 raise RuntimeChannelConflict("Transition was cancelled or is recovering; do not resume its effects")
             if record["completed"]:
@@ -115,19 +145,16 @@ class ApplicationRuntimeTransition:
                 record["receipts"][step.step_id] = receipt
                 record["running_step"] = None
                 self._write(operation_id, record)
-            projected = [replace(item, source=target.source, release_digest=target.release_digest,
-                         runtime_root_ref=target.runtime_root_ref, revision=item.revision + 1,
-                         updated_at=target.updated_at) for item in values if item.webspace_id != target.webspace_id]
-            projected.append(target)
+            projected = _project_target(values, target)
             with self.channel._connection() as connection:
                 connection.execute("BEGIN EXCLUSIVE")
-                actual = self.channel._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                if not same_runtime_selections(actual, values):
+                actual = self.channel._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                if not actual.matches_review(values, record["intent"].get("expected_channel"), retained_fence=True):
                     raise RuntimeChannelConflict("Channel changed during fenced transition")
                 record["completed"] = True
                 record["progress"] = {"state": "succeeded", "updated_at": utc_now()}
                 connection.execute("UPDATE transitions SET completed=1, document=? WHERE operation_id=?", (_json(record), operation_id))
-                self.channel._commit_selection(connection, projected)
+                self.channel._commit_snapshot(connection, actual.with_edition(target, projected))
             return record
 
     def current(self, operation_id: str) -> dict[str, Any] | None:
@@ -170,18 +197,22 @@ class ApplicationRuntimeTransition:
             if record["completed"]:
                 raise RuntimeChannelConflict("Completed transition requires a separate reviewed channel change")
             intent = {"steps": [step.step_id for step in steps], "source": record["intent"]["expected"]}
+            review = record["intent"].get("expected_channel")
+            if review is not None:
+                intent["source_channel"] = review
             recovery = record.get("recovery")
             if recovery and recovery["intent"] != intent:
                 raise RuntimeChannelConflict("Retained recovery intent changed")
             if record.get("aborted"):
                 return record
+            source = tuple(RuntimeSelection.from_mapping(item) for item in intent["source"])
+            actual = self.channel.read_snapshot()
+            if actual is None or not actual.matches_review(source, review, retained_fence=True):
+                raise RuntimeChannelConflict("Recovery source channel changed")
             if recovery is None:
                 recovery = {"intent": intent, "receipts": {}, "running_step": None}
                 record["recovery"] = recovery
                 self._write(operation_id, record)
-            source = tuple(RuntimeSelection.from_mapping(item) for item in intent["source"])
-            if not same_runtime_selections(self.channel.read(), source):
-                raise RuntimeChannelConflict("Recovery source channel changed")
             for step in steps:
                 # Recheck the final verifier after every recovery interruption,
                 # even if its previous acknowledgement survived the crash.
@@ -198,8 +229,8 @@ class ApplicationRuntimeTransition:
                 self._write(operation_id, record)
             with self.channel._connection() as connection:
                 connection.execute("BEGIN EXCLUSIVE")
-                actual = self.channel._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                if not same_runtime_selections(actual, source):
+                actual = self.channel._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                if not actual.matches_review(source, review, retained_fence=True):
                     raise RuntimeChannelConflict("Recovery source channel changed")
                 record["aborted"] = True
                 recovery["completed_at"] = utc_now()
@@ -212,7 +243,8 @@ class ApplicationRuntimeTransition:
                          source_guard: Callable = nullcontext,
                          restore_source: bool = True,
                          expected_current: Sequence[RuntimeSelection] | None = None,
-                         restored_source: RuntimeSelection | None = None) -> dict[str, Any]:
+                         expected_current_channel: Mapping | None = None,
+                         restored_source: RuntimeSelection | SelectedRuntimeEdition | None = None) -> dict[str, Any]:
         """Compensate a completed Beta selection without reversing Beta data.
 
         The original Stable data was only snapshotted during Beta preparation,
@@ -228,36 +260,35 @@ class ApplicationRuntimeTransition:
                 raise RuntimeChannelConflict("Beta rejection requires the exact retained transition contract")
             if not origin["completed"] or origin.get("aborted"):
                 raise RuntimeChannelConflict("Only a completed Beta selection can be rejected")
-            expected = tuple(RuntimeSelection.from_mapping(item) for item in origin["intent"]["expected"])
-            target = RuntimeSelection.from_mapping(origin["intent"]["target"])
-            selected = tuple([
-                replace(item, source=target.source, release_digest=target.release_digest,
-                        runtime_root_ref=target.runtime_root_ref, revision=item.revision + 1,
-                        updated_at=target.updated_at)
-                for item in expected if item.webspace_id != target.webspace_id
-            ] + [target])
+            source = reviewed_source_channel(self.channel.application_id, origin["intent"])
+            expected = source.placements
+            target = decode_runtime_target(origin["intent"]["target"])
+            selected = _project_target(expected, target)
             if expected_current is not None:
                 selected = tuple(expected_current)
                 self.channel._validate(selected)
-                if not selected or any((item.runtime_root_ref, item.release_digest) != (
-                        target.runtime_root_ref, target.release_digest) for item in selected):
+            if expected_current_channel is not None:
+                reviewed = RuntimeChannelSnapshot.from_review(self.channel.application_id, selected, expected_current_channel)
+                if reviewed.selected_edition is None or not reviewed.selected_edition.matches(target):
                     raise RuntimeChannelConflict("Retire only the exact current Candidate channel")
+            elif not selected or any((item.source, item.runtime_root_ref, item.release_digest) != (
+                    target.source, target.runtime_root_ref, target.release_digest) for item in selected):
+                raise RuntimeChannelConflict("Retire only the exact current Candidate channel")
             active_by_webspace = {item.webspace_id: item for item in selected}
+            restored_target = source.selected_edition if restore_source else None
             restored = tuple(
                 replace(item, revision=active_by_webspace[item.webspace_id].revision + 1,
                         updated_at=target.updated_at)
                 for item in expected
-            ) if expected_current is None else ()
-            if expected_current is not None and expected:
-                source = expected[0]
-                restored = tuple(replace(item, source=source.source, release_digest=source.release_digest,
-                    runtime_root_ref=source.runtime_root_ref, revision=item.revision + 1,
+            ) if expected_current is None and restored_target is not None else ()
+            if expected_current is not None and restored_target is not None:
+                restored = tuple(replace(item, source=restored_target.source, release_digest=restored_target.release_digest,
+                    runtime_root_ref=restored_target.runtime_root_ref, revision=item.revision + 1,
                     updated_at=target.updated_at) for item in selected)
-            if not restore_source:
-                restored = ()
             if restored_source is not None:
                 if restored_source.application_id != self.channel.application_id:
                     raise RuntimeChannelConflict("Restored source belongs to another Application")
+                restored_target = restored_source
                 restored = tuple(replace(item, source=restored_source.source,
                     release_digest=restored_source.release_digest, runtime_root_ref=restored_source.runtime_root_ref,
                     revision=item.revision + 1, updated_at=target.updated_at) for item in selected)
@@ -272,32 +303,21 @@ class ApplicationRuntimeTransition:
                 "restored": [item.to_dict() for item in restored],
                 "steps": [step.step_id for step in steps],
             }
-            fingerprint = hashlib.sha256(_json(intent).encode("utf-8")).hexdigest()
-            with self.channel._connection() as connection:
-                connection.execute("BEGIN EXCLUSIVE")
-                connection.execute("CREATE TABLE IF NOT EXISTS transitions (operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL, document TEXT NOT NULL)")
-                row = connection.execute("SELECT document FROM transitions WHERE operation_id=?", (rejection_id,)).fetchone()
-                if row:
-                    record = json.loads(row[0])
-                    if record["fingerprint"] != fingerprint:
-                        raise RuntimeChannelConflict("Beta rejection operation was reused with different intent")
-                    connection.commit()
-                else:
-                    self.channel._assert_available(connection)
-                    actual = self.channel._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                    if not same_runtime_selections(actual, selected):
-                        raise RuntimeChannelConflict("Application channel changed before Beta rejection")
-                    record = {
-                        "schema": "adaos.application.runtime_rejection.v1",
-                        "operation_id": rejection_id,
-                        "fingerprint": fingerprint,
-                        "intent": intent,
-                        "completed": False,
-                        "receipts": {},
-                        "running_step": None,
-                    }
-                    connection.execute("INSERT INTO transitions VALUES (?, 0, ?)", (rejection_id, _json(record)))
-                    connection.commit()
+            if expected_current_channel is not None:
+                intent["expected_channel"] = dict(expected_current_channel)
+
+            def bind_restore(snapshot):
+                if snapshot.selected_edition is None or not snapshot.selected_edition.matches(target):
+                    raise RuntimeChannelConflict("Retire only the exact current Candidate channel")
+                intent["restored_edition"] = (SelectedRuntimeEdition(
+                    restored_target.application_id, restored_target.source, restored_target.release_digest,
+                    restored_target.runtime_root_ref, snapshot.edition_revision + int(
+                        not snapshot.selected_edition.matches(restored_target)), target.updated_at,
+                ).to_dict() if restored_target is not None else None)
+
+            record = self._begin(rejection_id, intent, selected,
+                                 schema="adaos.application.runtime_rejection.v1", bind_restore=bind_restore)
+            fingerprint = record["fingerprint"]
             if record["completed"]:
                 return record
             for step in steps:
@@ -314,31 +334,59 @@ class ApplicationRuntimeTransition:
                 self._write(rejection_id, record)
             with self.channel._connection() as connection:
                 connection.execute("BEGIN EXCLUSIVE")
-                actual = self.channel._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                if not same_runtime_selections(actual, selected):
+                actual = self.channel._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                if not actual.matches_review(selected, record["intent"].get("expected_channel"), retained_fence=True):
                     raise RuntimeChannelConflict("Application channel changed during Beta rejection")
                 record["completed"] = True
                 connection.execute("UPDATE transitions SET completed=1, document=? WHERE operation_id=?", (_json(record), rejection_id))
-                self.channel._commit_selection(connection, restored)
+                self.channel._commit_snapshot(connection, actual.with_edition(restored_target, restored))
             return record
 
-    def _begin(self, operation_id, fingerprint, intent, expected):
+    def _begin(self, operation_id, intent, expected, *, schema="adaos.application.runtime_transition.v1",
+               bind_restore=None):
         with self.channel._connection() as connection:
-            self.channel._initialize(connection, expected)
+            legacy = ()
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'").fetchone():
+                # A missing native channel can only be initialized from the
+                # actual compatibility authority, not a supplied plan.
+                from .store import ApplicationStore
+                legacy = ApplicationStore(self.channel.state_dir)._legacy_application_runtime_selections(
+                    self.channel.application_id, authority_only=True, require_addressed=False)
+                if not RuntimeChannelSnapshot.from_legacy(self.channel.application_id, legacy).matches_review(
+                        expected, intent.get("expected_channel")):
+                    raise RuntimeChannelConflict("Channel changed before transition; review the current release")
+            self.channel._initialize(connection, legacy)
             connection.execute("BEGIN EXCLUSIVE")
             connection.execute("CREATE TABLE IF NOT EXISTS transitions (operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL, document TEXT NOT NULL)")
             row = connection.execute("SELECT document FROM transitions WHERE operation_id=?", (operation_id,)).fetchone()
             if row:
                 record = json.loads(row[0])
+                # Compatibility callers can resume the exact header captured
+                # by their original journal. Old retained journals have no
+                # header: do not alter their fingerprint or effect keys.
+                if "expected_channel" not in intent and "expected_channel" in record["intent"]:
+                    intent["expected_channel"] = record["intent"]["expected_channel"]
+                if bind_restore is not None and "restored_edition" in record["intent"]:
+                    bind_restore(RuntimeChannelSnapshot.from_review(self.channel.application_id, expected,
+                                                                  intent["expected_channel"]))
+                fingerprint = hashlib.sha256(_json(intent).encode("utf-8")).hexdigest()
                 if record["fingerprint"] != fingerprint:
                     raise RuntimeChannelConflict("Transition operation was reused with different intent")
+                if not record.get("completed") and not record.get("aborted"):
+                    actual = self.channel._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                    if not actual.matches_review(expected, intent.get("expected_channel"), retained_fence=True):
+                        raise RuntimeChannelConflict("Channel changed before transition recovery")
                 connection.commit()
                 return record
             self.channel._assert_available(connection)
-            actual = self.channel._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-            if not same_runtime_selections(actual, expected):
+            actual = self.channel._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            if not actual.matches_review(expected, intent.get("expected_channel")):
                 raise RuntimeChannelConflict("Channel changed before transition; review the current release")
-            record = {"schema": "adaos.application.runtime_transition.v1", "operation_id": operation_id,
+            intent["expected_channel"] = actual.review_payload()
+            if bind_restore is not None:
+                bind_restore(actual)
+            fingerprint = hashlib.sha256(_json(intent).encode("utf-8")).hexdigest()
+            record = {"schema": schema, "operation_id": operation_id,
                       "fingerprint": fingerprint, "intent": intent, "completed": False,
                       "receipts": {}, "running_step": None}
             connection.execute("INSERT INTO transitions VALUES (?, 0, ?)", (operation_id, _json(record)))
@@ -346,7 +394,8 @@ class ApplicationRuntimeTransition:
             return record
 
     def retire_reviewed(self, operation_id: str, *, contract_digest: str,
-                        expected: Sequence[RuntimeSelection], steps: Sequence[TransitionStep]) -> dict:
+                        expected: Sequence[RuntimeSelection], steps: Sequence[TransitionStep],
+                        expected_channel: Mapping | None = None) -> dict:
         """Fence before aggregate uninstall effects; keep the fence on doubt.
 
         Recovery receives the same reviewed steps. A step with an unknown
@@ -358,9 +407,11 @@ class ApplicationRuntimeTransition:
             raise ValueError("Exact retirement contract and effects required")
         intent = {"contract_digest": contract_digest, "expected": [s.to_dict() for s in values],
                   "restored": [], "steps": [s.step_id for s in steps]}
-        fingerprint = hashlib.sha256(_json(intent).encode()).hexdigest()
+        if expected_channel is not None:
+            intent["expected_channel"] = dict(expected_channel)
         with mutation_lock(self.channel.path.with_suffix(".transition.lock")):
-            record = self._begin(operation_id, fingerprint, intent, values)
+            record = self._begin(operation_id, intent, values)
+            fingerprint = record["fingerprint"]
             if record.get("completed"):
                 return record
             for step in steps:
@@ -376,12 +427,12 @@ class ApplicationRuntimeTransition:
                 self._write(operation_id, record)
             with self.channel._connection() as db:
                 db.execute("BEGIN EXCLUSIVE")
-                actual = self.channel._decode(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                if not same_runtime_selections(actual, values):
+                actual = self.channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                if not actual.matches_review(values, record["intent"].get("expected_channel"), retained_fence=True):
                     raise RuntimeChannelConflict("Channel changed during retirement")
                 record["completed"] = True
                 db.execute("UPDATE transitions SET completed=1,document=? WHERE operation_id=?", (_json(record), operation_id))
-                self.channel._commit_selection(db, ())
+                self.channel._commit_snapshot(db, actual.with_edition(None, ()))
             return record
 
     def _write(self, operation_id, record):

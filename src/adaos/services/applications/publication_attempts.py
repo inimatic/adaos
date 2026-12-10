@@ -77,12 +77,28 @@ def reviewed_publication(operation: Mapping[str, Any]):
     if operation.get("action") == "promote_stable" and intent.get("candidate_id"):
         review = {"operation_id": operation["operation_id"], "application_id": operation["application_id"],
             "candidate_id": intent["candidate_id"], "actor_ref": operation["actor_ref"],
-            "recovery_digest": operation.get("recovered_adoption_digest", intent.get("recovered_adoption_digest"))}
+            "recovery_digest": operation.get("recovered_adoption_digest", intent.get("recovered_adoption_digest")),
+            "expected_channel": intent.get("expected_channel"),
+            "expected_selections": intent.get("expected_selections")}
     token = _REVIEW.set(review)
     try:
         yield
     finally:
         _REVIEW.reset(token)
+
+
+def current_publication_channel_review(application_id: str, candidate_id: str):
+    """Carry the Core review to the native data owner, not a new admission."""
+    review = _REVIEW.get()
+    if review is None or review.get("expected_channel") is None:
+        return None
+    if (review["application_id"], review["candidate_id"]) != (application_id, candidate_id):
+        raise RuntimeChannelConflict("Publication review belongs to another Candidate")
+    from adaos.domain.application import RuntimeSelection
+    from .runtime_channel import RuntimeChannelSnapshot
+    return RuntimeChannelSnapshot.from_review(application_id,
+        tuple(RuntimeSelection.from_mapping(item) for item in review["expected_selections"]),
+        review["expected_channel"])
 
 
 class StableAdoptionAttempts:
