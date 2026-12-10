@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -2928,7 +2928,7 @@ class ApplicationService:
             operation = _operation_summaries.get(application_id)
         else:
             operations = (self.store.latest_operation_summaries(application_id) if summary
-                          else self.store.list_operations(application_id))
+                          else self.store.list_operations(application_id, latest_only=True))
             operation = operations[0] if operations else None
         reader = self._read_summary_model if summary else self._read_model
         reader_options = {"channels": self.store.get_channels(application_id).get("channels", {})} if summary else {}
@@ -3014,7 +3014,7 @@ class ApplicationService:
         if summary:
             operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
         else:
-            for operation in self.store.list_operations():
+            for operation in self.store.list_operations(latest_only=True):
                 operations.setdefault(operation.application_id, operation)
         channel_sets = self.store.list_channel_sets() if summary else {}
         models: list[dict[str, Any]] = []

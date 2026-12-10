@@ -182,31 +182,38 @@ class ApplicationLifecycleService:
             raise ValueError("An explicit authoring source kind/id is required")
         from .registry_navigation import NavigationProjectionUnavailable
 
+        def unavailable(exc: NavigationProjectionUnavailable) -> dict:
+            reason = ("ApplicationRegistryPreparing" if exc.reason_code in {
+                "source_profile_unprepared", "operation_profile_unprepared", "registry_rebuilding",
+            } else "ApplicationRegistryUnavailable")
+            return {"schema": "adaos.application.lifecycle_source.v1", "available": False,
+                    "reason": reason, "registry_reason": exc.reason_code,
+                    "summary": "Current Application owner observation is not available; retry the observation.",
+                    "source_ref": f"{source_kind}:{source_id}"}
+
         try:
             matches = self.store.list_source_applications(
                 source_kind, source_id,
                 require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False)),
             )
         except NavigationProjectionUnavailable as exc:
-            reason = ("ApplicationRegistryPreparing" if exc.reason_code in {
-                "source_profile_unprepared", "registry_rebuilding",
-            } else "ApplicationRegistryUnavailable")
-            return {"schema": "adaos.application.lifecycle_source.v1", "available": False,
-                    "reason": reason, "registry_reason": exc.reason_code,
-                    "summary": "Current Application source ownership is not available; retry the observation.",
-                    "source_ref": f"{source_kind}:{source_id}"}
+            return unavailable(exc)
         if len(matches) != 1:
             return {"schema": "adaos.application.lifecycle_source.v1", "available": False,
                     "reason": "ApplicationNotRegistered" if not matches else "ApplicationOwnershipAmbiguous",
                     "summary": "No unique Core Application owner is registered for this source.",
                     "source_ref": f"{source_kind}:{source_id}"}
-        return self.snapshot(matches[0].application_id, webspace_id=webspace_id)
+        try:
+            return self.snapshot(matches[0].application_id, webspace_id=webspace_id)
+        except NavigationProjectionUnavailable as exc:
+            return unavailable(exc)
 
     def operations(self, application_id: str, *, limit: int = 50) -> dict:
         """Correlated, bounded, redacted history over existing journals."""
         self.store.get_application(application_id)
         records = []
-        for op in self.store.list_operations(application_id):
+        for op in self.store.list_operations(application_id,
+                require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False))):
             records.append({"operation_id": op.operation_id, "source": "application", "action": op.plan.get("action", op.kind),
                 "status": op.status, "summary": op.plan.get("summary") or op.plan.get("review_summary") or op.kind,
                 "updated_at": op.updated_at, "recovery_reason": "ExactCoreRecoveryRequired" if op.recovery_reason else None,
@@ -310,8 +317,8 @@ class ApplicationLifecycleService:
         integrity = dict(runtime_revisions or {})
         if integrity.get("status") in {"unavailable", "drift"} and admission in {"admitted", "expiring"}:
             admission, reason = "unavailable", "RuntimeIntegrityUnavailable"
-        operations = self.store.list_operations(application_id, latest_only=True)
-        operation = next(iter(operations), None)
+        operation = self.store.latest_application_operation(application_id,
+            require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False)))
         from .materialization import request_path, _materialization_identity
         path = request_path(self.state, application_id)
         materialization_record = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}

@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import time
 from pathlib import Path
 from threading import Event
 
@@ -15,7 +16,6 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from .lifecycle import observe_runtime_admission
 from .lifecycle_events import LifecycleEvents
 from .materialization import reconcile_materializations, recover_materialization_requests, request_path
-from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
 
 
@@ -29,29 +29,46 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
     state = Path(owner.paths.state_dir()).resolve()
     observed = now or datetime.now(timezone.utc)
     store = ApplicationStore(state)
+    started = time.perf_counter()
+    phases: dict[str, float] = {}
+    phase_started = started
     from adaos.services.publisher_directory import PublisherDirectory
     publishers = PublisherDirectory(owner)
     grouped = {}
     applications = {}
     latest_operations = {item['application_id']: item for item in store.latest_operation_summaries()}
-    for application in store.list_applications():
+    from .registry_navigation import NavigationProjectionUnavailable
+    try:
+        definitions = store._navigation_projection().lifecycle_definition_facts()
+    except NavigationProjectionUnavailable:
+        definitions = None
+    # Only explicit startup/dirty-profile recovery needs the legacy owner
+    # inventory. The current observation needs these prepared header facts,
+    # not the body of every installed/uninstalled definition file.
+    for application in definitions if definitions is not None else store.list_applications():
         grouped[application.application_id] = []
         applications[application.application_id] = application
-    for selection in store.list_runtime_selections():
+    phases["definitions_and_operations"] = round((time.perf_counter() - phase_started) * 1000, 3)
+    phase_started = time.perf_counter()
+    pending_applications: set[str] = set()
+    selections, _ = store.runtime_selection_snapshot(include_pending=False, pending_application_ids=pending_applications)
+    for selection in selections:
         grouped.setdefault(selection.application_id, []).append(selection)
-    changed = 0
+    installations = {item.application_id: item for item in store.list_installations()}
+    channel_sets = store.list_channel_sets()
+    request_names = {path.name for path in (state / "applications/materialization_requests").glob("*.json")}
+    phases["current_owner_collections"] = round((time.perf_counter() - phase_started) * 1000, 3)
+    phase_started = time.perf_counter()
+    observations = []
     slot_observations = {}
     for application_id, selections in grouped.items():
         selection = next(iter(selections), None)
         if selection is None:
-            try:
-                baseline = store.get_installation(application_id)
-                if baseline.status == "active":
-                    selection = RuntimeSelection(webspace_id="desktop", application_id=application_id,
-                        source="stable_installation", release_digest=baseline.installed_release_digest,
-                        runtime_root_ref="workspace", revision=1)
-            except FileNotFoundError:
-                pass
+            baseline = installations.get(application_id)
+            if baseline is not None and baseline.status == "active":
+                selection = RuntimeSelection(webspace_id="desktop", application_id=application_id,
+                    source="stable_installation", release_digest=baseline.installed_release_digest,
+                    runtime_root_ref="workspace", revision=1)
         fact = {"source": selection.source if selection else None,
                 "release_digest": selection.release_digest if selection else None,
                 "runtime_root_ref": selection.runtime_root_ref if selection else None,
@@ -64,13 +81,13 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
             fact.update(admission)
         except (OSError, ValueError, KeyError):
             fact.update(admission="unavailable", reason="InvalidAdmissionMetadata")
-        fact["transition_pending"] = bool(ApplicationRuntimeChannel(state, application_id).pending_transitions())
+        fact["transition_pending"] = application_id in pending_applications
         application = applications.get(application_id)
         fact["application_revision"] = application.revision if application else None
         if application:
             fact['publisher_display_name'] = publishers.resolve(getattr(application, 'publisher_ref', ''),
                 getattr(application, 'publisher', {})).get('display_name')
-        fact["channel_revision"] = store.get_channels(application_id).get("revision") if application else None
+        fact["channel_revision"] = channel_sets.get(application_id, {}).get("revision", 0) if application else None
         operation = latest_operations.get(application_id)
         if operation:
             fact['operation'] = {key: operation[key] for key in ('operation_id', 'status', 'revision')}
@@ -92,11 +109,19 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
             except (OSError, ValueError, KeyError):
                 fact["runtime_generation"] = "unavailable"
         path = request_path(state, application_id)
-        if path.is_file():
+        if path.name in request_names and path.is_file():
             materialization = json.loads(path.read_text(encoding="utf-8"))
             fact["materialization"] = materialization.get("status", "unknown")
             fact["materialization_request_digest"] = materialization.get("request_digest")
-        changed += LifecycleEvents(state).record(application_id, fact, observed_at=observed.isoformat())
+        observations.append((application_id, fact))
+    phases["lifecycle_facts"] = round((time.perf_counter() - phase_started) * 1000, 3)
+    phase_started = time.perf_counter()
+    changed = LifecycleEvents(state).record_batch(observations, observed_at=observed.isoformat())
+    phases["event_batch"] = round((time.perf_counter() - phase_started) * 1000, 3)
+    total_ms = (time.perf_counter() - started) * 1000
+    if total_ms >= 250:
+        _LOG.info("Application lifecycle observation applications=%d changed=%d prepared_definitions=%s total_ms=%.3f phases_ms=%s",
+                  len(grouped), changed, definitions is not None, total_ms, phases)
     return {"applications": len(grouped), "changed": changed}
 
 

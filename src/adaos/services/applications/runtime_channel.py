@@ -146,7 +146,8 @@ class ApplicationRuntimeChannel:
 
     @classmethod
     def read_catalog_snapshot(
-        cls, state_dir: Path, *, include_pending: bool = False
+        cls, state_dir: Path, *, include_pending: bool = False,
+        pending_application_ids: set[str] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...], frozenset[str]]:
         """Read selections, transition targets and empty-channel identities once.
 
@@ -156,6 +157,8 @@ class ApplicationRuntimeChannel:
         values = []
         targets = []
         identities = set()
+        if pending_application_ids is not None:
+            pending_application_ids.clear()
         # The channel root is local authority, not an untrusted path.  Resolve
         # it lexically once; resolving every SQLite file performs avoidable
         # filesystem realpath work and was visible as an owner-loop stall.
@@ -175,8 +178,15 @@ class ApplicationRuntimeChannel:
                         raise RuntimeChannelConflict("Application channel path identity mismatch")
                     values.extend(channel._decode(row[0]))
                     identities.add(identity)
-                    if include_pending and connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'").fetchone():
-                        for pending in cls._pending_transitions(connection):
+                    if (include_pending or pending_application_ids is not None) and connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'"
+                    ).fetchone():
+                        pending_records = cls._pending_transitions(connection)
+                        if pending_records and pending_application_ids is not None:
+                            # A retirement/restoration without a target still
+                            # has a real transition fence for this channel.
+                            pending_application_ids.add(identity)
+                        for pending in pending_records if include_pending else ():
                             if not pending.get("intent", {}).get("target"):
                                 # Retirement/restoration journals fence the
                                 # existing channel but introduce no Trial target.

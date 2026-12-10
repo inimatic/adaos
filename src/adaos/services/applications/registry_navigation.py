@@ -47,7 +47,7 @@ from .registry_grants import AccessGrantReference, apply_grant_reference, ensure
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 13
+NAVIGATION_PROFILE_VERSION = 15
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -928,6 +928,33 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "operation", outcome)] += 1
 
+    @observe_read("application_registry.operation_record_candidates")
+    def operation_record_candidates(
+        self, application_id: str | None, *, statuses: Sequence[str] | None, actions: Sequence[str] | None,
+        release_digest: str | None, latest_only: bool,
+    ):
+        from .registry_operations import operation_record_candidates
+
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                if con is None:
+                    outcome = "unprepared_fallback"
+                    return None
+                state = self._state(con)
+                if state["profile_version"] != NAVIGATION_PROFILE_VERSION or state["operations_ready"] != 1:
+                    outcome = "unprepared_fallback"
+                    return None
+                result = operation_record_candidates(con, application_id, statuses=statuses, actions=actions,
+                                                     release_digest=release_digest, latest_only=latest_only)
+                outcome = "indexed_with_pending" if result.pending else "indexed"
+                return result
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
+            raise NavigationProjectionUnavailable("operation_projection_read_failed") from exc
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), "addressed_operation", outcome)] += 1
+
     def _current_state(self, con: sqlite3.Connection | None) -> sqlite3.Row | None:
         if con is None:
             return None
@@ -1070,6 +1097,17 @@ class ApplicationNavigationProjection:
             if desktop_projection_pending(con):
                 raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
             return desktop_inventory(con)
+
+    @observe_read("application_registry.lifecycle_definition_facts")
+    def lifecycle_definition_facts(self):
+        from .registry_catalog import lifecycle_definition_facts
+
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact='definition' LIMIT 1").fetchone():
+                raise NavigationProjectionUnavailable("lifecycle_definition_projection_pending")
+            return lifecycle_definition_facts(con)
 
     def shared_render_cut(self) -> str | None:
         """Current shared-desktop content/policy fence, not a navigation grant.
@@ -1681,11 +1719,12 @@ class ApplicationNavigationProjection:
                             operation = None
                         def apply(con):
                             if operation is None:
-                                row = con.execute(
-                                    "SELECT operation_id FROM application_latest_operation_index WHERE application_id=?",
-                                    (app_id,),
-                                ).fetchone()
-                                if row is not None and row[0] == operation_id:
+                                row = con.execute("""SELECT 1 FROM application_operation_index
+                                    WHERE application_id=? AND operation_id=?
+                                    UNION ALL SELECT 1 FROM application_latest_operation_index
+                                    WHERE application_id=? AND operation_id=? LIMIT 1""",
+                                    (app_id, operation_id, app_id, operation_id)).fetchone()
+                                if row is not None:
                                     raise NavigationProjectionUnavailable("operation_source_missing")
                             else:
                                 if operation.application_id != app_id:
@@ -1768,15 +1807,17 @@ class ApplicationNavigationProjection:
 
     def rebuild_operations(self, store, *, cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """Separate explicit recovery of latest status, never scan history on a page."""
-        from .registry_operations import apply_operation_summary
+        from .registry_operations import apply_operation_record, apply_latest_operation_summary
 
         with mutation_lock(store.lock_path, timeout_s=30.0):
             latest: dict[str, dict[str, Any]] = {}
+            records = []
             examined = 0
             for value in store.authoritative_operation_summaries():
                 if cancelled():
                     raise NavigationProjectionUnavailable("rebuild_cancelled")
                 examined += 1
+                records.append(value)
                 prior = latest.get(value["application_id"])
                 if prior is None or (value["created_at"], value["operation_id"]) > (prior["created_at"], prior["operation_id"]):
                     latest[value["application_id"]] = value
@@ -1784,8 +1825,13 @@ class ApplicationNavigationProjection:
                 if cancelled():
                     raise NavigationProjectionUnavailable("rebuild_cancelled")
                 con.execute("DELETE FROM application_latest_operation_index")
+                con.execute("DELETE FROM application_operation_index")
+                for value in records:
+                    if cancelled():
+                        raise NavigationProjectionUnavailable("rebuild_cancelled")
+                    apply_operation_record(con, value)
                 for value in latest.values():
-                    apply_operation_summary(con, value)
+                    apply_latest_operation_summary(con, value)
                 con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE 'operation:%'")
                 con.execute(
                     """UPDATE application_navigation_state SET operations_ready=1,
@@ -1836,6 +1882,7 @@ class ApplicationNavigationProjection:
                 "active_delivery_edges": con.execute("SELECT count(*) FROM application_active_delivery_index").fetchone()[0],
                 "operations_ready": bool(state["operations_ready"]),
                 "latest_operations": con.execute("SELECT count(*) FROM application_latest_operation_index").fetchone()[0],
+                "current_operation_records": con.execute("SELECT count(*) FROM application_operation_index").fetchone()[0],
                 "operation_generation": state["operation_generation"],
                 "access_generation": state["access_generation"],
                 "access_grant_references": con.execute("SELECT count(*) FROM application_access_grant_ref").fetchone()[0],

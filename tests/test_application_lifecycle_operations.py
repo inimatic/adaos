@@ -518,7 +518,17 @@ def test_healthy_trial_without_complete_test_acceptance_stays_unpublished(verifi
     failure = result['result']['execution']['failure']
     assert failure['code'] == 'CandidateTestsUnverified' and failure['stage'] == 'preflight'
     assert failure['development_ticket_id'].startswith('dticket.')
-    assert ops.observer.snapshot('example')['actions']['deactivate_beta']['eligible']
+    # The real Lifecycle snapshot and selected-release blocker share the
+    # prepared current operation owner; neither may enumerate history.
+    navigation = ops.store._navigation_projection()
+    navigation.rebuild(ops.store)
+    navigation.rebuild_operations(ops.store)
+    monkeypatch.setattr(ops.owner, "application_registry_profile_required", True, raising=False)
+    monkeypatch.setattr(ops.store, "_operation_summaries", lambda: pytest.fail("Lifecycle scanned operation history"))
+    snapshot = ops.observer.snapshot('example')
+    assert snapshot['operation']['operation_id'] == planned['operation_id']
+    assert snapshot['operation']['status'] == 'failed'
+    assert snapshot['actions']['deactivate_beta']['eligible']
     assert not writes
     assert ops.store.get_runtime_selection('desktop', 'example').source == 'local_trial'
     assert activations.load(candidate.candidate_id)['status'] == 'active'
@@ -929,6 +939,77 @@ def test_projection_cursor_coalesces_history_and_invalidates_only_changed_facts(
     assert empty["events"] == empty["invalidates"] == []
     events.record("example", {"revision": 5}, observed_at="2026-11-02T00:01:00+00:00")
     assert len(events.poll(application_id="example", cursor=empty["observation_cursor"])["events"]) == 1
+
+
+def test_lifecycle_event_batch_preserves_exact_changed_events_and_one_transaction(tmp_path, monkeypatch):
+    from adaos.services.applications import lifecycle_events
+
+    events = lifecycle_events.LifecycleEvents(tmp_path)
+    records = [(f"app-{i:03}", {"revision": 1}) for i in range(487)]
+    connections = []
+    original = lifecycle_events.sqlite3.connect
+    def connect(*args, **kwargs):
+        connections.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(lifecycle_events.sqlite3, "connect", connect)
+    when = "2026-12-10T00:00:00+00:00"
+    assert events.record_batch(records, observed_at=when) == 487
+    assert len(connections) == 1
+    first = events.poll(limit=1)
+    assert first["events"][0]["application_id"] == "app-000"
+    assert events.record_batch(records, observed_at=when) == 0
+    changed = [*records[:-1], (records[-1][0], {"revision": 2})]
+    assert events.record_batch(changed, observed_at=when) == 1
+    observed = events.poll(cursor=first["observation_cursor"])
+    assert [(item["application_id"], item["observation"]) for item in observed["events"]] == [
+        ("app-486", {"revision": 2}),
+    ]
+    assert events.poll(application_id="app-000", cursor=first["observation_cursor"])["events"] == []
+
+
+def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_owner_collections(tmp_path, monkeypatch):
+    from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from test_application_registry_navigation import application
+
+    store = ApplicationStore(tmp_path)
+    definitions = [application(f"app-{i:02}") for i in range(8)]
+    for value in definitions:
+        store.save_application(value, expected_revision=0)
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    navigation.rebuild_operations(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
+                        lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
+    def forbidden(*args, **kwargs):
+        pytest.fail("prepared lifecycle observer walked per-Application authority files")
+    definition_inventory = ApplicationStore.list_applications
+    monkeypatch.setattr(ApplicationStore, "list_applications", forbidden)
+    monkeypatch.setattr(ApplicationStore, "get_installation", forbidden)
+    monkeypatch.setattr(ApplicationStore, "get_channels", forbidden)
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", forbidden)
+    monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions", forbidden)
+    monkeypatch.setattr(LifecycleEvents, "record", forbidden)
+    assert observe_lifecycle_leases(owner) == {"applications": len(definitions), "changed": len(definitions)}
+    events = LifecycleEvents(tmp_path).poll()
+    assert len(events["events"]) == len(definitions)
+    assert all(row["observation"]["admission"] == "not_selected" and
+               row["observation"]["application_revision"] == 1 and
+               row["observation"]["channel_revision"] == 0 for row in events["events"])
+    assert observe_lifecycle_leases(owner)["changed"] == 0
+    # The definition owner still enforces its mutation-time uniqueness
+    # invariant. Only the periodic observation must use prepared facts.
+    with monkeypatch.context() as mutation:
+        mutation.setattr(ApplicationStore, "list_applications", definition_inventory)
+        store.save_application(replace(definitions[0], revision=2), expected_revision=1)
+    assert observe_lifecycle_leases(owner)["changed"] == 1
+    changed = LifecycleEvents(tmp_path).poll(cursor=events["observation_cursor"])
+    assert len(changed["events"]) == 1
+    assert changed["events"][0]["application_id"] == definitions[0].application_id
+    assert changed["events"][0]["observation"]["application_revision"] == 2
 
 
 def test_core_clock_observes_stable_package_identity_adoption(operations, monkeypatch):

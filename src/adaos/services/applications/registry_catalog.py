@@ -60,6 +60,34 @@ class DesktopInventory:
     selections: tuple[RuntimeSelection, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class LifecycleDefinitionFact:
+    application_id: str
+    revision: int
+    publisher_ref: str
+    publisher: dict[str, Any]
+
+
+def lifecycle_definition_facts(con: sqlite3.Connection) -> tuple[LifecycleDefinitionFact, ...]:
+    """Prepared definition metadata for the periodic non-authorizing observer."""
+    result = []
+    for row in con.execute("""SELECT application_id,definition_revision,
+        json_extract(payload_json,'$.application.application_id'),
+        json_extract(payload_json,'$.application.revision'),
+        json_extract(payload_json,'$.application.publisher_ref'),
+        json_extract(payload_json,'$.application.publisher')
+        FROM application_index WHERE source_kind=? AND validation_status='valid'
+        ORDER BY application_id""", (APPLICATION_STORE_SOURCE_KIND,)):
+        app_id, revision, bound_id, bound_revision, publisher_ref, raw = tuple(row)
+        if app_id != bound_id or type(revision) is not int or revision != bound_revision:
+            raise ValueError("Lifecycle definition observation identity differs from owner header")
+        publisher = json.loads(raw) if raw else {}
+        if not isinstance(publisher, dict):
+            raise ValueError("Lifecycle publisher observation is invalid")
+        result.append(LifecycleDefinitionFact(app_id, revision, str(publisher_ref or ""), publisher))
+    return tuple(result)
+
+
 def ensure_catalog_schema(con: sqlite3.Connection) -> None:
     state_columns = {row[1] for row in con.execute("PRAGMA table_info(application_navigation_state)")}
     for name in ("desktop_generation", "desktop_dev_generation"):

@@ -1222,13 +1222,14 @@ class ApplicationStore:
         return tuple(sorted(values, key=lambda item: item.webspace_id))
 
     def runtime_selection_snapshot(
-        self, *, include_pending: bool = True
+        self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...]]:
         """Combine live channels and legacy projections with one channel scan."""
         from .runtime_channel import ApplicationRuntimeChannel
 
         channels, pending, application_ids = ApplicationRuntimeChannel.read_catalog_snapshot(
-            self.state_dir, include_pending=include_pending
+            self.state_dir, include_pending=include_pending,
+            **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}),
         )
         # An empty channel is an authoritative removal tombstone and must mask
         # legacy JSON projections just as a selected channel does.
@@ -1256,11 +1257,76 @@ class ApplicationStore:
             raise ApplicationStoreError("ApplicationOperation path identity mismatch")
         return value
 
+    def latest_application_operation(
+        self, application_id: str, *, action: str | None = None, release_digest: str | None = None,
+        require_addressed: bool = False,
+    ) -> ApplicationOperation | None:
+        """Current exact owner record, optionally for one action/release.
+
+        The prepared relation supplies only candidates. A pending effect is
+        observed from its exact owner record (not a cached status), and an
+        absence is qualified by the same addressed relation on return.
+        """
+        if (action is None) != (release_digest is None):
+            raise ValueError("an exact action and release digest must be supplied together")
+        return next(iter(self.list_operations(application_id,
+            actions=(action,) if action is not None else None, release_digest=release_digest,
+            latest_only=True, require_addressed=require_addressed)), None)
+
     def list_operations(self, application_id: str | None = None, *, statuses: Iterable[str] | None = None,
                         actions: Iterable[str] | None = None, release_digest: str | None = None,
-                        latest_only: bool = False) -> tuple[ApplicationOperation, ...]:
+                        latest_only: bool = False, require_addressed: bool = False) -> tuple[ApplicationOperation, ...]:
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .registry_operations import operation_summary_payload
+
         statuses = frozenset(statuses) if statuses is not None else None
         actions = frozenset(actions) if actions is not None else None
+        navigation = self._navigation_projection()
+        query = {"statuses": tuple(sorted(statuses)) if statuses is not None else None,
+                 "actions": tuple(sorted(actions)) if actions is not None else None,
+                 "release_digest": release_digest, "latest_only": latest_only}
+        cut = navigation.operation_record_candidates(application_id, **query)
+        if cut is not None:
+            def matches(value: ApplicationOperation) -> bool:
+                return ((application_id is None or value.application_id == application_id)
+                        and (statuses is None or value.status in statuses)
+                        and (actions is None or value.plan.get("action") in actions)
+                        and (release_digest is None or value.plan.get("release_digest") == release_digest))
+
+            records = []
+            try:
+                for summary in cut.summaries:
+                    observed = self.get_operation(summary["operation_id"])
+                    if not matches(observed) or operation_summary_payload(observed.to_dict()) != summary:
+                        raise NavigationProjectionUnavailable("operation_source_changed")
+                    records.append(observed)
+                for reference in cut.pending:
+                    try:
+                        observed = self.get_operation(reference.operation_id)
+                    except FileNotFoundError:
+                        if reference.previously_indexed:
+                            raise NavigationProjectionUnavailable("operation_source_unavailable")
+                        continue  # Before-effect intent is not an accepted operation.
+                    if observed.application_id != reference.application_id:
+                        raise NavigationProjectionUnavailable("operation_source_changed")
+                    if matches(observed):
+                        records.append(observed)
+            except (OSError, ApplicationStoreError, ValueError, KeyError, TypeError) as exc:
+                raise NavigationProjectionUnavailable("operation_source_unavailable") from exc
+            if navigation.operation_record_candidates(application_id, **query) != cut:
+                raise NavigationProjectionUnavailable("operation_membership_changed")
+            ordered = sorted(records, key=lambda item: (item.created_at, item.operation_id), reverse=True)
+            if latest_only:
+                latest: dict[str, ApplicationOperation] = {}
+                for value in ordered:
+                    latest.setdefault(value.application_id, value)
+                ordered = list(latest.values())
+            return tuple(ordered)
+        if require_addressed:
+            raise NavigationProjectionUnavailable("operation_profile_unprepared")
+        # Explicit compatibility/standalone bootstrap. The prepared owner
+        # relation serves both latest and filtered record reads without this
+        # old collection walk or its stat-bound per-operation summary cache.
         values = sorted((value for value in self._operation_summaries()
             if (application_id is None or value['application_id'] == application_id)
             and (statuses is None or value['status'] in statuses)
