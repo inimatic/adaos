@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib
 import json
+import threading
 from collections import deque
 
 import pytest
@@ -89,3 +91,104 @@ def test_long_unicode_canonical_message_outbox_restart_and_duplicate_ingress(mon
         event_id="unicode.message", payload=decoded)
     assert claim["claimed"] and again["duplicate"] and not again["claimed"]
     assert len(conversation_store.list_messages("unicode.conversation")) == 1
+
+
+@pytest.mark.asyncio
+async def test_ordered_writer_coalesces_under_disk_pressure_and_survives_cancellation(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    original = store.save_outbox_items
+    owner_thread = threading.get_ident()
+
+    def save(name, snapshot):
+        assert threading.get_ident() != owner_thread
+        calls.append(list(snapshot))
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(timeout=5)
+        return original(name, snapshot)
+
+    monkeypatch.setattr(store, "save_outbox_items", save)
+    writer = await store.AsyncOutboxSnapshotWriter.open("telegram", authorized=lambda: True)
+    first = ("tg.output.test", b"first", None)
+    writer.append(first, max_size=200)
+    waiting = asyncio.create_task(writer.persist())
+    try:
+        for _ in range(100):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        more = [("tg.output.test", str(i).encode(), None) for i in range(30)]
+        waiters = []
+        for item in more:
+            writer.append(item, max_size=200)
+            waiters.append(asyncio.create_task(writer.persist()))
+            await asyncio.sleep(0)
+        # Heartbeat and new producers progress while filesystem write is held.
+        heartbeat = 0
+        for _ in range(10):
+            await asyncio.sleep(0.005)
+            heartbeat += 1
+        assert heartbeat == 10
+        assert len(calls) == 1
+        assert writer.durable_batch(16) == ()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*waiters), timeout=5)
+        assert len(calls) == 2
+        assert store.load_outbox_items("telegram") == deque([first, *more])
+        batch = writer.durable_batch(16)
+        writer.acknowledge(batch)
+        await writer.persist()
+        assert store.load_outbox_items("telegram") == deque([first, *more][16:])
+        assert len(calls) == 3
+    finally:
+        release.set()
+        await writer.close()
+
+
+@pytest.mark.asyncio
+async def test_acknowledgment_does_not_remove_equal_successor_after_overflow():
+    writer = await store.AsyncOutboxSnapshotWriter.open("telegram", authorized=lambda: True)
+    try:
+        original = ("tg.output.test", b"same", {"operation_key": "same"})
+        equal = ("tg.output.test", b"same", {"operation_key": "same"})
+        assert equal == original and equal is not original
+        writer.append(original, max_size=1)
+        await writer.persist()
+        pending_ack = writer.durable_batch(1)
+        assert writer.append(equal, max_size=1) == 1
+        writer.acknowledge(pending_ack)
+        assert writer.items[0] is equal
+        assert writer.durable_batch(1) == ()
+        await writer.persist()
+        assert store.load_outbox_items("telegram") == deque([equal])
+    finally:
+        await writer.close()
+
+
+@pytest.mark.asyncio
+async def test_async_writer_preserves_corruption_and_authority(monkeypatch):
+    path = store.outbox_store_path("telegram")
+    path.write_bytes(b"{broken")
+    authorized = True
+    writer = await store.AsyncOutboxSnapshotWriter.open("telegram", authorized=lambda: authorized)
+    try:
+        assert writer.last_error == "load_failed:explicit_recovery_required"
+        writer.append(("tg.output.test", b"new", None), max_size=200)
+        with pytest.raises(ValueError):
+            await writer.persist()
+        assert writer.last_error == "persist_failed"
+        assert writer.durable_batch(16) == ()
+        assert path.read_bytes() == b"{broken"
+        authorized = False
+        with pytest.raises(RuntimeError, match="not authorized"):
+            writer.append(("tg.output.test", b"other", None), max_size=200)
+    finally:
+        with pytest.raises(RuntimeError, match="lost shared-state authority"):
+            await writer.close()
+    assert path.read_bytes() == b"{broken"
