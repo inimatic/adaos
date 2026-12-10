@@ -43,10 +43,21 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     # An accepted explicit design is not interchangeable with a shorthand
     # legacy layout. Keep the provider's objects closed and fully specified.
     contract["properties"]["layout"] = {"$ref": "#/$defs/layout"}
+    # Layout labels belong to the reviewed design. The general output locale
+    # policy may admit more languages for new surface text, but cannot force a
+    # model to translate or discard exact accepted labels to satisfy its wire
+    # grammar. Specialize their closed shapes from those reviewed slots.
     text = contract["$defs"]["workspaceText"]
-    text.pop("anyOf", None)
-    text["required"] = list(locales)
-    text["properties"] = {locale: text["properties"][locale] for locale in locales}
+    composition = layout.get("workspace") or {}
+    labels = [mode["label"] for mode in (composition.get("mode_switcher") or {}).get("modes", [])]
+    labels += [group["title"] for group in composition.get("groups", []) if group.get("title") is not None]
+    labels += [member["label"] for member in (composition.get("compact_peers") or {}).get("members", [])]
+    signatures = sorted({tuple(code for code in ("en", "ru") if code in label) for label in labels})
+    signatures = signatures or [tuple(locales)]
+    branches = [{"type": "object", "additionalProperties": False, "required": list(signature),
+                 "properties": {locale: text["properties"][locale] for locale in signature}}
+                for signature in signatures]
+    contract["$defs"]["workspaceText"] = branches[0] if len(branches) == 1 else {"anyOf": branches}
 
 
 def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:

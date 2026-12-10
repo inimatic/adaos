@@ -302,8 +302,16 @@
         "kind": "interaction",
         "statement": "Inspect exact retained fixture identities without any external owner effect."
       }
-    ]
+    ],
+    "functional_surface_refs": [
+      "feedback.taskProgress",
+      "static.markdown",
+      "ui.chat",
+      "ui.list",
+      "visual.metricTile"
+    ],
+    "functional_only": true
   },
-  "brief_id": "brief:3ef594bfa7db22528932f918",
-  "digest": "sha256:3ef594bfa7db22528932f918284b8a4660169bf42c5cfc69ef8cab652622ef0c"
+  "brief_id": "brief:fe4cb722e91446c2d410f4e1",
+  "digest": "sha256:fe4cb722e91446c2d410f4e1495d4b0dc80e502f3d97ece98a1df47899d48f04"
 }

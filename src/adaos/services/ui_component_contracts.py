@@ -349,8 +349,9 @@ def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str
     snapshot = component_family_snapshot()
     # Retain the existing resource family because a mixed document may also
     # use ordinary resource views. Add only the needed workspace mapping units.
-    roots = {unit["id"] for unit in snapshot["retrieval_units"]
-             if unit["provenance"]["contract_id"] == "ui.collection_editor"}
+    roots = (set() if interface.get("functional_only") else {
+        unit["id"] for unit in snapshot["retrieval_units"]
+        if unit["provenance"]["contract_id"] == "ui.collection_editor"})
     mapping_ids = {declaration["surface_mappings"][ref]["mapping_id"] for ref in surfaces}
     if isinstance(composition, Mapping):
         # layout.group carries the explicitly declared mode/peer context.

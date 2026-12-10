@@ -14,11 +14,7 @@ from adaos.sdk import ai
 from adaos.sdk.builder import prototype
 from adaos.sdk.llm import llm_client
 from adaos.services import context_control
-from adaos.services.builder.generation_plan import compile_generation_plan
 from adaos.services.builder.personal_prototype import PersonalBuilderJobs
-from adaos.services.builder.task_interpretation import admit_interpretation
-from adaos.services.builder.task_spec import compile_task_spec, seal
-from adaos.services.builder_context import digest
 from adaos.services.builder_intent import _validated_interface_context
 from adaos.services.contract_context_admission import (
     ContractInputRejected, admit_contract_input, dependency_closure,
@@ -28,7 +24,6 @@ from adaos.services.contract_projections import project_context_units, publish_c
 from adaos.services.ui_component_contracts import (
     component_context_for_workspace, component_family_snapshot, project_component_contract,
 )
-from test_builder_task_interpretation import prepared
 
 
 FIXTURES = Path(__file__).parent / "fixtures/composable_workspaces"
@@ -39,32 +34,15 @@ def fixture_brief(name="builder"):
 
 
 def workspace_request(name, transport):
-    # Reuse the real admitted TaskSpec/Brief path, adding a reviewed fixture
-    # interface design; this is a wire witness, not a model-authored artifact.
-    intent, task, proposal = prepared()
-    _task, accepted = admit_interpretation(task, proposal, intent)
-    brief = seal({**accepted, "interface_context": fixture_brief(name)["interface_context"]},
-                 id_key="brief_id", prefix="brief:")
-    task = compile_task_spec(intent, brief)
-    context = prototype.model_context(brief, compact=True)
-    schema = prototype.semantic_provider_contract(version="v2", brief=brief)
-    plan = compile_generation_plan(task, model="selected", transport=transport,
-                                   model_context_digest=digest(context), output_schema_digest=digest(schema))
-    messages = [
-        {"role": "system", "content": "Prototype stage authority."},
-        {"role": "user", "content": json.dumps({"stable_builder_context": {
-            "semantic_invariants": prototype.semantic_generation_guidance()}})},
-        {"role": "user", "content": json.dumps({"builder_request": {
-            "instruction": intent["statement"], "task_spec_ref": task["task_spec_id"],
-            "generation_plan_ref": plan["generation_plan_id"], "prototype_brief": context}})},
-    ]
-    text = {"format": {"type": "json_schema", "strict": True, "schema": schema}}
-    return plan, messages, text, context
+    from adaos.e2e.composable_workspace_conformance import workspace_generation_inputs
+    return workspace_generation_inputs(fixture_brief(name), transport=transport, model="selected")
 
 
 def test_resource_renderer_selection_alone_does_not_admit_fixture_surface_grammar():
     brief = fixture_brief()
     brief["interface_context"]["layout"].pop("workspace")
+    brief["interface_context"].pop("functional_surface_refs")
+    brief["interface_context"].pop("functional_only")
     assert component_context_for_workspace(brief) is None
     schema = prototype.semantic_provider_contract(version="v2", brief=brief)
     assert "workspaceInspectionSurface" not in schema["$defs"]
@@ -169,3 +147,81 @@ def test_workspace_context_cannot_be_selected_or_rebased_by_an_unpinned_carrier(
     messages[-1]["content"] = json.dumps(request)
     with pytest.raises(ContractInputRejected, match=error):
         workspace_generation_scope(messages, plan)
+
+
+@pytest.mark.parametrize("name", ["builder", "pm"])
+def test_reviewed_surface_only_profile_excludes_unreachable_resource_grammar_and_context(name):
+    brief = fixture_brief(name)
+    selected = component_context_for_workspace(brief)
+    assert selected is not None
+    assert not {"ui.table", "ui.form", "ui.queryToolbar"} & set(selected["required_ids"])
+    schema = prototype.semantic_provider_contract(version="v2", brief=brief)
+    for property_name in ("resources", "views", "commands", "relationships", "representative_states"):
+        assert schema["properties"][property_name]["maxItems"] == 0
+    assert not {"resource", "view", "command", "field", "queryControl"} & set(schema["$defs"])
+    assert "workspaceConversationSurface" in schema["$defs"]
+    assert "workspaceInspectionSurface" in schema["$defs"]
+    # The compact profile is explicitly selected, not inferred from whichever
+    # elements a model happens to emit in a resource-oriented application.
+    mixed = copy.deepcopy(brief)
+    mixed["interface_context"].pop("functional_only")
+    assert {"ui.table", "ui.form", "ui.queryToolbar"} <= set(component_context_for_workspace(mixed)["required_ids"])
+    general = prototype.semantic_provider_contract(version="v2", brief=mixed)
+    assert "resource" in general["$defs"] and "view" in general["$defs"]
+
+
+def test_functional_only_profile_rejects_resource_selection_and_view_group():
+    brief = fixture_brief()
+    context = brief["interface_context"]
+    context["initial_selection"] = {"resource_ref": "invented", "record_id": "invented"}
+    with pytest.raises(ValueError, match="no resource selection"):
+        _validated_interface_context(context)
+    context["initial_selection"] = None
+    context["layout"]["workspace"]["groups"][0]["members"][0]["ref"] = "view:invented"
+    with pytest.raises(ValueError, match="cannot reference resource views"):
+        _validated_interface_context(context)
+
+
+@pytest.mark.parametrize("name", ["builder", "pm"])
+def test_ordinary_native_task_preparation_preserves_reviewed_workspace_through_replay_and_compiler(name, tmp_path, monkeypatch):
+    from adaos.e2e.composable_workspace_conformance import native_reference_candidate, native_workspace_generation_inputs
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+    seed = fixture_brief(name)
+    prepared, messages, text, submissions = native_workspace_generation_inputs(seed, journal_dir=tmp_path / "journal")
+    assert submissions == 1  # Fixture transport only, no model inference.
+    assert prepared["interpretation_receipt"]["provider_calls"] == 0
+    assert prepared["task_spec"]["reviewed_interface_context"] == seed["interface_context"]
+    assert prepared["prototype_brief"]["interface_context"] == seed["interface_context"]
+    assert prepared["output_locales"] == ["en", "ru"]
+    assert prepared["generation_plan"]["route"] == "two_stage"
+    repeat, repeated_messages, repeated_text, repeated_submissions = native_workspace_generation_inputs(seed, journal_dir=tmp_path / "journal")
+    assert repeated_submissions == 0 and repeat["generation_plan"] == prepared["generation_plan"]
+    assert repeated_messages == messages and repeated_text == text
+    service = context_control.ContextControlService(tmp_path / "context")
+    monkeypatch.setattr(context_control, "ContextControlService", lambda: service)
+    root, _ = llm_client._llm_root_payload(messages, model="fixture-model-not-submitted", text=text,
+        request_id=name + "-native-pipeline", generation_plan=prepared["generation_plan"])
+    scope = workspace_generation_scope(messages, prepared["generation_plan"])
+    receipt = admit_contract_input(root, snapshot=scope["snapshot"], required_ids=scope["required_ids"])
+    assert receipt["status"] == "admitted" and receipt["tool_scope"] == []
+    candidate = native_reference_candidate(json.loads((FIXTURES / f"{name}.candidate.json").read_text(encoding="utf-8")), prepared)
+    result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"], project_ref=f"fixture:cw-{name}")
+    assert len(result["representative_surface_checks"]) == 7
+    assert result["semantic_document"]["layout"]["workspace"] == seed["interface_context"]["layout"]["workspace"]
+
+
+def test_reviewed_workspace_labels_keep_exact_language_slots_independently_of_provider_surface_locales():
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+    from jsonschema import Draft202012Validator
+    seed = fixture_brief()
+    context = copy.deepcopy(seed["interface_context"])
+    context["layout"]["workspace"]["mode_switcher"]["modes"][0]["label"].pop("ru")
+    reviewed = compile_prototype_brief(capture_intent(seed["problem"]["value"]), interface_context=context)
+    schema = prototype.semantic_provider_contract(version="v2", brief=reviewed, locales=("ru",))
+    validator = Draft202012Validator({"$ref": "#/$defs/workspaceText", "$defs": schema["$defs"]})
+    assert validator.is_valid({"en": "Basic"})
+    assert validator.is_valid({"en": "Pro", "ru": "Pro"})
+    assert not validator.is_valid({"ru": "Unsupported shape in the reviewed labels"})
+    # New owner text is still restricted to the requested output locale.
+    surface = Draft202012Validator({"$ref": "#/$defs/surfaceText", "$defs": schema["$defs"]})
+    assert surface.is_valid({"ru": "??????"}) and not surface.is_valid({"en": "Example"})

@@ -437,6 +437,12 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
         workspace_context = component_context_for_workspace(value)
         if workspace_context:
             context["component_family_context"] = workspace_context["pin"]
+            if value["interface_context"].get("functional_only"):
+                context["functional_only_policy"] = (
+                    "This exact accepted profile consists of functional surfaces and local layout/state only. "
+                    "Keep resources, views, commands, relationships and resource representative_states empty. "
+                    "Use the selected typed surface fixture/proof and group/mode references; "
+                    "no fabricated CRUD entities or owner effects.")
     task_contract = value.get("task_contract")
     if isinstance(task_contract, Mapping):
         context["task_acceptance"] = {key: copy.deepcopy(task_contract[key])
@@ -473,9 +479,10 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
 
 
 def task_output_locales(brief, baseline=None):
-    """Close admitted language requirements over ABI-localized baseline slots.
+    """Close language requirements over ABI-localized baseline and reviewed design slots.
 
     Record JSON and incidental dictionary keys are not UI language declarations.
+    A reviewed composition's exact labels must not be lost in native generation.
     """
     from .semantic_prototype import semantic_prototype_contract
     schema = semantic_prototype_contract(version='v2')
@@ -483,7 +490,7 @@ def task_output_locales(brief, baseline=None):
     def visit(value, declaration):
         reference = declaration.get('$ref')
         if reference:
-            if reference == '#/$defs/localizedText':
+            if reference in {'#/$defs/localizedText', '#/$defs/workspaceText', '#/$defs/surfaceText'}:
                 if isinstance(value, Mapping):
                     existing.update(code for code in ('en','ru') if isinstance(value.get(code),str))
                 return
@@ -498,6 +505,9 @@ def task_output_locales(brief, baseline=None):
         elif isinstance(value,list) and isinstance(declaration.get('items'),Mapping):
             for child in value:visit(child,declaration['items'])
     visit(baseline or {},schema)
+    reviewed_layout = (brief.get('interface_context') or {}).get('layout')
+    if isinstance(reviewed_layout, Mapping):
+        visit(reviewed_layout, schema['$defs']['layout'])
     contract = brief['task_contract']
     requested = {code for row in contract['constraints'] if row['kind']=='locale' for code in row.get('locale_codes', [])}
     requested = requested or {contract['source']['locale'].split('-')[0]}

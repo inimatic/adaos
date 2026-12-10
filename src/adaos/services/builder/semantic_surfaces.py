@@ -119,6 +119,61 @@ def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]
     return findings
 
 
+def functional_only_profile(brief: Mapping[str, Any] | None) -> bool:
+    return ((brief or {}).get("interface_context") or {}).get("functional_only") is True
+
+
+def restrict_functional_only_provider(contract: dict[str, Any], brief: Mapping[str, Any] | None) -> None:
+    """A reviewed surface-only design does not pay for a full CRUD grammar.
+
+    Preserve the ordinary candidate envelope and exact requirement inventory.
+    The base v2 schema/validator still owns all structural and proof checks.
+    """
+    if not functional_only_profile(brief):
+        return
+    # An explicit resource mutation requirement must not silently disappear
+    # merely because the accepted presentation profile is compact.
+    task = (brief or {}).get("task_contract") or {}
+    if any(row.get("status") == "active" and row.get("operation") in
+           {"create", "update", "assign", "transition", "delete", "archive"}
+           for row in task.get("requirements", [])):
+        raise BuilderWorkflowError("Functional-only fixture workspaces cannot realize admitted resource mutations")
+    for name in ("resources", "views", "relationships", "commands", "representative_states"):
+        contract["properties"][name] = {"type": "array", "items": {"type": "null"}, "maxItems": 0}
+    definitions = contract["$defs"]
+    for name in ("semanticRef", "coverageTarget"):
+        schema = definitions.get(name)
+        if not schema:
+            continue
+        if name == "coverageTarget":
+            primary = schema["anyOf"][0]
+            schema["anyOf"] = [primary]
+            schema = primary
+        kinds = schema["properties"]["kind"]
+        kinds["enum"] = [kind for kind in kinds["enum"] if kind in {"surface", "group", "mode"}]
+    # Closed reference reachability over the actual wire schema. Do not carry
+    # data/editor/query definitions that the accepted profile cannot emit.
+    reached: set[str] = set()
+    def visit(value: Any) -> None:
+        if isinstance(value, Mapping):
+            ref = value.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                name = ref.removeprefix("#/$defs/")
+                if name not in definitions:
+                    raise BuilderWorkflowError("Functional-only provider schema has an unresolved definition: " + name)
+                if name not in reached:
+                    reached.add(name)
+                    visit(definitions[name])
+            for key, child in value.items():
+                if key != "$defs":
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    visit(contract)
+    contract["$defs"] = {name: schema for name, schema in definitions.items() if name in reached}
+
+
 def _fixture_heading(title: Mapping[str, Any]) -> dict[str, Any]:
     return {"key": title["key"] + ".fixture", **{locale: str(title[locale]) + suffix
         for locale, suffix in (("en", " — fixture"), ("ru", " — демонстрационные данные")) if locale in title}}

@@ -1027,6 +1027,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         if requirement_mode=='total':
             from .semantic_construction import total_coverage_provider_contract
             total_coverage_provider_contract(contract,brief)
+        from .semantic_surfaces import restrict_functional_only_provider
+        restrict_functional_only_provider(contract, brief)
     schema_map_keys = {"$defs", "definitions", "properties"}
     schema_list_keys = {"allOf", "anyOf", "oneOf", "prefixItems"}
     schema_value_keys = {
@@ -4462,6 +4464,9 @@ def _validate_semantic_prototype_v2(
             _fail("semantic fixture surfaces require the accepted functional workspace profile")
         if set(interface_context.get("functional_surface_refs") or []) - fixture_caps:
             _fail("semantic capability surfaces must include the explicitly accepted functional surfaces")
+        if interface_context.get("functional_only") and any(document.get(name) for name in (
+                "resources", "views", "commands", "relationships", "representative_states")):
+            _fail("semantic resource content is outside the accepted functional-only workspace profile")
         if "visual.sitePreview" in accepted_capabilities and "visual.sitePreview" not in declared_capabilities:
             _fail(
                 "semantic capability surfaces must include visual.sitePreview from the "

@@ -109,6 +109,13 @@ def compile_task_spec(intent: Mapping[str, Any], brief: Mapping[str, Any], *,
                                for value in (brief[key],)},
                  "acceptance": [], "questions": [], "design_freedom": [],
                  "interpretation_status": "proposed"}
+    # A reviewed interface design is part of the frozen source Brief. The
+    # interpreter classifies source prose; it does not replace or manufacture
+    # this independently admitted composition. Persist it with the TaskSpec so
+    # every replay/revalidation retains the same design without model authority.
+    if "interface_context" in brief:
+        from adaos.services.builder_intent import _validated_interface_context
+        result["reviewed_interface_context"] = _validated_interface_context(brief["interface_context"])
     contract = brief.get("task_contract")
     if contract:
         if contract["source"]["digest"] != intent["digest"]:

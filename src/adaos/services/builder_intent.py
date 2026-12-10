@@ -986,6 +986,13 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
         declared = set(context["functional_surface_refs"])
         if not declared <= set(context["capability_refs"]) & set(load_workspace_component_contract()["surface_mappings"]):
             raise ValueError("Prototype functional surfaces require explicitly admitted capability contracts")
+    if context.get("functional_only"):
+        if not context.get("functional_surface_refs") or context.get("initial_selection") is not None:
+            raise ValueError("Functional-only workspaces require explicit surface refs and no resource selection")
+        composition = context["layout"].get("workspace") or {}
+        if any(not member["ref"].startswith("surface:") for group in composition.get("groups") or []
+               for member in group["members"]):
+            raise ValueError("Functional-only workspace groups cannot reference resource views")
     regions = context["layout"]["regions"]
     region_ids = [str(region["id"]) for region in regions]
     if len(region_ids) != len(set(region_ids)):

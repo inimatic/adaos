@@ -640,7 +640,7 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
                         normalized_proposal_digest=digest(proposal))
     if reaffirmations:
         contract['reaffirmations'] = reaffirmations
-    brief = compile_prototype_brief(intent)
+    brief = compile_prototype_brief(intent, interface_context=task.get("reviewed_interface_context"))
     for group in ("principal_jobs", "residual_requirements", "information_requirements", "collection_requirements", "operations", "exclusions"):
         brief[group] = []
     brief["representative_states"] = _knowledge("unknown")
