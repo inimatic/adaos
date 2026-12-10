@@ -99,7 +99,7 @@ def abort_local_trial_preparation(owner, candidate_id: str, *, release_digest: s
         # Prove those negatives and retire only the exact activation record;
         # attempting to reconstruct a lifecycle here would repeat the original
         # admission failure and make the failed Candidate unrecoverable.
-        selections = service.store.list_runtime_selections()
+        selections = service.store.list_selected_runtime_editions()
         if any(
             item.application_id == application.application_id
             and (

@@ -85,6 +85,23 @@ def test_completed_forward_upgrade_removes_old_trial_without_age_or_last_three_e
     assert not retention.apply()["results"]
 
 
+def test_unplaced_successor_keeps_its_trial_and_preserves_verified_predecessor_collection(upgraded):
+    _, _, workspace, channel, _, retention = upgraded
+    snapshot = channel.read_snapshot()
+    with channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    refs, _ = retention._protected()
+    assert "trial:new" in refs and "trial:old" not in refs
+    plan = retention.plan()
+    assert [item["candidate_id"] for item in plan["actions"]] == ["old"]
+    assert retention.apply()["ok"]
+    assert not (workspace.parent / "trials/old").exists()
+    assert (workspace.parent / "trials/new").is_dir()
+    assert channel.read_snapshot().selected_edition == snapshot.selected_edition
+    assert channel.read() == ()
+
+
 @pytest.mark.parametrize("mutation", ["incomplete", "snapshot_missing", "reset_from_stable", "wrong_contract",
                                      "activation_failed", "foreign_binding", "retained_owned_data", "missing_binding"])
 def test_incomplete_or_non_preserving_cutover_never_authorizes_collection(upgraded, mutation):

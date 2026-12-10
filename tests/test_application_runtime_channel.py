@@ -183,6 +183,25 @@ def test_edition_payload_has_identity_not_a_synthetic_placement():
         SelectedRuntimeEdition.from_mapping({**edition.to_dict(), "webspace_id": "desktop"})
 
 
+def test_local_definition_deletion_refuses_unplaced_selected_edition(tmp_path):
+    from adaos.services.applications.store import ApplicationStoreError
+    from test_application_registry_navigation import application
+    store = ApplicationStore(tmp_path)
+    app = application()
+    store.save_application(app, expected_revision=0)
+    channel = ApplicationRuntimeChannel(tmp_path, app.application_id)
+    channel.select(selection(), expected_revision=0)
+    snapshot = channel.read_snapshot()
+    with channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    with pytest.raises(ApplicationStoreError, match="selected"):
+        store.delete_unpublished_application(app.application_id, expected_revision=1)
+    assert store.get_application(app.application_id) == app
+    channel.retire()
+    assert store.delete_unpublished_application(app.application_id, expected_revision=1)["definition_removed"]
+
+
 def test_unplaced_selected_channel_has_logical_lease_but_no_scoped_placement(tmp_path):
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     current = channel.select(selection(beta=True), expected_revision=0)

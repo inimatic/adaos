@@ -534,10 +534,13 @@ class ApplicationStore:
                 raise ApplicationStoreError(
                     "published Application channels cannot be deleted as local development"
                 )
+            from .runtime_channel import ApplicationRuntimeChannel
+
             referenced = (
                 any(item.application_id == application_id for item in self.list_installations())
                 or any(item.application_id == application_id for item in self.list_subscriptions())
-                or any(item.application_id == application_id for item in self.list_runtime_selections())
+                or self.read_application_runtime_channel(application_id, authority_only=True).selected_edition is not None
+                or bool(ApplicationRuntimeChannel(self.state_dir, application_id).pending_transitions())
                 or bool(self.list_grants(application_id))
                 or bool(self.list_application_access_grants(application_id))
             )

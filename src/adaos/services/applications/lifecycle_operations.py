@@ -147,7 +147,8 @@ class ApplicationLifecycleOperations:
         """Explicit inventory; expensive storage observation is opt-in and bounded."""
         import os
         app = self.store.get_application(application_id)
-        selected = {s.runtime_root_ref for s in self.store.list_runtime_selections()}
+        selected_editions = self.store.list_selected_runtime_editions()
+        selected = {s.runtime_root_ref for s in selected_editions}
         records = []
         activations = TrialActivationStore(self.state / "artifact_pipeline/trial-activations").list_all()
         for activation in activations:
@@ -185,7 +186,8 @@ class ApplicationLifecycleOperations:
         records.sort(key=lambda item: (not item["selected"], str(item["candidate_id"])))
         start, size = max(0, int(offset)), max(1, min(int(limit), 100))
         page = records[start:start+size]
-        references = self._reference_index([record["candidate_id"] for record in page], activations=activations)
+        references = self._reference_index([record["candidate_id"] for record in page], activations=activations,
+                                           selected_editions=selected_editions)
         for record in page:
             root = trial_workspace_root(self.workspace, record["candidate_id"])
             refs = references[record["candidate_id"]]
@@ -231,17 +233,20 @@ class ApplicationLifecycleOperations:
     def _references(self, application_id: str, candidate_id: str, *, ignore_operation: str | None = None) -> list[str]:
         return self._reference_index([candidate_id], ignore_operation=ignore_operation)[candidate_id]
 
-    def _reference_index(self, candidate_ids, *, activations=None, ignore_operation=None) -> dict[str, list[str]]:
+    def _reference_index(self, candidate_ids, *, activations=None, ignore_operation=None,
+                         selected_editions=None) -> dict[str, list[str]]:
         """One metadata scan per inventory page; mutations always take a fresh scan."""
         import re
         refs = {candidate_id: [] for candidate_id in candidate_ids}
         targets = {f"trial:{candidate_id}": candidate_id for candidate_id in refs}
         if not refs:
             return refs
-        for selection in self.store.list_runtime_selections():
+        if selected_editions is None:
+            selected_editions = self.store.list_selected_runtime_editions()
+        for selection in selected_editions:
             candidate_id = targets.get(selection.runtime_root_ref)
             if candidate_id:
-                refs[candidate_id].append(f"selected:{selection.webspace_id}")
+                refs[candidate_id].append(f"selected_edition:{selection.application_id}")
         # Pending transitions can reference an unselected target or rollback source.
         root = self.state / "applications/runtime_channels"
         for path in root.glob("*.sqlite3"):

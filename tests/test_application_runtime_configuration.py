@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from adaos.domain.application import RuntimeSelection
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
 from adaos.domain.artifact_release import ArtifactSourceRef, ArtifactPackageRef, ProjectRelease, ProjectCompositionLock, ProjectMemberLock
 from adaos.services.applications.configuration import ApplicationConfigurationStore, ConfigurationConflict
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
@@ -45,7 +45,8 @@ def setup(tmp_path, monkeypatch):
     release = SimpleNamespace(project_release=ProjectRelease(project_id="sample", version="0.1.0", source_ref=source,
                               components=(package,), composition_lock=composition))
     monkeypatch.setattr(module, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: channel.read(), get_release=lambda *_: release))
+        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: None),
+        list_selected_runtime_editions=lambda: (channel.read_edition(),), get_release=lambda *_: release))
     return ctx, channel, stable, manifest, release
 
 
@@ -77,8 +78,14 @@ def test_configuration_reads_each_selected_release_once_and_rechecks_ownership(s
     def load(application, digest):
         reads.append((application, digest))
         return current[application]
+    # The second fixture value is the actual header, not a reconstructed
+    # representative whose selected timestamp could differ.
+    actual_channel = ApplicationRuntimeChannel(ctx.paths.state_dir(), "sample")
     monkeypatch.setattr(module, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: selections, get_release=load))
+        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: None),
+        list_selected_runtime_editions=lambda: (
+            SelectedRuntimeEdition.from_selection(selections[0], revision=1), actual_channel.read_edition(),
+        ), get_release=load))
     service = ApplicationRuntimeConfiguration(ctx)
     assert service.read()["runtime_scope"] == "installed"
     assert reads == [("other", DIGEST), ("sample", DIGEST)]
@@ -103,10 +110,39 @@ def test_configuration_does_not_collapse_different_selected_releases(setup, monk
         reads.append((application, digest))
         return unrelated if application == "other" and digest == DIGEST else owned
     monkeypatch.setattr(module, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: selections, get_release=load))
-    with pytest.raises(ConfigurationConflict, match="exactly one selected owning"):
+        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: None),
+        list_selected_runtime_editions=lambda: tuple(SelectedRuntimeEdition.from_selection(item, revision=1)
+                                                     for item in selections), get_release=load))
+    with pytest.raises(ConfigurationConflict, match="Conflicting Application editions"):
         ApplicationRuntimeConfiguration(ctx).read()
-    assert reads == [("other", DIGEST), ("other", alternate), ("sample", DIGEST)]
+    assert reads == []
+
+
+def test_prepared_configuration_uses_logical_edition_without_placement(setup, monkeypatch):
+    from adaos.services.applications import runtime_configuration as module
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from test_application_registry_navigation import application, release
+    ctx, channel, stable, _, _ = setup
+    store = ApplicationStore(ctx.paths.state_dir())
+    app = application("sample")
+    exact = release(app, supporting=("skill:worker",))
+    store.save_application(app, expected_revision=0)
+    store.put_release(exact)
+    channel.select(replace(stable, release_digest=exact.release_digest, revision=2), expected_revision=1)
+    snapshot = channel.read_snapshot()
+    with channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    ApplicationRegistryProjection(store.state_dir).navigation.rebuild(store)
+    monkeypatch.setattr(module, "ApplicationStore", ApplicationStore)
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",
+                        lambda *_: pytest.fail("prepared configuration enumerated unrelated editions"))
+    service = ApplicationRuntimeConfiguration(ctx)
+    assert service.read()["runtime_scope"] == "installed"
+    assert service.write({"page_size": 21}, expected_revision=0)["revision"] == 1
+    assert service.read()["values"] == {"page_size": 21}
+    assert channel.read() == ()
 
 
 def test_beta_bindings_preserve_overrides_and_adopt_without_exposing_credentials(setup):

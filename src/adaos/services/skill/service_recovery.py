@@ -47,7 +47,7 @@ def _nonservice_evidence(ctx, skill_names: set[str]) -> dict[str, dict[str, str]
     packages = ContentAddressedPackageStore(state / "artifact_pipeline/packages")
     owners: dict[str, list[tuple[Any, Any, Any]]] = {name: [] for name in skill_names}
     seen = set()
-    for selection in store.list_runtime_selections():
+    for selection in store.list_selected_runtime_editions():
         key = (selection.application_id, selection.release_digest, selection.runtime_root_ref)
         if key in seen:
             continue
@@ -85,7 +85,7 @@ def _nonservice_evidence(ctx, skill_names: set[str]) -> dict[str, dict[str, str]
         runtime = manifest.get("runtime") or {}
         if not isinstance(runtime, Mapping) or runtime.get("kind") == "service":
             continue
-        if selection not in store.list_application_runtime_selections(selection.application_id):
+        if selection != store.read_application_runtime_channel(selection.application_id).selected_edition:
             continue
         evidence[name] = {
             "application_id": selection.application_id,

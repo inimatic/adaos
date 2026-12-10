@@ -149,7 +149,10 @@ class ApplicationRetentionService:
         for installation in self.store.list_installations():
             if installation.status != "removed":
                 protected_releases.add(installation.installed_release_digest)
-        protected_releases.update(item.release_digest for item in self.store.list_runtime_selections())
+        channels, pending = self.store.runtime_channel_catalog_snapshot(include_pending=True)
+        protected_releases.update(snapshot.selected_edition.release_digest for snapshot in channels
+                                  if snapshot.selected_edition is not None)
+        protected_releases.update(item.release_digest for item in pending)
         for operation in self.store.list_operations():
             if operation.status in {"planned", "applying", "unknown", "reconciling"}:
                 protected_releases.update(_digests(operation.to_dict()))
