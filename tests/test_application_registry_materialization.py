@@ -350,7 +350,7 @@ def test_exact_materialization_carries_application_not_legacy_project_identity(t
         "warning",
         lambda message, *args: slow_logs.append(message % args),
     )
-    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_, **__: "skills")
     monkeypatch.setattr(webspace_runtime, "_elapsed_ms", lambda _started: 300.0)
     monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {})
     monkeypatch.setattr(webspace_runtime.WebspaceScenarioRuntime, "_list_desktop_scenarios", lambda *a, **k: [])
@@ -380,7 +380,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", desktop_overlay={})
     monkeypatch.setattr(index, "get_workspace", lambda _: row)
     monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
-    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_, **__: "skills")
     monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
     monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda _: ((), False))
     # A current observation may not reopen the old global collection paths.
@@ -475,7 +475,7 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     cache = WebspaceCacheState()
     monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
-    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_, **__: "skills")
     monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "old-stable-source")
     monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {"desktop": {}})
     monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda _: ((), False))

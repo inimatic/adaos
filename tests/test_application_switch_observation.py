@@ -33,7 +33,7 @@ def observation_fixture(monkeypatch, tmp_path):
     names = ("active", "warm", "recent", "preparing", "background", "stale", "private", "foreign")
     rows = tuple((name, name.title(), "apps-outline", "", f"app-{name}") for name in names)
     basis = runtime.ScenarioSwitchIdentityBasis(webspace, "workspace", 7, "skills", rows, {})
-    def prepare(*_, workspace_row):
+    def prepare(*_, workspace_row, timing_sink=None):
         assert workspace_row is row
         return basis
     def overlay(_, *, workspace_row):

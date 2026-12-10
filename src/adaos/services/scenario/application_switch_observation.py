@@ -79,7 +79,7 @@ def observe_application_switches(
     stage_started = time.perf_counter()
     try:
         basis = runtime.prepare_scenario_switch_identity_basis(
-            webspace_id, row.effective_source_mode, workspace_row=row,
+            webspace_id, row.effective_source_mode, workspace_row=row, timing_sink=timings,
         )
     except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
         basis = None
@@ -154,6 +154,10 @@ def observe_application_switches(
             if open_ms:
                 timings["candidate_identity"] = round(max(0.0, timings["candidate_identity"] - open_ms), 3)
                 timings["candidate_open_authority"] = round(timings.get("candidate_open_authority", 0.0) + open_ms, 3)
+            for key, value in identity_timings.items():
+                if key != "open_authority":
+                    phase = f"candidate_identity.{key}"
+                    timings[phase] = round(timings.get(phase, 0.0) + value, 3)
         item = visible[scenario]
         if (not _guest_shared(identity, webspace_id) or identity["application_id"] != item[4]):
             unqualified += 1
