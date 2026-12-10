@@ -476,7 +476,9 @@ class BuilderWorkPlans:
                                   "max_tokens": package["max_tokens"], "token_budget_metric": "fresh_plus_output"},
                 work_plan={"iteration_id": iteration["iteration_id"], "application_id": app.application_id,
                            "track": track, "basis": iteration["basis"], "goal": iteration["goal"],
-                           "outcomes": {card["ticket_id"]: card["outcome"] for card in package["cards"]}},
+                           "outcomes": {card["ticket_id"]: card["outcome"] for card in package["cards"]},
+                           **({"reviewed_trial_repair": iteration["reviewed_trial_repair"]}
+                              if iteration.get("reviewed_trial_repair") else {})},
             )
             if not prepared["ready"]:
                 raise ValueError(f"Builder package needs attention: {prepared['status']}")
@@ -549,6 +551,24 @@ class BuilderWorkPlans:
                         "release_digest": ref["release_digest"],
                     }
         raise ValueError("this track already has an approved iteration. Edit the next draft or withdraw the unqueued approval")
+
+    def _recorded_trial_repair(self, iterations, ticket_ids, basis):
+        """Retain the reviewed implementation intent on an explicitly replanned repair.
+
+        The original handoff may already have detached the rejected Trial.
+        Only an iteration with its recorded exact successor basis and the same
+        reviewed ticket set can carry that implementation repair forward.
+        """
+        for previous in reversed(iterations):
+            rework = previous.get("trial_rework") or {}
+            origin = previous.get("reviewed_trial_repair") or previous.get("review_predecessor")
+            if (
+                origin and rework.get("status") == "recorded"
+                and rework.get("successor_basis") == basis
+                and set(rework.get("ticket_ids") or ()) == set(ticket_ids)
+            ):
+                return origin
+        return None
 
     def _package_worker(self, package, item):
         from .automation import observe_planned_task
@@ -696,6 +716,11 @@ class BuilderWorkPlans:
                 iteration = self._approval(app, track, {**draft, "cards": approved_cards}, expected_revision, actor)
                 if trial_predecessor:
                     iteration["review_predecessor"] = trial_predecessor
+                    iteration["reviewed_trial_repair"] = trial_predecessor
+                elif track == "development":
+                    origin = self._recorded_trial_repair(state["iterations"], selected, iteration["basis"])
+                    if origin:
+                        iteration["reviewed_trial_repair"] = origin
                 if track == "maintenance":
                     iteration["ticket_binding"] = "pending"
                 state["iterations"].append(iteration)
@@ -1067,9 +1092,10 @@ class BuilderWorkPlans:
             reason = "previous_attempt_superseded" if retired else "current_builder_change"
             return self._dispatch_status(path, pid, "waiting", reason=reason, change_id=head["change_set_id"])
         hints = (context.get("package") or {}).get("repair_hints") or {}
+        reviewed_repair = iteration.get("reviewed_trial_repair")
         if (terminal and track == "development" and hints.get("execution_route") == "bounded_patch_agent"
-                and head.get("prototype_revision") and not head.get("prototype_accepted")):
-            if head.get("prototype_acceptance_required") is not False:
+                and (reviewed_repair or head.get("prototype_revision") and not head.get("prototype_accepted"))):
+            if not reviewed_repair and head.get("prototype_acceptance_required") is not False:
                 return self._dispatch_status(path, pid, "waiting", reason="review_current_prototype",
                                              revision=head["prototype_revision"], next_action="open_builder")
             # A completed Change can leave a working UI revision in history. Bind
@@ -1079,6 +1105,7 @@ class BuilderWorkPlans:
                 **target, application_id=app.application_id, basis_ref=basis["ref"], package_id=pid,
                 goal=iteration["goal"], cards=package["cards"], actor=iteration["enqueued_by"],
                 expected_generation=head["workflow_generation"], predecessor=head["change_set_id"],
+                **({"reviewed_trial_repair": reviewed_repair} if reviewed_repair else {}),
             )
             if not prepared:
                 return self._dispatch_status(path, pid, "waiting", reason="installed_release_required",

@@ -2864,6 +2864,49 @@ def test_builder_package_resumes_after_core_capability_is_verified(tmp_path: Pat
     ]
 
 
+def test_reviewed_implementation_form_repair_does_not_create_a_new_prototype(tmp_path, monkeypatch):
+    service = DevelopmentTicketService(state_dir=tmp_path / "state")
+    repair_service = BuilderRepairService(state_dir=tmp_path / "state")
+    scenario = "recipes"
+    source = tmp_path / "dev" / "scenarios" / scenario
+    source.mkdir(parents=True)
+    (source / "webui.json").write_text('{"schema":"adaos.webui.v1"}', encoding="utf-8")
+    monkeypatch.setattr(
+        "adaos.services.development_tickets.development_source_options",
+        lambda _scope: {"status": "source_available", "source": "dev", "target_type": "scenario",
+                        "target_id": scenario, "project_id": "recipes", "dev_source_path": str(source)},
+    )
+    summary = "Correct typed parameters in the reviewed Trial form"
+    signal = service.capture_signal(
+        kind="runtime_failure", summary=summary,
+        target_scope={"type": "scenario", "id": scenario, "project_id": "recipes",
+                      "component_ref": "scenario:recipes", "source": "dev"},
+        source="client_feedback", owner_area="scenario", component_ref="scenario:recipes",
+        metadata={"builder_repair": {"profile": "surgical_ui", "concepts": ["ui", "validation"],
+                  "target_files": ["scenarios/recipes/webui.json"],
+                  "target_refs": ["widget:period-form"], "acceptance_checks": ["Typed range persists"],
+                  "max_changed_files": 1}},
+    )["signal"]
+    ticket = service.ensure_ticket_for_signal(
+        signal, kind="runtime_failure", status="ready_for_builder",
+        owner_area="scenario", component_ref="scenario:recipes",
+    )["ticket"]
+    # Only the publisher work-plan owner supplies this internal reviewed
+    # predecessor receipt. Ordinary UI requests retain Prototype routing.
+    tid = ticket["ticket_id"]
+    origin = {"iteration_id": "previous", "change_id": "ch.review",
+              "subject": {"notice_id": "notice", "candidate_id": "candidate",
+                          "package_digest": "sha256:" + "a" * 64},
+              "release_digest": "sha256:" + "b" * 64}
+    planned = service.plan_builder_package([tid], actor="publisher", repair_service=repair_service,
+        work_plan={"iteration_id": "next", "application_id": "recipes", "track": "development",
+                   "basis": {}, "goal": summary, "outcomes": {tid: "Typed range persists"},
+                   "reviewed_trial_repair": origin})
+    assert planned["repair_hints"]["execution_route"] == "bounded_patch_agent"
+    assert "prototype_model_policy" not in planned["repair_hints"]
+    assert planned["repair"]["context"]["package"]["work_plan"]["reviewed_trial_repair"] == origin
+
+
 def test_scenario_webui_package_requires_prototype_acceptance_before_automation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

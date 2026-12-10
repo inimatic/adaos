@@ -584,6 +584,7 @@ def test_conversational_trial_allows_one_addressed_successor_plan_without_starti
     assert draft["review_predecessor"]["subject"] == {
         "notice_id": review["notice_id"], "candidate_id": ref["candidate_id"], "package_digest": DIGEST_B,
     }
+    assert draft["reviewed_trial_repair"] == draft["review_predecessor"]
     command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": True})
     automation = _FakeBuilderAutomation()
     automation.current_workflow_head = lambda **_: {"change_set_id": "ch-17", "change_set_status": "trial"}
@@ -613,6 +614,18 @@ def test_conversational_trial_allows_one_addressed_successor_plan_without_starti
     blocked = plans.dispatch_next("app_recipes", "development", automation)
     assert blocked["status"] == "input_required" and blocked["reason"] == "review_changed_iteration_inputs"
     assert automation.calls == []
+
+
+def test_recorded_trial_rework_intent_is_retained_only_for_the_same_reviewed_scope(planning):
+    plans, ids = planning
+    basis = {"ref": "basis.successor", "digest": DIGEST_B}
+    origin = {"subject": {"candidate_id": "reviewed"}, "change_id": "previous", "release_digest": DIGEST_A}
+    previous = {"review_predecessor": origin, "trial_rework": {
+        "status": "recorded", "successor_basis": basis, "ticket_ids": ids,
+    }}
+    assert plans._recorded_trial_repair([previous], ids, basis) == origin
+    assert plans._recorded_trial_repair([previous], ids[:1], basis) is None
+    assert plans._recorded_trial_repair([previous], ids, {"ref": "other", "digest": DIGEST_B}) is None
 
 
 def test_trial_rework_freezes_the_owner_plan_and_recovers_lost_ack(planning, monkeypatch):

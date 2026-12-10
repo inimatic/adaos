@@ -4853,6 +4853,12 @@ class DevelopmentTicketService:
             qualifications=qualifications,
             repair_hints=repair_hints,
         )
+        if execution_route == "prototype_first" and (work_plan or {}).get("reviewed_trial_repair"):
+            # The publisher work-plan owner already bound an implementation
+            # review to its exact Trial (or its recorded successor basis).
+            # Correct the delivered source and tests. Re-generating an
+            # unrelated historical Prototype loses the approved baseline.
+            execution_route = "bounded_patch_agent"
         repair_hints["execution_route"] = execution_route
         repair_hints["model_call_expected"] = execution_route not in {
             "structured_edits",

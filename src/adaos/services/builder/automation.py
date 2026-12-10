@@ -2210,7 +2210,8 @@ class BuilderAutomationService:
         )
 
     def prepare_installed_iteration(self, *, object_type, object_id, application_id, basis_ref, package_id,
-                                    goal, cards, actor, expected_generation, predecessor) -> bool:
+                                    goal, cards, actor, expected_generation, predecessor,
+                                    reviewed_trial_repair=None) -> bool:
         """Bind an approved implementation package to its installed Application and predecessor."""
         from .release_basis import require_current
 
@@ -2223,12 +2224,20 @@ class BuilderAutomationService:
         issues = [{"issue_id": card["ticket_id"], "title": card["outcome"][:240], "lane": "automation",
                    "status": "open", "acceptance_criteria": card["checks"], "source_message_ids": [card["ticket_id"]]}
                   for card in cards]
+        source_refs = [basis_ref]
+        if reviewed_trial_repair:
+            subject = reviewed_trial_repair["subject"]
+            source_refs.extend([
+                "candidate:" + subject["candidate_id"] + "@" + subject["package_digest"],
+                "release:" + reviewed_trial_repair["release_digest"],
+            ])
         workflow.transition(object_type, object_id, "plan_change_set", actor=actor,
                             reason="Start the approved iteration on the installed Application",
                             expected_generation=expected_generation, metadata={
                                 "change_set_id": f"CH-{package_id}", "supersedes_change_set_id": predecessor,
-                                "request": goal, "issues": issues, "input_refs": [basis_ref],
+                                "request": goal, "issues": issues, "input_refs": source_refs,
                                 "source_message_ids": [package_id], "idempotency_key": f"work-plan-change:{package_id}",
+                                **({"route": "automation_direct"} if reviewed_trial_repair else {}),
                             })
         return True
 
