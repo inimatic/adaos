@@ -52,6 +52,32 @@ class StorageOwnerUnavailable(RuntimeError):
     """The selected index owner could not serve this operation."""
 
 
+class ReceiptReadGate:
+    """Bound short receipt reads; never cache or extend their authority.
+
+    Windows' ordinary file opens can obstruct an atomic replacement. Give
+    the writer a handle-free interval between concurrent storage readers.
+    This gate protects only receipt I/O, not database transactions.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._next_read = 0.0
+
+    def read(self, reader):
+        if not self._lock.acquire(timeout=0.1):
+            raise StorageOwnerUnavailable("storage_owner_receipt_read_busy")
+        try:
+            if os.name == "nt":
+                remaining = self._next_read - time.perf_counter()
+                if remaining > 0:
+                    time.sleep(remaining)
+            return reader()
+        finally:
+            self._next_read = time.perf_counter() + 0.001
+            self._lock.release()
+
+
 def enabled() -> bool:
     return str(os.getenv(ENABLE_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -150,6 +176,7 @@ class StorageOperationRegistry:
         self.node_id = node_id
         self._token = token
         self._instance = instance
+        self._endpoint_reads = ReceiptReadGate()
         quiet_successful_ipc_logs()
         # One shared, bounded pool per Core identity. No proxy, redirects or
         # automatic transaction retry after an ambiguous transport failure.
@@ -171,7 +198,9 @@ class StorageOperationRegistry:
     def _call(self, operation: str, **arguments: Any) -> Any:
         if self._closed:
             raise StorageOwnerUnavailable("storage_owner_client_closed")
-        receipt = read_endpoint(self.state, node_id=self.node_id, subnet_id=self.subnet_id)
+        receipt = self._endpoint_reads.read(
+            lambda: read_endpoint(self.state, node_id=self.node_id, subnet_id=self.subnet_id)
+        )
         url = f"http://127.0.0.1:{receipt['port']}{OPERATIONS_PATH}"
         try:
             with self._http.stream(

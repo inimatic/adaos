@@ -17,7 +17,7 @@ import httpx
 import psutil
 import pytest
 
-from adaos.apps.storage_owner import offline_import_admitted
+from adaos.apps.storage_owner import OwnerServer, offline_import_admitted
 from adaos.apps.supervisor_runtime.storage_owner import StorageOwnerController
 from adaos.services.continuation_observation import install_journal
 from adaos.services.operation_registry import OperationRegistry, PAGE_SIZE
@@ -67,6 +67,42 @@ def stopped(state):
         "base_dir": str(state.parent.resolve()), "node_id": NODE, "subnet_id": SUBNET,
     })
     admit(state, ready=False)
+
+
+def test_transient_binding_read_is_retried_but_other_runtime_is_never_admitted(tmp_path, monkeypatch):
+    from adaos.apps import storage_owner
+    with OwnerServer(SimpleNamespace(state=tmp_path), TOKEN, uuid.uuid4().hex) as server:
+        observations = iter([None, {"runtime_instance_id": INSTANCE}])
+        monkeypatch.setattr(storage_owner, "read_active_binding", lambda path: next(observations))
+        server.require_runtime(INSTANCE)
+        observations = iter([{"runtime_instance_id": "another-active-core"}, {"runtime_instance_id": INSTANCE}])
+        with pytest.raises(StorageOwnerUnavailable, match="runtime_not_admitted"):
+            server.require_runtime(INSTANCE)
+        # A mismatch was not retried into the next binding.
+        assert next(observations)["runtime_instance_id"] == INSTANCE
+
+
+def test_parallel_binding_checks_do_not_hold_overlapping_receipt_handles(tmp_path, monkeypatch):
+    from adaos.apps import storage_owner
+    active = 0
+    max_active = 0
+    calls = 0
+    guard = threading.Lock()
+    def observed(path):
+        nonlocal active, max_active, calls
+        with guard:
+            active += 1
+            calls += 1
+            max_active = max(max_active, active)
+        time.sleep(0.002)
+        with guard:
+            active -= 1
+        return {"runtime_instance_id": INSTANCE}
+    monkeypatch.setattr(storage_owner, "read_active_binding", observed)
+    with OwnerServer(SimpleNamespace(state=tmp_path), TOKEN, uuid.uuid4().hex) as server:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: server.require_runtime(INSTANCE), range(40)))
+    assert max_active == 1 and calls == 40  # no cached admission
 
 
 def test_offline_native_import_preserves_heads_history_epochs_and_next_sequence(tmp_path):
@@ -260,6 +296,40 @@ async def test_successor_waits_for_previous_storage_process_to_drain(tmp_path, m
             await asyncio.gather(pending, return_exceptions=True)
         await first.stop()
         await second.stop()
+
+
+@pytest.mark.asyncio
+async def test_real_owner_lease_renewal_under_parallel_reads(tmp_path, monkeypatch):
+    monkeypatch.setenv(ENABLE_ENV, "1")
+    controller = StorageOwnerController(tmp_path, NODE, SUBNET, TOKEN, source_root=ROOT)
+    renew_stop = threading.Event()
+    renew_errors = []
+    renewals = []
+    def renew():
+        while not renew_stop.wait(0.025):
+            try:
+                admit(tmp_path)
+                renewals.append(time.monotonic())
+            except Exception as exc:
+                renew_errors.append(type(exc).__name__)
+                break
+    worker = None
+    try:
+        await controller.start()
+        admit(tmp_path)
+        worker = threading.Thread(target=renew, daemon=True)
+        worker.start()
+        with closing(StorageOperationRegistry(tmp_path, SUBNET, NODE, token=TOKEN, instance=INSTANCE)) as client:
+            def reads():
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    return list(pool.map(lambda _: client.snapshot(limit=1)["revision"], range(200)))
+            assert await asyncio.to_thread(reads) == [0] * 200
+        assert renewals and not renew_errors
+    finally:
+        renew_stop.set()
+        if worker is not None:
+            await asyncio.to_thread(worker.join, 3)
+        await controller.stop()
 
 
 @pytest.mark.asyncio

@@ -129,6 +129,8 @@ async def run(output, samples, heads):
     controller = StorageOwnerController(state, NODE, SUBNET, token)
     stop = threading.Event()
     rss = []
+    renewal_errors = []
+    renewals = []
     refresh = None
     try:
         started = time.perf_counter()
@@ -138,19 +140,33 @@ async def run(output, samples, heads):
         owner = psutil.Process(controller.status()["pid"])
         def renew():
             while not stop.wait(0.5):
-                binding(state, ready=True)
-                rss.append(owner.memory_info().rss)
+                try:
+                    binding(state, ready=True)
+                    renewals.append(time.monotonic())
+                    rss.append(owner.memory_info().rss)
+                except Exception as exc:
+                    renewal_errors.append(type(exc).__name__)
+                    return
         refresh = threading.Thread(target=renew, daemon=True)
         refresh.start()
         with closing(StorageOperationRegistry(state, SUBNET, NODE, token=token, instance=INSTANCE)) as client:
             result["duckdb_ipc"] = await asyncio.to_thread(workload, client, samples, heads)
         rss.append(owner.memory_info().rss)
         result["owner_peak_observed_rss_mib"] = round(max(rss)/1048576, 2)
+    except BaseException as exc:
+        result["incomplete"] = type(exc).__name__ + ":" + str(exc)
+        raise
     finally:
         stop.set()
         if refresh:
             await asyncio.to_thread(refresh.join, 2)
+        result["lease_renewals"] = len(renewals)
+        result["lease_renewal_errors"] = renewal_errors
         await controller.stop()
+        if result.get("incomplete") or renewal_errors:
+            atomic_json(output / "latency.json", result)
+    if renewal_errors:
+        raise RuntimeError("Storage benchmark fixture could not renew its binding")
     result["ipc_minus_duckdb_direct_ms"] = {
         name: {percentile: round(result["duckdb_ipc"][name][percentile] - direct[percentile], 3)
                for percentile in ("p50_ms", "p95_ms", "p99_ms")}

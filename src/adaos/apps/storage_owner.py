@@ -24,7 +24,7 @@ from adaos.services.realtime_runtime_binding import read_active_binding
 from adaos.services.storage.duckdb_operation_registry import DuckDBOperationRegistry, write_authority
 from adaos.services.storage.owner_protocol import (
     ENDPOINT_SCHEMA, MAX_MESSAGE_BYTES, OPERATIONS_PATH, HEALTH_PATH, OWNER_BUSY_EXIT,
-    StorageOwnerUnavailable, atomic_json, endpoint_path,
+    ReceiptReadGate, StorageOwnerUnavailable, atomic_json, endpoint_path,
     read_endpoint,
 )
 
@@ -149,6 +149,7 @@ class OwnerServer(ThreadingHTTPServer):
         self.token = token
         self.generation = generation
         self._slots = threading.BoundedSemaphore(16)
+        self._binding_reads = ReceiptReadGate()
         self._metrics_lock = threading.Lock()
         self._metrics = {"active_connections": 0, "connection_rejections": 0, "operations": 0,
                          "completed": 0, "unavailable": 0, "rejected": 0, "last_error": None,
@@ -208,9 +209,20 @@ class OwnerServer(ThreadingHTTPServer):
             _LOG.warning("Storage IPC connection ended: %s", type(error).__name__)
 
     def require_runtime(self, instance: str | None):
-        current = read_active_binding(self.registry.state / "supervisor" / "realtime-binding.json")
-        if not instance or not current or current["runtime_instance_id"] != instance:
-            raise StorageOwnerUnavailable("storage_owner_runtime_not_admitted")
+        if instance:
+            path = self.registry.state / "supervisor" / "realtime-binding.json"
+            # An atomic replacement may briefly be inaccessible. Re-read only
+            # the authority receipt, not the database transaction. Never use
+            # a cached admission or retry a different admitted instance.
+            for delay in (0, 0.002, 0.005, 0.01):
+                if delay:
+                    time.sleep(delay)
+                current = self._binding_reads.read(lambda: read_active_binding(path))
+                if current is not None:
+                    if current["runtime_instance_id"] == instance:
+                        return
+                    break
+        raise StorageOwnerUnavailable("storage_owner_runtime_not_admitted")
 
 
 class OwnerHandler(BaseHTTPRequestHandler):
