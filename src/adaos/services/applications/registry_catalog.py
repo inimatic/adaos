@@ -456,26 +456,22 @@ def workspace_selection_records(
     from .registry_navigation import NavigationProjectionUnavailable
     result = []
     seen: set[str] = set()
-    # Keep the placement edge's revision as a witness, but let SQLite select
-    # the one matching JSON record. A channel's other rooms are not decoded
-    # into RuntimeSelection objects by a read of this Workspace.
-    for row in con.execute("""SELECT p.application_id,p.revision,s.release_digest,j.value AS record,
+    # The placement relation carries its actual payload, not an index into
+    # the entire channel's aggregate JSON. Both the SQL and domain read are
+    # scoped to one Workspace.
+    for row in con.execute("""SELECT p.application_id,p.webspace_id AS placement_webspace_id,
+        p.revision AS placement_revision,p.payload_json AS placement_json,s.release_digest,
         e.edition_revision,e.payload_json AS edition_json
         FROM application_selected_placement_index p
         LEFT JOIN application_selected_release_index s ON s.application_id=p.application_id
         LEFT JOIN application_selected_edition_index e ON e.application_id=p.application_id
-        LEFT JOIN json_each(s.selections_json) j ON json_extract(j.value,'$.webspace_id')=p.webspace_id
         WHERE p.webspace_id=? ORDER BY p.application_id""", (webspace_id,)):
-        if row["record"] is None:
-            raise NavigationProjectionUnavailable("workspace_selection_projection_incomplete")
-        value = RuntimeSelection.from_mapping(json.loads(row["record"]))
         edition = (selected_edition_from_row(row) if known_editions is None
                    else known_editions.get(row["application_id"]))
         if edition is None or (edition.release_digest, edition.revision) != (row["release_digest"], row["edition_revision"]):
             raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
-        if (value.application_id in seen or value.application_id != row["application_id"]
-                or value.webspace_id != webspace_id or value.revision != row["revision"]
-                or not edition.matches(value)):
+        value = selected_placement_from_row(row, edition)
+        if value.application_id in seen or value.webspace_id != webspace_id:
             raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
         seen.add(value.application_id)
         result.append(value)
@@ -488,11 +484,32 @@ def selected_edition_from_row(row: sqlite3.Row) -> SelectedRuntimeEdition:
 
     if row["edition_json"] is None:
         raise NavigationProjectionUnavailable("selected_edition_projection_incomplete")
-    edition = SelectedRuntimeEdition.from_mapping(json.loads(row["edition_json"]))
+    try:
+        edition = SelectedRuntimeEdition.from_mapping(json.loads(row["edition_json"]))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise NavigationProjectionUnavailable("selected_edition_projection_invalid") from exc
     if (edition.application_id != row["application_id"] or edition.release_digest != row["release_digest"]
             or edition.revision != row["edition_revision"]):
         raise NavigationProjectionUnavailable("selected_edition_projection_inconsistent")
     return edition
+
+
+def selected_placement_from_row(row: sqlite3.Row, edition: SelectedRuntimeEdition) -> RuntimeSelection:
+    """Check the addressed row and its exact logical owner, not a grant."""
+    from .registry_navigation import NavigationProjectionUnavailable
+
+    if row["placement_json"] is None:
+        raise NavigationProjectionUnavailable("selected_placement_projection_incomplete")
+    try:
+        value = RuntimeSelection.from_mapping(json.loads(row["placement_json"]))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise NavigationProjectionUnavailable("selected_placement_projection_invalid") from exc
+    if (value.application_id != row["application_id"]
+            or value.webspace_id != row["placement_webspace_id"]
+            or value.revision != row["placement_revision"]
+            or not edition.matches(value)):
+        raise NavigationProjectionUnavailable("selected_placement_projection_inconsistent")
+    return value
 
 
 def _desktop_definitions(con: sqlite3.Connection, application_ids: set[str]) -> dict[str, DesktopDefinitionFact]:

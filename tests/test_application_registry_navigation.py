@@ -532,6 +532,73 @@ def test_workspace_selection_read_does_not_open_unrelated_channels(registry, mon
     assert r.nav.diagnostics()["process_lookup_counts"]["workspace_selections.indexed"] >= 4
 
 
+def test_placement_payloads_are_addressed_without_decoding_other_rooms(registry):
+    r = registry
+    first = r.store.get_runtime_selection("desktop", r.app.application_id)
+    second = r.store.save_runtime_selection(selection(r.beta, room="other-room"), expected_revision=0)
+    with r.nav._read() as con:
+        rows = con.execute("""SELECT webspace_id,payload_json FROM application_selected_placement_index
+            WHERE application_id=? ORDER BY webspace_id""", (r.app.application_id,)).fetchall()
+        assert [(row["webspace_id"], json.loads(row["payload_json"])) for row in rows] == [
+            (first.webspace_id, first.to_dict()), (second.webspace_id, second.to_dict())]
+        assert con.execute("SELECT selections_json FROM application_selected_release_index WHERE application_id=?",
+                           (r.app.application_id,)).fetchone()[0] == "[]"
+    assert r.nav.selections_for_application(r.app.application_id) == (first, second)
+    assert r.nav.component_candidates("skill:worker").selections == (first, second)
+    # Even an invalid historical array is not a current input. Deliberately
+    # damage a different room's derived row: this room can still be observed
+    # exactly, but a read requesting that damaged row must fail closed.
+    with r.nav._write() as con:
+        con.execute("UPDATE application_selected_release_index SET selections_json='obsolete' WHERE application_id=?",
+                    (r.app.application_id,))
+        con.execute("UPDATE application_selected_placement_index SET payload_json='invalid' WHERE webspace_id='other-room'")
+    assert r.nav.selections_for_webspace("desktop") == (first,)
+    scoped = r.nav.component_candidates("skill:worker", webspace_id="desktop")
+    assert scoped.selections == (first,)
+    assert len(scoped.selected_editions) == 1
+    assert r.nav.desktop_inventory(space="workspace", webspace_id="desktop").selections == (first,)
+    logical = r.nav.component_candidates("skill:worker", include_placements=False)
+    assert logical.selected_editions == scoped.selected_editions and not logical.selections
+    for read in (
+        lambda: r.nav.selections_for_webspace("other-room"),
+        lambda: r.nav.component_candidates("skill:worker", webspace_id="other-room"),
+        lambda: r.nav.component_candidates("skill:worker"),
+        lambda: r.nav.selections_for_application(r.app.application_id),
+    ):
+        with pytest.raises(NavigationProjectionUnavailable, match="selected_placement_projection_invalid"):
+            read()
+    with r.nav._write() as con:
+        con.execute("DELETE FROM application_selected_placement_index WHERE webspace_id='other-room'")
+    with pytest.raises(NavigationProjectionUnavailable, match="application_selection_projection_inconsistent"):
+        r.nav.selections_for_application(r.app.application_id)
+    r.nav.rebuild(r.store)
+    assert r.nav.selections_for_application(r.app.application_id) == (first, second)
+
+
+def test_placement_payload_profile_upgrade_rebuilds_from_native_owner(registry):
+    r = registry
+    snapshot = r.store.read_application_runtime_channel(r.app.application_id)
+    # Emulate the actual previous derived table layout/profile. No native
+    # channel bytes change. The old projection cannot be used as current.
+    with r.nav._write() as con:
+        con.execute("ALTER TABLE application_selected_placement_index DROP COLUMN payload_json")
+        con.execute("UPDATE application_selected_release_index SET selections_json=? WHERE application_id=?",
+                    (json.dumps([item.to_dict() for item in snapshot.placements]), r.app.application_id))
+        con.execute("UPDATE application_navigation_state SET profile_version=17 WHERE singleton=1")
+    assert r.nav.selections_for_webspace("desktop") is None
+    assert r.nav.selections_for_application(r.app.application_id) is None
+    assert r.nav.component_candidates("skill:worker", webspace_id="desktop") is None
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_unprepared"):
+        r.store.list_webspace_runtime_selections("desktop", require_addressed=True)
+    r.nav.rebuild(r.store)
+    assert r.store.read_application_runtime_channel(r.app.application_id) == snapshot
+    assert r.nav.selections_for_application(r.app.application_id) == snapshot.placements
+    assert r.nav.selections_for_webspace("desktop") == snapshot.placements
+    with r.nav._read() as con:
+        assert con.execute("SELECT profile_version FROM application_navigation_state").fetchone()[0] == 18
+        assert con.execute("SELECT selections_json FROM application_selected_release_index").fetchone()[0] == "[]"
+
+
 def test_workspace_selection_intent_covers_old_and_proposed_placements_without_blocking_others(registry):
     r = registry
     old = r.store.get_runtime_selection("desktop", r.app.application_id)

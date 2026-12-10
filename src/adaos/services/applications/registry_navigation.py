@@ -61,7 +61,7 @@ from .registry_owner_operations import (
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 17
+NAVIGATION_PROFILE_VERSION = 18
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -216,6 +216,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             application_id TEXT NOT NULL,
             webspace_id TEXT NOT NULL,
             revision INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
             PRIMARY KEY(application_id, webspace_id)
         );
         CREATE INDEX IF NOT EXISTS application_selected_placement_scope
@@ -241,6 +242,9 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             ("source_size_bytes", "INTEGER"),
         )),
         ("application_installation_index", (("delivery_status", "TEXT NOT NULL DEFAULT 'unresolved'"),)),
+        # Old rows are not publication-ready. The profile migration below
+        # invalidates them until the ordinary native-owner rebuild finishes.
+        ("application_selected_placement_index", (("payload_json", "TEXT"),)),
     ):
         existing = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
         for name, declaration in columns:
@@ -809,7 +813,6 @@ class ApplicationNavigationProjection:
         self._replace_delivery_edges(con, "selected", application_id, None)
         con.execute("DELETE FROM application_selected_placement_index WHERE application_id=?",
                     (application_id,))
-        payload = [value.to_dict() for value in sorted(selections, key=lambda item: item.webspace_id)]
         con.execute("""INSERT INTO application_selected_edition_index VALUES(?,?,?,?)
             ON CONFLICT(application_id) DO UPDATE SET edition_revision=excluded.edition_revision,
             placements_revision=excluded.placements_revision,payload_json=excluded.payload_json""",
@@ -831,11 +834,16 @@ class ApplicationNavigationProjection:
         current = self._get_interface(con, application_id, digest)
         if current is not None and not self._interface_source_matches(con, application_id, digest):
             current = None
+        # The complete owner-cut digest still covers every actual placement.
+        # The former aggregate JSON column is a compatibility schema column,
+        # not another placement payload. Store each row only in its addressed
+        # placement relation.
         con.execute("INSERT INTO application_selected_release_index VALUES(?,?,?,?,?)",
-                    (application_id, digest, snapshot.observation_digest(), "unresolved", _json(payload)))
+                    (application_id, digest, snapshot.observation_digest(), "unresolved", "[]"))
         con.executemany(
-            "INSERT INTO application_selected_placement_index VALUES(?,?,?)",
-            [(application_id, item.webspace_id, item.revision) for item in selections],
+            """INSERT INTO application_selected_placement_index(
+                   application_id,webspace_id,revision,payload_json) VALUES(?,?,?,?)""",
+            [(application_id, item.webspace_id, item.revision, _json(item.to_dict())) for item in selections],
         )
         self._replace_selected_edges(con, application_id, digest, current)
 
@@ -1263,11 +1271,41 @@ class ApplicationNavigationProjection:
                 (application_id,),
             ).fetchone():
                 raise NavigationProjectionUnavailable("addressed_projection_pending")
-            row = con.execute(
-                "SELECT selections_json FROM application_selected_release_index WHERE application_id=?",
+            from .registry_catalog import selected_edition_from_row, selected_placement_from_row
+
+            header = con.execute(
+                """SELECT e.application_id,e.edition_revision,e.placements_revision,e.payload_json AS edition_json,
+                          s.release_digest,s.selection_digest
+                   FROM application_selected_edition_index e
+                   LEFT JOIN application_selected_release_index s ON s.application_id=e.application_id
+                   WHERE e.application_id=?""",
                 (application_id,),
             ).fetchone()
-            return tuple(RuntimeSelection.from_mapping(item) for item in json.loads(row[0])) if row else ()
+            rows = con.execute(
+                """SELECT application_id,webspace_id AS placement_webspace_id,revision AS placement_revision,
+                          payload_json AS placement_json
+                   FROM application_selected_placement_index WHERE application_id=? ORDER BY webspace_id""",
+                (application_id,),
+            ).fetchall()
+            if header is None:
+                if rows or con.execute("SELECT 1 FROM application_selected_release_index WHERE application_id=?",
+                                       (application_id,)).fetchone():
+                    raise NavigationProjectionUnavailable("application_selection_projection_incomplete")
+                return ()
+            if header["edition_json"] is None:
+                if rows or header["release_digest"] is not None:
+                    raise NavigationProjectionUnavailable("application_selection_projection_inconsistent")
+                return ()
+            edition = selected_edition_from_row(header)
+            placements = tuple(selected_placement_from_row(row, edition) for row in rows)
+            try:
+                snapshot = RuntimeChannelSnapshot(application_id, header["edition_revision"], edition,
+                                                  placements, header["placements_revision"])
+            except RuntimeChannelConflict as exc:
+                raise NavigationProjectionUnavailable("application_selection_projection_inconsistent") from exc
+            if snapshot.observation_digest() != header["selection_digest"]:
+                raise NavigationProjectionUnavailable("application_selection_projection_inconsistent")
+            return placements
 
     @observe_read("application_registry.workspace_selections")
     def selections_for_webspace(self, webspace_id: str) -> tuple[RuntimeSelection, ...] | None:
@@ -1418,7 +1456,7 @@ class ApplicationNavigationProjection:
                     if webspace_id else ""
                 )
                 scope_args = (webspace_id,) if webspace_id else ()
-                from .registry_catalog import selected_edition_from_row
+                from .registry_catalog import selected_edition_from_row, selected_placement_from_row
                 edition_columns = "s.application_id,s.release_digest,e.edition_revision,e.payload_json AS edition_json"
                 edition_join = " LEFT JOIN application_selected_edition_index e ON e.application_id=s.application_id"
                 unresolved = con.execute(
@@ -1431,14 +1469,22 @@ class ApplicationNavigationProjection:
                     for row in unresolved
                 ):
                     raise NavigationProjectionUnavailable("selected_release_unresolved")
+                placement_columns = """,p.webspace_id AS placement_webspace_id,
+                    p.revision AS placement_revision,p.payload_json AS placement_json"""
+                # Scoped discovery joins the exact room row. Do not fetch or
+                # decode an application-wide placement array on this path.
+                placement_join = (
+                    " JOIN application_selected_placement_index p ON p.application_id=s.application_id AND p.webspace_id=?"
+                    if webspace_id else ""
+                )
                 rows = con.execute(
-                    "SELECT " + edition_columns + (",s.selections_json" if include_placements or webspace_id else "")
+                    "SELECT " + edition_columns + (placement_columns if webspace_id else "")
                     + """ FROM application_active_delivery_index c
                        JOIN application_selected_release_index s ON s.application_id=c.application_id"""
-                    + edition_join + """
+                    + edition_join + placement_join + """
                        WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?""" +
-                    scope + " ORDER BY s.application_id",
-                    (component_ref, *scope_args),
+                    " ORDER BY s.application_id",
+                    (*scope_args, component_ref),
                 ).fetchall()
                 editions = []
                 placement_values = []
@@ -1447,13 +1493,25 @@ class ApplicationNavigationProjection:
                     if trial_only and edition.runtime_root_ref == "workspace":
                         continue
                     editions.append(edition)
-                    if include_placements or webspace_id:
-                        matching = tuple(RuntimeSelection.from_mapping(item)
-                            for item in json.loads(row["selections_json"])
-                            if not webspace_id or item["webspace_id"] == webspace_id)
-                        if any(not edition.matches(item) for item in matching) or (webspace_id and len(matching) != 1):
-                            raise NavigationProjectionUnavailable("component_placement_projection_inconsistent")
-                        placement_values.extend(matching)
+                    if webspace_id:
+                        placement_values.append(selected_placement_from_row(row, edition))
+                if include_placements and not webspace_id and editions:
+                    # A caller explicitly requesting all actual placements
+                    # hydrates one header per logical owner and one payload
+                    # per room in this same cut. Logical-only reads never
+                    # open the placement relation.
+                    by_id = {edition.application_id: edition for edition in editions}
+                    for row in con.execute(
+                        "SELECT p.application_id" + placement_columns + """
+                           FROM application_active_delivery_index c
+                           JOIN application_selected_release_index s ON s.application_id=c.application_id
+                           JOIN application_selected_placement_index p ON p.application_id=s.application_id
+                           WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?
+                           ORDER BY p.application_id,p.webspace_id""", (component_ref,),
+                    ):
+                        edition = by_id.get(row["application_id"])
+                        if edition is not None:  # trial_only may exclude a Workspace edition
+                            placement_values.append(selected_placement_from_row(row, edition))
                 selections = tuple(placement_values)
                 installations: tuple[InstallationCandidate, ...] = ()
                 if not editions and installed_compatibility and not trial_only:
