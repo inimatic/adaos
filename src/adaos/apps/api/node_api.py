@@ -6560,6 +6560,7 @@ async def node_yjs_webspace_rebuild_state(
 
 @router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.runtime_executor import run_runtime_interactive
     from adaos.services.scenario.application_switch_observation import (
@@ -6573,6 +6574,11 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
 
     submitted = time.perf_counter()
     timings: dict[str, float] = {}
+    ingress = current_switch_ingress_timing()
+    if ingress is not None:
+        timings.update({f"ingress.{phase}": duration for phase, duration in ingress.phases_ms.items()})
+        timings["ingress.total"] = round((ingress.finished - ingress.started) * 1000, 3)
+        timings["ingress.to_handler"] = round((submitted - ingress.finished) * 1000, 3)
 
     def read():
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
@@ -6597,7 +6603,11 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
 
     result = await run_runtime_interactive(read)
     elapsed = (time.perf_counter() - submitted) * 1000
-    if elapsed >= 250:
+    if ingress is not None:
+        # Includes dependency authentication, attachment and handler work.
+        # Does not include HTTP carrier/server scheduling before ingress.
+        timings["authenticated_core_total"] = round((time.perf_counter() - ingress.started) * 1000, 3)
+    if max(elapsed, timings.get("authenticated_core_total", 0.0)) >= 250:
         _log.info(
             "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f phases_ms=%s",
             target, result.get("state"), len(result.get("entries", ())), elapsed, timings,

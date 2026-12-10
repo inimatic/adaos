@@ -35,6 +35,40 @@ def credential(policy, actor):
     return policy.issue_credential(DesktopPrincipal(SubjectRef('session', session_id), session_id))['access_token']
 
 
+def test_switch_observation_records_actual_ingress_and_handler_phases(authority, monkeypatch):
+    from adaos.apps.api import node_api
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
+    from adaos.services.scenario import application_switch_observation
+
+    seen = []
+    def observe(webspace_id, *, timing_sink):
+        seen.append(timing_sink)
+        return {"state": "ready", "entries": []}
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    app = FastAPI()
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-switches",
+                      node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)])
+
+    async def unrelated():
+        return {"timing_present": current_switch_ingress_timing() is not None}
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/unrelated", unrelated,
+                      dependencies=[Depends(require_desktop_caller)])
+    headers = {"X-AdaOS-Token": "owner-node-secret"}
+    with TestClient(app) as client:
+        response = client.get("/api/node/yjs/webspaces/a/application-switches", headers=headers)
+        assert response.status_code == 200 and response.json() == {"state": "ready", "entries": []}
+        assert client.get("/api/node/yjs/webspaces/a/unrelated", headers=headers).json() == {"timing_present": False}
+    assert len(seen) == 1
+    phases = seen[0]
+    assert {"ingress.authentication.queue", "ingress.authentication.run",
+            "ingress.attachment.queue", "ingress.attachment.run", "ingress.total",
+            "ingress.to_handler", "interactive_queue", "access_before", "access_after",
+            "authenticated_core_total"} <= phases.keys()
+    assert all(value >= 0 for value in phases.values())
+    assert phases["authenticated_core_total"] >= phases["ingress.total"]
+
+
 @pytest.fixture
 def client(authority):
     app = FastAPI()
