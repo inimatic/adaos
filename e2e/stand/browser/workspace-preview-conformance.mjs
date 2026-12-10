@@ -175,7 +175,7 @@ async function open(width,height,revision='002',options={}){
   // rather than pretend an off-screen inner pointer is visible above them.
   // The child context and its exact owner address must not change.
   let expandedInstalled=false
-  if(installedNative&&width<=390){
+  if((installed||installedNative)&&width<=390){
     const original=await iframe.getAttribute('src')
     await panel.locator('button.expand').click({timeout:15000})
     await page.waitForFunction(()=>document.fullscreenElement?.classList.contains('preview'),null,{timeout:12000})
@@ -755,7 +755,11 @@ async function installedDelivery(){
   await baseline.page.locator('[data-webui-widget-id="design-workbench-header"]').waitFor({timeout:90000})
   const first=await snapshot(baseline.page)
   assert.equal(first.scenario,'builder');assert.equal(first.ready,true)
-  assert.equal(await baseline.page.locator('[data-webui-widget-id="design-preview-inline"]').count(),0)
+    // Later predecessors themselves support inline Preview. Rollback must
+    // restore that exact prior presentation as well as its lock/files, not
+    // be forced to resemble the first pre-Preview Builder package.
+    const priorPreviewCount=await baseline.page.locator('[data-webui-widget-id="design-preview-inline"]').count()
+    assert.ok(priorPreviewCount===0||priorPreviewCount===1)
   await baseline.page.screenshot({path:path.join(output,'builder-prior-installed.png'),animations:'disabled'})
   await baseline.context.close();active=undefined
   const refused=await api('/fixture/builder-delivery/failed-upgrade','POST')
@@ -763,11 +767,11 @@ async function installedDelivery(){
   assert.equal(refused.lock.lock_digest,before.current_lock.lock_digest);assert.equal(slot(refused.lock).release_digest,original.release_digest)
   const restored=await openPage(1440,960)
   await restored.page.locator('[data-webui-widget-id="design-workbench-header"]').waitFor({timeout:90000})
-  assert.equal(await restored.page.locator('[data-webui-widget-id="design-preview-inline"]').count(),0)
+    assert.equal(await restored.page.locator('[data-webui-widget-id="design-preview-inline"]').count(),priorPreviewCount)
   const restoredSnapshot=await snapshot(restored.page)
   assert.equal(restoredSnapshot.scenario,'builder');assert.equal(restoredSnapshot.ready,true)
   checks.push({check:'actual_prior_package_and_health_triggered_rollback',release:original.release_digest,
-    lock:refused.lock.lock_digest,initial:first,restored:restoredSnapshot,rollback:refused.operation.runtime_rollback})
+      lock:refused.lock.lock_digest,initial:first,restored:restoredSnapshot,priorPreviewCount,rollback:refused.operation.runtime_rollback})
   await restored.context.close();active=undefined
   upgraded=await api('/fixture/builder-delivery/upgrade','POST')
   assert.notEqual(slot(upgraded.lock).release_digest,original.release_digest)
@@ -788,6 +792,13 @@ async function installedDelivery(){
   await wide.page.locator('[data-webui-widget-id="builder-runtime-revisions"]').waitFor({state:'hidden',timeout:15000})
   await wide.context.close();active=undefined
   const compact=await open(390,844)
+    assert.equal(compact.expandedInstalled,true)
+    const frameAddress=await compact.iframe.getAttribute('src')
+    await compact.panel.locator('button.expand').click({timeout:15000})
+    await compact.page.waitForFunction(()=>!document.fullscreenElement,null,{timeout:12000})
+    assert.equal(await compact.iframe.getAttribute('src'),frameAddress)
+    assert.equal((await snapshot(compact.child)).revision,'002')
+    assert.equal(await compact.child.locator(`[data-focus-ref="${otherSelection}"]`).first().getAttribute('aria-pressed'),'true')
   console.log(JSON.stringify({check:'installed_compact_layout',snapshot:await snapshot(compact.page)}))
   await compact.page.locator('[data-region-peer="conversation"]').click({timeout:10000})
   const draft=compact.page.locator('[data-webui-widget-id="design-conversation-side-task"] textarea')
