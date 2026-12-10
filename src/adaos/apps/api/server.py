@@ -212,7 +212,7 @@ from adaos.services.bootstrap import (
 from adaos.services.observe import start_observer, stop_observer
 from adaos.services.agent_context import get_ctx
 from adaos.services.router import RouterService
-from adaos.services.reliability import ReadinessStatus, record_runtime_event_loop_lag_sample, set_integration_readiness
+from adaos.services.reliability import ReadinessStatus, set_integration_readiness
 from adaos.services.skill.service_supervisor import get_service_supervisor
 from adaos.services.registry.subnet_directory import get_directory
 from adaos.services.agent_context import get_ctx as _get_ctx
@@ -336,46 +336,12 @@ def _runtime_event_loop_watchdog_report_interval_sec() -> float:
 
 
 async def _runtime_event_loop_lag_monitor() -> None:
-    interval_sec = _runtime_event_loop_lag_interval_sec()
-    threshold_ms = _runtime_event_loop_lag_threshold_ms()
-    loop = asyncio.get_running_loop()
-    monitor_started_at = time.time()
-    next_tick = loop.time() + interval_sec
-    last_warning_at = 0.0
-    while True:
-        await asyncio.sleep(max(0.0, next_tick - loop.time()))
-        observed = loop.time()
-        lag_ms = max(0.0, (observed - next_tick) * 1000.0)
-        record_runtime_event_loop_lag_sample(
-            lag_ms=lag_ms,
-            interval_sec=interval_sec,
-            threshold_ms=threshold_ms,
-            monitor_started_at=monitor_started_at,
-        )
-        now = time.time()
-        if lag_ms >= threshold_ms and now - last_warning_at >= 30.0:
-            last_warning_at = now
-            _runtime_log.warning(
-                "runtime event loop lag exceeded threshold lag_ms=%.1f threshold_ms=%.1f interval_sec=%.3f",
-                lag_ms,
-                threshold_ms,
-                interval_sec,
-            )
-            try:
-                from adaos.services.incident_registry import record_runtime_event_loop_lag
+    from adaos.services.runtime_event_loop_watchdog import monitor_runtime_event_loop_lag
 
-                await asyncio.to_thread(
-                    record_runtime_event_loop_lag,
-                    lag_ms=lag_ms,
-                    threshold_ms=threshold_ms,
-                    interval_sec=interval_sec,
-                )
-            except Exception:
-                _runtime_log.debug("runtime event loop lag incident recording failed", exc_info=True)
-        if observed - next_tick > interval_sec:
-            next_tick = observed + interval_sec
-        else:
-            next_tick += interval_sec
+    await monitor_runtime_event_loop_lag(
+        interval_sec=_runtime_event_loop_lag_interval_sec(),
+        threshold_ms=_runtime_event_loop_lag_threshold_ms(),
+    )
 
 
 async def _runtime_process_activity_monitor() -> None:
