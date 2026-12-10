@@ -515,6 +515,8 @@ def test_exact_decision_observation_route_rechecks_desktop_and_interaction_autho
         observed=client.get(path,params=params,headers=owner_headers)
         assert observed.status_code==200 and observed.headers["cache-control"]=="private, no-store"
         assert observed.json()["next_action"]["address"]==address
+        owner_session={"X-AdaOS-Desktop-Credential":credential(authority,owner)}
+        assert client.get(path,params=params,headers=owner_session).json()==observed.json()
         assert client.get(path,params=params,headers=guest_headers).status_code==404
         assert client.get(path,params=params).status_code==401
         assert client.get(path,params={**params,"node_id":"wrong"},headers=owner_headers).status_code==404
@@ -522,3 +524,42 @@ def test_exact_decision_observation_route_rechecks_desktop_and_interaction_autho
         assert client.get(path,params={**params,"address":'{"a":1,"a":2}'},headers=owner_headers).status_code==404
         assert client.get(path,params=params,headers={**owner_headers,"X-AdaOS-Route-Authenticated":"1",
             "X-AdaOS-Route-Principal":"unverified"}).status_code==401
+
+
+def test_exact_preview_observation_route_rechecks_source_admin_target_and_exact_owner(authority,monkeypatch):
+    import copy,json
+    from adaos.apps.api import node_api
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+
+    get_ctx().config=SimpleNamespace(node_id="owner-node",subnet_id="subnet",token="owner-node-secret")
+    owner=authority.access.owner
+    guest=SubjectRef("user","guest")
+    authority.share(DesktopPrincipal(owner),"desktop",guest)
+    guest_headers={"X-AdaOS-Desktop-Credential":credential(authority,guest)}
+    owner_headers={"X-AdaOS-Token":"owner-node-secret"}
+    address={"schema":"adaos.ui.workspace_preview.v1","status":"ready","source_webspace_id":"desktop","operation_id":"preview-original",
+        "destination":{"schema":"adaos.navigation.destination.v1","intent":"webspace.open","zone":"lo","subnet_id":"subnet",
+                       "webspace_id":"desktop-dev","space_kind":"development","expected_scenario_id":"translation",
+                       "expected_revision":"002","expected_ui_digest":"sha256:"+"a"*64,"preview_stage":"prototype"}}
+    live={"address":copy.deepcopy(address)}
+    monkeypatch.setattr(BuilderWorkbenchService,"from_context",classmethod(lambda cls:cls()))
+    monkeypatch.setattr(BuilderWorkbenchService,"preview_inspection",lambda self,source,scenario:copy.deepcopy(live["address"]))
+    app=FastAPI()
+    app.include_router(node_api.router,prefix="/api/node")
+    route="/api/node/yjs/webspaces/desktop/builder/preview-observation"
+    params={"address":json.dumps(address),"node_id":"owner-node"}
+    with TestClient(app) as client:
+        response=client.get(route,params=params,headers=owner_headers)
+        assert response.status_code==200 and response.json()==address
+        assert response.headers["cache-control"]=="private, no-store"
+        owner_session={"X-AdaOS-Desktop-Credential":credential(authority,owner)}
+        assert client.get(route,params=params,headers=owner_session).json()==address
+        assert client.get(route,params=params,headers=guest_headers).status_code==403
+        assert client.get(route,params=params).status_code==401
+        assert client.get(route,params={**params,"node_id":"other"},headers=owner_headers).status_code==404
+        live["address"]["destination"]["expected_revision"]="003"
+        response=client.get(route,params=params,headers=owner_headers)
+        assert response.json()=={"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":"desktop","status":"stale"}
+        assert "destination" not in response.json()
+        assert client.get(route,params={**params,"address":json.dumps({**address,"url":"https://example.invalid"})},headers=owner_headers).status_code==404

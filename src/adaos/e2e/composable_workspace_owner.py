@@ -25,10 +25,16 @@ from adaos.services.skill_factory_sources import materialize_source_snapshot
 
 SCOPE = ObservationOwnerScope("user:owner", "subnet:local", "desktop", "owner-node")
 
-def accepted_reference(fixtures: Path, state: Path, name: str, *, decision_fixture: bool = False):
+def accepted_reference(fixtures: Path, state: Path, name: str, *, decision_fixture: bool = False, preview_fixture: bool = False):
     brief = json.loads((fixtures / f"{name}.brief.json").read_text(encoding="utf-8"))
     document = json.loads((fixtures / f"{name}.semantic.webui.json").read_text(encoding="utf-8"))
     project = f"scenario:{name}_reference"
+    if preview_fixture:
+        from adaos.e2e.composable_workspace_conformance import workspace_preview_reference
+        from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+        candidate=json.loads((fixtures / f"{name}.candidate.json").read_text(encoding="utf-8"))
+        candidate,brief=workspace_preview_reference(candidate,brief,name)
+        document=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref=project)["semantic_document"]
     if decision_fixture:
         if name != "pm":
             raise ValueError("Use the independently specified PM decision fixture")
@@ -87,9 +93,9 @@ def setup_reference(fixtures: Path, tmp_path: Path, name: str = "builder"):
     return publication, acceptance, selected_observation_profile({"data_binding": binding_state}), state, store, operation, surface
 
 
-def setup_decision_reference(fixtures: Path, state: Path, address: dict, scope: ObservationOwnerScope):
+def setup_decision_reference(fixtures: Path, state: Path, address: dict, scope: ObservationOwnerScope, *, preview_fixture: bool = False):
     """One explicitly reviewed fixture-to-owner port, with no human/production claim."""
-    publication, acceptance = accepted_reference(fixtures, state, "pm", decision_fixture=True)
+    publication, acceptance = accepted_reference(fixtures, state, "pm", decision_fixture=True, preview_fixture=preview_fixture)
     surface = next(row for row in publication["document"]["capability_surfaces"] if row["id"] == "pm-next")
     ref = "surface:" + surface["id"]
     implementation = address["projection_id"]
@@ -104,6 +110,23 @@ def setup_decision_reference(fixtures: Path, state: Path, address: dict, scope: 
     binding_state = put_profile(normalize_binding_state({}, project_ref=publication["seed"]["project_ref"]), profile)
     binding_state = select_profile(binding_state, profile["profile_id"], phase="prototype", confirmed=True)
     return publication, acceptance, selected_observation_profile({"data_binding":binding_state}), surface
+
+
+def add_preview_binding(publication: dict, profile: dict, address: dict, scope: ObservationOwnerScope):
+    """Build the explicitly reviewed heterogeneous read-only port bundle."""
+    profile = json.loads(json.dumps(profile))
+    surface = next(row for row in publication["document"]["capability_surfaces"] if row["capability_ref"] == "visual.workspacePreview")
+    ref = "surface:" + surface["id"]
+    implementation = "preview-operation:" + address["operation_id"]
+    profile["logical_schema_ref"]="adaos.builder.workspace_observation_binding.v1"
+    profile["capabilities"].append("visual.workspacePreview")
+    profile["implementation_mappings"].append({"logical_ref":ref,"implementation_ref":implementation,"status":"mapped"})
+    profile["workspace_observation_bindings"].append({"surface_ref":ref,"expected_surface_digest":digest(surface),
+        "binding_contract":"adaos.ui.workspace_preview.v1","preview_address":address,
+        "webspace_id":scope.webspace_id,"node_id":scope.node_id})
+    binding_state=put_profile(normalize_binding_state({},project_ref=publication["seed"]["project_ref"]),profile)
+    binding_state=select_profile(binding_state,profile["profile_id"],phase="prototype",confirmed=True)
+    return selected_observation_profile({"data_binding":binding_state})
 
 
 

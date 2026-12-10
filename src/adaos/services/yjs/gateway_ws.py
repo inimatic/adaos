@@ -11385,9 +11385,15 @@ def _events_verified_owner(websocket: WebSocket):
     return principal.actor if principal is not None else None
 
 
-def _events_command_principal(device_id: str, verified_owner=None) -> dict[str, str]:
+def _events_command_principal(device_id: str, verified_owner=None, *, desktop_principal=None) -> dict[str, str]:
     from adaos.domain.personalization_access import SubjectRef
 
+    if desktop_principal is not None:
+        from adaos.services.desktop_access import DesktopAccessService
+        # A real Desktop session can be bound to a user. Resolve its current
+        # active subject through existing admission, never a payload user or
+        # a stale session caption. Expired/revoked sessions fail closed.
+        verified_owner, _ = DesktopAccessService().invocation_subject(desktop_principal)
     if isinstance(verified_owner, SubjectRef) and verified_owner.kind == "user":
         return {"kind": "user", "id": verified_owner.id, "actor_id": f"user:{verified_owner.id}"}
     identity = f"browser:{str(device_id or 'unknown').strip() or 'unknown'}"
@@ -12166,7 +12172,8 @@ async def _process_events_command_impl(
         try:
             from adaos.services import conversation_interactions
 
-            principal = _events_command_principal(device_id, verified_owner)
+            principal = await asyncio.to_thread(_events_command_principal, device_id, verified_owner,
+                desktop_principal=desktop_principal)
             transport_actor_id = f"transport:browser:{str(device_id or 'unknown').strip() or 'unknown'}"
             result = conversation_interactions.submit_action_token(
                 action_token,
@@ -12196,8 +12203,9 @@ async def _process_events_command_impl(
     }:
         event_payload = dict(payload or {})
         event_payload.pop("_meta", None)
-        principal = _events_command_principal(device_id, verified_owner)
         try:
+            principal = await asyncio.to_thread(_events_command_principal, device_id, verified_owner,
+                desktop_principal=desktop_principal)
             from adaos.services.pending_action_projection import (
                 project_pending_action_from_store,
                 project_pending_action_page_from_store,

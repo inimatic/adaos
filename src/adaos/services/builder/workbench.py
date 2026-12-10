@@ -1858,6 +1858,21 @@ class BuilderWorkbenchService:
         except (KeyError, ValueError, RuntimeError):
             return {**status, "status": "stale"}
 
+    def exact_preview_observation(self, source_webspace_id: str, expected: Mapping[str, Any]) -> dict[str, Any]:
+        """Observe a reviewed address only; never select, materialize or retarget."""
+        from importlib.resources import files
+        from jsonschema import Draft202012Validator
+
+        validator = Draft202012Validator(json.loads(files("adaos.abi").joinpath("ui.workspace_preview.v1.schema.json").read_text(encoding="utf-8")))
+        if (not validator.is_valid(expected) or expected.get("status") != "ready"
+                or expected["source_webspace_id"] != source_webspace_id
+                or expected["destination"]["webspace_id"] == source_webspace_id):
+            raise ValueError("Invalid exact Preview observation address")
+        actual = self.preview_inspection(source_webspace_id, expected["destination"]["expected_scenario_id"])
+        if actual == expected or actual.get("status") != "ready":
+            return actual
+        return {"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":source_webspace_id,"status":"stale"}
+
     def observed_prototype_preview(self, source_webspace_id: str, scenario_id: str, revision: str) -> dict[str, Any]:
         """Read the exact review destination without changing which project occupies a shared Preview."""
         source = safe_source_webspace_id(source_webspace_id)

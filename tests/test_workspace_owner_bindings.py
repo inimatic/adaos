@@ -174,7 +174,7 @@ def test_worker_validates_sealed_observation_before_mutable_dev_sync_even_on_rec
                 preserve_materialized_source=True)
 
 
-def decision_reference():
+def decision_reference(*, preview_fixture=False):
     from adaos.services.agent_context import get_ctx
     from adaos.services import conversation_interactions as interactions
     from adaos.services.pending_action_projection import project_pending_action_from_store, task_review_reference
@@ -191,7 +191,7 @@ def decision_reference():
         metadata={"reply_webspace_id":SCOPE.webspace_id})
     presentation=interactions.negotiate_presentation(interaction,interactions.standard_capability_profile("web"))
     address=task_review_reference(project_pending_action_from_store(interaction["interaction_id"],principal={"actor_id":SCOPE.actor_ref}))["address"]
-    return (*setup_decision_reference(FIXTURES,state,address,SCOPE),state,interaction,presentation)
+    return (*setup_decision_reference(FIXTURES,state,address,SCOPE,preview_fixture=preview_fixture),state,interaction,presentation)
 
 
 @pytest.mark.parametrize("fault", [None,"node","subnet","scope","actor","address","mapping","stale","wrong_fixture","token"])
@@ -277,3 +277,64 @@ def test_decision_profile_uses_exact_existing_address_abi():
     profile=json.loads(files("adaos.abi").joinpath("builder.binding_profile.v1.schema.json").read_text(encoding="utf-8"))
     action=json.loads(files("adaos.abi").joinpath("ui.task_next_action.v1.schema.json").read_text(encoding="utf-8"))
     assert profile["$defs"]["pendingActionAddress"]==action["$defs"]["pendingActionAddress"]
+
+@pytest.fixture
+def preview_owner(monkeypatch,tmp_path):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+    from adaos.services.workspaces import index
+
+    access=PersonalizationAccessService(PersonalizationAccessStore(tmp_path/"preview-access.json"),owner=SubjectRef("user","owner"))
+    policy=DesktopAccessService(access,subnet_id="local")
+    monkeypatch.setattr("adaos.services.desktop_access.DesktopAccessService",lambda:policy)
+    monkeypatch.setattr(index,"workspace_exists",lambda space:space in {"desktop","desktop-dev"})
+    address={"schema":"adaos.ui.workspace_preview.v1","status":"ready","source_webspace_id":"desktop","operation_id":"preview-exact-1",
+        "destination":{"schema":"adaos.navigation.destination.v1","intent":"webspace.open","zone":"lo","subnet_id":"local",
+                       "webspace_id":"desktop-dev","space_kind":"development","expected_scenario_id":"translated-app",
+                       "expected_revision":"002","expected_ui_digest":"sha256:"+"a"*64,"preview_stage":"prototype"}}
+    current={"address":copy.deepcopy(address)}
+    monkeypatch.setattr(BuilderWorkbenchService,"from_context",classmethod(lambda cls:cls(state_dir=tmp_path/"owner-state")))
+    monkeypatch.setattr(BuilderWorkbenchService,"preview_inspection",lambda self,source,scenario:copy.deepcopy(current["address"]))
+    return address,current
+
+
+@pytest.mark.parametrize("fault",[None,"revision","digest","operation","source","node","logical_schema","not_ready","raw_url"])
+def test_mixed_preview_decision_binding_is_exact_no_retarget(tmp_path,preview_owner,fault):
+    from adaos.e2e.composable_workspace_owner import add_preview_binding
+    from adaos.services.builder.workspace_owner_bindings import preview_observation_data_source
+    publication,acceptance,profile,_,state,interaction,_=decision_reference(preview_fixture=True)
+    expected,current=preview_owner
+    profile=add_preview_binding(publication,profile,copy.deepcopy(expected),SCOPE)
+    binding=profile["workspace_observation_bindings"][-1]
+    before=copy.deepcopy(publication)
+    if fault=="revision": current["address"]["destination"]["expected_revision"]="003"
+    elif fault=="digest": binding["preview_address"]["destination"]["expected_ui_digest"]="sha256:"+"f"*64
+    elif fault=="operation": current["address"]["operation_id"]="different-operation"
+    elif fault=="source": binding["preview_address"]["source_webspace_id"]="other-desktop"
+    elif fault=="node": binding["node_id"]="different-node"
+    elif fault=="logical_schema": profile["logical_schema_ref"]="adaos.ui.task_progress.v1"
+    elif fault=="not_ready": current["address"]={"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":"desktop","status":"preparing"}
+    elif fault=="raw_url": binding["preview_address"]["url"]="https://example.invalid"
+    if fault:
+        with pytest.raises(ValueError):
+            bind_workspace_observations(publication,acceptance=acceptance,profile=profile,state_dir=state,scope=SCOPE)
+    else:
+        actual=bind_workspace_observations(publication,acceptance=acceptance,profile=profile,state_dir=state,scope=SCOPE)
+        receipt=actual["receipt"]
+        owner=receipt["bindings"][-1]
+        assert owner["owner_address"]["preview_address"]==expected
+        assert owner["observed_identity"]==expected["operation_id"] and owner["observed_revision"]=="002"
+        widget=find_widget(actual["webui"],"pm-preview-slot")
+        assert widget["type"]=="visual.workspacePreview" and not widget.get("actions")
+        assert widget["dataSource"]==preview_observation_data_source(owner["owner_address"])
+        assert widget["inputs"]==find_widget(before["compiled"]["webui"],"pm-preview-slot")["inputs"]
+        assert receipt["bindings"][0]["observed_identity"]==interaction["interaction_id"]
+        # Retaining the already reviewed source does not silently retarget the
+        # Preview after its independent owner selects another revision.
+        current["address"]["destination"]["expected_revision"]="003"
+        retained=bind_workspace_observations(publication,acceptance=acceptance,profile=profile,state_dir=state,scope=SCOPE,retain_existing=True)
+        assert retained["webui"]==actual["webui"]
+        assert retained["receipt"]["bindings"][-1]["observed_revision"] is None
+    assert publication==before

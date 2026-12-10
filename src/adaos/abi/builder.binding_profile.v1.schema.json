@@ -22,33 +22,124 @@
     "expires_at": { "type": ["string", "null"], "format": "date-time" },
     "redaction": { "enum": ["none", "policy", "required"] },
     "workspace_observation_bindings": {
-      "description": "Explicit reviewed Automation-only replacement of a fixture TaskProgress port. Observes an exact local Application operation or an exact Pending Action; navigation is not a decision or execution command.",
-      "type": "array", "minItems": 1, "maxItems": 8,
+      "description": "Explicit reviewed Automation-only replacement of a fixture owner port. Observes an exact local Application operation, Pending Action or materialized Preview. Navigation is not a decision, selection or execution command.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
       "items": {
         "oneOf": [
           {
-            "type": "object", "additionalProperties": false,
-            "required": ["surface_ref", "expected_surface_digest", "binding_contract", "application_id", "operation_id", "webspace_id", "node_id"],
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "surface_ref",
+              "expected_surface_digest",
+              "binding_contract",
+              "application_id",
+              "operation_id",
+              "webspace_id",
+              "node_id"
+            ],
             "properties": {
-              "surface_ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-              "expected_surface_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-              "binding_contract": {"const": "adaos.ui.task_progress.v1"},
-              "application_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-              "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-              "webspace_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-              "node_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
+              "surface_ref": {
+                "type": "string",
+                "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "expected_surface_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "binding_contract": {
+                "const": "adaos.ui.task_progress.v1"
+              },
+              "application_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "operation_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "webspace_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "node_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              }
             }
           },
           {
-            "type": "object", "additionalProperties": false,
-            "required": ["surface_ref", "expected_surface_digest", "binding_contract", "decision_address", "webspace_id", "node_id"],
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "surface_ref",
+              "expected_surface_digest",
+              "binding_contract",
+              "decision_address",
+              "webspace_id",
+              "node_id"
+            ],
             "properties": {
-              "surface_ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-              "expected_surface_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-              "binding_contract": {"const": "adaos.ui.task_progress.v1"},
-              "decision_address": {"$ref": "#/$defs/pendingActionAddress"},
-              "webspace_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-              "node_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
+              "surface_ref": {
+                "type": "string",
+                "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "expected_surface_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "binding_contract": {
+                "const": "adaos.ui.task_progress.v1"
+              },
+              "decision_address": {
+                "$ref": "#/$defs/pendingActionAddress"
+              },
+              "webspace_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "node_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "surface_ref",
+              "expected_surface_digest",
+              "binding_contract",
+              "preview_address",
+              "webspace_id",
+              "node_id"
+            ],
+            "properties": {
+              "surface_ref": {
+                "type": "string",
+                "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "expected_surface_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "binding_contract": {
+                "const": "adaos.ui.workspace_preview.v1"
+              },
+              "webspace_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "node_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "preview_address": {
+                "$ref": "#/$defs/previewAddress"
+              }
             }
           }
         ]
@@ -125,6 +216,98 @@
         }
       },
       "additionalProperties": false
+    },
+    "previewAddress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "status",
+        "source_webspace_id",
+        "operation_id",
+        "destination"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.ui.workspace_preview.v1"
+        },
+        "status": {
+          "const": "ready"
+        },
+        "source_webspace_id": {
+          "$ref": "#/$defs/previewaddressId"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "destination": {
+          "$ref": "#/$defs/previewdestination"
+        }
+      }
+    },
+    "previewaddressId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$"
+    },
+    "previewdestination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "intent",
+        "zone",
+        "subnet_id",
+        "webspace_id",
+        "space_kind",
+        "expected_scenario_id",
+        "expected_revision",
+        "expected_ui_digest",
+        "preview_stage"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.navigation.destination.v1"
+        },
+        "intent": {
+          "const": "webspace.open"
+        },
+        "zone": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "subnet_id": {
+          "$ref": "#/$defs/previewaddressId"
+        },
+        "webspace_id": {
+          "$ref": "#/$defs/previewaddressId"
+        },
+        "space_kind": {
+          "enum": [
+            "development",
+            "preview"
+          ]
+        },
+        "expected_scenario_id": {
+          "$ref": "#/$defs/previewaddressId"
+        },
+        "expected_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "expected_ui_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "preview_stage": {
+          "enum": [
+            "prototype",
+            "automation"
+          ]
+        }
+      }
     }
   },
   "allOf": [{"if": {"required": ["workspace_observation_bindings"]}, "then": {

@@ -6296,30 +6296,59 @@ def private_inference_status(webspace_id: str, ids: str = Query(max_length=2800)
                         headers={"Cache-Control": "private, no-store"})
 
 
+def _exact_observation_address(value: str) -> dict[str, Any]:
+    def unique_object(pairs):
+        result = {}
+        for key, item in pairs:
+            if key in result:
+                raise ValueError("duplicate observation address property")
+            result[key] = item
+        return result
+    parsed = json.loads(value, object_pairs_hook=unique_object)
+    if not isinstance(parsed, dict):
+        raise ValueError("observation requires an exact object address")
+    return parsed
+
+
 @router.get("/yjs/webspaces/{webspace_id}/conversation/decision-observation", dependencies=[Depends(require_desktop_caller)])
 def exact_decision_observation(webspace_id: str, node_id: str = Query(min_length=1, max_length=128),
                                address: str = Query(min_length=1, max_length=4096)):
     from adaos.services.pending_action_projection import observe_exact_pending_decision
 
-    actor = current_desktop_principal().actor
+    principal = current_desktop_principal()
+    actor, _ = DesktopAccessService().invocation_subject(principal)
     config = getattr(get_ctx(), "config", None)
     if actor.kind != "user" or not node_id or node_id != getattr(config, "node_id", None):
         raise HTTPException(status_code=404, detail="exact_decision_unavailable")
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate decision address property")
-            result[key] = value
-        return result
     try:
-        observed = observe_exact_pending_decision(
-            json.loads(address, object_pairs_hook=unique_object),
-            principal={"kind": actor.kind, "id": actor.id, "actor_id": actor.ref()},
-            webspace_id=webspace_id,
-        )
+        observed = observe_exact_pending_decision(_exact_observation_address(address),
+            principal={"kind": actor.kind, "id": actor.id, "actor_id": actor.ref()}, webspace_id=webspace_id)
     except (ValueError, TypeError, RecursionError) as exc:
         raise HTTPException(status_code=404, detail="exact_decision_unavailable") from exc
+    return JSONResponse(observed, headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/yjs/webspaces/{webspace_id}/builder/preview-observation", dependencies=[Depends(require_desktop_caller)])
+def exact_workspace_preview_observation(webspace_id: str, node_id: str = Query(min_length=1, max_length=128),
+                                        address: str = Query(min_length=1, max_length=4096)):
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+
+    principal = current_desktop_principal()
+    policy = DesktopAccessService()
+    actor, _ = policy.invocation_subject(principal)
+    config = getattr(get_ctx(), "config", None)
+    if actor.kind != "user" or not node_id or node_id != getattr(config, "node_id", None):
+        raise HTTPException(status_code=404, detail="exact_preview_unavailable")
+    policy.require(principal, webspace_id, administer=True)
+    try:
+        expected = _exact_observation_address(address)
+        # The service validates the complete closed Preview address, then
+        # reads the canonical owner. No source selection lives on this route.
+        observed = BuilderWorkbenchService.from_context().exact_preview_observation(webspace_id, expected)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise HTTPException(status_code=404, detail="exact_preview_unavailable") from exc
+    if observed["status"] == "ready":
+        policy.require_attachment(principal, observed["destination"]["webspace_id"])
     return JSONResponse(observed, headers={"Cache-Control": "private, no-store"})
 
 
