@@ -266,8 +266,11 @@ def test_verified_shared_ui_is_cached_but_selection_is_rechecked(monkeypatch, tm
         return {"skill": "provider", "registry": {"widgets": {"trusted": {}}}}
     scoped_provider(monkeypatch, selected)
     annotation = {'stage': 'beta'}
+    def notices(refs, *, placement_webspace_id):
+        assert placement_webspace_id == "desktop"
+        return {ref: dict(annotation) for ref in refs}
     monkeypatch.setattr("adaos.services.component_updates.ComponentUpdateService",
-                        lambda: SimpleNamespace(current_component_metadata=lambda *_, **__: dict(annotation)))
+                        lambda: SimpleNamespace(current_component_metadata_batch=notices))
     runtime = SimpleNamespace(ctx=object(), _load_webui=load)
     operations = SimpleNamespace(local_node_id=lambda: "local")
     declarations = [{"skill": "provider", "ui_owner": "shared"}]
@@ -284,3 +287,33 @@ def test_verified_shared_ui_is_cached_but_selection_is_rechecked(monkeypatch, tm
     scoped_provider(monkeypatch, expired)
     with pytest.raises(TrialRuntimeUnavailable, match="expired after"):
         _selected_shared_skill_decls(runtime, operations, "desktop", "workspace", declarations)
+
+
+def test_selected_shared_provider_metadata_is_one_scoped_batch_without_mutating_source(monkeypatch, tmp_path):
+    def provider(_ctx, _room, _kind, skill):
+        return SimpleNamespace(component=lambda *_: object(),
+            verified_source=lambda _: tmp_path / "skills" / skill,
+            identity=lambda _: {"release_digest": "release"})
+
+    scoped_provider(monkeypatch, provider)
+    sources = {skill: {"skill": skill, "component_update": {"notice_id": "foreign"}}
+               for skill in ("first", "second")}
+    reads = []
+
+    def notices(refs, *, placement_webspace_id):
+        reads.append((tuple(refs), placement_webspace_id))
+        return {("skill", "second"): {"notice_id": "local"}}
+
+    monkeypatch.setattr("adaos.services.component_updates.ComponentUpdateService",
+                        lambda: SimpleNamespace(current_component_metadata_batch=notices))
+    runtime = SimpleNamespace(ctx=object(), _load_webui=lambda skill, *_args, **_kwargs: sources[skill])
+    operations = SimpleNamespace(local_node_id=lambda: "local")
+    remote = {"skill": "third", "ui_owner": "shared", "node_id": "remote"}
+    declarations = [{"skill": name, "ui_owner": "shared"} for name in sources] + [remote]
+
+    resolved = _selected_shared_skill_decls(runtime, operations, "room", "workspace", declarations)
+    assert reads == [((("skill", "first"), ("skill", "second")), "room")]
+    assert "component_update" not in resolved[0]
+    assert resolved[1]["component_update"] == {"notice_id": "local"}
+    assert resolved[2] == remote
+    assert all(source["component_update"] == {"notice_id": "foreign"} for source in sources.values())

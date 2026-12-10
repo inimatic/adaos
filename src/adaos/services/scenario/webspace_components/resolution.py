@@ -59,8 +59,25 @@ def _application_scenario_launchers(items, launchers, local_node_id):
     return result
 
 
-def _verified_shared_ui(runtime, provider, skill, webspace_id):
-    """Cache verified immutable UI bytes, never selection validity or grants."""
+def read_scenario_component_updates(webspace_id, scenario_id, desktop_scenarios):
+    """Read one mutable, room-specific input cut for the scenario resolver."""
+    try:
+        from adaos.services.component_updates import ComponentUpdateService
+
+        service = ComponentUpdateService()
+    except Exception:
+        return {}
+    notices = service.current_component_metadata_batch(
+        [("scenario", scenario_id), *(
+            ("scenario", str(item[0])) for item in desktop_scenarios
+        )],
+        placement_webspace_id=webspace_id,
+    )
+    return {identifier: notice for (_, identifier), notice in notices.items()}
+
+
+def _verified_shared_ui(runtime, provider, skill):
+    """Cache verified immutable UI bytes, never selection validity or notices."""
     global _SHARED_UI_CACHE_BYTES
     package = provider.component("skill", skill)
     digest = getattr(package, "digest", None)
@@ -69,27 +86,14 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
     if digest and release:
         key = (str(provider.root), release, skill, digest)
 
-    def annotate(value):
-        if not isinstance(value, dict):
-            return value
-        from adaos.services.component_updates import ComponentUpdateService
-        # Notices and viewer acknowledgements are mutable Core observations,
-        # not package content. Refresh them without rehashing/extracting the
-        # entire immutable provider whenever any user opens a changelog.
-        notice = ComponentUpdateService().current_component_metadata(
-            "skill",
-            skill,
-            placement_webspace_id=webspace_id,
-        )
-        value.pop("component_update", None)
-        if notice:
-            value["component_update"] = notice
-        return value
-
     def load():
         source = provider.verified_source(package)
-        return runtime._load_webui(skill, "trial", root_override=source.parent,
-                                  source_authority_override="selected_shared_application")
+        value = runtime._load_webui(skill, "trial", root_override=source.parent,
+                                   source_authority_override="selected_shared_application")
+        if isinstance(value, dict):
+            value = dict(value)
+            value.pop("component_update", None)
+        return value
 
     if key is None:
         return load()
@@ -100,12 +104,12 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
         else:
             lock = _SHARED_UI_KEY_LOCKS.setdefault(key, RLock())
     if value is not None:
-        return annotate(json.loads(value))
+        return json.loads(value)
     with lock:
         with _SHARED_UI_CACHE_LOCK:
             value = _SHARED_UI_CACHE.get(key)
         if value is not None:
-            return annotate(json.loads(value))
+            return json.loads(value)
         try:
             selected = load()
         except BaseException:
@@ -115,10 +119,7 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
         # Keeping the old verified UI for an immutable package cannot admit a
         # manually edited source as that package. Dispatch/publication still
         # verify current bytes and the caller's current authorization.
-        immutable = dict(selected) if isinstance(selected, dict) else selected
-        if isinstance(immutable, dict):
-            immutable.pop("component_update", None)
-        serialized = json.dumps(immutable, ensure_ascii=True, separators=(",", ":"))
+        serialized = json.dumps(selected, ensure_ascii=True, separators=(",", ":"))
         if len(serialized) <= 2 * 1024 * 1024:
             with _SHARED_UI_CACHE_LOCK:
                 _SHARED_UI_CACHE[key] = serialized
@@ -128,7 +129,7 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
                     _SHARED_UI_CACHE_BYTES -= len(removed)
         with _SHARED_UI_CACHE_LOCK:
             _SHARED_UI_KEY_LOCKS.pop(key, None)
-        return annotate(selected)
+        return selected
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +359,7 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
         return declarations
     local_node = str(operations.local_node_id() or "")
     result = []
+    selected_outputs = []
     for declaration in declarations:
         skill = str(declaration.get("skill") or "")
         node = str(declaration.get("node_id") or "")
@@ -373,7 +375,7 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
             if provider is None:
                 result.append(declaration)
                 continue
-            selected = _verified_shared_ui(runtime, provider, skill, webspace_id)
+            selected = _verified_shared_ui(runtime, provider, skill)
         except (TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
             if required_skills is None or skill in required_skills:
                 raise
@@ -398,6 +400,20 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
             output["review_candidate"].update(application_id=authority.application_id, source=source,
                                               webspace_id=webspace_id, node_id=local_node)
         result.append(output)
+        selected_outputs.append((skill, output))
+    if selected_outputs:
+        from adaos.services.component_updates import ComponentUpdateService
+
+        # One mutable notice cut for the actual local immutable providers.
+        # Never annotate a member contribution or a different host's release.
+        notices = ComponentUpdateService().current_component_metadata_batch(
+            (("skill", skill) for skill, _ in selected_outputs),
+            placement_webspace_id=webspace_id,
+        )
+        for skill, output in selected_outputs:
+            notice = notices.get(("skill", skill))
+            if notice:
+                output["component_update"] = dict(notice)
     return result
 
 
@@ -841,21 +857,12 @@ class WebspaceResolutionService:
         base_registry_widgets = [str(x) for x in (scenario_registry.get("widgets") or [])]
 
         skill_decls = list(inputs.skill_decls or [])
-        try:
-            from adaos.services.component_updates import ComponentUpdateService
-
-            component_updates = ComponentUpdateService()
-        except Exception:
-            component_updates = None
-        scenario_update = (
-            component_updates.current_component_metadata(
-                "scenario",
-                scenario_id,
-                placement_webspace_id=inputs.webspace_id,
+        scenario_updates = getattr(inputs, "scenario_component_updates", None)
+        if scenario_updates is None:
+            scenario_updates = read_scenario_component_updates(
+                inputs.webspace_id, scenario_id, inputs.desktop_scenarios,
             )
-            if component_updates is not None
-            else None
-        )
+        scenario_update = scenario_updates.get(scenario_id)
         try:
             scenario_manifest = operations.coerce_dict(
                 operations.scenarios_loader.read_manifest(scenario_id, space=scenario_space)
@@ -1076,15 +1083,7 @@ class WebspaceResolutionService:
                         ),
                         component_type="scenario",
                         component_id=sid,
-                        component_update=(
-                            component_updates.current_component_metadata(
-                                "scenario",
-                                sid,
-                                placement_webspace_id=inputs.webspace_id,
-                            )
-                            if component_updates is not None
-                            else None
-                        ),
+                        component_update=scenario_updates.get(str(sid)),
                     ),
                     local_display,
                     node_id=operations.local_node_id(),

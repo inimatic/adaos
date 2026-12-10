@@ -73,7 +73,9 @@ from .webspace_components import (
 )
 from .workflow_runtime import ScenarioWorkflowRuntime
 from .webspace_components.materialization import capture_cpu_timings, source_preparation_timings
-from .webspace_components.resolution import MaterializationPublication, publish_materialization_observation
+from .webspace_components.resolution import (
+    MaterializationPublication, publish_materialization_observation, read_scenario_component_updates,
+)
 
 _log = logging.getLogger("adaos.scenario.webspace_runtime")
 _WS_ID_RE = re.compile(r"[^a-zA-Z0-9-_]+")
@@ -1256,6 +1258,9 @@ class WebspaceResolverInputs:
     legacy_scenario_fallback: bool = False
     skill_decls_fingerprint: str = ""
     verified_scenario_root: Path | None = None
+    # A request-local owner read, prepared on the resolver CPU path. None is
+    # unobserved; an empty mapping is a valid observed cut.
+    scenario_component_updates: Dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -2824,6 +2829,7 @@ def _resolver_cache_keys(inputs: WebspaceResolverInputs) -> Dict[str, str]:
         "scenario_registry": inputs.scenario_registry,
         "trial_apps": inputs.metadata.get("trial_apps", []),
         "trial_icon_resources": inputs.metadata.get("trial_icon_resources", {}),
+        "scenario_component_updates": inputs.scenario_component_updates or {},
     }
     skill_decls_fingerprint = str(getattr(inputs, "skill_decls_fingerprint", "") or "").strip()
     return {
@@ -4186,7 +4192,7 @@ def _scenario_switch_materialization_identity(
         # Resolver output changed without a package-byte change: retain old
         # disk snapshots for recovery, but compile the new launcher resource
         # projection under a different policy identity.
-        policy_fingerprint=f"resolver:2:skills:{skill_fingerprint or ''}",
+        policy_fingerprint=f"resolver:3:skills:{skill_fingerprint or ''}",
         dependencies_fingerprint=dependencies_fingerprint,
         revision=selected.candidate_id if selected is not None else None,
         application_id=application_id,
@@ -6359,6 +6365,13 @@ class WebspaceScenarioRuntime:
         )
 
     def resolve_webspace(self, inputs: WebspaceResolverInputs) -> WebspaceResolverOutputs:
+        # Component notices belong to the actual room. Prepare them before
+        # cache lookup; the shared scenario core's synthetic room must never
+        # be used as a placement boundary, and its key includes this cut.
+        if inputs.scenario_component_updates is None:
+            inputs = replace(inputs, scenario_component_updates=read_scenario_component_updates(
+                inputs.webspace_id, inputs.scenario_id, inputs.desktop_scenarios,
+            ))
         cache_keys = _resolver_cache_keys(inputs)
         resolver_fingerprint = _resolver_input_fingerprint(inputs, cache_keys=cache_keys)
         resolver_debug = {

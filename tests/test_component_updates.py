@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
@@ -95,7 +96,13 @@ def test_missing_dev_or_stale_selection_does_not_hide_other_trial_notices(tmp_pa
             raise FileNotFoundError(scenario)
         return {"delivery": {"candidate_id": "candidate", "package_digest": "package", "status": "trial"},
                 "change": {"request": "Private raw task prompt must never be release notes"}}
-    store = SimpleNamespace(list_runtime_selections=lambda: selections, get_release=release,
+    def exact(room, application_id):
+        assert room == "desktop"
+        return next(item for item in selections if item.application_id == application_id)
+    store = SimpleNamespace(list_webspace_runtime_selections=lambda room: [
+            item for item in selections if item.webspace_id == room],
+        get_runtime_selection=exact, get_release=release,
+        list_runtime_selections=lambda: pytest.fail("No global placement read during notice recovery"),
         get_application=lambda identifier: SimpleNamespace(publisher_ref="subnet:local", display={"title": identifier}))
     monkeypatch.setattr(stores, "ApplicationStore", lambda _root: store)
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:local")
@@ -143,7 +150,8 @@ def test_reconcile_local_trial_recovers_selected_candidate_from_immutable_eviden
         project_release=SimpleNamespace(version="0.3.48"),
     )
     store = SimpleNamespace(
-        list_runtime_selections=lambda: [selection],
+        list_webspace_runtime_selections=lambda room: [selection] if room == "desktop" else [],
+        list_runtime_selections=lambda: pytest.fail("No global placement read during notice recovery"),
         get_application=lambda _application_id: SimpleNamespace(
             publisher_ref="subnet:local",
             display={"title": "Web Desktop", "summary": "Selected immutable Beta"},
@@ -419,6 +427,80 @@ def test_component_metadata_is_scoped_to_its_runtime_webspace(tmp_path: Path) ->
     # The global changelog remains available to callers that intentionally do
     # not select a placement boundary.
     assert service.current_component_metadata("scenario", "infra_ops") is not None
+
+
+def test_current_metadata_batch_reads_one_cut_and_projects_only_requested_current_notices(tmp_path, monkeypatch):
+    service = ComponentUpdateService(state_dir=tmp_path)
+    created = {}
+    rows = [
+        ("scenario", "infra", "old", "desktop", "accepted", "2026-01-01"),
+        ("scenario", "infra", "new", "desktop", "active", "2026-01-02"),
+        ("scenario", "infra", "tie", "desktop", "active", "2026-01-02"),
+        ("scenario", "infra", "withdrawn", "desktop", "withdrawn", "2026-01-04"),
+        ("scenario", "infra", "other-room", "dev", "active", "2026-01-05"),
+        ("skill", "infra", "skill", "desktop", "accepted", "2026-01-01"),
+        ("skill", "other", "unrelated", "desktop", "active", "2026-01-05"),
+    ]
+    for kind, name, candidate, room, _, _ in rows:
+        notice = service.record_aprobation(
+            component_type=kind, component_id=name,
+            aprobation=_aprobation(candidate_id=candidate),
+            webspace_id=room,
+        )
+        created[candidate] = notice["notice_id"]
+    state = service._read()
+    for _, _, candidate, _, status, updated in rows:
+        state["notices"][created[candidate]].update(status=status, updated_at=updated)
+    # Legacy component keys cannot hide another exact component reference.
+    state["notices"][created["skill"]]["component"]["key"] = "scenario:infra"
+    service._write(state)
+    service.respond(created["new"], action="review_started")
+    refs = [("scenario", "infra"), ("skill", "infra"), ("skill", "absent")]
+    baseline = {
+        ref: service._component_metadata(service.list_notices(
+            component_type=ref[0], component_id=ref[1], status="current",
+            placement_webspace_id="desktop",
+        ))
+        for ref in refs
+    }
+    baseline = {ref: row for ref, row in baseline.items() if row is not None}
+    assert baseline[("scenario", "infra")]["notice_id"] == max(created["new"], created["tie"])
+    assert baseline[("skill", "infra")]["notice_id"] == created["skill"]
+
+    reads, projected = [], []
+    original = ComponentUpdateService._read
+    original_project = ComponentUpdateService._project_notice
+
+    def read(self):
+        reads.append(True)
+        return original(self)
+
+    def project(self, notice, **kwargs):
+        projected.append(notice["notice_id"])
+        return original_project(self, notice, **kwargs)
+
+    monkeypatch.setattr(ComponentUpdateService, "_read", read)
+    monkeypatch.setattr(ComponentUpdateService, "_project_notice", project)
+    assert service.current_component_metadata_batch([]) == {}
+    assert reads == []
+    observed = service.current_component_metadata_batch(
+        [*refs, (" SCENARIO ", " infra ")], placement_webspace_id="desktop",
+    )
+    assert observed == baseline
+    assert reads == [True]
+    assert sorted(projected) == sorted(row["notice_id"] for row in baseline.values())
+    assert all(not {"viewer_state", "unread", "auto_prompt"} & row.keys() for row in observed.values())
+
+    state["notices"][created["new"]]["updated_at"] = "2026-02-01"
+    service._write(state)
+    assert service.current_component_metadata("scenario", "infra", placement_webspace_id="desktop")[
+        "notice_id"] == created["new"]
+    projection_rooms = []
+    monkeypatch.setattr(ComponentUpdateService, "_project_core_transition",
+        lambda _self, _notice, *, webspace_id: projection_rooms.append(webspace_id))
+    assert service.current_component_metadata_batch(refs, placement_webspace_id="dev")[
+        ("scenario", "infra")]["notice_id"] == created["other-room"]
+    assert projection_rooms == ["dev"]
 
 
 def test_component_update_keeps_failed_publication_in_beta(tmp_path: Path) -> None:
@@ -921,7 +1003,8 @@ def test_legacy_local_trial_acceptance_uses_notice_release_to_disambiguate(
         release_digest="sha256:other-release",
     )
     store = SimpleNamespace(
-        list_runtime_selections=lambda: [selected, collision],
+        list_webspace_runtime_selections=lambda room: [selected, collision] if room == "desktop" else [],
+        list_runtime_selections=lambda: pytest.fail("Legacy review must use its exact placement"),
         get_release=lambda _application_id, release_digest: SimpleNamespace(
             accepted_candidate_id="legacy-candidate",
             release_digest=release_digest,

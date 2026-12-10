@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -565,8 +565,13 @@ class ComponentUpdateService:
         from adaos.services.artifact_pipeline.candidates import CandidateStore, CandidateError
 
         store = ApplicationStore(Path(self.state_dir or current_state_dir()))
-        selections = [item for item in store.list_runtime_selections() if item.webspace_id == webspace_id
-                      and (application_id is None or item.application_id == application_id)]
+        if application_id is None:
+            selections = store.list_webspace_runtime_selections(webspace_id)
+        else:
+            try:
+                selections = (store.get_runtime_selection(webspace_id, application_id),)
+            except FileNotFoundError:
+                selections = ()
         if not selections:
             return 0
         publisher = applications._local_subnet_ref()
@@ -783,9 +788,7 @@ class ComponentUpdateService:
             target_webspace_id = _text(notice.get("webspace_id")) or webspace_id
             candidate_release_digest = _text((notice.get("candidate") or {}).get("release_digest"))
             matches = []
-            for selection in store.list_runtime_selections():
-                if selection.webspace_id != target_webspace_id:
-                    continue
+            for selection in store.list_webspace_runtime_selections(target_webspace_id):
                 try:
                     release = store.get_release(selection.application_id, selection.release_digest)
                 except FileNotFoundError:
@@ -841,23 +844,82 @@ class ComponentUpdateService:
         component rendered in another.  Callers that materialize a webspace
         therefore pass ``placement_webspace_id`` explicitly.
         """
-        notices = self.list_notices(
-            component_type=component_type,
-            component_id=component_id,
-            status="current",
-            placement_webspace_id=placement_webspace_id,
-        )
-        return self._component_metadata(notices)
+        ref = (_text(component_type).lower(), _text(component_id))
+        if not all(ref):
+            # Preserve the legacy wildcard behavior of this single-item API.
+            return self._component_metadata(self.list_notices(
+                component_type=component_type, component_id=component_id, status="current",
+                placement_webspace_id=placement_webspace_id,
+            ))
+        return self.current_component_metadata_batch(
+            (ref,), placement_webspace_id=placement_webspace_id,
+        ).get(ref)
+
+    def current_component_metadata_batch(
+        self,
+        component_refs: Iterable[tuple[str, str]],
+        *,
+        placement_webspace_id: str | None = None,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Project an exact component set from one owner notice-state read.
+
+        Component metadata has no viewer filter: only the latest current
+        notice per requested component contributes. The release cutover is
+        still observed from its owner, not inferred from notice history.
+        This is a request-local cut, not a cached grant or a new authority.
+        """
+        refs = {(_text(kind).lower(), _text(identifier)) for kind, identifier in component_refs}
+        refs = {ref for ref in refs if all(ref)}
+        if not refs:
+            return {}
+
+        state = self._read()
+        latest: dict[tuple[str, str], Mapping[str, Any]] = {}
+        orders: dict[tuple[str, str], tuple[str, str]] = {}
+        placement = _text(placement_webspace_id)
+        for notice in state["notices"].values():
+            if not isinstance(notice, Mapping):
+                continue
+            if placement_webspace_id is not None and _text(notice.get("webspace_id")) != placement:
+                continue
+            if _text(notice.get("status")).lower() not in CURRENT_NOTICE_STATES:
+                continue
+            component = notice.get("component")
+            if not isinstance(component, Mapping):
+                continue
+            ref = (_text(component.get("type")), _text(component.get("id")))
+            if ref not in refs:
+                continue
+            order = (_text(notice.get("updated_at")), _text(notice.get("notice_id")))
+            if ref not in orders or order > orders[ref]:
+                orders[ref] = order
+                latest[ref] = notice
+
+        return {
+            ref: self._metadata_without_viewer(self._project_notice(
+                # Viewer fields are removed below, but the authoritative
+                # cutover's projection-ready witness must refer to the
+                # actual placement, never implicitly to Home.
+                dict(notice), state=state, actor="user:local", webspace_id=placement or "desktop",
+            ))
+            for ref, notice in latest.items()
+        }
 
     @staticmethod
-    def _component_metadata(notices: list[dict[str, Any]]) -> dict[str, Any] | None:
-        if not notices:
-            return None
-        notice = dict(notices[0])
+    def _metadata_without_viewer(notice: dict[str, Any]) -> dict[str, Any]:
+        # The caller owns this projected copy. Viewer acknowledgements are
+        # never part of the component metadata placed into a Webspace.
         notice.pop("viewer_state", None)
         notice.pop("unread", None)
         notice.pop("auto_prompt", None)
         return notice
+
+    @staticmethod
+    def _component_metadata(notices: list[dict[str, Any]]) -> dict[str, Any] | None:
+        return (
+            ComponentUpdateService._metadata_without_viewer(dict(notices[0]))
+            if notices else None
+        )
 
     def respond(
         self,

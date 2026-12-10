@@ -212,6 +212,9 @@ class _PathsStub:
     def scenarios_dir(self) -> Path:
         return self._base_dir / "workspace" / "scenarios"
 
+    def workspace_dir(self) -> Path:
+        return self._base_dir / "workspace"
+
     def dev_scenarios_dir(self) -> Path:
         return self._base_dir / "dev" / "scenarios"
 
@@ -564,6 +567,41 @@ def test_webspace_runtime_load_webui_cache_refreshes_when_file_changes(tmp_path:
     assert "prompt_modal_a" in first_payload["registry"]["modals"]
     assert second_payload["apps"][0]["scenario_id"] == "prompt_b"
     assert "prompt_modal_b" in second_payload["registry"]["modals"]
+
+
+def test_selected_shared_webui_does_not_cache_global_notice_or_follow_its_changes(tmp_path, monkeypatch):
+    from adaos.services.component_updates import ComponentUpdateService
+
+    runtime_base = tmp_path / "runtime"
+    skills_root = runtime_base / "workspace" / "skills"
+    skill = skills_root / "provider"
+    skill.mkdir(parents=True)
+    (skill / "webui.json").write_text("{}", encoding="utf-8")
+    service = ComponentUpdateService(tmp_path / "state")
+    service.record_aprobation(component_type="skill", component_id="provider",
+        aprobation={"trial": {"candidate_id": "first", "status": "trial"}})
+    monkeypatch.setattr("adaos.services.component_updates.ComponentUpdateService", lambda: service)
+    runtime = WebspaceScenarioRuntime(SimpleNamespace(paths=_PathsStub(
+        base_dir=runtime_base, repo_root=tmp_path / "repo",
+    )))
+
+    def load(authority):
+        return runtime._load_webui("provider", "trial", root_override=skills_root,
+                                   source_authority_override=authority)
+
+    legacy = load("immutable_trial_workspace")
+    assert legacy["component_update"]["candidate"]["id"] == "first"
+    selected = load("selected_shared_application")
+    assert selected["source_authority"] == "selected_shared_application"
+    assert "component_update" not in selected
+    cached = load("selected_shared_application")
+    assert cached == selected
+    service.record_aprobation(component_type="skill", component_id="provider",
+        aprobation={"trial": {"candidate_id": "second", "status": "trial"}})
+    assert load("selected_shared_application") is cached
+    refreshed = load("immutable_trial_workspace")
+    assert refreshed["source_authority"] == "immutable_trial_workspace"
+    assert refreshed["component_update"]["candidate"]["id"] == "second"
 
 
 def test_webspace_runtime_load_webui_normalizes_staged_load_hints(tmp_path: Path) -> None:

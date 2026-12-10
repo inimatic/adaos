@@ -177,19 +177,23 @@ class WebspaceSkillCatalogService:
             return {}
         cache_key = str(path.resolve())
         component_update_service = None
-        try:
-            from adaos.services.component_updates import ComponentUpdateService
+        # Selected shared providers are annotated by the room resolver's
+        # batch read. Their immutable source must not contain or be invalidated
+        # by unrelated global notice history.
+        if source_authority != "selected_shared_application":
+            try:
+                from adaos.services.component_updates import ComponentUpdateService
 
-            component_update_service = ComponentUpdateService()
-        except Exception:
-            operations.logger.debug(
-                "failed to initialize component update projection for %s",
-                skill_name,
-                exc_info=True,
-            )
+                component_update_service = ComponentUpdateService()
+            except Exception:
+                operations.logger.debug(
+                    "failed to initialize component update projection for %s",
+                    skill_name,
+                    exc_info=True,
+                )
         try:
             stat = path.stat()
-            stamp_parts: list[Any] = [cache_key, int(stat.st_mtime_ns), int(stat.st_size)]
+            stamp_parts: list[Any] = [cache_key, source_authority, int(stat.st_mtime_ns), int(stat.st_size)]
             if manifest_path.exists():
                 manifest_stat = manifest_path.stat()
                 stamp_parts.extend(

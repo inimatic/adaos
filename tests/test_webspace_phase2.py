@@ -2299,6 +2299,15 @@ def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch,
     if failure == "release_changed":
         release_fields = {"expected_application_id": "app", "expected_release_digest": "sha256:" + "a" * 64}
         monkeypatch.setattr(webspace_runtime_module, "_verify_expected_scenario_release", lambda *_: True)
+        # The fixture proves failure after successful addressed admission,
+        # not compatibility discovery from an empty unprepared store.
+        def admitted_placement(_ctx, room, scenario, **kwargs):
+            assert (room, scenario) == (webspace_id, target)
+            assert kwargs["release_expectation"].application_id == "app"
+            return False
+
+        monkeypatch.setattr("adaos.services.applications.runtime_placement.attach_scenario_runtime",
+                            admitted_placement)
 
         def changed_identity(**kwargs):
             assert kwargs["require_addressed"] is True
