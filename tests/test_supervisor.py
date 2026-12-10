@@ -7445,6 +7445,63 @@ def test_runtime_self_heal_restart_records_compact_evidence(monkeypatch, tmp_pat
     assert status["last_evidence"]["process"]["wchan"] == "jbd2_log_wait_commit"
 
 
+@pytest.mark.parametrize("stage", ["runtime_self_heal_restart", "forced_terminate", "memory_critical_restart"])
+def test_automatic_stop_evidence_never_requests_in_runtime_heap_scan(monkeypatch, tmp_path, stage) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    monkeypatch.setattr(supervisor, "_process_family_rss_bytes", lambda pid: (100, 200))
+    monkeypatch.setattr(supervisor, "_runtime_memory_attribution_snapshot", lambda *args, **kwargs: {"family_rss_bytes": 200})
+    monkeypatch.setattr(supervisor, "_linux_smaps_rollup_snapshot", lambda pid: {})
+    monkeypatch.setattr(supervisor, "_linux_process_state_snapshot", lambda pid: {"state": "running"})
+    monkeypatch.setattr(supervisor, "path_size_snapshot", lambda paths: [])
+    monkeypatch.setattr(supervisor, "read_memory_telemetry_tail", lambda **kw: [{"family_rss_bytes": 200}])
+    monkeypatch.setattr(supervisor, "supervisor_memory_evidence_dir", lambda: tmp_path)
+    monkeypatch.setattr(manager, "_recent_reconnect_markers", lambda: {})
+    monkeypatch.setattr(supervisor.requests, "get", lambda *args, **kwargs: pytest.fail("automatic recovery must not call runtime memory diagnostics"))
+
+    evidence = manager._capture_runtime_stop_evidence(
+        reason="supervisor.runtime.api_unready", stage=stage, proc=SimpleNamespace(pid=12345),
+    )
+
+    assert evidence["runtime_memory_diagnostics"] == {
+        "ok": False, "skipped": "automatic_stop_evidence_out_of_process",
+    }
+    assert evidence["pid"] == 12345
+    assert evidence["memory"]["family_rss_bytes"] == 200
+    assert evidence["telemetry_tail"] == [{"family_rss_bytes": 200}]
+    assert Path(evidence["evidence_path"]).is_file()
+
+
+def test_self_heal_continues_after_evidence_failure_without_blocking_supervisor_loop(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "rt-test"
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def _failed_capture(**kwargs):
+        calls.append(("capture", threading.get_ident()))
+        raise OSError("fixture evidence failure")
+
+    async def _restart(**kwargs):
+        calls.append(("restart", threading.get_ident()))
+        assert kwargs["expected_runtime_instance_id"] == "rt-test"
+        return {"ok": True}
+
+    monkeypatch.setattr(manager, "_runtime_self_heal_decision", lambda: {
+        "reason": "supervisor.runtime.api_unready", "message": "fixture unavailable",
+    })
+    monkeypatch.setattr(manager, "_capture_runtime_stop_evidence", _failed_capture)
+    monkeypatch.setattr(manager, "_persist_runtime_state", lambda: None)
+    monkeypatch.setattr(manager, "restart_runtime", _restart)
+
+    assert asyncio.run(manager._maybe_self_heal_runtime()) is True
+    assert calls[0][0] == "capture"
+    assert calls[0][1] != loop_thread
+    assert calls[1] == ("restart", loop_thread)
+    assert manager._runtime_self_heal_status_payload()["last_evidence"]["evidence_error"] == "OSError"
+
+
 def test_runtime_self_heal_decision_skips_listener_restart_while_update_apply_runs(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")

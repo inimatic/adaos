@@ -712,7 +712,11 @@ def record_incident(
         while len(_INCIDENTS) > _MAX_INCIDENTS and _ORDER:
             old = _ORDER.popleft()
             _INCIDENTS.pop(old, None)
-        return _snapshot_item(item, now_ts=now_ts, include_evidence=True)
+        snapshot_source = _snapshot_source_locked(item)
+    # Rendering/redacting evidence can be expensive (particularly the
+    # process-activity lookback). Never make a control-channel reporter wait
+    # for another thread to render or persist diagnostic evidence.
+    return _snapshot_item(snapshot_source, now_ts=now_ts, include_evidence=True)
 
 
 def record_hub_root_transport_incident(
@@ -1287,6 +1291,22 @@ def record_member_link_stale(
     )
 
 
+def _snapshot_source_locked(item: dict[str, Any]) -> dict[str, Any]:
+    """Capture an incident version while holding the registry's short lock.
+
+    Evidence dictionaries have already been sanitized at admission and are
+    replaced, not mutated, by subsequent records. Only the sample deque is
+    mutated in place. Copy its bounded references and the tags, then perform
+    potentially expensive snapshot rendering outside the lock.
+    """
+    source = dict(item)
+    source["tags"] = list(item.get("tags") or [])
+    samples = item.get("evidence_samples")
+    if isinstance(samples, deque):
+        source["evidence_samples"] = deque(samples, maxlen=_MAX_EVIDENCE_SAMPLES)
+    return source
+
+
 def _snapshot_item(item: dict[str, Any], *, now_ts: float, include_evidence: bool) -> dict[str, Any]:
     last_seen = float(item.get("last_seen_at") or 0.0)
     payload = {
@@ -1327,11 +1347,14 @@ def incident_registry_snapshot(*, limit: int = 50, include_evidence: bool = True
     now_ts = _now()
     max_items = max(1, min(int(limit or 50), 200))
     with _LOCK:
-        items = [
-            _snapshot_item(item, now_ts=now_ts, include_evidence=include_evidence)
-            for item in _INCIDENTS.values()
-        ]
-    items.sort(key=lambda item: float(item.get("last_seen_at") or 0.0), reverse=True)
+        sources = [_snapshot_source_locked(item) for item in _INCIDENTS.values()]
+    sources.sort(key=lambda item: float(item.get("last_seen_at") or 0.0), reverse=True)
+    # The counts still cover every incident, but deep evidence is needed
+    # only for the rows actually returned to the caller.
+    items = [
+        _snapshot_item(item, now_ts=now_ts, include_evidence=include_evidence and index < max_items)
+        for index, item in enumerate(sources)
+    ]
     selected = items[:max_items]
     active_items = [item for item in items if item.get("active")]
     return {
