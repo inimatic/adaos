@@ -206,6 +206,34 @@ async def test_ui_runtime_diagnostics_resolves_log_paths_off_event_loop(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_ui_diagnostics_resolve_ready_plain_attribution_once_after_filtering(monkeypatch, tmp_path):
+    owner = threading.get_ident()
+    lookups = []
+    records = []
+
+    def materialized(webspace_id):
+        assert threading.get_ident() != owner
+        lookups.append(webspace_id)
+        return {"scenario_id": "desktop", "application": {"modals": {"modal-1": {"originSkill": "example_skill"}}}}
+
+    def append(batch):
+        assert threading.get_ident() != owner
+        records.extend(batch)
+
+    monkeypatch.setattr(ui_runtime_diagnostics, "_materialized_attribution", materialized)
+    monkeypatch.setattr(ui_runtime_diagnostics, "_append_records", append)
+    noisy = {"level": "info", "source": "ui.runtime_debug", "code": "render.ok", "message": "noise", "modalId": "modal-1"}
+    useful = {"level": "warning", "source": "ui.modal", "code": "modal.failure", "message": "failure", "modalId": "modal-1", "currentScenario": "desktop"}
+    result = await ingest_ui_runtime_diagnostics({"webspace_id": "desktop", "events": [noisy] * 5})
+    assert result["accepted"] == 0 and lookups == []
+    result = await ingest_ui_runtime_diagnostics({"webspace_id": "desktop", "events": [useful] * 30})
+    assert result["accepted"] == 30 and lookups == ["desktop"]
+    assert {skill for skill, _record in records} == {"example_skill"}
+    result = await ingest_ui_runtime_diagnostics({"webspace_id": "desktop", "events": [{**useful, "currentScenario": "other"}]})
+    assert result["events"][0]["skill_id"] == "__ui_runtime__"
+
+
+@pytest.mark.asyncio
 async def test_ui_runtime_diagnostics_write_skill_scoped_log_and_mcp_can_read_it(tmp_path: Path) -> None:
     paths = PathProvider(tmp_path)
     paths.ensure_tree()

@@ -212,7 +212,7 @@ from adaos.services.bootstrap import (
 from adaos.services.observe import start_observer, stop_observer
 from adaos.services.agent_context import get_ctx
 from adaos.services.router import RouterService
-from adaos.services.reliability import ReadinessStatus, record_runtime_event_loop_lag_sample, set_integration_readiness
+from adaos.services.reliability import ReadinessStatus, set_integration_readiness
 from adaos.services.skill.service_supervisor import get_service_supervisor
 from adaos.services.registry.subnet_directory import get_directory
 from adaos.services.agent_context import get_ctx as _get_ctx
@@ -336,46 +336,12 @@ def _runtime_event_loop_watchdog_report_interval_sec() -> float:
 
 
 async def _runtime_event_loop_lag_monitor() -> None:
-    interval_sec = _runtime_event_loop_lag_interval_sec()
-    threshold_ms = _runtime_event_loop_lag_threshold_ms()
-    loop = asyncio.get_running_loop()
-    monitor_started_at = time.time()
-    next_tick = loop.time() + interval_sec
-    last_warning_at = 0.0
-    while True:
-        await asyncio.sleep(max(0.0, next_tick - loop.time()))
-        observed = loop.time()
-        lag_ms = max(0.0, (observed - next_tick) * 1000.0)
-        record_runtime_event_loop_lag_sample(
-            lag_ms=lag_ms,
-            interval_sec=interval_sec,
-            threshold_ms=threshold_ms,
-            monitor_started_at=monitor_started_at,
-        )
-        now = time.time()
-        if lag_ms >= threshold_ms and now - last_warning_at >= 30.0:
-            last_warning_at = now
-            _runtime_log.warning(
-                "runtime event loop lag exceeded threshold lag_ms=%.1f threshold_ms=%.1f interval_sec=%.3f",
-                lag_ms,
-                threshold_ms,
-                interval_sec,
-            )
-            try:
-                from adaos.services.incident_registry import record_runtime_event_loop_lag
+    from adaos.services.runtime_event_loop_watchdog import monitor_runtime_event_loop_lag
 
-                await asyncio.to_thread(
-                    record_runtime_event_loop_lag,
-                    lag_ms=lag_ms,
-                    threshold_ms=threshold_ms,
-                    interval_sec=interval_sec,
-                )
-            except Exception:
-                _runtime_log.debug("runtime event loop lag incident recording failed", exc_info=True)
-        if observed - next_tick > interval_sec:
-            next_tick = observed + interval_sec
-        else:
-            next_tick += interval_sec
+    await monitor_runtime_event_loop_lag(
+        interval_sec=_runtime_event_loop_lag_interval_sec(),
+        threshold_ms=_runtime_event_loop_lag_threshold_ms(),
+    )
 
 
 async def _runtime_process_activity_monitor() -> None:
@@ -706,23 +672,6 @@ def _yjs_owner_gc_interval_sec() -> float:
     return max(5.0, min(value, 300.0))
 
 
-def _yjs_owner_gc_generation(collection_number: int) -> int:
-    """Choose a bounded collection generation for the owner-thread worker.
-
-    A full collection can block the API event loop for more than a second on
-    long-lived nodes.  Newly unreachable Yjs wrapper cycles begin in the young
-    generation, so collect that generation on every pass while still giving
-    older generations deterministic, substantially less frequent service.
-    """
-
-    number = max(1, int(collection_number))
-    if number % 20 == 0:
-        return 2
-    if number % 4 == 0:
-        return 1
-    return 0
-
-
 def _y_py_loaded() -> bool:
     return any(name == "y_py" or name.startswith("y_py.") for name in sys.modules)
 
@@ -730,40 +679,67 @@ def _y_py_loaded() -> bool:
 async def _yjs_owner_gc_worker(app: FastAPI) -> None:
     """Collect cyclic Yjs wrappers only from the API event-loop owner thread."""
 
+    from adaos.services.runtime_executor import runtime_control_work_pending
+    from adaos.services.yjs.owner_gc import OwnerGcSchedule
+
     owner_thread_id = threading.get_ident()
     interval_sec = _yjs_owner_gc_interval_sec()
+    poll_sec = min(0.1, interval_sec)
+    thresholds = gc.get_threshold()
+    young_threshold = max(128, min(1024, int(thresholds[0] or 700)))
+    middle_threshold = max(10, int(thresholds[1] or 10))
+    schedule = OwnerGcSchedule.start(now=time.monotonic(), base_interval=interval_sec)
     app.state.yjs_owner_gc = {
         "active": True,
         "owner_thread_id": owner_thread_id,
         "interval_sec": interval_sec,
+        "poll_sec": poll_sec,
+        "young_threshold": young_threshold,
+        "middle_threshold": middle_threshold,
         "collections": 0,
         "collected": 0,
     }
     while True:
-        await asyncio.sleep(interval_sec)
-        collection_number = int(app.state.yjs_owner_gc.get("collections") or 0) + 1
-        generation = _yjs_owner_gc_generation(collection_number)
+        await asyncio.sleep(poll_sec)
+        if threading.get_ident() != owner_thread_id:
+            raise RuntimeError("Yjs cyclic collection left its owner thread")
+        counts = gc.get_count()
+        now = time.monotonic()
+        control_busy = runtime_control_work_pending()
+        decision = schedule.choose(
+            now=now, young_count=counts[0], young_threshold=young_threshold,
+            control_busy=control_busy, middle_count=counts[1], middle_threshold=middle_threshold,
+        )
+        if decision is None:
+            continue
+        generation, reason = decision
         started = time.perf_counter()
         collected = int(gc.collect(generation) or 0)
         duration_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        schedule.collected(generation, now=time.monotonic())
         state = app.state.yjs_owner_gc
-        state["collections"] = collection_number
+        state["collections"] = int(state.get("collections") or 0) + 1
         state["collected"] = int(state.get("collected") or 0) + collected
         state[f"generation_{generation}_collections"] = (
             int(state.get(f"generation_{generation}_collections") or 0) + 1
         )
         state["last_generation"] = generation
+        state["last_reason"] = reason
+        state["last_counts_before"] = tuple(counts)
+        state["last_control_busy"] = control_busy
         state["last_collected"] = collected
         state["last_duration_ms"] = duration_ms
+        state["max_duration_ms"] = max(float(state.get("max_duration_ms") or 0.0), duration_ms)
         state["last_completed_at"] = time.time()
-        if threading.get_ident() != owner_thread_id:
-            raise RuntimeError("Yjs cyclic collection left its owner thread")
         if duration_ms >= 250.0:
             logging.getLogger("adaos.yjs.owner_gc").warning(
-                "Yjs owner-thread cyclic collection slow generation=%d duration_ms=%.1f collected=%d",
+                "Yjs owner-thread cyclic collection slow generation=%d duration_ms=%.1f collected=%d reason=%s young_count=%d control_busy=%s",
                 generation,
                 duration_ms,
                 collected,
+                reason,
+                counts[0],
+                control_busy,
             )
 
 
@@ -2305,6 +2281,11 @@ async def _runtime_context(app: FastAPI):
         )
         event_loop_watchdog.start()
     app.state.runtime_event_loop_watchdog = event_loop_watchdog
+    from adaos.services.realtime_sidecar import RealtimeSidecarDiagMonitor
+
+    sidecar_diag_monitor = RealtimeSidecarDiagMonitor()
+    sidecar_diag_monitor.start()
+    app.state.sidecar_diag_monitor = sidecar_diag_monitor
     from adaos.services.runtime_pressure import RuntimePressureMonitor
     pressure_monitor = RuntimePressureMonitor(observe_event_loop=_runtime_event_loop_lag_monitor_enabled(),
                                               shared_state_dir=Path(get_ctx().paths.state_dir()))
@@ -2323,13 +2304,16 @@ async def _runtime_context(app: FastAPI):
         await start_observer()
     # Start Yjs websocket server background task
     try:
+        from adaos.services.yjs.gateway_ws import prewarm_realtime_attachment_dependencies
+        with _StartupTimer("prewarm_realtime_attachment_dependencies"):
+            await asyncio.to_thread(prewarm_realtime_attachment_dependencies)
         with _StartupTimer("start_y_server"):
             await start_y_server()
     except Exception:
         logging.getLogger("adaos.yjs.gateway").warning("failed to start Yjs websocket server", exc_info=True)
     # Start router early so ui.notify/ui.say from boot sequence are routed.
     if runtime_transition_role() != "candidate":
-        delivery_worker.start()
+        await asyncio.to_thread(delivery_worker.start)
     try:
         with _StartupTimer("start_router_service"):
             await router_service.start()
@@ -3027,6 +3011,8 @@ async def _runtime_context(app: FastAPI):
     try:
         yield
     finally:
+        sidecar_diag_monitor.stop()
+        app.state.sidecar_diag_monitor = None
         await asyncio.to_thread(stop_worker, maintenance_service)
         try:
             watchdog = getattr(app.state, "runtime_event_loop_watchdog", None)
@@ -3218,6 +3204,12 @@ async def lifespan(app: FastAPI):
             finally:
                 await lifecycle.stop()
     finally:
+        # Also stop the independent reader if startup failed before the
+        # runtime context entered its normal shutdown finalizer.
+        sidecar_monitor = getattr(app.state, "sidecar_diag_monitor", None)
+        if sidecar_monitor is not None:
+            sidecar_monitor.stop()
+            app.state.sidecar_diag_monitor = None
         if reporting_task:
             reporting_task.cancel()
             try:
@@ -3534,7 +3526,7 @@ async def _wait_for_promoted_service_start_admission(reason: str) -> dict[str, A
 async def _start_service_skills_after_promotion(reason: str) -> None:
     delivery_worker = getattr(app.state, "conversation_delivery_worker", None)
     if delivery_worker is not None:
-        delivery_worker.start()
+        await asyncio.to_thread(delivery_worker.start)
     materialization_task = asyncio.create_task(
         _commit_startup_materializations_after_promotion(reason),
         name="runtime-promote-materialization-commit",

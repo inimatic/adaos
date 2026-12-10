@@ -6641,28 +6641,6 @@ class SupervisorManager:
             self._memory_operations(),
         )
 
-    def _runtime_memory_diagnostics_payload(self) -> dict[str, Any]:
-        try:
-            headers: dict[str, str] = {}
-            if self.token:
-                headers["X-AdaOS-Token"] = self.token
-                headers["Authorization"] = f"Bearer {self.token}"
-            response = requests.get(
-                self.runtime_base_url + "/api/node/memory/diagnostics",
-                headers=headers,
-                timeout=3.0,
-            )
-            payload = response.json()
-            if isinstance(payload, dict):
-                return {
-                    "ok": response.ok,
-                    "status_code": int(response.status_code),
-                    "payload": payload,
-                }
-            return {"ok": response.ok, "status_code": int(response.status_code), "payload_type": type(payload).__name__}
-        except Exception as exc:
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-
     def _recent_reconnect_markers(self) -> dict[str, Any]:
         log_lines = bounded_text_tail_lines(
             realtime_sidecar_log_path(),
@@ -6775,7 +6753,12 @@ class SupervisorManager:
             "transition_role": self._managed_transition_role,
             "memory": attribution,
             "smaps_rollup": _linux_smaps_rollup_snapshot(pid),
-            "runtime_memory_diagnostics": self._runtime_memory_diagnostics_payload(),
+            # Automatic recovery must not enqueue a heap/virtual-address
+            # survey on the unresponsive runtime it is about to retire. An
+            # HTTP client timeout does not cancel that synchronous survey in
+            # Core. Retain out-of-process evidence and leave full runtime
+            # memory diagnostics to an explicit operator investigation.
+            "runtime_memory_diagnostics": {"ok": False, "skipped": "automatic_stop_evidence_out_of_process"},
             "process": _linux_process_state_snapshot(pid),
             "log_files": path_size_snapshot(log_paths),
             "recent_reconnect_markers": self._recent_reconnect_markers(),
@@ -6809,11 +6792,22 @@ class SupervisorManager:
         payload = dict(decision or {})
         reason = str(payload.get("reason") or "supervisor.runtime.unhealthy")
         payload["recorded_at"] = time.time()
-        evidence = self._capture_runtime_stop_evidence(
-            reason=reason,
-            stage="runtime_self_heal_restart",
-            decision=payload,
-        )
+        try:
+            evidence = self._capture_runtime_stop_evidence(
+                reason=reason,
+                stage="runtime_self_heal_restart",
+                decision=payload,
+            )
+        except Exception as exc:
+            # Diagnostic collection must not veto a required recovery.
+            evidence = {
+                "captured_at": time.time(),
+                "reason": reason,
+                "stage": "runtime_self_heal_restart",
+                "runtime_instance_id": self._managed_runtime_instance_id,
+                "evidence_error": type(exc).__name__,
+            }
+            _LOG.warning("failed to collect pre-restart evidence", exc_info=True)
         compact_evidence = _compact_runtime_stop_evidence(evidence)
         payload["pre_restart_evidence"] = compact_evidence
         self._recovery_policy.last_decision = payload
@@ -6846,15 +6840,23 @@ class SupervisorManager:
                 # observing the previous runtime.
                 await observation
                 raise
-        if restart_decision is None:
-            return False
-        if observed_instance != self._managed_runtime_instance_id:
-            return False
-        recorded_decision = self._record_runtime_self_heal_restart(restart_decision)
-        self._last_error = str(recorded_decision.get("message") or "active runtime became unhealthy")
-        self._runtime_unhealthy_since = None
-        self._runtime_unhealthy_kind = None
-        await asyncio.to_thread(self._persist_runtime_state)
+            if restart_decision is None:
+                return False
+            if observed_instance != self._managed_runtime_instance_id:
+                return False
+            # Process attribution, log tails and evidence-file writes belong
+            # to a worker, not the Supervisor's health/control event loop.
+            # Keep the same transition fence until the capture has finished.
+            capture = asyncio.create_task(asyncio.to_thread(self._record_runtime_self_heal_restart, restart_decision))
+            try:
+                recorded_decision = await asyncio.shield(capture)
+            except asyncio.CancelledError:
+                await capture
+                raise
+            self._last_error = str(recorded_decision.get("message") or "active runtime became unhealthy")
+            self._runtime_unhealthy_since = None
+            self._runtime_unhealthy_kind = None
+            await asyncio.to_thread(self._persist_runtime_state)
         try:
             await self.restart_runtime(
                 reason=str(recorded_decision.get("reason") or "supervisor.runtime.unhealthy"),

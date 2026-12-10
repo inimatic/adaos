@@ -84,7 +84,6 @@ from adaos.services.reliability import (
     _state_sync_snapshot,
     hub_member_connection_state_snapshot,
     media_plane_runtime_snapshot,
-    reliability_snapshot,
     sidecar_runtime_snapshot,
     skill_runtime_migration_update_gate_snapshot,
     supervisor_channel_runtime_snapshot,
@@ -8351,29 +8350,22 @@ async def media_file_content(
 
 
 @router.get("/members", dependencies=[Depends(require_token)])
-async def node_members() -> dict[str, Any]:
+def node_members() -> dict[str, Any]:
+    # This endpoint needs only the member inventory read model. Pulling a
+    # complete reliability snapshot used to render incidents, process history
+    # and Yjs diagnostics synchronously on the API owner loop.
     conf = load_config()
     route_mode, connected = route_info(conf.role)
-    lifecycle = runtime_lifecycle_snapshot()
-    reliability = reliability_snapshot(
+    members = hub_member_connection_state_snapshot(
         node_id=conf.node_id,
-        subnet_id=conf.subnet_id,
         role=conf.role,
-        local_ready=is_ready(),
-        node_state=str(lifecycle.get("node_state") or "ready"),
-        draining=bool(lifecycle.get("draining")),
         route_mode=route_mode,
         connected_to_hub=connected,
         node_names=list(getattr(conf, "node_names", []) or []),
     )
-    runtime = reliability.get("runtime") if isinstance(reliability.get("runtime"), dict) else {}
     return {
         "ok": True,
-        "hub_member_connection_state": (
-            runtime.get("hub_member_connection_state")
-            if isinstance(runtime.get("hub_member_connection_state"), dict)
-            else {}
-        ),
+        "hub_member_connection_state": members,
     }
 
 

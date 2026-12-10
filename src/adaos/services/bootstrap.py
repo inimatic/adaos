@@ -826,6 +826,10 @@ class BootstrapService:
         except Exception:
             self._log.debug("continuation shutdown failed", exc_info=True)
         await self._lifecycle.stop()
+        telegram_outbox = getattr(self, "_telegram_outbox", None)
+        if telegram_outbox is not None:
+            await telegram_outbox.close()
+            self._telegram_outbox = None
         status_watchdog = getattr(self, "_status_watchdog", None)
         if status_watchdog is not None:
             try:

@@ -395,7 +395,7 @@ def test_supervised_python_ingress_observation_does_not_depend_on_root_lifecycle
     server = RealtimeSidecarServer(host="127.0.0.1", port=7422)
     owner_thread = threading.get_ident()
     binding = {"source": "supervisor_active_runtime", "runtime_instance_id": "rt-a",
-               "runtime_port": 8777, "transition_role": "active", "observed_at": time.time()}
+               "runtime_host": "127.0.0.1", "runtime_port": 8778, "transition_role": "active", "observed_at": time.time()}
     runtime = {"runtime_api_ready": True, "runtime_binding": binding,
                "runtime_binding_observation": {**binding, "route_admitted": True}}
 
@@ -409,6 +409,8 @@ def test_supervised_python_ingress_observation_does_not_depend_on_root_lifecycle
         monkeypatch.setattr(server, "_runtime_listener_ready_for_lifecycle", ready)
         await server._refresh_local_runtime_binding()
         assert server._diag_snapshot()["runtime_binding"] == binding
+        assert server._diag_snapshot()["route_tunnel_contract"]["ws"]["upstream"]["port"] == 8778
+        assert server._diag_snapshot()["route_tunnel_contract"]["yws"]["upstream"]["port"] == 8778
         assert server._diag_snapshot()["runtime_binding_observation"]["route_admitted"] is True
         assert server._lifecycle_report_status == {}
         ready.return_value = False
@@ -939,8 +941,7 @@ def test_realtime_sidecar_api_serve_uses_configured_local_api_url(
         lambda: SimpleNamespace(local_api_url="http://127.0.0.1:8777"),
     )
 
-    assert realtime_sidecar_mod._route_tunnel_upstream_host() == "127.0.0.1"
-    assert realtime_sidecar_mod._route_tunnel_upstream_port() == 8777
+    assert realtime_sidecar_mod._read_route_tunnel_upstream_endpoint() == ("127.0.0.1", 8777)
 
 
 def test_realtime_sidecar_supervisor_ignores_direct_local_api_url(
@@ -954,7 +955,7 @@ def test_realtime_sidecar_supervisor_ignores_direct_local_api_url(
         lambda: SimpleNamespace(local_api_url="http://127.0.0.1:8777"),
     )
 
-    assert realtime_sidecar_mod._route_tunnel_upstream_port() == 8778
+    assert realtime_sidecar_mod._read_route_tunnel_upstream_endpoint() == ("127.0.0.1", 8778)
 
 
 def test_realtime_sidecar_route_tunnel_refreshes_upstream_after_slot_switch(
@@ -1380,7 +1381,6 @@ def test_realtime_sidecar_route_tunnel_ws_bases_use_fresh_supervisor_owned_diag(
     )
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_diag_path", lambda: diag_path)
     realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
-    realtime_sidecar_mod._ROUTE_TUNNEL_DIAG_CACHE.update({"checked_at": 0.0, "record_ts": 0.0, "contract": {}})
 
     assert realtime_sidecar_mod.realtime_sidecar_route_tunnel_ws_bases(path="/ws") == ["ws://127.0.0.1:17423"]
     assert realtime_sidecar_mod.realtime_sidecar_route_tunnel_ws_bases(path="/yws") == ["ws://127.0.0.1:17424"]
@@ -1414,7 +1414,6 @@ def test_realtime_sidecar_route_tunnel_ws_bases_reject_stale_supervisor_diag(
     )
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_diag_path", lambda: diag_path)
     realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
-    realtime_sidecar_mod._ROUTE_TUNNEL_DIAG_CACHE.update({"checked_at": 0.0, "record_ts": 0.0, "contract": {}})
 
     assert realtime_sidecar_mod.realtime_sidecar_route_tunnel_ws_bases(path="/ws") == []
 
@@ -1453,6 +1452,46 @@ def test_realtime_sidecar_diag_cache_does_not_block_asyncio_owner_loop(
         assert current["refresh_total"] == 1
 
     asyncio.run(_run())
+
+
+def test_owner_route_contract_never_reads_supervisor_state_or_http(monkeypatch, tmp_path):
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.delenv("ADAOS_REALTIME_CHILD", raising=False)
+    monkeypatch.setenv("ADAOS_RUNTIME_PORT", "8777")
+    diag_path = tmp_path / "realtime_sidecar.jsonl"
+    contract = {
+        kind: {
+            "current_owner": "sidecar", "handoff_ready": True,
+            "listener": {"host": "127.0.0.1", "port": port},
+            "upstream": {"host": "127.0.0.1", "port": 8778},
+        }
+        for kind, port in (("ws", 7423), ("yws", 7424))
+    }
+    diag_path.write_text(json.dumps({"ts": time.time(), "route_tunnel_contract": contract}) + "\n")
+    monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_diag_path", lambda: diag_path)
+    realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
+    realtime_sidecar_mod.realtime_sidecar_diag_cache_snapshot()
+
+    def forbidden():
+        pytest.fail("owner-loop route diagnostics must not read Supervisor state or HTTP")
+
+    monkeypatch.setattr(realtime_sidecar_mod, "_route_tunnel_supervisor_state_endpoint", forbidden)
+    monkeypatch.setattr(realtime_sidecar_mod, "_route_tunnel_supervisor_http_endpoint", forbidden)
+
+    async def exercise():
+        realtime_sidecar_mod._reset_route_tunnel_runtime_state()
+        for _ in range(20):
+            result = realtime_sidecar_mod.realtime_sidecar_route_tunnel_contract()
+            assert result["ws"]["upstream"]["port"] == 8778
+            assert result["yws"]["upstream"]["port"] == 8778
+            assert result["ws"]["current_owner"] == "sidecar"
+            await asyncio.sleep(0)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
 
 
 @pytest.mark.parametrize(

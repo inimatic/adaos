@@ -80,11 +80,15 @@ from adaos.services.agent_context import get_ctx as get_agent_ctx
 from adaos.services.runtime_executor import (
     BROWSER_CONTROL_BUSY_CLOSE_REASON,
     BrowserControlBusy, run_runtime_browser_control, run_runtime_attachment_control,
+    runtime_attachment_pending_limit,
 )
 
 router = APIRouter()
 _log = logging.getLogger("adaos.events_ws")
 _ylog = logging.getLogger("adaos.yjs.gateway")
+_YWS_PRE_ADMISSION_LOCK = threading.Lock()
+_YWS_PRE_ADMISSION_ACTIVE = 0
+_YWS_PRE_ADMISSION_STATS = {"peak": 0, "rejected_total": 0, "timeout_total": 0}
 
 
 def _is_control_flow_base_exception(exc: BaseException) -> bool:
@@ -6971,6 +6975,7 @@ def _build_gateway_transport_snapshot(*, now_ts: float | None = None) -> dict[st
     yws_state = state.get("yws") if isinstance(state.get("yws"), dict) else None
     if yws_state is not None:
         yws_state.update(_yws_storm_snapshot(now))
+        yws_state["pre_admission"] = _yws_pre_admission_snapshot()
     ws_state = state.get("ws") if isinstance(state.get("ws"), dict) else None
     if ws_state is not None:
         ws_state["send_queue"] = _ws_event_send_snapshot()
@@ -10006,6 +10011,20 @@ async def _finalize_room_bootstrap_rebuild_status(
         )
 
 
+def prewarm_realtime_attachment_dependencies() -> None:
+    """Cold imports belong to startup I/O, not the first carrier upgrade."""
+    import importlib
+
+    for module in (
+        "adaos.apps.api.desktop_access",
+        "adaos.services.desktop_access",
+        "adaos.services.policy.caller",
+        "adaos.services.yjs.sidecar_authority",
+        "adaos.services.access_links",
+    ):
+        importlib.import_module(module)
+
+
 async def start_y_server() -> None:
     """
     Ensure the shared Y websocket server background task is running.
@@ -10648,29 +10667,56 @@ async def _flush_pending_effective_repair_replays(
         await asyncio.sleep(float(_YROOM_EFFECTIVE_REPAIR_REPLAY_INTERVAL_SEC))
 
 
-async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
-    """
-    Internal Yjs sync handler used by both /yws and /yws/<room> routes.
+def _reserve_yws_pre_admission() -> bool:
+    global _YWS_PRE_ADMISSION_ACTIVE
+    limit = runtime_attachment_pending_limit()
+    with _YWS_PRE_ADMISSION_LOCK:
+        if _YWS_PRE_ADMISSION_ACTIVE >= limit:
+            _YWS_PRE_ADMISSION_STATS["rejected_total"] += 1
+            return False
+        _YWS_PRE_ADMISSION_ACTIVE += 1
+        _YWS_PRE_ADMISSION_STATS["peak"] = max(_YWS_PRE_ADMISSION_STATS["peak"], _YWS_PRE_ADMISSION_ACTIVE)
+        return True
 
-    Dev policy:
-      - if a room segment is present in the path, it is treated as webspace_id;
-      - otherwise, fallback to ?ws=<webspace_id> query param;
-      - default is "default".
-    """
-    params: Dict[str, str] = dict(websocket.query_params)
-    webspace_id = _coerce_gateway_webspace_id(room or params.get("ws"))
+
+def _release_yws_pre_admission() -> None:
+    global _YWS_PRE_ADMISSION_ACTIVE
+    with _YWS_PRE_ADMISSION_LOCK:
+        _YWS_PRE_ADMISSION_ACTIVE -= 1
+
+
+def _yws_pre_admission_snapshot() -> dict[str, Any]:
+    limit = runtime_attachment_pending_limit()
+    with _YWS_PRE_ADMISSION_LOCK:
+        return {"active": _YWS_PRE_ADMISSION_ACTIVE, "limit": limit, **_YWS_PRE_ADMISSION_STATS}
+
+
+async def _prepare_yws_admission(
+    websocket: WebSocket, webspace_id: str, params: dict[str, str], *, physical_upgrade_ms: float,
+) -> tuple[Any, ...] | None:
+    """Authorize an already-upgraded carrier without touching document state."""
+    admission_started = time.perf_counter()
+    admission_phases: dict[str, float] = {}
+    phase_started = admission_started
+
+    def mark_admission_phase(name: str) -> None:
+        nonlocal phase_started
+        now = time.perf_counter()
+        admission_phases[name] = round((now - phase_started) * 1000, 3)
+        phase_started = now
+
     from adaos.apps.api.desktop_access import connection_principal
-    from adaos.services.desktop_access import watch_desktop_access
     from adaos.services.policy.caller import CallerAccessDenied
     try:
         desktop_principal = await run_runtime_attachment_control(connection_principal, websocket)
+        mark_admission_phase("principal")
         await _require_gateway_desktop_access(desktop_principal, webspace_id, attachment=True)
+        mark_admission_phase("desktop_access")
     except BrowserControlBusy:
-        await _close_browser_control_busy(websocket)
+        await _close_browser_control_busy(websocket, accepted=True)
         return
     except (CallerAccessDenied, ValueError):
-        if await _accept_websocket(websocket, channel="yws.desktop_access_denied"):
-            await websocket.close(code=1008, reason="desktop_access_denied")
+        await websocket.close(code=1008, reason="desktop_access_denied")
         return
     from adaos.services.yjs.sidecar_authority import (
         SidecarYjsAuthorityError, assert_python_yjs_write_authority,
@@ -10679,9 +10725,9 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         # An authoritative sidecar room cannot be read from or written to a
         # stale Core gateway merely by choosing another WebSocket endpoint.
         await assert_python_yjs_write_authority(webspace_id)
+        mark_admission_phase("authority")
     except SidecarYjsAuthorityError:
-        if await _accept_websocket(websocket, channel="yws.authority_fenced"):
-            await websocket.close(code=1012,reason="yjs_authority_changed")
+        await websocket.close(code=1012,reason="yjs_authority_changed")
         return
     dev_id = params.get("dev") or "unknown"
     attempt_id = _next_yws_attempt_id(webspace_id, dev_id)
@@ -10711,15 +10757,13 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             development_access=(str(params.get("adaos_development_access") or "").strip() == "1"
                                 or bool(desktop_principal.session_id)),
         )
+        mark_admission_phase("development_policy")
     except BrowserControlBusy:
-        await _close_browser_control_busy(websocket)
+        await _close_browser_control_busy(websocket, accepted=True)
         return
     if development_denied:
-        if await _accept_websocket(websocket, channel="yws.development_access_denied"):
-            try:
-                await websocket.close(code=1008, reason="development_access_required")
-            except Exception:
-                pass
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1008, reason="development_access_required")
         return
 
     if _ws_trace_enabled():
@@ -10756,28 +10800,81 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
                 )
             except Exception:
                 pass
-            # Accept before closing so browsers receive a real close event with
-            # a policy reason. Closing before accept is exposed as an opaque 403
-            # in Chrome/WebView, which lets y-websocket keep reconnecting.
-            if await _accept_websocket(websocket, channel="yws.auth_denied"):
-                try:
-                    close_code, close_reason = _browser_env_rejected_yws_close(reason_token)
-                    await websocket.close(code=close_code, reason=close_reason)
-                    _remember_yws_attempt(attempt_id, "closed", close_code=close_code, close_reason=close_reason)
-                except Exception:
-                    pass
+            # The accepted physical carrier delivers the typed policy denial.
+            try:
+                close_code, close_reason = _browser_env_rejected_yws_close(reason_token)
+                await websocket.close(code=close_code, reason=close_reason)
+                _remember_yws_attempt(attempt_id, "closed", close_code=close_code, close_reason=close_reason)
+            except Exception:
+                pass
             return
     except BrowserControlBusy:
         # Do not let executor saturation fall through the legacy link-policy
         # storage-error recovery. No attachment was admitted.
-        await _close_browser_control_busy(websocket)
+        await _close_browser_control_busy(websocket, accepted=True)
         return
     except Exception:
         _ylog.debug("browser access policy check failed webspace=%s dev=%s attempt=%s", webspace_id, dev_id, attempt_id, exc_info=True)
         # Storage unavailability is not a current permission decision.
         # Keep reconnect retryable without admitting an unverified writer.
-        await _close_browser_control_busy(websocket)
+        await _close_browser_control_busy(websocket, accepted=True)
         return
+    mark_admission_phase("link_policy")
+    admission_ms = (time.perf_counter() - admission_started) * 1000
+    if admission_ms >= 250:
+        _ylog.warning(
+            "yws logical admission slow webspace=%s physical_upgrade_ms=%.1f admission_ms=%.1f phases=%s",
+            webspace_id, physical_upgrade_ms, admission_ms, admission_phases,
+        )
+    return (desktop_principal, dev_id, attempt_id, client_attempt_id,
+            browser_session_id, browser_page_id, browser_metadata)
+
+
+async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
+    """
+    Internal Yjs sync handler used by both /yws and /yws/<room> routes.
+
+    Dev policy:
+      - if a room segment is present in the path, it is treated as webspace_id;
+      - otherwise, fallback to ?ws=<webspace_id> query param;
+      - default is "default".
+    """
+    params: Dict[str, str] = dict(websocket.query_params)
+    webspace_id = _coerce_gateway_webspace_id(room or params.get("ws"))
+    # As on /ws, establish the physical carrier before asynchronous access
+    # observations. A sidecar's HTTP upgrade budget is not the logical
+    # document-admission budget. Nothing is read from or sent to the room,
+    # and no client is registered, until all existing checks below succeed.
+    preflight_started = time.perf_counter()
+    if not await _accept_websocket(websocket, channel="yws"):
+        return
+    if not _reserve_yws_pre_admission():
+        await _close_browser_control_busy(websocket, accepted=True)
+        return
+    try:
+        # Reuse the existing first-message latency budget as a hard ceiling
+        # for pending logical admission. The underlying native executor
+        # retains its pending count until the actual worker finishes.
+        budget_s = max(0.25, min(12.0, _YWS_FIRST_MESSAGE_TIMEOUT_S or 12.0))
+        async with asyncio.timeout(budget_s):
+            admission = await _prepare_yws_admission(
+                websocket, webspace_id, params,
+                physical_upgrade_ms=(time.perf_counter() - preflight_started) * 1000,
+            )
+    except asyncio.TimeoutError:
+        with _YWS_PRE_ADMISSION_LOCK:
+            _YWS_PRE_ADMISSION_STATS["timeout_total"] += 1
+        _ylog.warning("yws logical admission budget exceeded webspace=%s budget_s=%.3f", webspace_id, budget_s)
+        await _close_browser_control_busy(websocket, accepted=True)
+        return
+    finally:
+        _release_yws_pre_admission()
+    if admission is None:
+        return
+    (desktop_principal, dev_id, attempt_id, client_attempt_id,
+     browser_session_id, browser_page_id, browser_metadata) = admission
+    from adaos.services.desktop_access import watch_desktop_access
+
     if not _yws_direct_transport_enabled():
         try:
             from adaos.services.access_links import touch_browser_session
@@ -10792,16 +10889,15 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             )
         except Exception:
             pass
-        if await _accept_websocket(websocket, channel="yws.disabled"):
-            try:
-                hold_s = _yws_disabled_reject_hold_sec()
-                if hold_s > 0.0:
-                    await asyncio.sleep(min(hold_s, 120.0))
-                close_reason = "yws_guard_direct_yws_disabled"
-                await websocket.close(code=1013, reason=close_reason)
-                _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=close_reason)
-            except Exception:
-                pass
+        try:
+            hold_s = _yws_disabled_reject_hold_sec()
+            if hold_s > 0.0:
+                await asyncio.sleep(min(hold_s, 120.0))
+            close_reason = "yws_guard_direct_yws_disabled"
+            await websocket.close(code=1013, reason=close_reason)
+            _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=close_reason)
+        except Exception:
+            pass
         return
     # Recover a failed shared server before reconnect-storm admission. If the
     # guard rejects this particular socket, the next admitted attempt still
@@ -10814,8 +10910,6 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         browser_session_id=browser_session_id,
         client_attempt_id=client_attempt_id or None,
     )
-    if not await _accept_websocket(websocket, channel="yws"):
-        return
     guard_reason, guard_diag = _yws_guard_reject_reason(
         webspace_id,
         dev_id,

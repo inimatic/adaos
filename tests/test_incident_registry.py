@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -438,6 +440,70 @@ def test_incident_registry_persists_and_loads_snapshot(tmp_path) -> None:
     assert loaded["loaded"] == 1
     assert snapshot["total"] == 1
     assert snapshot["items"][0]["domain"] == "member:member-1"
+
+
+def test_slow_evidence_render_does_not_block_a_control_channel_record(monkeypatch) -> None:
+    first = incidents.record_incident(
+        incident_class="fixture", signal="root.session", evidence={"revision": 1}, ts=10.0,
+    )
+    rendering = threading.Event()
+    release = threading.Event()
+    original = incidents._snapshot_item
+    snapshot_thread = None
+
+    def _slow_render(item, *, now_ts, include_evidence):
+        if threading.get_ident() == snapshot_thread and include_evidence:
+            rendering.set()
+            assert release.wait(10)
+        return original(item, now_ts=now_ts, include_evidence=include_evidence)
+
+    def _read():
+        nonlocal snapshot_thread
+        snapshot_thread = threading.get_ident()
+        return incidents.incident_registry_snapshot()
+
+    monkeypatch.setattr(incidents, "_snapshot_item", _slow_render)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reading = pool.submit(_read)
+        try:
+            assert rendering.wait(5)
+            writing = pool.submit(
+                incidents.record_incident,
+                incident_class="fixture", signal="root.session", evidence={"revision": 2}, ts=20.0,
+            )
+            # The read deliberately remains blocked until the write returns.
+            # Rendering process-lookback evidence is not a registry mutation.
+            second = writing.result(timeout=5)
+            assert second["id"] == first["id"]
+            assert second["occurrence_count"] == 2
+        finally:
+            release.set()
+        frozen = reading.result(timeout=5)["items"][0]
+    assert frozen["occurrence_count"] == 1
+    assert frozen["latest_evidence"] == {"revision": 1}
+    assert len(frozen["evidence_samples"]) == 1
+    current = incidents.incident_registry_snapshot()["items"][0]
+    assert current["latest_evidence"] == {"revision": 2}
+    assert len(current["evidence_samples"]) == 2
+
+
+def test_snapshot_renders_deep_evidence_only_for_returned_rows(monkeypatch) -> None:
+    incidents.record_incident(incident_class="fixture", signal="old", ts=10.0)
+    incidents.record_incident(incident_class="fixture", signal="new", ts=20.0)
+    original = incidents._snapshot_item
+    rendered_evidence = []
+
+    def _render(item, *, now_ts, include_evidence):
+        if include_evidence:
+            rendered_evidence.append(item["signal"])
+        return original(item, now_ts=now_ts, include_evidence=include_evidence)
+
+    monkeypatch.setattr(incidents, "_snapshot_item", _render)
+    snapshot = incidents.incident_registry_snapshot(limit=1)
+    assert snapshot["total"] == 2
+    assert snapshot["counts"]["by_class"] == {"fixture": 2}
+    assert snapshot["items"][0]["signal"] == "new"
+    assert rendered_evidence == ["new"]
 
 
 def test_incident_registry_preserves_typed_nested_process_evidence(tmp_path):

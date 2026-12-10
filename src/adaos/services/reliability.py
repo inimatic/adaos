@@ -455,11 +455,15 @@ def _new_event_loop_lag_runtime() -> dict[str, Any]:
         "breach_total": 0,
         "last_breach_at": None,
         "last_breach_ms": None,
+        "diagnostic_work": {},
         "status": "unknown",
     }
 
 
 _EVENT_LOOP_LAG_RUNTIME: dict[str, Any] = _new_event_loop_lag_runtime()
+# Sampling the control loop must not wait for a full channel/incident
+# projection under the general reliability lock.
+_EVENT_LOOP_TELEMETRY_LOCK = threading.RLock()
 
 
 def _new_event_loop_watchdog_runtime() -> dict[str, Any]:
@@ -475,6 +479,8 @@ def _new_event_loop_watchdog_runtime() -> dict[str, Any]:
         "last_probe_at": None,
         "last_ack_at": None,
         "last_probe_ms": None,
+        "last_observer_delay_ms": None,
+        "max_observer_delay_ms": 0.0,
         "probe_total": 0,
         "stall_total": 0,
         "last_stall_at": None,
@@ -483,6 +489,7 @@ def _new_event_loop_watchdog_runtime() -> dict[str, Any]:
         "current_stall": None,
         "last_completed_stall": None,
         "recent_stalls": [],
+        "diagnostic_work": {},
         "status": "unknown",
     }
 
@@ -1454,10 +1461,11 @@ def reset_reliability_runtime_state() -> None:
         _HUB_ROOT_TRANSPORT_HISTORY.clear()
         _HUB_ROOT_PROTOCOL_RUNTIME.clear()
         _HUB_ROOT_PROTOCOL_RUNTIME.update(_new_protocol_runtime())
-        _EVENT_LOOP_LAG_RUNTIME.clear()
-        _EVENT_LOOP_LAG_RUNTIME.update(_new_event_loop_lag_runtime())
-        _EVENT_LOOP_WATCHDOG_RUNTIME.clear()
-        _EVENT_LOOP_WATCHDOG_RUNTIME.update(_new_event_loop_watchdog_runtime())
+        with _EVENT_LOOP_TELEMETRY_LOCK:
+            _EVENT_LOOP_LAG_RUNTIME.clear()
+            _EVENT_LOOP_LAG_RUNTIME.update(_new_event_loop_lag_runtime())
+            _EVENT_LOOP_WATCHDOG_RUNTIME.clear()
+            _EVENT_LOOP_WATCHDOG_RUNTIME.update(_new_event_loop_watchdog_runtime())
         _SUPERVISOR_SNAPSHOT_CACHE.update(
             {
                 "key": (),
@@ -1477,6 +1485,7 @@ def record_runtime_event_loop_lag_sample(
     interval_sec: float,
     threshold_ms: float,
     monitor_started_at: float | None = None,
+    diagnostic_work: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     try:
@@ -1492,7 +1501,7 @@ def record_runtime_event_loop_lag_sample(
     except Exception:
         normalized_threshold_ms = 250.0
     breached = normalized_lag_ms >= normalized_threshold_ms
-    with _LOCK:
+    with _EVENT_LOOP_TELEMETRY_LOCK:
         state = _EVENT_LOOP_LAG_RUNTIME
         if monitor_started_at is not None and not state.get("monitor_started_at"):
             state["monitor_started_at"] = float(monitor_started_at)
@@ -1507,12 +1516,14 @@ def record_runtime_event_loop_lag_sample(
             state["last_breach_at"] = now
             state["last_breach_ms"] = normalized_lag_ms
         state["status"] = "blocked" if breached else "nominal"
+        if diagnostic_work is not None:
+            state["diagnostic_work"] = dict(diagnostic_work)
         return dict(state)
 
 
 def runtime_event_loop_lag_snapshot() -> dict[str, Any]:
     now = time.time()
-    with _LOCK:
+    with _EVENT_LOOP_TELEMETRY_LOCK:
         state = dict(_EVENT_LOOP_LAG_RUNTIME)
     state["last_sample_ago_s"] = _round_age(now, state.get("last_sample_at"))
     state["last_breach_ago_s"] = _round_age(now, state.get("last_breach_at"))
@@ -1529,7 +1540,7 @@ def set_runtime_event_loop_watchdog_state(
     threshold_ms: float | None = None,
 ) -> dict[str, Any]:
     now = time.time()
-    with _LOCK:
+    with _EVENT_LOOP_TELEMETRY_LOCK:
         state = _EVENT_LOOP_WATCHDOG_RUNTIME
         state["running"] = bool(running)
         if running:
@@ -1555,13 +1566,21 @@ def record_runtime_event_loop_watchdog_probe(
     elapsed_ms: float,
     stalled: bool,
     completed_stall: bool = False,
+    observer_delay_ms: float | None = None,
+    diagnostic_work: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     normalized_elapsed_ms = round(max(0.0, float(elapsed_ms)), 3)
-    with _LOCK:
+    with _EVENT_LOOP_TELEMETRY_LOCK:
         state = _EVENT_LOOP_WATCHDOG_RUNTIME
         state["last_probe_at"] = now
         state["last_probe_ms"] = normalized_elapsed_ms
+        if observer_delay_ms is not None:
+            delay = round(max(0.0, float(observer_delay_ms)), 3)
+            state["last_observer_delay_ms"] = delay
+            state["max_observer_delay_ms"] = max(float(state.get("max_observer_delay_ms") or 0.0), delay)
+        if diagnostic_work is not None:
+            state["diagnostic_work"] = dict(diagnostic_work)
         state["probe_total"] = int(state.get("probe_total") or 0) + 1
         if stalled:
             state["stall_total"] = int(state.get("stall_total") or 0) + 1
@@ -1590,7 +1609,7 @@ def record_runtime_event_loop_watchdog_stall_evidence(
     normalized_elapsed_ms = round(max(0.0, float(elapsed_ms)), 3)
     frames = [dict(item) for item in (stack_frames or []) if isinstance(item, dict)][-40:]
     candidates = [dict(item) for item in (skill_candidates or []) if isinstance(item, dict)][:25]
-    with _LOCK:
+    with _EVENT_LOOP_TELEMETRY_LOCK:
         state = _EVENT_LOOP_WATCHDOG_RUNTIME
         current = dict(state.get("current_stall") or {})
         if not frames and isinstance(current.get("last_stack"), list):
@@ -1695,7 +1714,7 @@ def _event_loop_stack_signature(value: Any, *, limit: int = 16) -> list[dict[str
 
 def runtime_event_loop_watchdog_snapshot() -> dict[str, Any]:
     now = time.time()
-    with _LOCK:
+    with _EVENT_LOOP_TELEMETRY_LOCK:
         state = dict(_EVENT_LOOP_WATCHDOG_RUNTIME)
     state["last_probe_ago_s"] = _round_age(now, state.get("last_probe_at"))
     state["last_ack_ago_s"] = _round_age(now, state.get("last_ack_at"))

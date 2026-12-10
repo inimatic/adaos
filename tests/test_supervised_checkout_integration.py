@@ -1,7 +1,9 @@
 """Opt-in real checkout Supervisor/Core/sidecar lifecycle on isolated ports."""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -20,6 +22,121 @@ pytestmark = pytest.mark.skipif(
 )
 ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "isolated-supervisor-fixture-token"
+
+
+def qualify_local_carriers_under_load(*, core: int, ws: int, yws: int, read_ingress,
+                                      ingress_ready, read_sidecar_observation, seconds: float) -> dict:
+    """Real read receipts and Yjs sync alongside ordinary diagnostic traffic."""
+    from concurrent.futures import ThreadPoolExecutor
+    import y_py as Y
+    from websockets.sync.client import connect
+    from ypy_websocket.yutils import create_sync_step1_message, read_message
+
+    started_at = time.time()
+    # CPython 3.11 on Windows can quantize monotonic() measurements to
+    # the system tick; perf_counter() measures actual carrier receipts.
+    deadline = time.perf_counter() + seconds
+
+    def summarize(samples):
+        ordered = sorted(samples)
+        return {"count": len(samples), "p50_ms": ordered[(len(ordered) - 1) // 2] if ordered else None,
+                "p95_ms": ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
+                "max_ms": max(ordered, default=None), "samples_ms": samples}
+
+    def commands():
+        samples = []
+        with connect(f"ws://127.0.0.1:{ws}/ws?token={TOKEN}", proxy=None,
+                     open_timeout=5, close_timeout=1) as peer:
+            while time.perf_counter() < deadline:
+                started = time.perf_counter()
+                command_id = f"fixture.p0.{len(samples)}"
+                peer.send(json.dumps({"ch": "events", "t": "cmd", "id": command_id,
+                                      "kind": "platform.notifications.get", "payload": {"webspace_id": "desktop"}}))
+                cutoff = started + 3.0
+                while True:
+                    message = json.loads(peer.recv(timeout=max(0.01, cutoff - time.perf_counter())))
+                    if message.get("ch") == "events" and message.get("t") == "ack" and message.get("id") == command_id:
+                        assert message.get("ok") is True
+                        samples.append(round((time.perf_counter() - started) * 1000, 2))
+                        break
+                    assert time.perf_counter() < cutoff, "missing command receipt under load"
+                time.sleep(0.25)
+        return summarize(samples)
+
+    def sync():
+        samples = []
+        document = Y.YDoc()
+        with connect(f"ws://127.0.0.1:{yws}/yws/desktop?token={TOKEN}&dev=fixture-p0-load",
+                     proxy=None, open_timeout=5, close_timeout=1, max_size=64 << 20) as peer:
+            while time.perf_counter() < deadline:
+                started = time.perf_counter()
+                peer.send(create_sync_step1_message(Y.encode_state_vector(document)))
+                cutoff = started + 3.0
+                while True:
+                    message = peer.recv(timeout=max(0.01, cutoff - time.perf_counter()))
+                    if isinstance(message, bytes) and message[:2] == b"\x00\x01":
+                        Y.apply_update(document, read_message(message[2:]))
+                        samples.append(round((time.perf_counter() - started) * 1000, 2))
+                        break
+                    assert time.perf_counter() < cutoff, "missing Yjs Step2 under load"
+                time.sleep(0.75)
+        return summarize(samples)
+
+    def discovery():
+        samples = []
+        states = {"ready": 0, "waiting": 0, "unavailable": 0}
+        non_ready = []
+        while time.perf_counter() < deadline:
+            started = time.perf_counter()
+            try:
+                contract = read_ingress()
+            except (requests.RequestException, ValueError):
+                contract = None
+            state = "ready" if ingress_ready(contract) else "waiting" if contract else "unavailable"
+            states[state] += 1
+            samples.append(round((time.perf_counter() - started) * 1000, 2))
+            if state != "ready":
+                non_ready.append({"at": time.time(), "contract": contract,
+                                  "sidecar": read_sidecar_observation()})
+            time.sleep(0.25)
+        return {**summarize(samples), "states": states, "non_ready": non_ready}
+
+    def diagnostics():
+        counts = {"ui_diagnostics": 0, "members": 0, "reliability": 0}
+        with requests.Session() as http:
+            http.trust_env = False
+            http.headers.update({"X-AdaOS-Token": TOKEN})
+            base = f"http://127.0.0.1:{core}/api/node"
+            events = [{"level": "warning", "source": "ui.modal", "code": "fixture.observation",
+                       "message": "Synthetic diagnostic load", "modalId": f"fixture-{index}",
+                       "details": {"sample": "x" * 2048}} for index in range(30)]
+            while time.perf_counter() < deadline:
+                response = http.post(base + "/ui/diagnostics", json={"webspace_id": "desktop", "events": events}, timeout=10)
+                response.raise_for_status()
+                assert response.json()["accepted"] == len(events)
+                counts["ui_diagnostics"] += 1
+                response = http.get(base + "/members", timeout=10)
+                response.raise_for_status()
+                counts["members"] += 1
+                if counts["members"] % 4 == 0:
+                    response = http.get(base + "/reliability", timeout=10)
+                    response.raise_for_status()
+                    counts["reliability"] += 1
+                time.sleep(0.2)
+        return counts
+
+    result = {"seconds": seconds, "started_at": started_at}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {name: pool.submit(function) for name, function in (
+            ("commands", commands), ("sync", sync), ("discovery", discovery), ("diagnostics", diagnostics),
+        )}
+        for name, pending in futures.items():
+            try:
+                result[name] = pending.result()
+            except Exception as exc:
+                result[name] = {"error": f"{type(exc).__name__}: {exc}"}
+    result["completed_at"] = time.time()
+    return result
 
 
 def checkout_snapshot() -> dict:
@@ -239,13 +356,70 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
         assert_source_intact()
         assert result.returncode == 0, (result.stdout + result.stderr)[-6000:]
 
+    def latest_sidecar_record():
+        try:
+            with (base / "sidecar.jsonl").open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - 128 * 1024), os.SEEK_SET)
+                rows = handle.read().splitlines()
+            for line in reversed(rows):
+                try:
+                    record = json.loads(line)
+                    if isinstance(record, dict):
+                        return record
+                except ValueError:
+                    continue
+        except OSError:
+            pass
+        return {}
+
+    def route_observation(record=None):
+        if record is None:
+            record = latest_sidecar_record()
+        contract = record.get("route_tunnel_contract") or {}
+        return {
+            "ts": record.get("ts"),
+            "pid": record.get("pid"),
+            "runtime_binding": record.get("runtime_binding"),
+            "runtime_binding_observation": record.get("runtime_binding_observation"),
+            "routes": {
+                kind: {key: (contract.get(kind) or {}).get(key) for key in (
+                    "listener_ready", "handoff_ready", "upstream", "current_owner",
+                )} for kind in ("ws", "yws")
+            },
+        }
+
+    def load_sidecar_observations(load):
+        # Independent evidence, not just the readiness asserted by the
+        # browser-facing discovery API. A single admitted observation
+        # must never disagree with one of its own upstream routes.
+        total = 0
+        inconsistent = []
+        with (base / "sidecar.jsonl").open("rb") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                ts = record.get("ts", 0)
+                if not load["started_at"] <= ts <= load["completed_at"]:
+                    continue
+                view = route_observation(record)
+                total += 1
+                ws_upstream = view["routes"]["ws"]["upstream"] or {}
+                yws_upstream = view["routes"]["yws"]["upstream"] or {}
+                if (ws_upstream.get("host"), ws_upstream.get("port")) != (
+                    yws_upstream.get("host"), yws_upstream.get("port")
+                ):
+                    inconsistent.append(view)
+        return {"total": total, "inconsistent": inconsistent}
+
     def sidecar_binding(value):
         proc = (value.get("sidecar") or {}).get("process") or {}
         if not proc.get("listener_running") or not proc.get("managed_alive"):
             return None
         try:
-            rows = (base / "sidecar.jsonl").read_bytes().splitlines()
-            diagnostic = json.loads(rows[-1])
+            diagnostic = latest_sidecar_record()
             pid = int(diagnostic["pid"])
             epoch = diagnostic["transport_epoch"]
             if epoch and fixture_owns(pid):
@@ -340,7 +514,15 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                 "runtime_state": value.get("runtime_state"), "managed_matches_source": value.get("managed_matches_source"),
                 "resource_admission": admission}
 
-    receipt = {"profile": "supervised_checkout", "sidecar_implementation": implementation, "steps": []}
+    receipt = {"profile": "supervised_checkout", "sidecar_implementation": implementation,
+               "core_revision": source_before["head"][0], "steps": []}
+    if implementation == "go":
+        with Path(binary).open("rb") as handle:
+            receipt["go_binary_sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
+        receipt["go_gitlink"] = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD:src/adaos/integrations/adaosd"],
+            text=True, timeout=15,
+        ).strip()
     with (tmp_path / "supervisor.log").open("ab") as log:
         def launch_supervisor(*, explicit_start=False):
             return subprocess.Popen(
@@ -383,6 +565,29 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                 return bool(contract and all(route["state"] == "ready" for route in contract["routes"].values()))
 
             receipt["steps"][-1]["ingress"] = wait_until(read_ingress, ingress_ready, label="verified initial ingress")
+            load_seconds = float(os.getenv("ADAOS_E2E_P0_LOAD_S") or "0")
+            if load_seconds > 0:
+                receipt["warm_command_ms"] = read_only_command_receipt()
+                receipt["warm_initial_sync_ms"] = initial_yws_sync_receipt()
+                receipt["latency_load"] = qualify_local_carriers_under_load(
+                    core=core, ws=ws, yws=yws, read_ingress=read_ingress,
+                    ingress_ready=ingress_ready, read_sidecar_observation=route_observation,
+                    seconds=max(5.0, min(120.0, load_seconds)),
+                )
+                load = receipt["latency_load"]
+                load["sidecar_observations"] = load_sidecar_observations(load)
+                assert all("error" not in load[kind] for kind in ("commands", "sync", "discovery", "diagnostics")), load
+                assert load["discovery"]["states"]["waiting"] == 0, load
+                assert load["discovery"]["states"]["unavailable"] == 0, load
+                assert load["sidecar_observations"]["total"] > 0, load
+                assert not load["sidecar_observations"]["inconsistent"], load
+                assert load["diagnostics"]["ui_diagnostics"] > 0 and load["diagnostics"]["members"] > 0, load
+                assert load["commands"]["count"] > 0 and load["sync"]["count"] > 0, load
+                # This opt-in P0 gate detects multi-second carrier stalls.
+                # Preserve raw p95/250ms objective evidence separately; this
+                # short isolated run is not the full RC1 latency/soak gate.
+                assert load["commands"]["max_ms"] < 2000 and load["sync"]["max_ms"] < 2000, load
+                assert sidecar_binding(status()) == binding
             # Different control ports cannot create a second owner of this
             # base, even when both invocations select the same checkout.
             duplicate_env = dict(env, ADAOS_SUPERVISOR_PORT=str(free_ports(1)[0]))

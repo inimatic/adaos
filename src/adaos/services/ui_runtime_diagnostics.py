@@ -12,8 +12,6 @@ import anyio
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.skill.log_paths import active_skill_ui_log_path
-from adaos.services.yjs.doc import async_read_ydoc
-from adaos.services.yjs.scenario_projection import effective_branch
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id
 
 _SAFE_LOG_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -24,6 +22,7 @@ _FALLBACK_SKILL = "__ui_runtime__"
 _CURSOR_MIN_INTERVAL_S = 300.0
 _CURSOR_DEDUP_LOCK = threading.RLock()
 _CURSOR_DEDUP: dict[str, tuple[float, str]] = {}
+_DIAGNOSTIC_WORKERS = anyio.CapacityLimiter(2)
 
 
 async def ingest_ui_runtime_diagnostics(
@@ -41,19 +40,47 @@ async def ingest_ui_runtime_diagnostics(
         webspace_id or body.get("webspace_id") or body.get("webspaceId"),
         fallback=default_webspace_id(),
     )
+    return await anyio.to_thread.run_sync(
+        _ingest_batch, events, target_webspace_id, limiter=_DIAGNOSTIC_WORKERS,
+    )
+
+
+def _ingest_batch(events: list[Any], target_webspace_id: str) -> dict[str, Any]:
     accepted: list[dict[str, Any]] = []
     records: list[tuple[str, dict[str, Any]]] = []
+    materialized: dict[str, Any] | None = None
+    materialized_modals: dict[str, Any] = {}
 
     for raw in _collapse_batch_runtime_debug_cursors(events[:_MAX_EVENTS_PER_BATCH]):
         if not isinstance(raw, Mapping):
             continue
-        normalized = await _normalize_event(raw, webspace_id=target_webspace_id)
+        normalized = _normalize_event(raw, webspace_id=target_webspace_id)
         if not normalized:
             continue
         if not _should_persist_event(normalized):
             continue
         if _is_suppressed_runtime_debug_cursor(normalized):
             continue
+        # Attribution is best-effort diagnostics, not a reason to create or
+        # replay a native document. Resolve a ready materialization at most
+        # once per accepted batch, after noise filtering and deduplication.
+        if not normalized["skill_id"]:
+            candidates = _candidate_modal_ids(
+                raw=raw, details=normalized["details"], node_id=normalized["node_id"],
+                modal_id=normalized["modal_id"],
+            )
+            if candidates:
+                if materialized is None:
+                    materialized = _materialized_attribution(target_webspace_id)
+                    materialized_modals = _coerce_dict(_coerce_dict(materialized.get("application")).get("modals"))
+                scenario = normalized.get("current_scenario")
+                if not scenario or scenario == materialized.get("scenario_id"):
+                    for candidate in candidates:
+                        skill = _origin_skill_from_modal(_coerce_dict(materialized_modals.get(candidate)))
+                        if skill:
+                            normalized["skill_id"] = skill
+                            break
+        normalized["skill_id"] = _safe_log_token(normalized["skill_id"] or _FALLBACK_SKILL)
         records.append((str(normalized["skill_id"]), normalized))
         accepted.append(
             {
@@ -66,7 +93,7 @@ async def ingest_ui_runtime_diagnostics(
         )
 
     if records:
-        await anyio.to_thread.run_sync(_append_records, records)
+        _append_records(records)
     return {
         "ok": True,
         "accepted": len(records),
@@ -188,7 +215,7 @@ def _runtime_debug_http_response_is_notable(event: Mapping[str, Any]) -> bool:
     return path == "/api/tools/call" or path.startswith("/api/node/infrastate/")
 
 
-async def _normalize_event(raw: Mapping[str, Any], *, webspace_id: str) -> dict[str, Any] | None:
+def _normalize_event(raw: Mapping[str, Any], *, webspace_id: str) -> dict[str, Any] | None:
     message = _compact_string(raw.get("message"), max_chars=_MAX_MESSAGE_CHARS)
     if not message:
         return None
@@ -213,15 +240,6 @@ async def _normalize_event(raw: Mapping[str, Any], *, webspace_id: str) -> dict[
     )
     current_scenario = _first_string(raw.get("currentScenario"), raw.get("current_scenario"))
     skill_id = _first_string(raw.get("skillId"), raw.get("skill_id"), _detail_value(details, "skillId"), _detail_value(details, "skill_id"))
-    if not skill_id:
-        skill_id = await _resolve_skill_from_yjs(
-            webspace_id=webspace_id,
-            raw=raw,
-            details=details,
-            node_id=node_id,
-            modal_id=modal_id,
-        )
-    skill_id = _safe_log_token(skill_id or _FALLBACK_SKILL)
     return {
         "v": 1,
         "time": _compact_string(raw.get("ts"), max_chars=80) or datetime.now(timezone.utc).isoformat(),
@@ -273,29 +291,13 @@ async def _normalize_event(raw: Mapping[str, Any], *, webspace_id: str) -> dict[
     }
 
 
-async def _resolve_skill_from_yjs(
-    *,
-    webspace_id: str,
-    raw: Mapping[str, Any],
-    details: Mapping[str, Any],
-    node_id: str | None,
-    modal_id: str | None,
-) -> str | None:
-    modal_ids = _candidate_modal_ids(raw=raw, details=details, node_id=node_id, modal_id=modal_id)
-    if not modal_ids:
-        return None
+def _materialized_attribution(webspace_id: str) -> dict[str, Any]:
     try:
-        async with async_read_ydoc(webspace_id, prefer_live_room=False) as ydoc:
-            application = _coerce_dict(effective_branch(ydoc, "ui", "application"))
-            modals = _coerce_dict(application.get("modals"))
-            for candidate in modal_ids:
-                modal = _coerce_dict(modals.get(candidate))
-                skill = _origin_skill_from_modal(modal)
-                if skill:
-                    return skill
+        from adaos.services.scenario.webspace_runtime import get_webspace_rebuild_materialized_payload
+
+        return get_webspace_rebuild_materialized_payload(webspace_id) or {}
     except Exception:
-        return None
-    return None
+        return {}
 
 
 def _candidate_modal_ids(

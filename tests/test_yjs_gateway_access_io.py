@@ -89,6 +89,72 @@ async def test_browser_control_overload_is_retriable_not_access_denied_or_allowe
 
 
 @pytest.mark.asyncio
+async def test_physical_yws_upgrade_precedes_slow_logical_admission_without_room_access(monkeypatch):
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    physical = asyncio.Event()
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    async def accept():
+        physical.set()
+    websocket = SimpleNamespace(query_params={}, accept=AsyncMock(side_effect=accept),
+                                close=AsyncMock(), receive=AsyncMock(), send_bytes=AsyncMock())
+
+    async def deny_after_observation(*args, **kwargs):
+        assert physical.is_set(), "sidecar upgrade must not wait for storage admission"
+        entered.set()
+        await release.wait()
+        raise CallerAccessDenied("desktop_access_denied")
+
+    acquire = AsyncMock(side_effect=AssertionError("unadmitted physical carrier must not reach YRoom"))
+    monkeypatch.setattr(gateway_ws, "run_runtime_attachment_control", deny_after_observation)
+    monkeypatch.setattr(gateway_ws, "_acquire_yws_room", acquire)
+    task = asyncio.create_task(gateway_ws._yws_impl(websocket, "desktop"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert physical.is_set() and not task.done()
+        websocket.receive.assert_not_awaited()
+        websocket.send_bytes.assert_not_awaited()
+        acquire.assert_not_awaited()
+    finally:
+        release.set()
+        await task
+    websocket.accept.assert_awaited_once()
+    websocket.close.assert_awaited_once_with(code=1008, reason="desktop_access_denied")
+    acquire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pending_yws_admission_has_bounded_capacity_and_deadline(monkeypatch):
+    monkeypatch.setattr(gateway_ws, "runtime_attachment_pending_limit", lambda: 1)
+    monkeypatch.setattr(gateway_ws, "_YWS_FIRST_MESSAGE_TIMEOUT_S", 0.25)
+    before = gateway_ws._yws_pre_admission_snapshot()
+    entered = asyncio.Event()
+
+    async def held(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(gateway_ws, "run_runtime_attachment_control", held)
+    acquire = AsyncMock(side_effect=AssertionError("pending carriers cannot reach the room"))
+    monkeypatch.setattr(gateway_ws, "_acquire_yws_room", acquire)
+    first = SimpleNamespace(query_params={}, accept=AsyncMock(), close=AsyncMock())
+    second = SimpleNamespace(query_params={}, accept=AsyncMock(), close=AsyncMock())
+    task = asyncio.create_task(gateway_ws._yws_impl(first, "desktop"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await gateway_ws._yws_impl(second, "desktop")
+    second.accept.assert_awaited_once()
+    second.close.assert_awaited_once_with(code=1013, reason=runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON)
+    await asyncio.wait_for(task, timeout=2)
+    first.close.assert_awaited_once_with(code=1013, reason=runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON)
+    assert gateway_ws._YWS_PRE_ADMISSION_ACTIVE == 0
+    after = gateway_ws._yws_pre_admission_snapshot()
+    assert after["rejected_total"] == before["rejected_total"] + 1
+    assert after["timeout_total"] == before["timeout_total"] + 1
+    acquire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_unavailable_access_facts_are_retryable_not_positive_admission(monkeypatch):
     from adaos.services import access_links
 

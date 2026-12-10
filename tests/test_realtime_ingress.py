@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import asyncio
 import os
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -249,6 +250,63 @@ async def test_ingress_uses_fresh_cached_binding_without_default_executor(monkey
     )
     assert value and value["routes"]["ws"]["port"] == 7423
     assert value["routes"]["yws"]["port"] == 7424
+
+
+@pytest.mark.anyio
+async def test_proactive_ingress_observation_is_independent_of_owner_demand(monkeypatch, tmp_path) -> None:
+    from adaos.services import realtime_sidecar as sidecar
+
+    args = _inputs()
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setattr(sidecar, "realtime_sidecar_enabled", lambda **_: True)
+    monkeypatch.setattr(sidecar, "_route_tunnel_listener_port", lambda kind: args["expected_ports"][kind])
+    diag_path = tmp_path / "realtime_sidecar.jsonl"
+    monkeypatch.setattr(sidecar, "realtime_sidecar_diag_path", lambda: diag_path)
+    record = {**args["record"], "ts": time.time(), "pid": os.getpid() + 1,
+              "local_client_pid": None, "runtime_binding": {
+                  "source": "supervisor_active_runtime", "runtime_instance_id": "rt-a",
+                  "runtime_port": 8777, "transition_role": "active", "observed_at": time.time(),
+              }}
+    diag_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    sidecar._reset_realtime_sidecar_diag_cache()
+    refreshed = threading.Event()
+    original = sidecar._complete_realtime_sidecar_diag_refresh
+    owner = threading.get_ident()
+
+    def completed(*a, **kw):
+        assert threading.get_ident() != owner
+        original(*a, **kw)
+        refreshed.set()
+
+    monkeypatch.setattr(sidecar, "_complete_realtime_sidecar_diag_refresh", completed)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("discovery must not wait on the Core default executor")
+
+    monkeypatch.setattr(asyncio, "to_thread", forbidden)
+    monitor = sidecar.RealtimeSidecarDiagMonitor(enabled=lambda: True, interval_s=0.1)
+    monitor.start()
+    try:
+        # Even a paused owner loop with no discovery requests gets fresh
+        # evidence. Do not invoke the demand-cache function to prime it.
+        assert refreshed.wait(timeout=2)
+        request = SimpleNamespace(scope={"client": ("127.0.0.1", 123), "server": ("127.0.0.1", 8777)})
+        identity = {"node_id": "node-1", "subnet_id": "sn_1", "role": "hub"}
+        value = await ingress.discover_local_realtime_ingress(request=request, identity=identity, runtime=args["runtime"])
+        assert value and all(route["state"] == "ready" for route in value["routes"].values())
+
+        # Refreshing a stale file must not renew the underlying binding.
+        record["runtime_binding"]["observed_at"] -= 20
+        diag_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        refreshed.clear()
+        assert refreshed.wait(timeout=2)
+        value = await ingress.discover_local_realtime_ingress(request=request, identity=identity, runtime=args["runtime"])
+        assert value and all(route["state"] == "waiting" for route in value["routes"].values())
+        assert value["sidecar_epoch"] is None
+    finally:
+        monitor.stop()
+        monitor._thread.join(timeout=2)
+        sidecar._reset_realtime_sidecar_diag_cache()
 
 
 def test_cold_ingress_cache_schedules_refresh_without_synchronous_disk_read(monkeypatch) -> None:
