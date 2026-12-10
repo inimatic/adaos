@@ -98,6 +98,8 @@ def attach_scenario_runtime(
         return False
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)
+    if release_expectation is not None and release_expectation.runtime_authority_digest is not None and open_observation is None:
+        raise ApplicationReleaseChanged()
     if open_observation is not None:
         from .runtime_selection import InstalledApplicationAuthority, RuntimeAuthorityObservation
 
@@ -108,6 +110,7 @@ def attach_scenario_runtime(
             raise ApplicationReleaseChanged()
         authority = open_observation.authority
         release_expectation.require(authority.application_id, authority.release_digest)
+        release_expectation.require_runtime_authority(open_observation.digest)
         if open_observation.admission_fact is None or trial_launcher_blocker(open_observation.admission_fact):
             raise ApplicationReleaseChanged()
         if isinstance(authority, InstalledApplicationAuthority):
@@ -157,7 +160,12 @@ def attach_scenario_runtime(
             # The channel's transaction rejects a concurrent cutover:
             # joining a desktop cannot switch another desktop's edition.
             store.save_runtime_selection(target, expected_revision=0, join_existing=True,
-                                         expected_edition_revision=snapshot.edition_revision)
+                                         expected_edition_revision=snapshot.edition_revision,
+                                         **({"expected_channel": snapshot.review_payload()} if open_observation is not None else {}))
+        except RuntimeChannelConflict as exc:
+            if open_observation is not None:
+                raise ApplicationReleaseChanged() from exc
+            raise
         except ApplicationRevisionConflict:
             current = store.read_application_runtime_channel(selected.application_id)
             placed = current.placement(webspace_id)

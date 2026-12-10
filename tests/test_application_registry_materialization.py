@@ -752,7 +752,7 @@ def test_bound_open_reuses_exact_preflight_for_placement_without_rediscovery(tmp
 
 
 def test_bound_placement_cannot_join_a_same_release_edition_changed_after_preflight(tmp_path, monkeypatch):
-    from adaos.domain.application import ApplicationReleaseExpectation, SelectedRuntimeEdition
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, SelectedRuntimeEdition
     from adaos.services.applications import runtime_placement
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
     from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
@@ -778,10 +778,131 @@ def test_bound_placement_cannot_join_a_same_release_edition_changed_after_prefli
         target=target, steps=[TransitionStep("verify", lambda _: {"ok": True})])
     assert result["completed"]
     current = channel.read_snapshot()
-    with pytest.raises(RuntimeChannelConflict, match="edition changed"):
+    with pytest.raises(ApplicationReleaseChanged):
         runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
             release_expectation=expectation, open_observation=observed)
     assert channel.read_snapshot() == current and not current.placements
+
+
+def test_exact_logical_open_can_bind_only_the_single_actual_attachment(tmp_path, monkeypatch):
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, SelectedRuntimeEdition
+    from adaos.services.applications import runtime_placement
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    store, _, ctx, app, value = fixture_state(tmp_path)
+    store.save_runtime_selection(selection(value, room="other", trial=False), expected_revision=0)
+    row = SimpleNamespace(is_dev=False)
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
+    observe = lambda: runtime_selection.addressed_scenario_release_observation(ctx, "desktop", "editor", observe_admission=True)
+    before = observe()
+    assert isinstance(before.authority, SelectedRuntimeEdition)
+    expected = ApplicationReleaseExpectation(app.application_id, value.release_digest, before.digest)
+    # Another actual placement changes the complete native review, even
+    # without switching the selected edition or release digest.
+    store.save_runtime_selection(selection(value, room="another", trial=False), expected_revision=0)
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    unchanged = channel.read_snapshot()
+    with pytest.raises(ApplicationReleaseChanged):
+        runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
+            release_expectation=expected, open_observation=before)
+    assert channel.read_snapshot() == unchanged and unchanged.placement("desktop") is None
+    before = observe()
+    expected = ApplicationReleaseExpectation(app.application_id, value.release_digest, before.digest)
+    assert runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
+        release_expectation=expected, open_observation=before)
+    after = observe()
+    assert after.digest != before.digest and before.matches_attachment(after)
+    assert not after.matches_attachment(before)
+    store.save_runtime_selection(selection(value, room="third", trial=False), expected_revision=0)
+    assert not before.matches_attachment(observe())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["placed_v1", "placed_v2", "logical_v2", "stale_v2", "untyped_v2"])
+async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path, monkeypatch, case):
+    import asyncio
+    from unittest.mock import Mock
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+    from adaos.services.applications import runtime_placement
+    from adaos.services.scenario.webspace_components.scenario_switching import (
+        ScenarioSwitchOperations, WebspaceScenarioSwitchingService,
+    )
+    from adaos.services.scenario.webspace_components.state import WebspaceTaskState
+    from adaos.services.yjs import projection_convergence as convergence
+
+    store, _, ctx, app, value = fixture_state(tmp_path)
+    room = "bound-runtime-" + case.replace("_", "-")
+    first_room = "other" if case == "logical_v2" else room
+    store.save_runtime_selection(selection(value, room=first_room, trial=False), expected_revision=0)
+    row = SimpleNamespace(is_dev=False, effective_kind="workspace", effective_source_mode="workspace",
+                          effective_home_scenario="home")
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
+    observation = lambda: runtime_selection.addressed_scenario_release_observation(ctx, room, "editor", observe_admission=True)
+    before = observation()
+    status = {"pending": False, "status": "ready", "scenario_id": "home"}
+    planned = []
+    def schedule(target, **kwargs):
+        planned.append(kwargs)
+        status.update(pending=True, status="scheduled", scenario_id=kwargs["scenario_id"], request_id=kwargs["request_id"])
+    verify = Mock(side_effect=lambda target, scenario, expected: webspace_runtime._verify_expected_scenario_release(
+        target, scenario, expected, return_observation=True))
+    if case == "untyped_v2":
+        verify = Mock(return_value=True)
+    attach = Mock(side_effect=lambda target, scenario, **kwargs:
+        runtime_placement.attach_scenario_runtime(ctx, target, scenario, **kwargs))
+    ops = ScenarioSwitchOperations(
+        task_state=WebspaceTaskState(), log=Mock(), workspace_index=SimpleNamespace(get_workspace=lambda _: row),
+        describe_operational_state=lambda _: asyncio.sleep(0, result=SimpleNamespace(current_scenario="home", effective_home_scenario="home")),
+        describe_rebuild_state=lambda _: dict(status), record_timing=lambda *args: None,
+        materialization_scenario_from_rebuild_state=lambda _: "home", read_effective_materialization_scenario=None,
+        scenario_switch_mode=lambda: "pointer_only", copy_timing_map=lambda _: {},
+        derive_phase_timings=lambda **kwargs: {}, finalize_timing_map=lambda value, **kwargs: value,
+        scenario_exists_for_switch=lambda *args, **kwargs: True, set_rebuild_status=Mock(),
+        set_rebuild_status_if_current=Mock(), sync_webspace_listing_target=None,
+        schedule_scenario_switch_rebuild=schedule, complete_scenario_switch_rebuild=None,
+        prepare_scenario_runtime=attach, verify_scenario_release=verify,
+    )
+    request_id = "nav:bound-runtime-" + case
+    options = dict(request_id=request_id, wait_for_rebuild=False, expected_application_id=app.application_id,
+                   expected_release_digest=value.release_digest)
+    if case != "placed_v1":
+        options["expected_runtime_authority_digest"] = "sha256:"+"f"*64 if case == "stale_v2" else before.digest
+    service = WebspaceScenarioSwitchingService()
+    result = await service.switch(ops, room, "editor", **options)
+    if case in {"stale_v2", "untyped_v2"}:
+        assert result["error"] == "application_release_changed" and not result["accepted"]
+        assert not planned and not attach.called
+        assert convergence.navigation_runtime_authority_digest(room, request_id) is None
+        return
+    after = observation()
+    assert result["accepted"] and len(planned) == 1
+    assert result["runtime_authority_digest"] == after.digest
+    assert convergence.navigation_runtime_authority_digest(room, request_id) == after.digest
+    assert verify.call_count == (2 if case == "logical_v2" else 1)
+    assert (before.digest != after.digest) is (case == "logical_v2")
+    def identity(ref):
+        return {"schema": "adaos.materialization.identity.v1", "webspace_id": room,
+                "scenario_id": "editor", "application_id": app.application_id,
+                "application_release_digest": value.release_digest,
+                "runtime_authority_digest": ref}
+    convergence.require_navigation_release_identity(room, request_id, "editor", identity(after.digest))
+    # Retry an admitted logical Open with its original immutable intent;
+    # the actual post-attachment witness remains the request's fence.
+    await asyncio.sleep(0)
+    duplicate = await service.switch(ops, room, "editor", **options)
+    assert duplicate["accepted"] and duplicate["runtime_authority_digest"] == after.digest
+    assert len(planned) == 1
+    store.save_runtime_selection(selection(value, room="later-room", trial=False), expected_revision=0)
+    changed = observation()
+    assert changed.digest != after.digest
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.require_navigation_release_identity(room, request_id, "editor", identity(changed.digest))
 
 
 def test_dirty_current_catalog_is_not_an_empty_desktop(tmp_path):
@@ -1044,6 +1165,9 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     assert len(observation["entries"]) == 1
     entry = observation["entries"][0]
     assert (entry["release_digest"], entry["view_state"], entry["selectable"]) == (beta.release_digest, "cold", True)
+    assert observation["runtime_authority_precondition"] == "application_runtime_authority.v1"
+    intended = runtime_selection.addressed_scenario_release_observation(ctx, room, "editor", observe_admission=True)
+    assert entry["runtime_authority_digest"] == intended.digest
     with pytest.raises(FileNotFoundError):
         store.get_runtime_selection(room, app.application_id)
 

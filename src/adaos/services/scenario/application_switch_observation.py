@@ -25,9 +25,13 @@ def unavailable_application_switches(webspace_id: str, reason: str, *, state: st
 
 def _ready_application_switches(webspace_id: str, entries: list[dict[str, Any]], *,
                                 truncated: bool, unqualified: int = 0) -> dict[str, Any]:
+    witnessed = [bool(entry.get("runtime_authority_digest")) for entry in entries]
+    if any(witnessed) and not all(witnessed):
+        return unavailable_application_switches(webspace_id, "runtime_authority_observation_incomplete", state="changing")
     return {
         "schema": SCHEMA, "webspace_id": webspace_id, "state": "ready",
         "open_precondition": "application_release.v1",
+        **({"runtime_authority_precondition": "application_runtime_authority.v1"} if all(witnessed) else {}),
         "observed_at": time.time(), "entries": entries,
         "truncated": truncated, "unqualified_total": unqualified,
     }
@@ -68,6 +72,7 @@ def observe_application_switches(
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
+    from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
     from adaos.services.applications.store import ApplicationStore
     from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
     from adaos.services.skill.service_supervisor import observe_application_service_execution
@@ -247,6 +252,7 @@ def observe_application_switches(
             continue
         release = str(identity["application_release_digest"])
         runtime_root = authority.get("runtime_root_ref")
+        open_runtime_authority_digest = None
         placement_needed = False
         if authority.get("selected_placement") is True:
             stage_started = time.perf_counter()
@@ -256,6 +262,11 @@ def observe_application_switches(
                     if trial_launcher_blocker(observed.admission(state_dir, application_store)):
                         unqualified += 1
                         continue
+                    if isinstance(observed, RuntimeAuthorityObservation):
+                        open_runtime_authority_digest = observed.digest
+                        if identity.get("runtime_authority_digest") != open_runtime_authority_digest:
+                            unqualified += 1
+                            continue
                 elif identity.get("runtime_authority_digest"):
                     unqualified += 1
                     continue
@@ -282,6 +293,8 @@ def observe_application_switches(
                     if trial_launcher_blocker(observed.admission(state_dir, application_store)):
                         unqualified += 1
                         continue
+                    if isinstance(observed, RuntimeAuthorityObservation):
+                        open_runtime_authority_digest = observed.digest
                 elif identity.get("runtime_authority_digest"):
                     unqualified += 1
                     continue
@@ -297,7 +310,9 @@ def observe_application_switches(
                 continue
             finally:
                 mark("candidate_open_authority", stage_started)
-        payload_qualifies = not placement_needed and identity["application_release_digest"] == release
+        payload_qualifies = (not placement_needed and identity["application_release_digest"] == release
+                             and (open_runtime_authority_digest is None
+                                  or identity.get("runtime_authority_digest") == open_runtime_authority_digest))
         key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
         in_memory = bool(payload_qualifies and key and cache.resident_payload_matches(key, identity))
         exact_projected = (
@@ -330,6 +345,7 @@ def observe_application_switches(
         entries.append({
             "application_id": item[4], "scenario_id": scenario, "title": item[1],
             "icon": item[2], "release_digest": release,
+            **({"runtime_authority_digest": open_runtime_authority_digest} if open_runtime_authority_digest else {}),
             "view_state": view_state, "execution_state": execution_state,
             "observed_service_count": len(states), "recent": scenario in recent,
             "selectable": view_state not in {"foreground", "preparing"},

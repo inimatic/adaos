@@ -265,6 +265,33 @@ class RuntimeAuthorityObservation:
     webspace_id: str
     admission_fact: Mapping[str, Any] | None = None
 
+    def matches_attachment(self, after: RuntimeAuthorityObservation) -> bool:
+        """Recognize only the actual single-placement effect of this Open.
+
+        The logical precondition cannot certify a different same-digest
+        edition, installed baseline, release source or a changed other
+        placement set. Subsequent publication binds the post-effect digest.
+        """
+        before_channel, after_channel = self.channel.snapshot, after.channel.snapshot
+        if (not isinstance(self.authority, SelectedRuntimeEdition)
+                or not isinstance(after.authority, RuntimeSelection)
+                or self.webspace_id != after.webspace_id or after.authority.webspace_id != self.webspace_id
+                or before_channel is None or after_channel is None
+                or before_channel.selected_edition != self.authority
+                or after_channel.selected_edition != self.authority
+                or before_channel.edition_revision != after_channel.edition_revision
+                or after_channel.placements_revision != before_channel.placements_revision + 1
+                or before_channel.placement(self.webspace_id) is not None
+                or after_channel.placement(self.webspace_id) != after.authority
+                or not self.authority.matches(after.authority)
+                or self.channel.transition_pending or after.channel.transition_pending
+                or self.installation != after.installation
+                or replace(self.release, runtime_entrypoint=None) != replace(after.release, runtime_entrypoint=None)):
+            return False
+        return (tuple(sorted(before_channel.placements, key=lambda value: value.webspace_id)) ==
+                tuple(sorted((value for value in after_channel.placements if value.webspace_id != self.webspace_id),
+                             key=lambda value: value.webspace_id)))
+
     @property
     def digest(self) -> str:
         snapshot = self.channel.snapshot
