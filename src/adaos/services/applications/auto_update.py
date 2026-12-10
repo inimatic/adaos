@@ -109,6 +109,9 @@ def _retryable_lock_contention(operation: Any) -> bool:
 
 
 def _model_runtime_selections(model: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    if "selected_edition" in model:
+        edition = model["selected_edition"]
+        return [edition] if isinstance(edition, Mapping) else []
     values = model.get("runtime_selections")
     if not isinstance(values, list):
         return []
@@ -218,6 +221,13 @@ class ApplicationAutoUpdateService:
         even when package installation already converged.
         """
 
+        store = getattr(self.application_service, "store", None)
+        read_channel = getattr(store, "read_application_runtime_channel", None)
+        reviewed_channel = read_channel(application_id) if callable(read_channel) else None
+        if reviewed_channel is not None and reviewed_channel.selected_edition is not None:
+            selected = reviewed_channel.selected_edition
+            if selected.source != "stable_installation" or selected.runtime_root_ref != "workspace":
+                raise RuntimeError("automatic update cannot replace an active non-Stable runtime selection")
         workspace_authority: Mapping[str, Any] | None = None
         executor = getattr(self.application_service, "executor", None)
         reconcile_workspace = getattr(
@@ -315,7 +325,30 @@ class ApplicationAutoUpdateService:
                     "activation": activation.to_dict(),
                 }
 
-        store = getattr(self.application_service, "store", None)
+        if reviewed_channel is not None:
+            current = read_channel(application_id)
+            edition = current.selected_edition
+            if edition is not None and (edition.source != "stable_installation" or edition.runtime_root_ref != "workspace"):
+                raise RuntimeError("automatic update cannot replace an active non-Stable runtime selection")
+            if edition is not None and edition.release_digest == release_digest:
+                return {"status": "current", "changed": False, "selection_count": len(current.placements),
+                        "selected_edition": edition.to_dict(),
+                        "workspace_authority": dict(workspace_authority or {})}
+            if current.review_payload() != reviewed_channel.review_payload():
+                raise RuntimeError("Application channel changed during automatic reconciliation")
+            if edition is not None:
+                updated = self.application_service.reconcile_installed_runtime_edition(
+                    application_id, release_digest, expected_channel=current.review_payload(),
+                    actor_ref=actor_ref, subnet_ref=subnet_ref)
+                return {"status": "reconciled", "changed": True, "selection_count": len(current.placements),
+                        "selected_edition": updated.to_dict(),
+                        "workspace_authority": dict(workspace_authority or {})}
+            # The real channel is retired/implicit, not an unplaced selected
+            # edition. Only the compatibility native-admission path below
+            # may create a first placement.
+            selections = []
+        else:
+            selections = None
         if store is None or not callable(
             getattr(store, "list_runtime_selections", None)
         ):
@@ -324,11 +357,9 @@ class ApplicationAutoUpdateService:
                 "reason": "runtime_store_unavailable",
                 "workspace_authority": dict(workspace_authority or {}),
             }
-        selections = [
-            item
-            for item in store.list_runtime_selections()
-            if item.application_id == application_id
-        ]
+        if selections is None:
+            selections = [item for item in store.list_runtime_selections()
+                          if item.application_id == application_id]
         if any(
             item.source != "stable_installation" or item.runtime_root_ref != "workspace"
             for item in selections

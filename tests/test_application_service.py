@@ -3482,9 +3482,11 @@ def test_legacy_scenario_admission_keeps_compatibility_runtime(
         service.store.get_runtime_selection("desktop", "app_recipes")
 
 
+@pytest.mark.parametrize("placement_state", ["desktop", "other_room", "unplaced"])
 def test_native_cbs_update_advances_reviewed_stable_runtime(
-    service: ApplicationService,
+    service: ApplicationService, placement_state: str,
 ) -> None:
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
     first = service.register_release(_release())
     second = service.register_release(
         _release(version="1.1.0", package_digest=DIGEST_B)
@@ -3518,6 +3520,20 @@ def test_native_cbs_update_advances_reviewed_stable_runtime(
         idempotency_key="native-install-before-update",
     )
     assert _apply_reviewed(service, install).status == "succeeded"
+    channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+    current = channel.read_snapshot()
+    if placement_state == "other_room":
+        channel.select(current.selected_edition.place("office"), expected_revision=0, join_existing=True,
+                       expected_edition_revision=current.edition_revision)
+        current = channel.read_snapshot()
+        assert channel.detach_redundant_placement(current.placement("desktop"),
+            expected_channel=current.review_payload()) == "detached"
+    elif placement_state == "unplaced":
+        # Synthetic native fixture until the ordinary last-detach gate.
+        with channel._connection() as db:
+            db.execute("BEGIN EXCLUSIVE")
+            channel._commit_snapshot(db, current.with_edition(current.selected_edition, ()))
+    reviewed = channel.read_snapshot()
     update = service.plan_operation(
         "app_recipes",
         "update",
@@ -3528,13 +3544,127 @@ def test_native_cbs_update_advances_reviewed_stable_runtime(
         capability="applications.plan",
         idempotency_key="native-update",
     )
+    assert update.plan["expected_channel"] == reviewed.review_payload()
+    assert update.plan["runtime_target"]["kind"] == "edition"
+    assert update.plan["runtime_target"]["webspace_id"] is None
 
     applied = _apply_reviewed(service, update)
 
     assert applied.status == "succeeded"
-    selection = service.store.get_runtime_selection("desktop", "app_recipes")
-    assert selection.release_digest == second.release_digest
-    assert selection.revision == 2
+    after = channel.read_snapshot()
+    assert after.selected_edition.release_digest == second.release_digest
+    assert after.edition_revision == reviewed.edition_revision + 1
+    assert {s.webspace_id for s in after.placements} == {s.webspace_id for s in reviewed.placements}
+    assert after.placements_revision == reviewed.placements_revision + bool(reviewed.placements)
+    assert all(s.release_digest == second.release_digest and
+               s.revision == reviewed.placement(s.webspace_id).revision + 1 for s in after.placements)
+    assert applied.result["native_cbs_activation"]["selected_edition"] == after.selected_edition.to_dict()
+
+
+def test_unplaced_beta_blocks_workspace_upgrade_but_retains_reviewed_baseline_restore(service):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    first = service.register_release(_release())
+    beta = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    service.store.save_installation(ApplicationInstallation(
+        installation_id="installation:app_recipes", application_id="app_recipes",
+        installed_release_digest=first.release_digest, component_refs=({"component_ref": "scenario:recipes",
+            "package_digest": DIGEST_A, "lifecycle": "bound"},), status="active", data_policy="retain",
+        revision=1), expected_revision=0)
+    common = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home")
+    service.select_runtime(webspace_id="desktop", application_id="app_recipes", source="local_trial",
+        release_digest=beta.release_digest, runtime_root_ref="trial:candidate", expected_revision=0,
+        capability="applications.apply", **common)
+    channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+    selected = channel.read_snapshot()
+    cut = selected.with_edition(selected.selected_edition, ())
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(db, cut)
+    with pytest.raises(ApplicationServiceError, match="reviewed lifecycle"):
+        service.plan_operation("app_recipes", "update", release_digest=beta.release_digest, expected_revision=1,
+            capability="applications.plan", idempotency_key="no-implicit-beta-replacement", **common)
+    restore = service.plan_operation("app_recipes", "update", release_digest=first.release_digest, expected_revision=1,
+        capability="applications.plan", idempotency_key="restore-baseline-retain-beta", **common)
+    assert restore.plan["runtime_target"]["kind"] == "preserve_edition"
+    assert restore.plan["expected_channel"] == cut.review_payload()
+    service.executor = lambda _: {"ok": True, "status": "succeeded",
+        "cbs_admission": _native_admission("app_recipes", first.release_digest),
+        "snapshot_receipt": {"snapshot_ref": "snapshot:restore-baseline",
+            "source_release_digest": first.release_digest, "consistency_boundary": "artifact_activation_transaction"}}
+    applied = _apply_reviewed(service, restore)
+    assert applied.status == "succeeded"
+    assert applied.result["native_cbs_activation"]["status"] == "selected_edition_preserved"
+    assert channel.read_snapshot() == cut
+
+
+def test_aggregate_removal_checks_unplaced_trial_jobs_before_retiring_edition(service, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications import aggregate_removal
+    stable = service.register_release(_release())
+    beta = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    app_id = "app_recipes"
+    service.store.save_installation(ApplicationInstallation(installation_id=f"installation:{app_id}",
+        application_id=app_id, installed_release_digest=stable.release_digest,
+        component_refs=({"component_ref": "scenario:recipes", "package_digest": DIGEST_A, "lifecycle": "bound"},),
+        status="active", data_policy="retain", revision=1), expected_revision=0)
+    common = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home")
+    service.select_runtime(webspace_id="desktop", application_id=app_id, source="local_trial",
+        release_digest=beta.release_digest, runtime_root_ref="trial:candidate", expected_revision=0,
+        capability="applications.apply", **common)
+    channel = ApplicationRuntimeChannel(service.store.state_dir, app_id)
+    selected = channel.read_snapshot()
+    cut = selected.with_edition(selected.selected_edition, ())
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(db, cut)
+    reviewed = service.plan_operation(app_id, "remove", expected_revision=1, data_policy="retain",
+        capability="applications.plan", idempotency_key="unplaced-aggregate-removal", **common)
+    assert reviewed.plan["expected_runtime_selections"] == []
+    assert reviewed.plan["expected_channel"] == cut.review_payload()
+    observed = []
+    monkeypatch.setattr(aggregate_removal, "assert_idle_jobs", lambda state, app, root: observed.append(root) or {})
+    def execute(_plan):
+        assert len(observed) == 2
+        assert observed[1].name == "candidate"
+        assert channel.pending_transitions()
+        return {"ok": True, "status": "removed"}
+    service.executor = execute
+    removed = _apply_reviewed(service, reviewed)
+    assert removed.status == "succeeded"
+    after = channel.read_snapshot()
+    assert after.selected_edition is None and after.placements == ()
+    assert after.edition_revision == cut.edition_revision + 1
+    assert service.store.get_installation(app_id).status == "removed"
+
+
+def test_auto_reconciliation_uses_unplaced_installed_edition_without_placement_scan(service, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.auto_update import ApplicationAutoUpdateService
+    old = service.register_release(_release())
+    target = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    app_id = "app_recipes"
+    service.store.save_installation(ApplicationInstallation(installation_id=f"installation:{app_id}",
+        application_id=app_id, installed_release_digest=target.release_digest,
+        component_refs=({"component_ref": "scenario:recipes", "package_digest": DIGEST_B, "lifecycle": "bound"},),
+        status="active", data_policy="retain", revision=1), expected_revision=0)
+    service.select_runtime(webspace_id="desktop", application_id=app_id, source="stable_installation",
+        release_digest=old.release_digest, runtime_root_ref="workspace", expected_revision=0,
+        actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.apply")
+    channel = ApplicationRuntimeChannel(service.store.state_dir, app_id)
+    selected = channel.read_snapshot()
+    cut = selected.with_edition(selected.selected_edition, ())
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(db, cut)
+    monkeypatch.setattr(service.store, "list_runtime_selections",
+        lambda: pytest.fail("Logical reconciliation must not scan placements"))
+    result = ApplicationAutoUpdateService(service.store.state_dir, service)._reconcile_stable_runtime(
+        application_id=app_id, project_id="recipes", release_digest=target.release_digest,
+        webspace_id="desktop", actor_ref="service:application-auto-update", subnet_ref="subnet:sn_home")
+    assert result["status"] == "reconciled" and result["selection_count"] == 0
+    after = channel.read_snapshot()
+    assert after.selected_edition.release_digest == target.release_digest and after.placements == ()
+    assert after.edition_revision == cut.edition_revision + 1
 
 
 def test_release_notes_read_existing_publication_journal_without_drafts(service):
@@ -3593,7 +3723,8 @@ def test_legacy_local_workspace_update_advances_only_exact_reviewed_runtime(serv
     receipt = {"status": "completed", "release_digest": second.release_digest, "workspace_lock": lock.to_dict()}
     if receipt_kind == "incomplete": receipt["status"] = "preparing"
     if receipt_kind == "wrong_release": receipt["release_digest"] = first.release_digest
-    service.executor = lambda _plan: {"ok": True, "status": "succeeded", "workspace_activation": receipt,
+    calls = []
+    service.executor = lambda _plan: calls.append(_plan["kind"]) or {"ok": True, "status": "succeeded", "workspace_activation": receipt,
         "snapshot_receipt": {"snapshot_ref": "snapshot:legacy-update", "source_release_digest": first.release_digest,
                              "consistency_boundary": "artifact_activation_transaction"}}
     planned = service.plan_operation("app_recipes", "update", release_digest=second.release_digest,
@@ -3604,7 +3735,11 @@ def test_legacy_local_workspace_update_advances_only_exact_reviewed_runtime(serv
             release_digest=first.release_digest, runtime_root_ref="trial:new-selection", expected_revision=1,
             actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.apply")
     applied = _apply_reviewed(service, planned)
-    assert applied.status == ("succeeded" if receipt_kind == "exact" else "unknown")
+    assert applied.status == ("succeeded" if receipt_kind == "exact" else
+                              "failed" if receipt_kind == "changed_runtime" else "unknown")
+    if receipt_kind == "changed_runtime":
+        assert not calls
+        assert applied.result["effects_started"] is False
     selected = service.store.get_runtime_selection("desktop", "app_recipes")
     assert selected.release_digest == (second.release_digest if receipt_kind == "exact" else first.release_digest)
 
@@ -3644,9 +3779,9 @@ def test_native_cbs_activation_fails_closed_when_runtime_changed_after_review(
 
     applied = _apply_reviewed(service, planned)
 
-    assert applied.status == "unknown"
-    assert applied.recovery_reason is not None
-    assert applied.recovery_reason.startswith("native_cbs_runtime_activation_failed:")
+    assert applied.status == "failed"
+    assert applied.recovery_reason == "runtime_channel_review_changed"
+    assert applied.result["effects_started"] is False
     assert (
         service.store.get_runtime_selection("desktop", "app_recipes").source
         == "local_trial"

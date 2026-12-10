@@ -14,6 +14,7 @@ from adaos.domain.application import (
     ApplicationRelease,
     ApplicationSubscription,
     RuntimeSelection,
+    SelectedRuntimeEdition,
     utc_now,
 )
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
@@ -50,7 +51,7 @@ ApplicationOperationPublisher = Callable[[Mapping[str, Any]], Any]
 # release. Bump this only when the same immutable update intent can produce a
 # materially different reviewed plan (for example after adding native CBS
 # rebinding evidence). Existing operations remain immutable audit records.
-APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding.v2"
+APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding-edition-cut.v3"
 
 
 def _require_authority(
@@ -604,6 +605,7 @@ class ApplicationService:
         actor_ref: str,
         subnet_ref: str,
         capability: str,
+        expected_channel: Mapping[str, Any] | None = None,
     ) -> RuntimeSelection:
         _require_authority(
             actor_ref=actor_ref,
@@ -640,8 +642,36 @@ class ApplicationService:
                 runtime_root_ref=runtime_root_ref,
             )
         return self.store.save_runtime_selection(
-            value, expected_revision=expected_revision
+            value, expected_revision=expected_revision,
+            **({"expected_channel": expected_channel} if expected_channel is not None else {}),
         )
+
+    def reconcile_installed_runtime_edition(
+        self, application_id: str, release_digest: str, *,
+        expected_channel: Mapping[str, Any], actor_ref: str, subnet_ref: str,
+        allow_exact_trial_transition: bool = False,
+    ) -> SelectedRuntimeEdition:
+        """Reconcile verified installed code to an existing logical edition."""
+        _require_authority(actor_ref=actor_ref, subnet_ref=subnet_ref,
+                           capability="applications.apply", required_capability="applications.apply")
+        self.store.get_release(application_id, release_digest)
+        installed = self.store.get_installation(application_id)
+        if installed.status != "active" or installed.installed_release_digest != release_digest:
+            raise ApplicationServiceError("Exact installed release required for edition reconciliation")
+        cut = self.store.read_application_runtime_channel(application_id)
+        current = cut.selected_edition
+        if cut.review_payload() != dict(expected_channel) or current is None:
+            raise ApplicationServiceError("Application channel changed before edition reconciliation")
+        if current.source != "stable_installation" and not (
+                allow_exact_trial_transition and current.release_digest == release_digest
+                and current.runtime_root_ref.startswith("trial:")):
+            raise ApplicationServiceError("Retained Trial requires its reviewed lifecycle cutover")
+        changed = (current.source, current.runtime_root_ref, current.release_digest) != (
+            "stable_installation", "workspace", release_digest)
+        value = SelectedRuntimeEdition(application_id, "stable_installation", release_digest, "workspace",
+                                       cut.edition_revision + int(changed))
+        return self.store.save_installed_runtime_edition(value, expected=cut,
+            expected_installation_revision=installed.revision)
 
     @staticmethod
     def _native_admission_status(
@@ -734,6 +764,7 @@ class ApplicationService:
         actor_ref: str,
         subnet_ref: str,
         workspace_activation: Mapping[str, Any] | None = None,
+        expected_channel: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         native, reason = self._native_admission_status(
             application_id=application_id,
@@ -762,7 +793,17 @@ class ApplicationService:
                 raise ApplicationServiceError("exact completed Workspace activation is required")
             native = True
             authority_digest = lock.to_dict()["lock_digest"]
+        target_kind = str(runtime_target.get("kind") or "placement")
+        cut = self.store.read_application_runtime_channel(application_id)
+        edition = cut.selected_edition
+        if target_kind == "preserve_edition":
+            if expected_channel is None or cut.review_payload() != dict(expected_channel) or edition is None:
+                raise ApplicationServiceError("Selected edition changed during baseline restoration")
+            return {"status": "selected_edition_preserved", "changed": False,
+                    "admission_digest": authority_digest, "selected_edition": edition.to_dict()}
         if not native:
+            if expected_channel is not None and cut.review_payload() != dict(expected_channel):
+                raise ApplicationServiceError("Application channel changed after installation review")
             return {
                 "status": "compatibility_runtime",
                 "changed": False,
@@ -778,15 +819,34 @@ class ApplicationService:
                 "native CBS runtime target revision is invalid"
             ) from exc
         if (
-            not webspace_id
+            target_kind not in {"placement", "edition"}
+            or (target_kind == "placement" and not webspace_id)
             or source != "stable_installation"
             or runtime_root_ref != "workspace"
         ):
             raise ApplicationServiceError("native CBS runtime target is invalid")
-        try:
-            current = self.store.get_runtime_selection(webspace_id, application_id)
-        except FileNotFoundError:
-            current = None
+        if target_kind == "edition":
+            if edition is None:
+                raise ApplicationServiceError("Reviewed selected edition is no longer present")
+            requested = str(runtime_target.get("requested_webspace_id") or "")
+            if (edition.source, edition.release_digest, edition.runtime_root_ref) == (
+                    "stable_installation", release_digest, "workspace"):
+                placement = cut.placement(requested) if requested else None
+                return {"status": "current", "changed": False, "admission_digest": authority_digest,
+                        "selected_edition": edition.to_dict(), "selection": placement.to_dict() if placement else None}
+            if (expected_channel is None or cut.review_payload() != dict(expected_channel)
+                    or edition.revision != expected_revision):
+                raise ApplicationServiceError("native CBS runtime target changed after plan review")
+            edition = self.reconcile_installed_runtime_edition(application_id, release_digest,
+                expected_channel=expected_channel, actor_ref=actor_ref, subnet_ref=subnet_ref,
+                allow_exact_trial_transition=runtime_target.get("allow_exact_trial_transition") is True)
+            after = self.store.read_application_runtime_channel(application_id)
+            if after.selected_edition != edition:
+                raise ApplicationServiceError("Installed edition changed after reconciliation")
+            placement = after.placement(requested) if requested else None
+            return {"status": "activated", "changed": True, "admission_digest": authority_digest,
+                    "selected_edition": edition.to_dict(), "selection": placement.to_dict() if placement else None}
+        current = cut.placement(webspace_id)
         if (
             current is not None
             and current.source == "stable_installation"
@@ -800,7 +860,9 @@ class ApplicationService:
                 "selection": current.to_dict(),
             }
         observed_revision = current.revision if current is not None else 0
-        if observed_revision != expected_revision:
+        if (observed_revision != expected_revision
+                or (expected_channel is not None and cut.review_payload() != dict(expected_channel))
+                or (expected_channel is None and edition is not None and not cut.placements)):
             raise ApplicationServiceError(
                 "native CBS runtime target changed after plan review"
             )
@@ -814,6 +876,7 @@ class ApplicationService:
             actor_ref=actor_ref,
             subnet_ref=subnet_ref,
             capability="applications.apply",
+            expected_channel=expected_channel,
         )
         return {
             "status": "activated",
@@ -841,10 +904,8 @@ class ApplicationService:
             or installation.installed_release_digest != release_digest
         ):
             return {"status": "not_current", "changed": False}
-        try:
-            current = self.store.get_runtime_selection(webspace_id, application_id)
-        except FileNotFoundError:
-            current = None
+        cut = self.store.read_application_runtime_channel(application_id)
+        current = cut.selected_edition
         if current is not None and current.source != "stable_installation":
             if not (
                 allow_exact_trial_transition
@@ -854,20 +915,25 @@ class ApplicationService:
                 return {
                     "status": "trial_active",
                     "changed": False,
-                    "selection": current.to_dict(),
+                    "selected_edition": current.to_dict(),
+                    "selection": cut.placement(webspace_id).to_dict() if cut.placement(webspace_id) else None,
                 }
         return self._activate_native_runtime(
             application_id=application_id,
             release_digest=release_digest,
             admission=admission,
             runtime_target={
-                "webspace_id": webspace_id,
+                "kind": "edition" if current else "placement",
+                "webspace_id": None if current else webspace_id,
+                "requested_webspace_id": webspace_id,
                 "source": "stable_installation",
                 "runtime_root_ref": "workspace",
                 "expected_revision": current.revision if current is not None else 0,
+                "allow_exact_trial_transition": allow_exact_trial_transition,
             },
             actor_ref=actor_ref,
             subnet_ref=subnet_ref,
+            expected_channel=cut.review_payload(),
         )
 
     def reconcile_runtime_selection(
@@ -1836,18 +1902,28 @@ class ApplicationService:
             else None,
         }
         runtime_target = None
+        runtime_channel = (self.store.read_application_runtime_channel(application_id)
+                           if operation_kind in {"install", "update", "remove"} else None)
         if operation_kind in {"install", "update"}:
             selected_webspace = str(webspace_id or "").strip()
             if not selected_webspace:
                 raise ApplicationServiceError("webspace_id is required")
-            try:
-                current_runtime = self.store.get_runtime_selection(
-                    selected_webspace, application_id
-                )
-            except FileNotFoundError:
-                current_runtime = None
+            current_runtime = runtime_channel.selected_edition
+            preserve_edition = False
+            if current_runtime is not None and current_runtime.source != "stable_installation":
+                # Repairing the exact installed baseline may retain a
+                # selected Beta. Installing/upgrading different Workspace
+                # code cannot silently deselect its isolated data edition.
+                preserve_edition = (operation_kind == "update" and current is not None
+                                    and current.installed_release_digest == release_digest
+                                    and data_policy == "retain")
+                if not preserve_edition:
+                    raise ApplicationServiceError(
+                        "Select or restore Stable through the reviewed lifecycle before installing/updating Workspace code")
             runtime_target = {
-                "webspace_id": selected_webspace,
+                "kind": "preserve_edition" if preserve_edition else "edition" if current_runtime is not None else "placement",
+                "webspace_id": None if current_runtime is not None else selected_webspace,
+                "requested_webspace_id": selected_webspace,
                 "source": "stable_installation",
                 "release_digest": release_digest,
                 "runtime_root_ref": "workspace",
@@ -1910,8 +1986,9 @@ class ApplicationService:
             "subscription_change": subscription_change,
             "subscription_default": subscription_default,
             "runtime_target": runtime_target,
-            "expected_runtime_selections": [s.to_dict() for s in self.store.list_runtime_selections()
-                if s.application_id == application_id] if operation_kind == "remove" else None,
+            **({"expected_channel": runtime_channel.review_payload()} if runtime_channel is not None else {}),
+            "expected_runtime_selections": [s.to_dict() for s in sorted(runtime_channel.placements,
+                key=lambda item: item.webspace_id)] if operation_kind == "remove" else None,
             "placement_change": placement_change,
             "installation_revision": installation_revision,
             "access": {
@@ -2132,11 +2209,33 @@ class ApplicationService:
                 )
         application = self.store.get_application(operation.application_id)
         self._assert_management_preconditions(application, operation.kind)
-        if operation.kind == "remove" and operation.plan.get("expected_runtime_selections") is not None:
-            observed = [s.to_dict() for s in self.store.list_runtime_selections()
-                        if s.application_id == operation.application_id]
-            if observed != operation.plan["expected_runtime_selections"]:
-                raise ApplicationServiceError("Selected Application runtime changed; review a new uninstall plan")
+        if operation.kind in {"install", "update", "remove"}:
+            observed = self.store.read_application_runtime_channel(operation.application_id)
+            review = operation.plan.get("expected_channel")
+            if review is not None:
+                matches = observed.review_payload() == review
+            elif operation.kind == "remove":
+                expected = tuple(RuntimeSelection.from_mapping(item)
+                                 for item in operation.plan.get("expected_runtime_selections") or ())
+                matches = observed.matches_review(expected, None)
+            else:
+                # Old unstarted operation plans cannot identify an unplaced
+                # edition or prove an empty post-retirement cut.
+                target = operation.plan.get("runtime_target") or {}
+                placement = observed.placement(str(target.get("webspace_id") or ""))
+                matches = (bool(observed.placements) or not (observed.edition_revision or observed.placements_revision))
+                matches = matches and (observed.selected_edition is None
+                                       or observed.selected_edition.source == "stable_installation")
+                matches = matches and (
+                    (placement.revision if placement else 0) == target.get("expected_revision")
+                    and (placement.source if placement else None) == target.get("previous_source")
+                    and (placement.release_digest if placement else None) == target.get("previous_release_digest"))
+            if not matches:
+                if operation.kind == "remove":
+                    raise ApplicationServiceError("Selected Application runtime changed; review a new uninstall plan")
+                return self._transition_operation(operation, "failed", recovery_reason="runtime_channel_review_changed",
+                    result={"ok": False, "status": "blocked", "error": "runtime_channel_review_changed",
+                            "effects_started": False})
         if operation.kind == "select_track":
             raw_subscription = operation.plan.get("subscription_change")
             if not isinstance(raw_subscription, Mapping):
@@ -2379,51 +2478,33 @@ class ApplicationService:
                     result=result,
                     recovery_reason="installation_revision_changed_after_execution",
                 )
-        if operation.kind in {"install", "update"}:
-            if executor_materialized_installation:
-                assert current is not None
-                installation = current
-            else:
-                installation = ApplicationInstallation(
-                    installation_id=current.installation_id
-                    if current
-                    else f"installation:{operation.application_id}",
-                    application_id=operation.application_id,
-                    installed_release_digest=str(operation.plan["release_digest"]),
-                    component_refs=tuple(operation.plan.get("components") or ()),
-                    shared_project_bindings=self._release_shared_project_bindings(
-                        self.store.get_release(
-                            operation.application_id,
-                            str(operation.plan["release_digest"]),
-                        )
-                    ),
-                    data_policy=str(operation.plan.get("data_policy") or "retain"),
-                    status="active",
-                    revision=observed_revision + 1,
-                    legacy_deployment_id=current.legacy_deployment_id
-                    if current
-                    else None,
-                    snapshot_ref=snapshot_ref,
-                    created_at=current.created_at if current else utc_now(),
-                    updated_at=utc_now(),
-                )
-        else:
+        if operation.kind not in {"install", "update"}:
+            raise ApplicationServiceError("Unexpected operation after aggregate effect dispatch")
+        if executor_materialized_installation:
             assert current is not None
-            legacy_selections = tuple(
-                item
-                for item in self.store.list_runtime_selections()
-                if item.application_id == operation.application_id
-            )
-            ApplicationRuntimeChannel(
-                self.store.state_dir, operation.application_id
-            ).retire(legacy=legacy_selections)
-            installation = replace(
-                current,
-                status="removed",
-                data_policy=str(
-                    operation.plan.get("data_policy") or current.data_policy
+            installation = current
+        else:
+            installation = ApplicationInstallation(
+                installation_id=current.installation_id
+                if current
+                else f"installation:{operation.application_id}",
+                application_id=operation.application_id,
+                installed_release_digest=str(operation.plan["release_digest"]),
+                component_refs=tuple(operation.plan.get("components") or ()),
+                shared_project_bindings=self._release_shared_project_bindings(
+                    self.store.get_release(
+                        operation.application_id,
+                        str(operation.plan["release_digest"]),
+                    )
                 ),
-                revision=current.revision + 1,
+                data_policy=str(operation.plan.get("data_policy") or "retain"),
+                status="active",
+                revision=observed_revision + 1,
+                legacy_deployment_id=current.legacy_deployment_id
+                if current
+                else None,
+                snapshot_ref=snapshot_ref,
+                created_at=current.created_at if current else utc_now(),
                 updated_at=utc_now(),
             )
         shared_rebindings: tuple[ApplicationInstallation, ...] = ()
@@ -2523,6 +2604,7 @@ class ApplicationService:
                     subnet_ref=subnet_ref,
                     workspace_activation=(result.get("workspace_activation")
                         if isinstance(result.get("workspace_activation"), Mapping) else None),
+                    expected_channel=operation.plan.get("expected_channel"),
                 )
             except Exception as exc:
                 return self._transition_operation(

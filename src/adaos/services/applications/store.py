@@ -1297,7 +1297,8 @@ class ApplicationStore:
         return tuple(snapshot.selected_edition for snapshot in snapshots if snapshot.selected_edition is not None)
 
     def save_runtime_selection(self, value: RuntimeSelection, *, expected_revision: int,
-                               join_existing: bool = False, expected_edition_revision: int | None = None) -> RuntimeSelection:
+                               join_existing: bool = False, expected_edition_revision: int | None = None,
+                               expected_channel: Mapping | None = None) -> RuntimeSelection:
         from .runtime_channel import ApplicationRuntimeChannel
 
         self.get_application(value.application_id)
@@ -1306,7 +1307,23 @@ class ApplicationStore:
             legacy = () if channel.read_snapshot() is not None else self._legacy_application_runtime_selections(
                 value.application_id, authority_only=True, require_addressed=False)
             return channel.select(value, expected_revision=expected_revision, legacy=legacy,
-                                  join_existing=join_existing, expected_edition_revision=expected_edition_revision)
+                                  join_existing=join_existing, expected_edition_revision=expected_edition_revision,
+                                  **({"expected_channel": expected_channel} if expected_channel is not None else {}))
+
+    def save_installed_runtime_edition(self, value: SelectedRuntimeEdition, *, expected: RuntimeChannelSnapshot,
+                                       expected_installation_revision: int) -> SelectedRuntimeEdition:
+        """One owner reconciliation, bound to its actual installed release."""
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+        if value.source != "stable_installation" or value.runtime_root_ref != "workspace":
+            raise RuntimeChannelConflict("Installed edition must use the Workspace runtime")
+        with mutation_lock(self.lock_path):
+            self.get_release(value.application_id, value.release_digest)
+            installation = self.get_installation(value.application_id)
+            if (installation.revision != expected_installation_revision or installation.status != "active"
+                    or installation.installed_release_digest != value.release_digest):
+                raise RuntimeChannelConflict("Installation changed before edition reconciliation")
+            return ApplicationRuntimeChannel(self.state_dir, value.application_id).reconcile_edition(
+                value, expected=expected)
 
     def get_operation(self, operation_id: str) -> ApplicationOperation:
         path = self._current_path("operations", operation_id)

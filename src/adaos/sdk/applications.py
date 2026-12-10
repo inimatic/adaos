@@ -5953,8 +5953,8 @@ def plan_remove(
     except FileNotFoundError:
         installation = None
     if installation is None or installation.status == "removed":
-        if any(s.application_id == application_id and s.source == "local_trial"
-               for s in service.store.list_runtime_selections()):
+        edition = service.store.read_application_runtime_channel(application_id).selected_edition
+        if edition is not None and edition.source == "local_trial":
             if data_policy != "retain":
                 raise ValueError("Beta-only uninstall retains isolated data; destructive purge requires a separate reviewed adapter")
             lifecycle = get_lifecycle(application_id)

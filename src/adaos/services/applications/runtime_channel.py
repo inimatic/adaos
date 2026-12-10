@@ -412,7 +412,8 @@ class ApplicationRuntimeChannel:
 
     def select(self, value: RuntimeSelection, *, expected_revision: int,
                legacy: Sequence[RuntimeSelection] = (), join_existing: bool = False,
-               expected_edition_revision: int | None = None) -> RuntimeSelection:
+               expected_edition_revision: int | None = None,
+               expected_channel: Mapping | None = None) -> RuntimeSelection:
         from adaos.services.applications.store import ApplicationRevisionConflict
 
         with self._connection() as connection:
@@ -422,6 +423,8 @@ class ApplicationRuntimeChannel:
             snapshot = self._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
             values = snapshot.placements
             edition = snapshot.selected_edition
+            if expected_channel is not None and snapshot.review_payload() != dict(expected_channel):
+                raise RuntimeChannelConflict("Application channel changed before placement")
             if expected_edition_revision is not None and snapshot.edition_revision != expected_edition_revision:
                 raise RuntimeChannelConflict("Application edition changed before placement")
             if join_existing and edition is None:
@@ -449,6 +452,40 @@ class ApplicationRuntimeChannel:
             projected.append(value)
             self._commit_snapshot(connection, snapshot.with_edition(value, projected))
             return value
+
+    def reconcile_edition(self, value: SelectedRuntimeEdition, *, expected: RuntimeChannelSnapshot
+                          ) -> SelectedRuntimeEdition:
+        """Commit a verified installed edition, preserving actual room membership.
+
+        The caller owns the admitted installation effect and verifies the
+        exact installation under its store lock. This is the same native
+        channel and APREG transaction; it creates no data migration.
+        """
+        if (value.application_id != self.application_id or expected.application_id != self.application_id
+                or value.source != "stable_installation" or value.runtime_root_ref != "workspace"):
+            raise RuntimeChannelConflict("Application channel identity mismatch")
+        with self._connection() as connection:
+            self._initialize_reviewed(connection, expected.placements, expected.review_payload())
+            connection.execute("BEGIN EXCLUSIVE")
+            self._assert_available(connection)
+            actual = self._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            if not actual.matches_review(expected.placements, expected.review_payload()):
+                raise RuntimeChannelConflict("Application channel changed before edition reconciliation")
+            edition = actual.selected_edition
+            if edition is None:
+                raise RuntimeChannelConflict("Edition reconciliation requires an existing selected edition")
+            changed = not edition.matches(value)
+            if value.revision != actual.edition_revision + int(changed):
+                raise RuntimeChannelConflict("Application edition revision changed before reconciliation")
+            if not changed:
+                connection.rollback()
+                return edition
+            placements = tuple(replace(item, source=value.source, release_digest=value.release_digest,
+                runtime_root_ref=value.runtime_root_ref, revision=item.revision + 1,
+                updated_at=value.updated_at) for item in actual.placements)
+            snapshot = actual.with_edition(value, placements)
+            self._commit_snapshot(connection, snapshot)
+            return snapshot.selected_edition
 
     def retire(self, *, legacy: Sequence[RuntimeSelection] = ()) -> None:
         """Atomically fence execution and retire all Webspace selections."""
