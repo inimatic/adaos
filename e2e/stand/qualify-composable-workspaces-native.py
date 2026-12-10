@@ -79,6 +79,29 @@ TASKS = {
                   "pm-next": ("feedback.taskProgress", "commands")},
         "unbound_decision": ("pm-next", "external-acceptance-unbound"),
     },
+    "museum": {
+        "instruction": "Create an isolated exhibit-installation readiness workspace for a small museum. The conservator coordinates mounting, lighting, crate inspection and an unavailable audio-guide check before handoff. Show independent exact evidence and a clearly unavailable external handoff decision.",
+        "acceptance": [
+            ("notes", "In dialogue use museum-dialogue with two bilingual messages: preparator asks to review the gallery installation; conservator says mounting continues independently of lighting repair. Keep a locally editable unsent draft."),
+            ("exhibits", "In result use exhibits as Cards with exact Details and four records: crate-intake (eligible, not current, crate:sealed/r1, intake receipt); gallery-plan (eligible, current, gallery:layout/r3, signed plan); light-test (eligible, not current, lighting:test/r4, failed test evidence); audio-guide (unavailable, not eligible/current, audio:unbound, no evidence). Initially inspect gallery-plan; inspect light-test without changing current."),
+            ("conditions", "In result show two independent TaskProgress fixtures: museum-mount, id mounting-17, revision 17, running; museum-light, id lighting-4, revision 4, failed. museum-metric reports 2 observed readiness checks, not sales. No real external operation."),
+            ("handoff", "In goal use museum-goal to summarize the opening handoff and independent conservator verification. In commands use museum-next TaskProgress id handoff-unbound revision 0 unknown, no progress/stages. Its message says external handoff decision unavailable. Bind any representative state to this distinct typed fixture, not a fake owner. No executable command."),
+        ],
+        "inspection": "exhibits", "presentation": "cards",
+        "records": {
+            "crate-intake": ("crate:sealed/r1", False, True),
+            "gallery-plan": ("gallery:layout/r3", True, True),
+            "light-test": ("lighting:test/r4", False, True),
+            "audio-guide": ("audio:unbound", False, False),
+        },
+        "initial": "gallery-plan", "followup": "light-test",
+        "operations": {"museum-mount": ("mounting-17", 17, "running"), "museum-light": ("lighting-4", 4, "failed")},
+        "metric": ("museum-metric", 2),
+        "other": {"museum-dialogue": ("ui.chat", "dialogue"), "museum-goal": ("static.markdown", "goal"),
+                  "museum-next": ("feedback.taskProgress", "commands")},
+        "unbound_decision": ("museum-next", "handoff-unbound"),
+        "include_preview": False,
+    },
 }
 
 def write(path, value):
@@ -196,22 +219,60 @@ class CodexSubscriptionProvider:
         if not ok: raise AccountError("qualification_codex_" + outcome)
         if not cancelled.is_set(): yield answer.read_text(encoding="utf-8")
 
+def museum_interface():
+    """Independent held-out layout, written without a reference candidate."""
+    def label(en, ru):
+        return {"en":en,"ru":ru}
+    def region(identity, role, priority, scroll, preferred=None, minimum=None, grow=0):
+        return {"id":identity,"role":role,"priority":priority,"scroll":scroll,"wide":"pane","compact":"stack",
+                "min_px":minimum,"preferred_px":preferred,"max_px":None,"grow":grow}
+    def group(identity, area, title, kind, members, *, columns=None, expanded=None):
+        return {"id":identity,"region_ref":area,"title":title,"layout":kind,"gap":"md","columns":columns,
+                "expanded":expanded,"members":[{"ref":"surface:"+member,"slot":"body"} for member in members]}
+    regions=[region("toolbar","toolbar",60,"none"),region("result","main",100,"region",660,280,1),
+             region("dialogue","detail",70,"region",320,245),region("goal","detail",60,"region",300,240),
+             region("commands","commands",90,"none")]
+    modes=[
+        {"id":"setup","label":label("Installation","Монтаж экспозиции"),"region_refs":["toolbar","result","dialogue","commands"]},
+        {"id":"handoff","label":label("Handoff review","Проверка готовности к передаче"),"region_refs":["toolbar","result","goal","commands"]},
+        {"id":"all","label":label("Full view","Полный вид"),"region_refs":["toolbar","result","dialogue","goal","commands"]},
+    ]
+    groups=[
+        group("exhibit-evidence","result",label("Exhibit evidence","Свидетельства готовности экспозиции"),"section",["exhibits"]),
+        group("readiness-checks","result",label("Independent checks","Независимые проверки"),"grid",["museum-mount","museum-light","museum-metric"],columns=2),
+        group("handoff-notes","goal",label("Handoff conditions","Условия передачи экспозиции"),"disclosure",["museum-goal"],expanded=False),
+    ]
+    caps=["feedback.taskProgress","static.markdown","ui.chat","ui.list","visual.metricTile"]
+    return {"schema":"adaos.builder.interface_context.v1","authority":"accepted_design_contract","surface":"workspace",
+        "viewports":[{"id":"wide","viewport_width_px":1440,"shell_reserved_px":0,"page_gutter_px":16,"usable_width_px":1408,"region_gap_px":8},
+                     {"id":"compact","viewport_width_px":390,"shell_reserved_px":0,"page_gutter_px":12,"usable_width_px":366,"region_gap_px":6}],
+        "layout":{"pattern":"workbench","density":"comfortable","content_width":"fluid","scroll":"regions","regions":regions,
+            "workspace":{"mode_switcher":{"region_ref":"toolbar","initial_mode":"setup","modes":modes},"groups":groups,
+                "compact_peers":{"id":"exhibit-work","default_region_ref":"result","members":[
+                    {"region_ref":"result","label":label("Checklist","Проверки")},
+                    {"region_ref":"dialogue","label":label("Notes","Заметки")},
+                    {"region_ref":"goal","label":label("Handoff","Передача")}]}}},
+        "initial_selection":None,"capability_refs":caps,"functional_surface_refs":caps,"functional_only":True,"acceptance":[]}
+
+
 def reviewed_task(name, project_ref):
     from adaos.services.builder_intent import capture_intent, compile_prototype_brief
     spec = TASKS[name]
     # Only the previously reviewed interface contract is consumed. The
     # retained candidate and generated artifacts are not supplied to the model.
-    design = read(ROOT / "tests/fixtures/composable_workspaces" / f"{name}.brief.json")["interface_context"]
+    design = (museum_interface() if name=="museum" else
+        read(ROOT / "tests/fixtures/composable_workspaces" / f"{name}.brief.json")["interface_context"])
     design["acceptance"] = [{"id": identity, "kind": "interaction", "statement": statement}
                             for identity, statement in spec["acceptance"]]
-    # A reviewed explicit nonready Preview slot, never real owner readiness.
-    identity = f"{name}-preview-slot"
-    group = next(row for row in design["layout"]["workspace"]["groups"] if row["region_ref"] == "result")
-    group["members"].append({"ref": "surface:" + identity, "slot": "body"})
-    design["functional_surface_refs"].append("visual.workspacePreview")
-    design["capability_refs"].append("visual.workspacePreview")
-    design["acceptance"].append({"id": "preview", "kind": "interaction",
-        "statement": f"In result use {identity} as an explicitly not_selected Preview fixture, never invent a target or live readiness. Use bilingual English/Russian text everywhere."})
+    if spec.get("include_preview",True):
+        # A reviewed explicit nonready Preview slot, never real owner readiness.
+        identity = f"{name}-preview-slot"
+        group = next(row for row in design["layout"]["workspace"]["groups"] if row["region_ref"] == "result")
+        group["members"].append({"ref": "surface:" + identity, "slot": "body"})
+        design["functional_surface_refs"].append("visual.workspacePreview")
+        design["capability_refs"].append("visual.workspacePreview")
+        design["acceptance"].append({"id": "preview", "kind": "interaction",
+            "statement": f"In result use {identity} as an explicitly not_selected Preview fixture, never invent a target or live readiness. Use bilingual English/Russian text everywhere."})
     intent = capture_intent(spec["instruction"], locale="en", project_ref=project_ref,
         source={"kind": "chat", "ref": "native-workspace-qualification"})
     return intent, compile_prototype_brief(intent, interface_context=design)
@@ -224,7 +285,9 @@ def oracle(name, result, brief, *, selected=None):
     surfaces = {row["id"]: row for row in doc["capability_surfaces"]}
     expected = {**spec["other"], spec["inspection"]: ("ui.list", "result"),
                 **{key: ("feedback.taskProgress", "result") for key in spec["operations"]},
-                spec["metric"][0]: ("visual.metricTile", "result"), name+"-preview-slot": ("visual.workspacePreview", "result")}
+                spec["metric"][0]: ("visual.metricTile", "result")}
+    if spec.get("include_preview",True):
+        expected[name+"-preview-slot"]=("visual.workspacePreview","result")
     require(set(surfaces) == set(expected), f"Different surface inventory: {sorted(surfaces)}")
     for identity, (capability, region) in expected.items():
         row = surfaces[identity]
@@ -258,11 +321,13 @@ def oracle(name, result, brief, *, selected=None):
                 {"compile": "completed", "verify": "running", "review": "pending"}, "Different verification stages")
     require(surfaces[spec["metric"][0]]["fixture"]["value"] == spec["metric"][1], "Different fixture metric")
     require(surfaces[name+"-dialogue"]["proof"]["message_count"] == 2, "History differs")
-    require(surfaces[name+"-preview-slot"]["fixture"] == {"status": "not_selected"}, "Preview falsely implies authority")
+    if spec.get("include_preview",True):
+        require(surfaces[name+"-preview-slot"]["fixture"] == {"status": "not_selected"}, "Preview falsely implies authority")
     require(not doc.get("capability_gaps"), "Unresolved reference capability gap")
     return {"status": "passed", "surface_ids": sorted(surfaces), "selection": selected or spec["initial"],
             "current": next(key for key, value in records.items() if value[1]),
-            "operation_ids": sorted(spec["operations"]), "preview": "not_selected", "real_effects": 0}
+            "operation_ids": sorted(spec["operations"]), "preview": "not_selected" if spec.get("include_preview",True) else "not_requested",
+            "real_effects": 0}
 
 def isolate_runtime(base):
     # No ambient Root/registry/API connections. The only external process is
@@ -316,21 +381,75 @@ def authority_workflow(directory, project_ref, name):
         "widgets": [{"id": "initial-instruction", "type": "static.markdown", "area": "main", "inputs": {"markdown": "Initial canvas. No generated result."}}]}}}}})
     workflow = BuilderWorkflowService(skills, scenarios, state_dir=directory / "authority-state")
     workflow.transition("scenario", identity, "plan_change_set", metadata={"change_set_id": "cw-native-initial",
+        "prototype_acceptance_required": True,
         "request": TASKS[name]["instruction"], "issues": [{"issue_id": "workspace", "title": "Reviewed workbench",
             "lane": "prototype", "acceptance_criteria": [item[1] for item in TASKS[name]["acceptance"]]}]})
     return workflow
 
-def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None):
+def structural_successor(directory, project_ref, prior_case):
+    """Retain the ordinary owning Change/Run history before a reviewed re-layout."""
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.generation_authoring import generation_publication_projection
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+    # Only the isolated qualification's own authority store is copied; the
+    # retained primary is read and verified again by Core before the new Run.
+    for name in ("authority-scenarios","authority-skills","authority-state"):
+        shutil.copytree(prior_case/name,directory/name)
+    workflow=BuilderWorkflowService(directory/"authority-skills",directory/"authority-scenarios",state_dir=directory/"authority-state")
+    prior=read(prior_case/"authority-projection.json")
+    projection=generation_publication_projection(workflow,publication_ref=prior["publication_ref"])
+    require(projection==prior and projection["is_current"],"Structural successor needs the exact current retained publication")
+    require(projection["project_ref"]==project_ref,"Wrong retained project")
+    design=copy.deepcopy(projection["prototype_brief"]["interface_context"])
+    layout=design["layout"]["workspace"]
+    require(layout["mode_switcher"]["initial_mode"]=="work","Unexpected reviewed baseline")
+    layout["mode_switcher"]["initial_mode"]="presentation"
+    group=next(row for row in layout["groups"] if row["region_ref"]=="result")
+    members=group["members"]
+    a=next(i for i,row in enumerate(members) if row["ref"]=="surface:pm-operation")
+    b=next(i for i,row in enumerate(members) if row["ref"]=="surface:pm-site-operation")
+    members[a],members[b]=members[b],members[a]
+    instruction=("Revise only the presentation of the retained product-manager workspace. "
+        "Start in Presentation mode and place the Site operation before the Builder operation in Result review. "
+        "Keep all existing semantic identities, exact artifact references, bilingual text, fixture values, proofs, "
+        "local selection, owner states and every other layout property unchanged.")
+    design["acceptance"].append({"id":"reviewed-structural-change","kind":"interaction",
+        "statement":"Use the newly reviewed layout exactly; preserve the exact prior surface documents, titles and all fixture facts; only layout and requirement provenance may differ."})
+    intent=capture_intent(instruction,locale="en",project_ref=project_ref,source={"kind":"chat","ref":"native-structural-qualification"})
+    brief=compile_prototype_brief(intent,interface_context=design)
+    return workflow, {"intent":intent,"brief":brief,"previous":projection}
+
+
+def structural_oracle(before, after, expected_layout):
+    require(after["layout"]==expected_layout,"Structural successor differs from reviewed layout")
+    # New task/Brief refs and its coverage are independently validated by the
+    # ordinary compiler. Every actual owner/fixture semantic node is exact.
+    ignored={"layout","brief_ref","brief_digest","requirement_bindings"}
+    different=[key for key in sorted(set(before)|set(after)) if key not in ignored and before.get(key)!=after.get(key)]
+    require(not different,"Full-candidate structural edit changed protected source: "+", ".join(different))
+    return {"exact_protected_source":True,"changed_layout":True,"only_provenance_and_reviewed_layout_changed":True}
+
+
+def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None):
     from adaos.services.builder.task_pipeline import prepare_generation_request
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
     from adaos.services.builder_context import canonical as message_json, digest
     from adaos.services.builder.model_controls import reasoning_for_model
-    intent, brief = reviewed_task(name, project_ref)
+    intent, brief = (structural["intent"],structural["brief"]) if structural else reviewed_task(name, project_ref)
     write(directory / "reviewed-intent.json", intent)
     write(directory / "reviewed-brief.json", brief)
     dynamic = {"scenario_id": project_ref.partition(":")[2], "title": name + " workspace",
                "instruction": intent["statement"], "context_policy": {"mode": "replace",
                     "accepted_brief": "authoritative", "prior_semantic_baseline": "omitted"}}
+    previous_brief=None
+    if structural:
+        from adaos.sdk.builder import prototype as sdk
+        before=structural["previous"]
+        previous_brief=before["prototype_brief"]
+        dynamic.pop("context_policy")
+        dynamic["current_semantic"]=sdk.semantic_revision_context(before["semantic_document"],brief,
+            source_ref=before["publication_ref"],revision=before["revision"])
+        write(directory/"retained-baseline.json",dynamic["current_semantic"])
     stable = native._semantic_prototype_stable_context(version="v2")
     system = native._builder_llm_system_prompt(output_mode="semantic_v2", prompt_profile={"id": "qualification"})
     request = {"output_mode": "semantic_v2", "base_request": {**stable, **dynamic}, "dynamic_request": dynamic,
@@ -351,7 +470,7 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
         run_options = {"run_observer": InterpretationRuns(authority), "generation_run_observer": GenerationRuns(authority)}
         metadata = {**metadata, "builder_generation_run_protocol": "v1"}
     prepared = prepare_generation_request(request, metadata=metadata, model=model, reasoning=reasoning,
-        provider=provider, journal_dir=journal, timeout=600, **run_options)
+        provider=provider, journal_dir=journal, previous_brief=previous_brief, timeout=600, **run_options)
     require(prepared["prototype_brief"]["interface_context"] == brief["interface_context"], "Native task lost reviewed interface")
     write(directory / "prepared.json", prepared)
     messages, purposes = native._builder_llm_messages(prepared, prepared["user_prompt"])
@@ -375,6 +494,8 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
     result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"], project_ref="project:"+project_ref.partition(":")[2])
     write(directory / "compiled.json", result)
     verdict = oracle(name, result, prepared["prototype_brief"])
+    if structural:
+        verdict["structural"]=structural_oracle(structural["previous"]["semantic_document"],result["semantic_document"],brief["interface_context"]["layout"])
     write(directory / "primary-oracle.json", verdict)
     evidence = {"job_id": job["job_id"], "usage": job["usage"], "semantic_digest": result["semantic_digest"],
         "webui_digest": digest(result["webui"]), "candidate_sha256": sha(canonical(candidate)), "oracle": verdict,
@@ -400,6 +521,14 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
                 "Committed native source differs from the independently checked candidate")
         require(commit_generation_publication(authority, **args).get("duplicate") is True,
                 "Generation authority replay did not observe the original publication")
+        if structural:
+            prior=structural["previous"]
+            historical=generation_publication_projection(authority,publication_ref=prior["publication_ref"])
+            require(projection["revision"]=="002" and historical=={**prior,"is_current":False},
+                    "Native structural successor did not retain the exact original authority")
+            write(directory/"prior-publication-after-successor.json",historical)
+            evidence["structural"]={"previous_publication_ref":prior["publication_ref"],"previous_revision":prior["revision"],
+                "successor_revision":projection["revision"],"historical_exact":True}
         evidence["authority"] = {"output_ref": output["output_ref"], "publication_ref": ref,
             "revision": projection["revision"], "webui_digest": projection["webui_digest"],
             "exact_semantic_digest": projection["semantic_digest"], "generation_run": prepared["execution_run_binding"],
@@ -478,12 +607,15 @@ def main():
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
     parser.add_argument("--followup-from", help="Run a new bounded follow-up using a prior exact retained primary, not new generation")
+    parser.add_argument("--structural-from", help="Create a reviewed structural PM successor of an exact prior v1 authority run")
     parser.add_argument("--authority-run", action="store_true",
                         help="Use the ordinary v1 Core-owned interpretation, generation Run and Prototype publication protocol")
     parser.add_argument("--authorized-subscription", action="store_true")
     args = parser.parse_args()
     require(args.run_id.isalnum() or all(part.isalnum() for part in args.run_id.split("-")), "Use a bounded run identity")
     if not args.plan_only: require(args.authorized_subscription, "Explicit subscription authorization is required")
+    require(not args.structural_from or (args.authority_run and args.primary_only and not args.followup_from and args.case==["pm"]),
+            "Structural qualification is the single exact PM authority successor")
     series = args.series_dir.resolve()
     # The named series is a repository-managed scratch task, not user runtime.
     require(".tmp" in series.parts or "tmp" in series.parts, "Use a managed task scratch directory")
@@ -559,9 +691,18 @@ def main():
                     write(directory / "compiled.json", result)
                 else:
                     with verified_invocation(request_id=request, idempotency_key=request, webspace_id="desktop"):
-                        authority = authority_workflow(directory, project_ref, name) if args.authority_run else None
+                        structural=None
+                        if args.structural_from:
+                            prior=run.parent/args.structural_from
+                            require(prior.resolve().parent==run.parent.resolve(),"Prior authority must belong to this managed series")
+                            retained=read(prior/"receipt.json")
+                            require(retained["registry_source_sha256"]==receipt["registry_source_sha256"] and retained["model"]==args.model,
+                                    "Prior authority requires the same qualified registry/model")
+                            authority,structural=structural_successor(directory,project_ref,prior/name)
+                        else:
+                            authority = authority_workflow(directory, project_ref, name) if args.authority_run else None
                         result, prepared, row["primary"] = generate(name, directory, project_ref, native, metadata, jobs, args.model, args.reasoning,
-                                                                    authority=authority)
+                                                                    authority=authority,structural=structural)
                 row["status"] = "primary_passed"
                 if not args.primary_only:
                     request += ":followup"

@@ -5,7 +5,9 @@ The target is the retained model-free compiled Builder reference. Actual
 Preview source history, topology, owner materialization, rebuild receipt,
 review endpoint and Yjs ingress are used. Only the host's read projection is
 pinned by the fixture so an independent owner revision change is observable.
-No remote model, installation, production state or publication is accessed.
+The optional installed authoring witness uses only the explicitly authorized
+existing subscription adapter and a closed synthetic case. No production
+state or public publication is accessed.
 """
 from __future__ import annotations
 
@@ -41,7 +43,13 @@ parser.add_argument("--native-case-dir", type=Path,
                     help="Retained actual native primary and completed managed follow-up directory")
 parser.add_argument("--native-authority-case-dir", type=Path,
                     help="Retained actual native v1 Core-owned publication and source")
-parser.add_argument("--native-case", choices=("builder", "pm"))
+parser.add_argument("--native-case", choices=("builder", "pm", "museum"))
+parser.add_argument("--studio-witness", action="store_true",
+                    help="Explore the native workbench's exact owner-held WebUI in ordinary UI Studio")
+parser.add_argument("--native-authoring-series", type=Path,
+                    help="Optional managed series for actual installed SDK authoring")
+parser.add_argument("--native-authoring-run-id")
+parser.add_argument("--authorized-subscription", action="store_true")
 args = parser.parse_args()
 if args.bound_preview_witness:
     args.bound_decision_witness = True
@@ -55,6 +63,11 @@ if (bool(args.native_case_dir or args.native_authority_case_dir) != bool(args.na
         or (args.native_case_dir and args.native_authority_case_dir)
         or (args.builder_packages_dir and (args.native_case or args.decision_witness))):
     parser.error("Native/decision witness options belong to the separate ordinary host")
+if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
+    parser.error("UI Studio qualification needs a retained native workbench")
+if args.native_authoring_series and not (args.builder_packages_dir and args.native_authoring_run_id
+        and args.authorized_subscription):
+    parser.error("Installed native authoring requires exact packages and explicit subscription authorization")
 base = args.runtime_dir.resolve()
 if base.exists() and any(base.iterdir()):
     parser.error("Use a new isolated runtime directory")
@@ -67,7 +80,10 @@ if args.native_authority_case_dir:
     assert ".tmp" in authority_case_dir.parts or "tmp" in authority_case_dir.parts
     # The workflow head also retains exact external Change/Run journal refs.
     # Keep that complete task-owned authority directory, not just its index.
-    shutil.copytree(authority_case_dir / "authority-state/builder", base / "state/builder")
+    for name in ("builder","context_control","resources"):
+        source=authority_case_dir / "authority-state" / name
+        if source.is_dir():
+            shutil.copytree(source,base / "state" / name)
 TOKEN = "fixture-workspace-preview"
 SUBNET = "cw-preview-subnet"
 SCENARIO = "cw_native_" + args.native_case if args.native_case else "builder_reference"
@@ -75,7 +91,8 @@ HOST = "builder" if args.builder_packages_dir else "pm_reference" if args.bound_
 # The installed-source witness must not inherit a developer's model, proxy,
 # Root or remote-registry credentials. No outbound service is necessary.
 for key in ("ADAOS_ROOT_TOKEN", "ADAOS_ROOT_LLM_TOKEN", "ADAOS_LLM_ROOT_TOKEN", "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY", "ADAOS_AI_BRIDGE_URL", "ADAOS_AI_BRIDGE_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            "ANTHROPIC_API_KEY", "ADAOS_AI_BRIDGE_URL", "ADAOS_AI_BRIDGE_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+            "ADAOS_ARTIFACT_ATTESTATIONS_MODE","ADAOS_ARTIFACT_SIGNING_ISSUER","ADAOS_ARTIFACT_SIGNING_KEY_FILE"):
     os.environ.pop(key, None)
 local_api = f"http://127.0.0.1:{args.port}"
 os.environ.update(ADAOS_BASE_DIR=str(base), ADAOS_TOKEN=TOKEN, ADAOS_CREDENTIAL_VAULT_BACKEND="file",
@@ -83,6 +100,17 @@ os.environ.update(ADAOS_BASE_DIR=str(base), ADAOS_TOKEN=TOKEN, ADAOS_CREDENTIAL_
                   ADAOS_RUNTIME_TRANSITION_ROLE="active", ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED="1",
                   ADAOS_API_BASE=local_api, ADAOS_ROOT_LLM_BASE_URL=local_api, ADAOS_LLM_ROOT_BASE_URL=local_api,
                   PIP_NO_INDEX="1", UV_OFFLINE="1", NO_PROXY="127.0.0.1,localhost")
+if args.native_authoring_series:
+    # Ordinary isolated private Application creation requires publisher
+    # identity. Never read or reuse the workstation's actual signing key.
+    key=base/"state/private_recovery/cw-qualification-signing-key"
+    key.parent.mkdir(parents=True,exist_ok=True)
+    with key.open("xb") as stream:
+        key.chmod(0o600)
+        stream.write(os.urandom(32))
+    os.environ.update(ADAOS_ARTIFACT_ATTESTATIONS_MODE="publish",
+        ADAOS_ARTIFACT_SIGNING_ISSUER="cw-qualification-only",ADAOS_ARTIFACT_SIGNING_KEY_FILE=str(key),
+        GIT_ALLOW_PROTOCOL="file",GIT_TERMINAL_PROMPT="0")
 def loopback(value):
     if value is None or value in {"localhost", "", b"localhost"}:
         return True
@@ -111,7 +139,32 @@ assert Path(ctx.paths.state_dir()).is_relative_to(base)
 from adaos.services.node_config import NodeConfig, RootSettings, RootLlmSettings, save_config
 save_config(NodeConfig(node_id="cw-preview-node", subnet_id=SUBNET, role="hub", token=TOKEN,
     root_settings=RootSettings(base_url=local_api, llm=RootLlmSettings(allow_nlu_teacher=False))), ctx=ctx)
-from fastapi import FastAPI, Depends, HTTPException
+native_authoring = native_provider = native_run = None
+if args.native_authoring_series:
+    import importlib.util
+    import hashlib
+    from adaos.services.ai import service as ai_service
+    from adaos.services.personalization_runtime import current_user_id
+    series=args.native_authoring_series.resolve()
+    assert ".tmp" in series.parts or "tmp" in series.parts
+    run_id=args.native_authoring_run_id
+    assert all(part.isalnum() for part in run_id.split("-"))
+    native_run=series/"runs"/run_id
+    native_run.mkdir(parents=True,exist_ok=False)
+    module=importlib.util.spec_from_file_location("cw_native_installed_qualification",
+        Path(__file__).resolve().parents[1]/"qualify-composable-workspaces-native.py")
+    native_authoring=importlib.util.module_from_spec(module)
+    module.loader.exec_module(native_authoring)
+    native_provider=native_authoring.CodexSubscriptionProvider(series,run_id,"gpt-6.2-sol")
+    owner="user:"+current_user_id(ctx)
+    actor_state=Path(getattr(ctx,"authority_state_dir",None) or ctx.paths.state_dir()).resolve()
+    assert actor_state.is_relative_to(base) and owner=="user:cw-preview-owner"
+    ai_service._SERVICES[(str(actor_state),owner)]=ai_service.AIService(
+        actor_state/"ai"/hashlib.sha256(owner.encode()).hexdigest(),owner,provider=native_provider)
+    native_authoring.write(native_run/"receipt.json",{"schema":"adaos.e2e.installed_native_authoring.v1",
+        "run_id":run_id,"provider":"existing_subscription_qualification_only","model":"gpt-6.2-sol",
+        "production_effects":False})
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from adaos.apps.api import node_api, personalization, builder
 from adaos.apps.api.auth import require_token
@@ -152,7 +205,9 @@ reference = json.loads((FIXTURES / "builder.compiled.webui.json").read_text(enco
 native_primary = None
 native_assets = None
 authority_projection = None
-authority_source_proof = None
+authority_source_proofs = {}
+studio_source_proofs = {}
+studio = studio_experiment = None
 if args.native_case_dir:
     case_dir = args.native_case_dir.resolve()
     managed = case_dir / "managed-scenarios" / SCENARIO
@@ -177,32 +232,86 @@ if args.native_authority_case_dir:
     reference=authority_projection["webui"]
     assert json.loads((target_source / "webui.json").read_text(encoding="utf-8"))!=reference
     revision_sources={authority_projection["revision"]:reference}
+    projections=[authority_projection]
+    predecessor_path=authority_case_dir / "prior-publication-after-successor.json"
+    if predecessor_path.is_file():
+        previous=json.loads(predecessor_path.read_text(encoding="utf-8"))
+        historical=generation_publication_projection(authority_workflow,publication_ref=previous["publication_ref"])
+        assert historical==previous and not historical["is_current"]
+        revision_sources[historical["revision"]]=historical["webui"]
+        projections.append(historical)
     # The immutable authored bytes and stage-enriched runtime WebUI have
     # intentionally distinct digests. Prove history resolution and derive the
     # expected presentation overlay independently; never equate the two hashes.
     from adaos.sdk.builder.prototype import read_revision
     from adaos.services.resources.prototype import prototype_webui_digest
-    revision = authority_projection["revision"]
-    retained_revision = read_revision("scenario", SCENARIO, revision)
-    assert retained_revision["publication_ref"] == authority_projection["publication_ref"]
-    assert retained_revision["after_webui"] == reference
-    assert prototype_webui_digest(reference) == authority_projection["webui_digest"]
-    enriched = copy.deepcopy(reference)
-    application = enriched["ui"]["application"]
-    page = application["desktop"]["pageSchema"]
-    assert page["widgets"], "Qualification needs an actual nonempty authored composition"
-    page["title"] = f"proto:{revision} " + str(page.get("title") or SCENARIO).strip()
-    markers = {"releaseStage":"ALPHA","releaseStageSource":"builder_materialization",
-               "materialization":{"stage":"prototype","revision":revision,"sourceSpace":"dev"}}
-    page["_adaos"] = {**(page.get("_adaos") or {}), **markers}
-    for modal in (application.get("modals") or {}).values():
-        owner = (modal.get("_adaos") or {}).get("component")
-        if not owner or owner == {"type":"scenario","id":SCENARIO}:
-            modal["_adaos"] = {**(modal.get("_adaos") or {}), **markers}
-    authority_source_proof = {key:authority_projection[key] for key in
-        ("publication_ref","project_ref","revision","is_current","semantic_digest","webui_digest")}
-    authority_source_proof["materialized_ui_digest"] = prototype_webui_digest(enriched)
-    write_json(base / "authority-source-proof.json", authority_source_proof)
+    # Independently derive the existing typed runtime i18n display refs from
+    # the same retained publication, never current mutable DEV dictionaries.
+    def localize_display(row, dictionaries):
+        if isinstance(row,list):
+            for item in row: localize_display(item,dictionaries)
+        elif isinstance(row,dict):
+            for field,item in row.items():
+                if field in {"dataSource","actions","initialState","params","dictionary"}: continue
+                if (field.endswith("_i18n") and isinstance(item,dict) and isinstance(item.get("key"),str)
+                        and set(item)<={"key","fallback","params","translations"}):
+                    translations=dict(item.get("translations") or {})
+                    for locale in ("en","ru"):
+                        text=dictionaries.get(locale,{}).get(item["key"])
+                        if isinstance(text,str) and text.strip(): translations.setdefault(locale,text)
+                    if translations:item["translations"]=translations
+                else:localize_display(item,dictionaries)
+    def expected_presentation_digest(webui, locales, revision):
+        enriched = copy.deepcopy(webui)
+        localize_display(enriched,locales)
+        application = enriched["ui"]["application"]
+        page = application["desktop"]["pageSchema"]
+        assert page["widgets"], "Qualification needs an actual nonempty authored composition"
+        page["title"] = f"proto:{revision} " + str(page.get("title") or SCENARIO).strip()
+        markers = {"releaseStage":"ALPHA","releaseStageSource":"builder_materialization",
+                   "materialization":{"stage":"prototype","revision":revision,"sourceSpace":"dev"}}
+        page["_adaos"] = {**(page.get("_adaos") or {}), **markers}
+        for modal in (application.get("modals") or {}).values():
+            owner = (modal.get("_adaos") or {}).get("component")
+            if not owner or owner == {"type":"scenario","id":SCENARIO}:
+                modal["_adaos"] = {**(modal.get("_adaos") or {}), **markers}
+        return prototype_webui_digest(enriched)
+    for projection in projections:
+        revision = projection["revision"]
+        retained_revision = read_revision("scenario", SCENARIO, revision)
+        assert retained_revision["publication_ref"] == projection["publication_ref"]
+        assert retained_revision["after_webui"] == projection["webui"]
+        assert prototype_webui_digest(projection["webui"]) == projection["webui_digest"]
+        proof = {key:projection[key] for key in
+            ("publication_ref","project_ref","revision","is_current","semantic_digest","webui_digest")}
+        proof["materialized_ui_digest"] = expected_presentation_digest(projection["webui"],projection["locale_dictionaries"],revision)
+        authority_source_proofs[revision]=proof
+    write_json(base / "authority-source-proof.json", authority_source_proofs[authority_projection["revision"]])
+    if len(authority_source_proofs)>1:
+        write_json(base / "authority-lineage-proof.json",authority_source_proofs)
+    if args.studio_witness:
+        from adaos.services.builder.ui_studio import BuilderUIStudioService
+        studio=BuilderUIStudioService.from_context()
+        owner_before_studio=authority_workflow.describe("scenario",SCENARIO)
+        widgets=authority_projection["webui"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
+        primary=next(row["id"] for row in widgets if row["area"]=="result")
+        dialogue=next(row["id"] for row in widgets if row["type"]=="ui.chat")
+        intent={"schema":"adaos.builder.ui_studio_intent.v1","intent_id":"ui-intent:cw-conversation-workbench",
+            "project_ref":"scenario:"+SCENARIO,"profile_ref":"conversation_workbench.v1",
+            "base_revision":authority_projection["revision"],"goal":{"kind":"operate",
+                "statement":"Explore result and dialogue proportions without changing the composed workspace.",
+                "primary_ref":"view:"+primary},
+            "views":[{"ref":"view:"+primary,"widget_id":primary,"role":"primary","priority":100},
+                {"ref":"view:"+dialogue,"widget_id":dialogue,"role":"support","priority":80}],
+            "relations":[{"id":"co-visible","kind":"co_visible","source_refs":["view:"+primary],
+                "target_refs":["view:"+dialogue],"strength":"hard"}],
+            "constraints":[{"id":"contracts","rule":"preserve_data_contracts","strength":"hard","weight":10,"refs":[]}],
+            "responsive":{"wide_min_px":1180,"compact_strategy":"progressive_disclosure"},
+            "provenance":{"kind":"benchmark","source":"cw-native-workbench"}}
+        studio_experiment=studio.create_experiment(intent)
+        assert studio_experiment["base_revision"]==authority_projection["revision"]
+        assert all(row["evaluation"]["passed"] for row in studio_experiment["options"])
+        write_json(base / "studio-experiment.json",studio_experiment)
 else:
     target_source = scenario(ctx.paths.dev_scenarios_dir(), SCENARIO, reference)
     if native_assets:
@@ -425,7 +534,8 @@ class DecisionWitness:
             response_id=(interaction.get("metadata") or {}).get("latest_response_id")
             response=conversation_store.get_interaction_response(response_id) if response_id else None
             dispatch=conversation_store.get_interaction_dispatch(response_id=response_id) if response_id else None
-            projections[kind]={"status":projection["status"],"interaction_ref":projection["interaction_ref"],
+            projections[kind]={"status":projection["status"],"interaction_status":interaction["status"],
+                "interaction_ref":projection["interaction_ref"],
                 "subject_digest":projection["subject_digest"],"plan_digest":projection["plan_digest"],
                 "response_id":response_id,"actor_id":(response or {}).get("actor_id"),"dispatch_status":(dispatch or {}).get("status"),
                 "dispatch_id":(dispatch or {}).get("dispatch_id"),"attempt_count":(dispatch or {}).get("attempt_count")}
@@ -591,7 +701,8 @@ async def materialize(revision: str, *, advertise: bool):
         raise RuntimeError("The real owner materialization was not reconciled to the exact Preview")
     assert observed["operation_id"]==operation["operation_id"] and observed["destination"]["expected_revision"]==revision
     if authority_projection:
-        assert observed["destination"]["expected_ui_digest"] == authority_source_proof["materialized_ui_digest"]
+        proof=(studio_source_proofs if revision.startswith("EXP-") else authority_source_proofs)[revision]
+        assert observed["destination"]["expected_ui_digest"] == proof["materialized_ui_digest"]
     if advertise:
         advertised.clear();advertised.update(observed)
     receipt={"observed":copy.deepcopy(observed),"materializer":result["materialization_identity"],
@@ -604,7 +715,7 @@ async def materialize(revision: str, *, advertise: bool):
 async def initialize():
     global decision, router_service
     await gateway.start_y_server()
-    if args.bound_decision_witness:
+    if args.bound_decision_witness or native_run:
         from adaos.services.router.service import RouterService
         router_service = RouterService(ctx.bus,base)
         await router_service.start()
@@ -619,16 +730,19 @@ async def initialize():
         service.set_active_draft(source_webspace_id="desktop",active_draft_id=None,runtime_scenario_id=SCENARIO,persist_projection=False)
         service.set_selected_project(source_webspace_id="desktop",object_type="scenario",object_id=SCENARIO,
                                      title="Conference translation (isolated fixture)",persist_projection=False)
-        await installed.activate("previous")
+        await installed.activate("current" if native_run else "previous")
     else:
         host=await webspace_runtime.reload_webspace_from_scenario("desktop",scenario_id=HOST)
         if not host.get("ok") or not host.get("accepted") or host.get("scenario_id") != HOST:
             raise RuntimeError("Fixture host materialization failed: "+str(host))
         write_json(base / "host-reload-receipt.json",host)
     if not args.bound_decision_witness:
-        await materialize("001" if args.native_case else "002",advertise=True)
+        await materialize(authority_projection["revision"] if authority_projection else "001" if args.native_case else "002",advertise=True)
     if installed:
         await service.publish_projection("desktop")
+    if native_run:
+        from adaos.services.eventbus import emit
+        emit(ctx.bus,"sys.ready",{},"cw.installed-native-witness")
 @asynccontextmanager
 async def lifespan(app):
     try:
@@ -646,6 +760,10 @@ async def lifespan(app):
 
 app=FastAPI(lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=[args.client_origin],allow_methods=["*"],allow_headers=["*"])
+from adaos.services.browser_assets import static_assets_directory, publish_system_resource_descriptors
+from fastapi.staticfiles import StaticFiles
+publish_system_resource_descriptors(ctx=ctx)
+app.mount("/assets",StaticFiles(directory=str(static_assets_directory(ctx)),check_dir=False),name="isolated-browser-assets")
 from adaos.services.runtime_identity import runtime_identity_snapshot
 from adaos.services.realtime_ingress import build_local_realtime_ingress
 
@@ -706,6 +824,40 @@ async def revision(revision:str, advertise:bool=False):
     try: return await materialize(revision,advertise=advertise)
     except ValueError as error: raise HTTPException(400,detail=str(error)) from error
 
+@app.post('/fixture/studio/{option}', dependencies=[Depends(require_token)])
+async def stage_studio(option:str):
+    if not studio_experiment or option not in {"result","dialogue"}:
+        raise HTTPException(404)
+    staged=studio.stage(studio_experiment["experiment_id"],option)
+    revision=staged["revision"]
+    record=studio.read_staged_revision(SCENARIO,revision)
+    original=authority_projection["webui"]
+    assert record["before_webui"]==original
+    expected=copy.deepcopy(original)
+    layout=expected["ui"]["application"]["desktop"]["pageSchema"]["layout"]
+    sizes=[]
+    for shape in (layout,*layout.get("variants",[])):
+        if {"result","dialogue"} <= {row["id"] for row in shape["regions"]}:
+            size=next(row["size"] for row in shape["regions"] if row["id"]=="dialogue")
+            size["preferredPx"]=max(size["minPx"],min(size.get("maxPx",1600),
+                size["preferredPx"]+(-60 if option=="result" else 120)))
+            sizes.append(size["preferredPx"])
+    assert record["after_webui"]==expected and record["locale_dictionaries"]==authority_projection["locale_dictionaries"]
+    owner_after=authority_workflow.describe("scenario",SCENARIO)
+    for key in ("generation","prototype","automation","delivery"):
+        assert owner_after[key]==owner_before_studio[key], "Preview exploration changed the owning workflow"
+    revision_sources[revision]=expected
+    proof={"experiment_id":studio_experiment["experiment_id"],"option":option,"revision":revision,
+        "base_publication_ref":authority_projection["publication_ref"],"base_revision":authority_projection["revision"],
+        "candidate_digest":record["patch"]["candidate_digest"],"authored_unchanged":True,"dialogue_widths":sizes,
+        "accepted_before":bool(owner_before_studio["prototype"]["stable"]),
+        "retained_acceptance_digest":(owner_before_studio["prototype"].get("acceptance") or {}).get("digest"),
+        "materialized_ui_digest":expected_presentation_digest(expected,record["locale_dictionaries"],revision)}
+    studio_source_proofs[revision]=proof
+    await materialize(revision,advertise=True)
+    write_json(base / "studio-source-proofs.json",studio_source_proofs)
+    return proof
+
 @app.post('/fixture/preview-revoke', dependencies=[Depends(require_token)])
 def preview_revoke():
     if installed: raise HTTPException(404)
@@ -721,7 +873,11 @@ def preview_revoke():
 def receipt_read(): return {"receipts":copy.deepcopy(receipts),"source_home":index.get_workspace("desktop").home_scenario,
     "preview_target":service.get_workspace_binding("desktop").get("preview_target"),
     "current_rebuild_receipt":webspace_runtime.describe_webspace_rebuild_state(preview).get("builder_preview_receipt"),
-    "authority_publication":copy.deepcopy(authority_source_proof)}
+    "authority_publication":copy.deepcopy(authority_source_proofs.get(
+        receipts[-1]["observed"]["destination"]["expected_revision"])),
+    "studio_revision":copy.deepcopy(studio_source_proofs.get(receipts[-1]["observed"]["destination"]["expected_revision"])),
+    "authority_head":(authority_workflow.describe("scenario",SCENARIO)["prototype"]["head_revision"]
+        if authority_projection else None)}
 
 @app.post('/fixture/builder-delivery/{mode}', dependencies=[Depends(require_token)])
 async def builder_delivery(mode:str):
@@ -733,6 +889,144 @@ async def builder_delivery(mode:str):
 def builder_delivery_receipts():
     if not installed: raise HTTPException(404)
     return {"records":installed.records,"current_lock":installed.manager.load_lock().to_dict()}
+
+@app.post('/fixture/native-authoring/{case}', dependencies=[Depends(require_token)])
+def submit_installed_native(case:str,request:Request):
+    """A reviewed synthetic task through the ordinary installed SDK adapter."""
+    if not native_run or case not in {"builder","pm"} or not installed:
+        raise HTTPException(404)
+    lock=installed.manager.load_lock()
+    assert any(row.release_digest==installed.plans["current"].release.release_digest for row in lock.slots)
+    identity="cw_native_"+case
+    directory=native_run/case
+    if directory.exists(): raise HTTPException(409,detail="Native turn already admitted; observe, never resubmit")
+    binding=service.get_workspace_binding("desktop")
+    target=binding.get("preview_target") or {}
+    if (target.get("scenario_id")!=identity or not target.get("follow_active")
+            or target.get("stage")!="prototype"):
+        raise HTTPException(409,detail="Select this exact fresh project's follow-active Prototype in installed Builder")
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.policy.caller import verified_caller, SubjectRef
+    from adaos.services.policy.invocation import verified_invocation
+    from adaos.sdk.builder import prototype as sdk
+    from adaos.sdk.io.context import io_meta
+    from adaos.services import conversation_store
+    from adaos.services.builder.dialogue_ingress import route_thread
+    actor=getattr(request.state,"adaos_verified_caller",None)
+    if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
+        raise HTTPException(403,detail="Isolated node-owner credential required")
+    workflow=BuilderWorkflowService.from_context()
+    initial=workflow.describe("scenario",identity)
+    assert not initial["prototype"].get("publication_ref") and not initial["prototype"]["stable"]
+    directory.mkdir(exist_ok=False)
+    intent, brief=native_authoring.reviewed_task(case,"scenario:"+identity)
+    statement=native_authoring.TASKS[case]["instruction"].replace("Create a fixture-only","Compose this selected prototype as a fixture-only",1)
+    request_id="cw-installed:"+native_run.name+":"+case
+    previous=initial.get("change_set") or {}
+    plan={"change_set_id":"cw-installed-reviewed","request":statement,"prototype_acceptance_required":True,
+        "issues":[{"issue_id":"workspace","title":"Reviewed workbench","lane":"prototype",
+            "acceptance_criteria":[item[1] for item in native_authoring.TASKS[case]["acceptance"]]}]}
+    if previous.get("change_set_id"):
+        plan["supersedes_change_set_id"]=previous["change_set_id"]
+    # Match ordinary tool ingress: a verified node-owner credential has no
+    # purpose-bound skill/webspace bearer scope. The actual skill manager and
+    # SDK still admit its permissions. Never broaden a scoped credential.
+    with verified_caller(actor):
+        with verified_invocation(request_id=request_id,idempotency_key=request_id,webspace_id="desktop",
+                                 conversation_actor_id=actor.ref()):
+            planned=workflow.transition("scenario",identity,"plan_change_set",metadata=plan,
+                actor="user:cw-preview-owner",expected_generation=initial["generation"])["workflow"]
+            native_authoring.write(directory/"setup.json",{"before":initial,"planned":planned,"binding":binding,
+                "lock_digest":lock.to_dict()["lock_digest"],"interface_context":brief["interface_context"]})
+            metadata={"builder_selected_target":{"object_type":"scenario","object_id":identity},
+                "builder_change_ref":"change:"+plan["change_set_id"],"builder_ai_resource_ref":"ai-resource:personal-chatgpt",
+                "builder_ai_expected_binding":native_provider.binding_ref(),
+                "builder_subscription_output_policy":"provider_default","builder_llm_model":"gpt-6.2-sol",
+                "builder_llm_reasoning_effort":"low","builder_llm_output_mode":"semantic_v2",
+                "builder_semantic_edit_mode":"full_candidate","builder_semantic_context_mode":"replace",
+                "builder_generation_run_protocol":"v1","builder_task_pipeline":"1","builder_interpretation_output_mode":"typed",
+                "builder_context_strategy":"full","builder_context_retrieval":"inline",
+                "builder_provider_call_limit":2,"builder_candidate_repair_limit":0,
+                "message_id":request_id}
+            try:
+                # The normal Router owns this active conversation pointer and
+                # the project topic. Pass its actual ingress context, not an
+                # invented message/acceptance or an unscoped background turn.
+                pointer=conversation_store.get_dialog_channel("desktop","builder")
+                assert pointer and pointer["owner"]=="skill:builder_skill" and pointer["conversation_id"]
+                selected=binding.get("selection") or {}
+                assert selected.get("object_id")==identity and (
+                    selected.get("object_type")=="scenario" or selected.get("primary_ref")=="scenario:"+identity)
+                ingress={"webspace_id":"desktop","io_type":"api","locale":"en",
+                    "conversation_id":pointer["conversation_id"],"builder_selected_target":{
+                        "object_type":selected["object_type"],"object_id":selected["object_id"]}}
+                requested=selected.get("context_thread_id")
+                topic=route_thread("desktop",pointer["conversation_id"],requested,ingress)
+                assert topic in {"prompt-project:project:"+identity,"prompt-project:scenario:"+identity},topic
+                ingress["thread_id"]=topic
+                metadata.update(conversation_id=pointer["conversation_id"],thread_id=topic)
+                native_authoring.write(directory/"ingress.json",{"conversation_id":pointer["conversation_id"],
+                    "thread_id":topic,"owner":pointer["owner"],"requested_thread":requested})
+                with io_meta(ingress):
+                    result=sdk.submit_request(statement,webspace_id="desktop",locale="en",
+                        interface_context=brief["interface_context"],metadata=metadata,source_kind="api",
+                        auto_apply=True,timeout_seconds=540)
+                native_authoring.write(directory/"submission.json",result)
+            except Exception as exc:
+                native_authoring.write(directory/"submission-failure.json",{"error":type(exc).__name__,"detail":str(exc)})
+                raise
+    return {"ok":result.get("ok"),"status":result.get("status"),"session_id":result.get("session_id"),
+        "scenario_id":result.get("scenario_id"),"execution_adapter":(result.get("sdk") or {}).get("execution_adapter"),
+        "message":result.get("message"),"llm_job":result.get("llm_job")}
+
+@app.get('/fixture/native-authoring/{case}', dependencies=[Depends(require_token)])
+def observe_installed_native(case:str,request:Request):
+    if not native_run or case not in {"builder","pm"} or not (native_run/case).is_dir():
+        raise HTTPException(404)
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.generation_authoring import generation_publication_projection
+    from adaos.services.builder.prototype_publications import PrototypePublications
+    from adaos.services.policy.caller import verified_caller, SubjectRef
+    from adaos.services.policy.invocation import verified_invocation
+    from adaos.sdk.builder import prototype as sdk
+    identity="cw_native_"+case
+    directory=native_run/case
+    submission=native_authoring.read(directory/"submission.json") if (directory/"submission.json").is_file() else {}
+    workflow=BuilderWorkflowService.from_context()
+    actor=getattr(request.state,"adaos_verified_caller",None)
+    if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
+        raise HTTPException(403,detail="Isolated node-owner credential required")
+    attempt=None
+    if submission.get("session_id"):
+        adapter=(submission.get("sdk") or {}).get("execution_adapter")
+        assert adapter=="personal_chatgpt_prototype.v1"
+        try:
+            with verified_caller(actor):
+                with verified_invocation(request_id="cw-installed-observe:"+case,webspace_id="desktop"):
+                    attempt=sdk.candidate_status(submission["session_id"],webspace_id="desktop",
+                                                 execution_adapter=adapter)
+            native_authoring.write(directory/"candidate-observation.json",attempt)
+        except Exception as exc:
+            native_authoring.write(directory/"candidate-observation-failure.json",{
+                "error":type(exc).__name__,"detail":str(exc)})
+            raise
+    current=workflow.describe("scenario",identity)
+    ref=current["prototype"].get("publication_ref")
+    if not ref:
+        return {"status":"not_published","phase":current["active_phase"],"generation":current["generation"],
+            "submission_status":submission.get("status"),"attempt":attempt}
+    exact=generation_publication_projection(workflow,publication_ref=ref)
+    assert exact["is_current"] and exact["project_ref"]=="scenario:"+identity
+    retained=PrototypePublications(workflow.state_dir).load(ref)
+    verdict=native_authoring.oracle(case,retained["compiled"],exact["prototype_brief"])
+    observation=service.preview_inspection("desktop",identity)
+    result={"status":"published_prototype","artifact":{key:exact[key] for key in ("publication_ref",
+        "project_ref","revision","webui_digest","semantic_digest")},
+        "oracle":verdict,"preview":observation,"acceptance_required":current["prototype"]["acceptance_required"],
+        "accepted":current["prototype"]["stable"],"execution_adapter":(submission.get("sdk") or {}).get("execution_adapter")}
+    native_authoring.write(directory/"authority-projection.json",exact)
+    native_authoring.write(directory/"owner-result.json",result)
+    return result
 
 if __name__=='__main__':
     import uvicorn
