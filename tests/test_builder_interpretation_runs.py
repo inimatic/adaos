@@ -44,9 +44,9 @@ def planned(service, change="CH-origin"):
     )
 
 
-def prepare(service, path, provider, *, observer=True, project_ref="scenario:recipes"):
+def prepare(service, path, provider, *, observer=True, project_ref="scenario:recipes", change_ref=None):
     intent = capture_intent(
-        TEXT, project_ref=project_ref, source={"kind": "chat", "ref": "m.source"}
+        TEXT, project_ref=project_ref, change_ref=change_ref, source={"kind": "chat", "ref": "m.source"}
     )
     if provider.proposal:
         provider.proposal["source_digest"] = intent["digest"]
@@ -73,6 +73,32 @@ def observations(service):
         if row["activity"].startswith("prototype_interpretation_")
     ]
     return state, rows
+
+
+@pytest.mark.parametrize("change_ref", ["CH-origin", "change:CH-origin"])
+def test_interpretation_binds_the_exact_sdk_change_reference(workflow_project,tmp_path,change_ref):
+    service,_=workflow_project
+    planned(service)
+    provider=Provider(prepared()[2])
+    prepare(service,tmp_path/"jobs",provider,change_ref=change_ref)
+    retained=json.loads(next((tmp_path/"jobs").glob("builder-interpretation-*.json")).read_text(encoding="utf-8"))
+    assert retained["execution_run_binding"]["change_id"]=="CH-origin"
+    assert retained["task_spec"]["scope"]["change_ref"]==change_ref
+    assert len(provider.submissions)==1
+
+
+@pytest.mark.parametrize("change_ref", ["CH-other", "change:CH-other", "change:CH-origin:other"])
+def test_interpretation_denies_other_change_references_before_submission(workflow_project,tmp_path,change_ref):
+    service,_=workflow_project
+    planned(service)
+    provider=Provider(prepared()[2])
+    before=service.describe("scenario","recipes")
+    with pytest.raises(InterpretationRunRejected):
+        prepare(service,tmp_path/"jobs",provider,change_ref=change_ref)
+    after=service.describe("scenario","recipes")
+    assert not provider.submissions
+    assert after["generation"]==before["generation"] and after["prototype"]==before["prototype"]
+    assert not observations(service)[1]
 
 
 def test_new_interpretation_has_one_source_attributed_run_without_authoring_transition(
