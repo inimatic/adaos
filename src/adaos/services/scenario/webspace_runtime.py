@@ -25,7 +25,7 @@ from adaos.domain.project_events import (
     ProjectEventIdentity,
     legacy_project_event_topic,
 )
-from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection
+from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection, SelectedRuntimeEdition
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.capacity import get_local_skill_capacity
 from adaos.services.node_config import load_config
@@ -5603,7 +5603,7 @@ def _verify_expected_scenario_release(
         authority = addressed_scenario_release_authority(ctx, webspace_id, scenario_id)
         if authority is None or not expectation.matches(authority.application_id, authority.release_digest):
             return False
-        if isinstance(authority, RuntimeSelection):
+        if isinstance(authority, (RuntimeSelection, SelectedRuntimeEdition)):
             return trial_launcher_blocker(observe_runtime_admission(Path(ctx.paths.state_dir()), authority)) is None
         return True
     except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable, OSError, ValueError):

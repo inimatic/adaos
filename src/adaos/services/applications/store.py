@@ -20,6 +20,7 @@ from adaos.domain.application import (
     ApplicationRelease,
     ApplicationSubscription,
     RuntimeSelection,
+    SelectedRuntimeEdition,
     TrialAccessGrant,
 )
 from adaos.domain.application_access import ApplicationAccessGrant
@@ -1187,8 +1188,9 @@ class ApplicationStore:
 
         with mutation_lock(self.lock_path, timeout_s=30.0):
             channel = ApplicationRuntimeChannel(self.state_dir, expected.application_id)
-            values = self.list_application_runtime_selections(expected.application_id, require_addressed=True)
-            current = next((item for item in values if item.webspace_id == expected.webspace_id), None)
+            snapshot = self.read_application_runtime_channel(expected.application_id, require_addressed=True)
+            values = snapshot.placements
+            current = snapshot.placement(expected.webspace_id)
             if current is None:
                 return "absent"
             if current != expected:
@@ -1198,7 +1200,8 @@ class ApplicationStore:
             # The current channel owns its transaction. Migration-era
             # selections, when present, initialize it from the verified
             # addressed Application cut, never a global scan.
-            return channel.detach_redundant_placement(expected, legacy=values)
+            return channel.detach_redundant_placement(expected, legacy=values,
+                                                      expected_channel=snapshot.review_payload())
 
     def list_application_runtime_selections(
         self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
@@ -1285,16 +1288,22 @@ class ApplicationStore:
         )
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 
+    def list_selected_runtime_editions(self) -> tuple[SelectedRuntimeEdition, ...]:
+        """Maintenance observation of one logical edition per native channel."""
+        snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False)
+        return tuple(snapshot.selected_edition for snapshot in snapshots if snapshot.selected_edition is not None)
+
     def save_runtime_selection(self, value: RuntimeSelection, *, expected_revision: int,
-                               join_existing: bool = False) -> RuntimeSelection:
+                               join_existing: bool = False, expected_edition_revision: int | None = None) -> RuntimeSelection:
         from .runtime_channel import ApplicationRuntimeChannel
 
         self.get_application(value.application_id)
         with mutation_lock(self.lock_path):
-            legacy = tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                           if item.application_id == value.application_id)
-            return ApplicationRuntimeChannel(self.state_dir, value.application_id).select(
-                value, expected_revision=expected_revision, legacy=legacy, join_existing=join_existing)
+            channel = ApplicationRuntimeChannel(self.state_dir, value.application_id)
+            legacy = () if channel.read_snapshot() is not None else self._legacy_application_runtime_selections(
+                value.application_id, authority_only=True, require_addressed=False)
+            return channel.select(value, expected_revision=expected_revision, legacy=legacy,
+                                  join_existing=join_existing, expected_edition_revision=expected_edition_revision)
 
     def get_operation(self, operation_id: str) -> ApplicationOperation:
         path = self._current_path("operations", operation_id)

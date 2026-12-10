@@ -6,7 +6,7 @@ import pytest
 
 from adaos.domain.application import Application, RuntimeSelection
 from adaos.services.applications import runtime_placement
-from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 from adaos.services.agent_context import get_ctx
@@ -29,6 +29,10 @@ def placement(tmp_path, monkeypatch):
         def list_application_runtime_selections(self, application_id, **_kwargs):
             assert application_id == "sample"
             return channel.read()
+
+        def read_application_runtime_channel(self, application_id, **_kwargs):
+            assert application_id == "sample"
+            return channel.read_snapshot()
 
         def release_has_runtime_entrypoint(self, application_id, digest, presentation_ref):
             return presentation_ref == "scenario:editor"
@@ -190,7 +194,8 @@ def test_targeted_admission_preserves_ambiguity(placement, monkeypatch):
     store = runtime_placement.ApplicationStore(None)
     first = placement.channel.read()[0]
     store.runtime_application_ids_for_entrypoint = lambda ref: ("sample", "other")
-    store.list_application_runtime_selections = lambda app: (replace(first, application_id=app),)
+    store.read_application_runtime_channel = lambda app: RuntimeChannelSnapshot.from_legacy(
+        app, (replace(first, application_id=app),))
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     with pytest.raises(RuntimeChannelConflict, match="Ambiguous Application owner"):
         runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
@@ -266,6 +271,36 @@ def test_concurrent_same_channel_open_is_idempotent(placement):
     assert len(placement.channel.read()) == 2
 
 
+def test_open_joins_a_selected_beta_without_manufacturing_an_anchor(placement):
+    current = placement.channel.read_snapshot()
+    unplaced = current.with_edition(current.selected_edition, ())
+    # Native fixture before the public last-anchor gate is removed.
+    with placement.channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        placement.channel._commit_snapshot(con, unplaced)
+    assert placement.channel.read_snapshot() == unplaced
+    assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
+    attached = placement.channel.read_snapshot()
+    assert attached.selected_edition == unplaced.selected_edition
+    assert attached.placements_revision == unplaced.placements_revision + 1
+    assert tuple(item.webspace_id for item in attached.placements) == ("second",)
+    assert placement.calls[0][1]["expected_edition_revision"] == unplaced.edition_revision
+
+
+def test_same_identity_edition_aba_cannot_attach_stale_open(placement):
+    original = placement.channel.read()[0]
+    def cutover_and_return(_):
+        intermediate = replace(original, release_digest="sha256:" + "b" * 64,
+                               runtime_root_ref="trial:other", revision=original.revision + 1)
+        placement.channel.select(intermediate, expected_revision=original.revision)
+        placement.channel.select(replace(original, revision=original.revision + 2),
+                                 expected_revision=intermediate.revision)
+    placement.before_save.append(cutover_and_return)
+    with pytest.raises(RuntimeChannelConflict, match="edition changed"):
+        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
+    assert placement.channel.read_snapshot().placement("second") is None
+
+
 def test_stable_channel_does_not_need_a_beta_placement(placement):
     current = placement.channel.read()[0]
     placement.channel.select(replace(current, source="stable_installation", runtime_root_ref="workspace", revision=2),
@@ -320,6 +355,7 @@ def test_legacy_management_home_preserves_builtin_until_explicit_versioned_launc
     calls = []
     store = SimpleNamespace(runtime_application_ids_for_entrypoint=lambda ref: ("web_desktop",),
         list_application_runtime_selections=lambda app: (selection,),
+        read_application_runtime_channel=lambda app: RuntimeChannelSnapshot.from_legacy(app, (selection,)),
         release_has_runtime_entrypoint=lambda *_, **__: True,
         save_runtime_selection=lambda value, **kwargs: calls.append((value, kwargs)))
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)

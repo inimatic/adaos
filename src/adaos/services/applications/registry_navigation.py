@@ -1478,7 +1478,7 @@ class ApplicationNavigationProjection:
                     # Open consults the existing global channel only when
                     # there is no explicit placement in this room. Discover
                     # both relevant relations in the same transaction.
-                    runtime_ids = () if selections else self._runtime_entrypoint_ids(con, component_ref)
+                    runtime_ids = () if editions else self._runtime_entrypoint_ids(con, component_ref)
                 outcome = "indexed"
                 return ComponentCandidates(selections, installations, int(state["generation"]),
                                            state["epoch_id"], runtime_ids, tuple(editions))

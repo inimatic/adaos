@@ -68,7 +68,7 @@ def observe_application_switches(
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
-    from adaos.domain.application import RuntimeSelection
+    from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
     from adaos.services.skill.service_supervisor import observe_application_service_execution
     from adaos.services.yjs import projection_convergence as convergence
 
@@ -241,11 +241,12 @@ def observe_application_switches(
                 if intended is None or intended.application_id != item[4]:
                     unqualified += 1
                     continue
-                if isinstance(intended, RuntimeSelection):
+                if isinstance(intended, (RuntimeSelection, SelectedRuntimeEdition)):
                     if trial_launcher_blocker(observe_runtime_admission(state_dir, intended)):
                         unqualified += 1
                         continue
-                    placement_needed = intended.runtime_root_ref != "workspace" and intended.webspace_id != webspace_id
+                    placement_needed = (intended.runtime_root_ref != "workspace"
+                                        and getattr(intended, "webspace_id", None) != webspace_id)
                 release, runtime_root = intended.release_digest, intended.runtime_root_ref
             except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
                 unqualified += 1

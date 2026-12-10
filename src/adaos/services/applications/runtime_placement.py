@@ -1,9 +1,8 @@
 """Attach a desktop to an admitted Application channel on explicit open."""
 
-from dataclasses import replace
 from pathlib import Path
 
-from adaos.domain.application import ApplicationReleaseExpectation, utc_now
+from adaos.domain.application import ApplicationReleaseExpectation
 from adaos.services.agent_context import use_ctx
 from adaos.services.workspaces.index import WebspaceManifest, get_workspace, is_workspace_deleted, workspace_lifecycle_lock
 
@@ -30,18 +29,19 @@ def scenario_runtime_channel(
                   ))
     for application_id in candidates:
         try:
-            placements = store.list_application_runtime_selections(
+            snapshot = store.read_application_runtime_channel(
                 application_id, **({"require_addressed": True} if require_addressed else {}),
             )
         except NavigationProjectionUnavailable as exc:
             raise RuntimeChannelConflict(str(exc)) from exc
-        if placements and store.release_has_runtime_entrypoint(
-            application_id, placements[0].release_digest, f"scenario:{scenario_id}",
+        edition = snapshot.selected_edition
+        if edition is not None and store.release_has_runtime_entrypoint(
+            application_id, edition.release_digest, f"scenario:{scenario_id}",
         ):
-            owners.append(placements)
+            owners.append(snapshot)
     if len(owners) > 1:
         raise RuntimeChannelConflict("Ambiguous Application owner for scenario")
-    return owners[0] if owners else ()
+    return owners[0] if owners else None
 
 
 def attach_scenario_runtime(
@@ -76,17 +76,17 @@ def attach_scenario_runtime(
         return False
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)
-    selections = scenario_runtime_channel(store, scenario_id, require_addressed=release_expectation is not None)
-    if not selections:
+    snapshot = scenario_runtime_channel(store, scenario_id, require_addressed=release_expectation is not None)
+    if snapshot is None or snapshot.selected_edition is None:
         return False
-    selected = selections[0]
+    selected = snapshot.selected_edition
     if release_expectation is not None:
         # A stale observation may not attach a desktop to a different release
         # even if the channel cutover occurred after navigation preflight.
         release_expectation.require(selected.application_id, selected.release_digest)
     if selected.runtime_root_ref == "workspace":
         return False
-    if any(item.webspace_id == webspace_id for item in selections):
+    if snapshot.placement(webspace_id) is not None:
         return False
     admission = observe_runtime_admission(state, selected, store=store)
     if (home_navigation and scenario_id == "web_desktop" and selected.application_id == "web_desktop"
@@ -100,7 +100,7 @@ def attach_scenario_runtime(
         return False
     if blocker := trial_launcher_blocker(admission):
         raise TrialRuntimeUnavailable(blocker)
-    target = replace(selected, webspace_id=webspace_id, revision=1, updated_at=utc_now())
+    target = selected.place(webspace_id)
     with use_ctx(ctx), workspace_lifecycle_lock(webspace_id):
         # Deletion and placement attachment share the existing Workspace
         # lifecycle fence. A stale caller's earlier row cannot resurrect a
@@ -111,11 +111,12 @@ def attach_scenario_runtime(
         try:
             # The channel's transaction rejects a concurrent cutover:
             # joining a desktop cannot switch another desktop's edition.
-            store.save_runtime_selection(target, expected_revision=0, join_existing=True)
+            store.save_runtime_selection(target, expected_revision=0, join_existing=True,
+                                         expected_edition_revision=snapshot.edition_revision)
         except ApplicationRevisionConflict:
-            current = store.get_runtime_selection(webspace_id, selected.application_id)
-            if ((current.source, current.release_digest, current.runtime_root_ref)
-                    != (target.source, target.release_digest, target.runtime_root_ref)):
+            current = store.read_application_runtime_channel(selected.application_id)
+            placed = current.placement(webspace_id)
+            if current.selected_edition != selected or placed is None or not selected.matches(placed):
                 raise RuntimeChannelConflict("Application channel changed while opening the desktop")
             # Both callers observed a previously unbound desktop. Its old
             # page still needs rebuilding even when the other won the CAS.
@@ -152,11 +153,11 @@ def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool
                     if status == "detached":
                         invalidate_placement_observation(state, target, expected.application_id)
                 else:
-                    values = store.list_application_runtime_selections(expected.application_id, require_addressed=True)
-                    actual = next((item for item in values if item.webspace_id == target), None)
+                    snapshot = store.read_application_runtime_channel(expected.application_id, require_addressed=True)
+                    actual = snapshot.placement(target)
                     if actual != expected:
                         raise RuntimeChannelConflict("Application placement changed during observation")
-                    status = "detachable" if len(values) > 1 else "channel_anchor_retained"
+                    status = "detachable" if len(snapshot.placements) > 1 else "channel_anchor_retained"
             except (NavigationProjectionUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
                 status = "reconciliation_required"
             receipts.append({"application_id": expected.application_id, "release_digest": expected.release_digest,

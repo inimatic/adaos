@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.domain.application import ApplicationContractError, RuntimeSelection, SelectedRuntimeEdition
-from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot
 from adaos.services.applications.store import ApplicationRevisionConflict, ApplicationStore
 
 
@@ -181,6 +181,83 @@ def test_edition_payload_has_identity_not_a_synthetic_placement():
     )
     with pytest.raises(ApplicationContractError):
         SelectedRuntimeEdition.from_mapping({**edition.to_dict(), "webspace_id": "desktop"})
+
+
+def test_unplaced_selected_channel_has_logical_lease_but_no_scoped_placement(tmp_path):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    current = channel.select(selection(beta=True), expected_revision=0)
+    before = channel.read_snapshot()
+    unplaced = before.with_edition(before.selected_edition, ())
+    assert unplaced.edition_revision == before.edition_revision
+    assert unplaced.placements_revision == before.placements_revision + 1
+    assert RuntimeChannelSnapshot.from_review("sample", (), unplaced.review_payload()) == unplaced
+    with channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(con, unplaced)
+    assert channel.read() == ()
+    assert channel.read_edition() == before.selected_edition
+    with sqlite3.connect(channel.path) as con:
+        raw = json.loads(con.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+        assert raw["schema"] == "adaos.application.runtime_channel.v2"
+        assert raw["selections"] == []
+    edition_witness = (unplaced.edition_revision, current.source)
+    with channel.execution(current.runtime_root_ref, current.release_digest, expected_edition=edition_witness):
+        pass
+    with pytest.raises(RuntimeChannelConflict, match="selection changed"):
+        with channel.execution(current.runtime_root_ref, current.release_digest,
+                               expected_selection=(current.webspace_id, current.revision, current.source)):
+            pytest.fail("No room placement may be fabricated")
+    with pytest.raises(RuntimeChannelConflict, match="exact join witness"):
+        channel.select(selection("next", beta=True), expected_revision=0, join_existing=True)
+    with pytest.raises(RuntimeChannelConflict, match="edition changed"):
+        channel.select(selection("next", beta=True), expected_revision=0, join_existing=True,
+                       expected_edition_revision=unplaced.edition_revision + 1)
+    channel.select(selection("next", beta=True), expected_revision=0, join_existing=True,
+                   expected_edition_revision=unplaced.edition_revision)
+    assert channel.read_snapshot().selected_edition == unplaced.selected_edition
+    assert channel.read_snapshot().placements_revision == unplaced.placements_revision + 1
+
+
+def test_reviewed_placement_cut_rejects_detach_reattach_aba(tmp_path):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    channel.select(selection(), expected_revision=0)
+    second = channel.select(selection("mobile"), expected_revision=0)
+    reviewed = channel.read_snapshot()
+    assert channel.detach_redundant_placement(second, expected_channel=reviewed.review_payload()) == "detached"
+    # Even an identical per-placement payload cannot recreate the set cut.
+    channel.select(second, expected_revision=0, join_existing=True,
+                   expected_edition_revision=reviewed.edition_revision)
+    assert channel.read_snapshot().placement("mobile") == second
+    with pytest.raises(RuntimeChannelConflict, match="placement cut changed"):
+        channel.detach_redundant_placement(second, expected_channel=reviewed.review_payload())
+    assert channel.read_snapshot().placement("mobile") == second
+
+
+def test_unplaced_edition_still_fences_verified_and_internal_execution(tmp_path, monkeypatch):
+    from adaos.services.applications import runtime_selection
+    from adaos.services.policy.application import bind_application, clear_application
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    current = channel.select(selection(beta=True), expected_revision=0)
+    snapshot = channel.read_snapshot()
+    with channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    monkeypatch.setattr(ApplicationStore, "release_has_component", lambda *_a, **_k: True)
+    stable = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path, runtime_channel_ref="workspace"))
+    trial = SimpleNamespace(authority_state_dir=tmp_path,
+                            paths=SimpleNamespace(state_dir=lambda: tmp_path/"trial", runtime_channel_ref=current.runtime_root_ref))
+    with pytest.raises(RuntimeChannelConflict, match="inactive"):
+        with runtime_selection.application_execution(stable, "worker"):
+            pytest.fail("Unplaced Trial must fence the inactive Stable copy")
+    with runtime_selection.application_execution(trial, "worker"):
+        pass
+    bind_application({"application_id": "sample", "release_digest": current.release_digest,
+                      "runtime_root_ref": current.runtime_root_ref, "component_ref": "skill:worker"})
+    try:
+        with runtime_selection.application_execution(trial, "worker"):
+            pass
+    finally:
+        clear_application()
 
 
 def test_list_selections_does_not_realpath_each_channel(tmp_path, monkeypatch):
