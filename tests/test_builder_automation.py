@@ -10729,8 +10729,10 @@ def test_finalize_prepares_materialized_runtime_then_notifies(
 
         async def ensure_dev_webspace(self, source_webspace_id, **kwargs):  # noqa: ARG002
             calls.append("ensure")
+            assert kwargs["wait_for_rebuild"] is False and kwargs["prepare_runtime"] is False
             return {
                 "dev_webspace_id": "desktop-dev",
+                "dev_webspace": {"ok": True, "id": "desktop-dev", "kind": "dev"},
                 "runtime": {"ok": True, "webspace_id": "desktop-dev"},
             }
 
@@ -12728,7 +12730,9 @@ def test_completed_workflow_reconciliation_backfills_aprobation_trial(
                 {"execution_mode": "surgical_dev_ticket_repair", "policy": {}}
             ),
             "completion_readiness": {
-                "vcs_checkpoints": [{"ok": True, "commit": "commit.1"}],
+                "vcs_checkpoints": [{"ok": True, "kind": "skill", "name": "subscription_status_skill",
+                                     "commit": "commit.1", "source_revision": "commit.1",
+                                     "package_digest": "sha256:" + "1" * 64}],
             },
         }
     )
@@ -15121,7 +15125,8 @@ def test_finalize_compensates_failed_follow_active_preview_after_workflow_comple
     monkeypatch.setattr(
         BuilderAutomationService,
         "_checkpoint_completed_artifacts",
-        lambda self, session: [{"ok": True, "commit": "forge-1"}],
+        lambda self, session: [{"ok": True, "kind": "scenario", "name": "recipes", "commit": "forge-1",
+                                "source_revision": "forge-1", "package_digest": "sha256:" + "1" * 64}],
     )
 
     class FakeWorkbench:
@@ -15683,11 +15688,13 @@ def test_checkpoint_reconciliation_reuses_change_id_for_partially_committed_pair
         ("tests", "activation"),
     ],
 )
+@pytest.mark.parametrize("coverage", ["qualified", "unqualified"])
 def test_validated_result_recovery_reuses_completed_task_after_live_readiness_failure(
     tmp_path: Path,
     monkeypatch,
     failure_stage,
     readiness_stage,
+    coverage,
 ) -> None:
     service = _service(tmp_path)
     session = {
@@ -15706,7 +15713,9 @@ def test_validated_result_recovery_reuses_completed_task_after_live_readiness_fa
             "ok": False,
             "task_id": "task.1",
             "stage": readiness_stage,
-            "vcs_checkpoints": [{"ok": True, "kind": "scenario", "commit": "forge-1"}],
+            "vcs_checkpoints": [{"ok": True, "kind": "scenario", "commit": "forge-1",
+                                 **({"name": "recipes", "source_revision": "forge-1",
+                                     "package_digest": "sha256:" + "1" * 64} if coverage == "qualified" else {})}],
         },
     }
     service._save_session(session)
@@ -15737,7 +15746,7 @@ def test_validated_result_recovery_reuses_completed_task_after_live_readiness_fa
     assert result["ok"] is True
     assert result["worker"]["reused_validated_result"] is True
     assert finalized[0]["status"] == "commit_ready"
-    assert finalized[0]["reuse_confirmed_checkpoints"] is True
+    assert finalized[0].get("reuse_confirmed_checkpoints", False) is (coverage == "qualified")
 
 
 def test_background_validated_recovery_acknowledges_before_finalization(tmp_path, monkeypatch):
