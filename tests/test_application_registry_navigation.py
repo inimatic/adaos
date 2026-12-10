@@ -595,7 +595,7 @@ def test_placement_payload_profile_upgrade_rebuilds_from_native_owner(registry):
     assert r.nav.selections_for_application(r.app.application_id) == snapshot.placements
     assert r.nav.selections_for_webspace("desktop") == snapshot.placements
     with r.nav._read() as con:
-        assert con.execute("SELECT profile_version FROM application_navigation_state").fetchone()[0] == 18
+        assert con.execute("SELECT profile_version FROM application_navigation_state").fetchone()[0] == registry_navigation.NAVIGATION_PROFILE_VERSION
         assert con.execute("SELECT selections_json FROM application_selected_release_index").fetchone()[0] == "[]"
 
 
@@ -742,6 +742,109 @@ def test_cutover_final_commit_updates_index_without_releasing_pending_fence(regi
     assert r.nav.lookup("scenario:promoted", runtime=True) == ("sample",)
 
 
+@pytest.mark.parametrize("interrupted_at", ["before_begin", "after_begin", "after_completion", "after_abort"])
+def test_channel_fence_obligation_recovers_exact_native_outcome(registry, monkeypatch, interrupted_at):
+    r = registry
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    runner = ApplicationRuntimeTransition(channel)
+    source = channel.read_snapshot()
+    stable = release(r.app, "stable_screen", version="1.1.0")
+    r.store.put_release(stable)
+    contract = digest("fenced-transition")
+    calls = []
+    original_begin = ApplicationNavigationProjection.begin_selection
+    original_finish = ApplicationNavigationProjection.finish_selection
+
+    def begin(owner, snapshot, descriptor):
+        intent = original_begin(owner, snapshot, descriptor)
+        if interrupted_at == "before_begin":
+            raise OSError("fixture interrupted before native commit")
+        return intent
+
+    def finish(owner, intent, snapshot, descriptor, *, transition_pending):
+        if (interrupted_at == "after_begin" and transition_pending
+                or interrupted_at in ("after_completion", "after_abort") and not transition_pending):
+            raise OSError("fixture interrupted after native commit")
+        return original_finish(owner, intent, snapshot, descriptor, transition_pending=transition_pending)
+
+    def effect(key):
+        calls.append(key)
+        if interrupted_at == "after_abort":
+            raise RuntimeError("fixture requests abort")
+        return {"ok": True}
+
+    kwargs = dict(contract_digest=contract, expected=source.placements,
+                  expected_channel=source.review_payload(), target=selection(stable, revision=2, trial=False),
+                  steps=(TransitionStep("apply", effect),))
+    before_cut = r.nav.desktop_catalog_cut(space="workspace")
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationNavigationProjection, "begin_selection", begin)
+        guard.setattr(ApplicationNavigationProjection, "finish_selection", finish)
+        if interrupted_at == "after_abort":
+            with pytest.raises(RuntimeError, match="fixture requests abort"):
+                runner.run("recover-fence", **kwargs)
+            with pytest.raises(OSError, match="after native commit"):
+                runner.abort("recover-fence", contract_digest=contract,
+                            steps=(TransitionStep("verify-source", lambda _: {"ok": True}),))
+        else:
+            with pytest.raises(OSError, match="fixture interrupted"):
+                runner.run("recover-fence", **kwargs)
+
+    actual = channel.observe_snapshot()
+    assert actual.transition_pending == (interrupted_at == "after_begin")
+    assert actual.snapshot.selected_edition.release_digest == (
+        stable.release_digest if interrupted_at == "after_completion" else r.beta.release_digest)
+    with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_projection_pending"):
+        r.nav.desktop_catalog_cut(space="workspace")
+    # Recover a projection fact, not the lifecycle effect.
+    calls_before = tuple(calls)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    assert tuple(calls) == calls_before
+    inventory = r.nav.desktop_inventory(space="workspace", webspace_id="desktop")
+    assert inventory.pending_application_ids == ({r.app.application_id} if actual.transition_pending else set())
+    assert inventory.selections == actual.snapshot.placements
+    # Losing an obligation before its native effect must not fabricate a
+    # fence or invalidate the unchanged launcher content checkpoint.
+    if interrupted_at == "before_begin":
+        assert r.nav.desktop_catalog_cut(space="workspace") == before_cut
+    else:
+        assert r.nav.desktop_catalog_cut(space="workspace") != before_cut
+    if interrupted_at in ("before_begin", "after_begin", "after_completion"):
+        result = runner.run("recover-fence", **kwargs)
+        assert result["completed"]
+        assert len(calls) == 1
+    else:
+        assert runner.get("recover-fence")["aborted"]
+        assert len(calls) == 1
+    assert not channel.pending_transitions()
+    assert r.nav.diagnostics()["pending_runtime_fences"] == 0
+
+
+def test_pre_fence_projection_is_unprepared_until_native_rebuild(registry):
+    r = registry
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    source = channel.read_snapshot()
+    stable = release(r.app, "stable_screen", version="1.1.0")
+    r.store.put_release(stable)
+    def fail(_):
+        raise RuntimeError("fixture interrupted")
+    with pytest.raises(RuntimeError, match="fixture interrupted"):
+        ApplicationRuntimeTransition(channel).run(
+            "retained-fence", contract_digest=digest("retained"), expected=source.placements,
+            expected_channel=source.review_payload(), target=selection(stable, revision=2, trial=False),
+            steps=(TransitionStep("verify", fail),))
+    # Simulate an earlier derived schema/profile, not an invented runtime
+    # channel. A rebuild must read the independently retained native fence.
+    with sqlite3.connect(r.projection.db_path) as con:
+        con.execute("UPDATE application_navigation_state SET profile_version=18")
+        con.execute("ALTER TABLE application_selected_edition_index DROP COLUMN transition_pending")
+    assert r.nav.desktop_inventory(space="workspace", webspace_id="desktop") is None
+    assert r.nav.desktop_catalog_cut(space="workspace") is None
+    assert r.nav.rebuild(r.store)["pending_runtime_fences"] == 1
+    assert r.nav.desktop_inventory(space="workspace", webspace_id="desktop").pending_application_ids == {r.app.application_id}
+    assert channel.read_snapshot() == source
+
+
 def test_missing_release_is_not_empty_component_authority(registry):
     r = registry
     other = application("missing", "other_screen")
@@ -840,11 +943,11 @@ def test_delayed_older_channel_projection_cannot_overwrite_newer_commit(registry
     resume = Event()
     original = ApplicationNavigationProjection.finish_selection
 
-    def delayed(self, intent, snapshot, descriptor):
+    def delayed(self, intent, snapshot, descriptor, **kwargs):
         if snapshot.selected_edition and snapshot.selected_edition.release_digest == second.release_digest:
             committed.set()
             assert resume.wait(10)
-        return original(self, intent, snapshot, descriptor)
+        return original(self, intent, snapshot, descriptor, **kwargs)
 
     monkeypatch.setattr(ApplicationNavigationProjection, "finish_selection", delayed)
     with ThreadPoolExecutor(max_workers=2) as pool:

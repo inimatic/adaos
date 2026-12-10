@@ -6206,14 +6206,9 @@ class WebspaceScenarioRuntime:
                     installations = indexed_inventory.installations
                     runtime_selections = indexed_inventory.selections
                     selected_editions = indexed_inventory.selected_editions
-                    # Pending transition fences are still channel-authority
-                    # facts, not selection revisions. Retain exact matching
-                    # channel dependencies until their own projection lands.
-                    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
-                    for application_id in indexed_inventory.channel_application_ids:
-                        channel_path = ApplicationRuntimeChannel(state_dir, application_id).path
-                        observe_dependency(channel_path)
-                        observe_dependency(channel_path.with_name(channel_path.name + "-wal"))
+                    # The native channel commit publishes the selection and
+                    # pending-transition fence under this same launcher cut.
+                    # Execution still takes its exact native channel lease.
             except NavigationProjectionUnavailable:
                 raise
             except Exception:
@@ -6337,6 +6332,10 @@ class WebspaceScenarioRuntime:
                         observe_dependency(CandidateStore(state_dir / "artifact_pipeline/candidates").path(candidate_id))
                     admission = observe_runtime_admission(
                         state_dir, selection, store=application_store,
+                        transition_pending=(
+                            application_id in indexed_inventory.pending_application_ids
+                            if indexed_inventory is not None else None
+                        ),
                     )
                 except (OSError, ValueError, RuntimeError):
                     cacheable = False

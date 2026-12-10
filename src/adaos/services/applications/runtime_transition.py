@@ -238,7 +238,7 @@ class ApplicationRuntimeTransition:
                 recovery["completed_at"] = utc_now()
                 recovery["observed_channel"] = actual.review_payload()
                 connection.execute("UPDATE transitions SET document=? WHERE operation_id=? AND completed=0", (_json(record), operation_id))
-                connection.commit()
+                self.channel._commit_snapshot(connection, actual, write_document=False)
             return record
 
     def reject_completed(self, operation_id: str, *, contract_digest: str,
@@ -390,7 +390,7 @@ class ApplicationRuntimeTransition:
                       "fingerprint": fingerprint, "intent": intent, "completed": False,
                       "receipts": {}, "running_step": None}
             connection.execute("INSERT INTO transitions VALUES (?, 0, ?)", (operation_id, _json(record)))
-            connection.commit()
+            self.channel._commit_snapshot(connection, actual, write_document=False)
             return record
 
     def retire_reviewed(self, operation_id: str, *, contract_digest: str,

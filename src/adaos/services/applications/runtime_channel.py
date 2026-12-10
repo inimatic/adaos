@@ -280,9 +280,10 @@ class ApplicationRuntimeChannel:
         """Commit the channel and its recoverable APREG update obligation.
 
         All callers hold the exclusive channel transaction. Transition
-        completion may already be staged in that same transaction. The
-        addressed projection intent is durable *before* either becomes
-        authoritative; application of the exact committed values is derived.
+        start, completion or verified abort may already be staged in that
+        same transaction. The addressed projection intent is durable
+        *before* either becomes authoritative; the exact selection and
+        recovery fence are projected from that same owner cut.
         """
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from .registry_navigation import NavigationProjectionUnavailable
@@ -292,6 +293,10 @@ class ApplicationRuntimeChannel:
         if snapshot.application_id != self.application_id:
             raise RuntimeChannelConflict("Application channel identity mismatch")
         projection = ApplicationRegistryProjection(self.state_dir).navigation
+        transition_pending = bool(
+            connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'").fetchone()
+            and self._pending_transitions(connection)
+        )
         try:
             descriptor = projection.prepare_selection_interface(snapshot)
             intent = projection.begin_selection(snapshot, descriptor)
@@ -300,7 +305,7 @@ class ApplicationRuntimeChannel:
         if write_document:
             connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode_snapshot(snapshot),))
         connection.commit()
-        projection.finish_selection(intent, snapshot, descriptor)
+        projection.finish_selection(intent, snapshot, descriptor, transition_pending=transition_pending)
 
     def observe_snapshot(self, *, include_pending: bool = True) -> RuntimeChannelObservation:
         """Observe the exact channel and recovery fence in the same SQLite cut."""

@@ -61,7 +61,7 @@ from .registry_owner_operations import (
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 18
+NAVIGATION_PROFILE_VERSION = 19
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -190,7 +190,8 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             application_id TEXT PRIMARY KEY,
             edition_revision INTEGER NOT NULL,
             placements_revision INTEGER NOT NULL,
-            payload_json TEXT
+            payload_json TEXT,
+            transition_pending INTEGER NOT NULL DEFAULT 0 CHECK(transition_pending IN (0,1))
         );
         CREATE TABLE IF NOT EXISTS application_selected_entrypoint_index(
             presentation_ref TEXT NOT NULL,
@@ -245,6 +246,9 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
         # Old rows are not publication-ready. The profile migration below
         # invalidates them until the ordinary native-owner rebuild finishes.
         ("application_selected_placement_index", (("payload_json", "TEXT"),)),
+        ("application_selected_edition_index", (
+            ("transition_pending", "INTEGER NOT NULL DEFAULT 0 CHECK(transition_pending IN (0,1))"),
+        )),
     ):
         existing = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
         for name, declaration in columns:
@@ -824,7 +828,8 @@ class ApplicationNavigationProjection:
         )
 
     def _apply_selection(self, con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot,
-                         descriptor: Mapping[str, Any] | None, *, update_catalog: bool = True) -> None:
+                         descriptor: Mapping[str, Any] | None, *, transition_pending: bool,
+                         update_catalog: bool = True) -> None:
         application_id = snapshot.application_id
         edition = snapshot.selected_edition
         con.execute("DELETE FROM application_selected_entrypoint_index WHERE application_id=?",
@@ -833,11 +838,13 @@ class ApplicationNavigationProjection:
                     (application_id,))
         self._replace_delivery_edges(con, "selected", application_id, None)
         self._reconcile_placement_rows(con, snapshot)
-        con.execute("""INSERT INTO application_selected_edition_index VALUES(?,?,?,?)
+        con.execute("""INSERT INTO application_selected_edition_index(
+            application_id,edition_revision,placements_revision,payload_json,transition_pending) VALUES(?,?,?,?,?)
             ON CONFLICT(application_id) DO UPDATE SET edition_revision=excluded.edition_revision,
-            placements_revision=excluded.placements_revision,payload_json=excluded.payload_json""",
+            placements_revision=excluded.placements_revision,payload_json=excluded.payload_json,
+            transition_pending=excluded.transition_pending""",
             (application_id, snapshot.edition_revision, snapshot.placements_revision,
-             _json(edition.to_dict()) if edition is not None else None))
+             _json(edition.to_dict()) if edition is not None else None, int(transition_pending)))
         if update_catalog:
             from .registry_catalog import update_catalog_selection
 
@@ -863,10 +870,12 @@ class ApplicationNavigationProjection:
         self._replace_selected_edges(con, application_id, digest, current)
 
     def finish_selection(self, intent: NavigationIntent, snapshot: RuntimeChannelSnapshot,
-                         descriptor: Mapping[str, Any] | None) -> None:
+                         descriptor: Mapping[str, Any] | None, *, transition_pending: bool) -> None:
         if snapshot.application_id != intent.application_id:
             raise NavigationProjectionUnavailable("selection_authority_identity_mismatch")
-        self._finish(intent, lambda con: self._apply_selection(con, snapshot, descriptor))
+        self._finish(intent, lambda con: self._apply_selection(
+            con, snapshot, descriptor, transition_pending=transition_pending,
+        ))
 
     def begin_installation(self, value: ApplicationInstallation,
                             descriptor: Mapping[str, Any] | None = None) -> NavigationIntent:
@@ -1674,7 +1683,10 @@ class ApplicationNavigationProjection:
             check_cancelled()
             by_id = {item.application_id: item for item in definitions}
             try:
-                snapshots, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
+                pending_runtime_fences: set[str] = set()
+                snapshots, _ = store.runtime_channel_catalog_snapshot(
+                    include_pending=False, pending_application_ids=pending_runtime_fences,
+                )
             except RuntimeChannelConflict as exc:
                 raise NavigationProjectionUnavailable("selection_authority_unavailable") from exc
             grouped = {snapshot.application_id: snapshot for snapshot in snapshots}
@@ -1749,7 +1761,8 @@ class ApplicationNavigationProjection:
                     apply_grant_reference(con, grant)
                 for snapshot in snapshots:
                     check_cancelled()
-                    self._apply_selection(con, snapshot, None, update_catalog=False)
+                    self._apply_selection(con, snapshot, None, update_catalog=False,
+                                          transition_pending=snapshot.application_id in pending_runtime_fences)
                 installation_by_id = {item.application_id: item for item in installations}
                 for application in definitions:
                     check_cancelled()
@@ -1787,6 +1800,7 @@ class ApplicationNavigationProjection:
             return {
                 "status": "ready", "generation": cut, "definitions": len(definitions),
                 "selected_applications": len(selected),
+                "pending_runtime_fences": len(pending_runtime_fences),
                 "installations": len(installations),
                 "access_grants": len(grants),
                 "prepared_selected_releases": sum(
@@ -1881,7 +1895,8 @@ class ApplicationNavigationProjection:
                         # For a channel, its exclusive commit has settled
                         # before this read. The legacy lookup is a bounded
                         # recovery-only compatibility path.
-                        snapshot = store.read_application_runtime_channel(app_id, authority_only=True)
+                        observed = store.observe_application_runtime_channel(app_id, authority_only=True)
+                        snapshot = observed.snapshot
                         edition = snapshot.selected_edition
                         descriptor = None
                         if edition is not None:
@@ -1898,7 +1913,8 @@ class ApplicationNavigationProjection:
                                        WHERE application_id=? AND release_digest=? AND compiler_version=?""",
                                     (app_id, edition.release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
                                 )
-                            self._apply_selection(con, snapshot, descriptor)
+                            self._apply_selection(con, snapshot, descriptor,
+                                                  transition_pending=observed.transition_pending)
                     elif intent.fact == "channels":
                         from .registry_catalog import update_catalog_fact
                         try:
@@ -2121,6 +2137,9 @@ class ApplicationNavigationProjection:
                 "oldest_pending_at": min((row["oldest"] for row in pending), default=None),
                 "prepared_release_interfaces": con.execute("SELECT count(*) FROM application_release_interface").fetchone()[0],
                 "selected_entrypoint_edges": con.execute("SELECT count(*) FROM application_selected_entrypoint_index").fetchone()[0],
+                "pending_runtime_fences": con.execute(
+                    "SELECT count(*) FROM application_selected_edition_index WHERE transition_pending=1"
+                ).fetchone()[0],
                 "active_delivery_edges": con.execute("SELECT count(*) FROM application_active_delivery_index").fetchone()[0],
                 "operations_ready": bool(state["operations_ready"]),
                 "latest_operations": con.execute("SELECT count(*) FROM application_latest_operation_index").fetchone()[0],
