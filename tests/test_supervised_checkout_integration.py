@@ -309,6 +309,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
     from adaos.services.storage.owner_protocol import StorageOperationRegistry, StorageOwnerUnavailable
 
     storage_enabled = os.getenv("ADAOS_E2E_STORAGE_OWNER") == "1"
+    metrology_enabled = os.getenv("ADAOS_E2E_SQLITE_METROLOGY") == "1"
 
     source_before = checkout_snapshot()
     assert all(source_before["entrypoints"].values())
@@ -323,6 +324,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
     base.mkdir()
     dotenv = tmp_path / "isolated.env"
     dotenv.write_text(f"ADAOS_REALTIME_IMPLEMENTATION={implementation}\n", encoding="utf-8")
+    if metrology_enabled:
+        with dotenv.open("a", encoding="utf-8") as handle:
+            handle.write("ADAOS_SQLITE_METROLOGY_ENABLED=1\nADAOS_SQLITE_METROLOGY_EXPORT_INTERVAL_S=2\n")
     if storage_enabled:
         with dotenv.open("a", encoding="utf-8") as handle:
             handle.write("ADAOS_STORAGE_OWNER_ENABLED=1\n")
@@ -628,6 +632,25 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             if load_seconds > 0:
                 receipt["warm_command_ms"] = read_only_command_receipt()
                 receipt["warm_initial_sync_ms"] = initial_yws_sync_receipt()
+                if metrology_enabled:
+                    from tools.collect_sqlite_metrology import IntervalCollector, read_receipts
+                    metrology_directory = base / "state" / "diagnostics" / "sqlite-metrology"
+                    measured_core = core_listener_pid()
+                    assert measured_core is not None
+
+                    def measured_receipts():
+                        values, errors = read_receipts(metrology_directory)
+                        assert not errors, errors
+                        return values
+
+                    baseline = wait_until(
+                        measured_receipts,
+                        lambda values: any(value["pid"] == measured_core and value["series"]
+                                           for value in values),
+                        seconds=15, label="Core SQLite metrology export through shared dotenv",
+                    )
+                    collector = IntervalCollector(time.time_ns(), expected_pids=[measured_core])
+                    collector.ingest(baseline, time.time_ns())
                 client = storage_client(initial) if storage_enabled else None
                 def storage_call(seq):
                     assert client.snapshot(limit=20)["schema"] == "adaos.operations.snapshot.v1"
@@ -649,6 +672,29 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                     if client is not None:
                         client.close()
                 load = receipt["latency_load"]
+                if metrology_enabled:
+                    end_ns = int(load["completed_at"] * 1e9)
+                    final = wait_until(
+                        measured_receipts,
+                        lambda values: any(value["pid"] == measured_core and value["captured_at_ns"] >= end_ns
+                                           for value in values),
+                        seconds=15, label="post-load Core SQLite metrology export",
+                    )
+                    collector.ingest(final, time.time_ns())
+                    interval = collector.finish(time.time_ns())
+                    (tmp_path / "sqlite-metrology-interval.json").write_text(
+                        json.dumps(interval, indent=2), encoding="utf-8")
+                    core_measurement = next(item for item in interval["processes"] if item["pid"] == measured_core)
+                    assert core_measurement["status"] == "observed"
+                    assert core_measurement["totals"]["connections_completed"] > 0
+                    assert core_measurement["series_overflow_observations"] == 0
+                    assert not interval["coverage"]["missing_expected_pids"]
+                    assert any(item["phase"] == "sql_execute" for item in interval["series"])
+                    receipt["sqlite_metrology"] = {
+                        "core": core_measurement["totals"],
+                        "coverage": interval["coverage"],
+                        "series_count": len(interval["series"]),
+                    }
                 load["sidecar_observations"] = load_sidecar_observations(load)
                 assert all("error" not in load[kind] for kind in ("commands", "sync", "discovery", "diagnostics")), load
                 assert load["discovery"]["states"]["waiting"] == 0, load
