@@ -211,6 +211,18 @@ async function switchTo(target, warmup, index) {
     row.ready=false
     row.errorType=error?.name||'Error'
     row.error=String(error?.message||'').slice(0,300)
+    // Keep actionability findings without recording inspected DOM text (which
+    // can be Application data). A badge click blocked by another UI element
+    // is a different failure from an unavailable Core observation.
+    const message=String(error?.message||'')
+    row.actionability={
+      intercepted:/intercepts pointer events/i.test(message),
+      unstable:/not stable/i.test(message),
+      detached:/detached/i.test(message),
+      hidden:/not visible/i.test(message),
+      disabled:/not enabled/i.test(message),
+      outsideViewport:/outside of the viewport/i.test(message),
+    }
     try {
       row.menuEvidence={
         expanded:await badge.getAttribute('aria-expanded',{timeout:2000}),
@@ -219,6 +231,21 @@ async function switchTo(target, warmup, index) {
         // These are fixed switcher status/error strings, not Application data.
         status:(await menu.locator('.switch-status,.switch-error').allTextContents()).slice(0,4),
       }
+      row.badgeEvidence=await page.evaluate(()=>{
+        const button=document.querySelector('ada-application-switcher .scenario-badge')
+        if (!button) return {present:false}
+        const box=button.getBoundingClientRect()
+        const style=getComputedStyle(button)
+        const center={x:box.x+box.width/2,y:box.y+box.height/2}
+        const stack=document.elementsFromPoint(center.x,center.y).slice(0,8).map(element=>({
+          tag:element.tagName.toLowerCase(),
+          classes:[...element.classList].slice(0,8),
+          isBadge:element===button||button.contains(element),
+        }))
+        return {present:true,box:{x:box.x,y:box.y,width:box.width,height:box.height},
+          visibility:style.visibility,pointerEvents:style.pointerEvents,stack,
+          visibleModalCount:document.querySelectorAll('ion-modal:not(.overlay-hidden),tui-dialog').length}
+      })
     } catch { row.menuEvidence={unavailable:true} }
     throw error
   } finally {
