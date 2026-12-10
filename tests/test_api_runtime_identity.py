@@ -491,6 +491,8 @@ def test_application_registry_start_rejects_supervisor_forced_stop_marker(
     assert runtime_start_trust["reason"] == "supervisor_forced_termination"
     assert diagnostics["startup_status"] == "untrusted_rebuild"
     assert diagnostics["startup_status_reason"] == "supervisor_forced_termination"
+    assert diagnostics["runtime_start_snapshot_trust"]["projection_status"] == "untrusted_rebuild"
+    assert diagnostics["runtime_start_snapshot_trust"]["reason"] == "supervisor_forced_termination"
     assert marker.exists() is False
 
 
