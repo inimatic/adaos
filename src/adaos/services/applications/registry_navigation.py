@@ -801,18 +801,38 @@ class ApplicationNavigationProjection:
                            selected_components=components, delivery_refs=delivery,
                            placement_refs={item.webspace_id for item in snapshot.placements})
 
+    @staticmethod
+    def _reconcile_placement_rows(con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot) -> None:
+        """Reconcile the owner's exact set without rewriting unchanged rooms."""
+        application_id = snapshot.application_id
+        existing = {row["webspace_id"]: (row["revision"], row["payload_json"]) for row in con.execute(
+            """SELECT webspace_id,revision,payload_json
+               FROM application_selected_placement_index WHERE application_id=?""", (application_id,),
+        )}
+        desired = {item.webspace_id: (item.revision, _json(item.to_dict())) for item in snapshot.placements}
+        con.executemany(
+            "DELETE FROM application_selected_placement_index WHERE application_id=? AND webspace_id=?",
+            [(application_id, room) for room in sorted(existing.keys() - desired.keys())],
+        )
+        con.executemany(
+            """INSERT INTO application_selected_placement_index(
+                   application_id,webspace_id,revision,payload_json) VALUES(?,?,?,?)
+               ON CONFLICT(application_id,webspace_id) DO UPDATE SET
+                   revision=excluded.revision,payload_json=excluded.payload_json""",
+            [(application_id, room, *value) for room, value in sorted(desired.items())
+             if existing.get(room) != value],
+        )
+
     def _apply_selection(self, con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot,
                          descriptor: Mapping[str, Any] | None, *, update_catalog: bool = True) -> None:
         application_id = snapshot.application_id
-        selections = snapshot.placements
         edition = snapshot.selected_edition
         con.execute("DELETE FROM application_selected_entrypoint_index WHERE application_id=?",
                     (application_id,))
         con.execute("DELETE FROM application_selected_release_index WHERE application_id=?",
                     (application_id,))
         self._replace_delivery_edges(con, "selected", application_id, None)
-        con.execute("DELETE FROM application_selected_placement_index WHERE application_id=?",
-                    (application_id,))
+        self._reconcile_placement_rows(con, snapshot)
         con.execute("""INSERT INTO application_selected_edition_index VALUES(?,?,?,?)
             ON CONFLICT(application_id) DO UPDATE SET edition_revision=excluded.edition_revision,
             placements_revision=excluded.placements_revision,payload_json=excluded.payload_json""",
@@ -840,11 +860,6 @@ class ApplicationNavigationProjection:
         # placement relation.
         con.execute("INSERT INTO application_selected_release_index VALUES(?,?,?,?,?)",
                     (application_id, digest, snapshot.observation_digest(), "unresolved", "[]"))
-        con.executemany(
-            """INSERT INTO application_selected_placement_index(
-                   application_id,webspace_id,revision,payload_json) VALUES(?,?,?,?)""",
-            [(application_id, item.webspace_id, item.revision, _json(item.to_dict())) for item in selections],
-        )
         self._replace_selected_edges(con, application_id, digest, current)
 
     def finish_selection(self, intent: NavigationIntent, snapshot: RuntimeChannelSnapshot,
