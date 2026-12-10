@@ -380,6 +380,20 @@ class TrialWorkspaceLayout:
         atomic_write_json(self.receipt_path(candidate_id), resumed)
         return resumed
 
+    def ensure_for_activation(self, candidate_id: str, activations) -> Path:
+        """Resolve this Trial's canonical tree and retain the binding if its layout migrated."""
+        workspace, migration = self.ensure(candidate_id)
+        if migration is not None:
+            activation = activations.load(candidate_id)
+            if activation is not None:
+                old = activation.get("runtime_binding")
+                binding = {**(old if isinstance(old, Mapping) else {}), "kind": "isolated_trial_workspace",
+                           "path": str(workspace), "channel": "beta", "authority": "immutable_candidate",
+                           "layout_schema": TRIAL_WORKSPACE_LAYOUT_SCHEMA}
+                if activation.get("runtime_binding") != binding or activation.get("layout_migration") != migration:
+                    activations.update(candidate_id, runtime_binding=binding, layout_migration=migration)
+        return workspace
+
     def ensure(self, candidate_id: str) -> tuple[Path, dict[str, Any] | None]:
         """Resolve one Trial root and migrate its legacy layout when present."""
 

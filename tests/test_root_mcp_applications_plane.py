@@ -318,6 +318,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.lifecycle.recover",
         "applications.cancel_operation",
         "applications.list",
+        "applications.changes",
         "applications.show",
         "applications.assess_updates",
         "applications.plan_updates",
@@ -450,6 +451,19 @@ def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> 
     contracts = {item.id: item for item in applications_plane.contracts()}
     listed = contracts["applications.list"]
     shown = contracts["applications.show"]
+    for read_contract in (listed, shown, contracts["applications.changes"]):
+        error = read_contract.output_schema["properties"]["error"]
+        details = error["properties"]["details"]
+        assert details["properties"]["reason_code"]["type"] == "string"
+        assert details["properties"]["reason_code"]["maxLength"] == 100
+        assert details["properties"]["reason_code"]["pattern"] == (
+            r"^[a-z][a-z0-9_]*$"
+        )
+        assert details["properties"]["read_status"]["enum"] == [
+            "stale", "partial", "unknown", "unavailable", "invalid", "not_found",
+            "denied", "unsupported", "resync_required",
+        ]
+        assert details["properties"]["retryable"]["type"] == "boolean"
 
     list_result = listed.output_schema["properties"]["result"]
     record = list_result["properties"]["applications"]["items"]
@@ -528,7 +542,16 @@ def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> 
         "dashboard": "response.result.application.dashboard",
         "dashboard_positions": "response.result.application.dashboard.positions",
     }
-    assert shown.input_schema['properties']['view']['enum']==['full','dashboard']
+    assert shown.input_schema['properties']['view']['enum']==['full','dashboard','summary']
+    assert shown.input_schema['properties']['view']['default'] == 'full'
+    registry = shown.output_schema["properties"]["result"]["properties"]["registry"]
+    assert registry["required"] == [
+        "resource_ref",
+        "resource_revision",
+        "consistency",
+        "read_mode",
+        "cut",
+    ]
     assert shown.metadata["webui_data_binding"]["record"] == {
         "identity_path": "application.application_id",
         "application_revision_path": "application.revision",
@@ -1494,6 +1517,17 @@ def test_applications_contract_descriptor_and_capability_profile_are_published()
         "applications.publisher.triage",
         "applications.recover",
     } <= set(DEFAULT_CAPABILITY_PROFILES["ApplicationsOperator"])
+    assert DEFAULT_CAPABILITY_PROFILES["ApplicationsCatalogReader"] == [
+        "applications.read"
+    ]
+    applications_plane_descriptor = next(
+        plane
+        for plane in plane_registry()["planes"]
+        if plane["plane_id"] == "applications"
+    )
+    assert "ApplicationsCatalogReader" in applications_plane_descriptor[
+        "capability_profiles"
+    ]
 
 
 def test_plane_handler_signatures_match_root_mcp_dispatch() -> None:

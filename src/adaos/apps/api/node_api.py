@@ -26,10 +26,19 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from adaos.domain import Event, client_subscription_contract_snapshot, event_envelope_contract_snapshot
+from adaos.domain import (
+    Event,
+    client_subscription_contract_snapshot,
+    event_envelope_contract_snapshot,
+    has_invocation_ref_claim,
+)
 from adaos.adapters.db import SqliteSkillRegistry
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
 from adaos.apps.api.desktop_access import current_desktop_principal, require_desktop_caller
+from adaos.apps.api.invocation_context import (
+    BrowserInvocationContextRequest, BrowserInvocationObservationRequest,
+    issue_browser_invocation_context, observe_browser_invocation,
+)
 from adaos.services.agent_context import get_ctx
 from adaos.services.bootstrap import (
     is_ready,
@@ -75,7 +84,6 @@ from adaos.services.reliability import (
     _state_sync_snapshot,
     hub_member_connection_state_snapshot,
     media_plane_runtime_snapshot,
-    reliability_snapshot,
     sidecar_runtime_snapshot,
     skill_runtime_migration_update_gate_snapshot,
     supervisor_channel_runtime_snapshot,
@@ -107,7 +115,6 @@ from adaos.services.skill.runtime import SkillDirectoryNotFoundError, find_skill
 from adaos.services.realtime_sidecar import (
     realtime_sidecar_enablement_policy,
     realtime_sidecar_listener_snapshot,
-    restart_realtime_sidecar_subprocess,
 )
 from adaos.services.root_mcp.logs import list_local_logs, normalize_log_category
 from adaos.services.ui_runtime_diagnostics import ingest_ui_runtime_diagnostics
@@ -4019,6 +4026,8 @@ class MemberUpdateRequest(BaseModel):
 
 class WebspaceYjsActionRequest(BaseModel):
     scenario_id: str | None = None
+    expected_application_id: str | None = Field(default=None, max_length=128)
+    expected_release_digest: str | None = Field(default=None, max_length=71)
     scenario_ref: dict[str, Any] | None = None
     home_scenario_ref: dict[str, Any] | None = None
     set_home: bool | None = None
@@ -4102,7 +4111,7 @@ def _normalize_yjs_projection_bridge_path(path: str) -> tuple[str, str]:
 
 _YJS_MATERIALIZATION_REPAIR_LOCK = threading.RLock()
 _YJS_MATERIALIZATION_REPAIR_INFLIGHT: dict[
-    str,
+    tuple[str, str, str],
     tuple[asyncio.AbstractEventLoop, asyncio.Task[dict[str, Any]]],
 ] = {}
 _YJS_MATERIALIZATION_REPAIR_RECENT: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -4135,12 +4144,18 @@ async def _coalesced_materialization_repair(
         )
         or ""
     ).strip()
+    navigation_id = str(materialized_payload.get("navigation_id") or "").strip()
+    # Do not join another navigation's broadcast merely because the room
+    # or scenario matches. A recent send is not delivery to a newly
+    # attached client of an exact navigation; only concurrent requests for
+    # that same committed receipt may coalesce.
+    repair_key = (key, scenario_id, navigation_id or source_fingerprint)
     # A recent-result shortcut is valid only for an immutable materialization
     # identity. A same-scenario Trial publication can change within the TTL;
     # never reuse a broadcast merely because its Webspace/scenario match.
     recent_key = (
         f"{key}|{scenario_id}|{source_fingerprint}"
-        if source_fingerprint
+        if source_fingerprint and not navigation_id
         else None
     )
     loop = asyncio.get_running_loop()
@@ -4152,7 +4167,7 @@ async def _coalesced_materialization_repair(
             if age_s <= _YJS_MATERIALIZATION_REPAIR_RECENT_TTL_S:
                 return dict(recent[1]), True
             _YJS_MATERIALIZATION_REPAIR_RECENT.pop(recent_key, None)
-        current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(key)
+        current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(repair_key)
         if current is not None and current[0] is loop and not current[1].done():
             task = current[1]
         else:
@@ -4166,7 +4181,7 @@ async def _coalesced_materialization_repair(
                 ),
                 name=f"yjs-materialization-repair:{key}",
             )
-            _YJS_MATERIALIZATION_REPAIR_INFLIGHT[key] = (loop, task)
+            _YJS_MATERIALIZATION_REPAIR_INFLIGHT[repair_key] = (loop, task)
             created = True
     try:
         result = dict(await asyncio.shield(task))
@@ -4184,9 +4199,9 @@ async def _coalesced_materialization_repair(
     finally:
         if task.done():
             with _YJS_MATERIALIZATION_REPAIR_LOCK:
-                current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(key)
+                current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(repair_key)
                 if current is not None and current[1] is task:
-                    _YJS_MATERIALIZATION_REPAIR_INFLIGHT.pop(key, None)
+                    _YJS_MATERIALIZATION_REPAIR_INFLIGHT.pop(repair_key, None)
 
 
 class WebspaceCreateRequest(BaseModel):
@@ -4420,10 +4435,10 @@ async def node_status(
     if profile == "probe" or (request is not None and getattr(request.state, "adaos_desktop_principal", None) is not None):
         # Desktop bootstrap needs identity/reachability, not the node-wide
         # diagnostic inventory or another participant's active attachments.
-        from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+        from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_system_control
 
         try:
-            payload = await run_runtime_browser_control(current_node_probe_status_payload)
+            payload = await run_runtime_system_control(current_node_probe_status_payload)
         except BrowserControlBusy as exc:
             raise HTTPException(status_code=503, detail="browser_control_busy",
                                 headers={"Retry-After": "1"}) from exc
@@ -5252,7 +5267,7 @@ async def sidecar_status(request: Request) -> dict[str, Any]:
         conf = await anyio.to_thread.run_sync(load_config)
         runtime = sidecar_runtime_snapshot(role=conf.role)
         process = realtime_sidecar_listener_snapshot(
-            getattr(request.app.state, "realtime_sidecar_proc", None),
+            None,
             role=conf.role,
         )
         payload = {
@@ -5282,62 +5297,17 @@ async def sidecar_status(request: Request) -> dict[str, Any]:
 
 @router.post("/sidecar/restart", dependencies=[Depends(require_token)])
 async def sidecar_restart(request: Request, payload: SidecarRestartRequest) -> dict[str, Any]:
-    if _supervisor_enabled():
-        return await _proxy_supervisor_json(
-            method="POST",
-            path="/api/supervisor/sidecar/restart",
-            payload={
-                "reconnect_hub_root": bool(payload.reconnect_hub_root),
-                "allow_active_channel_disruption": bool(payload.allow_active_channel_disruption),
-            },
-            timeout=10.0,
-        )
-    conf = await anyio.to_thread.run_sync(load_config)
-    if str(conf.role or "").strip().lower() == "hub" and not payload.allow_active_channel_disruption:
-        reliability_before = await _current_reliability_payload_async()
-        runtime_before = (
-            reliability_before.get("runtime")
-            if isinstance(reliability_before.get("runtime"), dict)
-            else {}
-        )
-        sidecar_before = (
-            runtime_before.get("sidecar_runtime")
-            if isinstance(runtime_before.get("sidecar_runtime"), dict)
-            else {}
-        )
-        remote_state = str(sidecar_before.get("remote_session_state") or "").strip().lower()
-        sidecar_status = str(sidecar_before.get("status") or "").strip().lower()
-        if bool(
-            sidecar_before.get("active_session")
-            or sidecar_before.get("transport_ready")
-            or remote_state == "ready"
-            or sidecar_status == "ready"
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "active_sidecar_channel",
-                    "message": "sidecar restart would disrupt active NATS and browser proxy sessions",
-                    "required_override": "allow_active_channel_disruption=true",
-                },
-            )
-    proc = getattr(request.app.state, "realtime_sidecar_proc", None)
-    new_proc, restart_result = await restart_realtime_sidecar_subprocess(proc=proc, role=conf.role)
-    request.app.state.realtime_sidecar_proc = new_proc
-    reconnect_result: dict[str, Any] | None = None
-    if (restart_result.get("ok") and restart_result.get("accepted")
-            and bool(payload.reconnect_hub_root) and str(conf.role or "").strip().lower() == "hub"):
-        reconnect_result = await request_hub_root_reconnect()
-    reliability = await _current_reliability_payload_async()
-    runtime = reliability.get("runtime") if isinstance(reliability.get("runtime"), dict) else {}
-    return {
-        "ok": bool(restart_result.get("ok")),
-        "accepted": bool(restart_result.get("accepted")),
-        "restart": restart_result,
-        "reconnect": reconnect_result,
-        "runtime": runtime.get("sidecar_runtime") if isinstance(runtime.get("sidecar_runtime"), dict) else {},
-        "process": realtime_sidecar_listener_snapshot(new_proc, role=conf.role),
-    }
+    if not _supervisor_enabled():
+        raise HTTPException(status_code=503, detail="sidecar_supervisor_required")
+    return await _proxy_supervisor_json(
+        method="POST",
+        path="/api/supervisor/sidecar/restart",
+        payload={
+            "reconnect_hub_root": bool(payload.reconnect_hub_root),
+            "allow_active_channel_disruption": bool(payload.allow_active_channel_disruption),
+        },
+        timeout=10.0,
+    )
 
 
 @router.post("/role", response_model=RoleChangeResponse, dependencies=[Depends(require_token)])
@@ -5944,6 +5914,13 @@ async def node_skill_event_publish(payload: SkillEventPublishRequest) -> dict[st
     if isinstance(payload.meta, dict):
         for key, value in payload.meta.items():
             meta.setdefault(key, value)
+    if has_invocation_ref_claim(meta):
+        # A node API token authorizes event publication, not a Core-admitted
+        # invocation identity. Only the local admitted context may project one.
+        raise HTTPException(
+            status_code=403,
+            detail="node_event_invocation_ref_untrusted",
+        )
     meta.setdefault("webspace_id", target_webspace_id)
     target_node_id = str(
         event_payload.get("target_node_id")
@@ -6312,6 +6289,13 @@ async def node_desktop_revoke(webspace_id: str, payload: dict[str, Any]) -> dict
     return {"ok": True, "grant": result}
 
 
+@router.get("/yjs/webspaces/{webspace_id}/conversation/inference-status", dependencies=[Depends(require_desktop_caller)])
+def private_inference_status(webspace_id: str, ids: str = Query(max_length=2800)):
+    from adaos.services.conversation_inference import personal_notices
+    return JSONResponse({"notices": personal_notices(webspace_id, ids.split(","))},
+                        headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/yjs/webspaces/{webspace_id}/access", dependencies=[Depends(require_desktop_caller)])
 async def node_desktop_access(webspace_id: str) -> dict[str, Any]:
     from adaos.services.desktop_access import DesktopAccessService, DESKTOP_PERMISSIONS
@@ -6574,6 +6558,53 @@ async def node_yjs_webspace_rebuild_state(
     return result
 
 
+@router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.runtime_executor import run_runtime_interactive
+    from adaos.services.scenario.application_switch_observation import (
+        observe_application_switches, unavailable_application_switches,
+    )
+
+    target = _coerce_node_webspace_id(webspace_id)
+    principal = current_desktop_principal()
+    if str(getattr(load_config(), "role", "") or "").strip().lower() != "hub":
+        return unavailable_application_switches(target, "hub_role_required")
+
+    submitted = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    def read():
+        timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
+        started = time.perf_counter()
+        policy = DesktopAccessService()
+        # This first local profile has only owner/guest-shared materialization
+        # evidence. A delegated session must not learn another subject's
+        # execution state until application-level visibility is qualified.
+        if principal.actor != policy.access.owner:
+            return unavailable_application_switches(target, "visibility_profile_unqualified")
+        # Attachment already performs the ordinary current policy check.
+        # Keep the before/after checks, not two copies of each.
+        policy.require_attachment(principal, target)
+        timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
+        result = observe_application_switches(target, timing_sink=timings)
+        started = time.perf_counter()
+        policy.require_attachment(principal, target)
+        timings["access_after"] = round((time.perf_counter() - started) * 1000, 3)
+        if principal.actor != policy.access.owner:
+            return unavailable_application_switches(target, "visibility_profile_unqualified")
+        return result
+
+    result = await run_runtime_interactive(read)
+    elapsed = (time.perf_counter() - submitted) * 1000
+    if elapsed >= 250:
+        _log.info(
+            "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f phases_ms=%s",
+            target, result.get("state"), len(result.get("entries", ())), elapsed, timings,
+        )
+    return result
+
+
 @router.get("/yjs/webspaces/{webspace_id}/materialization", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_webspace_materialization_state(
     webspace_id: str,
@@ -6606,6 +6637,36 @@ async def node_yjs_webspace_materialization_state(
             webspace_id=target_webspace_id,
         )
     return result
+
+
+@router.post("/yjs/webspaces/{webspace_id}/invocation-context", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_webspace_invocation_context(
+    webspace_id: str, payload: BrowserInvocationContextRequest, request: Request,
+) -> Any:
+    # A per-principal short-lived reference must never be attached to the
+    # shared encoded materialization HTTP cache or a Yjs document.
+    result = await issue_browser_invocation_context(
+        request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/yjs/webspaces/{webspace_id}/invocations/observe", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_webspace_invocation_observe(
+    webspace_id: str, payload: BrowserInvocationObservationRequest, request: Request,
+) -> Any:
+    result = await observe_browser_invocation(request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload)
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/yjs/webspaces/{webspace_id}/invocations/cancel", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_webspace_invocation_cancel(
+    webspace_id: str, payload: BrowserInvocationObservationRequest, request: Request,
+) -> Any:
+    result = await observe_browser_invocation(
+        request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload, cancel_unaccepted=True,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/yjs/webspaces/{webspace_id}/materialization/snapshot", dependencies=[Depends(require_desktop_caller)])
@@ -7304,6 +7365,92 @@ async def node_yjs_builder_materialize(
     return response
 
 
+@router.post(
+    "/yjs/webspaces/{webspace_id}/builder-materialize/observe",
+    dependencies=[Depends(require_desktop_caller)],
+)
+async def node_yjs_builder_materialization_observe(
+    webspace_id: str, payload: BuilderRevisionMaterializationRequest,
+) -> dict[str, Any]:
+    """Reobserve a completed exact Preview and optionally prewarm its room.
+
+    Never reapply an admitted revision when its original response was lost.
+    Both the current Preview pin and the completed owner rebuild must match.
+    """
+    from adaos.sdk.builder.preview import match_retained_preview_materialization
+    from adaos.services.builder.dev_dependencies import observe_dev_prototype_dependencies
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+
+    target = _coerce_node_webspace_id(webspace_id)
+    scenario = str(payload.scenario_id or "").strip()
+    revision = str(payload.revision or "").strip()
+    if str(load_config().role or "").strip().lower() != "hub":
+        raise HTTPException(status_code=409, detail="hub_role_required")
+    if payload.preview_stage != "automation" or not revision.startswith("task."):
+        raise HTTPException(status_code=409, detail="exact_automation_revision_required")
+    workbench = BuilderWorkbenchService.from_context()
+
+    async def current_pin() -> bool:
+        pin = await asyncio.to_thread(workbench.existing_preview_target, target)
+        source = str(payload.source_webspace_id or "").strip()
+        if source and await asyncio.to_thread(workbench.resolve_source_webspace_id, target) != source:
+            return False
+        return bool(
+            isinstance(pin, Mapping)
+            and pin.get("stage") == "automation"
+            and (pin.get("scenario_id") or pin.get("object_id")) == scenario
+            and pin.get("revision") == revision
+        )
+
+    if not await current_pin():
+        raise HTTPException(status_code=409, detail="builder_preview_target_changed")
+    absent = {"ok": False, "accepted": False, "status": "not_observed", "webspace_id": target}
+    rebuild = describe_webspace_rebuild_state(target)
+    receipt = rebuild.get("builder_preview_receipt") or {}
+    identity = receipt.get("identity") or {}
+    if rebuild.get("scenario_id") == scenario and (
+        rebuild.get("pending") is True or rebuild.get("status") in {"scheduled", "running", "pending", "rebuilding"}
+    ):
+        return {**absent, "status": "pending"}
+    if (
+        rebuild.get("status") != "ready"
+        or identity.get("scenario_id") != scenario
+        or identity.get("revision") != revision
+        or (not payload.source_fingerprint and not str(identity.get("source_fingerprint") or "").startswith("automation_"))
+    ):
+        return absent
+    observed = await node_yjs_webspace_materialization_snapshot(target, scope="essential")
+    result = match_retained_preview_materialization(observed, target, payload.model_dump())
+    if result is None:
+        return absent
+    async def current_dependency_cut() -> bool:
+        try:
+            cut = await asyncio.to_thread(observe_dev_prototype_dependencies, scenario, webspace_id=target)
+        except Exception:
+            return False
+        fingerprint = str(cut.get("fingerprint") or "").replace(":", "_")
+        return bool(cut.get("ok") and fingerprint
+                    and fingerprint == result["materialization_identity"].get("dependencies_fingerprint"))
+
+    if not await current_dependency_cut():
+        return {**absent, "reason": "dependency_cut_changed"}
+    if payload.prewarm_room:
+        from adaos.services.yjs.gateway_ws import prewarm_live_webspace_room
+
+        result["room_prewarm"] = await prewarm_live_webspace_room(target, timeout_s=60.0)
+    latest = describe_webspace_rebuild_state(target)
+    if latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
+        raise HTTPException(status_code=409, detail="builder_preview_target_changed")
+    if payload.prewarm_room and not await current_dependency_cut():
+        raise HTTPException(status_code=409, detail="builder_preview_dependency_cut_changed")
+    return {
+        **result,
+        "status": "observed",
+        "retained_owner_materialization": True,
+        "delivery": "owner_control_api",
+    }
+
+
 @router.post("/yjs/webspaces/{webspace_id}/refresh", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_refresh(webspace_id: str) -> dict[str, Any]:
     """Reconcile derived runtime/catalog state without selecting a scenario or home."""
@@ -7603,6 +7750,11 @@ async def node_yjs_switch_scenario(
         or None
     )
     request_client = _request_client_label(request, endpoint="node_yjs_switch_scenario")
+    started = time.monotonic()
+    _log.info(
+        "desktop.scenario.set http ingress webspace=%s scenario=%s navigation=%s wait=%s",
+        target_webspace_id, scenario_id, request_id or "-", requested_wait_for_rebuild,
+    )
     try:
         result = await switch_webspace_scenario(
             target_webspace_id,
@@ -7612,10 +7764,25 @@ async def node_yjs_switch_scenario(
             request_id=request_id,
             request_source=request_source,
             request_client=request_client,
+            **({"expected_application_id": payload.expected_application_id,
+                "expected_release_digest": payload.expected_release_digest}
+               if payload.expected_application_id is not None or payload.expected_release_digest is not None else {}),
         )
     except NavigationSuperseded as exc:
+        _log.info(
+            "desktop.scenario.set http receipt webspace=%s scenario=%s navigation=%s accepted=False outcome=%s elapsed_ms=%.1f",
+            target_webspace_id, scenario_id, request_id or "-", exc.code,
+            (time.monotonic() - started) * 1000,
+        )
         return {"ok": False, "accepted": False, "webspace_id": target_webspace_id,
                 "request_id": request_id, "error": exc.code}
+    except Exception as exc:
+        _log.warning(
+            "desktop.scenario.set http failed webspace=%s scenario=%s navigation=%s error_type=%s elapsed_ms=%.1f",
+            target_webspace_id, scenario_id, request_id or "-", type(exc).__name__,
+            (time.monotonic() - started) * 1000,
+        )
+        raise
     result = _attach_wait_for_rebuild_guard(
         result,
         requested=requested_wait_for_rebuild,
@@ -7634,6 +7801,12 @@ async def node_yjs_switch_scenario(
         webspace_id=target_webspace_id,
         result=result,
         scenario_id=scenario_id,
+    )
+    _log.info(
+        "desktop.scenario.set http receipt webspace=%s scenario=%s navigation=%s accepted=%s elapsed_ms=%.1f",
+        target_webspace_id, scenario_id, request_id or "-",
+        bool(result.get("accepted", result.get("ok", False))),
+        (time.monotonic() - started) * 1000,
     )
     return result
 
@@ -8177,29 +8350,22 @@ async def media_file_content(
 
 
 @router.get("/members", dependencies=[Depends(require_token)])
-async def node_members() -> dict[str, Any]:
+def node_members() -> dict[str, Any]:
+    # This endpoint needs only the member inventory read model. Pulling a
+    # complete reliability snapshot used to render incidents, process history
+    # and Yjs diagnostics synchronously on the API owner loop.
     conf = load_config()
     route_mode, connected = route_info(conf.role)
-    lifecycle = runtime_lifecycle_snapshot()
-    reliability = reliability_snapshot(
+    members = hub_member_connection_state_snapshot(
         node_id=conf.node_id,
-        subnet_id=conf.subnet_id,
         role=conf.role,
-        local_ready=is_ready(),
-        node_state=str(lifecycle.get("node_state") or "ready"),
-        draining=bool(lifecycle.get("draining")),
         route_mode=route_mode,
         connected_to_hub=connected,
         node_names=list(getattr(conf, "node_names", []) or []),
     )
-    runtime = reliability.get("runtime") if isinstance(reliability.get("runtime"), dict) else {}
     return {
         "ok": True,
-        "hub_member_connection_state": (
-            runtime.get("hub_member_connection_state")
-            if isinstance(runtime.get("hub_member_connection_state"), dict)
-            else {}
-        ),
+        "hub_member_connection_state": members,
     }
 
 

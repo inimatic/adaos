@@ -8,18 +8,40 @@ def test_materialized_disk_cache_owns_storage_and_invalidation(tmp_path, monkeyp
     monkeypatch.setenv("ADAOS_WEBSPACE_MATERIALIZATION_DISK_CACHE_LIMIT", "2")
     cache = MaterializedWebspaceDiskCache()
 
-    assert cache.store_record("first", {"identity": {"webspace_id": "desktop"}}) is True
-    assert cache.store_record("second", {"identity": {"webspace_id": "research"}}) is True
-    assert cache.load_record("first") == {
+    first, second = {"webspace_id": "desktop"}, {"webspace_id": "research"}
+    assert cache.store_record("first", {"identity": first, "cache_mode": "payload_only"}) is True
+    assert cache.store_record("second", {"identity": second, "cache_mode": "payload_only"}) is True
+    assert cache.load_record("first", identity=first, cache_mode="payload_only") == {
         "schema": cache.schema,
         "cache_key": "first",
-        "identity": {"webspace_id": "desktop"},
+        "identity": first,
+        "cache_mode": "payload_only",
     }
+    assert cache.load_record("first", identity=second, cache_mode="payload_only") is None
+    assert cache.load_record("first", identity=first, cache_mode="fresh_doc") is None
 
     removed = cache.discard_records(
         lambda record: record.get("identity", {}).get("webspace_id") == "desktop"
     )
 
     assert removed == 1
-    assert cache.load_record("first") is None
-    assert cache.load_record("second") is not None
+    assert cache.load_record("first", identity=first, cache_mode="payload_only") is None
+    assert cache.load_record("second", identity=second, cache_mode="payload_only") is not None
+
+
+def test_disk_cache_cannot_relabel_stale_application_payload(tmp_path, monkeypatch) -> None:
+    from adaos.services.scenario.webspace_runtime import canonical_materialization_identity
+
+    monkeypatch.setenv("ADAOS_WEBSPACE_MATERIALIZATION_CACHE_DIR", str(tmp_path))
+    cache = MaterializedWebspaceDiskCache()
+    identity = canonical_materialization_identity(webspace_id="desktop", scenario_id="editor", application_id="app",
+        application_release_digest="sha256:" + "a" * 64)
+    application = {"id": "app", "release_digest": identity["application_release_digest"]}
+    payload = {"webspace_id": "desktop", "scenario_id": "editor", "metadata": {
+        "materialization": {"identity": identity}, "application": application}}
+    record = {"identity": identity, "cache_mode": "payload_only", "materialized_payload": payload}
+    assert cache.store_record("exact", record)
+    assert cache.load_record("exact", identity=identity, cache_mode="payload_only") is not None
+    application["release_digest"] = "sha256:" + "b" * 64
+    assert cache.store_record("mixed", record)
+    assert cache.load_record("mixed", identity=identity, cache_mode="payload_only") is None

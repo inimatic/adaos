@@ -47,9 +47,10 @@ from .model import (
     RootMcpSurface,
     RootMcpToolError,
     RootMcpToolContract,
+    root_mcp_response_schema,
     schema_object,
 )
-from .output_profile import audit_search_contracts, measure_output, profile_audit_events
+from .output_profile import DEFAULT_REVIEW_CHARS, audit_search_contracts, measure_output, profile_audit_events
 from .memory_reports import (
     get_memory_profile_artifact,
     get_memory_profile_report,
@@ -83,6 +84,8 @@ from .tokens import (
 )
 from .applications_plane import contracts as application_tool_contracts
 from .applications_plane import handlers as application_tool_handlers
+from .subnet_registry_plane import contracts as subnet_node_tool_contracts
+from .subnet_registry_plane import handlers as subnet_node_tool_handlers
 from .opaque_cursor import decode_opaque_cursor, encode_opaque_cursor
 from .companion_plane import contracts as companion_tool_contracts
 from .companion_plane import handlers as companion_tool_handlers
@@ -379,6 +382,132 @@ def _placeholder_operational_contracts() -> list[RootMcpToolContract]:
     return []
 
 
+def _mcp_plane_item_schema() -> dict[str, Any]:
+    from .registry_read_schema import registry_read_profile_schema
+
+    string_list = {"type": "array", "items": {"type": "string"}}
+    return schema_object(
+        properties={
+            "plane_id": {"type": "string", "minLength": 1},
+            "title": {"type": "string"},
+            "enabled": {"type": "boolean"},
+            "surface": {"type": "string", "enum": ["development", "operations"]},
+            "mode": {"type": "string"},
+            "published_by": {"type": "string"},
+            "preferred_for": string_list,
+            "descriptor_ids": string_list,
+            "tool_prefixes": string_list,
+            "capability_profiles": string_list,
+            "backing_store": {"type": "string"},
+            "registry_read_profile": registry_read_profile_schema(),
+        },
+        required=[
+            "plane_id",
+            "title",
+            "enabled",
+            "surface",
+            "mode",
+            "published_by",
+            "preferred_for",
+            "descriptor_ids",
+            "tool_prefixes",
+            "capability_profiles",
+            "backing_store",
+        ],
+    )
+
+
+def _mcp_tool_contract_schema() -> dict[str, Any]:
+    from .registry_read_schema import registry_read_profile_schema
+
+    return schema_object(
+        properties={
+            "id": {"type": "string"},
+            "title": {"type": "string"},
+            "surface": {"type": "string", "enum": [item.value for item in RootMcpSurface]},
+            "summary": {"type": "string"},
+            "input_schema": {"type": "object", "additionalProperties": True},
+            "output_schema": {"type": "object", "additionalProperties": True},
+            "required_capability": {"type": ["string", "null"]},
+            "stability": {"type": "string"},
+            "side_effects": {"type": "string"},
+            "availability": {"type": "string", "enum": [item.value for item in RootMcpAvailability]},
+            "metadata": {"type": "object", "additionalProperties": True, "properties": {
+                "registry_provider": {"type": "string"},
+                "read_profile": {"type": "string"},
+                "registry_read_profile": registry_read_profile_schema(),
+            }},
+        },
+        required=[
+            "id",
+            "title",
+            "surface",
+            "summary",
+            "input_schema",
+            "output_schema",
+            "required_capability",
+            "stability",
+            "side_effects",
+            "availability",
+            "metadata",
+        ],
+    )
+
+
+def _mcp_plane_registry_response_schema() -> dict[str, Any]:
+    return root_mcp_response_schema(
+        schema_object(
+            properties={
+                "available": {"type": "boolean"},
+                "kind": {"const": "mcp_plane_registry"},
+                "planes": {
+                    "type": "array",
+                    "items": _mcp_plane_item_schema(),
+                },
+            },
+            required=["available", "kind", "planes"],
+        )
+    )
+
+
+def _mcp_plane_response_schema() -> dict[str, Any]:
+    return root_mcp_response_schema(
+        schema_object(
+            properties={"plane": _mcp_plane_item_schema()},
+            required=["plane"],
+        )
+    )
+
+
+def _mcp_contract_list_response_schema() -> dict[str, Any]:
+    return root_mcp_response_schema(
+        schema_object(
+            properties={
+                "contracts": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": _mcp_tool_contract_schema(),
+                },
+                "count": {"type": "integer", "minimum": 0, "maximum": 64},
+                "total_count": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 64},
+                "offset": {"type": "integer", "minimum": 0},
+                "has_more": {"type": "boolean"},
+                "next_offset": {"type": ["integer", "null"], "minimum": 0},
+            },
+            required=[
+                "contracts",
+                "count",
+                "total_count",
+                "limit",
+                "offset",
+                "has_more",
+                "next_offset",
+            ],
+        )
+    )
+
+
 def _implemented_tool_contracts() -> list[RootMcpToolContract]:
     return [
         RootMcpToolContract(
@@ -412,7 +541,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
                     "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
                 },
             ),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=_mcp_contract_list_response_schema(),
             required_capability="development.read.contracts",
             metadata={"published_by": "root", "handler": "list_contracts"},
         ),
@@ -422,7 +551,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             surface=RootMcpSurface.DEVELOPMENT,
             summary="Return the published Root MCP plane registry over descriptive and operational planes.",
             input_schema=schema_object(),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=_mcp_plane_registry_response_schema(),
             required_capability="development.read.descriptors",
             metadata={"published_by": "root", "handler": "list_planes"},
         ),
@@ -434,7 +563,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             input_schema=schema_object(
                 properties={"plane_id": {"type": "string"}}, required=["plane_id"]
             ),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=_mcp_plane_response_schema(),
             required_capability="development.read.descriptors",
             metadata={"published_by": "root", "handler": "get_plane"},
         ),
@@ -2663,6 +2792,7 @@ def list_tool_contracts(
     items = [
         *_implemented_tool_contracts(),
         *application_tool_contracts(),
+        *subnet_node_tool_contracts(),
         *companion_tool_contracts(),
         *users_access_tool_contracts(),
         *public_site_tool_contracts(),
@@ -2677,6 +2807,38 @@ def list_tool_contracts(
         token = str(plane_id or "").strip().lower()
         items = [item for item in items if _contract_plane_id(item) == token]
     return items
+
+
+def visible_tool_contracts(
+    *,
+    actor: str,
+    auth_method: str,
+    auth_context: Mapping[str, Any] | None,
+    scope: Mapping[str, Any] | None = None,
+    surface: str | None = None,
+    plane_id: str | None = None,
+) -> list[RootMcpToolContract]:
+    """Return contract metadata the current Root MCP principal can address.
+
+    This is descriptive visibility, not admission. ``invoke_tool`` still
+    re-evaluates the exact contract with its actual arguments on every call.
+    Target and task scopes are not compiled into this catalog projection.
+    """
+    context = dict(auth_context or {})
+    effective_scope = dict(scope or {})
+    visible: list[RootMcpToolContract] = []
+    for contract in list_tool_contracts(surface=surface, plane_id=plane_id):
+        decision = evaluate_tool_access(
+            contract,
+            arguments={},
+            actor=actor,
+            auth_method=auth_method,
+            scope=effective_scope,
+            auth_context=context,
+        )
+        if decision.allowed:
+            visible.append(contract)
+    return visible
 
 
 def get_tool_contract(tool_id: str) -> RootMcpToolContract | None:
@@ -2821,6 +2983,54 @@ def _handle_describe_foundation(
     return foundation_snapshot()
 
 
+def _discovery_context(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    raw = arguments.get("_mcp_context")
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _visible_contracts_for_discovery(
+    arguments: Mapping[str, Any], *, surface: str | None = None, plane_id: str | None = None,
+) -> list[RootMcpToolContract]:
+    context = _discovery_context(arguments)
+    auth_context = context.get("auth_context")
+    scope = context.get("scope")
+    return visible_tool_contracts(
+        actor=str(context.get("actor") or ""),
+        auth_method=str(context.get("auth_method") or ""),
+        auth_context=auth_context if isinstance(auth_context, Mapping) else {},
+        scope=scope if isinstance(scope, Mapping) else {},
+        surface=surface,
+        plane_id=plane_id,
+    )
+
+
+def _visible_plane_catalog(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    catalog = plane_registry()
+    contracts = _visible_contracts_for_discovery(arguments)
+    visible_ids: dict[str, set[str]] = {}
+    for contract in contracts:
+        visible_ids.setdefault(_contract_plane_id(contract), set()).add(contract.id)
+    planes = []
+    for raw in catalog.get("planes") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        plane = dict(raw)
+        plane_id = str(plane.get("plane_id") or "").strip().lower()
+        plane_contract_ids = visible_ids.get(plane_id, set())
+        if not plane_contract_ids:
+            continue
+        prefixes = plane.get("tool_prefixes")
+        if isinstance(prefixes, list):
+            plane["tool_prefixes"] = [
+                str(prefix)
+                for prefix in prefixes
+                if str(prefix).strip()
+                and any(contract_id.startswith(str(prefix)) for contract_id in plane_contract_ids)
+            ]
+        planes.append(plane)
+    return {**catalog, "planes": planes}
+
+
 def _handle_list_contracts(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
@@ -2831,11 +3041,25 @@ def _handle_list_contracts(
     # review budget; callers can explicitly page further when required.
     limit = max(1, min(int(arguments.get("limit") or 8), 64))
     offset = max(0, min(int(arguments.get("offset") or 0), 1_000_000))
-    contracts = list_tool_contracts(surface=surface, plane_id=plane_id)
-    page = contracts[offset : offset + limit]
+    contracts = _visible_contracts_for_discovery(
+        arguments, surface=surface, plane_id=plane_id
+    )
+    # A fixed item count cannot enforce a budget as schemas grow. Account for
+    # the actual serialized contracts and keep a small reserve for pagination
+    # metadata. A single unusually large contract still makes forward progress
+    # rather than being silently omitted.
+    page: list[dict[str, Any]] = []
+    chars = 256
+    for item in contracts[offset : offset + limit]:
+        entry = item.to_dict()
+        entry_chars = len(json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str)) + 1
+        if page and chars + entry_chars > DEFAULT_REVIEW_CHARS:
+            break
+        page.append(entry)
+        chars += entry_chars
     has_more = offset + len(page) < len(contracts)
     return {
-        "contracts": [item.to_dict() for item in page],
+        "contracts": page,
         "count": len(page),
         "total_count": len(contracts),
         "limit": limit,
@@ -2846,14 +3070,21 @@ def _handle_list_contracts(
 
 
 def _handle_list_planes(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    return plane_registry()
+    return _visible_plane_catalog(arguments)
 
 
 def _handle_get_plane(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     plane_id = str(arguments.get("plane_id") or "").strip()
     if not plane_id:
         raise ValueError("plane_id is required")
-    plane = get_plane(plane_id)
+    plane = next(
+        (
+            item
+            for item in _visible_plane_catalog(arguments).get("planes", [])
+            if str(item.get("plane_id") or "").strip().lower() == plane_id.lower()
+        ),
+        None,
+    )
     if plane is None:
         raise KeyError(plane_id)
     return {"plane": plane}
@@ -5349,6 +5580,7 @@ def _handle_context_propose_memory(
 
 _HANDLERS: dict[str, Callable[[dict[str, Any], bool], dict[str, Any]]] = {
     **application_tool_handlers(),
+    **subnet_node_tool_handlers(),
     **companion_tool_handlers(),
     **users_access_tool_handlers(),
     **public_site_tool_handlers(),
@@ -6236,7 +6468,13 @@ def invoke_tool(
                                 "scope": scope_meta,
                                 "auth_context": dict(auth_context or {}),
                             }
-                            result = handler(handler_arguments, dry_run=bool(dry_run))
+                            from .registry_read import verified_registry_ingress
+
+                            with verified_registry_ingress(
+                                contract, policy_decision, actor=actor, auth_method=auth_method,
+                                arguments=payload_arguments, scope=scope_meta, auth_context=auth_context,
+                            ):
+                                result = handler(handler_arguments, dry_run=bool(dry_run))
                             if collection_request is not None:
                                 result = _bounded_collection_result(
                                     contract.id,
@@ -6260,7 +6498,13 @@ def invoke_tool(
                             "scope": scope_meta,
                             "auth_context": dict(auth_context or {}),
                         }
-                        result = handler(handler_arguments, dry_run=bool(dry_run))
+                        from .registry_read import verified_registry_ingress
+
+                        with verified_registry_ingress(
+                            contract, policy_decision, actor=actor, auth_method=auth_method,
+                            arguments=payload_arguments, scope=scope_meta, auth_context=auth_context,
+                        ):
+                            result = handler(handler_arguments, dry_run=bool(dry_run))
                         if collection_request is not None:
                             result = _bounded_collection_result(
                                 contract.id,

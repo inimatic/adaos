@@ -126,6 +126,31 @@ async def test_telegram_text_enters_canonical_dialog_with_utf8_and_route(monkeyp
     assert dispatched == ["transport:tg:bot:42:100"]
 
 
+@pytest.mark.parametrize("relay_space,expected", [(None, "desktop"), ("default", "desktop"), ("dev1-dev", "dev1-dev")])
+async def test_verified_telegram_turn_routes_to_the_workspace_in_its_invocation(monkeypatch, relay_space, expected):
+    from adaos.services.policy.invocation import current_invocation, dialog_source_message_id
+    from adaos.services.yjs import webspace
+
+    monkeypatch.setattr(webspace, "_DEFAULT_WEBSPACE_ID", "desktop")
+    bus = LocalEventBus()
+    monkeypatch.setattr(nlu_bridge, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="sn-test"), bus=bus))
+    monkeypatch.setattr(nlu_bridge.conversation_store, "claim_transport_ingress", lambda **kw: {"claimed": True})
+    monkeypatch.setattr(nlu_bridge.conversation_store, "mark_transport_ingress_dispatched", lambda _: None)
+    observed = []
+    def receive(event):
+        routed = event.payload.get("webspace_id")
+        observed.append((routed, current_invocation()["webspace_id"], bool(dialog_source_message_id(routed))))
+    bus.subscribe("dialog.user_message", receive)
+    nlu_bridge.register_chat_nlu_bridge(bus)
+    envelope = _telegram_envelope()
+    envelope["payload"]["route"] = {"via": "alias", "dialog_channel_id": "builder"}
+    if relay_space is not None:
+        envelope["payload"]["route"]["webspace_id"] = relay_space
+    bus.publish(Event(type="tg.input.sn-test", source="io.nats", ts=1, payload=envelope))
+    assert await bus.wait_for_idle(timeout=1)
+    assert observed == [(expected, expected, True)]
+
+
 async def test_duplicate_telegram_update_is_not_dispatched_again(monkeypatch) -> None:
     bus = LocalEventBus()
     dialog_events: list[Event] = []
@@ -356,7 +381,8 @@ async def test_unknown_action_token_fails_closed_with_notification(monkeypatch) 
     assert notifications[0].payload["_meta"]["reason_code"] == "interaction_action_unknown_or_expired"
 
 
-async def test_telegram_exact_button_label_uses_same_interaction_without_builder_or_nlu(monkeypatch) -> None:
+@pytest.mark.parametrize("channel", ["builder", "conversational"])
+async def test_text_matching_a_button_respects_the_selected_dialogue_policy(monkeypatch, channel) -> None:
     bus = LocalEventBus()
     monkeypatch.setattr(
         nlu_bridge,
@@ -394,7 +420,7 @@ async def test_telegram_exact_button_label_uses_same_interaction_without_builder
         "get_active_dialog_channel",
         lambda webspace_id: {
             "webspace_id": webspace_id,
-            "channel_id": "builder",
+            "channel_id": channel,
             "conversation_id": "conv.telegram.text-action",
         },
     )
@@ -404,12 +430,17 @@ async def test_telegram_exact_button_label_uses_same_interaction_without_builder
     bus.subscribe("dialog.user_message", lambda event: user_messages.append(event))
     nlu_bridge.register_chat_nlu_bridge(bus)
     envelope = _telegram_envelope(dedup_key="tg:bot:42:102")
+    envelope["payload"]["route"]["dialog_channel_id"] = channel
     envelope["payload"]["update_id"] = "102"
     envelope["payload"]["payload"]["text"] = "Показать процесс"
 
     bus.publish(Event(type="tg.input.sn-test", source="test", ts=4.0, payload=envelope))
     assert await bus.wait_for_idle(timeout=1.0)
 
+    if channel == "builder":
+        assert responses == []
+        assert [event.payload["text"] for event in user_messages] == ["Показать процесс"]
+        return
     assert user_messages == []
     assert len(responses) == 1
     assert responses[0].source == "chat_io.interaction_text_fallback"

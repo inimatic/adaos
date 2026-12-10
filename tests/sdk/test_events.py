@@ -94,3 +94,29 @@ def test_events_publish_prefers_service_bridge_over_process_local_context(monkey
     assert result == {"ok": True}
     assert local_events == []
     assert bridge_events[0][0] == "media.agent.changed"
+
+
+@pytest.mark.parametrize(
+    ("payload", "meta"),
+    [
+        ({"revision": 1}, {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}),
+        ({"_meta": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}}, {}),
+        ({"_meta": {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}}}, {}),
+    ],
+)
+def test_events_publish_rejects_producer_supplied_invocation_ref(monkeypatch, payload, meta):
+    monkeypatch.setenv(
+        "ADAOS_SERVICE_EVENT_BRIDGE_URL",
+        "http://127.0.0.1:8777/api/node/internal/service-events",
+    )
+    bridge_events = []
+    monkeypatch.setattr(
+        events,
+        "publish_service_event",
+        lambda topic, data: bridge_events.append((topic, data)),
+    )
+
+    with pytest.raises(ValueError, match="invocation_ref_is_core_owned"):
+        events.publish("media.agent.changed", payload, **meta)
+
+    assert bridge_events == []

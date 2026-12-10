@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import pytest
+
 from adaos.sdk.builder import prototype
 from adaos.services.builder.prototype_requests import candidate_status, submit_request
 
@@ -126,6 +128,22 @@ def test_submit_request_carries_an_accepted_interface_context() -> None:
     assert result["sdk"]["brief"]["interface_context"] == interface_context
 
 
+def test_confirmed_chat_prototype_keeps_the_author_turn_as_its_source():
+    from adaos.services.builder.task_pipeline import admit_task_source
+
+    port = FakePrototypeExecution()
+    instruction = "Add the dispatcher field to the existing prototype."
+    submit_request(port, instruction, webspace_id="desktop", locale="en", source_kind="chat", metadata={
+        "message_id": "response.signed-decision", "source_message_id": "m.dialog.author",
+        "builder_selected_target": {"object_type": "scenario", "object_id": "harbor"},
+        "builder_change_ref": "change:harbor-edit"})
+    meta = port.turns[0][0]["_meta"]
+    intent = admit_task_source(instruction, metadata=meta)["intent"]
+    assert intent["source"] == {"kind": "chat", "ref": "m.dialog.author"}
+    assert intent["scope"] == {"project_ref": "scenario:harbor", "change_ref": "change:harbor-edit"}
+    assert meta["message_id"] == "response.signed-decision"
+
+
 def test_candidate_status_keeps_backend_addressing_below_service() -> None:
     port = FakePrototypeExecution()
 
@@ -153,3 +171,61 @@ def test_public_prototype_sdk_uses_named_execution_port(monkeypatch) -> None:
 
     assert result["ok"] is True
     assert result["sdk"]["execution_adapter"] == "fake.prototype.v1"
+    assert "decision_outcome" not in result["sdk"]
+
+
+@pytest.mark.parametrize(("evidence", "outcome"), (
+    ({"ui_revision": {"revision": "018", "path": "/private/source"},
+      "patch": {"status": "applied", "revision": "018"}},
+     {"status": "succeeded", "receipt_ref": "018"}),
+    ({"status": "llm_pending", "llm_job": {"status": "queued", "job_id": "job.55"}},
+     {"status": "dispatched", "attempt_id": "job.55"}),
+    ({"status": "llm_pending", "llm_job": {"status": "queued"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"ui_revision": {"revision": "017"}, "patch": {"status": "applied", "revision": "017"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"ui_revision": {"revision": "018"}, "patch": {"status": "proposed", "revision": "018"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"ui_revision": {"revision": "018"}, "patch": {"status": "applied", "revision": "019"}},
+     {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}),
+    ({"scenario_id": "other", "status": "llm_pending", "llm_job": {"status": "running", "job_id": "foreign"}},
+     {"status": "input_required", "reason_code": "prototype_target_mismatch"}),
+    ({"ok": False, "ui_revision": {"revision": "019"}},
+     {"status": "input_required", "reason_code": "prototype_owner_unavailable"}),
+))
+def test_chat_edit_receipt_requires_evidence_from_the_addressed_owner(monkeypatch, evidence, outcome):
+    port = FakePrototypeExecution()
+    monkeypatch.setattr(port, "submit_turn", lambda *args, **kwargs: {"ok": True, "scenario_id": "harbor", **evidence})
+    result = submit_request(port, "Change the existing field", webspace_id="desktop", locale="en",
+                            metadata={"builder_selected_target": {"object_type": "scenario", "object_id": "harbor"}},
+                            source_kind="chat", expected_ui_revision="017")
+    assert result["sdk"]["decision_outcome"] == outcome
+
+
+def test_only_the_original_signed_chat_edit_enables_its_reviewed_plan():
+    from adaos.services.builder.semantic_request_scope import confirmed_decision
+
+    choice = {"operation": "builder.prototype.edit", "input_text": "Make the approved prototype",
+              "project_ref": "scenario:harbor", "change_ref": "change:one", "prototype_revision": "017",
+              "webspace_id": "desktop", "thread_id": "prompt-project:scenario:harbor", "conversation_id": "c1",
+              "source_message_id": "m.author", "response_id": "response.signed"}
+    meta = {"builder_selected_target": {"object_type": "scenario", "object_id": "harbor"},
+            "builder_change_ref": choice["change_ref"], "source_message_id": choice["source_message_id"],
+            "message_id": choice["response_id"], "conversation_id": "c1", "thread_id": choice["thread_id"],
+            "reviewed_native_edit": True}
+    port = FakePrototypeExecution()
+
+    def submit(metadata, source_kind="chat"):
+        return submit_request(port, choice["input_text"], source_kind=source_kind, locale="en", webspace_id="desktop",
+                              metadata=metadata, expected_ui_revision="017")
+
+    with confirmed_decision(choice):
+        submit(meta)
+        assert port.turns[-1][0]["_meta"]["reviewed_native_edit"] is True
+        for key in ("builder_change_ref", "message_id", "source_message_id", "conversation_id"):
+            with pytest.raises(ValueError, match="confirmed edit"):
+                submit({**meta, key: "another"})
+        assert len(port.turns) == 1
+    for source_kind in ("chat", "api", "e2e", "unknown"):
+        submit(meta, source_kind)
+        assert "reviewed_native_edit" not in port.turns[-1][0]["_meta"]

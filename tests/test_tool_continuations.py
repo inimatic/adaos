@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import time
+import threading
+import sqlite3
+from contextlib import contextmanager
 
 import pytest
 from starlette.requests import Request
@@ -13,6 +16,48 @@ from adaos.domain.personalization_access import SubjectRef
 from adaos.services.policy.caller import verified_caller
 from adaos.services.policy.invocation import verified_invocation
 from adaos.services import tool_continuations as queue
+
+
+@pytest.mark.asyncio
+async def test_approval_reconciliation_reads_sqlite_off_owner(fixture, monkeypatch):
+    owner = threading.get_ident()
+    entered = threading.Event()
+    release = threading.Event()
+    original = queue._connect
+
+    @contextmanager
+    def blocked(path):
+        assert threading.get_ident() != owner
+        entered.set()
+        assert release.wait(2)
+        with original(path) as db:
+            yield db
+
+    monkeypatch.setattr(queue, "_connect", blocked)
+    task = asyncio.create_task(queue.reconcile_approved_action_rejections(fixture.ctx))
+    try:
+        deadline = time.perf_counter() + 1
+        while not entered.is_set() and time.perf_counter() < deadline:
+            await asyncio.sleep(0.01)
+        assert entered.is_set() and not task.done()
+    finally:
+        release.set()
+    assert await task == 0
+
+
+def test_continuation_database_closes_and_does_not_repeat_schema_install(tmp_path, monkeypatch):
+    path = tmp_path / "continuations.sqlite3"
+    with queue._connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        db.execute("SELECT 1")
+
+    def forbidden(*args):
+        pytest.fail("a versioned continuation read must not install schema again")
+
+    monkeypatch.setattr(queue, "install_journal", forbidden)
+    with queue._connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM continuations").fetchone()[0] == 0
 
 
 @pytest.fixture

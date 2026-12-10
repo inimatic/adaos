@@ -10,6 +10,16 @@ from typing import Any, Mapping
 CODEX_TOKEN_RESOURCE = "codex.api.tokens"
 
 
+def get_inference_queue_snapshot() -> dict[str, Any]:
+    """Read the verified viewer's managed API queue and seven-day tariff wait.
+
+    An authenticated subscription owner also receives subscription totals.
+    Missing observations are null. Render this on a viewer-private surface.
+    """
+    from adaos.services.ai.queue_visibility import get_queue_snapshot
+    return get_queue_snapshot()
+
+
 def _text(value: Any) -> str:
     return str(value or "").strip()
 
@@ -246,5 +256,6 @@ __all__ = [
     "CodexUsageSnapshot",
     "get_codex_usage_model",
     "get_codex_usage_snapshot",
+    "get_inference_queue_snapshot",
     "project_codex_usage_window",
 ]

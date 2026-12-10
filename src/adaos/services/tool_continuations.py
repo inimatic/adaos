@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 import hashlib
 import json
 import logging
@@ -20,12 +21,15 @@ import time
 from typing import Any, Iterator
 import uuid
 
+import anyio
+
 from .continuation_observation import bind_observation, install_journal
 
 _log = logging.getLogger(__name__)
 _ADMITTED: ContextVar[dict | None] = ContextVar("admitted_continuation_call", default=None)
 _REPLAY: ContextVar[dict | None] = ContextVar("core_continuation_replay", default=None)
 _RUNNERS: dict[str, asyncio.Task] = {}
+_DB_WORK = anyio.CapacityLimiter(2)
 
 
 def is_replay() -> bool:
@@ -36,18 +40,35 @@ def _database(ctx: Any) -> Path:
     return Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()) / "tool-continuations.sqlite3"
 
 
-def _connect(path: Path) -> sqlite3.Connection:
+@contextmanager
+def _connect(path: Path) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=15)
-    db.row_factory = sqlite3.Row
-    db.execute("""CREATE TABLE IF NOT EXISTS continuations (
-        id TEXT PRIMARY KEY, owner TEXT NOT NULL, key TEXT NOT NULL,
-        binding TEXT NOT NULL, status TEXT NOT NULL, due REAL NOT NULL,
-        expires REAL NOT NULL, lease TEXT, lease_until REAL,
-        attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
-        UNIQUE(owner,key))""")
-    install_journal(db)
-    return db
+    try:
+        db.row_factory = sqlite3.Row
+        # The versioned migration creates both durable schemas. Do not take
+        # write/schema locks on every lease heartbeat or approval read.
+        if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+            db.execute("""CREATE TABLE IF NOT EXISTS continuations (
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, key TEXT NOT NULL,
+                binding TEXT NOT NULL, status TEXT NOT NULL, due REAL NOT NULL,
+                expires REAL NOT NULL, lease TEXT, lease_until REAL,
+                attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
+                UNIQUE(owner,key))""")
+            install_journal(db)
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+async def _run_db(function, /, *args):
+    return await anyio.to_thread.run_sync(partial(function, *args), limiter=_DB_WORK)
+
+
+def _write(path: Path, statement: str, parameters: tuple) -> int:
+    with _connect(path) as db:
+        return db.execute(statement, parameters).rowcount
 
 
 def _tool_ttl_limit(descriptor: dict, tool: str) -> int:
@@ -156,6 +177,13 @@ def admitted_tool(ctx: Any, manager: Any, body: Any, request: Any, *, mutating: 
 
 
 def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
+    from adaos.services.policy.invocation import current_envelope
+
+    if current_envelope() is not None:
+        # Do not persist a five-minute browser lookup ref or silently replay
+        # an admitted operation through the legacy identity reconstruction.
+        # The common continuation/attempt adapter is a separate IIA gate.
+        raise PermissionError("continuation_invocation_adapter_required")
     admission = _ADMITTED.get()
     if not admission or not admission["mutating"] or admission["actor"] is None:
         raise PermissionError("continuation_admitted_mutation_required")
@@ -275,14 +303,14 @@ async def run_once(ctx: Any) -> bool:
     if is_draining():
         return False
     path = _database(ctx)
-    row = await asyncio.to_thread(_claim, path, time.time())
+    row = await _run_db(_claim, path, time.time())
     if row is None:
         return False
     with admit_runtime_work("tool.continuations", row["id"]) as admitted:
         if not admitted:
-            with _connect(path) as db:
-                db.execute("UPDATE continuations SET status='waiting',lease=NULL,lease_until=NULL "
-                           "WHERE id=? AND lease=? AND status='running'", (row["id"], row["lease"]))
+            await _run_db(_write, path,
+                          "UPDATE continuations SET status='waiting',lease=NULL,lease_until=NULL "
+                          "WHERE id=? AND lease=? AND status='running'", (row["id"], row["lease"]))
             return False
         return await _reconcile_claim(ctx, path, row)
 
@@ -295,9 +323,9 @@ async def _reconcile_claim(ctx: Any, path: Path, row: dict) -> bool:
     async def heartbeat() -> None:
         while True:
             await asyncio.sleep(30)
-            with _connect(path) as db:
-                db.execute("UPDATE continuations SET lease_until=? WHERE id=? AND status='running' AND lease=?",
-                           (time.time() + 120, row["id"], row["lease"]))
+            await _run_db(_write, path,
+                          "UPDATE continuations SET lease_until=? WHERE id=? AND status='running' AND lease=?",
+                          (time.time() + 120, row["id"], row["lease"]))
     heartbeat_task = asyncio.create_task(heartbeat())
     try:
         await _dispatch(ctx, binding)
@@ -321,9 +349,9 @@ async def _reconcile_claim(ctx: Any, path: Path, row: dict) -> bool:
         except asyncio.CancelledError:
             pass
         _REPLAY.reset(marker)
-    with _connect(path) as db:
-        db.execute("UPDATE continuations SET status=?,due=?,lease=NULL,lease_until=NULL,error=? WHERE id=? AND status='running' AND lease=?",
-                   ("blocked" if failure and not deferred_by_lifecycle else "waiting", time.time() + binding["interval"], failure, row["id"], row["lease"]))
+    await _run_db(_write, path,
+                  "UPDATE continuations SET status=?,due=?,lease=NULL,lease_until=NULL,error=? WHERE id=? AND status='running' AND lease=?",
+                  ("blocked" if failure and not deferred_by_lifecycle else "waiting", time.time() + binding["interval"], failure, row["id"], row["lease"]))
     return True
 
 
@@ -357,20 +385,11 @@ async def reconcile_approved_action_rejections(ctx: Any) -> int:
     from adaos.services.yjs.webspace import default_webspace_id
 
     path = _database(ctx)
-    with _connect(path) as db:
-        rows = db.execute("SELECT id,binding,error FROM continuations WHERE status='blocked' AND expires>? AND error LIKE 'HTTPException: 403: %action_approval_required%' LIMIT 1000", (time.time(),)).fetchall()
+    rows = await _run_db(_approval_candidates, path, default_webspace_id())
     snapshots: dict[str, dict] = {}
-    restored = 0
+    eligible = []
     for row in rows:
-        match = re.search(r"['\"]pending_action_id['\"]\s*:\s*['\"](pa\.runtime_action\.[0-9a-f]{12,24})", row["error"])
-        if not match:
-            continue
-        binding = json.loads(row["binding"])
-        body = binding["body"]
-        arguments = body.get("arguments") or {}
-        context = body.get("context") or {}
-        webspace = str(arguments.get("webspace_id") or (arguments.get("_meta") or {}).get("webspace_id")
-                       or context.get("webspace_id") or default_webspace_id())
+        webspace = row["webspace"]
         if webspace not in snapshots:
             try:
                 snapshots[webspace] = await list_pending_actions_async(webspace_id=webspace, include_terminal=True)
@@ -382,18 +401,43 @@ async def reconcile_approved_action_rejections(ctx: Any) -> int:
         # Older error excerpts retained only a prefix. A unique match is safe
         # to schedule; ingress must still validate the complete exact binding.
         candidates = [action for ident, action in snapshots[webspace].get("by_id", {}).items()
-                      if ident.startswith(match[1]) and re.fullmatch(r"pa\.runtime_action\.[0-9a-f]{24}", ident)]
+                      if ident.startswith(row["approval_prefix"]) and re.fullmatch(r"pa\.runtime_action\.[0-9a-f]{24}", ident)]
         if len(candidates) != 1:
             continue
         action = candidates[0]
         domain = action.get("domain_ref") or {}
         if (action.get("kind") != "runtime.action_approval" or action.get("status") != "responded"
                 or (action.get("response") or {}).get("response_action_id") != "approve"
-                or domain.get("tool") != body["tool"] or domain.get("webspace_id") != webspace):
+                or domain.get("tool") != row["tool"] or domain.get("webspace_id") != webspace):
             continue
-        with _connect(path) as db:
-            restored += db.execute("UPDATE continuations SET status='waiting',due=?,error=NULL WHERE id=? AND status='blocked' AND expires>? AND binding=?",
-                                   (time.time(), row["id"], time.time(), row["binding"])).rowcount
+        eligible.append(row)
+    return await _run_db(_restore_approved, path, eligible) if eligible else 0
+
+
+def _approval_candidates(path: Path, default_webspace: str) -> list[dict]:
+    result = []
+    with _connect(path) as db:
+        rows = db.execute("SELECT id,binding,error FROM continuations WHERE status='blocked' AND expires>? AND error LIKE 'HTTPException: 403: %action_approval_required%' LIMIT 1000", (time.time(),)).fetchall()
+    for row in rows:
+        match = re.search(r"['\"]pending_action_id['\"]\s*:\s*['\"](pa\.runtime_action\.[0-9a-f]{12,24})", row["error"])
+        if not match:
+            continue
+        body = json.loads(row["binding"])["body"]
+        arguments = body.get("arguments") or {}
+        context = body.get("context") or {}
+        webspace = str(arguments.get("webspace_id") or (arguments.get("_meta") or {}).get("webspace_id")
+                       or context.get("webspace_id") or default_webspace)
+        result.append({**dict(row), "webspace": webspace, "tool": body["tool"], "approval_prefix": match[1]})
+    return result
+
+
+def _restore_approved(path: Path, rows: list[dict]) -> int:
+    restored = 0
+    with _connect(path) as db:
+        for row in rows:
+            now = time.time()
+            restored += db.execute("UPDATE continuations SET status='waiting',due=?,error=NULL WHERE id=? AND status='blocked' AND expires>? AND binding=? AND error=?",
+                                   (now, row["id"], now, row["binding"], row["error"])).rowcount
     return restored
 
 
@@ -559,11 +603,11 @@ async def _dispatch(ctx: Any, binding: dict) -> None:
 
 
 async def start(ctx: Any) -> None:
-    key = str(_database(ctx).resolve())
+    key = await _run_db(lambda: str(_database(ctx).resolve()))
     if key in _RUNNERS and not _RUNNERS[key].done():
         return
-    await asyncio.to_thread(reconcile_draining_rejections, ctx)
-    await asyncio.to_thread(reconcile_equivalent_runtime_rejections, ctx)
+    await _run_db(reconcile_draining_rejections, ctx)
+    await _run_db(reconcile_equivalent_runtime_rejections, ctx)
 
     async def loop() -> None:
         approval_check_at = 0.0
@@ -588,7 +632,7 @@ async def start(ctx: Any) -> None:
 
 
 async def stop(ctx: Any) -> None:
-    task = _RUNNERS.pop(str(_database(ctx).resolve()), None)
+    task = _RUNNERS.pop(await _run_db(lambda: str(_database(ctx).resolve())), None)
     if task:
         task.cancel()
         try:

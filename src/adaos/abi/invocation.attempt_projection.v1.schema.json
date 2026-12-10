@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/invocation.attempt_projection.v1.schema.json",
+  "title": "AdaOS redacted local attempt correlation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "attempt_id",
+    "invocation_id",
+    "ordinal",
+    "accepted",
+    "outcome",
+    "failure_code",
+    "result_digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "adaos.invocation.attempt_projection.v1"
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "invocation_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "ordinal": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "accepted": {
+      "type": "boolean"
+    },
+    "outcome": {
+      "enum": [
+        "started",
+        "accepted",
+        "completed",
+        "failed",
+        "cancelled",
+        "outcome_unknown"
+      ]
+    },
+    "failure_code": {
+      "enum": [
+        "authority_invalid",
+        "binding_mismatch",
+        "binding_unavailable",
+        "cancelled",
+        "context_ambiguous",
+        "context_missing",
+        "context_stale",
+        "deadline_exceeded",
+        "execution_failed",
+        "idempotency_conflict",
+        "invalid_input",
+        "not_authorized",
+        "outcome_unknown",
+        "result_unavailable",
+        null
+      ]
+    },
+    "result_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

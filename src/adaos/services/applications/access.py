@@ -8,7 +8,7 @@ from queue import Empty, Full, Queue
 import secrets
 from threading import Lock, Thread
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -21,6 +21,7 @@ from adaos.domain.application_access import (
     evaluate_application_access,
     is_high_risk_permission,
 )
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 
 from .service import ApplicationService, ApplicationServiceError
@@ -35,16 +36,63 @@ class ApplicationAccessError(ApplicationServiceError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class ApplicationAccessDecisionReceipt:
+    """Exactly the grant input cut used by the normal evaluator."""
+    decision: ApplicationAccessDecision
+    grant: ApplicationAccessGrant | None
+    grant_set_digest: str | None
+
+
+def application_grant_set_digest(grants: tuple[ApplicationAccessGrant, ...]) -> str:
+    return canonical_payload_digest([
+        grant.to_dict() for grant in sorted(grants, key=lambda item: item.grant_id)
+    ])
+
+
 _log = logging.getLogger("adaos.applications.access")
 _DEFERRED_AUDIT_QUEUE: Queue[tuple[Any, dict[str, Any]]] = Queue(maxsize=2048)
 _DEFERRED_AUDIT_START_LOCK = Lock()
 _DEFERRED_AUDIT_THREAD: Thread | None = None
+_DEFERRED_AUDIT_STATS_LOCK = Lock()
+_DEFERRED_AUDIT_STATS = {
+    "enqueued_total": 0,
+    "persisted_total": 0,
+    "failed_total": 0,
+    "inline_fallback_total": 0,
+    "inline_fallback_failed_total": 0,
+    "in_flight": 0,
+}
 _DECISION_INPUT_CACHE_LOCK = Lock()
 _DECISION_INPUT_CACHE: dict[
     tuple[str, str, str, str],
     tuple[tuple[tuple[str, int, int], ...], Any, tuple[Any, ...]],
 ] = {}
 _DECISION_INPUT_CACHE_MAX = 256
+_DECISION_INPUT_CACHE_STATS = {
+    "hit_total": 0,
+    "miss_total": 0,
+    "signature_invalidation_total": 0,
+    "release_invalidation_total": 0,
+    "grant_collection_invalidation_total": 0,
+    "source_retry_total": 0,
+    "eviction_total": 0,
+    "prepared_owner_bypass_total": 0,
+    "uncacheable_store_bypass_total": 0,
+}
+
+
+def decision_input_cache_diagnostics_snapshot() -> dict[str, Any]:
+    """Return process-local cache counters without exposing cache identities."""
+
+    with _DECISION_INPUT_CACHE_LOCK:
+        return {
+            "schema": "adaos.application_access_input_cache_diagnostics.v1",
+            "scope": "process",
+            "capacity": _DECISION_INPUT_CACHE_MAX,
+            "size": len(_DECISION_INPUT_CACHE),
+            **_DECISION_INPUT_CACHE_STATS,
+        }
 
 
 def _decision_input_signature(store: Any, application_id: str, release_digest: str) -> tuple[tuple[str, int, int], ...]:
@@ -74,7 +122,19 @@ def _decision_inputs(
 ) -> tuple[Any, tuple[Any, ...]]:
     """Reuse parsed immutable policy inputs while preserving stat invalidation."""
 
+    addressed_reader = getattr(store, "addressed_application_access_grants", None)
+    if callable(addressed_reader):
+        addressed = addressed_reader(application_id, subject_ref)
+        if addressed is not None:
+            # A prepared current grant set is verified by the owner at every
+            # read. Do not retain a collection-marker based allow input cache
+            # for it (the marker exists only for unprepared compatibility).
+            with _DECISION_INPUT_CACHE_LOCK:
+                _DECISION_INPUT_CACHE_STATS["prepared_owner_bypass_total"] += 1
+            return store.get_release(application_id, release_digest), addressed
     if not hasattr(store, "root") or not callable(getattr(store, "_release_path", None)):
+        with _DECISION_INPUT_CACHE_LOCK:
+            _DECISION_INPUT_CACHE_STATS["uncacheable_store_bypass_total"] += 1
         return (
             store.get_release(application_id, release_digest),
             tuple(store.list_application_access_grants(application_id, subject_ref=subject_ref)),
@@ -84,7 +144,18 @@ def _decision_inputs(
     with _DECISION_INPUT_CACHE_LOCK:
         cached = _DECISION_INPUT_CACHE.get(key)
         if cached is not None and cached[0] == signature:
+            _DECISION_INPUT_CACHE_STATS["hit_total"] += 1
             return cached[1], cached[2]
+        _DECISION_INPUT_CACHE_STATS["miss_total"] += 1
+        if cached is not None:
+            _DECISION_INPUT_CACHE_STATS["signature_invalidation_total"] += 1
+            previous_signature = cached[0]
+            if len(previous_signature) > 0 and previous_signature[0] != signature[0]:
+                _DECISION_INPUT_CACHE_STATS["release_invalidation_total"] += 1
+            if len(previous_signature) > 1 and previous_signature[1] != signature[1]:
+                _DECISION_INPUT_CACHE_STATS[
+                    "grant_collection_invalidation_total"
+                ] += 1
     release = store.get_release(application_id, release_digest)
     grants = tuple(
         store.list_application_access_grants(
@@ -94,6 +165,8 @@ def _decision_inputs(
     )
     stable_signature = _decision_input_signature(store, application_id, release_digest)
     if stable_signature != signature:
+        with _DECISION_INPUT_CACHE_LOCK:
+            _DECISION_INPUT_CACHE_STATS["source_retry_total"] += 1
         release = store.get_release(application_id, release_digest)
         grants = tuple(
             store.list_application_access_grants(
@@ -105,6 +178,7 @@ def _decision_inputs(
     with _DECISION_INPUT_CACHE_LOCK:
         if len(_DECISION_INPUT_CACHE) >= _DECISION_INPUT_CACHE_MAX:
             _DECISION_INPUT_CACHE.pop(next(iter(_DECISION_INPUT_CACHE)))
+            _DECISION_INPUT_CACHE_STATS["eviction_total"] += 1
         _DECISION_INPUT_CACHE[key] = (stable_signature, release, grants)
     return release, grants
 
@@ -142,36 +216,92 @@ def prewarm_application_access_inputs(
     }
 
 
+def _update_deferred_application_access_audit_stats(**increments: int) -> None:
+    with _DEFERRED_AUDIT_STATS_LOCK:
+        for key, amount in increments.items():
+            _DEFERRED_AUDIT_STATS[key] += int(amount)
+
+
+def deferred_application_access_audit_queue_snapshot() -> dict[str, Any]:
+    """Return process-local health counters for deferred access-audit writes."""
+
+    worker = _DEFERRED_AUDIT_THREAD
+    with _DEFERRED_AUDIT_STATS_LOCK:
+        return {
+            "schema": "adaos.application_access_audit_queue_diagnostics.v1",
+            "scope": "process",
+            "capacity": _DEFERRED_AUDIT_QUEUE.maxsize,
+            "queued": _DEFERRED_AUDIT_QUEUE.qsize(),
+            "in_flight": _DEFERRED_AUDIT_STATS["in_flight"],
+            "worker_alive": bool(worker is not None and worker.is_alive()),
+            "enqueued_total": _DEFERRED_AUDIT_STATS["enqueued_total"],
+            "persisted_total": _DEFERRED_AUDIT_STATS["persisted_total"],
+            "failed_total": _DEFERRED_AUDIT_STATS["failed_total"],
+            "inline_fallback_total": _DEFERRED_AUDIT_STATS[
+                "inline_fallback_total"
+            ],
+            "inline_fallback_failed_total": _DEFERRED_AUDIT_STATS[
+                "inline_fallback_failed_total"
+            ],
+        }
+
+
+def _persist_deferred_application_access_audit_batch(
+    batch: list[tuple[Any, dict[str, Any]]],
+) -> None:
+    grouped: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
+    failed = 0
+    for store, payload in batch:
+        try:
+            key = str(store.root)
+        except Exception:
+            failed += 1
+            _log.exception("deferred Application access audit store identity failed")
+            continue
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = (store, [payload])
+        else:
+            entry[1].append(payload)
+    if failed:
+        _update_deferred_application_access_audit_stats(failed_total=failed)
+    for store, payloads in grouped.values():
+        try:
+            store.append_application_access_audits(payloads)
+        except Exception:
+            _update_deferred_application_access_audit_stats(
+                failed_total=len(payloads)
+            )
+            _log.exception(
+                "deferred Application access audit batch failed count=%d",
+                len(payloads),
+            )
+        else:
+            _update_deferred_application_access_audit_stats(
+                persisted_total=len(payloads)
+            )
+
+
 def _run_deferred_application_access_audits() -> None:
     while True:
         first_store, first_payload = _DEFERRED_AUDIT_QUEUE.get()
         batch = [(first_store, first_payload)]
+        _update_deferred_application_access_audit_stats(in_flight=1)
         # Collapse a first-paint fan-out into one sequence lock without adding
         # latency to the authorization decision or tool response.
         time.sleep(0.15)
         while len(batch) < 64:
             try:
                 batch.append(_DEFERRED_AUDIT_QUEUE.get_nowait())
+                _update_deferred_application_access_audit_stats(in_flight=1)
             except Empty:
                 break
-        grouped: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
-        for store, payload in batch:
-            key = str(store.root)
-            entry = grouped.get(key)
-            if entry is None:
-                grouped[key] = (store, [payload])
-            else:
-                entry[1].append(payload)
-        for store, payloads in grouped.values():
-            try:
-                store.append_application_access_audits(payloads)
-            except Exception:
-                _log.exception(
-                    "deferred Application access audit batch failed count=%d",
-                    len(payloads),
-                )
-        for _ in batch:
-            _DEFERRED_AUDIT_QUEUE.task_done()
+        try:
+            _persist_deferred_application_access_audit_batch(batch)
+        finally:
+            for _ in batch:
+                _DEFERRED_AUDIT_QUEUE.task_done()
+            _update_deferred_application_access_audit_stats(in_flight=-len(batch))
 
 
 def _defer_application_access_audit(store: Any, payload: Mapping[str, Any]) -> None:
@@ -185,10 +315,24 @@ def _defer_application_access_audit(store: Any, payload: Mapping[str, Any]) -> N
             )
             _DEFERRED_AUDIT_THREAD.start()
     try:
-        _DEFERRED_AUDIT_QUEUE.put_nowait((store, dict(payload)))
+        with _DEFERRED_AUDIT_STATS_LOCK:
+            _DEFERRED_AUDIT_QUEUE.put_nowait((store, dict(payload)))
+            _DEFERRED_AUDIT_STATS["enqueued_total"] += 1
     except Full:
         # Audit saturation must not silently discard an authorization event.
-        store.append_application_access_audit(payload)
+        _update_deferred_application_access_audit_stats(
+            inline_fallback_total=1
+        )
+        try:
+            store.append_application_access_audit(payload)
+        except Exception:
+            _update_deferred_application_access_audit_stats(
+                failed_total=1,
+                inline_fallback_failed_total=1,
+            )
+            raise
+        else:
+            _update_deferred_application_access_audit_stats(persisted_total=1)
 
 
 class TrialAccessService:
@@ -777,13 +921,46 @@ class ApplicationAccessService:
         approval_id: str | None = None,
         observation: Mapping[str, Any] | None = None,
         defer_audit: bool = False,
+        fresh_inputs: bool = False,
     ) -> ApplicationAccessDecision:
-        release, subject_grants = _decision_inputs(
-            self.store,
-            application_id,
-            release_digest,
-            subject_ref,
-        )
+        return self.decide_observed(
+            application_id, release_digest=release_digest, subject_ref=subject_ref,
+            permission_id=permission_id, app_capability=app_capability,
+            actor_chain=actor_chain, component_capabilities=component_capabilities,
+            approval_id=approval_id, observation=observation, defer_audit=defer_audit,
+            fresh_inputs=fresh_inputs, capture_grant_set=False,
+        ).decision
+
+    def decide_observed(
+        self,
+        application_id: str,
+        *,
+        release_digest: str,
+        subject_ref: str,
+        permission_id: str,
+        app_capability: str,
+        actor_chain: Mapping[str, Any],
+        component_capabilities: tuple[str, ...] = (),
+        approval_id: str | None = None,
+        observation: Mapping[str, Any] | None = None,
+        defer_audit: bool = False,
+        fresh_inputs: bool = True,
+        capture_grant_set: bool = True,
+    ) -> ApplicationAccessDecisionReceipt:
+        if fresh_inputs:
+            # Explicit launch admission verifies the current owner records,
+            # not a time-windowed allow or a collection-marker cache hit.
+            release = self.store.get_release(application_id, release_digest)
+            subject_grants = tuple(self.store.list_application_access_grants(
+                application_id, subject_ref=subject_ref, require_addressed=True,
+            ))
+        else:
+            release, subject_grants = _decision_inputs(
+                self.store,
+                application_id,
+                release_digest,
+                subject_ref,
+            )
         grant = next(
             (
                 item
@@ -840,7 +1017,10 @@ class ApplicationAccessService:
             _defer_application_access_audit(self.store, audit_payload)
         else:
             self._audit(audit_payload)
-        return decision
+        return ApplicationAccessDecisionReceipt(
+            decision=decision, grant=grant,
+            grant_set_digest=application_grant_set_digest(subject_grants) if capture_grant_set else None,
+        )
 
 
 __all__ = [

@@ -107,6 +107,10 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             "Align the dependency before accepting Stable. " + (
                 "No application data was changed." if failure.get('stage') == 'preflight' else
                 "Completed steps are retained."))
+    elif (operation.get("recovery_reason") == "PublicationPreflightRejected"
+          and failure.get("code") == "FinalizationBlocked" and status == "failed"):
+        task["error"] = ("The previous Stable acceptance stopped before data adoption or Stable publication. "
+                         "The retained Beta can be reviewed again.")
     elif (failure.get("stage") == "preflight" and failure.get("code") != "SharedSkillConflict"
             or failure.get("code") in TEST_QUALIFICATION_BLOCKERS):
         field = "message" if execution == "retrying" else "error"
@@ -194,6 +198,25 @@ def operation_task_action(operation: Mapping[str, Any]) -> dict[str, str] | None
     if (failure.get("code") in TEST_QUALIFICATION_BLOCKERS and isinstance(ticket_id, str)
             and re.fullmatch(r"dticket\.[A-Za-z0-9_-]{1,100}", ticket_id)):
         return {"type": "open_dev_ticket", "ticket_id": ticket_id}
+    operation_id = operation.get("operation_id")
+    plan_digest = operation.get("plan_digest")
+    key = operation.get("idempotency_key")
+    plan = operation.get("plan") or {}
+    # Only the already confirmed exact lifecycle intent may be recovered.
+    # An active worker, unconfirmed review, or unrelated failure is not a CTA.
+    if (operation.get("status") == "unknown" and receipt.get("status") == "blocked"
+            and isinstance(operation_id, str) and re.fullmatch(r"applifecycle\.[0-9a-f]{32}", operation_id)
+            and isinstance(plan_digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", plan_digest)
+            and isinstance(key, str) and key.strip()
+            and operation.get("actor_ref") and operation.get("subnet_ref")
+            and plan.get("schema") == "adaos.application.lifecycle_plan.v1"
+            and plan.get("action") == "promote_stable"
+            and canonical_payload_digest(plan) == plan_digest
+            and (operation.get("result") or {}).get("confirmation") == {
+                "confirmed": True, "plan_digest": plan_digest,
+                "actor_ref": operation["actor_ref"], "subnet_ref": operation["subnet_ref"]}):
+        return {"type": "recover_lifecycle", "operation_id": operation_id,
+                "plan_digest": plan_digest, "idempotency_key": key}
     return None
 
 
@@ -207,7 +230,7 @@ def observed_finalization_task(operation: Any, state: Any) -> dict[str, Any]:
     projection = {'operation_id': operation.operation_id, 'status': operation.status,
         'revision': operation.revision, 'started_at': execution.get('started_at') or operation.created_at,
         'updated_at': operation.updated_at, 'execution_status': execution.get('status'),
-        'execution_failure': execution.get('failure')}
+        'execution_failure': execution.get('failure'), 'recovery_reason': operation.recovery_reason}
     progress = None
     candidate_id, release_digest = operation.plan.get('candidate_id'), operation.plan.get('release_digest')
     if candidate_id and release_digest and execution.get('effects_started') is not False:

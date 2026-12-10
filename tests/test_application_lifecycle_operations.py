@@ -144,6 +144,53 @@ def verified_operations(operations, monkeypatch):
     return operations
 
 
+@pytest.mark.parametrize("change", ["none", "additional_placement", "changed_placement", "promotion_journal"])
+def test_legacy_publication_error_can_only_release_proven_preflight_fence(verified_operations, monkeypatch, change):
+    from adaos.services.applications.finalization_recovery import settle_recovered_finalization
+    from adaos.services.applications.transition_observation import operation_task_action, operation_task
+
+    ops, subnet, _, candidate = verified_operations
+    planned = plan(ops, subnet, "promote_stable")
+    operation = ops.store.get_operation(planned["operation_id"])
+    confirmation = {"confirmed": True, "plan_digest": operation.plan_digest,
+                    "actor_ref": operation.actor_ref, "subnet_ref": operation.subnet_ref}
+    applying = ops.service._transition_operation(operation, "applying", result={"confirmation": confirmation})
+    blocked = ops.service._transition_operation(applying, "unknown", recovery_reason="PublicationError", result={
+        "confirmation": confirmation, "execution": {"status": "blocked", "attempts": 1,
+                                                    "failure": {"code": "FinalizationBlocked"}}})
+    action = operation_task_action(blocked.to_dict())
+    assert action == {"type": "recover_lifecycle", "operation_id": operation.operation_id,
+                      "plan_digest": operation.plan_digest, "idempotency_key": operation.idempotency_key}
+    assert operation_task_action({**blocked.to_dict(), "result": {"execution": blocked.result["execution"]}}) is None
+    assert operation_task_action({**blocked.to_dict(), "status": "applying"}) is None
+    selected = ops.store.get_runtime_selection("desktop", "example")
+    if change == "additional_placement":
+        ops.store.save_runtime_selection(replace(selected, webspace_id="extra", revision=1), expected_revision=0,
+                                         join_existing=True)
+    elif change == "changed_placement":
+        ops.store.save_runtime_selection(replace(selected, revision=selected.revision + 1), expected_revision=selected.revision)
+    elif change == "promotion_journal":
+        path = ops.state / "artifact_pipeline/promotions" / CandidateStore(ops.state / "artifact_pipeline/candidates").path(candidate.candidate_id).name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+    placements = ops.store.list_application_runtime_selections("example")
+    channels = ops.store.get_channels("example")
+    monkeypatch.setattr(ops, "_effect", lambda *_: pytest.fail("preflight settlement must not execute publication"))
+    if change in {"none", "additional_placement"}:
+        result = ops.apply(operation.operation_id, plan_digest=operation.plan_digest, actor_ref="user:owner",
+                           subnet_ref=subnet, capability="applications.recover", recover=True)
+        assert result["status"] == "failed"
+        assert result["recovery_reason"] == "PublicationPreflightRejected"
+        assert result["result"]["execution"]["effects_started"] is False
+        assert "retained Beta can be reviewed again" in operation_task(result)["error"]
+        assert operation_task_action(result) is None
+    else:
+        assert settle_recovered_finalization(ops, blocked) is None
+        assert ops.store.get_operation(operation.operation_id).status == "unknown"
+    assert ops.store.list_application_runtime_selections("example") == placements
+    assert ops.store.get_channels("example") == channels
+
+
 def test_installed_local_beta_does_not_edit_trial_lease_or_publish(operations):
     ops, subnet, activations, candidate = operations
     before = activations.load(candidate.candidate_id)
@@ -160,15 +207,17 @@ def test_installed_local_beta_does_not_edit_trial_lease_or_publish(operations):
     assert NativeTrialRuntime.resolve(ops.owner, candidate.candidate_id, candidate.release_digest)
 
 
-def test_healthy_temporary_beta_can_be_managed_but_not_opened_from_another_webspace(operations):
+def test_healthy_temporary_beta_can_be_opened_from_another_webspace_without_read_side_effects(operations):
     ops, _, _, candidate = operations
     here = ops.observer.snapshot("example", webspace_id="desktop", runtime_revisions={"status": "aligned"})
     remote = ops.observer.snapshot("example", webspace_id="root-desktop", runtime_revisions={"status": "aligned"})
     assert here["actions"]["open"]["eligible"]
     assert remote["runtime"]["release_digest"] == candidate.release_digest
     assert remote["runtime"]["admission"] == "admitted"
-    assert not remote["actions"]["open"]["eligible"]
-    assert remote["actions"]["open"]["reason"] == "TrialPlacedInAnotherWebspace"
+    assert remote["actions"]["open"]["eligible"]
+    assert remote["actions"]["open"]["reason"] == here["actions"]["open"]["reason"]
+    assert remote["runtime"]["webspace_ids"] == ["desktop"]
+    assert [item.webspace_id for item in ops.store.list_application_runtime_selections("example")] == ["desktop"]
     assert remote["actions"]["promote_stable"] == here["actions"]["promote_stable"]
 
 
@@ -469,7 +518,17 @@ def test_healthy_trial_without_complete_test_acceptance_stays_unpublished(verifi
     failure = result['result']['execution']['failure']
     assert failure['code'] == 'CandidateTestsUnverified' and failure['stage'] == 'preflight'
     assert failure['development_ticket_id'].startswith('dticket.')
-    assert ops.observer.snapshot('example')['actions']['deactivate_beta']['eligible']
+    # The real Lifecycle snapshot and selected-release blocker share the
+    # prepared current operation owner; neither may enumerate history.
+    navigation = ops.store._navigation_projection()
+    navigation.rebuild(ops.store)
+    navigation.rebuild_operations(ops.store)
+    monkeypatch.setattr(ops.owner, "application_registry_profile_required", True, raising=False)
+    monkeypatch.setattr(ops.store, "_operation_summaries", lambda: pytest.fail("Lifecycle scanned operation history"))
+    snapshot = ops.observer.snapshot('example')
+    assert snapshot['operation']['operation_id'] == planned['operation_id']
+    assert snapshot['operation']['status'] == 'failed'
+    assert snapshot['actions']['deactivate_beta']['eligible']
     assert not writes
     assert ops.store.get_runtime_selection('desktop', 'example').source == 'local_trial'
     assert activations.load(candidate.candidate_id)['status'] == 'active'
@@ -880,6 +939,122 @@ def test_projection_cursor_coalesces_history_and_invalidates_only_changed_facts(
     assert empty["events"] == empty["invalidates"] == []
     events.record("example", {"revision": 5}, observed_at="2026-11-02T00:01:00+00:00")
     assert len(events.poll(application_id="example", cursor=empty["observation_cursor"])["events"]) == 1
+
+
+def test_lifecycle_event_batch_preserves_exact_changed_events_and_one_transaction(tmp_path, monkeypatch):
+    from adaos.services.applications import lifecycle_events
+
+    events = lifecycle_events.LifecycleEvents(tmp_path)
+    records = [(f"app-{i:03}", {"revision": 1}) for i in range(487)]
+    connections = []
+    original = lifecycle_events.sqlite3.connect
+    def connect(*args, **kwargs):
+        connections.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(lifecycle_events.sqlite3, "connect", connect)
+    when = "2026-12-10T00:00:00+00:00"
+    assert events.record_batch(records, observed_at=when) == 487
+    assert len(connections) == 1
+    first = events.poll(limit=1)
+    assert first["events"][0]["application_id"] == "app-000"
+    assert events.record_batch(records, observed_at=when) == 0
+    changed = [*records[:-1], (records[-1][0], {"revision": 2})]
+    assert events.record_batch(changed, observed_at=when) == 1
+    observed = events.poll(cursor=first["observation_cursor"])
+    assert [(item["application_id"], item["observation"]) for item in observed["events"]] == [
+        ("app-486", {"revision": 2}),
+    ]
+    assert events.poll(application_id="app-000", cursor=first["observation_cursor"])["events"] == []
+
+
+def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_owner_collections(tmp_path, monkeypatch):
+    from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from test_application_registry_navigation import application
+
+    store = ApplicationStore(tmp_path)
+    definitions = [application(f"app-{i:02}") for i in range(8)]
+    for value in definitions:
+        store.save_application(value, expected_revision=0)
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    navigation.rebuild_operations(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
+                        lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
+    def forbidden(*args, **kwargs):
+        pytest.fail("prepared lifecycle observer walked per-Application authority files")
+    definition_inventory = ApplicationStore.list_applications
+    monkeypatch.setattr(ApplicationStore, "list_applications", forbidden)
+    monkeypatch.setattr(ApplicationStore, "get_installation", forbidden)
+    monkeypatch.setattr(ApplicationStore, "get_channels", forbidden)
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", forbidden)
+    monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions", forbidden)
+    monkeypatch.setattr(LifecycleEvents, "record", forbidden)
+    assert observe_lifecycle_leases(owner) == {"applications": len(definitions), "changed": len(definitions)}
+    events = LifecycleEvents(tmp_path).poll()
+    assert len(events["events"]) == len(definitions)
+    assert all(row["observation"]["admission"] == "not_selected" and
+               row["observation"]["application_revision"] == 1 and
+               row["observation"]["channel_revision"] == 0 for row in events["events"])
+    assert observe_lifecycle_leases(owner)["changed"] == 0
+    # The definition owner still enforces its mutation-time uniqueness
+    # invariant. Only the periodic observation must use prepared facts.
+    with monkeypatch.context() as mutation:
+        mutation.setattr(ApplicationStore, "list_applications", definition_inventory)
+        store.save_application(replace(definitions[0], revision=2), expected_revision=1)
+    assert observe_lifecycle_leases(owner)["changed"] == 1
+    changed = LifecycleEvents(tmp_path).poll(cursor=events["observation_cursor"])
+    assert len(changed["events"]) == 1
+    assert changed["events"][0]["application_id"] == definitions[0].application_id
+    assert changed["events"][0]["observation"]["application_revision"] == 2
+
+
+def test_serving_lifecycle_observer_defers_until_both_owner_profiles_are_ready(tmp_path, monkeypatch):
+    from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application
+
+    store = ApplicationStore(tmp_path)
+    value = application("sample")
+    store.save_application(value, expected_revision=0)
+    nav = store._navigation_projection()
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path),
+                            application_registry_profile_required=True)
+    events = LifecycleEvents(tmp_path)
+    monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
+                        lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("serving observation must not compete with its own owner preparation")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationStore, "list_applications", forbidden)
+        guard.setattr(ApplicationStore, "_operation_summaries", forbidden)
+        guard.setattr(ApplicationStore, "list_installations", forbidden)
+        assert observe_lifecycle_leases(owner) == {"status": "deferred", "reason": "definition_profile_unprepared"}
+    assert events.poll()["events"] == []
+    nav.rebuild(store)
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationStore, "list_applications", forbidden)
+        guard.setattr(ApplicationStore, "_operation_summaries", forbidden)
+        guard.setattr(ApplicationStore, "list_installations", forbidden)
+        assert observe_lifecycle_leases(owner) == {"status": "deferred", "reason": "operation_profile_unprepared"}
+    assert events.poll()["events"] == []
+    nav.rebuild_operations(store)
+    monkeypatch.setattr(ApplicationStore, "list_applications", forbidden)
+    monkeypatch.setattr(ApplicationStore, "_operation_summaries", forbidden)
+    assert observe_lifecycle_leases(owner) == {"applications": 1, "changed": 1}
+    previous = events.poll()
+    assert len(previous["events"]) == 1
+    # An unsettled mutable definition cannot be projected as absent or
+    # trigger a second inventory walk by the serving observer.
+    nav.begin_definition(value.application_id, replace(value, revision=2))
+    assert observe_lifecycle_leases(owner)["status"] == "deferred"
+    assert events.poll(cursor=previous["observation_cursor"])["events"] == []
 
 
 def test_core_clock_observes_stable_package_identity_adoption(operations, monkeypatch):

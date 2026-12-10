@@ -37,7 +37,14 @@ def mutation_lock(path: Path, *, timeout_s: float = 10.0) -> Iterator[None]:
     lock_path = Path(path).expanduser().resolve()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     thread_lock = _thread_lock_for(lock_path)
-    with thread_lock:
+    # The process-local RLock is part of the same bounded wait. Previously
+    # its unbounded acquisition could exhaust the entire request deadline
+    # before the cross-process timer even started.
+    started = time.monotonic()
+    timeout_s = max(0.0, float(timeout_s))
+    if not thread_lock.acquire(timeout=timeout_s):
+        raise MutationLockTimeout(f"timed out waiting for mutation lock {lock_path}")
+    try:
         depths = getattr(_MUTATION_LOCK_DEPTH, "depths", None)
         if depths is None:
             depths = {}
@@ -55,7 +62,6 @@ def mutation_lock(path: Path, *, timeout_s: float = 10.0) -> Iterator[None]:
                     depths.pop(key, None)
             return
 
-        started = time.monotonic()
         with lock_path.open("a+b") as handle:
             if handle.seek(0, os.SEEK_END) == 0:
                 handle.write(b"\0")
@@ -73,7 +79,7 @@ def mutation_lock(path: Path, *, timeout_s: float = 10.0) -> Iterator[None]:
                             raise MutationLockTimeout(
                                 f"timed out waiting for mutation lock {lock_path}"
                             ) from exc
-                        time.sleep(0.05)
+                        time.sleep(min(0.05, max(0.0, timeout_s - (time.monotonic() - started))))
                 try:
                     depths[key] = 1
                     yield
@@ -98,13 +104,15 @@ def mutation_lock(path: Path, *, timeout_s: float = 10.0) -> Iterator[None]:
                         raise MutationLockTimeout(
                             f"timed out waiting for mutation lock {lock_path}"
                         ) from exc
-                    time.sleep(0.05)
+                    time.sleep(min(0.05, max(0.0, timeout_s - (time.monotonic() - started))))
             try:
                 depths[key] = 1
                 yield
             finally:
                 depths.pop(key, None)
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        thread_lock.release()
 
 
 __all__ = ["MutationLockTimeout", "mutation_lock"]

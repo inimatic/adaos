@@ -414,6 +414,55 @@ def test_materialize_revision_via_owner_uses_active_local_control(monkeypatch) -
     assert captured["closed"] is True
 
 
+@pytest.mark.parametrize("when", ["already_ready", "after_timeout", "wrong_revision", "pending"])
+def test_exact_automation_observes_owner_after_timeout_without_another_apply(monkeypatch, when):
+    from requests import ReadTimeout
+    calls = []
+    revision = "task.validated"
+
+    class Session:
+        def post(self, url, **kwargs):
+            observed = url.endswith("/builder-materialize/observe")
+            calls.append("observe" if observed else "apply")
+            if not observed:
+                raise ReadTimeout("owner response lost")
+            if when == "pending" and len(calls) == 1:
+                result = {"ok": False, "accepted": False, "status": "pending"}
+            elif when == "after_timeout" and "apply" not in calls:
+                result = {"ok": False, "accepted": False, "status": "not_observed"}
+            else:
+                result = {
+                    "ok": True, "accepted": True, "retained_owner_materialization": True,
+                    "materialization_identity": {
+                        "webspace_id": "desktop-dev", "scenario_id": "recipes",
+                        "revision": "task.other" if when == "wrong_revision" else revision,
+                    },
+                    "room_prewarm": {"ok": True, "ready": True},
+                }
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("requests.Session", Session)
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_base_url", lambda **_: "http://127.0.0.1:8777")
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_token", lambda **_: "local-token")
+
+    def materialize():
+        return preview.materialize_revision_via_owner(
+            "desktop-dev", scenario_id="recipes", revision=revision,
+            preview_stage="automation", prewarm_room=True,
+        )
+
+    if when == "wrong_revision":
+        with pytest.raises(RuntimeError, match="observation_invalid"):
+            materialize()
+    else:
+        assert materialize()["retained_owner_materialization"] is True
+    assert calls == (["observe", "apply", "observe"] if when == "after_timeout"
+                     else ["observe", "observe"] if when == "pending" else ["observe"])
+
+
 def test_ensure_dev_webspace_via_owner_uses_active_local_control(monkeypatch) -> None:
     captured: dict[str, object] = {}
 

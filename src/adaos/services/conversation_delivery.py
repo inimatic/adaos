@@ -101,11 +101,16 @@ def apply_receipt(payload: dict[str, Any]) -> bool:
         raise ValueError("delivery receipt identity mismatch")
     error = str(value.get("error") or "")
     if not attempt.get("durable_attempt_id"):
-        action_edit = value["operation_key"].startswith("ia-edit:")
+        action_edit = value["operation_key"].startswith(("ia-edit:", "inference-edit:"))
+        inference = value["operation_key"].startswith(("inference:", "inference-edit:"))
         if action_edit:
             from adaos.services.conversation_interaction_updates import validate_provider_receipt
             validate_provider_receipt(value)
-        if (value["delivered"] and value["external_message_ids"]) or (action_edit and not value["delivered"] and _TELEGRAM_PERMANENT_REJECTION.search(error)):
+        if inference and value["delivered"] and (len(value["external_message_ids"]) != attempt["message_count"]
+                                                 or len(set(value["external_message_ids"])) != attempt["message_count"]):
+            raise ValueError("Inference delivery needs exact provider message proof")
+        if (value["delivered"] and value["external_message_ids"]) or ((action_edit or inference) and not value["delivered"]
+                and not value["external_message_ids"] and _TELEGRAM_PERMANENT_REJECTION.search(error)):
             telegram_delivery.complete_outbound(attempt["attempt_id"], delivered=value["delivered"], receipt=value, error=error)
             if action_edit:
                 from adaos.services.conversation_interaction_updates import provider_receipt_committed
@@ -503,18 +508,19 @@ class DeliveryWorker:
         self.max_worker = MaxWorker(self.bus)
         self.max_worker.start()
         publication.ensure_schema()
+        from adaos.services.conversation_inference_delivery import reconcile_once as reconcile_inference
         def provider_lane(transport):
             set_ctx(self.ctx)
             while not self.stop_event.is_set():
                 generation = delivery_generation()
                 try:
-                    worked = dispatch_once(transport=transport)
+                    worked = reconcile_inference(self.bus) if transport == "inference" else dispatch_once(transport=transport)
                 except Exception:
                     _LOG.exception("delivery lane failed transport=%s", transport)
                     worked = False
                 if not worked:
                     wait_for_delivery_change(generation, 2, self.stop_event)
-        for transport in ("telegram", "max", "web"):
+        for transport in ("telegram", "max", "web", "inference"):
             lane = threading.Thread(target=provider_lane, args=(transport,),
                                     name="conversation-delivery-" + transport, daemon=True)
             self.lanes.append(lane)

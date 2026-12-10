@@ -25,8 +25,20 @@ def record_review_source(state: dict, session: Mapping | None, ready: Mapping, t
         return False
     sources = state.setdefault("review_sources", {})
     previous = sources.get(ref["candidate_id"], {})
-    if previous and (previous["candidate_ref"] != ref or previous["target"] != target):
+    if previous and (previous["candidate_ref"] != ref or previous.get("activation_target", previous["target"]) != target):
         raise ValueError("Builder review identity changed for an existing Candidate")
+    if previous.get("source_operation_id"):
+        # A mutable Builder session cannot take ownership of an already addressed Project review.
+        # A canonical workflow that originated the same operation can report
+        # its exact verdict without replacing source custody or reviewer identity.
+        verdict = trial.get("decision")
+        if (previous.get("workflow_component") == [session.get("object_type"), session.get("object_id")]
+                and previous.get("change_set_id") in {session.get("change_set_id"), session.get("canonical_change_id")}
+                and verdict in {"accept_result", "accept", "revise", "rollback"}
+                and not previous.get("verdict")):
+            previous["verdict"] = verdict
+            return True
+        return False
     verdict = trial.get("decision") or previous.get("verdict")
     if not previous and (trial.get("status") != "trial" or activation.get("status") != "active" or verdict):
         return False
@@ -92,13 +104,13 @@ def current_review(state_dir: Path, notice: Mapping, source: Mapping) -> dict[st
         entrypoints = getattr(application, "entrypoints", ())
         if sum(item.get("presentation_ref") == ":".join(review_component(source)) for item in entrypoints) != 1:
             return None
-    if (application.publisher_ref != "subnet:" + target["subnet_id"]
+    if (not target.get("subnet_id") or application.publisher_ref != "subnet:" + target["subnet_id"]
             or observed.source != "local_trial" or observed.release_digest != ref["release_digest"]
             or observed.runtime_root_ref != selection.get("runtime_root_ref")
             or release.accepted_candidate_id != ref["candidate_id"] or package.package_digest != ref["package_digest"]
             or package.release_digest != ref["release_digest"] or package.status in {"rejected", "stale", "promoted"}
             or active.get("audience") != "owner" or active.get("status") != "active"
-            or active.get("target") != target or active.get("candidate_ref") != ref):
+            or active.get("target") != source.get("activation_target", target) or active.get("candidate_ref") != ref):
         return None
     expires = active.get("expires_at")
     if expires and datetime.fromisoformat(expires.replace("Z", "+00:00")) <= datetime.now(timezone.utc):

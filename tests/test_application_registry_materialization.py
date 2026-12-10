@@ -1,0 +1,533 @@
+"""Actual navigation consumers use addressed current Application facts."""
+from dataclasses import replace
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications import runtime_selection
+from adaos.services.applications.local_beta_admission import admission_path
+from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+from adaos.services.applications.store import ApplicationStore
+from adaos.services.scenario import webspace_runtime
+from test_application_registry_navigation import application, installation, release, selection
+
+
+def fixture_state(tmp_path, *, trial=False, alias=False):
+    app = application("actual_app", "editor")
+    if alias:
+        app = replace(app, legacy_project_id="legacy_project")
+    store = ApplicationStore(tmp_path / "state")
+    store.save_application(app, expected_revision=0)
+    value = release(app)
+    store.put_release(value)
+    if trial:
+        store.save_runtime_selection(selection(value), expected_revision=0)
+    else:
+        store.save_installation(installation(value), expected_revision=0)
+    projection = ApplicationRegistryProjection(store.state_dir)
+    projection.navigation.rebuild(store)
+    scenes = tmp_path / "scenarios"
+    scenes.mkdir()
+    ctx = SimpleNamespace(paths=SimpleNamespace(
+        state_dir=lambda: store.state_dir, scenarios_dir=lambda: scenes,
+    ))
+    return store, projection.navigation, ctx, app, value
+
+
+def test_desktop_cut_ignores_unpublished_definitions_and_unrelated_release_history(tmp_path):
+    store, nav, _, _, value = fixture_state(tmp_path)
+    cut = nav.desktop_catalog_cut(space="workspace")
+    other = application("unrelated", "other_screen")
+    store.save_application(other, expected_revision=0)
+    other_release = release(other, "other_screen")
+    store.put_release(other_release)
+    assert nav.desktop_catalog_cut(space="workspace") == cut
+    nav.begin_definition(other.application_id, replace(other, revision=2))
+    assert nav.desktop_catalog_cut(space="workspace") == cut
+    nav.recover_pending(store, older_than_seconds=0)
+    store.save_installation(installation(other_release), expected_revision=0)
+    assert nav.desktop_catalog_cut(space="workspace") != cut
+
+
+def test_desktop_checkpoint_is_owner_maintained_and_separates_dev_and_operation_changes(tmp_path, monkeypatch):
+    from adaos.sdk.developer import compositions
+    from adaos.services.applications import registry_catalog
+    from test_application_registry_projection import _project, _write_project
+    from test_application_registry_operations import operation
+
+    store, nav, _, app, value = fixture_state(tmp_path)
+    workspace_cut = nav.desktop_catalog_cut(space="workspace")
+    dev_cut = nav.desktop_catalog_cut(space="dev")
+    # Re-import of identical immutable facts and operation observation do
+    # not alter any launcher, even when the operation's Application is installed.
+    store.put_release(value)
+    store.put_operation(operation("launcher-operation", app_id=app.application_id, day=1))
+    assert nav.desktop_catalog_cut(space="workspace") == workspace_cut
+    assert nav.desktop_catalog_cut(space="dev") == dev_cut
+    projects = tmp_path / "development_projects"
+    _write_project(projects, _project("dev_only", "scenario:dev_only"))
+    projection = nav.registry
+    schema = compositions._schema_path().read_bytes()
+    projection.rebuild_development_projects(projects, parser=compositions._parse_project, schema_bytes=schema)
+    assert nav.desktop_catalog_cut(space="workspace") == workspace_cut
+    assert nav.desktop_catalog_cut(space="dev") != dev_cut
+
+    # A warm checkpoint is a stored, scoped generation, not a different
+    # scan/hash of the current Application/Project collection on every read.
+    monkeypatch.setattr(registry_catalog, "application_launcher_witness",
+                        lambda *_: pytest.fail("launcher checkpoint rebuilt an owner witness"))
+    monkeypatch.setattr(registry_catalog, "project_launcher_witness",
+                        lambda *_: pytest.fail("launcher checkpoint scanned Projects"))
+    assert nav.desktop_catalog_cut(space="workspace") == workspace_cut
+
+
+def test_desktop_current_read_does_not_publish_a_superseded_checkpoint(tmp_path, monkeypatch):
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    original = ApplicationStore.get_verified_release_projection
+    changed = False
+    def concurrent_commit(self, *args, **kwargs):
+        nonlocal changed
+        result = original(self, *args, **kwargs)
+        if not changed:
+            changed = True
+            store.save_application(replace(app, revision=2, display={"title": "Changed"}), expected_revision=1)
+        return result
+    monkeypatch.setattr(ApplicationStore, "get_verified_release_projection", concurrent_commit)
+    with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_changed_during_read"):
+        webspace_runtime.WebspaceScenarioRuntime(ctx)._list_desktop_scenarios("workspace", webspace_id="desktop")
+
+
+def test_desktop_discovery_stamp_does_not_walk_current_application_collections(tmp_path, monkeypatch):
+    store, nav, ctx, _, _ = fixture_state(tmp_path)
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+    original = os.scandir
+    forbidden = {store.root / name for name in ("installations", "runtime_selections", "runtime_channels")}
+    scenarios = ctx.paths.scenarios_dir()
+
+    def scandir(path):
+        if isinstance(path, (str, Path)) and Path(path) in forbidden:
+            pytest.fail("current desktop catalog enumerated Application authority files")
+        if isinstance(path, (str, Path)) and (Path(path) == scenarios or scenarios in Path(path).parents):
+            pytest.fail("current desktop catalog enumerated the scenario tree")
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    stamp = runtime._desktop_catalog_source_stamp(ctx.paths.scenarios_dir(), store.state_dir, space="workspace")
+    assert any(row[0].startswith("apreg:desktop:") for row in stamp)
+
+
+def test_current_desktop_catalog_tracks_only_declared_workspace_manifest_dependencies(tmp_path, monkeypatch):
+    from adaos.sdk.developer import compositions
+    from test_application_registry_projection import _project, _write_project
+
+    store, nav, ctx, _, _ = fixture_state(tmp_path)
+    projects = tmp_path / 'projects'
+    _write_project(projects, _project('legacy', 'scenario:declared'))
+    nav.registry.rebuild_workspace_projects(projects, parser=compositions._parse_project,
+                                             schema_bytes=compositions._schema_path().read_bytes())
+    scenes = ctx.paths.scenarios_dir()
+    orphan = scenes / 'orphan'
+    orphan.mkdir()
+    orphan_manifest = orphan / 'scenario.yaml'
+    orphan_manifest.write_text('id: orphan\ntype: desktop\n', encoding='utf-8')
+    monkeypatch.setattr(webspace_runtime.scenarios_loader, 'get_ctx', lambda: ctx)
+
+    def guard_scan(original):
+        def invoke(path):
+            if isinstance(path, (str, Path)) and (Path(path) == scenes or scenes in Path(path).parents):
+                pytest.fail('prepared catalog enumerated scenario directories')
+            return original(path)
+        return invoke
+
+    monkeypatch.setattr(os, 'scandir', guard_scan(os.scandir))
+    monkeypatch.setattr(os, 'listdir', guard_scan(os.listdir))
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+
+    def ids():
+        return {entry[0] for entry in runtime._list_desktop_scenarios('workspace', webspace_id='desktop')}
+
+    assert ids() == {'editor'}  # declared Project but no scenario directory yet
+    declared = scenes / 'declared'
+    declared.mkdir()
+    assert ids() == {'editor'}  # exact missing-manifest witness is now tracked
+    manifest = declared / 'scenario.yaml'
+    manifest.write_text('id: declared\ntype: widget\n', encoding='utf-8')
+    assert ids() == {'editor'}
+    manifest.write_text('id: declared\ntype: desktop\n', encoding='utf-8')
+    assert ids() == {'editor', 'declared'}
+
+    # A change to a scenario that has no declared launcher is unrelated.
+    orphan_manifest.write_text('id: orphan\ntype: desktop\ntitle: Updated\n', encoding='utf-8')
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationStore, 'get_application',
+                      lambda *_: pytest.fail('unrelated scenario invalidated launcher membership'))
+        assert ids() == {'editor', 'declared'}
+    manifest.unlink()
+    assert ids() == {'editor'}
+    manifest.write_text('id: declared\ntype: desktop\n', encoding='utf-8')
+    assert ids() == {'editor', 'declared'}
+
+
+def test_current_desktop_catalog_observes_missing_primary_and_exact_fallback_manifest(tmp_path, monkeypatch):
+    from adaos.sdk.developer import compositions
+    from test_application_registry_projection import _project, _write_project
+
+    _, nav, ctx, _, _ = fixture_state(tmp_path)
+    projects = tmp_path / 'projects'
+    _write_project(projects, _project('legacy', 'scenario:declared'))
+    nav.registry.rebuild_workspace_projects(projects, parser=compositions._parse_project,
+                                             schema_bytes=compositions._schema_path().read_bytes())
+    primary = ctx.paths.scenarios_dir() / 'declared'
+    primary.mkdir()
+    repo = tmp_path / 'repo'
+    fallback = repo / '.adaos' / 'workspace' / 'scenarios' / 'declared'
+    fallback.mkdir(parents=True)
+    fallback_manifest = fallback / 'scenario.yaml'
+    fallback_manifest.write_text('id: declared\ntype: desktop\n', encoding='utf-8')
+    ctx.paths.repo_root = lambda: repo
+    monkeypatch.setattr(webspace_runtime.scenarios_loader, 'get_ctx', lambda: ctx)
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+
+    def ids():
+        return {entry[0] for entry in runtime._list_desktop_scenarios('workspace', webspace_id='desktop')}
+
+    assert ids() == {'editor', 'declared'}
+    primary_manifest = primary / 'scenario.yaml'
+    primary_manifest.write_text('id: declared\ntype: widget\n', encoding='utf-8')
+    assert ids() == {'editor'}  # the primary now masks the fallback
+    primary_manifest.unlink()
+    assert ids() == {'editor', 'declared'}
+    fallback_manifest.write_text('id: declared\ntype: widget\n', encoding='utf-8')
+    assert ids() == {'editor'}
+
+
+def test_desktop_catalog_reads_current_inventory_and_keeps_exact_release_launcher(tmp_path, monkeypatch):
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    # A newer DEV definition is not the installed release's launcher.
+    store.save_application(replace(app, revision=2, entrypoints=(
+        {"entrypoint_id": "main", "presentation_ref": "scenario:dev_new"},
+    )), expected_revision=1)
+    def explode(*args, **kwargs):
+        pytest.fail("current desktop inventory scanned unrelated authority records")
+    monkeypatch.setattr(ApplicationStore, "list_installations", explode)
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", explode)
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+    entries = runtime._list_desktop_scenarios("workspace", webspace_id="desktop")
+    assert [entry[0] for entry in entries] == ["editor"]
+    assert entries[0][-1] == app.application_id
+    # Current cache hit checks its cut and matching witnesses, not all apps.
+    monkeypatch.setattr(ApplicationStore, "get_application", explode)
+    assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop") == entries
+
+
+def test_prepared_desktop_metadata_uses_owner_checkpoint_not_installed_file_stats(tmp_path, monkeypatch):
+    from adaos.services.applications.store import application_definition_record_path, application_release_record_path
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+    first = runtime._list_desktop_scenarios("workspace", webspace_id="desktop", require_addressed=True)
+    assert [entry[0] for entry in first] == ["editor"]
+    owner_paths = {str(application_definition_record_path(store.state_dir, app.application_id)),
+                   str(application_release_record_path(store.state_dir, app.application_id, value.release_digest))}
+    original = runtime._desktop_catalog_dependency_stamp
+    with monkeypatch.context() as guard:
+        def checked(path):
+            assert str(path) not in owner_paths, "prepared launcher hit rediscovered owner metadata"
+            return original(path)
+        guard.setattr(runtime, "_desktop_catalog_dependency_stamp", checked)
+        assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop", require_addressed=True) == first
+    before = nav.desktop_catalog_cut(space="workspace")
+    store.save_installation(installation(value, revision=2, status="removed"), expected_revision=1)
+    assert nav.desktop_catalog_cut(space="workspace") != before
+    assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop", require_addressed=True) == []
+
+
+def test_current_desktop_still_observes_external_trial_admission_witness(tmp_path, monkeypatch):
+    from adaos.services.applications import lifecycle
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+
+    store, nav, ctx, _, value = fixture_state(tmp_path, trial=True)
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=WebspaceCacheState()))
+    path = admission_path(store.state_dir, value.accepted_candidate_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("admitted", encoding="utf-8")
+    monkeypatch.setattr(lifecycle, "observe_runtime_admission", lambda *_args, **_kwargs: {
+        "admission": path.read_text(encoding="utf-8"), "admission_kind": "installed_local_beta",
+    })
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+    assert [item[0] for item in runtime._list_desktop_scenarios("workspace", webspace_id="desktop")] == ["editor"]
+    before = nav.desktop_catalog_cut(space="workspace")
+    path.write_text("unavailable", encoding="utf-8")
+    assert nav.desktop_catalog_cut(space="workspace") == before
+    assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop") == []
+
+
+def test_exact_stable_open_uses_one_discovery_cut_and_one_final_fence(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    reads = []
+    original = ApplicationNavigationProjection._read
+
+    @contextmanager
+    def tracked(self):
+        reads.append(True)
+        with original(self) as con:
+            yield con
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "_read", tracked)
+    observed = runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor", workspace_is_dev=False)
+    assert (observed.application_id, observed.release_digest) == (app.application_id, value.release_digest)
+    assert reads == [True, True]
+
+    # A change after authoritative hydration cannot certify the earlier cut.
+    get_installation = ApplicationStore.get_installation
+    changed = False
+
+    def concurrent_change(self, application_id):
+        nonlocal changed
+        result = get_installation(self, application_id)
+        if not changed:
+            changed = True
+            nav.begin_installation(installation(value, revision=2, status="removed"))
+        return result
+
+    monkeypatch.setattr(ApplicationStore, "get_installation", concurrent_change)
+    with pytest.raises(TrialRuntimeUnavailable, match="projection changed"):
+        runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor", workspace_is_dev=False)
+
+
+def test_dirty_current_catalog_is_not_an_empty_desktop(tmp_path):
+    store, nav, ctx, _, value = fixture_state(tmp_path)
+    nav.begin_installation(installation(value, revision=2, status="removed"))
+    with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_projection_pending"):
+        webspace_runtime.WebspaceScenarioRuntime(ctx)._list_desktop_scenarios("workspace", webspace_id="desktop")
+    assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+
+
+def test_addressed_materialization_fingerprint_changes_only_relevant_runtime_facts(tmp_path, monkeypatch):
+    store, nav, _, app, value = fixture_state(tmp_path, trial=True)
+    selected = store.get_runtime_selection("desktop", app.application_id)
+    trial = SimpleNamespace(candidate_id=value.accepted_candidate_id, release_digest=value.release_digest)
+    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint",
+                        lambda *_: pytest.fail("addressed identity used global fingerprint"))
+    first = runtime_selection.addressed_runtime_authority_fingerprint(store.state_dir, selected, trial)
+    unrelated = application("unrelated", "other_screen")
+    store.save_application(unrelated, expected_revision=0)
+    other = release(unrelated, "other_screen")
+    store.put_release(other)
+    store.save_runtime_selection(selection(other), expected_revision=0)
+    assert runtime_selection.addressed_runtime_authority_fingerprint(store.state_dir, selected, trial) == first
+    witness = admission_path(store.state_dir, trial.candidate_id)
+    witness.parent.mkdir(parents=True, exist_ok=True)
+    witness.write_text('{"fixture": "changed"}', encoding="utf-8")
+    assert runtime_selection.addressed_runtime_authority_fingerprint(store.state_dir, selected, trial) != first
+
+
+def test_exact_materialization_carries_application_not_legacy_project_identity(tmp_path, monkeypatch):
+    store, nav, ctx, app, value = fixture_state(tmp_path, trial=True, alias=True)
+    calls = []
+    slow_logs = []
+    def exact(_ctx, room, application_id, release_digest, kind, component_id, **kwargs):
+        calls.append((room, application_id, release_digest, kind, component_id))
+        return SimpleNamespace(project_id=app.legacy_project_id, candidate_id=value.accepted_candidate_id,
+                               release_digest=value.release_digest)
+    monkeypatch.setattr(runtime_selection, "selected_trial_exact", exact)
+    monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_: pytest.fail("exact launch did global Trial discovery"))
+    monkeypatch.setattr(runtime_selection, "runtime_authority_fingerprint",
+                        lambda *_: pytest.fail("current materialization walked global runtime state"))
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(
+        webspace_runtime._log,
+        "warning",
+        lambda message, *args: slow_logs.append(message % args),
+    )
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_elapsed_ms", lambda _started: 300.0)
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {})
+    monkeypatch.setattr(webspace_runtime.WebspaceScenarioRuntime, "_list_desktop_scenarios", lambda *a, **k: [])
+    identity = webspace_runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="editor", source_mode="workspace",
+    )
+    assert calls == [("desktop", app.application_id, value.release_digest, "scenario", "editor")]
+    assert identity["application_id"] == app.application_id
+    assert identity["application_release_digest"] == value.release_digest
+    assert any("runtime_authority_source=addressed_owner_witnesses" in item for item in slow_logs)
+
+
+def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_identity(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from adaos.services.scenario.application_switch_observation import observe_application_switches
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+    from adaos.services.skill import service_supervisor
+    from adaos.services.workspaces import index
+    from adaos.services.yjs import projection_convergence as convergence
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", desktop_overlay={})
+    monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda _: ((), False))
+    # A current observation may not reopen the old global collection paths.
+    monkeypatch.setattr(ApplicationStore, "list_installations", lambda *_: pytest.fail("global installation scan"))
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
+    monkeypatch.setattr(runtime_selection, "runtime_authority_fingerprint", lambda *_: pytest.fail("global authority scan"))
+
+    identity = webspace_runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="editor", source_mode="workspace",
+    )
+    assert identity["application_id"] == app.application_id
+    key = webspace_runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
+    cache.put_materialized_webspace(
+        key, {"identity": identity, "cache_mode": "payload_only", "materialized_payload": {
+                  "webspace_id": "desktop", "scenario_id": "editor", "metadata": {"materialization": {"identity": identity},
+                      "application": {"id": app.application_id, "release_digest": value.release_digest}},
+              },
+              "_cache_size_bytes": 100}, max_entries=4, max_bytes=1024,
+    )
+    # A current-selector-only overlay creation no longer changes a page key.
+    row.has_ui_overlay = True
+    result = observe_application_switches("desktop")
+    assert result["state"] == "ready"
+    assert len(result["entries"]) == 1
+    assert result["entries"][0]["application_id"] == app.application_id
+    assert result["entries"][0]["release_digest"] == value.release_digest
+    assert result["entries"][0]["view_state"] == "warm_view"
+    assert result["entries"][0]["execution_state"] == "unknown"
+    # An actual declarative overlay change invalidates the old cache identity.
+    row.desktop_overlay = {"pinnedApplications": ["changed"]}
+    assert observe_application_switches("desktop")["entries"] == []
+
+
+@pytest.mark.parametrize("trial", [False, True])
+def test_release_precondition_observes_only_addressed_authority_without_warming(tmp_path, monkeypatch, trial):
+    store, nav, ctx, app, value = fixture_state(tmp_path, trial=trial, alias=True)
+    from adaos.services.workspaces import index
+
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(index, "get_workspace", lambda _: SimpleNamespace(is_dev=False))
+    monkeypatch.setattr(ApplicationStore, "list_installations", lambda *_: pytest.fail("global installation scan"))
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("executor warming"))
+    room = "second" if trial else "desktop"  # unbound Trial witness uses the existing admitted release
+    authority = runtime_selection.addressed_scenario_release_authority(ctx, room, "editor")
+    assert authority.application_id == app.application_id
+    assert authority.release_digest == value.release_digest
+    assert runtime_selection.addressed_scenario_release_authority(ctx, room, "missing") is None
+
+
+def test_trial_launcher_materialization_uses_the_current_webspace_placement_cut(tmp_path, monkeypatch):
+    store, nav, ctx, app, value = fixture_state(tmp_path, trial=True)
+    other = application("other_app", "other_editor")
+    other_release = release(other, "other_editor")
+    store.save_application(other, expected_revision=0)
+    store.put_release(other_release)
+    store.save_runtime_selection(selection(other_release, room="other-room"), expected_revision=0)
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("semantic launcher scan of unrelated selections"))
+    monkeypatch.setattr(runtime_selection, "_trial_launcher_availability", lambda *_: {"status": "ready"})
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("launcher warming"))
+    entries = runtime_selection.trial_launcher_entries(ctx, "desktop")
+    assert [(item["application_id"], item["scenario_id"], item["runtime_selection"]["release_digest"]) for item in entries] == [
+        (app.application_id, "editor", value.release_digest),
+    ]
+    assert runtime_selection.trial_launcher_entries(ctx, "empty-room") == []
+
+
+def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications import lifecycle, runtime_placement
+    from adaos.services.scenario.application_switch_observation import observe_application_switches
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+    from adaos.services.skill import service_supervisor
+    from adaos.services.workspaces import index
+    from adaos.services.yjs import projection_convergence as convergence
+
+    store, nav, ctx, app, stable = fixture_state(tmp_path)
+    beta = release(app, version="1.1.0")
+    store.put_release(beta)
+    selected = selection(beta, room="other-room")
+    store.save_runtime_selection(selected, expected_revision=0)
+    room = "unbound-desktop"
+    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", effective_kind="workspace")
+    monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    admission = lambda *_, **__: {"admission": "admitted", "admission_kind": "installed_local_beta"}
+    monkeypatch.setattr(lifecycle, "observe_runtime_admission", admission)
+    monkeypatch.setattr(runtime_placement, "observe_runtime_admission", admission)
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "old-stable-source")
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {"desktop": {}})
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda _: ((), False))
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("passive Trial warming"))
+
+    # Materialization of the old local view still sees the installed Stable;
+    # explicit Open joins the current exact Beta channel in the other room.
+    old = webspace_runtime._scenario_switch_materialization_identity(webspace_id=room, scenario_id="editor", source_mode="workspace")
+    assert old["application_release_digest"] == stable.release_digest
+    intended = runtime_selection.addressed_scenario_release_authority(ctx, room, "editor")
+    assert intended == selected
+    basis = webspace_runtime.prepare_scenario_switch_identity_basis(room, "workspace", workspace_row=row)
+    assert basis is not None
+    authority = {}
+    # One shared initial/final cut. An exact candidate does not reopen a
+    # global generation snapshot or repeat its selected owner lookup.
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    original_selected = runtime_selection.selected_application
+    selected_reads = []
+    def selected_once(*args, **kwargs):
+        selected_reads.append(args[3])
+        return original_selected(*args, **kwargs)
+    with monkeypatch.context() as local:
+        local.setattr(ApplicationNavigationProjection, "current_generation",
+                      lambda *_: pytest.fail("candidate reopened the aggregate generation"))
+        local.setattr(ApplicationNavigationProjection, "catalog_cut_current",
+                      lambda *_: pytest.fail("candidate repeated the aggregate cut check"))
+        local.setattr(runtime_selection, "selected_application", selected_once)
+        identity = webspace_runtime._scenario_switch_materialization_identity(
+            webspace_id=room, scenario_id="editor", source_mode="workspace", basis=basis,
+            require_addressed=True, authority_sink=authority,
+        )
+    assert identity["application_release_digest"] == stable.release_digest
+    assert authority["open_authority"] == intended
+    assert selected_reads == ["editor"]
+    assert nav.catalog_cut_current(basis.registry_generation)
+    request = "nav:old-stable"
+    assert convergence.claim_navigation(room, request, target=convergence.NavigationTarget("editor"))
+    convergence.publish(room, {"generation": "old", "scenario_id": "editor", "payload_hash": "old-hash", "complete": True,
+        "navigation_id": request, "identity": old})
+    observation = observe_application_switches(room)
+    assert observation["state"] == "ready"
+    assert len(observation["entries"]) == 1
+    entry = observation["entries"][0]
+    assert (entry["release_digest"], entry["view_state"], entry["selectable"]) == (beta.release_digest, "cold", True)
+    with pytest.raises(FileNotFoundError):
+        store.get_runtime_selection(room, app.application_id)
+
+    expectation = ApplicationReleaseExpectation(app.application_id, beta.release_digest)
+    assert webspace_runtime._verify_expected_scenario_release(room, "editor", expectation)
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
+    assert runtime_placement.attach_scenario_runtime(ctx, room, "editor", workspace=row, release_expectation=expectation)
+    assert store.get_runtime_selection(room, app.application_id).release_digest == beta.release_digest

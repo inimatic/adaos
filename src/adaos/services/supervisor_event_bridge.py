@@ -5,7 +5,7 @@ import time
 from ipaddress import ip_address
 from typing import Any, Mapping
 
-from adaos.domain import Event
+from adaos.domain import Event, has_invocation_ref_claim
 from adaos.services.agent_context import get_ctx
 from adaos.services.core_update import build_public_update_status_payload
 
@@ -35,6 +35,14 @@ def publish_supervisor_event(
             status_code=403,
         )
     event_payload = dict(payload or {})
+    metadata = event_payload.get("_meta")
+    if has_invocation_ref_claim(metadata if isinstance(metadata, Mapping) else None):
+        # The supervisor token and loopback check authorize status publication
+        # but do not attest a Core-admitted invocation.
+        raise SupervisorEventBridgeError(
+            "supervisor_event_invocation_ref_untrusted",
+            status_code=403,
+        )
     try:
         encoded = json.dumps(
             event_payload,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sqlite3
 from contextlib import closing
@@ -394,7 +395,105 @@ def test_registry_projection_rebuild_reuses_unchanged_sources_without_manifest_p
     assert result["indexed"] == 1
     assert result["reused"] == 1
     assert result["changed"] == 0
+    assert result["manifest_parse_validation_calls"] == 0
+    assert result["timings_ms"]["manifest_parse_validation"] == 0
     assert service.project_for_component("scenario:cached")[0]["id"] == "cached"
+
+
+def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    project_ids = [f"project-{index:02d}" for index in range(12)]
+    for project_id in project_ids:
+        _write_project(projects, _project(project_id, f"scenario:{project_id}"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+
+    changed_id = project_ids[6]
+    _write_project(projects, _project(changed_id, "scenario:changed"))
+    parsed: list[bytes] = []
+
+    def observe_parser(raw: bytes, schema: bytes) -> dict:
+        parsed.append(raw)
+        return compositions._parse_project(raw, schema)
+
+    result = service.rebuild_development_projects(
+        projects,
+        parser=observe_parser,
+        schema_bytes=compositions._schema_path().read_bytes(),
+    )
+
+    assert result["status"] == "completed"
+    assert result["scanned"] == len(project_ids)
+    assert result["reused"] == len(project_ids) - 1
+    assert result["changed"] == 1
+    assert result["manifest_parse_validation_calls"] == 1
+    assert result["timings_ms"]["manifest_parse_validation"] >= 0
+    assert len(parsed) == 1
+    with closing(service._connect()) as con:
+        persisted = con.execute(
+            "SELECT payload_json FROM projection_journal WHERE operation_id=?",
+            (result["operation_id"],),
+        ).fetchone()
+    assert persisted is not None
+    persisted_payload = json.loads(persisted["payload_json"])
+    assert persisted_payload["manifest_parse_validation_calls"] == 1
+    assert persisted_payload["timings_ms"] == result["timings_ms"]
+    assert service.project_for_component("scenario:changed")[0]["id"] == changed_id
+
+
+def test_registry_projection_revalidates_when_validator_version_changes(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    _write_project(projects, _project("validator-version", "scenario:validator-version"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+    next_validator = "apreg.test/next"
+    parsed: list[bytes] = []
+
+    def observe_parser(raw: bytes, schema: bytes) -> dict:
+        parsed.append(raw)
+        return compositions._parse_project(raw, schema)
+
+    revalidated = service.rebuild_development_projects(
+        projects,
+        parser=observe_parser,
+        schema_bytes=compositions._schema_path().read_bytes(),
+        validator_version=next_validator,
+    )
+
+    assert revalidated["status"] == "completed"
+    assert revalidated["changed"] == 1
+    assert revalidated["reused"] == 0
+    assert revalidated["manifest_parse_validation_calls"] == 1
+    assert revalidated["timings_ms"]["manifest_parse_validation"] >= 0
+    assert len(parsed) == 1
+    with closing(service._connect()) as con:
+        report = con.execute(
+            """SELECT vr.validator_version, vr.checked_digest
+               FROM validation_report vr
+               JOIN projection_source ps ON ps.source_id=vr.source_id
+               WHERE ps.source_ref=? AND vr.validator_version=?
+               ORDER BY vr.checked_at DESC, vr.report_id DESC LIMIT 1""",
+            ("project:validator-version", next_validator),
+        ).fetchone()
+    assert report is not None
+    assert report["validator_version"] == next_validator
+    assert report["checked_digest"]
+
+    def explode(*_args, **_kwargs):
+        raise AssertionError("the same validator and source digest should reuse its report")
+
+    reused = service.rebuild_development_projects(
+        projects,
+        parser=explode,
+        schema_bytes=compositions._schema_path().read_bytes(),
+        validator_version=next_validator,
+    )
+    assert reused["changed"] == 0
+    assert reused["reused"] == 1
+    assert reused["manifest_parse_validation_calls"] == 0
+    assert reused["timings_ms"]["manifest_parse_validation"] == 0
 
 
 def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_path: Path) -> None:
@@ -410,6 +509,8 @@ def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_p
     assert result["status"] == "completed"
     assert result["indexed"] == 1
     assert result["invalid"] == 1
+    assert result["manifest_parse_validation_calls"] == 2
+    assert result["timings_ms"]["manifest_parse_validation"] >= 0
     assert [item["id"] for item in service.list_development_projects()] == ["valid"]
     assert service.validation_counts() == {"invalid": 1, "valid": 1}
 
@@ -425,9 +526,65 @@ def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_p
     assert statuses == {"project:broken": "invalid", "project:valid": "valid"}
 
 
+def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    _write_project(projects, _project("last-good", "scenario:last-good"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+    manifest = projects / "last-good" / "project.yaml"
+
+    with closing(service._connect()) as con:
+        prior_source = con.execute(
+            "SELECT source_id,content_digest FROM projection_source WHERE source_ref=?",
+            ("project:last-good",),
+        ).fetchone()
+    assert prior_source is not None
+
+    manifest.write_text("schema: adaos.project.v1\nid: last-good\n", encoding="utf-8")
+    result = service.rebuild_development_projects(
+        projects,
+        parser=compositions._parse_project,
+        schema_bytes=compositions._schema_path().read_bytes(),
+    )
+
+    assert result["invalid"] == 1
+    with closing(service._connect()) as con:
+        report = con.execute(
+            """SELECT status,checked_digest,last_known_good_digest
+               FROM validation_report WHERE source_id=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (prior_source["source_id"],),
+        ).fetchone()
+    assert report is not None
+    assert report["status"] == "invalid"
+    assert report["checked_digest"] != prior_source["content_digest"]
+    assert report["last_known_good_digest"] == prior_source["content_digest"]
+    assert service.list_development_projects() == []
+
+    revalidated = service.rebuild_development_projects(
+        projects,
+        parser=compositions._parse_project,
+        schema_bytes=compositions._schema_path().read_bytes(),
+        validator_version="apreg.test/lkg-revalidate",
+    )
+    assert revalidated["invalid"] == 1
+    with closing(service._connect()) as con:
+        repeated_report = con.execute(
+            """SELECT status,last_known_good_digest FROM validation_report
+               WHERE source_id=? AND validator_version=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (prior_source["source_id"], "apreg.test/lkg-revalidate"),
+        ).fetchone()
+    assert repeated_report is not None
+    assert repeated_report["status"] == "invalid"
+    assert repeated_report["last_known_good_digest"] == prior_source["content_digest"]
+
+
 def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) -> None:
     service = ApplicationRegistryProjection(tmp_path / "state")
-    assert service.snapshot_trust_state()["reason"] == "registry_projection_absent"
+    absent = service.snapshot_trust_state()
+    assert absent["reason"] == "registry_projection_absent"
+    assert absent["sqlite_open_ms"] == 0
 
     epoch = service.start_epoch(runtime_instance_id="runtime.1")
     open_state = service.snapshot_trust_state()
@@ -443,9 +600,89 @@ def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) 
     trusted = service.snapshot_trust_state()
 
     assert sealed["seal_status"] == "complete"
+    assert sealed["timings_ms"]["sqlite_open"] >= 0
+    assert sealed["timings_ms"]["integrity_check"] >= 0
+    assert sealed["timings_ms"]["checkpoint"] >= 0
     assert trusted["trusted_snapshot"] is True
     assert trusted["sqlite_integrity_mode"] == "quick_check"
+    assert trusted["sqlite_open_ms"] >= 0
+    assert trusted["sqlite_epoch_query_ms"] >= 0
+    assert trusted["sqlite_quick_check_ms"] >= 0
     assert trusted["shutdown_request_id"] == "shutdown.1"
+
+
+def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    db_path = state_dir / "applications" / "registry.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    db_path.write_bytes(b"not a SQLite database")
+    original_bytes = db_path.read_bytes()
+    service = ApplicationRegistryProjection(state_dir)
+
+    trust = service.snapshot_trust_state()
+
+    assert trust["trusted_snapshot"] is False
+    assert trust["projection_status"] == "invalid"
+    assert trust["reason"] == "sqlite_database_invalid"
+    assert trust["sqlite_open_ms"] >= 0
+    assert trust["sqlite_epoch_query_ms"] is None
+    assert trust["sqlite_quick_check_ms"] is None
+    assert trust["snapshot_failure_evidence"]["status"] == "retained"
+    with pytest.raises(sqlite3.DatabaseError):
+        service.start_epoch(
+            runtime_instance_id="runtime.corrupt",
+            previous_snapshot_trust=trust,
+        )
+
+    evidence_path = db_path.parent / "snapshot-failure-evidence.json"
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["observations"][-1]["reason"] == "sqlite_database_invalid"
+    assert db_path.read_bytes() == original_bytes
+
+
+def test_quick_check_integrity_failure_is_retained_without_mutating_database(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    service = ApplicationRegistryProjection(state_dir)
+    with closing(service._connect()) as con:
+        con.execute(
+            "CREATE TABLE integrity_probe(id INTEGER PRIMARY KEY, payload TEXT)"
+        )
+        con.executemany(
+            "INSERT INTO integrity_probe(payload) VALUES(?)",
+            [("x" * 1000,) for _ in range(100)],
+        )
+        con.commit()
+        root_page = con.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name='integrity_probe'"
+        ).fetchone()[0]
+        page_size = con.execute("PRAGMA page_size").fetchone()[0]
+        checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        assert checkpoint[0] == 0
+
+    db_path = service.db_path
+    with db_path.open("r+b") as db:
+        db.seek((root_page - 1) * page_size)
+        db.write(b"\x00")
+        db.flush()
+    corrupted_bytes = db_path.read_bytes()
+
+    trust = service.snapshot_trust_state()
+
+    assert trust["trusted_snapshot"] is False
+    assert trust["projection_status"] == "invalid"
+    assert trust["reason"] == "sqlite_integrity_failed"
+    assert trust["integrity"]
+    assert trust["sqlite_open_ms"] >= 0
+    assert trust["sqlite_epoch_query_ms"] >= 0
+    assert trust["sqlite_quick_check_ms"] >= 0
+    assert trust["snapshot_failure_evidence"]["status"] == "retained"
+    evidence_path = service.snapshot_failure_evidence_path
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["observations"][-1]["reason"] == "sqlite_integrity_failed"
+    assert evidence["observations"][-1]["integrity_result"] == trust["integrity"]
+    assert db_path.read_bytes() == corrupted_bytes
 
 
 def test_registry_runtime_start_trust_allows_current_open_epoch_to_use_projection(
@@ -522,6 +759,23 @@ def test_registry_projection_indexes_application_store_inventory(tmp_path: Path)
 
     assert result["status"] == "completed"
     assert result["indexed"] == 1
+    assert result["releases_read"] == 1
+    assert result["timings_ms"]
+    assert all(value >= 0 for value in result["timings_ms"].values())
+    assert {
+        "row_transform_inclusive",
+        "registry_lock_wait",
+        "sqlite_open",
+        "projection_materialization",
+        "projection_seal",
+    }.issubset(result["timings_ms"])
+    with closing(service._connect()) as con:
+        persisted = con.execute(
+            "SELECT payload_json FROM projection_journal WHERE operation_id=?",
+            ("store.test",),
+        ).fetchone()
+    assert persisted is not None
+    assert json.loads(persisted["payload_json"])["timings_ms"] == result["timings_ms"]
     summaries = service.installed_summaries()
     assert len(summaries) == 1
     assert summaries[0]["application_id"] == "app_demo"

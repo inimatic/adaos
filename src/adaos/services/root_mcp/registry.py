@@ -63,6 +63,10 @@ DESCRIPTOR_CACHE_CLASS_DEFAULTS: dict[str, dict[str, Any]] = {
 
 
 def _plane_registry_payload() -> dict[str, Any]:
+    from adaos.services.applications.registry_read import application_registry_read_profile
+    from adaos.services.companion.plane import TOOLS as companion_tools
+    from adaos.services.registry.subnet_node_registry_read import subnet_node_registry_read_profile
+
     return {
         "available": True,
         "kind": "mcp_plane_registry",
@@ -81,7 +85,12 @@ def _plane_registry_payload() -> dict[str, Any]:
                     "grounded_status",
                 ],
                 "descriptor_ids": ["mcp_plane_registry", "nlu_teacher_schema"],
-                "tool_prefixes": ["companion."],
+                # Some of the Companion owner's semantic tools intentionally
+                # have other namespaces. Advertise their exact names rather
+                # than claiming the whole general operations namespace.
+                "tool_prefixes": ["companion.", *sorted(
+                    name for name in companion_tools if not name.startswith("companion.")
+                )],
                 "capability_profiles": ["CompanionOperator"],
                 "backing_store": "webspace contextual action surface + Root MCP receipt ledger + Dev Tickets",
             },
@@ -95,8 +104,62 @@ def _plane_registry_payload() -> dict[str, Any]:
                 "preferred_for": ["applications", "builder", "application_operations"],
                 "descriptor_ids": ["sdk_metadata", "application_contracts"],
                 "tool_prefixes": ["applications."],
-                "capability_profiles": ["ApplicationsOperator"],
+                "capability_profiles": ["ApplicationsCatalogReader", "ApplicationsOperator"],
                 "backing_store": "Application Core + Artifact Pipeline + ProjectDeployment",
+                "registry_read_profile": application_registry_read_profile(),
+            },
+            {
+                "plane_id": "subnet_nodes",
+                "title": "SubnetNodeRegistryPlane",
+                "enabled": True,
+                "surface": "operations",
+                "mode": "scoped_stable_descriptor_read",
+                "published_by": "root",
+                "preferred_for": ["subnet_nodes", "node_discovery"],
+                "descriptor_ids": ["mcp_plane_registry"],
+                "tool_prefixes": ["subnet.nodes."],
+                "capability_profiles": ["SubnetObserver"],
+                "backing_store": "SubnetRepo stable node descriptors through RegistryReadPort",
+                "registry_read_profile": subnet_node_registry_read_profile(),
+            },
+            {
+                "plane_id": "public_sites",
+                "title": "PublicSitesPlane",
+                "enabled": True,
+                "surface": "operations",
+                "mode": "typed_public_site_lifecycle",
+                "published_by": "root",
+                "preferred_for": ["public_sites", "site_publishing", "custom_domains"],
+                "descriptor_ids": [],
+                "tool_prefixes": ["public_sites."],
+                "capability_profiles": ["PublicSitesOperator"],
+                "backing_store": "PublicSitePublicationService + SiteStudioEntitlementService",
+            },
+            {
+                "plane_id": "site_studio_entitlements",
+                "title": "SiteStudioEntitlementsPlane",
+                "enabled": True,
+                "surface": "operations",
+                "mode": "typed_entitlement_control",
+                "published_by": "root",
+                "preferred_for": ["site_studio_entitlements", "site_studio_access"],
+                "descriptor_ids": [],
+                "tool_prefixes": ["site_studio.entitlements."],
+                "capability_profiles": ["SiteStudioEntitlementAdmin"],
+                "backing_store": "SiteStudioEntitlementService",
+            },
+            {
+                "plane_id": "users_access",
+                "title": "UsersAccessPlane",
+                "enabled": True,
+                "surface": "operations",
+                "mode": "typed_users_access",
+                "published_by": "root",
+                "preferred_for": ["users_access", "profile_and_invitation_management"],
+                "descriptor_ids": [],
+                "tool_prefixes": ["users_access."],
+                "capability_profiles": ["UsersAccessOperator"],
+                "backing_store": "Personalization access, profile, invitation and device services",
             },
             {
                 "plane_id": "adaos_dev",
@@ -114,7 +177,12 @@ def _plane_registry_payload() -> dict[str, Any]:
                     "public_scenario_registry_summary",
                     "named_entity_registry",
                 ],
-                "tool_prefixes": ["adaos_dev.", "builder.", "dev_ticket."],
+                "tool_prefixes": [
+                    "adaos_dev.",
+                    "builder.",
+                    "dev_ticket.",
+                    "development_feedback.",
+                ],
                 "capability_profiles": ["BuilderDeveloper"],
                 "backing_store": "root_descriptor_cache",
             },
@@ -204,7 +272,14 @@ def _plane_registry_payload() -> dict[str, Any]:
                     "llm_authoring",
                 ],
                 "descriptor_ids": ["named_entity_registry", "nlu_teacher_schema"],
-                "tool_prefixes": ["nlu_authoring."],
+                "tool_prefixes": [
+                    "nlu_authoring.",
+                    "desktop.registry.",
+                    "skill.describe_nlu",
+                    "scenario.describe_nlu",
+                    "sdk.describe_surface",
+                    "desktop.preview_action",
+                ],
                 "capability_profiles": [
                     "NLUTeacherRead",
                     "NLUTeacherDryRun",
@@ -752,6 +827,7 @@ def _application_contracts() -> dict[str, Any]:
             "Bounded catalog, selected Application, release, operation, report, component and placement reads.",
             {
                 "applications.list",
+                "applications.changes",
                 "applications.show",
                 "applications.list_components",
                 "applications.list_placements",

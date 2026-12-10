@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from adaos.apps.api import application_registry_projection as registry_api
 from adaos.apps.api.auth import require_token
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.application_registry_projection import _application_registry_startup_status
+from adaos.services.applications.store import ApplicationStore
 
 
 def test_application_registry_projection_diagnostics_api_uses_runtime_state(
@@ -32,6 +37,154 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     payload = response.json()
     assert payload["schema"] == "adaos.application.registry_projection.diagnostics.v1"
     assert payload["trusted_snapshot"]["trusted_snapshot"] is True
+    assert payload["trusted_snapshot"]["sqlite_open_ms"] >= 0
+    assert payload["trusted_snapshot"]["sqlite_epoch_query_ms"] >= 0
+    assert payload["trusted_snapshot"]["sqlite_quick_check_ms"] >= 0
     assert payload["epoch"]["epoch_id"] == epoch["epoch_id"]
     assert payload["seal_receipt"]["shutdown_request_id"] == "shutdown.api"
     assert payload["query_sources"]["application_installed_summaries"] == "sqlite_projection"
+    assert payload["startup_status"] == "untrusted_rebuild"
+
+
+def test_application_registry_diagnostics_api_surfaces_invalid_database(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    db_path = state_dir / "applications" / "registry.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    db_path.write_bytes(b"not a SQLite database")
+    original_bytes = db_path.read_bytes()
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: str(state_dir)))
+
+    app = FastAPI()
+    app.include_router(registry_api.router, prefix="/api/application-registry")
+    app.dependency_overrides[require_token] = lambda: None
+    app.dependency_overrides[registry_api.get_ctx] = lambda: ctx
+    client = TestClient(app)
+
+    response = client.get("/api/application-registry/diagnostics")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["startup_status"] == "invalid"
+    assert payload["startup_status_reason"] == "sqlite_database_invalid"
+    assert payload["trusted_snapshot"]["trusted_snapshot"] is False
+    assert payload["projection_status"] == "invalid"
+    assert payload["diagnostics_available"] is False
+    assert payload["diagnostics_error"]
+    assert payload["snapshot_failure_evidence"]["status"] == "retained"
+    evidence_path = db_path.parent / "snapshot-failure-evidence.json"
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["schema"] == "adaos.application.registry_snapshot_failure_evidence.v1"
+    assert evidence["observations"][-1]["reason"] == "sqlite_database_invalid"
+    assert evidence["observations"][-1]["database"]["size_bytes"] == len(original_bytes)
+    assert db_path.read_bytes() == original_bytes
+
+    repeated = client.get("/api/application-registry/diagnostics").json()
+    assert repeated["snapshot_failure_evidence"]["status"] == "retained"
+    assert len(json.loads(evidence_path.read_text(encoding="utf-8"))["observations"]) == 1
+
+    db_path.unlink()
+    replacement = ApplicationRegistryProjection(state_dir)
+    with closing(replacement._connect()):
+        pass
+    recovered = client.get("/api/application-registry/diagnostics").json()
+    assert recovered["diagnostics_available"] is True
+    assert recovered["snapshot_failure_evidence"]["status"] == "retained"
+    assert recovered["snapshot_failure_evidence"]["observations"][-1]["record_id"] == (
+        payload["snapshot_failure_evidence"]["record_id"]
+    )
+
+
+def test_application_registry_diagnostics_api_degrades_when_database_cannot_open(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    db_path = state_dir / "applications" / "registry.sqlite3"
+    db_path.mkdir(parents=True)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: str(state_dir)))
+
+    app = FastAPI()
+    app.include_router(registry_api.router, prefix="/api/application-registry")
+    app.dependency_overrides[require_token] = lambda: None
+    app.dependency_overrides[registry_api.get_ctx] = lambda: ctx
+    client = TestClient(app)
+
+    response = client.get("/api/application-registry/diagnostics")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["startup_status"] == "degraded"
+    assert payload["startup_status_reason"] == "registry_projection_database_unavailable"
+    assert payload["trusted_snapshot"]["trusted_snapshot"] is False
+    assert payload["projection_status"] == "untrusted_rebuild"
+    assert payload["diagnostics_available"] is False
+    assert payload["diagnostics_error"]
+    assert payload["snapshot_failure_evidence"]["status"] == "retained"
+
+
+def test_application_registry_diagnostics_require_prepared_operations(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    service = ApplicationRegistryProjection(state_dir)
+    service.start_epoch(runtime_instance_id="runtime.ready")
+    service.navigation.rebuild(ApplicationStore(state_dir))
+
+    rebuilding = service.diagnostics()
+
+    assert rebuilding["trusted_snapshot"]["projection_status"] == "untrusted_rebuild"
+    assert rebuilding["navigation"]["status"] == "ready"
+    assert rebuilding["navigation"]["operations_ready"] is False
+    assert rebuilding["startup_status"] == "degraded"
+    assert rebuilding["startup_status_reason"] == "operation_projection_unprepared"
+
+    service.navigation.rebuild_operations(ApplicationStore(state_dir))
+    ready = service.diagnostics()
+
+    assert ready["trusted_snapshot"]["projection_status"] == "untrusted_rebuild"
+    assert ready["navigation"]["operations_ready"] is True
+    assert ready["startup_status"] == "ready"
+    assert ready["startup_status_reason"] is None
+
+
+def test_application_registry_diagnostics_report_warming_from_trusted_snapshot(
+    tmp_path: Path,
+) -> None:
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    previous_epoch = service.start_epoch(runtime_instance_id="runtime.previous")
+    service.seal_epoch(previous_epoch["epoch_id"], shutdown_request_id="shutdown.previous")
+    previous_trust = service.snapshot_trust_state()
+
+    service.start_epoch(
+        runtime_instance_id="runtime.current",
+        previous_snapshot_trust=previous_trust,
+    )
+    diagnostics = service.diagnostics()
+
+    assert diagnostics["trusted_snapshot"]["reason"] == "epoch_open"
+    assert diagnostics["runtime_start_snapshot_trust"]["trusted_snapshot"] is True
+    assert diagnostics["navigation"]["status"] == "unprepared"
+    assert diagnostics["startup_status"] == "warming"
+    assert diagnostics["startup_status_reason"] == "navigation_profile_not_ready"
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "runtime_start", "navigation", "expected"),
+    [
+        ({"projection_status": "invalid", "reason": "sqlite_integrity_failed"}, {}, {},
+         ("invalid", "sqlite_integrity_failed")),
+        ({"projection_status": "untrusted_rebuild"}, {},
+         {"status": "ready", "pending_intents": 0, "operations_ready": True},
+         ("ready", None)),
+        ({}, {}, {"status": "ready", "pending_intents": 1, "operations_ready": True},
+         ("degraded", "navigation_authority_obligations_pending")),
+        ({}, {}, {"status": "ready", "pending_intents": 0, "operations_ready": False},
+         ("degraded", "operation_projection_unprepared")),
+        ({}, {"trusted_snapshot": True}, {"status": "unprepared"},
+         ("warming", "navigation_profile_not_ready")),
+        ({}, {"trusted_snapshot": False, "reason": "seal_incomplete"}, {"status": "rebuilding"},
+         ("untrusted_rebuild", "seal_incomplete")),
+        ({}, {}, {"status": "unexpected"}, ("degraded", "navigation_status_unknown")),
+    ],
+)
+def test_application_registry_startup_status_maps_owner_observations(
+    snapshot, runtime_start, navigation, expected,
+) -> None:
+    assert _application_registry_startup_status(snapshot, runtime_start, navigation) == expected

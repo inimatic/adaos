@@ -114,7 +114,7 @@ def test_trial_launcher_uses_signed_release_icon(monkeypatch) -> None:
         ),
     )
     store = SimpleNamespace(
-        list_runtime_selections=lambda: [selection],
+        list_webspace_runtime_selections=lambda room: [selection] if room == selection.webspace_id else [],
         get_application=lambda _application_id: application,
         get_release=lambda _application_id, _release_digest: release,
         release_has_component=lambda *args, **kwargs: True,
@@ -154,16 +154,20 @@ def test_launcher_metadata_keeps_live_admission_without_an_execution_runtime(tmp
 
 
 def test_launcher_metadata_does_not_admit_a_pending_channel(tmp_path, monkeypatch):
-    from adaos.services.applications import lifecycle, runtime_channel
+    from adaos.services.applications import lifecycle
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     selected = SimpleNamespace(application_id='sample', release_digest='exact')
     store = SimpleNamespace(release_has_component=lambda *args, **kwargs: True)
-    monkeypatch.setattr(lifecycle, 'observe_runtime_admission', lambda *args, **kwargs:
+    monkeypatch.setattr(lifecycle, '_observe_selected_runtime_admission', lambda *args, **kwargs:
         {'admission':'admitted', 'reason':'InstalledLocalBeta'})
-    monkeypatch.setattr(runtime_channel, 'ApplicationRuntimeChannel', lambda *args:
-        SimpleNamespace(path=SimpleNamespace(is_file=lambda:True), pending_transitions=lambda:({'pending':True},)))
+    calls = []
+    def pending():
+        calls.append(True)
+        return ({'pending':True},)
+    monkeypatch.setattr(lifecycle, 'ApplicationRuntimeChannel', lambda *args: SimpleNamespace(pending_transitions=pending))
     assert runtime_selection._trial_launcher_availability(ctx, store, selected, 'scenario', 'screen') == {
         'status':'unavailable', 'reason':'RuntimeTransitionPending'}
+    assert calls == [True]
 
 
 @pytest.mark.parametrize(
@@ -408,6 +412,49 @@ def test_selected_application_cache_tracks_selection_and_installation_generation
     assert calls["installations"] == 2
 
 
+def test_materialization_authority_observation_reuses_fresh_fingerprint(tmp_path, monkeypatch):
+    calls = []
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    generation = [1]
+    store = SimpleNamespace(list_runtime_selections=lambda: (), list_installations=lambda: ())
+    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: store)
+    def stamp(_):
+        calls.append(generation[0])
+        return (("channel", generation[0], 20),)
+    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint", stamp)
+    before = runtime_selection.runtime_authority_fingerprint(tmp_path)
+    assert runtime_selection.selected_application(ctx, "desktop", "scenario", "home", workspace_is_dev=False) is None
+    assert calls == [1]
+    generation[0] += 1
+    after = runtime_selection.runtime_authority_fingerprint(tmp_path)
+    assert before != after
+    assert calls == [1, 2]  # identity must still observe fresh authority
+
+
+def test_committed_lazy_placement_invalidates_a_warm_stable_compatibility_read(monkeypatch):
+    ctx = get_ctx()
+    installation = SimpleNamespace(status="active", application_id="sample",
+        installed_release_digest="sha256:stable", component_refs=({"component_ref": "scenario:editor"},))
+    placements = []
+
+    class Store:
+        def __init__(self, _): pass
+        def list_runtime_selections(self): return tuple(placements)
+        def list_installations(self): return (installation,)
+        def release_component_keys(self, *_): return (("scenario", "editor"),)
+
+    monkeypatch.setattr(runtime_selection, "ApplicationStore", Store)
+    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint", lambda _: (("same-stat", 1, 2),))
+    before = runtime_selection.selected_application(ctx, "second", "scenario", "editor", workspace_is_dev=False)
+    assert before.release_digest == "sha256:stable"
+    beta = SimpleNamespace(application_id="sample", webspace_id="second", source="local_trial",
+                           release_digest="sha256:beta", runtime_root_ref="trial:beta")
+    placements.append(beta)
+    runtime_selection.invalidate_placement_observation(ctx.paths.state_dir(), "second", "sample")
+    after = runtime_selection.selected_application(ctx, "second", "scenario", "editor", workspace_is_dev=False)
+    assert after is beta
+
+
 def test_selected_application_reuses_one_authority_index_for_different_components(
     monkeypatch,
 ) -> None:
@@ -458,13 +505,85 @@ def test_selected_application_reuses_one_authority_index_for_different_component
     assert media.application_id == "media_center"
     assert semantic.application_id == "semantic_ui"
     assert calls["installations"] == 1
+
+
+def test_slow_legacy_trial_observation_does_not_serialize_other_navigation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    store = SimpleNamespace(
+        list_runtime_selections=lambda: (),
+        list_installations=lambda: (
+            SimpleNamespace(status="active", application_id="stable", installed_release_digest="sha256:stable",
+                            component_refs=({"component_ref": "scenario:home"},)),
+        ),
+    )
+    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: store)
+    monkeypatch.setattr(runtime_selection, "_trial_expiry_timestamp", lambda *_: None)
+
+    def resolve(_ctx, _webspace, _kind, component):
+        if component == "slow":
+            started.set()
+            assert release.wait(10)
+        return component
+
+    monkeypatch.setattr(runtime_selection, "_selected_trial_uncached", resolve)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        slow = pool.submit(runtime_selection.selected_trial, ctx, "desktop", "scenario", "slow")
+        try:
+            assert started.wait(5)
+            stable = pool.submit(runtime_selection.selected_application,
+                                 ctx, "desktop", "scenario", "home", workspace_is_dev=False)
+            fast = pool.submit(runtime_selection.selected_trial, ctx, "desktop", "scenario", "fast")
+            assert stable.result(timeout=3).application_id == "stable"
+            assert fast.result(timeout=3) == "fast"
+        finally:
+            release.set()
+        assert slow.result(timeout=5) == "slow"
+
+
+def test_placement_invalidation_cannot_be_overwritten_by_inflight_observation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    value = ["old"]
+    calls = []
+
+    def resolve(*_):
+        observed = value[0]
+        calls.append(observed)
+        if observed == "old":
+            started.set()
+            assert release.wait(10)
+        return observed
+
+    monkeypatch.setattr(runtime_selection, "_selected_trial_uncached", resolve)
+    monkeypatch.setattr(runtime_selection, "_trial_expiry_timestamp", lambda *_: None)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(runtime_selection.selected_trial, ctx, "desktop", "scenario", "editor")
+        try:
+            assert started.wait(5)
+            value[0] = "new"
+            pool.submit(runtime_selection.invalidate_placement_observation,
+                        tmp_path, "desktop", "sample").result(timeout=3)
+        finally:
+            release.set()
+        assert pending.result(timeout=5) == "new"
+    assert calls == ["old", "new"]
+    assert runtime_selection.selected_trial(ctx, "desktop", "scenario", "editor") == "new"
+
+
 @pytest.mark.parametrize("declared_icon", [None, "book-outline"])
 def test_trial_launcher_distinguishes_missing_artwork_without_replacing_declared_icons(tmp_path, monkeypatch, declared_icon):
     from types import SimpleNamespace
     from adaos.services.applications import runtime_selection as module
     selection = SimpleNamespace(webspace_id="desktop", application_id="sample", runtime_root_ref="trial:sample", release_digest="release", to_dict=lambda: {})
     app = SimpleNamespace(application_id="sample", lifecycle="active", display={"title": "Sample App"}, entrypoints=({"presentation_ref": "scenario:sample"},))
-    store = SimpleNamespace(list_runtime_selections=lambda: (selection,), get_application=lambda _: app,
+    store = SimpleNamespace(list_webspace_runtime_selections=lambda room: (selection,) if room == selection.webspace_id else (), get_application=lambda _: app,
         get_verified_release_projection=lambda *a: {"catalog": {"icon": declared_icon}, "version": "1.0.0", "accepted_candidate_id": "sample"})
     monkeypatch.setattr(module, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(module, "_trial_launcher_availability", lambda *a: {"status": "ready"})

@@ -17,15 +17,78 @@ EVENT_ENVELOPE_METADATA_FIELDS = (
     "scope",
     "trace_id",
     "cause_event_id",
+    "invocation_ref",
     "schema",
     "version",
     "priority",
 )
 
+INVOCATION_REF_SCHEMA = "adaos.invocation.ref.v1"
+INVOCATION_REF_META_KEY = "invocation_ref"
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationRef:
+    """Redacted correlation to an invocation and optional attempt.
+
+    This reference is useful for joining observations; it is never evidence of
+    caller identity, authority, or permission to perform an action.
+    """
+
+    invocation_id: str
+    root_invocation_id: str
+    parent_invocation_id: str | None = None
+    attempt_id: str | None = None
+
+    def __post_init__(self) -> None:
+        for field_name in ("invocation_id", "root_invocation_id", "parent_invocation_id", "attempt_id"):
+            value = getattr(self, field_name)
+            if value is None and field_name in {"parent_invocation_id", "attempt_id"}:
+                continue
+            if (
+                not isinstance(value, str) or not value or len(value) > 256
+                or value != value.strip()
+                or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            ):
+                raise ValueError(f"invalid invocation reference {field_name}")
+        if self.parent_invocation_id is None:
+            if self.root_invocation_id != self.invocation_id:
+                raise ValueError("root invocation reference mismatch")
+        elif self.parent_invocation_id == self.invocation_id or self.root_invocation_id == self.invocation_id:
+            raise ValueError("invalid child invocation reference")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": INVOCATION_REF_SCHEMA,
+            "invocation_id": self.invocation_id,
+            "root_invocation_id": self.root_invocation_id,
+            "parent_invocation_id": self.parent_invocation_id,
+            "attempt_id": self.attempt_id,
+        }
+
+    @classmethod
+    def from_value(cls, value: Any) -> "InvocationRef":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping) or set(value) != {
+            "schema", "invocation_id", "root_invocation_id", "parent_invocation_id", "attempt_id",
+        }:
+            raise ValueError("invalid invocation reference fields")
+        if value.get("schema") != INVOCATION_REF_SCHEMA:
+            raise ValueError("invalid invocation reference schema")
+        return cls(
+            invocation_id=value["invocation_id"], root_invocation_id=value["root_invocation_id"],
+            parent_invocation_id=value["parent_invocation_id"], attempt_id=value["attempt_id"],
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class EventEnvelope:
-    """Shared operational event view compatible with legacy Event objects."""
+    """Shared operational event view compatible with legacy Event objects.
+
+    ``invocation_ref`` is correlation only. Normalization checks its shape but
+    does not authenticate a remote or producer-supplied reference.
+    """
 
     type: str
     source: str
@@ -40,6 +103,9 @@ class EventEnvelope:
     schema: str | None = None
     version: str | int | None = None
     priority: str | int | None = None
+    # Keep new optional fields at the end so existing positional construction
+    # of the published dataclass remains source compatible.
+    invocation_ref: InvocationRef | None = None
 
     def meta(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -50,13 +116,14 @@ class EventEnvelope:
             "scope",
             "trace_id",
             "cause_event_id",
+            "invocation_ref",
             "schema",
             "version",
             "priority",
         ):
             value = getattr(self, key)
             if value is not None:
-                out[key] = value
+                out[key] = value.to_dict() if isinstance(value, InvocationRef) else value
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,6 +136,7 @@ class EventEnvelope:
             "scope": self.scope,
             "trace_id": self.trace_id,
             "cause_event_id": self.cause_event_id,
+            "invocation_ref": self.invocation_ref.to_dict() if self.invocation_ref is not None else None,
             "schema": self.schema,
             "version": self.version,
             "priority": self.priority,
@@ -122,6 +190,17 @@ def event_payload_meta(payload: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return _mapping(_mapping(payload).get("_meta"))
 
 
+def has_invocation_ref_claim(metadata: Mapping[str, Any] | None) -> bool:
+    """Return whether event metadata contains a producer-asserted invocation ref."""
+
+    normalized = _mapping(metadata)
+    event_meta = _mapping(normalized.get(EVENT_META_KEY))
+    return (
+        INVOCATION_REF_META_KEY in normalized
+        or INVOCATION_REF_META_KEY in event_meta
+    )
+
+
 def event_payload_envelope_meta(payload: Mapping[str, Any] | None) -> Mapping[str, Any]:
     """Return nested ``_meta.event`` fields used by the shared envelope ABI."""
 
@@ -138,6 +217,7 @@ def enrich_event_payload(
     scope: Any | None = None,
     trace_id: str | None = None,
     cause_event_id: str | None = None,
+    invocation_ref: InvocationRef | Mapping[str, Any] | None = None,
     schema: str | None = None,
     version: str | int | None = None,
     priority: str | int | None = None,
@@ -149,6 +229,9 @@ def enrich_event_payload(
     event_meta = dict(_mapping(meta.get(EVENT_META_KEY)))
     if generate_event_id and event_id is None and event_meta.get("event_id") is None:
         event_id = str(uuid4())
+    normalized_invocation_ref = (
+        InvocationRef.from_value(invocation_ref).to_dict() if invocation_ref is not None else None
+    )
     for key, value in {
         "event_id": event_id,
         "source_authority": source_authority,
@@ -156,6 +239,7 @@ def enrich_event_payload(
         "scope": scope,
         "trace_id": trace_id,
         "cause_event_id": cause_event_id,
+        "invocation_ref": normalized_invocation_ref,
         "schema": schema,
         "version": version,
         "priority": priority,
@@ -179,6 +263,7 @@ def normalize_event_envelope(
     scope: Any | None = None,
     trace_id: str | None = None,
     cause_event_id: str | None = None,
+    invocation_ref: InvocationRef | Mapping[str, Any] | None = None,
     schema: str | None = None,
     version: str | int | None = None,
     priority: str | int | None = None,
@@ -195,6 +280,14 @@ def normalize_event_envelope(
     )
     if generate_event_id and resolved_event_id is None:
         resolved_event_id = str(uuid4())
+    resolved_invocation_ref = _first_present(
+        invocation_ref,
+        _meta_value(nested_meta, flat_meta, "invocation_ref"),
+        _event_value(event, "invocation_ref"),
+    )
+    parsed_invocation_ref = (
+        InvocationRef.from_value(resolved_invocation_ref) if resolved_invocation_ref is not None else None
+    )
     return EventEnvelope(
         event_id=resolved_event_id,
         type=str(_event_value(event, "type", "")),
@@ -212,6 +305,7 @@ def normalize_event_envelope(
             _meta_value(nested_meta, flat_meta, "cause_event_id", "cause"),
             _event_value(event, "cause_event_id"),
         ),
+        invocation_ref=parsed_invocation_ref,
         schema=_first_present(schema, _meta_value(nested_meta, flat_meta, "schema"), _event_value(event, "schema")),
         version=_first_present(version, _meta_value(nested_meta, flat_meta, "version"), _event_value(event, "version")),
         priority=_first_present(priority, _meta_value(nested_meta, flat_meta, "priority"), _event_value(event, "priority")),
@@ -233,6 +327,7 @@ def event_envelope_contract_snapshot(*, now: float | None = None) -> dict[str, A
         schema="node.status",
         version=1,
         priority="normal",
+        invocation_ref=InvocationRef("inv-demo-1", "inv-demo-1"),
     )
     sample_event = {
         "type": "node.status",
@@ -258,6 +353,7 @@ def event_envelope_contract_snapshot(*, now: float | None = None) -> dict[str, A
                 "normalization",
                 "dispatcher input view",
                 "trace and scope propagation",
+                "local invocation reference projection from admitted Core context when available",
             ],
             "producer_owned": [
                 "event type",
@@ -267,6 +363,12 @@ def event_envelope_contract_snapshot(*, now: float | None = None) -> dict[str, A
             "forbidden": [
                 "mutating original payload during enrichment",
                 "bypassing shared normalization before dispatch",
+                "treating an invocation reference as authority or a grant",
+            ],
+            "security": [
+                "invocation references are correlation only",
+                "normalization validates shape, not producer or transport provenance",
+                "transport boundaries authenticate externally supplied references",
             ],
         },
         "sample_event": sample_event,
@@ -274,6 +376,7 @@ def event_envelope_contract_snapshot(*, now: float | None = None) -> dict[str, A
         "dispatcher_ready": (
             normalized.get("event_id") == "evt-demo-1"
             and normalized.get("trace_id") == "trace-demo-1"
+            and normalized.get("invocation_ref", {}).get("invocation_id") == "inv-demo-1"
             and normalized.get("scope", {}).get("webspace_id") == "desktop"
         ),
     }

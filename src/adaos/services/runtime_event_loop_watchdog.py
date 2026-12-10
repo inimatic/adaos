@@ -12,9 +12,12 @@ from typing import Any
 
 from adaos.services.incident_registry import (
     latest_process_activity_sample,
+    record_runtime_event_loop_lag,
     record_runtime_event_loop_stall,
 )
+from adaos.services.diagnostic_work import DiagnosticWorkLane
 from adaos.services.reliability import (
+    record_runtime_event_loop_lag_sample,
     record_runtime_event_loop_watchdog_probe,
     record_runtime_event_loop_watchdog_stall_evidence,
     set_runtime_event_loop_watchdog_state,
@@ -22,6 +25,40 @@ from adaos.services.reliability import (
 
 
 _LOG = logging.getLogger("adaos.runtime.event_loop_watchdog")
+_LAG_LOG = logging.getLogger("adaos.runtime")
+
+
+async def monitor_runtime_event_loop_lag(*, interval_sec: float, threshold_ms: float,
+                                        report_interval_sec: float = 30.0) -> None:
+    """Measure scheduling, never await the evidence renderer in the ticker."""
+    loop = asyncio.get_running_loop()
+    monitor_started_at = time.time()
+    next_tick = loop.time() + interval_sec
+    last_warning_at = float("-inf")
+    evidence = DiagnosticWorkLane("adaos-loop-lag-evidence", max_pending=1)
+    try:
+        while True:
+            await asyncio.sleep(max(0.0, next_tick - loop.time()))
+            observed = loop.time()
+            lag_ms = max(0.0, (observed - next_tick) * 1000.0)
+            # Advance from the actual callback observation, not from the
+            # completion of unrelated diagnostic worker work.
+            next_tick = observed + interval_sec if observed - next_tick > interval_sec else next_tick + interval_sec
+            record_runtime_event_loop_lag_sample(
+                lag_ms=lag_ms, interval_sec=interval_sec,
+                threshold_ms=threshold_ms, monitor_started_at=monitor_started_at,
+                diagnostic_work=evidence.snapshot(),
+            )
+            if lag_ms >= threshold_ms and observed - last_warning_at >= report_interval_sec:
+                last_warning_at = observed
+                _LAG_LOG.warning(
+                    "runtime event loop lag exceeded threshold lag_ms=%.1f threshold_ms=%.1f interval_sec=%.3f",
+                    lag_ms, threshold_ms, interval_sec,
+                )
+                evidence.submit("lag", record_runtime_event_loop_lag,
+                                lag_ms=lag_ms, threshold_ms=threshold_ms, interval_sec=interval_sec)
+    finally:
+        evidence.close()
 
 
 _THREAD_HEADER_RE = re.compile(r"^(?:Current thread|Thread) 0x([0-9a-fA-F]+)")
@@ -107,6 +144,7 @@ class RuntimeEventLoopWatchdog:
         self._threshold_sec = max(0.01, min(float(config.threshold_ms) / 1000.0, 60.0))
         self._report_interval_sec = max(1.0, min(float(config.report_interval_sec), 3600.0))
         self._stop = threading.Event()
+        self._evidence = DiagnosticWorkLane("adaos-loop-watchdog-evidence", max_pending=2)
         self._thread = threading.Thread(
             target=self._run,
             name="adaos-event-loop-watchdog",
@@ -128,6 +166,7 @@ class RuntimeEventLoopWatchdog:
         self._stop.set()
         if self._started and self._thread.is_alive() and threading.get_ident() != self._thread.ident:
             self._thread.join(timeout=max(0.0, float(timeout)))
+        self._evidence.close(timeout=min(.5, max(0.0, float(timeout))))
         set_runtime_event_loop_watchdog_state(
             running=False,
             watchdog_thread_id=self._thread.ident,
@@ -150,15 +189,33 @@ class RuntimeEventLoopWatchdog:
         try:
             while not self._stop.wait(self._interval_sec):
                 acknowledged = threading.Event()
+                ack_at: list[float | None] = [None]
                 probe_started = time.monotonic()
+
+                def acknowledge(event=acknowledged, timestamp=ack_at) -> None:
+                    # This is the actual callback execution time. The
+                    # observing thread may itself be delayed by diagnostics.
+                    timestamp[0] = time.monotonic()
+                    event.set()
+
                 try:
-                    self._loop.call_soon_threadsafe(acknowledged.set)
+                    self._loop.call_soon_threadsafe(acknowledge)
                 except RuntimeError:
                     break
                 if acknowledged.wait(self._threshold_sec):
+                    executed_at = ack_at[0]
+                    assert executed_at is not None
+                    observed_at = time.monotonic()
+                    elapsed_ms = (executed_at - probe_started) * 1000.0
+                    late_ack = elapsed_ms >= self._threshold_sec * 1000.0
+                    if late_ack:
+                        record_runtime_event_loop_watchdog_probe(elapsed_ms=elapsed_ms, stalled=True)
                     record_runtime_event_loop_watchdog_probe(
-                        elapsed_ms=(time.monotonic() - probe_started) * 1000.0,
+                        elapsed_ms=elapsed_ms,
                         stalled=False,
+                        completed_stall=late_ack,
+                        observer_delay_ms=(observed_at - executed_at) * 1000.0,
+                        diagnostic_work=self._evidence.snapshot(),
                     )
                     continue
 
@@ -166,7 +223,7 @@ class RuntimeEventLoopWatchdog:
                 active_stall_started = probe_started
                 stall_ms = max(
                     self._threshold_sec * 1000.0,
-                    (observed_at - probe_started) * 1000.0,
+                    ((ack_at[0] if ack_at[0] is not None else observed_at) - probe_started) * 1000.0,
                 )
                 record_runtime_event_loop_watchdog_probe(elapsed_ms=stall_ms, stalled=True)
                 frames = _stack_frames(self._loop_thread_id)
@@ -202,8 +259,8 @@ class RuntimeEventLoopWatchdog:
                         process_sample = latest_process_activity_sample()
                     except Exception as exc:
                         process_sample = {"available": False, "error": type(exc).__name__}
-                    try:
-                        record_runtime_event_loop_stall(
+                    self._evidence.submit(
+                        "stall-detected", record_runtime_event_loop_stall,
                             stall_ms=stall_ms,
                             threshold_ms=self._threshold_sec * 1000.0,
                             interval_sec=self._interval_sec,
@@ -211,9 +268,7 @@ class RuntimeEventLoopWatchdog:
                             loop_thread_id=self._loop_thread_id,
                             watchdog_thread_id=watchdog_thread_id,
                             process_sample=process_sample,
-                        )
-                    except Exception:
-                        _LOG.exception("event-loop watchdog incident recording failed")
+                    )
                     top = frames[-1] if frames else {}
                     _LOG.warning(
                         "runtime event loop unresponsive stall_ms=%.1f threshold_ms=%.1f frame=%s:%s function=%s",
@@ -225,7 +280,7 @@ class RuntimeEventLoopWatchdog:
                     )
 
                 while not self._stop.is_set() and not acknowledged.wait(self._interval_sec):
-                    sampled_stall_ms = (time.monotonic() - probe_started) * 1000.0
+                    sampled_stall_ms = ((ack_at[0] if ack_at[0] is not None else time.monotonic()) - probe_started) * 1000.0
                     sampled_frames = _stack_frames(self._loop_thread_id)
                     if sampled_frames:
                         last_frames = sampled_frames
@@ -250,11 +305,16 @@ class RuntimeEventLoopWatchdog:
                         skill_candidates=list(candidate_by_key.values()),
                     )
                 if acknowledged.is_set():
-                    completed_stall_ms = (time.monotonic() - probe_started) * 1000.0
+                    executed_at = ack_at[0]
+                    assert executed_at is not None
+                    observed_at = time.monotonic()
+                    completed_stall_ms = (executed_at - probe_started) * 1000.0
                     record_runtime_event_loop_watchdog_probe(
                         elapsed_ms=completed_stall_ms,
                         stalled=False,
                         completed_stall=True,
+                        observer_delay_ms=(observed_at - executed_at) * 1000.0,
+                        diagnostic_work=self._evidence.snapshot(),
                     )
                     record_runtime_event_loop_watchdog_stall_evidence(
                         phase="completed",
@@ -290,8 +350,8 @@ class RuntimeEventLoopWatchdog:
                         list(candidate_by_key.values()),
                     )
                     if last_frames and report_incident:
-                        try:
-                            record_runtime_event_loop_stall(
+                        self._evidence.submit(
+                            "stall-completed", record_runtime_event_loop_stall,
                                 stall_ms=completed_stall_ms,
                                 threshold_ms=self._threshold_sec * 1000.0,
                                 interval_sec=self._interval_sec,
@@ -300,11 +360,10 @@ class RuntimeEventLoopWatchdog:
                                 watchdog_thread_id=watchdog_thread_id,
                                 process_sample=process_sample,
                                 increment_occurrence=False,
-                            )
-                        except Exception:
-                            _LOG.exception("event-loop watchdog incident completion recording failed")
+                        )
                     active_stall_started = None
         finally:
+            self._evidence.close()
             if active_stall_started is not None:
                 record_runtime_event_loop_watchdog_stall_evidence(
                     phase="aborted",
@@ -322,5 +381,6 @@ class RuntimeEventLoopWatchdog:
 __all__ = [
     "RuntimeEventLoopWatchdog",
     "RuntimeEventLoopWatchdogConfig",
+    "monitor_runtime_event_loop_lag",
     "thread_stack_text",
 ]

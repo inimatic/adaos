@@ -11,6 +11,19 @@ def teardown_function(_function=None) -> None:
     dialog_runtime.reset_all()
 
 
+def test_cold_restore_cannot_replace_a_newer_agent_selection() -> None:
+    ws = "chat-cold-restore"
+    channel = dict(webspace_id=ws, channel_id="builder", owner="skill:builder",
+                   default_skill="builder", default_tool="talk")
+    assert dialog_runtime.restore_channel_if_current(selection_is_current=lambda: False, **channel) is None
+    expected = dialog_runtime.activate_channel(**{**channel, "channel_id": "companion"})
+    assert dialog_runtime.restore_channel_if_current(selection_is_current=lambda: True, **channel) == expected
+    dialog_runtime.deactivate_channel(webspace_id=ws)
+    restored = dialog_runtime.restore_channel_if_current(selection_is_current=lambda: True, **channel)
+    assert restored is not None and restored.channel_id == "builder"
+    dialog_runtime.deactivate_channel(webspace_id=ws)
+
+
 def test_apply_tool_result_activates_companion_channel() -> None:
     state = dialog_runtime.apply_tool_result(
         {

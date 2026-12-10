@@ -11,12 +11,31 @@ from copy import deepcopy
 from functools import lru_cache
 import json
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Annotated, Any, Iterable, Literal, Required, TypedDict
 import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+    DEFAULT_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
+    MAX_REGISTRY_EVENT_REF_LENGTH,
+    MAX_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
+)
+from adaos.sdk._registry_read import (
+    DEFAULT_REGISTRY_READ as _DEFAULT_REGISTRY_READ,
+    RegistryCutInput,
+    RegistryReadError as ApplicationRegistryReadError,
+    RegistryReadInput,
+    call_skill_registry_tool,
+    registry_cut_payload as _registry_cut_payload,
+    registry_read_payload as _registry_read_payload,
+)
 from adaos.sdk.core._ctx import require_ctx
+from adaos.sdk.core.contracts import public_contract
 from adaos.sdk.core.errors import SdkRuntimeNotInitialized
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications import (
@@ -34,6 +53,7 @@ from adaos.services.applications import (
 from adaos.services.applications.configuration import ApplicationConfigurationStore
 from adaos.services.applications.conditions import enrich_application_conditions
 from adaos.services.applications.read_observation import observe_read, read_phase
+from adaos.services.applications.registry_read import application_registry_read_profile
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
 from adaos.services.applications.runtime_credentials import (
     ApplicationRuntimeCredentials,
@@ -61,6 +81,91 @@ from adaos.services.project_deployment import (
 )
 from adaos.services.providers.configuration import ProviderConfigurationService
 from adaos.services.workspaces import index as workspace_index
+
+
+class ApplicationCatalogEntryMetadata(TypedDict):
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+    resource_revision: Annotated[int, {"minimum": 1}]
+    consistency: Literal["current"]
+    read_mode: Literal["current", "at_least", "exact"]
+    cut: RegistryCutInput
+
+
+class ApplicationCatalogPageMetadata(TypedDict):
+    offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}]
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
+    returned: Annotated[int, {"minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS}]
+    has_more: bool
+    consistency: Literal["current"]
+    read_mode: Literal["current", "at_least", "exact"]
+    next_cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None
+    cut: RegistryCutInput
+
+
+class ApplicationCatalogPageResult(TypedDict):
+    applications: Annotated[list[dict[str, Any]], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationCatalogEntryResult(TypedDict):
+    application: dict[str, Any]
+    registry: ApplicationCatalogEntryMetadata
+
+
+class ApplicationCatalogChange(TypedDict):
+    event_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_EVENT_REF_LENGTH}]
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+    kind: Literal["upsert", "remove"]
+    revision: Annotated[int, {"minimum": 1}]
+
+
+class ApplicationCatalogChangesResult(TypedDict):
+    after: RegistryCutInput
+    next_cut: RegistryCutInput
+    changes: Annotated[list[ApplicationCatalogChange], {"maxItems": MAX_REGISTRY_CHANGE_BATCH_ITEMS}]
+    has_more: bool
+
+
+class ApplicationCatalogPageEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCatalogPageResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationCatalogEntryEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCatalogEntryResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationCatalogChangesEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCatalogChangesResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
 
 
 def _state_dir() -> Path:
@@ -880,7 +985,10 @@ def _execution_placement_payload(
     )
     active_instances_by_component: dict[str, int] = {}
     for activation in activations:
-        if activation.status != "active":
+        if activation.status != "active" or (
+            getattr(desired, "release_digest", None)
+            and getattr(activation, "release_digest", None) != desired.release_digest
+        ):
             continue
         active_instances_by_component[activation.component_ref] = (
             active_instances_by_component.get(activation.component_ref, 0) + 1
@@ -896,6 +1004,7 @@ def _execution_placement_payload(
         "installation_scope": "subnet",
         "deployment_id": desired.deployment_id,
         "project_ref": desired.project_ref,
+        "release_digest": getattr(desired, "release_digest", None),
         "managed": True,
         "status": desired.status,
         "revision": desired.revision,
@@ -916,6 +1025,8 @@ def _execution_placement_payload(
                 "status": item.status,
                 "generation": item.generation,
                 "updated_at": item.updated_at,
+                **({"activation_id": item.activation_id, "release_digest": item.release_digest,
+                    "package_digest": item.package_digest} if hasattr(item, "activation_id") else {}),
             }
             for item in activations
         ],
@@ -932,6 +1043,12 @@ def _execution_placement_payload(
     }
 
 
+def _unavailable_activation_observations(desired: Any) -> dict[str, Any]:
+    # The desired revision was read exactly; a failed observation must not
+    # erase it or present a fictitious deployment revision zero to operators.
+    return {**_execution_placement_payload(desired, (), partial=True), "status": "unavailable"}
+
+
 def _execution_placement_read_model(
     application_id: str,
     *,
@@ -941,10 +1058,6 @@ def _execution_placement_read_model(
     try:
         store = store or ProjectDeploymentStore(state_dir=_state_dir())
         desired = store.get_deployment(deployment_id)
-        activations, next_cursor = store.list_activations(
-            deployment_id=deployment_id,
-            limit=200,
-        )
     except FileNotFoundError:
         return _empty_execution_placement(
             application_id,
@@ -959,11 +1072,16 @@ def _execution_placement_read_model(
             managed=True,
             partial=True,
         )
-    return _execution_placement_payload(
-        desired,
-        activations,
-        partial=next_cursor is not None,
-    )
+    try:
+        observations = store.observe_activations((deployment_id,), limit_per_deployment=200)
+        if deployment_id not in observations.unavailable:
+            return _execution_placement_payload(
+                desired, observations.records[deployment_id],
+                partial=deployment_id in observations.partial,
+            )
+    except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
+        pass
+    return _unavailable_activation_observations(desired)
 
 
 def _execution_placement_index(
@@ -976,30 +1094,10 @@ def _execution_placement_index(
     }
     if not requested:
         return {}
+    result: dict[str, dict[str, Any]] = {}
+    deployments: dict[str, Any] = {}
     try:
         store = ProjectDeploymentStore(state_dir=_state_dir())
-        deployments: dict[str, Any] = {}
-        cursor: str | None = None
-        while True:
-            page, cursor = store.list_deployments(cursor=cursor, limit=1000)
-            deployments.update(
-                (item.deployment_id, item)
-                for item in page
-                if item.deployment_id in requested
-            )
-            if cursor is None:
-                break
-        activations_by_deployment: dict[str, list[Any]] = {}
-        cursor = None
-        while True:
-            page, cursor = store.list_activations(cursor=cursor, limit=1000)
-            for item in page:
-                if item.deployment_id in requested:
-                    activations_by_deployment.setdefault(item.deployment_id, []).append(
-                        item
-                    )
-            if cursor is None:
-                break
     except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
         return {
             application_id: _empty_execution_placement(
@@ -1010,38 +1108,53 @@ def _execution_placement_index(
             )
             for application_id in requested.values()
         }
-    return {
-        application_id: (
-            _execution_placement_payload(
-                deployments[deployment_id],
-                activations_by_deployment.get(deployment_id, ()),
-                partial=False,
+    for deployment_id, application_id in requested.items():
+        try:
+            deployments[deployment_id] = store.get_deployment(deployment_id)
+        except FileNotFoundError:
+            result[application_id] = _empty_execution_placement(
+                application_id, status="not_materialized", managed=False, partial=False,
             )
-            if deployment_id in deployments
-            else _empty_execution_placement(
-                application_id,
-                status="not_materialized",
-                managed=False,
-                partial=False,
+        except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
+            result[application_id] = _empty_execution_placement(
+                application_id, status="unavailable", managed=True, partial=True,
             )
-        )
-        for deployment_id, application_id in requested.items()
-    }
+    if not deployments:
+        # Most catalog rows have no desired deployment. Do not consult the
+        # activation inventory at all, even before its profile is prepared.
+        return result
+    try:
+        observations = store.observe_activations(tuple(deployments), limit_per_deployment=200)
+    except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
+        observations = None
+    for deployment_id, desired in deployments.items():
+        application_id = requested[deployment_id]
+        if observations is None or deployment_id in observations.unavailable:
+            result[application_id] = _unavailable_activation_observations(desired)
+        else:
+            result[application_id] = _execution_placement_payload(
+                desired, observations.records[deployment_id],
+                partial=deployment_id in observations.partial,
+            )
+    return result
 
 
 def _workspace_project_read_models(
     existing: Sequence[Mapping[str, Any]],
     *,
     application_id: str | None = None,
+    projects: Sequence[Mapping[str, Any]] | None = None,
+    local_publisher: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Project manifests remain visible while their Application aggregate is migrated."""
-    try:
-        projects = ApplicationRegistryProjection(_state_dir()).list_workspace_projects(
-            include_hidden=False,
-            query=str(application_id or "").strip() or None,
-        )
-    except (OSError, RuntimeError, ValueError):
-        return []
+    if projects is None:
+        try:
+            projects = ApplicationRegistryProjection(_state_dir()).list_workspace_projects(
+                include_hidden=False,
+                query=str(application_id or "").strip() or None,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return []
     claimed = {
         token
         for item in existing
@@ -1052,7 +1165,7 @@ def _workspace_project_read_models(
         if token
     }
     local_ref = _local_subnet_ref()
-    local_publisher = next(
+    local_publisher = dict(local_publisher) if local_publisher is not None else next(
         (
             dict(application.get("publisher") or {})
             for item in existing
@@ -1509,6 +1622,75 @@ def _application_models(
     return models
 
 
+def _indexed_summary_page(
+    *, installed_only: bool, catalog_only: bool, available_only: bool,
+    include_projects: bool, owner_application_id: str | None, query: str | None,
+    offset: int, limit: int, webspace_id: str | None = None,
+    exact_application_id: str | None = None,
+    exact_project_id: str | None = None,
+    include_workspace_compatibility: bool = True,
+    after_application_id: str | None = None,
+):
+    """One current Application membership cut, reused by SDK and registry port."""
+    from adaos.services.applications.registry_catalog import CatalogSummaryPage
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.publisher_directory import PublisherDirectory
+
+    try:
+        projection = ApplicationRegistryProjection(_state_dir()).navigation
+        local_ref = _local_subnet_ref()
+    except SdkRuntimeNotInitialized:
+        return None
+    for _attempt in range(2):
+        page = projection.catalog_candidates(
+            installed_only=installed_only, catalog_only=catalog_only,
+            available_only=available_only, include_projects=include_projects,
+            owner_application_id=str(owner_application_id or "").strip().lower(),
+            query=str(query or "").strip().casefold(),
+            offset=offset, limit=limit, local_publisher_ref=local_ref,
+            exact_application_id=exact_application_id,
+            exact_project_id=exact_project_id,
+            include_workspace_compatibility=include_workspace_compatibility,
+            after_application_id=after_application_id,
+        )
+        if page is None:
+            return None  # unprepared migration/standalone compatibility only
+        try:
+            values = _service().list_summary_models_for_ids(
+                page.application_ids, subscriber_subnet_ref=local_ref,
+                release_summaries=page.release_summaries,
+            )
+        except FileNotFoundError as exc:
+            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
+                continue
+            raise NavigationProjectionUnavailable("catalog_candidate_unavailable") from exc
+        try:
+            publishers = PublisherDirectory(require_ctx("sdk.applications"))
+        except SdkRuntimeNotInitialized:
+            publishers = None
+        models = [_application_read_model(value, publishers=publishers) for value in values]
+        if page.workspace_projects:
+            local_publisher = None
+            if page.local_publisher_definition is not None:
+                definition = page.local_publisher_definition
+                local_publisher = dict(definition.get("publisher") or {})
+                if publishers is not None:
+                    local_publisher = publishers.resolve(definition.get("publisher_ref", ""), local_publisher)
+            models.extend(_workspace_project_read_models(
+                models, projects=page.workspace_projects, local_publisher=local_publisher,
+            ))
+        models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True) if models else []
+        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
+            return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
+                                      page.change_epoch_id, page.change_sequence)
+    raise NavigationProjectionUnavailable("catalog_changed_during_read")
+
+
+def _current_catalog_changes(*, after: int, limit: int):
+    """Private current aggregate change read for the authorized registry port."""
+    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(after=after, limit=limit)
+
+
 def _marketplace_listing(application: Mapping[str, Any]) -> dict[str, Any]:
     raw = str(application.get("catalog_visibility") or "").strip().lower()
     if not raw:
@@ -1539,6 +1721,8 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
                 release_source = field
                 break
 
+    placement = model.get("execution_placement") or {}
+    observation_partial = bool(placement.get("partial")) or placement.get("status") == "unavailable"
     desired = {
         str(item.get("component_ref") or ""): dict(item)
         for item in (model.get("execution_placement") or {}).get("desired", ())
@@ -1562,6 +1746,9 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
         if not component_ref:
             component_ref = f"{kind}:{component_id}" if component_id else kind
         actual = observed.get(component_ref, [])
+        matching = [item for item in actual if not placement.get("release_digest")
+                    or item.get("release_digest") == placement["release_digest"]]
+        active = any(str(item.get("status") or "") == "active" for item in matching)
         plan = desired.get(component_ref, {})
         placement_mode = str(plan.get("mode") or "").strip() or None
         rows.append(
@@ -1578,7 +1765,9 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
                     "disabled"
                     if placement_mode == "disabled"
                     else "active"
-                    if any(str(item.get("status") or "") == "active" for item in actual)
+                    if active
+                    else "unknown"
+                    if observation_partial
                     else "desired"
                     if plan
                     else "not_placed"
@@ -1596,9 +1785,10 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
                 ),
                 "runtime_status": (
                     "active"
-                    if any(str(item.get("status") or "") == "active" for item in actual)
+                    if active
                     else str(
-                        (actual[0] if actual else {}).get("status") or "not_observed"
+                        (matching[0] if matching else {}).get("status")
+                        or ("unknown" if observation_partial else "not_observed")
                     )
                 ),
                 "deployment_revision": (model.get("execution_placement") or {}).get(
@@ -1643,10 +1833,13 @@ def _enrich_application_models(
             str(item.get("id") or "").strip(): str(item.get("icon") or "").strip()
             for item in ApplicationRegistryProjection(
                 _state_dir()
-            ).list_workspace_projects(include_hidden=True)
+            ).workspace_projects_by_ids(
+                [str((model.get("application") or {}).get("legacy_project_id") or "") for model in models],
+                include_hidden=True,
+            )
             if str(item.get("id") or "").strip() and item.get('icon_defined', True)
         }
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, AttributeError):
         project_icons = {}
     enriched: list[dict[str, Any]] = []
     for model in models:
@@ -1674,9 +1867,13 @@ def _enrich_application_models(
             ),
             "",
         )
-        model.update(_catalog_icon(str((application.get('display') or {}).get('title') or application_id),
-            release_icon, (application.get('display') or {}).get('icon'),
-            project_icons.get(str(application.get('legacy_project_id') or '').strip(), '')))
+        # Workspace compatibility rows already carry the exact projected
+        # Project icon. Do not rediscover their manifest or overwrite it
+        # with a synthetic default during enrichment.
+        if application.get("aggregate_backed") is not False or not model.get("icon"):
+            model.update(_catalog_icon(str((application.get('display') or {}).get('title') or application_id),
+                release_icon, (application.get('display') or {}).get('icon'),
+                project_icons.get(str(application.get('legacy_project_id') or '').strip(), '')))
         local_source = development.get(application_id)
         local = deepcopy(dict(local_source)) if local_source is not None else None
         if compact:
@@ -1920,6 +2117,18 @@ def list_applications(
     if normalized_view not in {"summary", "full"}:
         raise ValueError("view must be summary or full")
     compact = normalized_view == "summary"
+    if compact and not developed_only and limit is not None:
+        page_limit = max(1, int(limit))
+        page_offset = max(0, int(offset))
+        if page_limit <= 5000 and page_offset <= 2**63 - 1:
+            indexed = _indexed_summary_page(
+                installed_only=installed_only, catalog_only=catalog_only,
+                available_only=available_only, include_projects=include_projects,
+                owner_application_id=owner_application_id, query=query,
+                offset=page_offset, limit=page_limit, webspace_id=webspace_id,
+            )
+            if indexed is not None:
+                return list(indexed.models)
     development = (
         _local_development_index()
         if include_development and (not compact or developed_only)
@@ -2020,6 +2229,240 @@ def list_applications(
             if bool((item.get("local_development") or {}).get("exists"))
         ]
     return models
+
+
+def _call_application_registry_tool(
+    tool_id: str, *, arguments: Mapping[str, Any]
+) -> dict[str, Any]:
+    return call_skill_registry_tool(
+        tool_id,
+        arguments=arguments,
+        capability="applications.read",
+        capability_profile="ApplicationsCatalogReader",
+        context_name="sdk.applications",
+        context_loader=require_ctx,
+        capability_checker=require_skill_capability,
+    )
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "forbidden",
+    ),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={
+        "supported": True,
+        "arguments": ["limit", "offset", "cursor"],
+        "cursor": "opaque",
+    },
+    stability="beta",
+    since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "query"},
+)
+def read_application_catalog_page(
+    *,
+    read: Annotated[
+        RegistryReadInput,
+        {
+            "description": "Optional read guarantee; omission requests current data.",
+            "default": {"mode": "current"},
+        },
+    ] = _DEFAULT_REGISTRY_READ,
+    installed_only: bool = False,
+    catalog_only: bool = False,
+    available_only: bool = False,
+    include_projects: bool = False,
+    owner_application_id: Annotated[str, {"minLength": 1, "maxLength": 128}] | None = None,
+    query: Annotated[str, {"maxLength": 200}] | None = None,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    offset: Annotated[int, {"minimum": 0, "maximum": 2**63 - 102}] = 0,
+    cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+) -> ApplicationCatalogPageEnvelope:
+    """Read one Applications catalog page with its Root-issued cut envelope.
+
+    The historical ``list_applications`` helper continues returning the
+    locally hydrated model list. This explicit page API routes through Root
+    MCP so actor, scope, consistency and resynchronization stay authoritative.
+    """
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_PAGE_ITEMS}"
+        )
+    if type(offset) is not int or not 0 <= offset < 2**63 - 101:
+        raise ValueError("offset must be a bounded nonnegative integer")
+    if any(type(value) is not bool for value in (
+        installed_only, catalog_only, available_only, include_projects
+    )):
+        raise ValueError("Application catalog filters must be booleans")
+    if owner_application_id is not None and (
+        not isinstance(owner_application_id, str)
+        or not owner_application_id.strip()
+        or len(owner_application_id) > 128
+    ):
+        raise ValueError("owner_application_id must be a nonblank string of at most 128 characters")
+    if query is not None and (not isinstance(query, str) or len(query) > 200):
+        raise ValueError("query must be a string of at most 200 characters")
+    if cursor is not None and (not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH):
+        raise ValueError(f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters")
+    if cursor is not None and offset:
+        raise ValueError("cursor traversal cannot be combined with a nonzero offset")
+    arguments: dict[str, Any] = {
+        "view": "summary",
+        "read": _registry_read_payload(read),
+        "installed_only": installed_only,
+        "catalog_only": catalog_only,
+        "available_only": available_only,
+        "include_projects": include_projects,
+        "limit": limit,
+        "offset": offset,
+    }
+    if owner_application_id is not None:
+        arguments["owner_application_id"] = owner_application_id
+    if query is not None:
+        arguments["query"] = query
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list", arguments=arguments)
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "not_found",
+        "forbidden",
+    ),
+    boundedness={"kind": "single_result"},
+    pagination={"supported": False, "arguments": []},
+    stability="beta",
+    since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "get"},
+)
+def read_application_catalog_entry(
+    application_id: Annotated[str, {"minLength": 1, "maxLength": 128}],
+    *,
+    read: Annotated[
+        RegistryReadInput,
+        {
+            "description": "Optional read guarantee; omission requests current data.",
+            "default": {"mode": "current"},
+        },
+    ] = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCatalogEntryEnvelope:
+    """Read one Application summary with its Root-issued membership cut."""
+    if (
+        not isinstance(application_id, str)
+        or not application_id.strip()
+        or len(application_id.strip()) > 128
+    ):
+        raise ValueError("application_id must be a nonblank string of at most 128 characters")
+    return _call_application_registry_tool(
+        "applications.show",
+        arguments={
+            "application_id": application_id.strip(),
+            "view": "summary",
+            "read": _registry_read_payload(read),
+        },
+    )
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "forbidden",
+    ),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental",
+    since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "change_snapshot"},
+)
+def read_application_catalog_change_snapshot(
+    *,
+    read: Annotated[
+        RegistryReadInput,
+        {
+            "description": "Use an exact cut when continuing a snapshot after its first page.",
+            "default": {"mode": "current"},
+        },
+    ] = _DEFAULT_REGISTRY_READ,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] = "",
+) -> ApplicationCatalogPageEnvelope:
+    """Start or continue the unfiltered snapshot consumed by catalog changes.
+
+    Read all pages at the returned cut before applying the incremental change
+    feed. An empty cursor starts the snapshot; after a page with ``has_more``,
+    continue with its ``next_cursor`` and exact ``page.cut``.
+    """
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_PAGE_ITEMS}"
+        )
+    if not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH:
+        raise ValueError(f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters")
+    return _call_application_registry_tool(
+        "applications.list",
+        arguments={
+            "view": "summary",
+            "read": _registry_read_payload(read),
+            "installed_only": False,
+            "catalog_only": False,
+            "available_only": False,
+            "include_projects": True,
+            "limit": limit,
+            "offset": 0,
+            "cursor": cursor,
+            "aggregate_only": True,
+        },
+    )
+
+
+@public_contract(
+    capabilities=("applications.read",),
+    effects=("root_control_plane_read",),
+    errors=(
+        "registry_resync_required",
+        "registry_read_unsupported",
+        "application_registry_unavailable",
+        "invalid_request",
+        "forbidden",
+    ),
+    boundedness={"kind": "bounded_batch", "maximum_items": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
+    pagination={"supported": True, "arguments": ["after", "limit"], "cursor": "cut"},
+    stability="experimental",
+    since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "changes"},
+)
+def read_application_catalog_changes(
+    after: RegistryCutInput,
+    *,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
+) -> ApplicationCatalogChangesEnvelope:
+    """Read bounded catalog invalidations after a complete snapshot cut."""
+    if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+        raise ValueError(
+            f"limit must be an integer from 1 through {MAX_REGISTRY_CHANGE_BATCH_ITEMS}"
+        )
+    return _call_application_registry_tool(
+        "applications.changes",
+        arguments={"after": _registry_cut_payload(after), "limit": limit},
+    )
 
 
 def list_system_application_summaries(
@@ -2411,8 +2854,22 @@ def get_application(
     application_id: str, *, webspace_id: str | None = None, view: str = "full"
 ) -> dict[str, Any]:
     token = str(application_id or "").strip()
-    if view not in {"full", "dashboard"}:
-        raise ValueError("view must be full or dashboard")
+    if view not in {"full", "dashboard", "summary"}:
+        raise ValueError("view must be full, dashboard or summary")
+    if view == "summary":
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+        page = _indexed_summary_page(
+            installed_only=False, catalog_only=False, available_only=False, include_projects=True,
+            owner_application_id=None, query=None, offset=0, limit=1,
+            webspace_id=webspace_id, exact_application_id=token,
+            include_workspace_compatibility=False,
+        )
+        if page is None:
+            raise NavigationProjectionUnavailable("registry_profile_unprepared")
+        if not page.models:
+            raise FileNotFoundError(f"Application not found: {token}")
+        return {**page.models[0], "view": "summary"}
     if view == "dashboard":
         models = _application_models(installed_only=False, application_id=token, summary=True)
         item = next((row for row in models if row["application"]["application_id"] == token), None)
@@ -2642,6 +3099,7 @@ def list_application_placements(
 def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Project one already observed placement; do not re-enter full app detail."""
     placement = model.get("execution_placement") or {}
+    observation_partial = bool(placement.get("partial")) or placement.get("status") == "unavailable"
     desired = {
         str(item.get("component_ref") or ""): dict(item)
         for item in placement.get("desired") or ()
@@ -2695,7 +3153,8 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                 not selected_nodes or node_id in selected_nodes
             )
             runtime_status = str(item.get("status") or "unknown").strip().lower()
-            if desired_here and runtime_status == "active":
+            release_matches = not placement.get("release_digest") or item.get("release_digest") == placement["release_digest"]
+            if desired_here and runtime_status == "active" and release_matches:
                 sync_status, icon, color = (
                     "synced",
                     "checkmark-circle-outline",
@@ -2728,12 +3187,15 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                         f"Desired and observed state are synchronized on {node_id}."
                         if sync_status == "synced"
                         else (
-                            f"Desired state is not ready on {node_id}."
+                            (f"Observed instance on {node_id} uses a different release."
+                             if not release_matches else f"Desired state is not ready on {node_id}.")
                             if desired_here
                             else f"Observed placement on {node_id} is not in desired state."
                         )
                     ),
                     "generation": item.get("generation"),
+                    **({"activation_id": item["activation_id"], "release_digest": item.get("release_digest"),
+                        "package_digest": item.get("package_digest")} if item.get("activation_id") else {}),
                     "updated_at": item.get("updated_at"),
                     "deployment_id": placement.get("deployment_id"),
                     "deployment_revision": placement.get("revision"),
@@ -2748,11 +3210,12 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                     "node_id": node_id,
                     "desired": True,
                     "desired_mode": mode,
-                    "runtime_status": "not_observed",
-                    "sync_status": "missing",
-                    "status_icon": "warning-outline",
-                    "status_color": "warning",
-                    "status_tooltip": f"Desired placement on {node_id} is not observed.",
+                    "runtime_status": "unknown" if observation_partial else "not_observed",
+                    "sync_status": "unknown" if observation_partial else "missing",
+                    "status_icon": "help-circle-outline" if observation_partial else "warning-outline",
+                    "status_color": "medium" if observation_partial else "warning",
+                    "status_tooltip": ("Placement observation is incomplete." if observation_partial
+                                       else f"Desired placement on {node_id} is not observed."),
                     "generation": None,
                     "updated_at": None,
                     "deployment_id": placement.get("deployment_id"),
@@ -2768,11 +3231,12 @@ def _application_placement_rows(model: Mapping[str, Any]) -> list[dict[str, Any]
                     "node_id": None,
                     "desired": True,
                     "desired_mode": mode,
-                    "runtime_status": "not_observed",
-                    "sync_status": "pending",
-                    "status_icon": "time-outline",
-                    "status_color": "warning",
-                    "status_tooltip": "Desired placement has no observed runtime instance.",
+                    "runtime_status": "unknown" if observation_partial else "not_observed",
+                    "sync_status": "unknown" if observation_partial else "pending",
+                    "status_icon": "help-circle-outline" if observation_partial else "time-outline",
+                    "status_color": "medium" if observation_partial else "warning",
+                    "status_tooltip": ("Placement observation is incomplete." if observation_partial
+                                       else "Desired placement has no observed runtime instance."),
                     "generation": None,
                     "updated_at": None,
                     "deployment_id": placement.get("deployment_id"),
@@ -2804,7 +3268,7 @@ def get_application_placement_options(
     selected_component = str(component_ref or "").strip() or None
     candidates: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
-    truncated = False
+    truncated = bool(placement.get("partial"))
     if selected_component:
         components = {
             str(item.get("component_ref") or ""): dict(item)
@@ -2843,7 +3307,7 @@ def get_application_placement_options(
             for item in recommendation.get("rejected") or ()
             if isinstance(item, Mapping) and str(item.get("node_id") or "").strip()
         ]
-        truncated = bool(recommendation.get("truncated"))
+        truncated = truncated or bool(recommendation.get("truncated"))
     return {
         "schema": "adaos.application.placement_options.v1",
         "application_id": str(application_id),
@@ -5795,6 +6259,10 @@ __all__ = [
     "list_application_components",
     "list_application_placements",
     "list_applications",
+    "read_application_catalog_change_snapshot",
+    "read_application_catalog_changes",
+    "read_application_catalog_entry",
+    "read_application_catalog_page",
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",

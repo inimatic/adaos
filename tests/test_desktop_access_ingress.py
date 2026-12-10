@@ -24,6 +24,8 @@ def authority(tmp_path, monkeypatch):
     monkeypatch.setenv('ADAOS_TOKEN', 'owner-node-secret')
     from adaos.services.workspaces import index
     monkeypatch.setattr(index, 'get_workspace', lambda target: SimpleNamespace(workspace_id=target))
+    monkeypatch.setattr(index, 'workspace_exists', lambda target: True)
+    monkeypatch.setattr(index, 'existing_workspace_ids', lambda targets: set(targets))
     return policy
 
 
@@ -54,7 +56,8 @@ def client(authority):
     for suffix, method in [('', 'GET'), ('', 'PATCH'), ('', 'DELETE'), ('/scenario', 'POST'),
                            ('/go-home', 'POST'), ('/reload', 'POST'), ('/reset', 'POST'),
                            ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'),
-                           ('/access/revoke', 'POST'), ('/desktop', 'PATCH')]:
+                           ('/access/revoke', 'POST'), ('/desktop', 'PATCH'),
+                           ('/builder-materialize/observe', 'POST')]:
         app.add_api_route('/api/node/yjs/webspaces/{webspace_id}' + suffix, accepted,
                           methods=[method], dependencies=[Depends(require_desktop_caller)])
     return TestClient(app)
@@ -89,10 +92,12 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     from adaos.services import runtime_executor
     from adaos.services.desktop_access import watch_desktop_access
 
+    attempts = []
     async def busy(*args, **kwargs):
+        attempts.append(True)
         raise runtime_executor.BrowserControlBusy("browser_control_busy")
 
-    monkeypatch.setattr(runtime_executor, "run_runtime_browser_control", busy)
+    monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", busy)
     closed = []
 
     async def denied():
@@ -101,8 +106,45 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     async def retryable():
         closed.append("busy")
 
-    asyncio.run(watch_desktop_access(DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=retryable))
+    async def run():
+        await asyncio.wait_for(watch_desktop_access(
+            DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=retryable,
+        ), timeout=4.5)
+
+    asyncio.run(run())
     assert closed == ["busy"]
+    assert len(attempts) > 1
+
+
+def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_revocation(monkeypatch):
+    from adaos.services import desktop_access, runtime_executor
+
+    attempts = []
+    closed = []
+
+    async def observe(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise runtime_executor.BrowserControlBusy("revocation_control_busy")
+        if len(attempts) == 3:
+            raise PermissionError("desktop_access_revoked")
+
+    async def denied():
+        closed.append("denied")
+
+    async def busy():
+        closed.append("busy")
+
+    monkeypatch.setattr(desktop_access, "observe_desktop_access", observe)
+
+    async def run():
+        await asyncio.wait_for(desktop_access.watch_desktop_access(
+            DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=busy,
+        ), timeout=4.5)
+
+    asyncio.run(run())
+    assert len(attempts) == 3
+    assert closed == ["denied"]
 
 
 def test_sidecar_owner_attachment_is_short_lived_and_never_upgrades_a_guest(authority,client,monkeypatch):
@@ -131,7 +173,8 @@ def test_http_three_administrators_have_same_system_matrix(authority, client, ro
     authority.access.put_membership(Membership(subject=actor, scope=ScopeRef('subnet', 'subnet'), role=role))
     headers = {'X-AdaOS-Desktop-Credential': credential(authority, actor)}
     for suffix, method in [('', 'PATCH'), ('', 'DELETE'), ('/reload', 'POST'), ('/reset', 'POST'),
-                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST')]:
+                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST'),
+                           ('/builder-materialize/observe', 'POST')]:
         assert client.request(method, '/api/node/yjs/webspaces/b' + suffix, headers=headers, json={}).status_code == 200
 
 
@@ -142,7 +185,8 @@ def test_invitee_cannot_administer_or_address_another_desktop(authority, client)
     assert client.get('/api/node/yjs/webspaces/b', headers=headers).status_code == 200
     assert client.get('/api/node/yjs/webspaces/a', headers=headers).status_code == 403
     for suffix, method in [('', 'PATCH'), ('', 'DELETE'), ('/reload', 'POST'), ('/reset', 'POST'),
-                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST')]:
+                           ('/restore', 'POST'), ('/set-home', 'POST'), ('/access', 'POST'), ('/access/revoke', 'POST'),
+                           ('/builder-materialize/observe', 'POST')]:
         assert client.request(method, '/api/node/yjs/webspaces/b' + suffix, headers=headers,
                               json={'actor': 'owner', 'role': 'owner'}).status_code == 403
     assert client.post('/api/node/yjs/webspaces/b/scenario', headers=headers, json={}).status_code == 200
@@ -182,6 +226,47 @@ def test_raw_ws_p2p_commands_cannot_wrap_system_events_or_spoof_target(authority
     from adaos.services.desktop_access import filter_desktop_topics
     assert filter_desktop_topics(visitor, ['webio.stream.a.private', 'webio.yjs.b.shared']) == ['webio.yjs.b.shared']
     assert not desktop_event_allowed(visitor, {'kind': 'webio.stream.a.private', 'payload': {'webspace_id': 'b'}})
+
+
+def test_one_command_checks_aliases_in_one_fresh_access_transaction(authority, monkeypatch):
+    owner = DesktopPrincipal(authority.access.owner)
+    visitor = DesktopPrincipal(SubjectRef('user', 'batched-visitor'))
+    grant = authority.share(owner, 'b', visitor.actor)
+    store = authority.access.store
+    original_load = store._committed_facts
+    loads = []
+
+    def load():
+        loads.append(True)
+        return original_load()
+
+    monkeypatch.setattr(store, '_committed_facts', load)
+    payload = {'webspace_id': 'b', 'workspace_id': 'b', '_meta': {'webspace_id': 'b'}}
+    require_desktop_command('desktop.navigation.set', payload, 'b', visitor)
+    assert len(loads) == 1
+
+    # A later command is not entitled to reuse this snapshot or its decision.
+    authority.revoke(owner, 'b', grant['grant_id'])
+    loads.clear()
+    with pytest.raises(CallerAccessDenied):
+        require_desktop_command('desktop.navigation.set', payload, 'b', visitor)
+    assert len(loads) == 1
+
+
+def test_registration_workspace_lookup_does_not_hold_access_transaction(authority, monkeypatch):
+    from adaos.services.workspaces import index
+
+    owner = DesktopPrincipal(authority.access.owner)
+    visited = []
+
+    def workspace_exists(target):
+        assert authority.access.store._batch_depth == 0
+        visited.append(target)
+        return True
+
+    monkeypatch.setattr(index, 'workspace_exists', workspace_exists)
+    require_desktop_command('device.register', {'webspace_id': 'b'}, 'b', owner)
+    assert visited == ['b']
 
 
 def test_sdk_catalog_and_system_methods_require_verified_scope(authority, monkeypatch):
@@ -369,7 +454,7 @@ def test_deleted_desktop_cannot_be_recreated_by_reattaching_with_an_old_grant(au
     visitor = DesktopPrincipal(SubjectRef('user', 'visitor'))
     authority.share(DesktopPrincipal(authority.access.owner), 'b', visitor.actor)
     authority.require_attachment(visitor, 'b')
-    monkeypatch.setattr(index, 'get_workspace', lambda _: None)
+    monkeypatch.setattr(index, 'workspace_exists', lambda _: False)
     with pytest.raises(CallerAccessDenied):
         authority.require_attachment(visitor, 'b')
     with pytest.raises(CallerAccessDenied):

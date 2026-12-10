@@ -68,6 +68,41 @@ def _skill(root: Path, name: str) -> None:
     (target / "skill.yaml").write_text(f"name: {name}\n", encoding="utf-8")
 
 
+@pytest.mark.parametrize("changed", ["none", "slot", "package", "data_binding", "unmounted"])
+def test_observe_dependency_cut_is_read_only_and_checks_selected_identity(monkeypatch, tmp_path, changed):
+    ctx = _context(tmp_path)
+    _skill(ctx.paths.dev_skills_dir(), "photo_skill")
+    (ctx.paths.dev_skills_dir() / "photo_skill" / "skill.yaml").write_text(
+        "name: photo_skill\nversion: 1.2.3\n", encoding="utf-8")
+    slot = "A" if changed in {"slot", "unmounted"} else "B"
+    slot_root = tmp_path / "slots" / slot
+    artifact_root = (tmp_path / "slots" / ("B" if changed == "unmounted" else slot)
+                     / "src" / "skills" / "photo_skill")
+    binding = {"ready": True, "fingerprint": "sha256:other" if changed == "data_binding" else "sha256:binding"}
+    status = {"ready": True, "active": True, "active_selection_valid": True,
+              "version": "1.2.3", "active_slot": slot, "resolved_manifest": str(slot_root / "resolved.manifest.json"),
+              "source_manifest_digest": "sha256:source",
+              "package_digest": "sha256:changed" if changed == "package" else "sha256:package"}
+    monkeypatch.setattr(dev_dependencies, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(dev_dependencies, "_skill_manager", lambda: SimpleNamespace(
+        dev_runtime_status=lambda _: status,
+        mount_dev_runtime=lambda *_: pytest.fail("Observation must not mount or activate")))
+    monkeypatch.setattr(dev_dependencies, "_skill_names", lambda *_: ["photo_skill"])
+    monkeypatch.setattr(dev_dependencies, "selected_data_binding", lambda *_args, **_kwargs: binding)
+    monkeypatch.setattr(dev_dependencies, "runtime_skill_declarations_snapshot",
+                        lambda _: {"artifact_root": str(artifact_root)})
+    baseline = dev_dependencies._dependency_fingerprint([{
+        "name": "photo_skill", "source": "dev", "version": "1.2.3", "slot": "B",
+        "ready": True, "source_manifest_digest": "sha256:source", "package_digest": "sha256:package",
+    }], {"fingerprint": "sha256:binding"})
+    observed = dev_dependencies.observe_dev_prototype_dependencies("photo", webspace_id="desktop-dev")
+    if changed == "unmounted":
+        assert observed == {"ok": False, "reason": "dependency_mount_changed"}
+    else:
+        assert observed["ok"] is True
+        assert (observed["fingerprint"] == baseline) is (changed == "none")
+
+
 @pytest.mark.parametrize("declared", ["photo_skill", "skill:photo_skill"])
 def test_dev_preflight_mounts_declared_skills_without_opening_mock_provider(
     monkeypatch, tmp_path: Path, declared: str

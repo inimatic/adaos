@@ -178,11 +178,16 @@ def _interaction(identity, principal, review, locale):
     return stored
 
 
-def _notify(ctx, review, interaction, principal, locale):
+def review_url(review):
     target = review["target"]
-    link = navigation.build_url(navigation.webspace_destination(zone=target["zone"], subnet_id=target["subnet_id"],
+    return navigation.build_url(navigation.webspace_destination(zone=target["zone"], subnet_id=target["subnet_id"],
         webspace_id=target["webspace_id"], space_kind="workspace", expected_scenario_id=target["scenario_id"],
         trial_review_id=review["notice_id"]))
+
+
+def _notify(ctx, review, interaction, principal, locale):
+    target = review["target"]
+    link = review_url(review)
     authority = {key: review[key] for key in ("application_id", "notice_id", "candidate_ref")}
     binding = ProducerBinding(APPLICATION, "builder-trial-reviews:" + target["subnet_id"], "trial-reviews",
         KIND, principal, "subnet:" + target["subnet_id"], OWNER, "Builder", authority={**authority, "origin": KIND, "locale": locale})

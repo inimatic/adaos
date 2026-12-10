@@ -6,10 +6,13 @@ from typing import Any, Callable, Dict, Iterable, Iterator, Mapping, Optional
 import json
 import base64
 import io
+from ipaddress import ip_address
 import logging
 import os
 import re
+import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 from adaos.services.agent_context import get_ctx
@@ -103,11 +106,53 @@ def _current_node_config(ctx: Any | None) -> Any | None:
         return None
 
 
+def _private_legacy_origin() -> str | None:
+    endpoint = os.getenv("ADAOS_LLM_ENDPOINT")
+    if not endpoint:
+        return None
+    from adaos.services.policy.caller import current_caller
+
+    viewer = current_caller()
+    if viewer is None or viewer.kind != "user":
+        return None
+    def origin(value: str, operation: str) -> str:
+        parts = urlsplit(value)
+        hostname = parts.hostname or ""
+        try:
+            loopback = ip_address(hostname).is_loopback
+        except ValueError:
+            loopback = hostname == "localhost"
+        if (
+            hostname and (parts.scheme == "https" or (parts.scheme == "http" and loopback))
+            and parts.username is None and parts.password is None
+            and not parts.query and not parts.fragment
+            and parts.path.rstrip("/") in {f"/v1/llm/{operation}", f"/v1/hub/llm/{operation}"}
+        ):
+            host = f"[{hostname}]" if ":" in hostname else hostname
+            port = parts.port
+            authority = f"{host}:{port}" if port is not None and port != (443 if parts.scheme == "https" else 80) else host
+            return f"{parts.scheme}://{authority}"
+        raise ValueError("invalid private Root endpoint")
+
+    try:
+        base = origin(endpoint, "response")
+        jobs = os.getenv("ADAOS_LLM_JOBS_ENDPOINT")
+        if jobs and origin(jobs, "jobs") != base:
+            raise ValueError("private Root endpoints have different origins")
+        return base
+    except ValueError as exc:
+        raise RootHttpError(
+            "Private inference requires one configured Root origin",
+            status_code=421, error_code="llm_viewer_executing_root_required",
+        ) from exc
+
+
 def _root_base_url_for_ctx(ctx: Any | None, cfg: Any | None = None) -> str:
     root_settings = getattr(cfg, "root_settings", None) if cfg is not None else None
     settings = getattr(ctx, "settings", None) if ctx is not None else None
     base = str(
-        os.getenv("ADAOS_ROOT_LLM_BASE_URL")
+        _private_legacy_origin()
+        or os.getenv("ADAOS_ROOT_LLM_BASE_URL")
         or os.getenv("ADAOS_LLM_ROOT_BASE_URL")
         or getattr(root_settings, "base_url", None)
         or getattr(settings, "api_base", None)
@@ -117,6 +162,9 @@ def _root_base_url_for_ctx(ctx: Any | None, cfg: Any | None = None) -> str:
 
 
 def _root_llm_base_urls(primary: RootHttpClient, *, prefer_global: bool = False) -> list[str]:
+    private_origin = _private_legacy_origin()
+    if private_origin:
+        return [private_origin]
     urls: list[str] = []
 
     def add(value: str | None) -> None:
@@ -344,6 +392,10 @@ def _identity_headers(ctx: Any | None = None, cfg: Any | None = None) -> Dict[st
     headers: Dict[str, str] = {}
     if subnet_id:
         headers["X-AdaOS-Subnet-Id"] = subnet_id
+        from adaos.services.ai.queue_visibility import viewer_tag
+        tag = viewer_tag(subnet_id)
+        if tag:
+            headers["X-AdaOS-Inference-Viewer"] = tag
     if node_id:
         headers["X-AdaOS-Node-Id"] = node_id
     return headers
@@ -373,6 +425,8 @@ def _should_retry_llm_proxy(exc: Exception) -> bool:
     if int(getattr(exc, "status_code", 0) or 0) in {0, 502, 503, 504}:
         return True
     code = _root_http_error_code(exc)
+    if exc.status_code == 421 and code == "llm_viewer_executing_root_required":
+        return True
     if code in {"llm_proxy_upstream_failed", "openai_api_key_missing", "unsupported_country_region_territory"}:
         return True
     text = str(exc)
@@ -384,7 +438,25 @@ def _should_retry_llm_proxy(exc: Exception) -> bool:
 
 
 def _legacy_http_enabled() -> bool:
-    return bool(os.getenv("ADAOS_LLM_ENDPOINT"))
+    return bool(os.getenv("ADAOS_LLM_ENDPOINT")) and not _private_legacy_origin()
+
+
+def _inference_route(operation: str, headers: Mapping[str, str]) -> str:
+    if headers.get("X-AdaOS-Inference-Viewer"):
+        return f"/v1/hub/llm/{operation}"
+    from adaos.services.policy.caller import current_caller
+
+    viewer = current_caller()
+    if viewer is not None and viewer.kind == "user":
+        raise RootHttpError("The Hub could not bind the inference request to its viewer",
+                            status_code=403, error_code="verified_hub_viewer_required")
+    return f"/v1/llm/{operation}"
+
+
+def _check_job_origin(primary: RootHttpClient, origin: str, headers: Mapping[str, str]) -> None:
+    if headers.get("X-AdaOS-Inference-Viewer") and origin not in _root_llm_base_urls(primary):
+        raise RootHttpError("The job belongs to a Root outside this Hub's configured routes",
+                            status_code=421, error_code="llm_viewer_executing_root_required")
 
 
 def list_llm_models(*, timeout: float | None = None, scope: str | None = None) -> Dict[str, Any]:
@@ -730,13 +802,18 @@ def send_response(
     spend_run_id: str | None = None,
     spend_reserve_usd: float | None = None,
     generation_plan: Mapping[str, Any] | None = None,
+    durable: bool = False,
+    on_admission: Callable[[Mapping[str, Any]], None] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> Dict[str, Any]:
     """
     Send a message batch to the Root LLM proxy (Responses API wrapper).
 
     Returns dict with raw response plus convenience "output_text" field.
     """
-    if spend_scope:
+    if spend_scope or durable or on_admission is not None:
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError("Inference was cancelled before submission")
         # A budgeted synchronous caller uses the same durable attempt owner;
         # no legacy direct-response path can bypass its reservation boundary.
         job = submit_response_job(messages, model=model, temperature=temperature, max_tokens=max_tokens,
@@ -747,8 +824,35 @@ def send_response(
             timeout=timeout, spend_scope=spend_scope, spend_run_id=spend_run_id, spend_reserve_usd=spend_reserve_usd,
             generation_plan=generation_plan)
         admission = job.get('context_admission')
-        if job.get('status') != 'succeeded':
-            job = wait_response_job(job['job_id'], base_url=job.get('_client', {}).get('base_url'), timeout_s=timeout or 600)
+        if on_admission is not None:
+            on_admission(job)
+        if job.get('status') not in ('succeeded', 'failed', 'cancelled', 'canceled'):
+            observer = {}
+            if on_admission is not None:
+                observer['on_admission'] = on_admission
+            if cancelled is not None:
+                observer['cancelled'] = cancelled
+            while True:
+                try:
+                    job = wait_response_job(job['job_id'], base_url=job.get('_client', {}).get('base_url'),
+                                            timeout_s=timeout or 600, **observer)
+                    break
+                except LlmJobWaitTimeout as exc:
+                    # The HTTP observation budget can expire many times while a
+                    # verified conversation waits. Poll the same paid operation.
+                    if not (durable and on_admission and exc.observation.get('root_status') in ('running', 'queued')
+                            and exc.observation.get('reason') == 'wait_budget_exhausted'):
+                        raise
+        if durable and job.get('status') in ('failed', 'cancelled', 'canceled'):
+            error = job.get('error')
+            code = error.get('error') if isinstance(error, Mapping) else None
+            if job.get('recovery_required') is True or code == 'llm_outcome_unknown':
+                raise RootHttpError("Root is reconciling the dispatched request", status_code=409, error_code='llm_outcome_unknown')
+            if code == 'llm_cancelled' or job['status'] in ('cancelled', 'canceled'):
+                raise InterruptedError("Inference cancelled")
+            status = error.get('status') if isinstance(error, Mapping) else None
+            raise RootHttpError("Root inference failed", status_code=status if type(status) is int else 502,
+                                error_code=code if isinstance(code, str) else 'llm_job_failed')
         return {**job, **({'context_admission': admission} if admission else {})}
     root_payload, normalized_messages = _llm_root_payload(
         messages,
@@ -801,7 +905,7 @@ def send_response(
         try:
             raw = http.request(
                 "POST",
-                "/v1/llm/response",
+                _inference_route("response", headers),
                 json=root_payload,
                 headers=headers or None,
                 timeout=timeout or 45,
@@ -983,7 +1087,7 @@ def lookup_image_job(*, request_id: str, model: str, prompt: str,
     for index, base in enumerate(bases):
         http = _root_http_for_base(primary, primary_base, base, index)
         try:
-            raw = http.request("POST", "/v1/llm/jobs/lookup", json=payload,
+            raw = http.request("POST", _inference_route("jobs/lookup", headers), json=payload,
                                headers=headers or None, timeout=timeout)
         except Exception as exc:
             if isinstance(exc, RootHttpError) and getattr(exc, "status_code", None) == 404:
@@ -1227,7 +1331,7 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
             attempt_started = time.perf_counter()
             raw = http.request(
                 "POST",
-                "/v1/llm/jobs",
+                _inference_route("jobs", headers),
                 json=root_payload,
                 headers=headers or None,
                 timeout=timeout or 15,
@@ -1275,6 +1379,12 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
             else:
                 error_label = type(exc).__name__
             attempts.append({"base_url": base_url, "error": error_label})
+            if isinstance(exc, RootHttpError) and exc.status_code == 421 and error_label == "llm_viewer_executing_root_required":
+                # The relay attested that it refused this request before admission.
+                # A configured executing Root can accept the same viewer and request.
+                if index + 1 < len(base_urls):
+                    continue
+                raise
             if index + 1 < len(base_urls) and _should_retry_llm_proxy(exc):
                 _mark_root_llm_submit_unhealthy(base_url, str(exc))
             trace_attempts.append(
@@ -1297,6 +1407,12 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
                 error_label,
                 exc,
             )
+            if (isinstance(exc, RootHttpError) and exc.status_code == 404 and not exc.error_code
+                    and headers.get("X-AdaOS-Inference-Viewer") and isinstance(exc.payload, str)):
+                missing = "Cannot POST /v1/hub/llm/jobs"
+                if exc.payload.strip() == missing or f"<pre>{missing}</pre>" in exc.payload:
+                    raise RootHttpError("Root does not support private inference job submission",
+                                        status_code=404, error_code="llm_viewer_route_unavailable") from exc
             if _should_retry_llm_proxy(exc):
                 if request_id:
                     recovery_started = time.perf_counter()
@@ -1304,7 +1420,7 @@ def _submit_root_job(root_payload: Mapping[str, Any], *, request_id: str | None,
                     try:
                         raw_recovered = http.request(
                             "POST",
-                            "/v1/llm/jobs/lookup",
+                            _inference_route("jobs/lookup", headers),
                             json=root_payload,
                             headers=headers or None,
                             timeout=recovery_timeout,
@@ -1392,8 +1508,8 @@ def get_response_job(
     when available so polling stays on the root that owns the job.
     """
     job_id = str(job_id or "").strip()
-    if not job_id:
-        raise ValueError("job_id is required")
+    if not re.fullmatch(r"[a-zA-Z0-9._:-]{1,150}", job_id) or job_id in {".", ".."}:
+        raise ValueError("A valid inference job ID is required")
     if _legacy_http_enabled() and not base_url and _poll_http is None:
         resp = requests.get(_llm_job_endpoint(job_id), headers=_auth_headers(), timeout=timeout or 15)
         resp.raise_for_status()
@@ -1408,6 +1524,8 @@ def get_response_job(
         primary, cfg = _poll_http, _poll_cfg
     headers = _identity_headers(ctx, cfg)
     primary_base_url = _normalize_root_base_url(getattr(primary, "base_url", None))
+    if base_url:
+        _check_job_origin(primary, _normalize_root_base_url(base_url), headers)
     base_urls = [_normalize_root_base_url(base_url)] if base_url else _root_llm_base_urls(primary)
     base_urls = [item for item in base_urls if item]
     last_exc: Exception | None = None
@@ -1417,7 +1535,7 @@ def get_response_job(
         try:
             raw = http.request(
                 "GET",
-                f"/v1/llm/jobs/{job_id}",
+                _inference_route(f"jobs/{job_id}", headers),
                 headers=headers or None,
                 timeout=timeout or 15,
             )
@@ -1446,6 +1564,21 @@ def get_response_job(
     return {}
 
 
+def cancel_response_job(job_id: str, *, base_url: str | None = None, timeout: float = 6) -> Dict[str, Any]:
+    """Cancel the queued job at its executing Root. A dispatched job reports a conflict."""
+    if not isinstance(job_id, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,150}", job_id) or job_id in {".", ".."}:
+        raise ValueError("A valid inference job ID is required")
+    ctx = _current_ctx()
+    primary, cfg = _root_http_client(ctx)
+    home = _normalize_root_base_url(primary.base_url)
+    target = _normalize_root_base_url(base_url) if base_url else home
+    headers = _identity_headers(ctx, cfg)
+    _check_job_origin(primary, target, headers)
+    http = _root_http_for_base(primary, home, target, 0)
+    return http.request("POST", _inference_route(f"jobs/{job_id}/cancel", headers), json={},
+                        headers=headers, timeout=timeout)
+
+
 @contextmanager
 def _response_job_poll_session(
     base_url: str | None,
@@ -1459,6 +1592,7 @@ def _response_job_poll_session(
     primary, cfg = _root_http_client(ctx)
     primary_base_url = _normalize_root_base_url(getattr(primary, "base_url", None))
     target_base_url = _normalize_root_base_url(base_url)
+    _check_job_origin(primary, target_base_url, _identity_headers(ctx, cfg))
     http = _root_http_for_base(primary, primary_base_url, target_base_url, 0)
     session = getattr(http, "session", None)
     if not callable(session):
@@ -1477,6 +1611,8 @@ def _wait_response_job_loop(
     request_timeout: float | None = None,
     log_interval_s: float = 30,
     progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
+    on_admission: Callable[[Mapping[str, Any]], None] | None = None,
+    cancelled: threading.Event | None = None,
     _poll_http: Any | None = None,
     _poll_cfg: Any | None = None,
 ) -> Dict[str, Any]:
@@ -1497,7 +1633,10 @@ def _wait_response_job_loop(
     def pause(seconds: float) -> None:
         nonlocal sleep_wall_s, sleep_max_s
         pause_started = time.monotonic()
-        time.sleep(seconds)
+        if cancelled is None:
+            time.sleep(seconds)
+        else:
+            cancelled.wait(seconds)
         duration = time.monotonic() - pause_started
         sleep_wall_s += duration
         sleep_max_s = max(sleep_max_s, duration)
@@ -1537,6 +1676,11 @@ def _wait_response_job_loop(
         float(request_timeout or min(15, interval + 5)),
     )
     while True:
+        if cancelled is not None and cancelled.is_set():
+            # Only the executing Root can confirm cancellation. A racing
+            # dispatch or unavailable Root keeps its original job identity.
+            cancel_response_job(job_id, base_url=base_url)
+            raise InterruptedError("Queued inference cancelled")
         poll_count += 1
         try:
             poll_started = time.monotonic()
@@ -1584,6 +1728,8 @@ def _wait_response_job_loop(
             continue
         now = time.monotonic()
         consecutive_poll_errors = 0
+        if on_admission is not None:
+            on_admission(last)
         status = str(last.get("status") or "").lower()
         progress = last.get("progress") if isinstance(last.get("progress"), Mapping) else {}
         try:
@@ -1647,6 +1793,8 @@ def wait_response_job(
     request_timeout: float | None = None,
     log_interval_s: float = 30,
     progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
+    on_admission: Callable[[Mapping[str, Any]], None] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> Dict[str, Any]:
     wrapper_started = time.monotonic()
     interval = max(0.25, float(poll_interval_s))
@@ -1664,6 +1812,8 @@ def wait_response_job(
             request_timeout=request_timeout,
             log_interval_s=log_interval_s,
             progress_callback=progress_callback,
+            on_admission=on_admission,
+            cancelled=cancelled,
             _poll_http=poll_http,
             _poll_cfg=poll_cfg,
         )

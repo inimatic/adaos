@@ -24,7 +24,7 @@
       }
     },
     "cursor": { "type": ["string", "null"] },
-    "limit": { "type": "integer", "minimum": 0, "maximum": 1000 },
+    "limit": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 200 },
     "include": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "locale": { "type": "string" },
     "actor": { "type": "object", "additionalProperties": true },

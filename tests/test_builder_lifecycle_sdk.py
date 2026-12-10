@@ -7,6 +7,39 @@ from adaos.services.mutation_lock import MutationLockTimeout
 import pytest
 
 
+def test_retry_preserves_original_request_without_starting_a_replacement(monkeypatch):
+    observed = []
+    monkeypatch.setattr(lifecycle.automation, "retry_failed", lambda **kw: observed.append(kw) or {"status": "resumed"})
+    monkeypatch.setattr(lifecycle.automation, "submit", lambda *args, **kw: pytest.fail("A retry submitted new instructions"))
+    result = lifecycle.invoke_activity_command("retry_automation", "scenario", "recipes", actor="user:test",
+        idempotency_key="resume.original", metadata={"webspace_id": "desktop", "conversation_id": "chat.1"})
+    assert result["status"] == "resumed"
+    assert observed == [{"object_type": "scenario", "object_id": "recipes", "webspace_id": "desktop",
+                         "conversation_id": "chat.1"}]
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_trial_start_queues_known_missing_checkpoint_recovery(monkeypatch, signed):
+    from adaos.sdk.builder.workflow import _decision_receipt
+
+    recovery = {"task_id": "task.validated", "command": "start_trial", "operation": "builder.trial.prepare",
+                "failed_stage": "checkpoint_coverage", "model_policy": "forbid", "missing_refs": ["skill:recipes_skill"]}
+    seen = []
+    result = {"ok": True, "status": "automation_recovery_queued", "model_started": False,
+              "session": {"status": "commit_ready", "current_task_id": "task.validated", "finalizing_task_id": "task.validated"}}
+    monkeypatch.setattr(lifecycle.automation, "trial_verification_evidence",
+                        lambda **_kw: {"ok": False, "reason": "checkpoint_coverage_incomplete"})
+    monkeypatch.setattr(lifecycle.automation, "retained_recovery_offer", lambda **_kw: recovery)
+    monkeypatch.setattr(lifecycle.automation, "reconcile_checkpoint", lambda **kw: seen.append(kw) or result)
+    monkeypatch.setattr(lifecycle, "prepare_trial", lambda *_a, **_kw: pytest.fail("Cannot start Trial with missing checkpoints"))
+    outcome = lifecycle.invoke_activity_command("start_trial", "scenario", "recipes", actor="user:test",
+        idempotency_key="trial.recovery", metadata={"expected_retained_recovery": recovery} if signed else {})
+    assert outcome == result and seen[0]["expected_retained_recovery"] == recovery
+    receipt = _decision_receipt({**result, "invocation": {"command": {"command_id": "start_trial"},
+        "invocation_id": "invocation:1", "response_ref": {"id": "response:1"}}, "workflow": {}})
+    assert receipt == {"status": "dispatched", "attempt_id": "task.validated"}
+
+
 @pytest.fixture(autouse=True)
 def production_host(monkeypatch):
     from adaos.services.workspaces.relations import WebspaceRelationshipRegistry
@@ -81,6 +114,34 @@ def test_activating_resume_does_not_treat_its_own_selected_output_as_a_new_basis
     with pytest.raises(RuntimeError, match='retained transport'):
         lifecycle.prepare_trial('scenario','example',actor='agent:test',idempotency_key='same')
     assert transitions == ['candidate_preparation_unknown']
+
+
+def test_approved_replay_uses_fresh_attempt_on_the_same_checkpoint(monkeypatch):
+    from copy import deepcopy
+
+    basis = _checkpoint_state()
+    observed = deepcopy(basis)
+    observed["delivery"].update(activation_error="permission required",
+                                activation_finished_at="2026-12-09T16:13:12+00:00")
+    monkeypatch.setattr(lifecycle.workflow, "get_delivery_checkpoint", lambda *_, **__: observed)
+    transitions = []
+    monkeypatch.setattr(lifecycle.workflow, "transition", lambda _kind, _name, action, **kwargs:
+                        transitions.append((action, kwargs["metadata"])) or {})
+    decision = {"approved": True, "reviewed_release_digest": "sha256:" + "c" * 64}
+
+    def prepare(*_, **kwargs):
+        assert kwargs["idempotency_key"] == "original-trial"
+        assert kwargs["permission_decision"] == decision
+        raise TrialPermissionReviewRequired(["workspace.read"])
+
+    monkeypatch.setattr(lifecycle.projects, "prepare_candidate", prepare)
+    with pytest.raises(TrialPermissionReviewRequired):
+        lifecycle.prepare_trial("scenario", "recipes", actor="user:owner", idempotency_key="original-trial",
+                                _workflow_basis=basis, permission_decision=decision)
+    assert transitions[0][0] == "candidate_preparation_started"
+    assert transitions[0][1]["idempotency_key"].startswith("original-trial:retry:")
+    assert transitions[-1][0] == "candidate_preparation_failed"
+    assert basis["delivery"].get("activation_finished_at") is None
 
 
 def test_prepare_trial_rejects_preview_target_before_starting_workflow(monkeypatch):
@@ -1025,6 +1086,39 @@ def test_activity_dispatch_infers_project_composition_for_trial(monkeypatch) -> 
     assert captured["source_webspace_id"] == "desktop-dev"
     assert captured["permission_decision"] is True
     assert captured["verification_evidence"] == sealed_evidence
+
+
+def test_confirmed_primary_trial_dispatch_uses_application_permission_operation(monkeypatch):
+    from types import SimpleNamespace
+    from adaos.sdk.builder import applications
+    from adaos.sdk.builder.workflow import _decision_receipt
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.policy.caller import verified_caller
+
+    evidence = {"ok": True, "status": "ready", "task_id": "task.validated"}
+    app = SimpleNamespace(application_id="recipe-suite", revision=3)
+    captured = []
+    monkeypatch.setattr(lifecycle.automation, "trial_verification_evidence", lambda **_: evidence)
+    monkeypatch.setattr(lifecycle.compositions, "project_for_component", lambda _: {"ref": "project:recipes"})
+    monkeypatch.setattr(applications, "_application_for_project", lambda ref: app)
+    monkeypatch.setattr(applications, "_primary_scenario", lambda _: "recipes")
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
+    monkeypatch.setattr(applications, "create_trial", lambda app_id, **kwargs: captured.append((app_id, kwargs)) or {
+        "operation_id": "appdevop.exact", "status": "failed", "stage": "awaiting_permission",
+        "result": {"ok": False, "recovery": {"action": "review_trial_permissions"},
+                   "error": {"code": "trial_permission_approval_required"}}})
+    monkeypatch.setattr(lifecycle, "prepare_trial", lambda *_, **__: pytest.fail("Direct lifecycle bypass"))
+    with verified_caller(SubjectRef("user", "owner")):
+        result = lifecycle.invoke_activity_command("start_trial", "scenario", "recipes",
+            actor="transport:max:owner", idempotency_key="trial.confirmed", metadata={"webspace_id": "desktop"})
+    assert captured == [("recipe-suite", {"actor_ref": "user:owner", "subnet_ref": "subnet:home",
+        "capability": "applications.develop", "expected_revision": 3, "idempotency_key": "trial.confirmed",
+        "source_webspace_id": "desktop", "permission_decision": None, "verification_evidence": evidence})]
+    assert result["ok"] is False
+    receipt = _decision_receipt({**result, "invocation": {"command": {"command_id": "start_trial"},
+        "invocation_id": "invocation:1", "response_ref": {"id": "response:1"}}, "workflow": {}})
+    assert receipt["status"] == "input_required"
+    assert receipt["reason_code"] == "trial_permission_approval_required"
 
 
 def test_activity_dispatch_preserves_expected_candidate_identity_for_publication(

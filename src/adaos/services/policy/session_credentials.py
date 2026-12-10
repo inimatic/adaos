@@ -75,7 +75,7 @@ def authenticate_tool_credential(access: PersonalizationAccessService, token: st
     session_id, separator, secret = token.removeprefix(_PREFIX).rpartition(".")
     if not session_id or not separator or len(secret) != 43:
         raise CallerAccessDenied("session_credential_invalid")
-    with access.batch():
+    with access.read_batch():
         now = time.time()
         session = _session(access, session_id, now)
         credential = session.get("tool_credential") or {}

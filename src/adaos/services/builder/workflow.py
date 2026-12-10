@@ -28,6 +28,7 @@ from adaos.services.builder.activity_executors import (
 )
 from adaos.services.builder.governed import (
     admit_legacy_transition,
+    canonical_command,
     compiled_builder_change_definition,
     governed_instance,
     legacy_action_for_command,
@@ -348,6 +349,21 @@ def _project_id(value: Any) -> str:
 
 def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _trial_feedback(trials):
+    """Expose the reviewer's notes from durable Trial evidence, including older text-only reports."""
+    notes = []
+    for trial in trials:
+        remarks = (trial,) if isinstance(trial, str) else (
+            observation.get("review_feedback") for observation in _mapping(trial).get("observations") or ()
+            if isinstance(observation, Mapping))
+        for remark in remarks:
+            if isinstance(remark, str) and remark.strip():
+                notes.append(remark.strip()[:240])
+                if len(notes) == 4:
+                    return " · ".join(notes)
+    return " · ".join(notes) or None
 
 
 def _manifest_name(kind: str) -> str:
@@ -3185,26 +3201,29 @@ class BuilderWorkflowService:
             ).get('meaning_evidence'),
         )
 
-    def accept_prototype(
+    def _initial_prototype_canvas(self, object_type, object_id):
+        from .prototype_stage import is_initial_canvas
+
+        if object_type != "scenario":
+            return False
+        try:
+            webui, _, _ = self._prototype_webui_snapshot(object_type, object_id)
+        except BuilderWorkflowError:
+            return False
+        return is_initial_canvas(webui)
+
+    def _assess_prototype(
         self,
         object_type: str,
         object_id: str,
+        current: Mapping[str, Any],
         *,
         reviewer: Mapping[str, Any],
         behavior_checks: Sequence[Mapping[str, Any]],
         visual_checks: Sequence[Mapping[str, Any]],
-        acceptance_id: str | None = None,
-        actor: str = "builder.prototype.reviewer",
-        expected_generation: int | None = None,
         domain_packs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Accept the exact executable prototype and advance its Change gate."""
-
-        from adaos.services.builder.prototype_acceptance import (
-            build_prototype_acceptance,
-        )
-
-        current = self.describe(object_type, object_id)
+        from .prototype_acceptance import assess_prototype
         change = _normalize_change(current.get("change") or current.get("change_set"))
         if change is None:
             raise BuilderWorkflowError("prototype acceptance requires an active Change")
@@ -3232,13 +3251,9 @@ class BuilderWorkflowService:
             for record in snapshot.get("records") or []
             if isinstance(record, Mapping)
         ]
-        identifier = str(acceptance_id or "").strip() or (
-            f"acceptance:{change['change_id']}:{revision}:{webui_digest.removeprefix('sha256:')[:16]}"
-        )
         meaning = self._prototype_acceptance_meaning(
             object_type, object_id, revision=revision, webui_digest=webui_digest, change_id=str(change['change_id']))
-        acceptance = build_prototype_acceptance(
-            acceptance_id=identifier,
+        return assess_prototype(
             project_ref=f"{_kind(object_type)}:{_project_id(object_id)}",
             change_id=str(change["change_id"]),
             revision=revision,
@@ -3258,6 +3273,76 @@ class BuilderWorkflowService:
             ),
             **meaning,
         )
+
+    def stage_prototype_review_evidence(self, object_type, object_id, *, reviewer, behavior_checks, visual_checks,
+                                        expected_generation, expected_change_id, expected_revision, expected_webui_digest):
+        """Retain checked browser observations. Only a separate owner decision advances the prototype."""
+        from adaos.services.context_control import ContextControlService
+
+        with _LOCK:
+            current = self.describe(object_type, object_id)
+            prototype = current.get("prototype") or {}
+            if (not prototype.get("acceptance_required") or prototype.get("stable")
+                    or current["generation"] != expected_generation
+                    or (current.get("change") or {}).get("change_id") != expected_change_id
+                    or prototype.get("head_revision") != expected_revision):
+                raise BuilderWorkflowError("The reviewed prototype or Change is no longer waiting for these checks")
+            assessment = self._assess_prototype(object_type, object_id, current, reviewer=reviewer,
+                behavior_checks=behavior_checks, visual_checks=visual_checks)
+            if assessment["webui_digest"] != expected_webui_digest or assessment["revision"] != expected_revision:
+                raise BuilderWorkflowError("The browser observations belong to another prototype content or revision")
+            reference = ContextControlService(state_dir=self.state_dir).put_artifact(assessment)["ref"]
+            summary = {"ref": reference, "generation": expected_generation, "revision": expected_revision,
+                       "change_id": expected_change_id, "webui_digest": expected_webui_digest,
+                       "behavior_checks": len(assessment["behavior_checks"]), "visual_checks": len(assessment["visual_checks"])}
+            state = self._read_state(object_type, object_id)
+            stored = state["workflow"]["prototype"]
+            if stored.get("review_evidence") != summary:
+                stored["review_evidence"] = summary
+                self._write_state(object_type, object_id, state)
+        if callable(self.event_sink):
+            self.event_sink(self.describe(object_type, object_id))
+        return summary
+
+    def _current_prototype_review(self, object_type, object_id, current):
+        prototype = current.get("prototype") or {}
+        summary = prototype.get("review_evidence") or {}
+        if (not summary.get("ref") or summary.get("generation") != current.get("generation")
+                or summary.get("change_id") != (current.get("change") or {}).get("change_id")
+                or summary.get("revision") != prototype.get("head_revision")):
+            return {}
+        try:
+            _, revision, digest = self._prototype_webui_snapshot(object_type, object_id)
+        except BuilderWorkflowError:
+            return {}
+        return summary if (revision, digest) == (summary["revision"], summary.get("webui_digest")) else {}
+
+    def accept_prototype(
+        self, object_type: str, object_id: str, *, reviewer: Mapping[str, Any],
+        behavior_checks: Sequence[Mapping[str, Any]], visual_checks: Sequence[Mapping[str, Any]],
+        acceptance_id: str | None = None, actor: str = "builder.prototype.reviewer",
+        expected_generation: int | None = None, domain_packs: Sequence[str] | None = None,
+        review_evidence_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Accept the exact executable prototype and advance its Change gate."""
+        from .prototype_acceptance import acceptance_from_assessment
+
+        current = self.describe(object_type, object_id)
+        assessment = self._assess_prototype(object_type, object_id, current, reviewer=reviewer,
+            behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs)
+        if review_evidence_ref:
+            from adaos.services.context_control import ContextControlService
+
+            if self._current_prototype_review(object_type, object_id, current).get("ref") != review_evidence_ref:
+                raise BuilderWorkflowError("The prototype browser evidence changed before confirmation")
+            retained = ContextControlService(state_dir=self.state_dir).get_artifact(review_evidence_ref)
+            if {**retained, "reviewer": assessment["reviewer"]} != assessment:
+                raise BuilderWorkflowError("The prototype source, requirements or checks changed after browser verification")
+        revision = assessment["revision"]
+        identifier = str(acceptance_id or "").strip() or (
+            f"acceptance:{assessment['change_id']}:{revision}:{assessment['webui_digest'].removeprefix('sha256:')[:16]}"
+        )
+        acceptance = acceptance_from_assessment(assessment, acceptance_id=identifier)
         governed_state = str(
             _mapping(current.get("governed")).get("state") or ""
         ).strip()
@@ -3285,6 +3370,7 @@ class BuilderWorkflowService:
                 "revision": revision,
                 "acceptance": acceptance,
                 "acceptance_digest": acceptance["digest"],
+                **({"review_evidence_ref": review_evidence_ref} if review_evidence_ref else {}),
             },
             expected_generation=expected_generation,
         )
@@ -4962,7 +5048,9 @@ class BuilderWorkflowService:
     ) -> dict[str, Any]:
         """Project the current workflow into channel-neutral deterministic actions."""
 
-        projection = self.describe(object_type, object_id)
+        return self._interaction_frame(self.describe(object_type, object_id), locale=locale)
+
+    def _interaction_frame(self, projection: Mapping[str, Any], *, locale: str | None) -> dict[str, Any]:
         generation = int(projection.get("generation") or 0)
         project_ref = f"{projection['object_type']}:{projection['object_id']}"
         interaction = _mapping(projection.get("interaction"))
@@ -4970,9 +5058,9 @@ class BuilderWorkflowService:
             projection.get("change") or projection.get("change_set")
         )
         active_phase = str(projection.get("active_phase") or "prototype")
-        delivery_status = str(
-            _mapping(projection.get("delivery")).get("status") or "idle"
-        )
+        delivery = _mapping(projection.get("delivery"))
+        delivery_status = str(delivery.get("status") or "idle")
+        publication = _mapping(projection.get("publication"))
         automation_status = str(
             _mapping(projection.get("automation")).get("status") or "not_started"
         )
@@ -5161,10 +5249,23 @@ class BuilderWorkflowService:
         seen_surface_commands: set[str] = set()
         for canonical in canonical_action_list:
             workflow_command = str(canonical.get("command") or "")
+            if (
+                workflow_command == "retry_automation"
+                and workflow_state == "automation_ready"
+                and automation_status == "completed"
+                and "start_automation" in canonical_actions
+            ):
+                # An approved amendment after a successful implementation is
+                # a successor run of the reviewed plan, not a retry of a failed
+                # worker. Both statechart commands can exist in automation_ready,
+                # but retry without input cannot execute a completed session.
+                continue
             surface = canonical_surface.get(workflow_command)
             if surface is None:
                 continue
             surface_command, label, risk, target = surface
+            if surface_command == "builder.change.extend" and not change:
+                continue
             # A published result starts a fresh Change; it must not expose a
             # stale lifecycle continuation as though publication were Preview.
             if (
@@ -5284,7 +5385,9 @@ class BuilderWorkflowService:
             presentation="panel",
             fallback="compact_status",
         )
-        if workflow_state == "published":
+        if workflow_state == "published" and any(
+            item.get("command") == "builder.change.plan" for item in project_commands
+        ):
             add_action(
                 "builder.change.plan",
                 "Refine project",
@@ -5311,6 +5414,38 @@ class BuilderWorkflowService:
             {"kind": "artifacts", "presentation": "panel", "fallback": "deep_link"},
             {"kind": "preview", "presentation": "adjacent", "fallback": "deep_link"},
         ]
+        # Describe the work a reviewer can check in the application. Scope comes
+        # from this Change, including its route, independently of chat history.
+        issues = [issue for issue in (change or {}).get("issues", ())
+                  if issue.get("status") != "deferred" and issue.get("structural_status") == "active"]
+        unfinished = [issue for issue in issues if issue.get("status") != "resolved"]
+        # The compact dialogue window must not hide a newly approved amendment
+        # behind already resolved requirements. Keep the full authoritative
+        # Change for execution and make the bounded read projection explicit.
+        visible_issues = issues
+        if len(issues) > 8:
+            current = unfinished[-8:]
+            settled = [issue for issue in issues if issue.get("status") == "resolved"]
+            visible_issues = [*current, *settled[:8 - len(current)]]
+        requirements = [{"issue_id": issue["issue_id"], "lane": issue["lane"], "status": issue["status"],
+                         "title": issue["title"][:180],
+                         "acceptance": " · ".join(issue.get("acceptance_criteria", ())[:3])[:480]}
+                        for issue in visible_issues]
+        from .run_observability import prototype_run_summaries
+        prototype_runs = prototype_run_summaries(change)
+        prototype = _mapping(projection.get("prototype"))
+        review_basis = {}
+        prototype_review = "awaiting_decision"
+        if not prototype.get("head_revision"):
+            prototype_review = "no_revision"
+        elif prototype.get("stable"):
+            prototype_review = "accepted"
+        elif self._initial_prototype_canvas(projection["object_type"], projection["object_id"]):
+            prototype_review = "scaffold_only"
+        elif prototype.get("acceptance_required"):
+            review_basis = self._current_prototype_review(projection["object_type"], projection["object_id"], projection)
+            if not review_basis:
+                prototype_review = "browser_evidence_required"
         return {
             "schema": BUILDER_INTERACTION_FRAME_SCHEMA,
             "message": localize_builder_explanation(
@@ -5323,13 +5458,29 @@ class BuilderWorkflowService:
                 "conversation_focus": interaction.get("conversation_focus"),
                 "inspected_ref": interaction.get("inspected_ref"),
                 "preview_target": interaction.get("preview_target"),
+                "prototype_revision": _mapping(projection.get("prototype")).get("head_revision"),
+                **({"prototype_review_ref": review_basis["ref"]} if review_basis else {}),
+                "candidate_id": candidate_id or None,
             },
             "status": {
                 "phase": active_phase,
+                "prototype_review": prototype_review,
+                **({"prototype_runs": prototype_runs} if prototype_runs else {}),
+                **({"prototype_behavior_checks": review_basis["behavior_checks"],
+                    "prototype_visual_checks": review_basis["visual_checks"]} if review_basis else {}),
+                "development_route": (change or {}).get("route"),
+                "requirements": requirements,
+                "requirement_count": len(issues),
+                "open_requirement_count": len(unfinished),
+                "omitted_requirement_count": len(issues) - len(requirements),
+                "change_brief": (change or {}).get("request", "")[:1000] or None,
                 "change": change.get("status") if change else None,
                 "gate": change.get("gate") if change else None,
                 "implementation": automation_status,
                 "delivery": delivery_status,
+                "review_feedback": _trial_feedback(delivery.get("decision_observations") or ()),
+                "publication_status": publication.get("status"),
+                "last_published_version": publication.get("current_version"),
                 "data_mode": str(
                     _mapping(projection.get("data_binding")).get("selected_mode")
                     or "mock"
@@ -5344,6 +5495,36 @@ class BuilderWorkflowService:
             "locale_context": builder_surface_locale_context(selected_locale),
         }
 
+    @staticmethod
+    def _additional_plan_requirements(change, proposed):
+        """Return the checks this review would actually append to the current Change."""
+        existing = {}
+        recorded_checks = set()
+        for issue in change.get("issues") or []:
+            if issue.get("structural_status", "active") != "active" or issue.get("status") in {"deferred", "resolved"}:
+                continue
+            key = (issue.get("lane"), str(issue.get("title") or "").strip().casefold())
+            checks = {check.strip() for check in issue.get("acceptance_criteria") or []}
+            existing.setdefault(key, set()).update(checks)
+            recorded_checks.update((key[0], check) for check in checks)
+        additional = []
+        for issue in proposed:
+            key = (issue["lane"], issue["title"].strip().casefold())
+            known = existing.setdefault(key, set())
+            checks = []
+            for check in issue["acceptance_criteria"]:
+                # Models can quote a retained check verbatim as both the title and
+                # its sole check. A named second feature can still share this check.
+                literal = check.strip()
+                copied_as_title = literal == issue["title"].strip() and (key[0], literal) in recorded_checks
+                if literal not in known and not copied_as_title:
+                    checks.append(check)
+                    known.add(literal)
+                    recorded_checks.add((key[0], literal))
+            if checks:
+                additional.append({**issue, "acceptance_criteria": checks})
+        return additional
+
     def conversation_interaction(
         self,
         object_type: str,
@@ -5355,12 +5536,14 @@ class BuilderWorkflowService:
         prompt: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         locale: str | None = None,
+        persist: bool = True,
+        reviewed_requirements: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """Project the same canonical commands into the shared interaction protocol."""
 
         projection = self.describe(object_type, object_id)
         selected_locale = normalize_builder_locale(locale)
-        frame = self.interaction_frame(object_type, object_id, locale=selected_locale)
+        frame = self._interaction_frame(projection, locale=selected_locale)
         governed = _mapping(projection.get("governed"))
         workflow_ref = {
             "schema": "adaos.workflow.ref.v1",
@@ -5380,6 +5563,12 @@ class BuilderWorkflowService:
             "builder.prototype.edit",
             "builder.implementation.iterate",
         }
+        if reviewed_requirements is not None:
+            input_only.difference_update({"builder.change.plan", "builder.change.extend", "builder.implementation.iterate"})
+        additions = None
+        if reviewed_requirements and "builder.change.extend" in reviewed_requirements:
+            additions = self._additional_plan_requirements(
+                _mapping(projection.get("change")), reviewed_requirements["builder.change.extend"])
 
         def target_ref(value: Any) -> dict[str, Any] | None:
             token = str(value or "").strip()
@@ -5393,10 +5582,35 @@ class BuilderWorkflowService:
             }
 
         actions: list[dict[str, Any]] = []
+        allowed_workflow_commands = {
+            row["command"] for row in projection["workflow_description"]["allowed_commands"]
+        }
+        can_plan_successor = (
+            projection["capabilities"]["can_plan_change_set"]
+            and any(
+                row.get("command") == "builder.change.plan"
+                for row in projection["project_summary"]["commands"]
+            )
+        )
         for index, raw in enumerate(frame.get("actions") or []):
             item = _mapping(raw)
             surface_command = str(item.get("command") or "").strip()
             workflow_command = str(item.get("workflow_command") or "").strip()
+            if reviewed_requirements and surface_command in reviewed_requirements:
+                action = "plan_change_set" if surface_command == "builder.change.plan" else "change_issues_added"
+                issues = additions if surface_command == "builder.change.extend" and additions else reviewed_requirements[surface_command]
+                desired = canonical_command(action, projection, {"issues": issues})
+                # Planning a successor is admitted by the Project. The current
+                # workflow instance is only the signed source precondition.
+                # plan_change_set creates a new governed Change instance.
+                project_plan = (
+                    surface_command == "builder.change.plan"
+                    and not workflow_command
+                    and can_plan_successor
+                )
+                if desired not in allowed_workflow_commands and not project_plan:
+                    continue
+                workflow_command = desired
             command = (
                 workflow_command
                 if workflow_command and surface_command not in input_only
@@ -5413,11 +5627,9 @@ class BuilderWorkflowService:
                     "risk": str(item.get("risk") or "read"),
                     "confirmation_required": bool(policy.get("confirmation_required")),
                     "target_ref": target_ref(item.get("target_ref")),
-                    "expected_generation": int(
-                        item.get("workflow_generation")
-                        if workflow_command and surface_command not in input_only
-                        else governed.get("generation") or 0
-                    ),
+                    "expected_generation": int(item["workflow_generation"] if workflow_command
+                        and surface_command not in input_only and item.get("workflow_generation") is not None
+                        else governed.get("generation") or 0),
                     "principal_scope": ["user", "transport"],
                     "command_context_ref": context_ref,
                 }
@@ -5444,11 +5656,20 @@ class BuilderWorkflowService:
                 "sensitive": False,
             },
             actions=actions,
+            persist=persist,
             optional_capabilities=("buttons",),
             fallbacks=("numbered_text", "plain_text", "unsupported"),
             metadata={
                 "domain": "builder",
+                **({"additional_requirements": additions} if additions is not None else {}),
                 "project_ref": f"{projection['object_type']}:{projection['object_id']}",
+                "change_ref": frame["context"].get("change_ref"),
+                "frame_generation": frame["generation"],
+                "prototype_revision": frame["context"].get("prototype_revision"),
+                "prototype_review": frame["status"].get("prototype_review"),
+                "phase": frame["status"].get("phase"),
+                "prototype_review_ref": frame["context"].get("prototype_review_ref"),
+                "candidate_id": frame["context"].get("candidate_id"),
                 "process_generation": _mapping(projection.get("process")).get(
                     "generation"
                 ),
@@ -5501,7 +5722,7 @@ class BuilderWorkflowService:
             )
         projection = self.describe(object_type, object_id)
         selected_locale = normalize_builder_locale(locale)
-        frame = self.interaction_frame(object_type, object_id, locale=selected_locale)
+        frame = self._interaction_frame(projection, locale=selected_locale)
         if not any(
             str(item.get("command") or "") == command
             for item in frame.get("actions") or []
@@ -5562,6 +5783,56 @@ class BuilderWorkflowService:
             raise BuilderWorkflowError(
                 f"Builder interaction invocation is invalid: {exc}"
             ) from exc
+        from adaos.services import conversation_store
+        from adaos.services.conversation_links import BUILDER_OWNER
+
+        command = invocation["command"]
+        interaction = conversation_store.get_interaction(invocation["interaction_ref"]["id"]) or {}
+        meta = interaction.get("metadata") or {}
+        if interaction.get("owner") == BUILDER_OWNER and meta.get("proposal_digest"):
+            # The button confirms the persisted proposal. Its transport supplies no additional work.
+            command["input"] = {"confirmed": True} if invocation["confirmation_required"] else {}
+            decision = meta["decision_context"]
+            if decision.get("project_ref") != f"{object_type}:{object_id}":
+                raise BuilderWorkflowError("The reviewed choice belongs to another project")
+            if command["command_id"] == "start_automation":
+                identity = decision.get("confirmed_technical_application_id")
+                if not identity or not invocation["confirmation_required"]:
+                    raise BuilderWorkflowError("Starting implementation requires review of the target application")
+                command["input"]["confirmed_technical_application_id"] = identity
+                if decision.get("execution_budget"):
+                    command["input"]["execution_budget"] = copy.deepcopy(decision["execution_budget"])
+            if command["command_id"] in {"plan_prototype_change", "plan_automation_change",
+                                          "extend_with_prototype_issues", "extend_with_automation_issues"}:
+                from adaos.services.builder.dialogue_decisions import reviewed_change_input
+                action_id = response["consumed_command"]["action_id"]
+                command["input"].update(reviewed_change_input(invocation, decision, action_id))
+            if command["command_id"] == "accept_prototype" and decision.get("prototype_review_ref"):
+                from adaos.services.context_control import ContextControlService
+
+                current = self.describe(object_type, object_id)
+                reference = decision["prototype_review_ref"]
+                if self._current_prototype_review(object_type, object_id, current).get("ref") != reference:
+                    raise BuilderWorkflowError("The reviewed browser observations changed")
+                assessment = ContextControlService(state_dir=self.state_dir).get_artifact(reference)
+                command["input"].update(reviewer={"kind": "human", "id": decision["user_ref"]},
+                    behavior_checks=assessment["behavior_checks"], visual_checks=assessment["visual_checks"],
+                    review_evidence_ref=reference)
+        if command["command_id"] in {"accept_trial", "reject_trial", "begin_publication"}:
+            target = invocation["target_ref"] or {}
+            candidate, separator, digest = str(target.get("id") or "").rpartition("@")
+            if target.get("kind") == "candidate" and separator and candidate and digest:
+                # This exact identity came from the admitted choice. A candidate may
+                # have been replaced between presentation, dispatch and domain execution.
+                command["input"].update(expected_candidate_id=candidate, expected_candidate_digest=digest)
+            if command["command_id"] == "reject_trial":
+                decision = (interaction.get("metadata") or {}).get("decision_context") or {}
+                if decision.get("proposal_inputs"):
+                    stored = conversation_store.get_interaction_response(invocation["response_ref"]["id"]) or {}
+                    action_id = (stored.get("consumed_command") or {}).get("action_id")
+                    feedback = decision["proposal_inputs"].get(action_id)
+                    if feedback:
+                        command["input"]["review_feedback"] = feedback
         return self._invoke_prepared_command(
             object_type,
             object_id,
@@ -5915,6 +6186,18 @@ class BuilderWorkflowService:
         command = str(command_record.get("command_id") or "").strip()
         from adaos.sdk.builder import lifecycle as builder_lifecycle
 
+        current = self.describe(object_type, object_id)
+        canonical = _mapping(current.get("governed"))
+        instance_ref = _mapping(command_record.get("instance_ref"))
+        if str(instance_ref.get("id") or "") != str(canonical.get("instance_id") or ""):
+            raise BuilderWorkflowError("Builder command targets another workflow instance")
+        if str(command_record.get("actor_ref", {}).get("id") or "") != str(actor or ""):
+            raise BuilderWorkflowError("Builder command actor differs from the verified caller")
+        expected = int(command_record.get("expected_generation") or 0)
+        if int(canonical.get("generation") or 0) != expected:
+            raise BuilderWorkflowError(
+                f"stale Builder interaction command: expected {expected}, current {int(canonical.get('generation') or 0)}"
+            )
         if command in builder_lifecycle.ACTIVITY_COMMANDS:
             result = builder_lifecycle.invoke_activity_command(
                 command,
@@ -5935,7 +6218,6 @@ class BuilderWorkflowService:
             output.setdefault("workflow", self.describe(object_type, object_id))
             output["invocation"] = copy.deepcopy(dict(invocation))
             return output
-        current = self.describe(object_type, object_id)
         prototype = _mapping(current.get("prototype"))
         if command == "accept_prototype" and bool(
             prototype.get("acceptance_required")
@@ -5962,6 +6244,7 @@ class BuilderWorkflowService:
                 object_type,
                 object_id,
                 reviewer=reviewer,
+                review_evidence_ref=command_input.get("review_evidence_ref"),
                 behavior_checks=[
                     dict(item) for item in behavior_checks if isinstance(item, Mapping)
                 ],
@@ -5986,22 +6269,6 @@ class BuilderWorkflowService:
             raise BuilderWorkflowError(
                 f"Builder command has no compatibility activity adapter: {command}"
             )
-        canonical = _mapping(current.get("governed"))
-        instance_ref = _mapping(command_record.get("instance_ref"))
-        if str(instance_ref.get("id") or "") != str(canonical.get("instance_id") or ""):
-            raise BuilderWorkflowError(
-                "Builder command targets another workflow instance"
-            )
-        if str(command_record.get("actor_ref", {}).get("id") or "") != str(actor or ""):
-            raise BuilderWorkflowError(
-                "Builder command actor differs from the verified caller"
-            )
-        expected = int(command_record.get("expected_generation") or 0)
-        if int(canonical.get("generation") or 0) != expected:
-            raise BuilderWorkflowError(
-                f"stale Builder interaction command: expected {expected}, "
-                f"current {int(canonical.get('generation') or 0)}"
-            )
         details = {
             **dict(metadata or {}),
             **_mapping(command_record.get("input")),
@@ -6017,6 +6284,7 @@ class BuilderWorkflowService:
             action,
             actor=actor,
             metadata=details,
+            expected_generation=int(current.get("generation") or 0),
         )
         result["invocation"] = copy.deepcopy(dict(invocation))
         return result
@@ -6160,6 +6428,17 @@ class BuilderWorkflowService:
             current_change = _normalize_change(
                 workflow.get("change") or workflow.get("change_set")
             )
+            if action_token in {"change_issues_added", "plan_change_set"} and details.get("source_message_ids"):
+                from .discussion import is_reviewed_prototype_intake_replay
+
+                if is_reviewed_prototype_intake_replay(workflow, details):
+                    # A compatibility prototype executor can register intake
+                    # while carrying out a signed plan. It must not split,
+                    # duplicate or supersede requirements already admitted by
+                    # that same decision.
+                    return {"ok": True, "action": "already_registered", "duplicate": True,
+                            "updated_change_id": current_change["change_id"],
+                            "workflow": self.describe(kind, project_id)}
             if (
                 parallel_plan
                 and current_change
@@ -6270,9 +6549,14 @@ class BuilderWorkflowService:
                     )
                 if bool(_mapping(workflow.get("prototype")).get("acceptance_required")):
                     self.require_current_prototype_acceptance(kind, project_id)
+            if action_token == "stabilize_prototype" and self._initial_prototype_canvas(kind, project_id):
+                raise BuilderWorkflowError("Create the first working prototype before reviewing the initial canvas")
             if action_token == "stabilize_prototype" and bool(
                 _mapping(workflow.get("prototype")).get("acceptance_required")
             ):
+                if details.get("review_evidence_ref") and details["review_evidence_ref"] != (
+                        _mapping(workflow.get("prototype")).get("review_evidence") or {}).get("ref"):
+                    raise BuilderWorkflowError("New prototype checks arrived before the verdict was committed")
                 details["acceptance"] = self._admit_current_prototype_acceptance(
                     kind,
                     project_id,

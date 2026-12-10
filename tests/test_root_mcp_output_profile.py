@@ -6,6 +6,7 @@ from adaos.services.root_mcp.model import RootMcpSurface, RootMcpToolContract
 from adaos.services.root_mcp import descriptor_search
 from adaos.services.root_mcp import service as root_mcp_service
 from adaos.services.root_mcp.output_profile import (
+    DEFAULT_REVIEW_CHARS,
     audit_search_contracts,
     context_curator_decision,
     context_pressure_stage,
@@ -172,7 +173,10 @@ def test_descriptor_search_cursor_returns_the_next_compact_page(monkeypatch) -> 
 
 def test_large_root_catalog_lists_are_bounded_and_continuable() -> None:
     contracts = root_mcp_service._handle_list_contracts(  # type: ignore[attr-defined]
-        {"limit": 1}, dry_run=False
+        {"limit": 1, "_mcp_context": {
+            "actor": "owner:fixture", "auth_method": "owner_token", "scope": {},
+            "auth_context": {"capabilities": ["development.read.contracts", "development.read.descriptors"]},
+        }}, dry_run=False
     )
     descriptors = root_mcp_service._handle_list_descriptor_sets(  # type: ignore[attr-defined]
         {"limit": 1}, dry_run=False
@@ -186,6 +190,29 @@ def test_large_root_catalog_lists_are_bounded_and_continuable() -> None:
     assert descriptors["total_count"] > 1
     assert descriptors["has_more"] is True
     assert descriptors["next_offset"] == 1
+
+
+def test_root_contract_page_budget_tracks_schema_size_and_preserves_all_entries(monkeypatch) -> None:
+    contracts = [
+        _contract(f"development.list_fixture_{index}", {
+            "filter": {"type": "string", "description": "x" * 6000},
+        })
+        for index in range(7)
+    ]
+    monkeypatch.setattr(root_mcp_service, "_visible_contracts_for_discovery", lambda *args, **kwargs: contracts)
+    seen = []
+    offset = 0
+    while True:
+        page = root_mcp_service._handle_list_contracts({"offset": offset, "limit": 8}, dry_run=True)
+        assert 0 < page["count"] < 8
+        assert measure_output(page)["serialized_chars"] <= DEFAULT_REVIEW_CHARS
+        seen.extend(item["id"] for item in page["contracts"])
+        if not page["has_more"]:
+            assert page["next_offset"] is None
+            break
+        assert page["next_offset"] > offset
+        offset = page["next_offset"]
+    assert seen == [item.id for item in contracts]
 
 
 def test_public_registry_is_a_compact_cursor_index_with_separate_detail(monkeypatch) -> None:
@@ -326,6 +353,25 @@ def test_opaque_cursor_is_bound_to_query_field_mask_digest_and_signature() -> No
             field_mask=["id", "title"],
             content_digest="sha256:generation-1",
         )
+
+
+def test_keyset_cursor_reuses_signer_but_requires_its_own_anchor_profile() -> None:
+    from adaos.services.root_mcp.opaque_cursor import (
+        decode_opaque_cursor, decode_opaque_cursor_position, encode_opaque_cursor,
+    )
+
+    bindings = {"namespace": "fixture-keyset", "query": {"scope": "fixture"},
+                "field_mask": "summary", "content_digest": "fixture-cut"}
+    anchored = encode_opaque_cursor(offset=100, anchor="app_0100", **bindings)
+    position = decode_opaque_cursor_position(anchored, **bindings)
+    assert (position.offset, position.anchor) == (100, "app_0100")
+    with pytest.raises(ValueError):
+        decode_opaque_cursor_position(anchored, **{**bindings, "content_digest": "different-cut"})
+    with pytest.raises(ValueError):
+        decode_opaque_cursor(anchored, **bindings)
+    legacy = encode_opaque_cursor(offset=100, **bindings)
+    with pytest.raises(ValueError):
+        decode_opaque_cursor_position(legacy, **bindings)
 
 
 def test_architecture_catalog_caches_only_bounded_neighborhoods() -> None:

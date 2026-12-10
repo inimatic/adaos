@@ -139,9 +139,45 @@ def test_webrtc_admission_overload_closes_as_retryable_transport_not_denied(monk
     monkeypatch.setattr(module, "run_runtime_browser_control", busy)
     asyncio.run(adapter.serve())
     assert adapter.close_code == 1013
-    assert adapter.close_reason == "browser_control_busy"
+    assert adapter.close_reason == "browser_control_busy;retry_after_ms=3000"
     assert called["acquire"] == 0
     assert dc.close_called == 1
+
+
+def test_webrtc_rejected_send_reports_no_delivery(monkeypatch):
+    module, _ = _load_yjs_adapter(monkeypatch)
+    dc = _DummyDataChannel()
+    adapter = module.DataChannelYjsAdapter(dc, "desktop")
+
+    async def busy(*_args, **_kwargs):
+        raise module.BrowserControlBusy("browser_control_busy")
+
+    monkeypatch.setattr(module, "run_runtime_browser_control", busy)
+    assert asyncio.run(adapter.send(b"update")) is False
+    assert adapter.close_code == 1013
+    assert not dc.sent
+    assert asyncio.run(adapter.send(b"later")) is False
+
+
+def test_webrtc_partial_chunk_admission_failure_is_not_a_successful_broadcast(monkeypatch):
+    module, _ = _load_yjs_adapter(monkeypatch)
+    dc = _DummyDataChannel()
+    adapter = module.DataChannelYjsAdapter(dc, "desktop")
+    monkeypatch.setattr(module, "_CHUNK_PAYLOAD_BYTES", 4)
+    checks = []
+
+    async def admission():
+        checks.append(True)
+        if len(checks) == 3:
+            await adapter.aclose(1013, module.BROWSER_CONTROL_BUSY_CLOSE_REASON)
+            return False
+        return True
+
+    monkeypatch.setattr(adapter, "_admitted", admission)
+    assert asyncio.run(adapter.send(b"more-than-one-chunk")) is False
+    assert len(checks) == 3
+    assert len(dc.sent) == 1
+    assert adapter.close_code == 1013
 
 
 def _chunk_frames(payload: bytes, *, chunk_size: int = 4, chunk_id: int = 123) -> list[bytes]:

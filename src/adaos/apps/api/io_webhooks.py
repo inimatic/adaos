@@ -1,12 +1,13 @@
 from __future__ import annotations
 import os
-from typing import Optional
+from typing import Mapping, Optional
 from fastapi import APIRouter, Header, HTTPException, Request
 import hashlib
 import json
 import time
 
 from adaos.services.agent_context import get_ctx
+from adaos.domain import has_invocation_ref_claim
 from adaos.integrations.telegram.webhook import validate_secret
 from adaos.integrations.telegram.normalize import to_input_event
 from adaos.integrations.telegram.files import get_file_path, download_file, convert_opus_to_wav16k
@@ -85,6 +86,9 @@ async def tg_input_bus(hub_id: str, req: Request):
         body = await req.json()
     except Exception:
         body = {}
+    metadata = body.get("_meta") if isinstance(body, Mapping) else None
+    if has_invocation_ref_claim(metadata):
+        raise HTTPException(status_code=400, detail="invocation_ref_is_core_owned")
     # publish to local event bus so hub pipeline can consume
     try:
         from adaos.services.eventbus import emit as _emit

@@ -88,6 +88,18 @@ def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | Non
     return fact
 
 
+def trial_launcher_blocker(admission: dict[str, Any]) -> str | None:
+    """Admission belongs to the selected edition, not to desktop placement.
+
+    The existing Application channel, expiry, binding and transition fences
+    still apply. Desktop placements are materialized on open; pins alone do
+    not create runtime state.
+    """
+    if admission.get("admission") not in {"admitted", "expiring"}:
+        return str(admission.get("reason") or "TrialAdmissionUnavailable")
+    return None
+
+
 def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                                         store=None) -> dict[str, Any]:
     observed = now or datetime.now(timezone.utc)
@@ -168,41 +180,40 @@ class ApplicationLifecycleService:
         """Resolve declared Application ownership; never guess from display names."""
         if source_kind not in {"project", "skill", "scenario"} or not source_id:
             raise ValueError("An explicit authoring source kind/id is required")
-        matches = []
-        # Read each collection once, not one installation path for every
-        # registered Application (including hundreds of inactive definitions).
-        selections = self.store.list_runtime_selections() if source_kind != "project" else ()
-        installations = {item.application_id: item for item in self.store.list_installations()} if source_kind != "project" else {}
-        for app in self.store.list_applications():
-            if source_kind == "project":
-                if app.legacy_project_id == source_id:
-                    matches.append(app.application_id)
-                continue
-            ref = f"{source_kind}:{source_id}"
-            if any(e.get("presentation_ref") == ref for e in app.entrypoints):
-                matches.append(app.application_id)
-                continue
-            releases = {s.release_digest for s in selections if s.application_id == app.application_id}
-            baseline = installations.get(app.application_id)
-            if baseline is not None and baseline.status == "active":
-                releases.add(baseline.installed_release_digest)
-            for digest in releases:
-                if self.store.release_owns_source(app.application_id, digest, ref):
-                    matches.append(app.application_id)
-                    break
-        matches = sorted(set(matches))
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        def unavailable(exc: NavigationProjectionUnavailable) -> dict:
+            reason = ("ApplicationRegistryPreparing" if exc.reason_code in {
+                "source_profile_unprepared", "operation_profile_unprepared", "registry_rebuilding",
+            } else "ApplicationRegistryUnavailable")
+            return {"schema": "adaos.application.lifecycle_source.v1", "available": False,
+                    "reason": reason, "registry_reason": exc.reason_code,
+                    "summary": "Current Application owner observation is not available; retry the observation.",
+                    "source_ref": f"{source_kind}:{source_id}"}
+
+        try:
+            matches = self.store.list_source_applications(
+                source_kind, source_id,
+                require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False)),
+            )
+        except NavigationProjectionUnavailable as exc:
+            return unavailable(exc)
         if len(matches) != 1:
             return {"schema": "adaos.application.lifecycle_source.v1", "available": False,
                     "reason": "ApplicationNotRegistered" if not matches else "ApplicationOwnershipAmbiguous",
                     "summary": "No unique Core Application owner is registered for this source.",
                     "source_ref": f"{source_kind}:{source_id}"}
-        return self.snapshot(matches[0], webspace_id=webspace_id)
+        try:
+            return self.snapshot(matches[0].application_id, webspace_id=webspace_id)
+        except NavigationProjectionUnavailable as exc:
+            return unavailable(exc)
 
     def operations(self, application_id: str, *, limit: int = 50) -> dict:
         """Correlated, bounded, redacted history over existing journals."""
         self.store.get_application(application_id)
         records = []
-        for op in self.store.list_operations(application_id):
+        for op in self.store.list_operations(application_id,
+                require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False))):
             records.append({"operation_id": op.operation_id, "source": "application", "action": op.plan.get("action", op.kind),
                 "status": op.status, "summary": op.plan.get("summary") or op.plan.get("review_summary") or op.kind,
                 "updated_at": op.updated_at, "recovery_reason": "ExactCoreRecoveryRequired" if op.recovery_reason else None,
@@ -306,8 +317,8 @@ class ApplicationLifecycleService:
         integrity = dict(runtime_revisions or {})
         if integrity.get("status") in {"unavailable", "drift"} and admission in {"admitted", "expiring"}:
             admission, reason = "unavailable", "RuntimeIntegrityUnavailable"
-        operations = self.store.list_operations(application_id, latest_only=True)
-        operation = next(iter(operations), None)
+        operation = self.store.latest_application_operation(application_id,
+            require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False)))
         from .materialization import request_path, _materialization_identity
         path = request_path(self.state, application_id)
         materialization_record = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
@@ -358,8 +369,6 @@ class ApplicationLifecycleService:
         removable = bool((application.protection or {}).get("active_installation_removable", not protected))
         exact = bool(candidate and candidate_reason == "ExactCandidate")
         usable = admission in {"admitted", "expiring"}
-        trial_in_another_webspace = (is_beta and admission_fact["admission_kind"] == "temporary_trial"
-                                     and selected.webspace_id != webspace_id)
         reviewable_beta = (is_beta and exact and candidate.status in {"trial", "accepted"}
             and transition is None and admission in {"expired", "expiring", "admitted"}
             and (activation.get("health_evidence") or {}).get("status") == "passed"
@@ -392,8 +401,7 @@ class ApplicationLifecycleService:
         else:
             promote_reason = publication_blocker["error"] if publication_blocker else "ExactHealthyCandidateRequired"
         actions = {
-            "open": _action(usable and not trial_in_another_webspace,
-                "TrialPlacedInAnotherWebspace" if usable and trial_in_another_webspace else reason, "applications.read"),
+            "open": _action(usable, reason, "applications.read"),
             "renew_beta": _action(reviewable_beta and not installed_beta
                 and admission in {"expiring", "expired"},
                 "BetaRenewalNotDue" if reviewable_beta and not installed_beta and admission == "admitted"

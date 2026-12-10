@@ -23,41 +23,39 @@ pytestmark = pytest.mark.anyio
 
 
 async def test_webio_receiver_metadata_prefers_live_room(monkeypatch) -> None:
-    captured: dict[str, object] = {}
+    from adaos.services.yjs import doc as ydoc_module
+    from adaos.services.yjs import branch_read_model
 
     class _Doc:
         class _Map:
-            def to_json(self) -> str:
-                return (
-                    '{"webio":{"receivers":{"telemetry_feed":'
-                    '{"budget":{"maxPayloadBytes":1024},'
-                    '"route":{"owner":"skill:telemetry_skill"}}}}}'
-                )
+            def __init__(self, name):
+                self.name = name
+
+            def get(self, key):
+                if self.name == "ui":
+                    return None
+                assert key == "webio"
+                return {"receivers": {"telemetry_feed": {
+                    "budget": {"maxPayloadBytes": 1024},
+                    "route": {"owner": "skill:telemetry_skill"},
+                }}}
+
+            def to_json(self):
+                pytest.fail("receiver lookup must not convert the entire data map")
 
         def get_map(self, name: str) -> object:
-            assert name == "data"
-            return self._Map()
+            assert name in {"ui", "data"}
+            return self._Map(name)
 
-    class _Session:
-        async def __aenter__(self) -> _Doc:
-            return _Doc()
-
-        async def __aexit__(self, *_args: object) -> None:
-            return None
-
-    def _async_get_ydoc(*args: object, **kwargs: object) -> _Session:
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-        return _Session()
-
-    monkeypatch.setattr(router_service_module, "async_get_ydoc", _async_get_ydoc)
+    monkeypatch.setattr(ydoc_module, "_resolve_live_room", lambda ws: types.SimpleNamespace(ydoc=_Doc()))
+    monkeypatch.setattr(ydoc_module, "_can_access_live_room_directly", lambda room: True)
+    async def forbidden(*args, **kwargs):
+        pytest.fail("a live room must not launch a detached replay")
+    monkeypatch.setattr(branch_read_model, "_capture_update_bytes", forbidden)
 
     metadata = await router_service_module._read_webio_receiver_metadata("desktop", "telemetry_feed")
 
     assert metadata["budget"] == {"maxPayloadBytes": 1024}
-    assert captured["kwargs"]["read_only"] is True
-    assert captured["kwargs"]["prefer_live_room"] is True
-    assert captured["kwargs"]["load_mark_roots"] == ["data"]
 
 
 async def test_static_voice_chat_receiver_budget_allows_builder_history_tail() -> None:

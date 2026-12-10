@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,14 @@ RECOVERABLE_PUBLICATION_ACTIONS = frozenset({
 })
 
 QUEUED_PUBLICATION_TARGETS = {"publish_prerelease": "candidate_id", "publish_to_registry": "release_digest"}
+
+
+def is_checkpoint_trial(action: str, intent: Mapping[str, Any]) -> bool:
+    """Both frozen-source and accepted Automation Trials have a durable basis."""
+    return action == "create_trial" and any(
+        isinstance(intent.get(key), Mapping) and bool(intent[key])
+        for key in ("source_checkpoint", "workflow_basis")
+    )
 
 
 class ApplicationDevelopmentError(RuntimeError):
@@ -63,10 +72,13 @@ def _publication_preflight_rejection(error):
                 result["development_ticket_id"] = ticket_id
             return result
         if isinstance(cause, (DefaultDistributionPreflightError, TrialPermissionReviewRequired)):
-            return {'ok': False, 'status': 'qualification_required', 'message': str(cause),
+            result = {'ok': False, 'status': 'qualification_required', 'message': str(cause),
                     'error': {'code': cause.code, 'message': str(cause),
                     'requirements': list(cause.requirements)[:16]},
                     'recovery': {'action': 'prepare_verified_candidate', 'requires_user_review': True}}
+            if isinstance(cause, TrialPermissionReviewRequired) and cause.review:
+                result['error'].update(review=cause.review, requirements=list(cause.requirements))
+            return result
         cause = cause.__cause__
         if cause is None:
             break
@@ -131,6 +143,45 @@ class ApplicationDevelopmentCoordinator:
         from .store import ApplicationStore
         ApplicationStore(self.state_dir).record_development_progress(operation)
         atomic_write_json(path, dict(operation))
+
+    def _execution_lease(self, operation_id: str):
+        identity = hashlib.sha256(self._identity(operation_id, "operation_id").encode()).hexdigest()
+        return mutation_lock(self.root_path / "execution-leases" / f"{identity}.lock", timeout_s=.25)
+
+    @contextmanager
+    def _observe_progress(self, operation: dict):
+        source_trial = is_checkpoint_trial(operation["action"], operation["intent"])
+        if not (source_trial or operation.get("queued_for_core")):
+            yield
+            return
+        from adaos.services.artifact_pipeline.source_validation import observe_source_test_suites
+
+        def report(stage: str, suite: dict | None = None) -> None:
+            if operation.get("stage") == stage and operation.get("test_suite") == suite:
+                return
+            with mutation_lock(self.lock_path, timeout_s=30.0):
+                current = self.get(operation["operation_id"])
+                current.update(stage=stage, revision=current["revision"] + 1, updated_at=utc_now())
+                if suite:
+                    current["test_suite"] = suite
+                else:
+                    current.pop("test_suite", None)
+                if stage == "publishing":
+                    current["effects_started"] = True
+                self._persist(self._path(current["operation_id"]), current)
+                operation.clear()
+                operation.update(current)
+
+        def report_suite(ref: str, index: int, total: int) -> None:
+            if operation.get("stage") == "testing":
+                report("testing", {"ref": ref, "index": index, "total": total})
+
+        token = _PUBLICATION_PROGRESS.set(report)
+        try:
+            with observe_source_test_suites(report_suite):
+                yield
+        finally:
+            _PUBLICATION_PROGRESS.reset(token)
 
     @staticmethod
     def _read(path: Path) -> dict[str, Any]:
@@ -240,6 +291,26 @@ class ApplicationDevelopmentCoordinator:
             values.append(stat_bound_projection(path, self.root_path / 'publication-summary-cache' / path.name, project))
         return values
 
+    def source_trial_summaries(self, scopes: set[tuple[str, str]], *, subnet_id: str):
+        """Recover exact completed Trials for unresolved local review notices."""
+        from .read_cache import stat_bound_projection
+        from .source_trial_review import completed_checkpoint
+
+        applications = {app for app, _ in scopes}
+        for summary in self.summaries():
+            if (summary["action"] != "create_trial" or summary["status"] != "succeeded"
+                    or summary["subnet_ref"] != "subnet:" + subnet_id
+                    or summary["application_id"] not in applications):
+                continue
+            path = self._path(summary["operation_id"])
+            # Both explicit Project checkpoints and frozen Automation bases
+            # are completed source Trials. Retire the old empty projections.
+            facts = stat_bound_projection(path, self.root_path / "source-review-cache-v2" / path.name,
+                                          lambda: completed_checkpoint(self._read(path)))
+            if (facts and facts["subnet_id"] == subnet_id
+                    and (facts["application_id"], facts["activation_target"]["webspace_id"]) in scopes):
+                yield facts
+
     def find_idempotency(self, key: str) -> dict[str, Any] | None:
         path = self._idempotency_path(self._identity(key, "idempotency_key"))
         if not path.is_file():
@@ -301,6 +372,17 @@ class ApplicationDevelopmentCoordinator:
                     raise ApplicationDevelopmentError(
                         "idempotency key names another development authority or intent"
                     )
+                # Older Core versions stopped before capturing the immutable
+                # release/package for the owner's decision. An exact owner
+                # retry can qualify its saved source again to recover that PA.
+                prior_error = (existing.get("result") or {}).get("error") or {}
+                if (is_checkpoint_trial(action_id, intent) and existing["status"] == "failed"
+                        and intent.get("permission_decision") is None
+                        and prior_error.get("code") == "trial_permission_approval_required"
+                        and not prior_error.get("review") and not existing.get("queued_for_core")):
+                    existing.update(status="planned", stage="queued", queued_for_core=True, effects_started=False,
+                                    revision=existing["revision"] + 1, updated_at=utc_now(), recovery_reason=None, result={})
+                    self._persist(path, existing)
                 if existing.get("queued_for_core") or existing["status"] in {"succeeded", "failed"}:
                     return existing
                 raise ApplicationDevelopmentOutcomeUnknown(
@@ -356,23 +438,32 @@ class ApplicationDevelopmentCoordinator:
             operation.update(status="applying", revision=2, updated_at=utc_now())
             self._persist(path, operation)
         try:
-            with reviewed_publication(operation):
+            source_trial = is_checkpoint_trial(action_id, bounded_intent)
+            lease = self._execution_lease(operation_id) if source_trial else nullcontext()
+            with lease, self._observe_progress(operation), reviewed_publication(operation):
                 result = dict(callback())
         except PublicationReviewRequired as exc:
             result = exc.result()
         except Exception as exc:
             rejection = _publication_preflight_rejection(exc)
+            if rejection:
+                from .source_trial_review import prepare_ticket
+                prepare_ticket(self.state_dir, operation, rejection)
             with mutation_lock(self.lock_path, timeout_s=30.0):
                 operation.update(
                     status="failed" if rejection else "unknown",
                     recovery_reason=rejection['error']['code'] if rejection else f"outcome_unknown:{type(exc).__name__}:{exc}"[:1000],
-                    revision=3,
+                    revision=operation["revision"] + 1,
                     updated_at=utc_now(),
                 )
                 if rejection:
                     operation['result'] = rejection
+                    if rejection.get('recovery', {}).get('action') == 'review_trial_permissions':
+                        operation['stage'] = 'awaiting_permission'
                 self._persist(path, operation)
             if rejection:
+                from .source_trial_review import deliver_request
+                deliver_request(self.state_dir, rejection)
                 return operation
             raise
         terminal = "succeeded" if bool(result.get("ok", True)) and not result.get("error") else "failed"
@@ -381,7 +472,7 @@ class ApplicationDevelopmentCoordinator:
                 status=terminal,
                 result=result,
                 recovery_reason=None if terminal == "succeeded" else str(result.get("error") or result.get("status") or "adapter_rejected"),
-                revision=3,
+                revision=operation["revision"] + 1,
                 updated_at=utc_now(),
             )
             self._persist(path, operation)
@@ -423,10 +514,49 @@ class ApplicationDevelopmentCoordinator:
         queued_only: bool = False,
     ) -> dict[str, Any]:
         """Retry one stored intent after its bounded adapter outcome became unknown."""
-        identity = hashlib.sha256(self._identity(operation_id, "operation_id").encode()).hexdigest()
-        with mutation_lock(self.root_path / "execution-leases" / f"{identity}.lock", timeout_s=.25):
+        with self._execution_lease(operation_id):
             return self._recover(operation_id, actor_ref=actor_ref, subnet_ref=subnet_ref,
                 capability=capability, callback=callback, queued_only=queued_only)
+
+    def apply_source_trial_permission(self, ticket_id: str) -> dict[str, Any]:
+        """Queue the original frozen Trial only for its recorded package decision."""
+        from adaos.services.development_tickets import DevelopmentTicketService
+        ticket = DevelopmentTicketService(state_dir=self.state_dir).get_ticket(ticket_id)
+        if not ticket:
+            raise ApplicationDevelopmentError("The source Trial permission ticket is unavailable")
+        metadata = ticket["metadata"]
+        operation_id = metadata["source_trial_operation_id"]
+        decision = metadata.get("publication_permission_decision") or {}
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            operation = self.get(operation_id)
+            if operation.get("source_trial_permission") == decision and decision:
+                return operation
+            result = operation.get("result") or {}
+            error = result.get("error") or {}
+            review = error.get("review") or {}
+            action_id = str(decision.get("approval_id") or "").removeprefix("pending-action:")
+            if (not is_checkpoint_trial(operation["action"], operation["intent"])
+                    or operation["status"] != "failed" or error.get("code") != "trial_permission_approval_required"
+                    or result.get("development_ticket_id") != ticket["ticket_id"]
+                    or decision.get("actor") != operation["actor_ref"] or type(decision.get("approved")) is not bool
+                    or sorted(metadata.get("declared_permissions") or []) != sorted(error.get("requirements") or [])
+                    or decision.get("task_id") != operation_id or decision.get("package_digest") != review.get("package_digest")
+                    or not any(ref.get("id") == action_id and ref.get("status") == "responded"
+                               and ref.get("package_digest") == review.get("package_digest") and ref.get("task_id") == operation_id
+                               for ref in ticket.get("pending_action_refs", ()))):
+                raise ApplicationDevelopmentError("The permission decision does not match the blocked source Trial")
+            operation["source_trial_permission"] = dict(decision)
+            if decision["approved"]:
+                operation["source_trial_review"] = {"reviewed_release_digest": review["release_digest"],
+                                                    "reviewed_permissions": sorted(error["requirements"])}
+                operation.update(queued_for_core=True, status="planned", stage="queued", effects_started=False,
+                                 recovery_reason=None, result={})
+            else:
+                operation.update(stage="permission_denied", recovery_reason="trial_permission_refused",
+                                 result={"ok": False, "status": "permission_denied", "development_ticket_id": ticket["ticket_id"]})
+            operation.update(revision=operation["revision"] + 1, updated_at=utc_now())
+            self._persist(self._path(operation_id), operation)
+            return operation
 
     def queue_publication_recovery(self, operation_id: str, *, actor_ref: str,
                                    subnet_ref: str, capability: str) -> dict[str, Any]:
@@ -514,36 +644,17 @@ class ApplicationDevelopmentCoordinator:
                 updated_at=utc_now(),
             )
             self._persist(self._path(operation_id), operation)
-        def report(stage: str, suite: dict | None = None) -> None:
-            if operation.get("stage") == stage and operation.get("test_suite") == suite:
-                return
-            with mutation_lock(self.lock_path, timeout_s=30.0):
-                current = self.get(operation_id)
-                current.update(stage=stage, revision=current["revision"] + 1, updated_at=utc_now())
-                if suite:
-                    current["test_suite"] = suite
-                else:
-                    current.pop("test_suite", None)
-                if stage == "publishing":
-                    current["effects_started"] = True
-                self._persist(self._path(operation_id), current)
-                operation.clear()
-                operation.update(current)
-
-        def report_suite(ref: str, index: int, total: int) -> None:
-            if operation.get("stage") == "testing":
-                report("testing", {"ref": ref, "index": index, "total": total})
-
-        from adaos.services.artifact_pipeline.source_validation import observe_source_test_suites
-        progress = _PUBLICATION_PROGRESS.set(report if operation.get("queued_for_core") else None)
         try:
-            with reviewed_publication(operation), observe_source_test_suites(report_suite if operation.get("queued_for_core") else None):
+            with self._observe_progress(operation), reviewed_publication(operation):
                 result = dict(callback(operation))
         except PublicationReviewRequired as exc:
             result = exc.result()
         except Exception as exc:
             rejection = _publication_preflight_rejection(exc) if (not operation.get("effects_started")
                 or operation["action"] == "publish_to_registry" and operation.get("stage") == "testing") else None
+            if rejection:
+                from .source_trial_review import prepare_ticket
+                prepare_ticket(self.state_dir, operation, rejection)
             with mutation_lock(self.lock_path, timeout_s=30.0):
                 current = self.get(operation_id)
                 if (rejection and rejection["error"]["code"] == "CandidateTestEnvironmentChanged"
@@ -564,12 +675,14 @@ class ApplicationDevelopmentCoordinator:
                 )
                 if rejection:
                     current['result'] = rejection
+                    if rejection.get('recovery', {}).get('action') == 'review_trial_permissions':
+                        current['stage'] = 'awaiting_permission'
                 self._persist(self._path(operation_id), current)
             if rejection:
+                from .source_trial_review import deliver_request
+                deliver_request(self.state_dir, rejection)
                 return current
             raise
-        finally:
-            _PUBLICATION_PROGRESS.reset(progress)
         terminal = "succeeded" if bool(result.get("ok", True)) and not result.get("error") else "failed"
         with mutation_lock(self.lock_path, timeout_s=30.0):
             current = self.get(operation_id)

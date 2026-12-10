@@ -79,7 +79,8 @@ def test_node_delivery_waits_for_all_main_qualification_jobs() -> None:
     ([None], True, "failed"),
     (["success"], False, "superseded"),
 ])
-def test_core_delivery_requires_visible_job_receipts(observations, current, expected) -> None:
+@pytest.mark.parametrize("observed_job", ["quick_tests", "realtime_contracts"])
+def test_core_delivery_requires_visible_job_receipts(observations, current, expected, observed_job) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is required for the GitHub Actions script")
@@ -87,7 +88,10 @@ def test_core_delivery_requires_visible_job_receipts(observations, current, expe
     producer = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))
     delivery = yaml.safe_load((workflows / "core-delivery.yml").read_text(encoding="utf-8"))
     script = next(step["with"]["script"] for step in delivery["jobs"]["deliver-nodes"]["steps"] if step.get("id") == "admission")
-    names = [producer["jobs"][key]["name"] for key in ("quick_tests", "skills_tests", "builder_contracts", "record-qualification")]
+    keys = ("quick_tests", "skills_tests", "builder_contracts", "realtime_contracts", "record-qualification")
+    names = [producer["jobs"][key]["name"] for key in keys]
+    names.remove(producer["jobs"][observed_job]["name"])
+    names.insert(0, producer["jobs"][observed_job]["name"])
     harness = """
         const [script, observations, head, names] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
         const run = {id: 42, head_branch: 'dev2027', head_sha: 'tested'};

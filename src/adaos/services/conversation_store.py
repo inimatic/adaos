@@ -14,7 +14,7 @@ from adaos.services.conversation_action_semantics import validate_effect_asserti
 from adaos.services import conversation_interaction_updates as interaction_updates
 
 
-_CONVERSATION_SCHEMA_VERSION = 4
+_CONVERSATION_SCHEMA_VERSION = 8
 
 
 def _publish_interaction_projection_invalidation(kind: str) -> None:
@@ -177,6 +177,22 @@ _SCHEMA = (
         UNIQUE (conversation_id, seq),
         UNIQUE (conversation_id, idempotency_key)
     );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_inference_turns (
+        source_id TEXT PRIMARY KEY, reply_id TEXT NOT NULL UNIQUE,
+        job_id TEXT NOT NULL, step INTEGER NOT NULL, reason TEXT NOT NULL, revision INTEGER NOT NULL,
+        opened_at REAL NOT NULL, language TEXT NOT NULL, principal TEXT NOT NULL,
+        pid INTEGER NOT NULL, birth INTEGER NOT NULL, route_json TEXT,
+        external_id TEXT, delivered_revision INTEGER NOT NULL DEFAULT 0, web_revision INTEGER NOT NULL DEFAULT 0,
+        inflight_json TEXT, next_at REAL NOT NULL, lease_token TEXT, lease_until REAL NOT NULL DEFAULT 0,
+        delivery_done INTEGER NOT NULL DEFAULT 0, abandoned_since REAL, delivery_outcome TEXT,
+        recovery_json TEXT, observe_after REAL NOT NULL DEFAULT 0
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_conversation_inference_due
+        ON conversation_inference_turns(delivery_done,next_at);
     """,
     """
     CREATE TABLE IF NOT EXISTS conversation_transport_ingress (
@@ -456,6 +472,8 @@ _SCHEMA = (
     CREATE INDEX IF NOT EXISTS idx_conversation_responses_interaction
     ON conversation_interaction_responses(interaction_id, created_at);
     """,
+    """CREATE INDEX IF NOT EXISTS idx_conversation_responses_actor_recent
+       ON conversation_interaction_responses(actor_id, created_at DESC);""",
     """
     CREATE TABLE IF NOT EXISTS conversation_interaction_dispatches (
         dispatch_id TEXT PRIMARY KEY,
@@ -545,6 +563,10 @@ _RETENTION_REDACTION_COLUMNS = (
 )
 _MESSAGE_THREAD_COLUMNS = (("thread_id", "TEXT"),)
 _SCHEMA_COLUMN_MIGRATIONS = {
+    "conversation_inference_turns": (
+        ("abandoned_since", "REAL"), ("delivery_outcome", "TEXT"),
+        ("recovery_json", "TEXT"), ("observe_after", "REAL NOT NULL DEFAULT 0"),
+    ),
     "conversation_conversations": _RETENTION_REDACTION_COLUMNS,
     "conversation_messages": _MESSAGE_THREAD_COLUMNS + _RETENTION_REDACTION_COLUMNS,
     "conversation_memory_items": _RETENTION_REDACTION_COLUMNS,
@@ -4387,12 +4409,15 @@ def set_active_dialog_channel(
     status: str = "active",
     meta: Mapping[str, Any] | None = None,
     ts: float | None = None,
+    snapshot_at: float | None = None,
+    explicit_selection: bool = False,
 ) -> bool:
+    """Keep the latest selection when an asynchronous desktop projection arrives late."""
     if not ensure_schema():
         return False
     ws = str(webspace_id or "").strip() or "default"
     cid = str(channel_id or "").strip() or "general"
-    now = float(ts or time.time())
+    now = float(snapshot_at if snapshot_at is not None else (ts or time.time()))
     normalized_conversation_id = str(conversation_id or "").strip() or None
     normalized_agent_id = str(active_agent_id or "").strip() or None
     normalized_status = str(status or "active").strip() or "active"
@@ -4408,7 +4433,7 @@ def set_active_dialog_channel(
             """,
             (ws,),
         ).fetchone()
-        if current is not None:
+        if current is not None and not explicit_selection:
             current_meta = _json_load(current["meta_json"], {})
             comparable_current_meta = (
                 dict(current_meta) if isinstance(current_meta, Mapping) else {}
@@ -4450,6 +4475,11 @@ def set_active_dialog_channel(
                 status=excluded.status,
                 updated_at=excluded.updated_at,
                 meta_json=excluded.meta_json
+            WHERE ? OR excluded.updated_at > conversation_active_dialog_channels.updated_at
+                OR (excluded.updated_at = conversation_active_dialog_channels.updated_at
+                    AND excluded.channel_id = conversation_active_dialog_channels.channel_id
+                    AND excluded.active_agent_id IS conversation_active_dialog_channels.active_agent_id
+                    AND excluded.conversation_id IS conversation_active_dialog_channels.conversation_id)
             """,
             (
                 ws,
@@ -4459,6 +4489,7 @@ def set_active_dialog_channel(
                 normalized_status,
                 now,
                 meta_json,
+                snapshot_at is None,
             ),
         )
         con.commit()
@@ -5019,6 +5050,139 @@ def get_message(message_id: str) -> dict[str, Any] | None:
             (token,),
         ).fetchone()
     return _row_to_message(row) if row is not None else None
+
+
+def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner: str,
+                    include_discussion: bool = False, discussion_source_allowed=None) -> dict[str, Any] | None:
+    """Read one committed turn and at most six same-topic predecessors from ledger columns."""
+    if not ensure_schema():
+        return None
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            """SELECT m.message_id AS source_message_id, m.conversation_id, m.thread_id, m.text, m.seq, m.meta_json
+               FROM conversation_messages m JOIN conversation_conversations c USING (conversation_id)
+               WHERE m.message_id=? AND m.webspace_id=? AND m.channel_id=? AND m.owner=?
+                 AND c.owner=m.owner AND m.role='user' AND m.redaction_state='active'""",
+            (message_id, webspace_id, channel_id, owner),
+        ).fetchone()
+        if row is None or not row["thread_id"]:
+            return None
+        history = con.execute(
+            """SELECT message_id AS id, role, substr(text, 1, 768) AS text FROM conversation_messages
+               WHERE conversation_id=? AND thread_id=? AND webspace_id=? AND owner=? AND channel_id=?
+                 AND seq<? AND redaction_state='active' AND role IN ('user','hub','agent','assistant')
+                 AND message_id NOT LIKE 'm.builder.accepted.%' ORDER BY seq DESC LIMIT 6""",
+            (row["conversation_id"], row["thread_id"], webspace_id, owner, channel_id, row["seq"]),
+        ).fetchall()
+        discussion = None
+        if include_discussion and callable(discussion_source_allowed) and str(row["thread_id"]).startswith("prompt-project:"):
+            # The transcript remains in its owner. Supply a bounded migration/
+            # recovery window of author evidence, not an unrestricted SQL or
+            # history tool. Distinguish incomplete history from an empty draft.
+            from adaos.services.builder.discussion import MAX_BYTES, MAX_SOURCES
+            predecessors = con.execute(
+                """SELECT message_id AS id, substr(text,1,4000) AS text, length(text)>4000 AS clipped, meta_json
+                   FROM conversation_messages
+                   WHERE conversation_id=? AND thread_id=? AND webspace_id=? AND owner=? AND channel_id=?
+                     AND seq<? AND redaction_state='active' AND role='user'
+                   ORDER BY seq DESC LIMIT ?""",
+                (row["conversation_id"], row["thread_id"], webspace_id, owner, channel_id, row["seq"], MAX_SOURCES + 1),
+            ).fetchall()
+            discussion = {"complete": len(predecessors) <= MAX_SOURCES, "messages": []}
+            for item in predecessors[:MAX_SOURCES]:
+                if not discussion_source_allowed(_json_load(item["meta_json"], {})):
+                    discussion["complete"] = False
+                    continue
+                candidate = {"id": item["id"], "text": item["text"] or ""}
+                if item["clipped"]:
+                    discussion["complete"] = False
+                discussion["messages"].insert(0, candidate)
+                if len(json.dumps(discussion, ensure_ascii=False).encode()) > MAX_BYTES:
+                    discussion["messages"].pop(0)
+                    discussion["complete"] = False
+                    break
+    topic = {"conversation_id": row["conversation_id"], "thread_id": row["thread_id"]}
+    messages = [dict(item) for item in reversed(history)]
+    messages.append({"id": message_id, "role": "user"})
+    return {**topic, "source_message_id": message_id, "text": row["text"],
+            "conversation_context": {**topic, "messages": messages},
+            **({"route_resolution": "registry_busy"} if channel_id == "builder" and
+               _json_load(row["meta_json"], {}).get("builder_route_resolution") == "registry_busy" else {}),
+            **({"discussion_context": discussion} if discussion is not None else {})}
+
+
+def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_id: str,
+                             webspace_id: str, channel_id: str, owner: str, actor_id: str,
+                             user_ref: str, focus_ref: str) -> list[dict[str, Any]]:
+    """Observe three earlier, admitted choices for the participant in this exact topic."""
+    if not ensure_schema():
+        return []
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            """SELECT d.status, json_extract(r.payload_json, '$.consumed_command.value') AS operation,
+                      CASE WHEN json_extract(r.payload_json, '$.consumed_command.value')='builder.prototype.edit'
+                           THEN json_extract(i.payload_json, '$.metadata.decision_context.change_ref') END AS change_ref,
+                      CASE WHEN json_extract(r.payload_json, '$.consumed_command.value')='builder.prototype.edit'
+                           THEN json_extract(i.payload_json, '$.metadata.decision_context.prototype_revision') END AS base_revision,
+                      json_extract(d.payload_json, '$.outcome.receipt_ref') AS receipt_ref,
+                      json_extract(d.payload_json, '$.outcome.attempt_id') AS attempt_id,
+                      json_extract(d.payload_json, '$.outcome.reason_code') AS reason_code,
+                      CASE WHEN d.status='input_required' THEN json_extract(d.payload_json, '$.outcome.requested_input') END
+                        AS requested_input
+                 FROM conversation_messages m
+                 JOIN conversation_interactions i ON i.conversation_id=m.conversation_id AND i.owner=m.owner
+                 JOIN conversation_interaction_responses r ON r.interaction_id=i.interaction_id AND r.actor_id=?
+                 JOIN conversation_interaction_dispatches d ON d.response_id=r.response_id
+                 JOIN conversation_messages origin ON origin.message_id=json_extract(i.payload_json, '$.metadata.decision_context.source_message_id')
+                WHERE m.message_id=? AND m.conversation_id=? AND m.thread_id=? AND m.webspace_id=?
+                  AND m.channel_id=? AND m.owner=? AND m.role='user' AND m.redaction_state='active'
+                  AND origin.conversation_id=m.conversation_id AND origin.webspace_id=m.webspace_id
+                  AND origin.thread_id=i.thread_id AND origin.channel_id=m.channel_id AND origin.owner=m.owner
+                  AND origin.redaction_state='active' AND origin.seq<m.seq
+                  AND (i.thread_id=m.thread_id OR (d.status='succeeded' AND
+                       json_extract(d.payload_json, '$.outcome.destination_thread_id')=m.thread_id))
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.user_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.focus_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.latest_response_id')=r.response_id
+                  AND json_extract(i.payload_json, '$.metadata.proposal_digest') IS NOT NULL
+                  AND json_extract(r.payload_json, '$.assurance_receipt.admitted')=1
+                  AND julianday(r.created_at)<=julianday(m.created_at, 'unixepoch')
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 3""",
+            (actor_id, message_id, conversation_id, thread_id, webspace_id, channel_id, owner, user_ref, focus_ref),
+        ).fetchall()
+    return [{key: value for key, value in dict(row).items()
+             if isinstance(value, str) and 0 < len(value) <= (1000 if key == "requested_input" else 240)}
+            for row in rows if isinstance(row["operation"], str)]
+
+
+def last_confirmed_topic(*, conversation_id: str, webspace_id: str, owner: str,
+                         actor_id: str, user_ref: str, focus_ref: str) -> dict[str, str] | None:
+    """Restore the latest admitted selection for this exact participant, even after restart."""
+    if not ensure_schema():
+        return None
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            """SELECT i.thread_id AS source_thread_id,
+                      json_extract(d.payload_json, '$.outcome.destination_thread_id') AS thread_id,
+                      json_extract(d.payload_json, '$.outcome.selected_project_ref') AS project_ref
+                 FROM conversation_interaction_responses r
+                 JOIN conversation_interactions i USING(interaction_id)
+                 JOIN conversation_interaction_dispatches d USING(response_id)
+                WHERE r.actor_id=? AND i.owner=? AND i.conversation_id=? AND d.status='succeeded'
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.source_webspace_id')=?
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.user_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.decision_context.focus_ref')=?
+                  AND json_extract(i.payload_json, '$.metadata.latest_response_id')=r.response_id
+                  AND json_extract(r.payload_json, '$.assurance_receipt.admitted')=1
+                  AND json_extract(i.payload_json, '$.metadata.proposal_digest') IS NOT NULL
+                  AND json_type(d.payload_json, '$.outcome.destination_thread_id')='text'
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1""",
+            (actor_id, owner, conversation_id, webspace_id, user_ref, focus_ref),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def confirm_message(message_id: str, *, conversation_id: str, thread_id: str,

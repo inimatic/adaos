@@ -77,6 +77,11 @@ class KeyringVault:
                                connection_state='session_key_missing')
         return key.encode('ascii')
 
+    def queue_cipher(self):
+        # Separate the short-lived request envelopes from the OAuth credential.
+        key = hmac.digest(self._key(), b'AdaOS personal inference queue v1', 'sha256')
+        return Fernet(base64.urlsafe_b64encode(key))
+
     def read(self):
         try:
             if not self.path.exists():
@@ -261,6 +266,8 @@ class ChatGPTAccount:
                 if generation != self.generation:
                     return
                 self.probe = result
+                if result['status'] == 'completed':
+                    self.store.clear_provider_window(self.binding_ref())
             self.notify_connection_changed()
         threading.Thread(target=work, daemon=True, name='context-chat-account-check').start()
         return {'ok': True}
@@ -499,6 +506,7 @@ class ChatGPTAccount:
         text_received = False
         function_calls_received = False
         finished_items = {}
+        streamed_text = []
         payload = {'model': model, 'input': inputs, 'instructions': instructions, 'store': False, 'stream': True}
         if text is not None:
             payload['text'] = text
@@ -506,6 +514,7 @@ class ChatGPTAccount:
             payload['reasoning']={'effort':reasoning_effort}
         if web_search:
             payload['tools'] = [{'type': 'web_search'}]
+            payload['include'] = ['web_search_call.action.sources']
         if tools:
             if web_search or not callable(on_output_items):
                 raise AccountError('ai_tool_response_observer_required')
@@ -538,6 +547,12 @@ class ChatGPTAccount:
                     from .provider_rejection import response_rejection
                     rejection = response_rejection(response, web_search=web_search,
                         output_schema=(text or {}).get('format', {}).get('schema'))
+                    if response.status_code in (429, 503):
+                        from .provider_rejection import retry_at
+                        rejection['before_output'] = True
+                        deadline = retry_at(response.headers.get('Retry-After'))
+                        if deadline is not None:
+                            rejection['retry_at'] = deadline
                     self.store.set_setting('model_rejection:'+model,{**rejection,'observed_at':time.time(),
                         'registration':registration,'effort':reasoning_effort,'web_search':web_search,'reason':'provider_rejected_request'})
                     if response.status_code == 401:
@@ -570,6 +585,8 @@ class ChatGPTAccount:
                     event = json.loads(raw)
                     if event.get('type') == 'response.output_text.delta':
                         text_received = text_received or bool(str(event.get('delta') or '').strip())
+                        if web_search:
+                            streamed_text.append(str(event.get('delta') or ''))
                         yield str(event.get('delta') or '')
                     elif event.get('type') == 'response.output_item.done' and tools:
                         index, item = event.get('output_index'), event.get('item')
@@ -578,6 +595,12 @@ class ChatGPTAccount:
                                 or index in finished_items and finished_items[index] != item):
                             raise AccountError('ai_tool_response_invalid')
                         finished_items[index] = item
+                    elif event.get('type') == 'response.output_item.done' and web_search:
+                        index, item = event.get('output_index'), event.get('item')
+                        if (type(index) is int and 0 <= index < 64 and isinstance(item, dict)
+                                and item.get('type') in {'message', 'web_search_call'}
+                                and len(json.dumps(item).encode('utf-8')) <= 512 * 1024):
+                            finished_items[index] = item
                     elif event.get('type') == 'response.completed':
                         items = (event.get('response') or {}).get('output') or []
                         # Some streaming gateways omit output from the lifecycle
@@ -598,28 +621,21 @@ class ChatGPTAccount:
                         if on_usage:
                             on_usage((event.get('response') or {}).get('usage') or {})
                         if on_citations:
-                            citations, offset = [], 0
-                            for item in (event.get('response') or {}).get('output', []):
-                                if item.get('type') != 'message':
-                                    continue
-                                for part in item.get('content', []):
-                                    if part.get('type') != 'output_text':
-                                        continue
-                                    for annotation in part.get('annotations', []):
-                                        url = annotation.get('url', '')
-                                        parsed = urlsplit(url)
-                                        start, end = annotation.get('start_index'), annotation.get('end_index')
-                                        if annotation.get('type') == 'url_citation' and parsed.scheme in ('https', 'http') and parsed.hostname and not parsed.username and type(start) is int and type(end) is int and 0 <= start < end <= len(part.get('text', '')):
-                                            citations.append({'url': url, 'title': str(annotation.get('title') or parsed.hostname)[:400], 'start_index': offset + start, 'end_index': offset + end})
-                                    offset += len(part.get('text', ''))
-                            on_citations(citations[:100])
+                            from .web_evidence import citations_from_output
+                            retained = [finished_items[index] for index in sorted(finished_items)]
+                            on_citations(citations_from_output(items or retained, streamed_text=''.join(streamed_text),
+                                                               streamed_items=retained))
                         completed = True
                         break
                     elif event.get('type') in ('response.failed', 'response.incomplete', 'error'):
                         error = (event.get('response') or {}).get('error') or event.get('error') or {}
                         code = str(error.get('code') or 'request_failed')
-                        if code in ('subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable'):
-                            raise AccountError('Доступные ресурсы плана исчерпаны. Откройте управление расходом в ChatGPT.')
+                        if code == 'subscription_sharing_usage_limit_exceeded':
+                            raise AccountError('Достигнут лимит личного плана. Откройте управление расходом в ChatGPT.',
+                                provider_rejection={'kind': 'quota', 'code': code, 'http_status': response.status_code})
+                        if code == 'subscription_sharing_usage_unavailable':
+                            raise AccountError('Ресурс личного плана сейчас недоступен. Повторите запрос позже.',
+                                provider_rejection={'kind': 'provider_unavailable', 'code': code, 'http_status': response.status_code})
                         if web_search and code in ('unsupported_tool', 'invalid_tool', 'tool_not_supported', 'invalid_request_error'):
                             raise AccountError('Веб-поиск недоступен для этой модели или аккаунта. Выберите другую модель или выключите поиск в меню «+».')
                         raise AccountError('Запрос OpenAI не завершён. Попробуйте повторить его.')

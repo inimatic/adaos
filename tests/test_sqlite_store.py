@@ -268,6 +268,44 @@ def test_sqlite_process_write_gate_serializes_runtime_writers(tmp_path: Path, mo
     assert snapshot["last_write_gate_wait"]["thread_name"] == "sqlite-write-gate-contender"
 
 
+def test_secondary_persistence_write_gate_respects_explicit_wait_budget(tmp_path: Path) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    with sql.connect() as con:
+        con.execute("CREATE TABLE gate_probe(id INTEGER PRIMARY KEY)")
+        con.commit()
+    holder = sql.connect()
+    holder.execute("BEGIN IMMEDIATE")
+    completed = threading.Event()
+    errors = []
+
+    def contender():
+        with sql.connect() as con:
+            con.set_write_gate_timeout(0.05)
+            try:
+                con.execute("INSERT INTO gate_probe DEFAULT VALUES")
+            except sqlite3.OperationalError as exc:
+                errors.append(str(exc))
+            finally:
+                completed.set()
+
+    thread = threading.Thread(target=contender, name="bounded-navigation-persistence")
+    thread.start()
+    try:
+        # The timeout must happen while the other writer still owns the gate,
+        # not after it commits. A busy_timeout alone cannot achieve that.
+        assert completed.wait(2.0)
+        assert errors and "locked" in errors[0]
+    finally:
+        holder.rollback()
+        holder.close()
+        thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    with sql.connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM gate_probe").fetchone() == (0,)
+        con.execute("INSERT INTO gate_probe DEFAULT VALUES")
+        con.commit()
+
+
 def test_sqlite_process_write_gate_serializes_separate_processes(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_SQLITE_TIMEOUT_S", "0.05")
     monkeypatch.setenv("ADAOS_SQLITE_PROCESS_WRITE_GATE_TIMEOUT_S", "2.0")

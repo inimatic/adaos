@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -132,7 +132,7 @@ class ApplicationService:
     ) -> tuple[Application, ...]:
         return tuple(
             item
-            for item in self.store.list_managed_applications(owner_application_id)
+            for item in self.store.list_managed_applications(owner_application_id, authority_only=True)
             if self._application_is_present(item.application_id)
         )
 
@@ -570,7 +570,7 @@ class ApplicationService:
         return result
 
     def _update_offer(self, application_id, *, channels, subscription, installation,
-                      subscriber_subnet_ref, effective):
+                      subscriber_subnet_ref, effective, release_summary_reader=None):
         """Availability is independent of permission to install automatically.
 
         A pin keeps the effective runtime unchanged. It must not claim that an
@@ -584,8 +584,9 @@ class ApplicationService:
         digest = offer.get("release_digest")
         available = bool(installation and digest and digest != installation.installed_release_digest)
         if available and subscription and subscription.update_policy == "pinned":
-            offered = self.store.get_release_summary(application_id, digest)
-            installed = self.store.get_release_summary(application_id, installation.installed_release_digest)
+            reader = release_summary_reader or self.store.get_release_summary
+            offered = reader(application_id, digest)
+            installed = reader(application_id, installation.installed_release_digest)
             available = Version(offered["version"]) > Version(installed["version"])
         return {**{key: offer.get(key) for key in (
             "application_id", "update_track", "effective_channel", "release_digest", "reason")},
@@ -2732,6 +2733,7 @@ class ApplicationService:
         operation: Mapping[str, Any] | None,
         subscriber_subnet_ref: str | None,
         channels: Mapping[str, Any],
+        prepared_release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Build one bounded catalog row without expanding release closures."""
 
@@ -2753,8 +2755,15 @@ class ApplicationService:
             subscriber_subnet_ref=subscriber_subnet_ref,
             include_release=False,
         )
+        def read_release_summary(app_id: str, release_digest: str) -> dict[str, Any]:
+            prepared = (prepared_release_summaries or {}).get((app_id, release_digest))
+            if prepared is not None:
+                return dict(prepared)
+            return self.store.get_release_summary(app_id, release_digest)
+
         update_offer = self._update_offer(application.application_id, channels=channels,
-            subscription=subscription, installation=installation, subscriber_subnet_ref=subscriber_subnet_ref, effective=effective)
+            subscription=subscription, installation=installation, subscriber_subnet_ref=subscriber_subnet_ref,
+            effective=effective, release_summary_reader=read_release_summary)
         update_available = update_offer["available"]
         release_cache: dict[str, dict[str, Any] | None] = {}
 
@@ -2764,7 +2773,7 @@ class ApplicationService:
                 return None
             if token not in release_cache:
                 try:
-                    release_cache[token] = self.store.get_release_summary(
+                    release_cache[token] = read_release_summary(
                         application.application_id, token
                     )
                 except FileNotFoundError:
@@ -2897,6 +2906,8 @@ class ApplicationService:
         *,
         subscriber_subnet_ref: str | None = None,
         summary: bool = False,
+        _operation_summaries: Mapping[str, Any] | None = None,
+        _release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         application = self.store.get_application(application_id)
         try:
@@ -2909,21 +2920,26 @@ class ApplicationService:
             subscription = self.store.get_subscription(application_id)
         except FileNotFoundError:
             subscription = None
-        runtime_selections = [
-            item
-            for item in self.store.list_runtime_selections()
-            if item.application_id == application_id
+        addressed_selections = getattr(self.store, "list_application_runtime_selections", None)
+        runtime_selections = list(addressed_selections(application_id)) if callable(addressed_selections) else [
+            item for item in self.store.list_runtime_selections() if item.application_id == application_id
         ]
-        operations = (self.store.latest_operation_summaries(application_id) if summary
-                      else self.store.list_operations(application_id))
+        if summary and _operation_summaries is not None:
+            operation = _operation_summaries.get(application_id)
+        else:
+            operations = (self.store.latest_operation_summaries(application_id) if summary
+                          else self.store.list_operations(application_id, latest_only=True))
+            operation = operations[0] if operations else None
         reader = self._read_summary_model if summary else self._read_model
         reader_options = {"channels": self.store.get_channels(application_id).get("channels", {})} if summary else {}
+        if summary and _release_summaries is not None:
+            reader_options["prepared_release_summaries"] = _release_summaries
         model = reader(
             application,
             installation=installation,
             subscription=subscription,
             runtime_selections=runtime_selections,
-            operation=operations[0] if operations else None,
+            operation=operation,
             subscriber_subnet_ref=subscriber_subnet_ref,
             **reader_options,
         )
@@ -2951,6 +2967,31 @@ class ApplicationService:
             model["managed_projects"] = project_summaries
         return model
 
+    def list_summary_models_for_ids(
+        self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
+        release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hydrate only the catalog page selected before model expansion.
+
+        The latest-operation observation is scoped to these identities and
+        read once for this page, never repeated per Application. The startup
+        compatibility profile can still need its explicit historical rebuild.
+        """
+        if not application_ids:
+            return []
+        wanted = frozenset(application_ids)
+        operations = {
+            item["application_id"]: item for item in self.store.latest_operation_summaries(application_ids=wanted)
+        }
+        return [
+            self.get_model(
+                application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=True,
+                _operation_summaries=operations,
+                _release_summaries=release_summaries,
+            )
+            for application_id in application_ids
+        ]
+
     def list_models(
         self,
         *,
@@ -2973,7 +3014,7 @@ class ApplicationService:
         if summary:
             operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
         else:
-            for operation in self.store.list_operations():
+            for operation in self.store.list_operations(latest_only=True):
                 operations.setdefault(operation.application_id, operation)
         channel_sets = self.store.list_channel_sets() if summary else {}
         models: list[dict[str, Any]] = []

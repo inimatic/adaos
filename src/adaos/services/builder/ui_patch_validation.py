@@ -6,6 +6,7 @@ owned by its normal admission/revision/validation pipeline.
 from __future__ import annotations
 import copy
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
 from .expression_contract import expression_contract, expression_findings
 from .semantic_ui import _schema, _widget_candidates
 from .traceability import digest
@@ -164,7 +165,8 @@ def preview_patch(document, operations, *, expected_digest, write_refs):
                     raise ValueError(f'Property parent {part!r} does not exist as a dictionary')
             target[path[-1]]=copy.deepcopy(row['value'])
         for error in Draft202012Validator(_schema('webui.v1.schema.json')).iter_errors(candidate):
-            findings.append({'code':'webui.schema.invalid','path':list(error.absolute_path),'message':error.message})
+            cause = best_match([error])
+            findings.append({'code':'webui.schema.invalid','path':list(cause.absolute_path),'message':cause.message})
             if len(findings)>=12:break
         findings.extend(expression_findings(candidate,path='webui'))
         from adaos.services.ui_capabilities import validate_webui_capabilities

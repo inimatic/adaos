@@ -140,13 +140,28 @@ class OperationRegistry:
     def project_application_events(self, limit=PAGE_SIZE):
         from .applications.operation_metadata import application_metadata
         parent = self.state / "applications" / "operation_events"
+        # Older projections consumed source Trial events without indexing them.
+        # Catch them up in bounded pages after current operations are visible.
+        history = "applications:source-trial-history"
         with self.connect() as db:
             start = self.cursor(db, "applications")["seq"]
-            if not (parent / f"{start + 1:020d}.json").is_file():
+            saved = self.cursor(db, history)
+            if (saved["epoch"] and saved["seq"] >= int(saved["epoch"])
+                    and not (parent / f"{start + 1:020d}.json").is_file()):
                 return 0
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 start = self.cursor(db, "applications")["seq"]
+                saved = self.cursor(db, history)
+                if not saved["epoch"]:
+                    self.advance(db, history, str(start), 0)
+                    saved = {"epoch": str(start), "seq": 0}
+                historical = not (parent / f"{start + 1:020d}.json").is_file()
+                if historical:
+                    start = saved["seq"]
+                    limit = min(limit, int(saved["epoch"]) - start)
+                    if limit <= 0:
+                        return 0
                 end = start
                 for seq in range(start + 1, start + limit + 1):
                     try:
@@ -155,11 +170,16 @@ class OperationRegistry:
                         break
                     if event["sequence"] != seq:
                         raise ValueError("Application journal sequence mismatch")
-                    row = application_metadata(event["operation"], self.node_id, self.subnet_id)
-                    if row is not None:
-                        self.store(db, row)
+                    operation = event["operation"]
+                    if not historical or operation.get("action") == "create_trial":
+                        row = application_metadata(operation, self.node_id, self.subnet_id)
+                        if row is not None:
+                            self.store(db, row)
                     end = seq
-                self.advance(db, "applications", "", end)
+                if historical:
+                    self.advance(db, history, saved["epoch"], end)
+                else:
+                    self.advance(db, "applications", "", end)
                 return end - start
 
     def _page(self, db, since, peer, *, upstream):

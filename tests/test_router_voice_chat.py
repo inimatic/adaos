@@ -246,6 +246,7 @@ async def _router_test_lifecycle(monkeypatch, anyio_backend):
         return _AsyncDoc(documents.setdefault(str(webspace_id), _Doc()))
 
     monkeypatch.setattr(RouterService, "start", tracked_start)
+    monkeypatch.setattr(router_service_module, "selected_application", lambda *args, **kwargs: None)
     monkeypatch.setattr(router_service_module, "async_get_ydoc", document)
     monkeypatch.setattr(router_service_module, "async_read_ydoc", document)
     monkeypatch.setattr(router_service_module, "ystore_write_metadata", lambda **kwargs: _MetaCtx())
@@ -1305,7 +1306,10 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
 
     def publish_from_ingress(event):
         if event.type == 'voice.chat.user':
-            with verified_caller(owner):
+            from adaos.services.policy.invocation import verified_invocation
+            with verified_caller(owner), verified_invocation(
+                    request_id="browser-turn", idempotency_key="browser-turn", webspace_id=webspace_id,
+                    conversation_actor_id=owner.ref() if owner else None):
                 publish(event)
         else:
             publish(event)
@@ -1318,19 +1322,9 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     webspace_id = "builder-addressed-ws"
     allow_builder_result = threading.Event()
     acknowledgement_visible = asyncio.Event()
-    if slow_builder:
-        monkeypatch.setattr(router_service_module, "_BUILDER_CHAT_ACK_DELAY_S", 0.01)
-        # Reproduce an acknowledgement lookup racing the optimistic user append.
-        read_message = conversation_store.get_message
-        missed_user_append = []
-
-        def read_during_append(message_id):
-            if not missed_user_append:
-                missed_user_append.append(message_id)
-                return None
-            return read_message(message_id)
-
-        monkeypatch.setattr(conversation_store, "get_message", read_during_append)
+    from adaos.services import conversation_inference, conversation_inference_delivery
+    monkeypatch.setattr(conversation_inference, "VISIBLE_DELAY", .01)
+    accepted = threading.Event()
 
     monkeypatch.setattr(
         router_service_module,
@@ -1357,7 +1351,19 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
 
     def _run_tool(skill, tool, payload, **opts):
         calls.append((skill, tool, dict(payload), dict(opts)))
+        if verified_user and not slow_builder:
+            from adaos.services import conversation_links
+            from adaos.services.policy.invocation import dialog_source_message_id
+            source = dialog_source_message_id(webspace_id)
+            assert source == payload["_meta"]["source_message_id"]
+            original = conversation_store.owned_user_turn(source, webspace_id=webspace_id,
+                                                         channel_id="builder", owner=conversation_links.BUILDER_OWNER)
+            assert original["thread_id"] == conversation_links.builder_intake_thread(webspace_id, owner.ref())
+            assert original["text"] == "Строитель, создадим приложение список покупок"
         if slow_builder:
+            conversation_inference.record(payload["_meta"]["source_message_id"], "confirmed-job", 0,
+                                          "subscription", "ru", owner.ref())
+            accepted.set()
             assert allow_builder_result.wait(timeout=10)
         return {
             "ok": True,
@@ -1407,7 +1413,7 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
         seen_stream.append(ev)
         data = ev.payload.get("data") or {}
         if (ev.payload.get("params") or {}).get("feed_scope") == "agent" and any(
-            str(message.get("id") or "").startswith("m.builder.accepted.") for message in data.get("messages", [])
+            message.get("transient") is True for message in data.get("messages", [])
         ):
             acknowledgement_visible.set()
 
@@ -1475,9 +1481,11 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     )
     if slow_builder:
         try:
+            assert await asyncio.to_thread(accepted.wait, 6)
+            await asyncio.sleep(.02)
+            assert conversation_inference_delivery.reconcile_once(bus)
             await asyncio.wait_for(acknowledgement_visible.wait(), timeout=6)
             await _drain_voice_chat_persist(router)
-            assert missed_user_append == [calls[0][2]["_meta"]["source_message_id"]]
             trace = conversation_store.get_turn_trace(calls[0][2]["_meta"]["turn_trace_id"])
             assert trace["status"] == "started"
         finally:
@@ -1506,6 +1514,12 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     assert conversation_store.get_message(source_message_id)["conversation_id"] == state.conversation_id
     assert all(row["conversation_id"] == state.conversation_id for row in builder_messages)
     assert acknowledgement_visible.is_set() == slow_builder
+    if slow_builder:
+        waiting = [m for ev in seen_stream for m in ev.payload.get("data", {}).get("messages", []) if m.get("transient")]
+        assert waiting and all(m["text"] == conversation_inference.notice("processing","ru") for m in waiting)
+        reply = next(m for m in builder_messages if m.get("text") == "builder draft created")
+        assert reply["id"] == waiting[0]["id"]
+        assert not any(m.get("transient") for m in conversation_store.list_messages(state.conversation_id))
     assert any(
         item.get("from") == "hub" and item.get("text") == "builder draft created"
         for item in builder_messages
@@ -1533,9 +1547,20 @@ async def test_voice_chat_addressed_builder_routes_to_builder_skill(monkeypatch,
     dialog_runtime.reset_all()
 
 
-async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypatch) -> None:
+@pytest.mark.parametrize("runtime", ["workspace", "trial", "catalog_busy"])
+async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypatch, runtime) -> None:
     from adaos.services import conversation_store, dialog_runtime
     from adaos.services.agent_context import get_ctx as actual_ctx
+    from adaos.services.nlu import teacher_confirmation_runtime, voice_control
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A free Builder turn reached a text matcher or Rasa")
+
+    monkeypatch.setattr(voice_control, "detect_voice_control_intent", forbidden)
+    monkeypatch.setattr(teacher_confirmation_runtime, "should_consume_voice_confirmation_answer", forbidden)
+    monkeypatch.setattr(dialog_runtime, "repair_state_for_input", forbidden)
+    monkeypatch.setattr(dialog_runtime, "is_exit_text", forbidden)
+    monkeypatch.setattr(router_service_module, "correct_light_text", forbidden)
 
     ctx = actual_ctx()
     bus = LocalEventBus()
@@ -1583,7 +1608,29 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
             },
         }
 
-    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(run_tool=_run_tool))
+    if runtime == "trial":
+        trial_ctx = SimpleNamespace()
+        def trial_tool(*args, **kwargs):
+            assert actual_ctx() is trial_ctx
+            return _run_tool(*args, **kwargs)
+        def exact(_ctx, desk, app, release, kind, component, *, workspace_classified):
+            assert (desk, app, release, kind, component) == (webspace_id, "adaos_builder", "exact-release", "skill", "builder_skill")
+            return SimpleNamespace(ready_manager=lambda _skill: SimpleNamespace(ctx=trial_ctx, run_tool=trial_tool))
+        authority = SimpleNamespace(application_id="adaos_builder", release_digest="exact-release", runtime_root_ref="trial:candidate")
+        monkeypatch.setattr(router_service_module, "selected_application", lambda *a, **k: authority)
+        monkeypatch.setattr(router_service_module, "selected_trial_exact", exact)
+    if runtime == "catalog_busy":
+        from adaos.services.policy import invocation
+        from adaos.services.builder import dialogue_ingress
+        from adaos.services.mutation_lock import MutationLockTimeout
+
+        busy_source = "m.dialog.catalog-busy-test"
+        monkeypatch.setattr(invocation, "dialog_source_message_id", lambda _ws: busy_source)
+        def busy(*args, **kwargs):
+            raise MutationLockTimeout("registry projection is busy")
+        monkeypatch.setattr(dialogue_ingress, "route_thread", busy)
+    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(
+        run_tool=_run_tool if runtime == "workspace" else forbidden, run_dev_tool=forbidden))
     dialog_runtime.reset_all()
     router = RouterService(eventbus=bus, base_dir=Path("."))
     async def ignore_notify(_event):
@@ -1599,11 +1646,12 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
             source="test",
             ts=1.0,
             payload={
-                "text": "создадим приложение список покупок",
+                "text": "Объясни слово «стоп». Ничего не отменяй.",
                 "webspace_id": webspace_id,
                 "_meta": {
                     "route_id": "voice_chat",
                     "voice_chat_scope": "shared",
+                    "capture_id": "voice-capture",
                     "dialog_channel_id": "builder",
                     "active_agent_id": "agent:builder_skill:builder",
                 },
@@ -1614,9 +1662,19 @@ async def test_voice_chat_requested_builder_channel_routes_without_nlu(monkeypat
     await _drain_voice_chat_persist(router)
 
     assert seen_nlu == []
+    if runtime == "catalog_busy":
+        assert not calls
+        retained = conversation_store.get_message(busy_source)
+        assert retained and retained["text"] == "Объясни слово «стоп». Ничего не отменяй."
+        assert retained["_meta"]["builder_route_resolution"] == "registry_busy"
+        replies = conversation_store.list_messages(retained["conversation_id"])
+        assert any("No model or work was started" in m["text"] or "Модель и работа не запускались" in m["text"] for m in replies)
+        await router.stop()
+        dialog_runtime.reset_all()
+        return
     assert calls
     assert calls[0][0:2] == ("builder_skill", "chat")
-    assert calls[0][2]["text"] == "создадим приложение список покупок"
+    assert calls[0][2]["text"] == "Объясни слово «стоп». Ничего не отменяй."
     assert calls[0][2]["_meta"]["dialog_channel_id"] == "builder"
     state = dialog_runtime.get_active_channel(webspace_id)
     assert state is not None
@@ -1810,7 +1868,7 @@ async def test_voice_chat_requested_builder_channel_uses_authoritative_dev_runti
     dialog_runtime.reset_all()
 
 
-async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_when_tool_missing(monkeypatch) -> None:
+async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_when_tool_missing(monkeypatch, tmp_path) -> None:
     from adaos.services import dialog_runtime
 
     bus = LocalEventBus()
@@ -1826,7 +1884,7 @@ async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_wh
                 node_id="hub-node",
                 root_settings=SimpleNamespace(llm=SimpleNamespace(allow_nlu_teacher=True)),
             ),
-            paths=SimpleNamespace(skills_workspace_dir=lambda: Path(".")),
+            paths=SimpleNamespace(skills_workspace_dir=lambda: Path("."), dev_skills_dir=lambda: tmp_path),
             skill_ctx=_SkillCtx(),
             skills_repo=None,
             sql=None,
@@ -1844,7 +1902,9 @@ async def test_voice_chat_requested_builder_channel_does_not_fall_back_to_nlu_wh
     def _run_tool(*_args, **_kwargs):
         raise RuntimeError("no versions installed")
 
-    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(run_tool=_run_tool))
+    (tmp_path / "builder_skill").mkdir()
+    monkeypatch.setattr(router_service_module, "SkillManager", lambda **_kwargs: SimpleNamespace(
+        run_tool=_run_tool, run_dev_tool=lambda *a, **k: pytest.fail("A failed installed Builder invoked DEV")))
     dialog_runtime.reset_all()
     router = RouterService(eventbus=bus, base_dir=Path("."))
     await router.start()
@@ -2785,8 +2845,9 @@ async def test_voice_chat_user_active_dialog_tool_failure_reports_runtime_and_ex
     dialog_runtime.reset_all()
 
 
-async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(monkeypatch) -> None:
-    from adaos.services import dialog_runtime
+@pytest.mark.parametrize("legacy_focus", [False, True])
+async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(monkeypatch, legacy_focus) -> None:
+    from adaos.services import conversation_inference, conversation_links, conversation_store, dialog_runtime
 
     bus = LocalEventBus()
     doc = _Doc()
@@ -2821,6 +2882,10 @@ async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(mo
 
     def _run_tool(skill, tool, payload, **opts):
         calls.append((skill, tool, dict(payload), dict(opts)))
+        if legacy_focus:
+            conversation_inference.record(payload["_meta"]["source_message_id"], "job", 1, "processing", "en", "user:owner",
+                                          {"io_type": "telegram", "hub_id": "sn-test", "bot_id": "main-bot",
+                                           "chat_id": "42", "user_id": "42", "webspace_id": webspace_id})
         return {
             "ok": True,
             "message": "Builder: выбран проект test05_recipes.",
@@ -2859,6 +2924,7 @@ async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(mo
                     "update_id": "100",
                     "reply_to": 55,
                     "idempotency_key": "transport:tg:main-bot:42:100",
+                    **({"conversation_id": f"{conversation_links.BUILDER_CONVERSATION_ID}.{webspace_id}"} if legacy_focus else {}),
                 },
             },
         )
@@ -2875,15 +2941,21 @@ async def test_telegram_addressed_builder_uses_same_dialog_and_projects_reply(mo
     source_message_id = calls[0][2]["_meta"]["source_message_id"]
     messages = doc.get_map("data")["nodes"]["hub-node"]["voice_chat"]["messages"]
     assert any(row["id"] == source_message_id and row["from"] == "user" for row in messages)
-    assert len(outputs) == 1
-    assert outputs[0].type == "tg.output.main-bot.chat.42"
-    assert outputs[0].payload["messages"] == [
-        {"type": "text", "text": "Builder: выбран проект test05_recipes."}
-    ]
-    assert outputs[0].payload["options"] == {"reply_to": 55}
-    assert outputs[0].payload["_protocol"]["operation_key"].startswith(
-        "tg-dialog:sn-test:main-bot:42:"
-    )
+    if legacy_focus:
+        final = conversation_store.get_message(conversation_inference._reply_id(source_message_id))
+        assert final and final["conversation_id"] == conversation_links.builder_conversation_id(webspace_id)
+        assert final["text"] == "Builder: выбран проект test05_recipes."
+        assert outputs == []  # The worker owns delivery to this verified route.
+    else:
+        assert len(outputs) == 1
+        assert outputs[0].type == "tg.output.main-bot.chat.42"
+        assert outputs[0].payload["messages"] == [
+            {"type": "text", "text": "Builder: выбран проект test05_recipes."}
+        ]
+        assert outputs[0].payload["options"] == {"reply_to": 55}
+        assert outputs[0].payload["_protocol"]["operation_key"].startswith(
+            "tg-dialog:sn-test:main-bot:42:"
+        )
     state = dialog_runtime.get_active_channel(webspace_id, scope_meta=calls[0][2]["_meta"])
     assert state is not None and state.channel_id == "builder"
     assert state.route_id == "telegram"
@@ -5055,7 +5127,8 @@ async def test_builder_interaction_response_dispatches_to_authoritative_dev_runt
         def __init__(self, **_kwargs):
             pass
 
-        def run_dev_tool(self, skill, tool, payload):
+        def run_dev_tool(self, skill, tool, payload, *, timeout=None):
+            assert timeout == 180.0
             calls.append((skill, tool, dict(payload)))
             return {"ok": True, "status": "handled"}
 
@@ -5127,6 +5200,7 @@ async def test_builder_interaction_response_dispatches_to_authoritative_dev_runt
                 },
                 "response": {
                     "response_id": "response.builder",
+                    "idempotency_key": "fixture:response.builder",
                     "consumed_command": {
                         "action_id": "select-recipes",
                         "label": "Выбрать recipes",
@@ -5177,6 +5251,7 @@ async def test_builder_interaction_response_dispatches_to_authoritative_dev_runt
                 },
                 "response": {
                     "response_id": "response.builder.web",
+                    "idempotency_key": "fixture:response.builder.web",
                     "status": "answered",
                     "consumed_command": {
                         "action_id": "select-recipes",

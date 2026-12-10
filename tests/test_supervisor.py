@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +22,18 @@ def _allow_core_update_reactions(monkeypatch: pytest.MonkeyPatch) -> None:
     # a workstation dotenv must not decide which contract this suite exercises.
     monkeypatch.setenv("ENV_TYPE", "dev")
     monkeypatch.setenv("ADAOS_DEV_ALLOW_CORE_UPDATE", "1")
+
+    # These fixtures deliberately use symbolic PIDs and the normal node
+    # ports. No unmocked Supervisor HTTP may reach an actual running node on
+    # a developer workstation. TestClient is in-process; actual protocol
+    # integration uses separate ephemeral ports in its own test suite.
+    def unexpected_http(self, method, *args, **kwargs):
+        if method.upper() in {"GET", "HEAD"}:
+            raise supervisor.requests.ConnectionError("unit fixture has no remote listener")
+        pytest.fail("unit Supervisor mutation HTTP must be mocked")
+    monkeypatch.setattr(supervisor.requests.sessions.Session, "request", unexpected_http)
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_args: False)
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_args: None)
 
 
 def test_reconcile_update_status_marks_stale_attempt_failed(monkeypatch, tmp_path) -> None:
@@ -1427,6 +1440,8 @@ def test_runtime_api_ready_honors_explicit_boot_readiness(monkeypatch, payload, 
     monkeypatch.setattr(supervisor.requests, "get", lambda *_args, **_kwargs: _Response())
 
     assert supervisor._runtime_api_ready("http://127.0.0.1:8777", token=None) is expected
+    probe = supervisor._runtime_api_probe("http://127.0.0.1:8777", token=None)
+    assert probe["readiness_state"] == (payload.get("readiness") or {}).get("state")
 
 
 @pytest.mark.parametrize(
@@ -3126,9 +3141,10 @@ def test_prepare_worker_fails_after_candidate_prewarm_deferrals_are_exhausted(
     assert cleanup_calls == [("supervisor.candidate.defer_not_ready", "B")]
 
 
-def test_prepare_worker_uses_cold_transition_when_warm_switch_is_disabled(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("format_transition", [False, True])
+def test_prepare_worker_uses_planned_cold_transition(monkeypatch, tmp_path, format_transition) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
-    monkeypatch.setenv("ADAOS_SUPERVISOR_WARM_SWITCH_ENABLED", "0")
+    monkeypatch.setenv("ADAOS_SUPERVISOR_WARM_SWITCH_ENABLED", "1" if format_transition else "0")
     monkeypatch.delenv("ADAOS_SUPERVISOR_COLD_CUTOVER_FALLBACK", raising=False)
     monkeypatch.setattr(
         supervisor,
@@ -3158,8 +3174,8 @@ def test_prepare_worker_uses_cold_transition_when_warm_switch_is_disabled(monkey
     async def _candidate_prewarm(*, target_slot: str | None):
         return {
             "attempted": False,
-            "state": "skipped",
-            "message": "warm switch is disabled",
+            "state": "format_transition_cold" if format_transition else "skipped",
+            "message": "declared format transition" if format_transition else "warm switch is disabled",
         }
 
     monkeypatch.setattr(manager, "_request_runtime_shutdown", _shutdown)
@@ -3185,7 +3201,7 @@ def test_prepare_worker_uses_cold_transition_when_warm_switch_is_disabled(monkey
     assert status["state"] == "restarting"
     assert status["phase"] == "launch"
     assert status["target_slot"] == "B"
-    assert status["candidate_prewarm_state"] == "skipped"
+    assert status["candidate_prewarm_state"] == ("format_transition_cold" if format_transition else "skipped")
     assert lifecycle_calls == ["shutdown", "stopped"]
     assert activated_slots == ["B"]
 
@@ -5405,9 +5421,90 @@ def test_supervisor_countdown_worker_continues_when_shutdown_request_fails_but_r
     assert attempt["state"] == "active"
 
 
+@pytest.mark.parametrize("update_path", [False, True])
+def test_runtime_retirement_allows_asgi_drain_and_checkpoint(monkeypatch, tmp_path, update_path) -> None:
+    """A healthy retire may finish ASGI work after the old 8s process deadline."""
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.delenv("ADAOS_RUNTIME_ASGI_DRAIN_TIMEOUT_SEC", raising=False)
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.graceful-checkpoint"
+    timeline = {"now": 0.0, "checkpoint": False}
+
+    class _Proc:
+        pid = 42
+        _adaos_runtime_instance_id = "runtime.graceful-checkpoint"
+
+        def poll(self):
+            # The synthetic runtime finishes its remaining requests after 30s
+            # and writes its final verified document checkpoint 10s later.
+            if timeline["now"] >= 40.0:
+                timeline["checkpoint"] = True
+                return 0
+            return None
+
+        def terminate(self):
+            pytest.fail("healthy admitted runtime was terminated before checkpoint")
+
+        def kill(self):
+            pytest.fail("healthy admitted runtime was killed before checkpoint")
+
+    proc = _Proc()
+    manager._proc = proc
+
+    async def _fake_sleep(value: float) -> None:
+        timeline["now"] += float(value)
+
+    def _unexpected_force(**_kwargs):
+        pytest.fail("healthy admitted runtime reached forced-stop ladder")
+
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(supervisor.time, "time", lambda: timeline["now"])
+    monkeypatch.setattr(manager, "_runtime_shutdown_owner_matches", lambda *_args: True)
+    monkeypatch.setattr(manager, "_record_forced_runtime_stop_marker", _unexpected_force)
+    monkeypatch.setattr(
+        supervisor.requests, "post",
+        lambda *_args, **_kwargs: SimpleNamespace(status_code=200, text='{"ok":true,"accepted":true}'),
+    )
+
+    if update_path:
+        result = asyncio.run(manager._ensure_runtime_stopped_for_update(
+            drain_timeout_sec=5.0, signal_delay_sec=0.25, reason="test.update_checkpoint",
+        ))
+        assert result["ok"] is True
+        assert result["forced"] is False
+    else:
+        asyncio.run(manager._terminate_proc_locked(
+            proc=proc, graceful=True, reason="test.restart_checkpoint", lifecycle_scope="runtime_retire",
+        ))
+    assert timeline["checkpoint"] is True
+
+
+def test_rejected_runtime_shutdown_keeps_short_recovery_wait(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.rejected-shutdown"
+    proc = SimpleNamespace(
+        pid=42, _adaos_runtime_instance_id="runtime.rejected-shutdown", poll=lambda: None,
+    )
+    manager._proc = proc
+    monkeypatch.setattr(manager, "_runtime_shutdown_owner_matches", lambda *_args: True)
+    monkeypatch.setattr(
+        supervisor.requests, "post",
+        lambda *_args, **_kwargs: SimpleNamespace(status_code=409, text="instance mismatch"),
+    )
+    terminate = AsyncMock()
+    monkeypatch.setattr(manager._process_supervisor, "terminate_process", terminate)
+    asyncio.run(manager._terminate_proc_locked(
+        proc=proc, graceful=True, reason="test.rejected_shutdown", lifecycle_scope="runtime_retire",
+    ))
+    assert terminate.await_count == 1
+    assert terminate.await_args.kwargs["graceful_wait_sec"] == 8.0
+
+
 def test_ensure_runtime_stopped_for_update_forces_hung_process(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.forced"
 
     timeline = {"now": 0.0}
 
@@ -5449,6 +5546,157 @@ def test_ensure_runtime_stopped_for_update_forces_hung_process(monkeypatch, tmp_
     assert proc.terminate_calls >= 1
     assert proc.kill_calls == 1
     assert proc.poll() == 0
+    marker = supervisor._read_json(supervisor._runtime_forced_stop_marker_path())
+    assert marker["schema"] == "adaos.supervisor.forced_runtime_stop.v1"
+    assert marker["runtime_instance_id"] == "runtime.forced"
+    assert marker["stage"] == "forced_kill"
+    runtime_env = manager._runtime_env(
+        slot=None,
+        slot_dir="",
+        slot_port=8777,
+        transition_role="active",
+        runtime_instance_id="runtime.next",
+    )
+    assert runtime_env["ADAOS_RUNTIME_FORCED_STOP_MARKER"] == str(
+        supervisor._runtime_forced_stop_marker_path()
+    )
+
+
+def test_ensure_runtime_stop_does_not_signal_without_forced_stop_marker(
+    monkeypatch, tmp_path,
+) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.marker-write-failure"
+    timeline = {"now": 0.0}
+
+    class _Proc:
+        terminate_calls = 0
+        kill_calls = 0
+
+        @staticmethod
+        def poll():
+            return None
+
+        def terminate(self) -> None:
+            self.terminate_calls += 1
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+
+    proc = _Proc()
+    manager._proc = proc
+
+    async def _fake_sleep(value: float) -> None:
+        timeline["now"] += max(0.1, float(value))
+
+    def _marker_failure(**_kwargs):
+        raise OSError("marker storage unavailable")
+
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(supervisor.time, "time", lambda: timeline["now"])
+    monkeypatch.setattr(manager, "_record_forced_runtime_stop_marker", _marker_failure)
+
+    with pytest.raises(RuntimeError, match="forced-stop marker unavailable"):
+        asyncio.run(
+            manager._ensure_runtime_stopped_for_update(
+                drain_timeout_sec=1.0,
+                signal_delay_sec=0.1,
+                reason="test.marker_write_failure",
+            )
+        )
+
+    assert proc.terminate_calls == 0
+    assert proc.kill_calls == 0
+
+
+def test_common_runtime_termination_marks_registry_before_signalling(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.common-stop"
+
+    class _Proc:
+        pid = 42
+        _adaos_runtime_instance_id = "runtime.common-stop"
+
+        def __init__(self) -> None:
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self) -> None:
+            self.alive = False
+
+        def kill(self) -> None:
+            self.alive = False
+
+    proc = _Proc()
+    manager._proc = proc
+    monkeypatch.setattr(supervisor, "_runtime_profile_graceful_shutdown_timeout_sec", lambda _mode: (0, 0, 0, 0))
+
+    asyncio.run(
+        manager._terminate_proc_locked(
+            proc=proc,
+            graceful=False,
+            reason="test.common_stop",
+            lifecycle_scope="runtime_retire",
+        )
+    )
+
+    marker = supervisor._read_json(supervisor._runtime_forced_stop_marker_path())
+    assert marker["runtime_instance_id"] == "runtime.common-stop"
+    assert marker["stage"] == "forced_terminate"
+
+
+def test_common_runtime_termination_withholds_signal_when_marker_write_fails(
+    monkeypatch, tmp_path,
+) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.common-stop-marker-failure"
+
+    class _Proc:
+        pid = 43
+        _adaos_runtime_instance_id = "runtime.common-stop-marker-failure"
+
+        def __init__(self) -> None:
+            self.alive = True
+            self.terminate_calls = 0
+            self.kill_calls = 0
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self) -> None:
+            self.terminate_calls += 1
+            self.alive = False
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+            self.alive = False
+
+    proc = _Proc()
+    manager._proc = proc
+
+    def _marker_failure(**_kwargs):
+        raise OSError("marker storage unavailable")
+
+    monkeypatch.setattr(manager, "_record_forced_runtime_stop_marker", _marker_failure)
+    monkeypatch.setattr(supervisor, "_runtime_profile_graceful_shutdown_timeout_sec", lambda _mode: (0, 0, 0, 0))
+
+    with pytest.raises(OSError, match="marker storage unavailable"):
+        asyncio.run(
+            manager._terminate_proc_locked(
+                proc=proc,
+                graceful=False,
+                reason="test.common_stop_marker_failure",
+                lifecycle_scope="runtime_retire",
+            )
+        )
+
+    assert proc.terminate_calls == 0
+    assert proc.kill_calls == 0
 
 
 def test_ensure_runtime_stopped_retains_plan_while_kernel_exit_is_pending(
@@ -5458,6 +5706,7 @@ def test_ensure_runtime_stopped_retains_plan_while_kernel_exit_is_pending(
     manager = supervisor.SupervisorManager(
         runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token"
     )
+    manager._managed_runtime_instance_id = "runtime.pending-exit"
     timeline = {"now": 0.0}
 
     class _Proc:
@@ -5505,6 +5754,7 @@ def test_ensure_runtime_stopped_retains_plan_while_kernel_exit_is_pending(
 def test_terminate_proc_locked_waits_after_process_group_kill(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "runtime.process-group-stop"
     timeline = {"now": 0.0}
 
     class _Proc:
@@ -6767,6 +7017,8 @@ def test_supervisor_adopted_sidecar_keeps_persisted_code_generation(monkeypatch,
         return True
 
     monkeypatch.setattr(supervisor, "_AdoptedProcess", _ExistingProc)
+    monkeypatch.setattr(supervisor, "realtime_sidecar_enabled", lambda **kwargs: True)
+    monkeypatch.setattr(manager, "_persisted_sidecar_owner", lambda pid: pid)
     monkeypatch.setattr(supervisor, "probe_realtime_sidecar_ready", _ready)
     monkeypatch.setattr(
         supervisor,
@@ -7134,6 +7386,58 @@ def test_runtime_self_heal_decision_restarts_after_api_timeout(monkeypatch, tmp_
     assert payload["runtime_port"] == 8777
 
 
+def test_runtime_self_heal_honors_current_generation_boot_before_steady_timeout(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_SUPERVISOR_RUNTIME_BOOT_READY_GRACE_SEC", "180")
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+
+    class _Proc:
+        pid = 32123
+        args = ["python", "-m", "adaos.apps.autostart_runner"]
+
+        @staticmethod
+        def poll():
+            return None
+
+    manager._proc = _Proc()
+    manager._desired_running = True
+    manager._last_start_at = 100.0
+    manager._managed_runtime_instance_id = "rt-boot"
+    monkeypatch.setattr(supervisor, "active_slot", lambda: "A")
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *args, **kwargs: True)
+    monkeypatch.setattr(supervisor, "_runtime_api_restart_timeout_sec", lambda: 60.0)
+    current = {
+        "ready": False, "readiness_state": "starting", "error_type": None,
+        "runtime": {
+            "slot": "A", "transition_role": "active", "runtime_instance_id": "rt-boot",
+            "runtime_port": 8777, "shared_state_write_authorized": True,
+        },
+    }
+    timeouts = []
+
+    def probe(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return dict(current)
+
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", probe)
+    assert manager._runtime_self_heal_decision(now=150.0) is None
+    assert manager._runtime_unhealthy_kind == "booting"
+    identity = current["runtime"]
+    current.update(readiness_state=None, runtime={}, error_type="ReadTimeout")
+    assert manager._runtime_self_heal_decision(now=215.0) is None
+    assert manager._runtime_unhealthy_kind == "booting"
+    current.update(ready=True, readiness_state="ready", runtime=identity, error_type=None)
+    assert manager._runtime_self_heal_decision(now=235.0) is None
+    assert manager._runtime_unhealthy_kind is None
+    current.update(ready=False, readiness_state=None, runtime={}, error_type="ReadTimeout")
+    assert manager._runtime_self_heal_decision(now=240.0) is None
+    # A previously ready runtime retains the original steady-state 60s budget,
+    # not a fresh cold-boot grace on every failed API probe.
+    decision = manager._runtime_self_heal_decision(now=301.0)
+    assert decision["reason"] == "supervisor.runtime.api_unready"
+    assert timeouts == [3.0] * 5
+
+
 def test_runtime_self_heal_restart_records_compact_evidence(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
@@ -7189,6 +7493,63 @@ def test_runtime_self_heal_restart_records_compact_evidence(monkeypatch, tmp_pat
     status = manager._runtime_self_heal_status_payload()
     assert status["last_decision"]["reason"] == "supervisor.runtime.api_unready"
     assert status["last_evidence"]["process"]["wchan"] == "jbd2_log_wait_commit"
+
+
+@pytest.mark.parametrize("stage", ["runtime_self_heal_restart", "forced_terminate", "memory_critical_restart"])
+def test_automatic_stop_evidence_never_requests_in_runtime_heap_scan(monkeypatch, tmp_path, stage) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    monkeypatch.setattr(supervisor, "_process_family_rss_bytes", lambda pid: (100, 200))
+    monkeypatch.setattr(supervisor, "_runtime_memory_attribution_snapshot", lambda *args, **kwargs: {"family_rss_bytes": 200})
+    monkeypatch.setattr(supervisor, "_linux_smaps_rollup_snapshot", lambda pid: {})
+    monkeypatch.setattr(supervisor, "_linux_process_state_snapshot", lambda pid: {"state": "running"})
+    monkeypatch.setattr(supervisor, "path_size_snapshot", lambda paths: [])
+    monkeypatch.setattr(supervisor, "read_memory_telemetry_tail", lambda **kw: [{"family_rss_bytes": 200}])
+    monkeypatch.setattr(supervisor, "supervisor_memory_evidence_dir", lambda: tmp_path)
+    monkeypatch.setattr(manager, "_recent_reconnect_markers", lambda: {})
+    monkeypatch.setattr(supervisor.requests, "get", lambda *args, **kwargs: pytest.fail("automatic recovery must not call runtime memory diagnostics"))
+
+    evidence = manager._capture_runtime_stop_evidence(
+        reason="supervisor.runtime.api_unready", stage=stage, proc=SimpleNamespace(pid=12345),
+    )
+
+    assert evidence["runtime_memory_diagnostics"] == {
+        "ok": False, "skipped": "automatic_stop_evidence_out_of_process",
+    }
+    assert evidence["pid"] == 12345
+    assert evidence["memory"]["family_rss_bytes"] == 200
+    assert evidence["telemetry_tail"] == [{"family_rss_bytes": 200}]
+    assert Path(evidence["evidence_path"]).is_file()
+
+
+def test_self_heal_continues_after_evidence_failure_without_blocking_supervisor_loop(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    manager._managed_runtime_instance_id = "rt-test"
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def _failed_capture(**kwargs):
+        calls.append(("capture", threading.get_ident()))
+        raise OSError("fixture evidence failure")
+
+    async def _restart(**kwargs):
+        calls.append(("restart", threading.get_ident()))
+        assert kwargs["expected_runtime_instance_id"] == "rt-test"
+        return {"ok": True}
+
+    monkeypatch.setattr(manager, "_runtime_self_heal_decision", lambda: {
+        "reason": "supervisor.runtime.api_unready", "message": "fixture unavailable",
+    })
+    monkeypatch.setattr(manager, "_capture_runtime_stop_evidence", _failed_capture)
+    monkeypatch.setattr(manager, "_persist_runtime_state", lambda: None)
+    monkeypatch.setattr(manager, "restart_runtime", _restart)
+
+    assert asyncio.run(manager._maybe_self_heal_runtime()) is True
+    assert calls[0][0] == "capture"
+    assert calls[0][1] != loop_thread
+    assert calls[1] == ("restart", loop_thread)
+    assert manager._runtime_self_heal_status_payload()["last_evidence"]["evidence_error"] == "OSError"
 
 
 def test_runtime_self_heal_decision_skips_listener_restart_while_update_apply_runs(monkeypatch, tmp_path) -> None:
@@ -7327,6 +7688,23 @@ def test_runtime_self_heal_refreshes_lost_adopted_runtime_identity(monkeypatch, 
     binding = read_active_binding(supervisor._supervisor_state_dir() / "realtime-binding.json")
     assert binding and binding["runtime_instance_id"] == "rt-a-a-existing"
     assert binding["runtime_port"] == manager.slot_runtime_port("A")
+
+    # An isolated missing sample must neither invalidate a fresh lease nor
+    # extend it. Its original expiry still gates every new sidecar route.
+    path = supervisor._supervisor_state_dir() / "realtime-binding.json"
+    first = path.read_bytes()
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", lambda *a, **k: {
+        "ready": False, "runtime": {}, "error_type": "ReadTimeout",
+    })
+    assert manager._runtime_self_heal_decision(now=201.0) is None
+    assert path.read_bytes() == first
+    assert read_active_binding(path) is not None
+    expired = json.loads(first)
+    expired["observed_at"] = time.time() - 9
+    path.write_text(json.dumps(expired), encoding="utf-8")
+    assert manager._runtime_self_heal_decision(now=202.0) is None
+    assert read_active_binding(path) is None
+    assert json.loads(path.read_bytes())["ready"] is False
 
 
 def test_runtime_self_heal_keeps_verified_identity_during_transient_api_failure(monkeypatch, tmp_path) -> None:
@@ -9322,6 +9700,8 @@ def test_retired_runtime_stop_uses_runtime_lifecycle_scope(monkeypatch, tmp_path
 def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(monkeypatch, tmp_path, retained_identity) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
 
     class _ExistingProc:
         def __init__(self, pid: int) -> None:
@@ -9347,6 +9727,7 @@ def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(mon
         supervisor,
         "_read_json",
         lambda _path: {
+            "source_profile": profile,
             "managed_pid": 4242,
             "runtime_instance_id": "rt-b-c-existing" if retained_identity else None,
             "transition_role": "active",
@@ -9377,6 +9758,11 @@ def test_supervisor_adopts_slot_matched_listener_before_runtime_api_is_ready(mon
 def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch, tmp_path, launch_id) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: {
+        "source_profile": profile, "managed_pid": 4242, "runtime_instance_id": "rt-a-a-existing",
+    })
 
     class _ExistingProc:
         def __init__(self, pid: int) -> None:
@@ -9445,6 +9831,9 @@ def test_supervisor_verifies_inherited_runtime_with_lightweight_ping(monkeypatch
 def test_supervisor_refuses_pre_ready_listener_from_wrong_slot(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: {"source_profile": profile})
 
     class _WrongSlotProc:
         def __init__(self, pid: int) -> None:
@@ -9626,8 +10015,7 @@ def test_supervisor_self_restart_preserves_ready_children(monkeypatch, tmp_path)
     manager._proc = _Proc(9191)
     manager._sidecar_proc = _Proc(9292)
     manager._service_restart_pending = True
-    monkeypatch.setattr(manager, "stop", _stop)
-    monkeypatch.setattr(manager, "stop_sidecar", _stop_sidecar)
+    monkeypatch.setattr(manager, "stop_node", _stop)
     monkeypatch.setattr(manager, "_persist_runtime_state", lambda: None)
     monkeypatch.setattr(manager, "_schedule_managed_handoff_reaper", lambda: {"ok": True, "scheduled": True})
 
@@ -9654,18 +10042,23 @@ def test_managed_systemd_shutdown_stops_children_without_internal_restart_flag(m
         def poll():
             return None
 
-    async def _stop(*, reason: str):
+    async def _stop(*, reason: str, **kwargs):
+        assert kwargs["lifecycle_scope"] == "subnet"
         stopped.append(reason)
+        manager._process_supervisor.track_active(None)
 
-    async def _stop_sidecar(*, reason: str):
-        stopped.append(reason)
+    async def _stop_sidecar(proc):
+        assert proc is manager._sidecar_proc
+        stopped.append("supervisor.shutdown.sidecar")
+        proc.poll = lambda: 0
         return {"ok": True}
 
     manager._proc = _Proc(9391)
     manager._sidecar_proc = _Proc(9392)
     manager._service_restart_pending = False
-    monkeypatch.setattr(manager, "stop", _stop)
-    monkeypatch.setattr(manager, "stop_sidecar", _stop_sidecar)
+    monkeypatch.setattr(manager, "_terminate_proc_locked", _stop)
+    monkeypatch.setattr(manager, "_terminate_candidate_proc_locked", AsyncMock())
+    monkeypatch.setattr(supervisor, "stop_realtime_sidecar_subprocess", _stop_sidecar)
     monkeypatch.setattr(manager, "_persist_runtime_state", lambda: None)
     monkeypatch.setattr(
         manager,
@@ -9677,8 +10070,8 @@ def test_managed_systemd_shutdown_stops_children_without_internal_restart_flag(m
 
     assert stopped == ["supervisor.shutdown", "supervisor.shutdown.sidecar"]
     assert reaper_calls == []
-    assert manager._proc is not None
-    assert manager._sidecar_proc is not None
+    assert manager._proc is None
+    assert manager._sidecar_proc is None
 
 
 def test_runtime_state_payload_surfaces_candidate_runtime_state(monkeypatch, tmp_path) -> None:

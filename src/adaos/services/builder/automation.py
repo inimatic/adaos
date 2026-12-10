@@ -36,12 +36,15 @@ from adaos.services.builder.workflow import (
     remaining_change_issue_capacity,
     ui_spatial_target_refs,
 )
-from adaos.services.builder.environment_recovery import environment_interruption
+from adaos.services.builder.environment_recovery import (
+    BrowserEnvironmentInterruption, browser_environment_interruption,
+    environment_interruption, retained_browser_environment_failure,
+)
 from adaos.services.context_control import ContextControlService
 from adaos.services.builder_context import automation_core_projection, context_strategy
 from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.runtime_paths import current_repo_root, current_state_dir
-from adaos.services.skill_factory import SkillFactoryService, task_execution_stages
+from adaos.services.skill_factory import DEFAULT_TASK_TIMEOUT_SECONDS, SkillFactoryService, task_execution_stages
 from adaos.services.skill_factory_sources import (
     is_ephemeral_workfile,
     SourceSnapshotError,
@@ -63,7 +66,7 @@ from adaos.services.skill_factory_worker import (
 
 
 AUTOMATION_SESSION_SCHEMA = "adaos.builder.automation_session.v1"
-STANDARD_PROMPT_VERSION = "adaos-skill-realization/0.18.4"
+STANDARD_PROMPT_VERSION = "adaos-skill-realization/0.18.5"
 DESCRIPTOR_DISCOVERY_PROFILE_VERSION = "adaos-descriptor-search/1.1"
 FINALIZATION_HEARTBEAT_SECONDS = 10.0
 TRIAL_PREPARATION_RECOVERY_GRACE_SECONDS = 300.0
@@ -174,6 +177,95 @@ def _failure_requires_model_rerun(failure: Mapping[str, Any]) -> bool:
     )
 
 
+def _retained_retry_brief(session: Mapping[str, Any], checkpoint: Mapping[str, Any] | None) -> str | None:
+    brief = str(session.get("last_execution_brief") or "").strip()
+    if (
+        brief == _PRESERVED_VALIDATION_INSTRUCTION
+        and isinstance(checkpoint, Mapping)
+        and checkpoint.get("mode") == "resume_preserved_candidate"
+    ):
+        # The validation-only descendant did not own a new implementation
+        # request. Restore the approved brief; the canonical Change supplies
+        # the current acceptance criteria during compilation below.
+        brief = str(session.get("implementation_brief") or "").strip()
+    return brief or None
+
+
+def _reviewed_change_scope(change: Mapping[str, Any] | None):
+    """Identity and authored checks, excluding mutable execution status."""
+    if not isinstance(change, Mapping):
+        return None
+    change_id = change.get("change_id") or change.get("change_set_id")
+    issues = change.get("issues")
+    if not change_id or not isinstance(issues, list) or not issues:
+        return None
+    rows = {}
+    for issue in issues:
+        if not isinstance(issue, Mapping) or not issue.get("issue_id") or issue["issue_id"] in rows:
+            return None
+        checks = issue.get("acceptance_criteria")
+        if not isinstance(checks, list):
+            return None
+        rows[issue["issue_id"]] = {
+            key: copy.deepcopy(issue.get(key))
+            for key in ("title", "lane", "acceptance_criteria", "source_message_ids", "structural_status")
+        }
+        rows[issue["issue_id"]]["scope_status"] = (
+            issue["status"] if issue.get("status") in {"deferred", "superseded", "rejected"} else "active"
+        )
+    return (
+        change_id, rows, copy.deepcopy(change.get("request_addenda") or []),
+        copy.deepcopy(change.get("acceptance_constraints") or []),
+    )
+
+
+def _retained_finalization_pending(session: Mapping[str, Any]) -> bool:
+    task = session.get("task") or {}
+    readiness = session.get("completion_readiness") or {}
+    result = session.get("last_result")
+    task_id = session.get("current_task_id")
+    task_result = task.get("result") if isinstance(task, Mapping) else None
+    failure = session.get("last_failure") or {}
+    return bool(
+        session.get("status") == "failed" and task_id
+        and isinstance(task, Mapping) and isinstance(readiness, Mapping)
+        and task.get("status") == "completed" and task.get("task_id") == task_id
+        and (
+            readiness.get("stage") in {"activation", "candidate_materialization"}
+            or _trial_validation_environment_changed(session)
+        )
+        and failure.get("stage") == readiness.get("stage")
+        and readiness.get("task_id") == task_id
+        and not readiness.get("ok")
+        and isinstance(result, Mapping) and result.get("task_id") == task_id
+        and result.get("commit_hash")
+        and isinstance(task_result, Mapping) and task_result.get("commit_hash") == result["commit_hash"]
+    )
+
+
+def _trial_validation_environment_changed(session: Mapping[str, Any]) -> bool:
+    """A rejected validation receipt is not an application source defect."""
+    readiness = session.get("completion_readiness") or {}
+    failure = session.get("last_failure") or {}
+    if readiness.get("stage") != "trial_projection" or failure.get("stage") != "trial_projection":
+        return False
+    details = failure.get("details") or {}
+    if (
+        details.get("reason") == "project_source_validation_environment_changed"
+        and details.get("preserved_task_id") == session.get("current_task_id")
+        and details.get("model_rerun_required") is False
+    ):
+        return True
+    # Older finalizers recorded the typed exception only as an error string.
+    # Match both of their owner-persisted records, never a caller's error text.
+    error = readiness.get("error")
+    return (
+        isinstance(error, str)
+        and error.startswith("SourceValidationEnvironmentChanged:")
+        and error == failure.get("message")
+    )
+
+
 def _interrupted_model_candidate_failure(failure: Mapping[str, Any]) -> bool:
     """Admit only the durable worker's exact interrupted-candidate boundary."""
 
@@ -228,6 +320,51 @@ def _admitted_execution_budget(
     # billable guard still caps aggregate provider usage.
     budget.setdefault("token_budget_metric", "fresh_plus_output")
     return with_effective_billable_token_limit(budget)
+
+
+def _continuation_execution_budget(execution_budget, session):
+    """Use the admitted wall time when a publisher iteration specifies only a token budget."""
+    previous = session.get("execution_budget") or {}
+    task = session.get("task") or {}
+    timeout = task.get("timeout_seconds") if task.get("task_id") == session.get("current_task_id") else None
+    inherited_wall = previous.get("max_wall_seconds", timeout or DEFAULT_TASK_TIMEOUT_SECONDS)
+    next_budget = _admitted_execution_budget(execution_budget) or {}
+    try:
+        max_model_tokens = int(
+            next_budget.get("max_model_tokens")
+            or next_budget.get("max_tokens")
+            or 0
+        )
+        max_wall_seconds = int(next_budget.get("max_wall_seconds", inherited_wall))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "execution budget limits must be integers"
+        ) from exc
+    if max_model_tokens and max_model_tokens < 1024:
+        raise ValueError(
+            "execution budget max_model_tokens must be at least 1024"
+        )
+    if not 60 <= max_wall_seconds <= 86_400:
+        raise ValueError(
+            "execution budget max_wall_seconds must be between 60 and 86400"
+        )
+    next_budget.update(
+        {
+            "schema": "adaos.builder.execution_budget.v1",
+            "source": str(
+                next_budget.get("source") or "builder.continuation"
+            ).strip()
+            or "builder.continuation",
+            "max_wall_seconds": max_wall_seconds,
+        }
+    )
+    if max_model_tokens:
+        next_budget["max_model_tokens"] = max_model_tokens
+    else:
+        next_budget.pop("max_model_tokens", None)
+        next_budget.pop("max_tokens", None)
+        next_budget.pop("max_billable_tokens", None)
+    return next_budget
 
 
 def _prototype_execution_budget(
@@ -1562,7 +1699,7 @@ def _automation_worker_resource_policy(
             {
                 "mode": "background",
                 "cpu_priority": "below_normal" if flag else "inherited_unavailable",
-                "io_priority": "inherited",
+                "io_priority": "low_requested_in_worker",
                 "inherited_by_children": True,
             },
         )
@@ -1681,10 +1818,13 @@ def _prefer_persisted_session(
     )
     explicit_checkpoint_recovery = bool(
         explicit_finalization
-        and incoming.get("reuse_confirmed_checkpoints") is True
         and (
-            not isinstance(previous_readiness.get("workflow_checkpoint"), Mapping)
-            or incoming.get("rebind_confirmed_checkpoint") is True
+            incoming.get("reuse_confirmed_checkpoints") is True and (
+                not isinstance(previous_readiness.get("workflow_checkpoint"), Mapping)
+                or incoming.get("rebind_confirmed_checkpoint") is True
+            )
+            or incoming.get("complete_checkpoint_coverage") is True
+            and bool(BuilderAutomationService.checkpoint_coverage(previous)["missing_refs"])
         )
     )
     if (
@@ -1824,6 +1964,37 @@ def _pending_trial_permission_ticket(state_dir, session):
     return None
 
 
+def _same_revalidated_package(state_dir, target, worker, link, history):
+    """Verify legacy task handoffs against both immutable assignments when the source came from another iteration."""
+    task_ids = (link["task_id"], worker.get("task_id"))
+    if not history or history[-1] != task_ids[1] or task_ids[0] not in history[:-1]:
+        return False
+    expected = worker["links"]
+    if not expected.get("builder_repair_id"):
+        return False
+    for task_id in task_ids:
+        if not isinstance(task_id, str) or task_id in {"", ".", ".."} or _safe_token(task_id) != task_id:
+            return False
+        path = Path(state_dir) / "skill_factory" / "local_runs" / task_id / "input" / "assignment.json"
+        try:
+            assignment = read_atomic_json(path)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(assignment, Mapping):
+            return False
+        request, owner = assignment.get("realize_request"), assignment.get("target")
+        if not isinstance(request, Mapping) or not isinstance(owner, Mapping):
+            return False
+        links = request.get("links")
+        if not isinstance(links, Mapping):
+            return False
+        if (assignment.get("task_id") != task_id or (owner.get("type"), owner.get("id")) != tuple(target)
+                or links.get("automation_session_id") != link["session_id"]
+                or any(links.get(k) != expected.get(k) for k in ("builder_repair_id", "builder_package_id"))):
+            return False
+    return True
+
+
 def observe_planned_task(state_dir, target, package_id, link):
     """Read the saved worker phase only when the package, task and reused session all match."""
     if not link.get("task_id") or not link.get("session_id"):
@@ -1838,7 +2009,9 @@ def observe_planned_task(state_dir, target, package_id, link):
         return None
     sources = worker.get("revalidation_source_tasks") or []
     if worker.get("task_id") != link["task_id"] and link["task_id"] not in sources:
-        return None
+        history = ((result.get("session") or {}).get("task_history") or {}).get("latest")
+        if not sources or not _same_revalidated_package(state_dir, target, worker, link, history):
+            return None
     observed = {key: worker.get(key) for key in ("task_id", "status", "phase", "updated_at")}
     if stage := _planned_result_stage(worker, worker.get("task_id")):
         observed["result_stage"] = stage
@@ -2063,6 +2236,38 @@ class BuilderAutomationService:
             },
         )
 
+    def prepare_installed_iteration(self, *, object_type, object_id, application_id, basis_ref, package_id,
+                                    goal, cards, actor, expected_generation, predecessor,
+                                    reviewed_trial_repair=None) -> bool:
+        """Bind an approved implementation package to its installed Application and predecessor."""
+        from .release_basis import require_current
+
+        workflow = self._workflow()
+        basis = require_current(workflow.state_dir, basis_ref)["basis"]
+        installation = basis.get("installation") or {}
+        if (basis["application_id"] != application_id or installation.get("status") not in {"active", "degraded"}
+                or not installation.get("release_digest")):
+            return False
+        issues = [{"issue_id": card["ticket_id"], "title": card["outcome"][:240], "lane": "automation",
+                   "status": "open", "acceptance_criteria": card["checks"], "source_message_ids": [card["ticket_id"]]}
+                  for card in cards]
+        source_refs = [basis_ref]
+        if reviewed_trial_repair:
+            subject = reviewed_trial_repair["subject"]
+            source_refs.extend([
+                "candidate:" + subject["candidate_id"] + "@" + subject["package_digest"],
+                "release:" + reviewed_trial_repair["release_digest"],
+            ])
+        workflow.transition(object_type, object_id, "plan_change_set", actor=actor,
+                            reason="Start the approved iteration on the installed Application",
+                            expected_generation=expected_generation, metadata={
+                                "change_set_id": f"CH-{package_id}", "supersedes_change_set_id": predecessor,
+                                "request": goal, "issues": issues, "input_refs": source_refs,
+                                "source_message_ids": [package_id], "idempotency_key": f"work-plan-change:{package_id}",
+                                **({"route": "automation_direct"} if reviewed_trial_repair else {}),
+                            })
+        return True
+
     def current_workflow_head(
         self,
         *,
@@ -2132,6 +2337,7 @@ class BuilderAutomationService:
             "prototype_accepted": bool(
                 prototype_acceptance.get("decision") == "accepted"
             ),
+            "prototype_acceptance_required": bool(prototype.get("acceptance_required")),
             "source_message_ids": source_message_ids,
         }
 
@@ -2143,8 +2349,18 @@ class BuilderAutomationService:
         session = self.get_session(object_type, object_id) or {}
         trial = ((session.get("completion_readiness") or {}).get("aprobation") or {}).get("trial") or {}
         head = self.current_workflow_head(**target)
-        if (session.get("change_set_id") != change_id or head.get("change_set_id") != change_id
-                or trial.get("candidate_id") != candidate_id or trial.get("candidate_digest") != package_digest):
+        if ((session.get("canonical_change_id") or session.get("change_set_id")) != change_id
+                or head.get("change_set_id") != change_id):
+            raise TrialDecisionConflict("The current change no longer matches the reviewed Trial")
+        # A conversational Trial may finish in the Application operation
+        # without updating the worker's earlier completion receipt. The
+        # canonical head can witness that exact Candidate; decide_aprobation
+        # reconstructs the receipt before making any lifecycle decision.
+        if not trial:
+            observed = head.get("review_trial") or {}
+            if (observed.get("candidate_id"), observed.get("package_digest")) == (candidate_id, package_digest):
+                trial = {"candidate_id": candidate_id, "candidate_digest": package_digest, "status": "trial"}
+        if trial.get("candidate_id") != candidate_id or trial.get("candidate_digest") != package_digest:
             raise TrialDecisionConflict("The current change no longer matches the reviewed Trial")
         if trial.get("decision") != "revise":
             if trial.get("decision") or trial.get("status") != "trial" or head.get("change_set_status") not in {"trial", "changes_requested"}:
@@ -4102,6 +4318,11 @@ class BuilderAutomationService:
             session["updated_at"] = _now_iso()
             self._save_session(session)
 
+        if (session.get("last_failure") or {}).get("failure_class") == "environment_interruption":
+            result = self.retry_failed(object_type=kind, object_id=project_id,
+                webspace_id=webspace_id, conversation_id=conversation_id)
+            result["resumed_failed_dev_ticket"] = True
+            return result
         result = self.submit_turn(
             # Keep the qualified repair envelope authoritative for context
             # projection. A generic resume message would downgrade this turn to
@@ -4161,6 +4382,8 @@ class BuilderAutomationService:
                 raise ValueError(
                     "Core-blocked Automation session belongs to another Dev Ticket"
                 )
+            if execution_budget is not None:
+                execution_budget = _continuation_execution_budget(execution_budget, session)
             session["implementation_brief"] = brief
             session["links"] = {**current_links, **dict(links)}
             session["webspace_id"] = str(
@@ -6485,42 +6708,7 @@ class BuilderAutomationService:
                     if isinstance(session.get("execution_budget"), Mapping)
                     else {}
                 )
-                next_budget = _admitted_execution_budget(execution_budget) or {}
-                try:
-                    max_model_tokens = int(
-                        next_budget.get("max_model_tokens")
-                        or next_budget.get("max_tokens")
-                        or 0
-                    )
-                    max_wall_seconds = int(next_budget.get("max_wall_seconds") or 0)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "execution budget limits must be integers"
-                    ) from exc
-                if max_model_tokens and max_model_tokens < 1024:
-                    raise ValueError(
-                        "execution budget max_model_tokens must be at least 1024"
-                    )
-                if not 60 <= max_wall_seconds <= 86_400:
-                    raise ValueError(
-                        "execution budget max_wall_seconds must be between 60 and 86400"
-                    )
-                next_budget.update(
-                    {
-                        "schema": "adaos.builder.execution_budget.v1",
-                        "source": str(
-                            next_budget.get("source") or "builder.continuation"
-                        ).strip()
-                        or "builder.continuation",
-                        "max_wall_seconds": max_wall_seconds,
-                    }
-                )
-                if max_model_tokens:
-                    next_budget["max_model_tokens"] = max_model_tokens
-                else:
-                    next_budget.pop("max_model_tokens", None)
-                    next_budget.pop("max_tokens", None)
-                    next_budget.pop("max_billable_tokens", None)
+                next_budget = _continuation_execution_budget(execution_budget, session)
                 history = [
                     dict(item)
                     for item in session.get("execution_budget_history") or []
@@ -6829,7 +7017,7 @@ class BuilderAutomationService:
                     or isinstance(session.get("pending_browser_feedback"), Mapping)
                 ),
                 execution_brief_override=(
-                    str(session.get("last_execution_brief") or "").strip() or None
+                    _retained_retry_brief(session, continuation_checkpoint)
                     if instruction == _UNCHANGED_RETRY_INSTRUCTION
                     else feedback_retry_brief or None
                 ),
@@ -6843,6 +7031,8 @@ class BuilderAutomationService:
                 history.append(
                     {
                         **continuation_checkpoint,
+                        "replaced_task_id": session.get("current_task_id"),
+                        "builder_package_id": (session.get("links") or {}).get("builder_package_id"),
                         "resumed_by_task_id": submitted["task"]["task_id"],
                     }
                 )
@@ -7106,11 +7296,23 @@ class BuilderAutomationService:
         conversation_id: str | None = None,
         execution_budget: Mapping[str, Any] | None = None,
         agent_profile: Mapping[str, Any] | None = None,
+        expected_retained_recovery: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Retry the unchanged governed request after a terminal executor failure."""
 
         kind, project_id = self._project_ref(object_type, object_id)
         observed = self.get_session(kind, project_id)
+        if expected_retained_recovery is not None:
+            actual = self.retained_recovery_offer(kind, project_id, session=observed or {})
+            if not actual or actual != dict(expected_retained_recovery):
+                raise ValueError("The retained recovery changed; review the current task")
+            # The signed offer promises no model work. Never fall through
+            # to the generic source retry if its original effect changed.
+            recover = (self.reconcile_checkpoint if actual["recovery_command"] == "reconcile_checkpoint"
+                       else self.recover_validated_result)
+            recovered = recover(object_type=kind, object_id=project_id, expected_retained_recovery=actual)
+            recovered.update(retried_unchanged_request=True, model_started=False)
+            return recovered
         if observed:
             observed = self.refresh_session(observed)
             observed_failure = (
@@ -7127,6 +7329,22 @@ class BuilderAutomationService:
                 recovered = self.reconcile_checkpoint(object_type=kind, object_id=project_id)
                 recovered.update(retried_unchanged_request=True, model_started=False)
                 return recovered
+            if _retained_finalization_pending(observed):
+                # DEV activation happens after the immutable model result has
+                # passed the worker gate. A retry of that unchanged reviewed
+                # Change must resume finalization, not buy a second model
+                # implementation. An amended plan still needs a new turn.
+                retained = (
+                    ((observed["task"].get("realize_request") or {}).get("artifacts") or {}).get("change_set")
+                )
+                current = self._workflow().describe(kind, project_id)
+                retained_scope = _reviewed_change_scope(retained)
+                if retained_scope is not None and retained_scope == _reviewed_change_scope(
+                    current.get("change") or current.get("change_set")
+                ):
+                    recovered = self.recover_validated_result(object_type=kind, object_id=project_id)
+                    recovered.update(retried_unchanged_request=True, model_started=False)
+                    return recovered
             classification = (
                 dict(observed_details.get("classification") or {})
                 if isinstance(observed_details.get("classification"), Mapping)
@@ -7190,9 +7408,15 @@ class BuilderAutomationService:
                         source_task = {}
                     validate_retained = bool(retained_validation_expiry(run_root, source_task))
                 else:
-                    validate_retained = _retained_validation_boundary(run_root, observed_failure) or bool(
-                        recovered_terminal_outcome_message(run_root, observed_failure)
-                    )
+                    # A retained candidate is a source checkpoint, not proof
+                    # that another identical validation can satisfy its
+                    # failed checks. Respect the owner's typed classification.
+                    # A recovered terminal model result is independently
+                    # qualified by its evidence contract.
+                    validate_retained = (
+                        not _failure_requires_model_rerun(observed_failure)
+                        and _retained_validation_boundary(run_root, observed_failure)
+                    ) or bool(recovered_terminal_outcome_message(run_root, observed_failure))
             if validate_retained:
                 # The mutation already ran. An ordinary retry must validate its
                 # exact retained result, rather than apply the old patch twice.
@@ -7421,7 +7645,13 @@ class BuilderAutomationService:
         trigger_failure_id: str | None = None
         if not _is_codex_budget_boundary(failure_message):
             retry_reason = None
-            if "large declarative manifest rewrite is not admitted" in failure_message:
+            if (
+                "large declarative manifest rewrite is not admitted" in failure_message
+                and not (
+                    "Generated project validation failed:" in failure_message
+                    and _failure_requires_model_rerun(failure)
+                )
+            ):
                 retry_reason = "manifest_scope_requalified_after_guard"
             elif "Generated project validation failed:" in failure_message:
                 retry_reason = "deterministic_validation_failure"
@@ -7768,9 +7998,24 @@ class BuilderAutomationService:
         )
         continuation_contract = _continuation_contract()
         source_continuation_contract = source_artifacts.get("continuation_contract")
+        # A classified source repair must run against current SDK contracts.
+        # Reuse the old uncommitted source only as input to that new model
+        # turn; the Worker separately checks its exact editable base, imports
+        # only admitted paths and validates the entire result anew.
+        refresh_for_source_repair = (
+            reason == "deterministic_validation_failure"
+            and _failure_requires_model_rerun(source_failure)
+            and isinstance(source_continuation_contract, Mapping)
+            and bool(source_continuation_contract.get("sdk_contract_digest"))
+            and {
+                **source_continuation_contract,
+                "sdk_contract_digest": continuation_contract["sdk_contract_digest"],
+            } == continuation_contract
+        )
         if (
             reason != "blocking_development_feedback"
             and source_continuation_contract != continuation_contract
+            and not refresh_for_source_repair
         ):
             return None
         if reason == "blocking_development_feedback" and not isinstance(
@@ -7806,8 +8051,17 @@ class BuilderAutomationService:
             "required_external_tool_ids": retained_external_tool_ids(run_root, source_artifacts),
             "source_continuation_contract": source_continuation_contract,
             "allow_large_manifest_rewrite": bool(
-                source_artifacts.get("allow_large_manifest_rewrite") is True
-                or reason == "manifest_scope_requalified_after_guard"
+                (
+                    source_artifacts.get("allow_large_manifest_rewrite") is True
+                    or reason == "manifest_scope_requalified_after_guard"
+                )
+                and not (
+                    _failure_requires_model_rerun(source_failure)
+                    and reason in {
+                        "deterministic_validation_failure",
+                        "manifest_scope_requalified_after_guard",
+                    }
+                )
             ),
             "continuation_contract": continuation_contract,
             "created_at": _now_iso(),
@@ -8057,6 +8311,7 @@ class BuilderAutomationService:
                     key: value
                     for key, value in receipt.items()
                     if key != "resumed_by_task_id"
+                    and not (source_requires_model and key == "model_policy")
                 },
                 "mode": (
                     "resume_preserved_candidate"
@@ -8067,8 +8322,17 @@ class BuilderAutomationService:
                 "reason": reason,
                 "source_changed_paths": changed_paths,
                 "allow_large_manifest_rewrite": bool(
-                    receipt.get("allow_large_manifest_rewrite") is True
-                    or reason == "manifest_scope_requalified_after_guard"
+                    (
+                        receipt.get("allow_large_manifest_rewrite") is True
+                        or reason == "manifest_scope_requalified_after_guard"
+                    )
+                    and not (
+                        source_requires_model
+                        and reason in {
+                            "deterministic_validation_failure",
+                            "manifest_scope_requalified_after_guard",
+                        }
+                    )
                 ),
                 "recovered_through_task_ids": descendant_ids,
                 "continuation_contract": continuation_contract,
@@ -8386,8 +8650,84 @@ class BuilderAutomationService:
                 return prior_task_id, prior_failure, prior_run_root
         return None
 
+    def retained_recovery_offer(self, object_type: str, object_id: str, *, session=None) -> dict[str, Any] | None:
+        """Current owner evidence for an explicitly model-free retry."""
+        session = session if session is not None else self.get_session(object_type, object_id)
+        if not isinstance(session, Mapping) or session.get("status") not in {"failed", "completed"}:
+            return None
+        task_id = session.get("current_task_id")
+        task = session.get("task") or {}
+        result = session.get("last_result") or {}
+        ready = session.get("completion_readiness") or {}
+        failure = session.get("last_failure") or {}
+        if not (
+            task_id and task.get("task_id") == task_id and task.get("status") == "completed"
+            and result.get("task_id") == task_id and result.get("commit_hash")
+            and (task.get("result") or {}).get("commit_hash") == result["commit_hash"]
+            and ready.get("task_id") == task_id
+        ):
+            return None
+        browser_fault = (ready.get("browser_feedback") or {}).get("fault_attribution") or {}
+        interrupted_coverage = session.get("complete_checkpoint_coverage") is True and (
+            failure.get("stage") == "forge_checkpoint" and (failure.get("details") or {}).get("model_rerun_required") is False
+            or failure.get("stage") == "browser_feedback" and browser_fault.get("classification") == "environment"
+            and browser_fault.get("source_rewrite_authorized") is False)
+        incomplete_legacy = session.get("status") == "completed" and ready.get("ok") or interrupted_coverage
+        if incomplete_legacy:
+            preliminary = self.checkpoint_coverage(session)
+            if preliminary["ok"] or preliminary["unexpected_refs"]:
+                return None
+            current = self._workflow().describe(object_type, object_id)
+            receipts = self._coverage_recovery_receipts(session, current)
+            coverage = self.checkpoint_coverage(session, receipts)
+            if not coverage["missing_refs"] or coverage["unexpected_refs"]:
+                return None
+            delivery = current.get("delivery") or {}
+            state = current.get("automation") or {}
+            retained = ((task.get("realize_request") or {}).get("artifacts") or {}).get("change_set")
+            scope = _reviewed_change_scope(retained)
+            primary = next((row for row in receipts if row.get("ok")
+                            and row.get("kind") == object_type and row.get("name") == object_id), None)
+            if (primary and scope and scope == _reviewed_change_scope(current.get("change") or current.get("change_set"))
+                    and state.get("status") == "completed" and state.get("head_task_id") == task_id
+                    and delivery.get("status") == "checkpoint" and delivery.get("checkpoint_change_id") == session.get("change_id")
+                    and delivery.get("package_digest") == primary.get("package_digest")
+                    and delivery.get("source_revision") == (primary.get("source_revision") or primary.get("commit"))):
+                return {"task_id": task_id, "command": "start_trial", "operation": "builder.trial.prepare",
+                    "recovery_command": "reconcile_checkpoint", "model_policy": "forbid",
+                    "failed_stage": "checkpoint_coverage", "write_outcome": "reconcile_required",
+                    "confirmation_required": True, "missing_refs": coverage["missing_refs"]}
+        if session.get("status") == "completed" or ready.get("ok"):
+            return None
+        stage = failure.get("stage")
+        if stage == "forge_checkpoint" and ready.get("stage") == stage:
+            details = failure.get("details") or {}
+            failed = [row for row in ready.get("vcs_checkpoints") or [] if not row.get("ok")]
+            if (not failed or not session.get("change_id")
+                    or details.get("preserved_task_id") != task_id
+                    or details.get("recovery_command") != "reconcile_checkpoint"
+                    or details.get("model_rerun_required") is not False):
+                return None
+            write_outcome = ("not_started" if len(failed) == len(ready.get("vcs_checkpoints") or [])
+                             and all((row.get("recovery") or {}).get("write_outcome") == "not_started" for row in failed)
+                             else "reconcile_required")
+            recovery_command = "reconcile_checkpoint"
+        elif _retained_finalization_pending(session):
+            retained = ((task.get("realize_request") or {}).get("artifacts") or {}).get("change_set")
+            current = self._workflow().describe(object_type, object_id)
+            scope = _reviewed_change_scope(retained)
+            if scope is None or scope != _reviewed_change_scope(current.get("change") or current.get("change_set")):
+                return None
+            recovery_command, write_outcome = "recover_validated_result", "not_applicable"
+        else:
+            return None
+        return {"task_id": task_id, "command": "retry_automation", "operation": "builder.implementation.iterate",
+                "recovery_command": recovery_command, "model_policy": "forbid",
+                "failed_stage": stage, "write_outcome": write_outcome, "confirmation_required": True}
+
     def reconcile_checkpoint(
-        self, *, object_type: str, object_id: str
+        self, *, object_type: str, object_id: str,
+        expected_retained_recovery: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Explicitly reconcile failed Forge checkpoints for a validated task.
 
@@ -8401,6 +8741,18 @@ class BuilderAutomationService:
             if not session:
                 raise ValueError("automation_session_not_found")
             current = self.refresh_session(session)
+            coverage_recovery = False
+            if expected_retained_recovery is not None:
+                actual = self.retained_recovery_offer(object_type, object_id, session=current)
+                if actual != dict(expected_retained_recovery):
+                    raise ValueError("The retained recovery changed; review the current task")
+                coverage_recovery = actual.get("failed_stage") == "checkpoint_coverage"
+                if coverage_recovery:
+                    readiness = dict(current.get("completion_readiness") or {})
+                    readiness["vcs_checkpoints"] = self._coverage_recovery_receipts(
+                        current, self._workflow().describe(object_type, object_id))
+                    current = {**current, "completion_readiness": readiness}
+                    self._verify_coverage_recovery_sources(current, actual["missing_refs"])
             failure = (
                 current.get("last_failure")
                 if isinstance(current.get("last_failure"), Mapping)
@@ -8424,7 +8776,7 @@ class BuilderAutomationService:
                 if isinstance(current.get("last_result"), Mapping)
                 else {}
             )
-            if (
+            if not coverage_recovery and (
                 str(current.get("status") or "") != "failed"
                 or str(failure.get("stage") or "") != "forge_checkpoint"
             ):
@@ -8435,9 +8787,9 @@ class BuilderAutomationService:
                 raise ValueError(
                     "checkpoint reconciliation requires a validated completed Codex result"
                 )
-            if not checkpoints or not any(
+            if not coverage_recovery and (not checkpoints or not any(
                 not bool(item.get("ok")) for item in checkpoints
-            ):
+            )):
                 raise ValueError(
                     "checkpoint reconciliation requires at least one failed artifact"
                 )
@@ -8465,7 +8817,7 @@ class BuilderAutomationService:
                     "task_id": task_id,
                     "previous_change_id": previous_change_id or None,
                     "change_id": reconciliation_id,
-                    "mode": "resume_partial" if partial_checkpoint else "retry_exact",
+                    "mode": "complete_coverage" if coverage_recovery else "resume_partial" if partial_checkpoint else "retry_exact",
                     "requested_at": _now_iso(),
                 }
             )
@@ -8473,6 +8825,9 @@ class BuilderAutomationService:
             current["change_id"] = reconciliation_id
             current["status"] = "commit_ready"
             current["finalizing_task_id"] = task_id or None
+            current.pop("reuse_confirmed_checkpoints", None)
+            if coverage_recovery:
+                current["complete_checkpoint_coverage"] = True
             current.pop("last_failure", None)
             current["updated_at"] = _now_iso()
             current["progress"] = {
@@ -8497,6 +8852,72 @@ class BuilderAutomationService:
             "session": reconciled,
             "automation": self.project_session(reconciled),
         }
+
+    def _coverage_recovery_receipts(self, session: Mapping[str, Any], workflow: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Recover a lost *derived* primary receipt from the actual owner.
+
+        Never infer a successful companion checkpoint from the primary alone.
+        This compatibility recovery is needed if an earlier finalizer replaced
+        its readiness projection before another gate failed.
+        """
+        rows = [dict(row) for row in (session.get("completion_readiness") or {}).get("vcs_checkpoints") or []
+                if isinstance(row, Mapping)]
+        kind, name = session.get("object_type"), session.get("object_id")
+        if any(row.get("ok") and row.get("kind") == kind and row.get("name") == name for row in rows):
+            return rows
+        if session.get("complete_checkpoint_coverage") is not True or kind not in {"skill", "scenario"} or not name:
+            return rows
+        delivery, automation = workflow.get("delivery") or {}, workflow.get("automation") or {}
+        change_id = session.get("change_id")
+        if (delivery.get("status") != "checkpoint" or delivery.get("checkpoint_change_id") != change_id
+                or automation.get("status") != "completed" or automation.get("head_task_id") != session.get("current_task_id")):
+            return rows
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.root.service import RootDeveloperService
+        try:
+            ctx = get_ctx()
+            owner = RootDeveloperService(ctx=getattr(ctx, "authority_context", None) or ctx)
+            publication = owner._artifact_publication_service(owner._load_config(), migrate_legacy_layouts=False)
+            record = publication.load_pushed_source(kind, name)
+            if (record.kind != kind or record.artifact_id != name or change_id not in record.change_ids
+                    or record.source_ref.revision != delivery.get("source_revision")
+                    or record.package.digest != delivery.get("package_digest") or not record.source_tree):
+                return rows
+            live = (self.dev_skills_root if kind == "skill" else self.dev_scenarios_root) / name
+            publication.verify_pushed_source_content(record, live)
+        except Exception:
+            return rows
+        return [*rows, {"ok": True, "kind": kind, "name": name, "version": record.package.version,
+                       "source_revision": record.source_ref.revision, "commit": record.source_ref.revision,
+                       "package_digest": record.package.digest, "source_tree": record.source_tree,
+                       "reconciled_from": "pushed_source_receipt"}]
+
+    def _verify_coverage_recovery_sources(self, session: Mapping[str, Any], missing_refs: Sequence[str]) -> None:
+        """Do not extend an old completion to later, unqualified source edits."""
+        from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot
+        from adaos.services.artifact_pipeline.project_source_sync import project_component_source
+        from adaos.services.root.service import create_zip_bytes
+
+        task_id = str(session.get("current_task_id") or "")
+        if not task_id or Path(task_id).name != task_id:
+            raise ValueError("Invalid retained task identity")
+        root = self.runs_root / task_id / "workspace"
+        def git(*args):
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                                  check=True, timeout=20, text=True, encoding="utf-8").stdout.strip()
+        if git("rev-parse", "HEAD") != (session.get("last_result") or {}).get("commit_hash"):
+            raise ValueError("Retained implementation revision has changed")
+        for kind, name in self._required_checkpoint_artifacts(session):
+            if f"{kind}:{name}" not in missing_refs:
+                continue
+            relative = f"{kind}s/{name}"
+            if git("status", "--porcelain", "--untracked-files=normal", "--", relative):
+                raise ValueError(f"Retained implementation source has changed: {kind}:{name}")
+            live = (self.dev_skills_root if kind == "skill" else self.dev_scenarios_root) / name
+            original = project_component_source(SourceSnapshot.from_archive(create_zip_bytes(root / relative)))
+            current = project_component_source(SourceSnapshot.from_archive(create_zip_bytes(live)))
+            if original.digest != current.digest:
+                raise ValueError(f"DEV source differs from the retained implementation: {kind}:{name}")
 
     def repackage_checkpoint(
         self,
@@ -8770,6 +9191,7 @@ class BuilderAutomationService:
         object_type: str,
         object_id: str,
         permission_decision: Mapping[str, Any] | None = None,
+        expected_retained_recovery: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Activate a preserved validated task result without rerunning Codex."""
 
@@ -8778,6 +9200,10 @@ class BuilderAutomationService:
             if not session:
                 raise ValueError("automation_session_not_found")
             current = self.refresh_session(session)
+            if expected_retained_recovery is not None and self.retained_recovery_offer(
+                object_type, object_id, session=current
+            ) != dict(expected_retained_recovery):
+                raise ValueError("The retained recovery changed; review the current task")
             current = self._restore_cancelled_browser_feedback_source(current)
             if permission_decision is not None:
                 current["trial_permission_decision"] = (
@@ -8958,10 +9384,8 @@ class BuilderAutomationService:
                     ),
                 }
                 if (
-                    any(
-                        isinstance(item, Mapping) and bool(item.get("ok"))
-                        for item in readiness.get("vcs_checkpoints") or []
-                    )
+                    bool(readiness.get("vcs_checkpoints"))
+                    and self.checkpoint_coverage(current)["ok"]
                     and not recovered_transition_pending
                     and not validated_activation_pending
                 ):
@@ -10132,7 +10556,8 @@ class BuilderAutomationService:
             if (identity.get('object_type') == str(object_type)
                     and identity.get('object_id') == str(object_id)
                     and isinstance((cached or {}).get('automation'), Mapping)
-                    and 'model_activity' in cached['automation']):
+                    and 'model_activity' in cached['automation']
+                    and cached['automation'].get('error') != 'RuntimeError: Browser feedback infrastructure failed; no UI repair was queued'):
                 return dict(cached)
         session = (
             self.get_session(str(object_type), str(object_id))
@@ -10518,6 +10943,8 @@ class BuilderAutomationService:
             "failure_id": str(failure.get("failure_id") or "").strip() or None,
             "failure_stage": str(failure.get("stage") or "").strip() or None,
             "retryable": bool(failure.get("retryable")) if failure else None,
+            "recovery": copy.deepcopy(failure.get("details"))
+                if failure.get("failure_class") == "environment_interruption" else None,
             "links": dict(session.get("links"))
             if isinstance(session.get("links"), Mapping)
             else {},
@@ -11436,11 +11863,12 @@ class BuilderAutomationService:
             raw = read_atomic_json(path)
         except (FileNotFoundError, json.JSONDecodeError):
             return None
-        return (
-            self._hydrate_session_compatibility(raw)
-            if isinstance(raw, Mapping)
-            else None
-        )
+        if not isinstance(raw, Mapping):
+            return None
+        session = self._hydrate_session_compatibility(raw)
+        if failure := retained_browser_environment_failure(session):
+            session["last_failure"] = failure
+        return session
 
     def diagnostics(
         self,
@@ -13063,6 +13491,10 @@ class BuilderAutomationService:
         )
         env = os.environ.copy()
         env["ADAOS_BASE_DIR"] = str(self.state_dir.parent.resolve())
+        if os.name == "nt" and resource_policy.get("mode") == "background":
+            env["ADAOS_BUILDER_WORKER_LOW_IO"] = "1"
+        else:
+            env.pop("ADAOS_BUILDER_WORKER_LOW_IO", None)
         env["ADAOS_DISABLE_ACTIVE_SLOT_PYTHON_REEXEC"] = "1"
         env["ADAOS_DISABLE_PREFERRED_PYTHON_REEXEC"] = "1"
         # repo_root is the mutable authoring/control checkout. After an A/B
@@ -13419,6 +13851,8 @@ class BuilderAutomationService:
 
         if str(session.get("pending_workflow_transition") or "").strip():
             return None
+        if session.get("complete_checkpoint_coverage") is True:
+            return None
         object_type = str(session.get("object_type") or "").strip()
         object_id = str(session.get("object_id") or "").strip()
         task_id = str(session.get("current_task_id") or "").strip()
@@ -13481,6 +13915,11 @@ class BuilderAutomationService:
             )
             if recovered:
                 confirmed_checkpoints = checkpoints = [recovered]
+        # A primary workflow receipt cannot prove the other required
+        # component snapshots. Do not synthesize a terminal multi-component
+        # checkpoint from an incomplete set.
+        if not self.checkpoint_coverage(session, checkpoints)["ok"]:
+            return None
         primary = next((item for item in confirmed_checkpoints
             if str(item.get("kind") or "").strip().lower().rstrip("s") == object_type
             and str(item.get("name") or "").strip() == object_id), None)
@@ -13800,6 +14239,27 @@ class BuilderAutomationService:
             resolved_by_overlay=candidate_id,
         )
 
+    @staticmethod
+    def _prepare_exact_preview_topology(workbench, source_webspace_id: str, scenario_id: str) -> tuple[str, dict[str, Any]]:
+        # Only prepare topology here. The owner control endpoint performs
+        # the exact materialization (and room prewarm) once. Running a
+        # second materializer from a worker event loop consumed its deadline
+        # and could leave a successfully applied revision reported as failed.
+        binding = asyncio.run(workbench.ensure_dev_webspace(
+            source_webspace_id, runtime_scenario_id=scenario_id,
+            wait_for_rebuild=False, prepare_runtime=False,
+        ))
+        preview = str(binding.get("preview_webspace_id") or binding.get("dev_webspace_id") or "").strip()
+        info = binding.get("dev_webspace")
+        info = info if isinstance(info, Mapping) else {}
+        if (
+            not preview or info.get("ok") is False
+            or str(info.get("id") or info.get("webspace_id") or "") != preview
+            or info.get("kind") != "dev"
+        ):
+            raise RuntimeError(str(info.get("detail") or info.get("error") or "candidate DEV topology preparation failed"))
+        return preview, {"ok": True, "webspace_id": preview, "status": "topology_only", "materialized": False}
+
     def _materialize_candidate_for_browser_feedback(
         self,
         current: Mapping[str, Any],
@@ -13864,37 +14324,9 @@ class BuilderAutomationService:
         # Preview identity. Pin the exact retained task before rebuilding so it
         # cannot read a previous task snapshot or DEV working-tree content.
         workbench.set_preview_target(source_webspace_id=source_webspace_id, target=target)
-        binding = asyncio.run(
-            workbench.ensure_dev_webspace(
-                source_webspace_id,
-                runtime_scenario_id=scenario_id,
-                wait_for_rebuild=True,
-                force_runtime_reload=True,
-            )
+        preview_webspace_id, topology_runtime = self._prepare_exact_preview_topology(
+            workbench, source_webspace_id, scenario_id,
         )
-        topology_runtime = (
-            dict(binding.get("runtime"))
-            if isinstance(binding.get("runtime"), Mapping)
-            else {}
-        )
-        preview_webspace_id = str(
-            binding.get("preview_webspace_id")
-            or binding.get("dev_webspace_id")
-            or topology_runtime.get("webspace_id")
-            or ""
-        ).strip()
-        if not bool(topology_runtime.get("ok")) or not preview_webspace_id:
-            preview_webspace = binding.get("dev_webspace")
-            preview_failure = preview_webspace if isinstance(preview_webspace, Mapping) else {}
-            raise RuntimeError(
-                str(
-                    topology_runtime.get("detail")
-                    or topology_runtime.get("error")
-                    or preview_failure.get("detail")
-                    or preview_failure.get("error")
-                    or "candidate DEV topology preparation failed"
-                )
-            )
         from adaos.sdk.builder.preview import materialize_revision_via_owner
 
         runtime = materialize_revision_via_owner(
@@ -14173,33 +14605,9 @@ class BuilderAutomationService:
             source_webspace_id=source_webspace_id,
             target=dict(previous),
         )
-        binding = asyncio.run(
-            workbench.ensure_dev_webspace(
-                source_webspace_id,
-                runtime_scenario_id=scenario_id,
-                wait_for_rebuild=True,
-                force_runtime_reload=True,
-            )
+        preview_webspace_id, topology_runtime = self._prepare_exact_preview_topology(
+            workbench, source_webspace_id, scenario_id,
         )
-        topology_runtime = (
-            dict(binding.get("runtime"))
-            if isinstance(binding.get("runtime"), Mapping)
-            else {}
-        )
-        preview_webspace_id = str(
-            binding.get("preview_webspace_id")
-            or binding.get("dev_webspace_id")
-            or topology_runtime.get("webspace_id")
-            or ""
-        ).strip()
-        if not bool(topology_runtime.get("ok")) or not preview_webspace_id:
-            raise RuntimeError(
-                str(
-                    topology_runtime.get("detail")
-                    or topology_runtime.get("error")
-                    or "Previous browser Preview could not be restored"
-                )
-            )
         exact_stage = stage if revision else None
         from adaos.sdk.builder.preview import materialize_revision_via_owner
 
@@ -14682,6 +15090,11 @@ class BuilderAutomationService:
             "vcs_checkpoints": [],
             "completed_at": None,
         }
+        previous_readiness = session.get("completion_readiness") or {}
+        if previous_readiness.get("task_id") == readiness["task_id"]:
+            # A later activation/browser/transport failure cannot erase an
+            # earlier component receipt. Coverage is rechecked before use.
+            readiness["vcs_checkpoints"] = copy.deepcopy(previous_readiness.get("vcs_checkpoints") or [])
         failed_checkpoints: list[Mapping[str, Any]] = []
         existing_binding: dict[str, Any] = {}
         preview_target: Mapping[str, Any] | None = None
@@ -14865,6 +15278,9 @@ class BuilderAutomationService:
                                         readiness["materialization"]
                                     )
                                 )
+                            # Restoration is a separate successful operation;
+                            # a failed observation must not be attributed to it.
+                            readiness["stage"] = "browser_feedback"
                     feedback = readiness["browser_feedback"]
                     history = [
                         copy.deepcopy(dict(item))
@@ -14874,6 +15290,8 @@ class BuilderAutomationService:
                     history.append(copy.deepcopy(dict(feedback)))
                     current["browser_feedback_history"] = history[-10:]
                     if not bool(feedback.get("ok")):
+                        if interruption := browser_environment_interruption(feedback):
+                            raise BrowserEnvironmentInterruption(interruption)
                         deferred_gate = self._defer_browser_feedback_until_trial(
                             current, feedback
                         )
@@ -14930,6 +15348,7 @@ class BuilderAutomationService:
             if (
                 bool(current.get("reuse_confirmed_checkpoints"))
                 and confirmed_checkpoints
+                and self.checkpoint_coverage(session, confirmed_checkpoints)["ok"]
             ):
                 readiness["vcs_checkpoints"] = confirmed_checkpoints
             else:
@@ -14937,8 +15356,12 @@ class BuilderAutomationService:
                     current,
                     readiness,
                     "forge_checkpoint",
-                    "Creating transactional Forge checkpoints",
+                    "Creating transactional Forge checkpoints; transient Root reads are retried",
                 ):
+                    if current.get("complete_checkpoint_coverage") is True:
+                        missing = self.checkpoint_coverage(session)["missing_refs"]
+                        if missing:
+                            self._verify_coverage_recovery_sources(session, missing)
                     readiness["vcs_checkpoints"] = self._checkpoint_completed_artifacts(
                         session
                     )
@@ -14947,6 +15370,19 @@ class BuilderAutomationService:
                 for item in readiness["vcs_checkpoints"]
                 if not bool(item.get("ok"))
             ]
+            coverage = self.checkpoint_coverage(session, readiness["vcs_checkpoints"])
+            reported = {f"{item.get('kind')}:{item.get('name')}" for item in failed_checkpoints}
+            for ref in coverage["missing_refs"]:
+                if ref not in reported:
+                    kind, _, name = ref.partition(":")
+                    missing = {"ok": False, "kind": kind, "name": name,
+                               "error": "Required checkpoint receipt is missing"}
+                    readiness["vcs_checkpoints"].append(missing)
+                    failed_checkpoints.append(missing)
+            for ref in coverage["unexpected_refs"]:
+                kind, _, name = ref.partition(":")
+                failed_checkpoints.append({"ok": False, "kind": kind, "name": name,
+                                           "error": "Checkpoint is outside the required artifact set"})
             if failed_checkpoints:
                 failed_refs = ", ".join(
                     f"{item.get('kind') or 'artifact'}:{item.get('name') or '?'}"
@@ -15443,6 +15879,7 @@ class BuilderAutomationService:
             }
             current.pop("finalizing_task_id", None)
             current.pop("reuse_confirmed_checkpoints", None)
+            current.pop("complete_checkpoint_coverage", None)
             current.pop("rebind_confirmed_checkpoint", None)
             current.pop("last_failure", None)
             current["updated_at"] = readiness["completed_at"]
@@ -15468,6 +15905,7 @@ class BuilderAutomationService:
             current.pop("pending_workflow_transition", None)
             current.pop("rebind_confirmed_checkpoint", None)
             current["last_failure"] = {
+                "task_id": current.get("current_task_id"),
                 "stage": failed_gate,
                 "message": readiness["error"],
                 "updated_at": readiness["completed_at"],
@@ -15478,6 +15916,24 @@ class BuilderAutomationService:
                     "recovery_command": "reconcile_checkpoint", "model_rerun_required": False,
                     "checkpoints": copy.deepcopy(readiness.get("vcs_checkpoints") or []),
                 }
+            from adaos.services.artifact_pipeline.source_validation import SourceValidationEnvironmentChanged
+
+            if failed_gate == "trial_projection" and isinstance(exc, SourceValidationEnvironmentChanged):
+                current["last_failure"].update(
+                    failure_class="validation_environment_changed",
+                    retryable=True,
+                    details={
+                        "reason": exc.code,
+                        "requires_user_action": False,
+                        "preserved_task_id": current.get("current_task_id"),
+                        "recovery_command": "recover_validated_result",
+                        "model_rerun_required": False,
+                    },
+                )
+                current["progress"]["message"] = (
+                    "Core or the test environment changed. Repeat independent checks "
+                    "for the saved implementation; no model work is required."
+                )
             environment_reason = environment_interruption(exc)
             if environment_reason:
                 reason, instruction = environment_reason["reason"], environment_reason["instruction"]
@@ -15486,6 +15942,7 @@ class BuilderAutomationService:
                 current["progress"]["message"] = message
                 current["last_failure"].update(failure_class="environment_interruption", retryable=True,
                     message=message, details={"reason": reason, "errno": environment_reason["errno"],
+                        **({"targets": environment_reason["targets"]} if environment_reason.get("targets") else {}),
                         "requires_user_action": True, "preserved_task_id": current.get("current_task_id"),
                         "recovery_command": "recover_validated_result", "model_rerun_required": False})
             current["updated_at"] = readiness["completed_at"]
@@ -15701,6 +16158,17 @@ class BuilderAutomationService:
                     journal.get("previous_manifest_digest") or ""
                 ).strip()
                 if current_digest == target_digest and target_version:
+                    previous_refs = set(journal.get("checkpointed_component_refs") or [])
+                    if previous_refs != set(changed_refs):
+                        if (journal.get("task_id") != session.get("current_task_id")
+                                or not previous_refs.issubset(changed_refs)
+                                or not self.checkpoint_coverage(session, checkpoints)["ok"]):
+                            raise RuntimeError("Project composition checkpoint coverage changed")
+                        journal["previous_checkpointed_component_refs"] = sorted(previous_refs)
+                        journal["checkpointed_component_refs"] = changed_refs
+                        journal["coverage_reconciled_at"] = _now_iso()
+                        journal["updated_at"] = _now_iso()
+                        atomic_write_json(journal_path, journal)
                     if journal.get("status") != "applied":
                         journal["status"] = "applied"
                         journal["recovered"] = True
@@ -15769,30 +16237,20 @@ class BuilderAutomationService:
             atomic_write_json(journal_path, journal)
             return {**journal, "ok": True, "duplicate": False}
 
-    def _checkpoint_completed_artifacts(
-        self, session: Mapping[str, Any]
-    ) -> list[dict[str, Any]]:
-        from adaos.services.builder.workspace import BuilderWorkspaceService
-
+    @classmethod
+    def _required_checkpoint_artifacts(cls, session: Mapping[str, Any]) -> list[tuple[str, str]]:
+        """One source of truth for the artifacts this result must checkpoint."""
         result = (
             session.get("last_result")
             if isinstance(session.get("last_result"), Mapping)
             else {}
         )
-        message = " ".join(
-            str(
-                result.get("summary")
-                or result.get("message")
-                or session.get("implementation_brief")
-                or "Builder automation completed"
-            ).split()
-        )[:240]
         object_type = str(session.get("object_type") or "").strip().lower().rstrip("s")
         object_id = str(session.get("object_id") or "").strip()
         primary_artifact = (object_type, object_id)
         artifacts: list[tuple[str, str]] = [
             ("skill", skill_id)
-            for skill_id in self._session_companion_skill_ids(session)
+            for skill_id in cls._session_companion_skill_ids(session)
         ]
         if (
             object_type in {"skill", "scenario"}
@@ -15886,6 +16344,29 @@ class BuilderAutomationService:
                 )
             ]
 
+        return artifacts
+
+    @classmethod
+    def checkpoint_coverage(cls, session: Mapping[str, Any], checkpoints=None) -> dict[str, Any]:
+        required = set(cls._required_checkpoint_artifacts(session))
+        rows = checkpoints if checkpoints is not None else (session.get("completion_readiness") or {}).get("vcs_checkpoints") or []
+        confirmed = {(str(row.get("kind") or "").strip().lower().rstrip("s"), str(row.get("name") or "").strip())
+                     for row in rows if isinstance(row, Mapping) and row.get("ok") is True}
+        missing = sorted(required - confirmed)
+        unexpected = sorted(confirmed - required)
+        return {"ok": not missing and not unexpected,
+                "missing_refs": [f"{kind}:{name}" for kind, name in missing],
+                "unexpected_refs": [f"{kind}:{name}" for kind, name in unexpected]}
+
+    def _checkpoint_completed_artifacts(
+        self, session: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        from adaos.services.builder.workspace import BuilderWorkspaceService
+
+        result = session.get("last_result") or {}
+        message = " ".join(str(result.get("summary") or result.get("message") or
+                               session.get("implementation_brief") or "Builder automation completed").split())[:240]
+        artifacts = self._required_checkpoint_artifacts(session)
         service = BuilderWorkspaceService.from_context()
         checkpoints: list[dict[str, Any]] = []
         change_id = str(session.get("change_id") or "").strip()
@@ -15909,9 +16390,8 @@ class BuilderAutomationService:
                 }
                 if metadata:
                     checkpoint_kwargs["metadata"] = metadata
-                checkpoints.append(
-                    dict(service.checkpoint_artifact(**checkpoint_kwargs) or {})
-                )
+                checkpoints.append(dict(self._checkpoint_with_read_recovery(
+                    session, service, checkpoint_kwargs) or {}))
             except Exception as exc:
                 from adaos.services.root.service import CheckpointPreflightUnavailable
                 checkpoints.append(
@@ -15961,6 +16441,46 @@ class BuilderAutomationService:
             except Exception:
                 pass
         return checkpoints
+
+    def _checkpoint_with_read_recovery(self, session: Mapping[str, Any], service: Any,
+                                       checkpoint_kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Keep a bounded dependency wait inside the retained background task.
+
+        Each failed Root preflight releases the owner's writer lease before
+        waiting. Never retry an unresolved write or a definitive rejection.
+        The existing finalization heartbeat keeps this stage observable.
+        """
+        from adaos.services.root.service import CheckpointPreflightUnavailable
+
+        result, task = session.get("last_result") or {}, session.get("task") or {}
+        task_id = session.get("current_task_id")
+        retained = bool(task_id and task.get("task_id") == task_id and task.get("status") == "completed"
+                        and result.get("task_id") == task_id and result.get("commit_hash")
+                        and (task.get("result") or {}).get("commit_hash") == result["commit_hash"]
+                        and session.get("change_id"))
+        deadline = time.monotonic() + 180.0
+        for attempt in range(7):
+            try:
+                return service.checkpoint_artifact(**checkpoint_kwargs)
+            except CheckpointPreflightUnavailable as exc:
+                recovery = exc.recovery_context
+                remaining = deadline - time.monotonic()
+                if (not retained or recovery.get("write_outcome") != "not_started"
+                        or recovery.get("status_code") not in {0, 502, 503, 504}
+                        or attempt >= 6 or remaining <= 0):
+                    raise
+                delay = min(5.0 * 2 ** attempt, 20.0, remaining)
+                if delay >= remaining:
+                    raise
+                _log.info("Builder retained checkpoint waiting for Forge read task=%s artifact=%s:%s attempt=%s retry_after_s=%.1f",
+                          task_id, checkpoint_kwargs.get("kind"), checkpoint_kwargs.get("artifact_id"), attempt + 1, delay)
+                time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise
+                # A wait does not authorize newly edited DEV contents.
+                self._verify_coverage_recovery_sources(session, [
+                    f"{checkpoint_kwargs['kind']}:{checkpoint_kwargs['artifact_id']}"])
+        raise RuntimeError("Forge read recovery exhausted")
 
     @staticmethod
     def _checkpointed_skill_versions(
@@ -16709,6 +17229,7 @@ class BuilderAutomationService:
             in str(error or "").lower()
         )
         environment_wait = dict(session.get("last_failure") or {}).get("failure_class") == "environment_interruption"
+        validation_retry = _trial_validation_environment_changed(session)
         permission_ids = list(introduced_trial_permissions or ())
         if permission_decision_required and introduced_trial_permissions is None:
             permission_ids = self._declared_trial_permission_ids(session)
@@ -16744,17 +17265,23 @@ class BuilderAutomationService:
             session_id=str(session.get("session_id") or "").strip() or None,
             webspace_id=str(session.get("webspace_id") or "desktop").strip()
             or "desktop",
-            autonomous_repair_eligible=not (permission_decision_required or environment_wait),
-            design_time_fixable=not (permission_decision_required or environment_wait),
+            autonomous_repair_eligible=not (permission_decision_required or environment_wait or validation_retry),
+            design_time_fixable=not (permission_decision_required or environment_wait or validation_retry),
             run_policy=(
                 "await_user_permission_decision"
                 if permission_decision_required
                 else "await_environment_recovery" if environment_wait
+                else "retry_validation" if validation_retry
                 else "block_publication"
             ),
             metadata={
                 "requires_user_decision": permission_decision_required,
                 "requires_user_action": permission_decision_required or environment_wait,
+                "validation_recovery": {
+                    "command": "recover_validated_result",
+                    "task_id": session.get("current_task_id"),
+                    "model_rerun_required": False,
+                } if validation_retry else None,
                 "environment_interruption": copy.deepcopy(dict(session.get("last_failure") or {}).get("details")) if environment_wait else None,
                 "decision_kind": (
                     "trial_permission"
@@ -17786,6 +18313,25 @@ class BuilderAutomationService:
         token = str(session_id or "").strip()
         if not token:
             return None
+        prefix, _, address = token.partition(".")
+        kind, _, identity = address.partition(".")
+        if (
+            prefix == "automation"
+            and kind in {"skill", "scenario"}
+            and identity
+            and identity == _safe_token(identity, fallback="")
+        ):
+            # Session identities and storage addresses are established together
+            # at creation. Poll only this worker's current record, not every
+            # historical Automation session on each resource-admission wait.
+            try:
+                raw = read_atomic_json(self._session_path(kind, identity))
+            except (OSError, json.JSONDecodeError):
+                return None
+            if isinstance(raw, Mapping) and raw.get("session_id") == token:
+                return self._hydrate_session_compatibility(raw)
+            return None
+        # Retain lookup compatibility for pre-canonical session identities.
         for path in self.root.glob("*.json"):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
@@ -17952,6 +18498,10 @@ class BuilderAutomationService:
             if (task and checkpoint.get("resumed_by_task_id") == task
                     and checkpoint.get("mode") == "validate_preserved_candidate" and checkpoint.get("model_policy") == "forbid"):
                 task = checkpoint.get("source_task_id")
+                replaced = checkpoint.get("replaced_task_id")
+                if (replaced and replaced != task and checkpoint.get("builder_package_id")
+                        and checkpoint["builder_package_id"] == (worker.get("links") or {}).get("builder_package_id")):
+                    sources.append(replaced)
                 if task:
                     sources.append(task)
         if sources:

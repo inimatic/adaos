@@ -1384,6 +1384,7 @@ def _has_path(value: Any, path: str) -> bool:
 def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
     from adaos.services.ui_component_contracts import component_contract_findings
     from adaos.services.ui_widget_inputs import flatten_widgets, widget_input_findings
+    from adaos.services.webui_contract import validate_declarative_action_references
     catalog = ui_capability_catalog()
     source_schema = json.loads((Path(__file__).resolve().parents[1] / "abi/webui.v1.schema.json").read_text(encoding="utf-8"))
     supported_sources = source_schema["$defs"]["dataSource"]["properties"]["kind"]["enum"]
@@ -1393,6 +1394,11 @@ def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(item, Mapping)
     }
     findings: list[dict[str, Any]] = component_contract_findings(webui) + widget_input_findings(webui)
+    findings.extend(
+        {"code": issue.code, "severity": issue.level, "path": issue.where,
+         "message": issue.message}
+        for issue in validate_declarative_action_references(webui, source="webui")
+    )
     schemas = _page_schemas(webui)
     desktop_state = next((page.get("initialState") for path, page in schemas if path == "ui.application.desktop.pageSchema"), {})
     shared_initial_state = desktop_state if isinstance(desktop_state, Mapping) else {}

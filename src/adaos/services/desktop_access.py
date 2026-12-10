@@ -6,14 +6,16 @@ from dataclasses import dataclass
 import asyncio
 import hashlib
 import hmac
+import logging
 import math
 import re
 import secrets
+import sqlite3
 import time
 from typing import Any, Iterable, Mapping
 
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
-from adaos.services.personalization_access import PersonalizationAccessService
+from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
 from adaos.services.policy.caller import CallerAccessDenied
 
 
@@ -92,6 +94,16 @@ class DesktopAccessService:
                 raise CallerAccessDenied("desktop_session_device_inactive")
         return tuple(subjects)
 
+    def invocation_subject(self, principal: DesktopPrincipal) -> tuple[SubjectRef, str | None]:
+        """Resolve the *current* purpose-bound actor's policy subject.
+
+        Reuse Desktop's existing active-session, bound-subject and device
+        checks. The launch reference is not a replacement for any of them.
+        """
+        subjects = self._subjects(principal)
+        session_id = principal.session_id or (principal.actor.id if principal.actor.kind == "session" else None)
+        return subjects[-1], f"session:{session_id}" if session_id else None
+
     def _records(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None):
         keys = {subject.ref() for subject in subjects}
         for original in [*self.access.store.iter_grants(), *self.access.store.iter_memberships()]:
@@ -129,7 +141,7 @@ class DesktopAccessService:
 
     def allowed(self, principal: DesktopPrincipal, desktop_id: str | None, *, administer: bool = False,
                 capability: str | None = None) -> bool:
-        with self.access.batch():
+        with self.access.read_batch():
             subjects = self._subjects(principal)
             if self.access.owner in subjects:
                 return True
@@ -162,11 +174,12 @@ class DesktopAccessService:
                                      "desktop_system_access_denied" if administer else "desktop_access_denied")
 
     def permissions(self, principal: DesktopPrincipal, desktop_id: str) -> dict[str, bool]:
-        return {name: self.allowed(principal, desktop_id, capability=name) for name in DESKTOP_PERMISSIONS}
+        with self.access.read_batch():
+            return {name: self.allowed(principal, desktop_id, capability=name) for name in DESKTOP_PERMISSIONS}
 
     def session_identity(self, principal: DesktopPrincipal) -> dict[str, Any]:
         """Project the live session's identity; invitation captions grant no role."""
-        with self.access.batch():
+        with self.access.read_batch():
             subjects = self._subjects(principal)
             user = next((subject for subject in subjects if subject.kind == 'user'), None)
             roles = {record.get('role') for record in self._records(subjects, None)}
@@ -204,8 +217,12 @@ class DesktopAccessService:
 
     def require_attachment(self, principal: DesktopPrincipal | None, desktop_id: str) -> None:
         self.require(principal, desktop_id)
-        from adaos.services.workspaces.index import get_workspace
-        if get_workspace(desktop_id) is None:
+        from adaos.services.workspaces.index import workspace_exists
+        try:
+            present = workspace_exists(desktop_id)
+        except (sqlite3.Error, OSError) as exc:
+            raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
+        if not present:
             raise CallerAccessDenied("desktop_access_denied")
 
     def require_owner_session_attachment(self, principal: DesktopPrincipal | None, desktop_id: str) -> None:
@@ -215,16 +232,17 @@ class DesktopAccessService:
         self.require_attachment(principal, desktop_id)
 
     def filter_catalog(self, principal: DesktopPrincipal, items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        result = []
-        subjects = self._subjects(principal)
-        personalization_scope = next((subject.ref() for subject in subjects if subject.kind == 'user'), principal.actor.ref())
-        for item in items:
-            target = str(item.get("id") or item.get("webspace_id") or "")
-            if self.allowed(principal, target):
-                result.append({**item, "can_administer": self.allowed(principal, target, administer=True),
-                               "permissions": self.permissions(principal, target),
-                               "personalization_scope": personalization_scope})
-        return result
+        with self.access.read_batch():
+            result = []
+            subjects = self._subjects(principal)
+            personalization_scope = next((subject.ref() for subject in subjects if subject.kind == 'user'), principal.actor.ref())
+            for item in items:
+                target = str(item.get("id") or item.get("webspace_id") or "")
+                if self.allowed(principal, target):
+                    result.append({**item, "can_administer": self.allowed(principal, target, administer=True),
+                                   "permissions": self.permissions(principal, target),
+                                   "personalization_scope": personalization_scope})
+            return result
 
     def set_allowed_desktops(self, actor: DesktopPrincipal, subject: SubjectRef,
                              desktops: list[str] | None) -> dict[str, Any]:
@@ -282,7 +300,7 @@ class DesktopAccessService:
         if not separator or not session_id or len(secret) != 43:
             raise CallerAccessDenied("desktop_credential_invalid")
         principal = DesktopPrincipal(SubjectRef("session", session_id), session_id)
-        with self.access.batch():
+        with self.access.read_batch():
             self._subjects(principal)
             credential = (self.access.store.get_session(session_id) or {}).get("desktop_credential") or {}
             try:
@@ -295,28 +313,268 @@ class DesktopAccessService:
         return DesktopPrincipal(principal.actor, principal.session_id, expiry)
 
 
+@dataclass(frozen=True)
+class _DesktopAccessCheck:
+    principal: DesktopPrincipal
+    desktop_id: str | None
+    administer: bool
+
+
+def _check_desktop_access_batch(checks: tuple[_DesktopAccessCheck, ...], *,
+                                require_existing: bool = True) -> dict[_DesktopAccessCheck, Exception | None]:
+    """One current committed policy generation and, for leases, one catalog read.
+
+    No cached allow result escapes a batch. A request arriving after dispatch
+    is never attached to the earlier observation, even for the same subject.
+    """
+    service = DesktopAccessService()
+    result: dict[_DesktopAccessCheck, Exception | None] = {}
+    with service.access.read_batch():
+        for check in checks:
+            try:
+                service.require(check.principal, check.desktop_id,
+                                administer=check.administer if check.desktop_id is None else False)
+                result[check] = None
+            except PersonalizationAccessError:
+                raise
+            except (PermissionError, ValueError, RuntimeError) as exc:
+                result[check] = exc
+    desktops = {check.desktop_id for check, error in result.items()
+                if error is None and check.desktop_id is not None}
+    if desktops and require_existing:
+        from adaos.services.workspaces.index import existing_workspace_ids
+
+        try:
+            existing = existing_workspace_ids(desktops)
+        except (sqlite3.Error, OSError) as exc:
+            raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
+        for check, error in result.items():
+            if error is None and check.desktop_id is not None and check.desktop_id not in existing:
+                result[check] = CallerAccessDenied("desktop_access_denied")
+    return result
+
+
+def _check_desktop_frame_access_batch(checks: tuple[_DesktopAccessCheck, ...]) -> dict[_DesktopAccessCheck, Exception | None]:
+    # Preserve the existing per-frame require() contract. The attachment
+    # lease's separate revocation observation also checks room existence.
+    return _check_desktop_access_batch(checks, require_existing=False)
+
+
+class _DesktopAccessObservationCoordinator:
+    """Loop-owned bounded batching with independent waiter deadlines.
+
+    One native observation at a time; later requests wait for a separate
+    current cut. Canceled waiters are dropped before native submission.
+    """
+    _MAX_CHECKS = 64
+    _MAX_WAITERS = 256
+    _COALESCE_SECONDS = 0.0
+    _PRESSURE_REASON = "desktop_access_pending"
+    _WORKER_NAME = "desktop-access-observation"
+
+    def __init__(self) -> None:
+        self.pending: dict[_DesktopAccessCheck, list[asyncio.Future]] = {}
+        self.worker: asyncio.Task | None = None
+        self.waiter_count = 0
+
+    async def observe(self, check: _DesktopAccessCheck) -> None:
+        from adaos.services.runtime_executor import BrowserControlBusy
+
+        if (self.waiter_count >= self._MAX_WAITERS
+                or (check not in self.pending and len(self.pending) >= self._MAX_CHECKS)):
+            raise BrowserControlBusy(self._PRESSURE_REASON)
+        future = asyncio.get_running_loop().create_future()
+        self.pending.setdefault(check, []).append(future)
+        self.waiter_count += 1
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self._drain(), name=self._WORKER_NAME)
+        try:
+            await future
+        finally:
+            self.waiter_count -= 1
+            # A native worker can remain occupied beyond all waiter
+            # deadlines. Bound the actual queue, not just live waiters.
+            queued = self.pending.get(check)
+            if queued is not None and future in queued:
+                queued.remove(future)
+                if not queued:
+                    self.pending.pop(check, None)
+
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+        raise NotImplementedError
+
+    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool) -> None:
+        pass
+
+    async def _drain(self) -> None:
+        try:
+            while self.pending:
+                await asyncio.sleep(self._COALESCE_SECONDS)
+                pending, self.pending = self.pending, {}
+                # Never submit work for callers that have already timed out.
+                batch = {check: [future for future in futures if not future.done()]
+                         for check, futures in pending.items()}
+                batch = {check: futures for check, futures in batch.items() if futures}
+                if not batch:
+                    continue
+                started = time.perf_counter()
+                failed = False
+                try:
+                    results = await self._observe_native(tuple(batch))
+                except asyncio.CancelledError:
+                    for futures in batch.values():
+                        for future in futures:
+                            future.cancel()
+                    raise
+                except Exception as exc:
+                    failed = True
+                    results = dict.fromkeys(batch, exc)
+                if not isinstance(results, dict):
+                    failed = True
+                    results = dict.fromkeys(batch, RuntimeError("desktop_revocation_observation_invalid"))
+                self._record_batch(checks=len(batch), waiters=sum(map(len, batch.values())),
+                                   elapsed_ms=(time.perf_counter() - started) * 1000, failed=failed)
+                for check, futures in batch.items():
+                    error = results.get(check, RuntimeError("desktop_revocation_observation_missing"))
+                    for future in futures:
+                        if future.done():
+                            continue
+                        if error is None:
+                            future.set_result(None)
+                        else:
+                            future.set_exception(error)
+        finally:
+            for futures in self.pending.values():
+                for future in futures:
+                    future.cancel()
+            self.pending.clear()
+            self.worker = None
+
+
+class _DesktopRevocationCoordinator(_DesktopAccessObservationCoordinator):
+    """The existing separate reserve for idle attachment/expiry observations."""
+
+    _COALESCE_SECONDS = 0.01
+    _PRESSURE_REASON = "desktop_revocation_pending"
+    _WORKER_NAME = "desktop-revocation-observation"
+
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+        from adaos.services.runtime_executor import run_runtime_revocation_control
+        return await run_runtime_revocation_control(_check_desktop_access_batch, checks)
+
+
+class _DesktopFrameAccessCoordinator(_DesktopAccessObservationCoordinator):
+    """Share a fresh admission observation for frames already awaiting it.
+
+    A burst of Yjs updates must not fill the native control executor with
+    identical policy reads. Use the existing admitted-control lane, not the
+    first-attachment or idle-revocation reserve. Nothing arriving after the
+    dispatch joins that decision, and no allow result survives a batch.
+    """
+
+    _COALESCE_SECONDS = 0.0  # only the next loop turn, not an additional lease
+    _PRESSURE_REASON = "desktop_frame_access_pending"
+    _WORKER_NAME = "desktop-frame-access-observation"
+
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+        from adaos.services.runtime_executor import run_runtime_browser_control
+        return await run_runtime_browser_control(_check_desktop_frame_access_batch, checks)
+
+    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool) -> None:
+        if waiters >= 8 or elapsed_ms >= 250 or failed:
+            logging.getLogger(__name__).info(
+                "Desktop frame access observation checks=%d waiters=%d elapsed_ms=%.3f failed=%s",
+                checks, waiters, elapsed_ms, failed,
+            )
+
+
+async def observe_desktop_frame_access(principal: DesktopPrincipal, desktop_id: str) -> None:
+    """Bounded current admission of one received/sent frame; no cached grant."""
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.runtime_executor import BrowserControlBusy
+
+    loop = asyncio.get_running_loop()
+    coordinators = getattr(loop, "_adaos_desktop_frame_access", None)
+    if coordinators is None:
+        coordinators = {}
+        setattr(loop, "_adaos_desktop_frame_access", coordinators)
+    # Native reads run in the dispatcher's captured context. Never join
+    # callers from a different AgentContext into the same policy observation.
+    context = get_ctx()
+    key = id(context)
+    for prior_key, prior in tuple(coordinators.items()):
+        if prior.worker is None and not prior.waiter_count:
+            coordinators.pop(prior_key, None)
+    coordinator = coordinators.get(key)
+    if coordinator is None:
+        if len(coordinators) >= 16:
+            raise BrowserControlBusy("desktop_frame_context_pending")
+        coordinator = _DesktopFrameAccessCoordinator()
+        coordinators[key] = coordinator
+    try:
+        await coordinator.observe(_DesktopAccessCheck(principal, desktop_id, False))
+    finally:
+        if coordinator.worker is None and not coordinator.waiter_count and coordinators.get(key) is coordinator:
+            coordinators.pop(key, None)
+
+
+async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | None,
+                                 *, administer: bool = False) -> None:
+    loop = asyncio.get_running_loop()
+    coordinator = getattr(loop, "_adaos_desktop_revocation", None)
+    if coordinator is None:
+        coordinator = _DesktopRevocationCoordinator()
+        setattr(loop, "_adaos_desktop_revocation", coordinator)
+    await coordinator.observe(_DesktopAccessCheck(principal, desktop_id, administer))
+
+
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,
                                *, administer: bool = False, close_busy=None) -> None:
     """Expire idle attachments as well as checking access on every data frame."""
-    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+    from adaos.services.runtime_executor import BrowserControlBusy
 
+    loop = asyncio.get_running_loop()
+    log = logging.getLogger(__name__)
     while True:
         await asyncio.sleep(1)
-        try:
-            def check():
-                if desktop_id is None:
-                    DesktopAccessService().require(principal, None, administer=administer)
-                else:
-                    DesktopAccessService().require_attachment(principal, desktop_id)
-
-            await asyncio.wait_for(run_runtime_browser_control(check), timeout=2.0)
-        except (BrowserControlBusy, asyncio.TimeoutError):
-            # Do not keep a potentially revoked attachment alive indefinitely
-            # behind a busy policy store, or misreport overload as a denial.
+        # Transient admission failures can occur before the observation has
+        # spent its budget. Retry within the existing two-second deadline;
+        # never extend the lease, cache permission, or delay an explicit
+        # revocation. The coordinator coalesces concurrent observers.
+        deadline = loop.time() + 2.0
+        attempts = 0
+        last_failure = "observation_timeout"
+        checked = False
+        while loop.time() < deadline:
+            attempts += 1
+            try:
+                await asyncio.wait_for(
+                    observe_desktop_access(principal, desktop_id, administer=administer),
+                    timeout=max(0, deadline - loop.time()),
+                )
+                checked = True
+                break
+            except (BrowserControlBusy, PersonalizationAccessError) as exc:
+                last_failure = type(exc).__name__
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    continue
+                await asyncio.sleep(min(0.2, remaining))
+            except asyncio.TimeoutError:
+                # A timed-out observation spends the shared budget.
+                last_failure = "observation_timeout"
+                break
+            except (PermissionError, ValueError, RuntimeError):
+                await close()
+                return
+            except Exception:
+                # An unexpected failure is not proof of permission.
+                log.warning("desktop access observation failed type=unexpected attempts=%d", attempts)
+                await (close_busy or close)()
+                return
+        if not checked:
+            log.warning("desktop access observation deadline exhausted reason=%s attempts=%d", last_failure, attempts)
             await (close_busy or close)()
-            return
-        except (PermissionError, ValueError, RuntimeError):
-            await close()
             return
 
 
@@ -402,14 +660,31 @@ def require_desktop_command(kind: str, payload: Mapping[str, Any], desktop_id: s
     """Called by every transport before dispatch; payload roles/actors are ignored."""
     if not isinstance(kind, str) or not isinstance(payload, Mapping):
         raise CallerAccessDenied("invalid_desktop_command")
+    # Resolve the same authority once for this command and verify its aliases
+    # against one committed snapshot. Multiple commands/frames still observe
+    # current facts independently; there is no reusable access decision.
+    service = DesktopAccessService()
+    attachment_targets: list[str] = []
+    with service.access.read_batch():
+        _require_desktop_command(service, kind, payload, desktop_id, principal, attachment_targets)
+    # Workspace lookup has its own storage/lock hierarchy. Do not hold the
+    # access-facts transaction over it. Recheck the actual attachment after
+    # all command scopes have passed.
+    for target in attachment_targets:
+        service.require_attachment(principal, target)
+
+
+def _require_desktop_command(service: DesktopAccessService, kind: str, payload: Mapping[str, Any],
+                             desktop_id: str, principal: DesktopPrincipal | None,
+                             attachment_targets: list[str]) -> None:
     if kind == "skill.event.publish":
         event = str(payload.get("event_type") or payload.get("type") or "")
         nested = payload.get("payload") or {}
         if not isinstance(nested, Mapping) or event == "skill.event.publish":
             raise CallerAccessDenied("invalid_desktop_command")
-        require_desktop_command(event, {**nested, "webspace_id": nested.get("webspace_id") or payload.get("webspace_id")}, desktop_id, principal)
+        _require_desktop_command(service, event, {**nested, "webspace_id": nested.get("webspace_id") or payload.get("webspace_id")}, desktop_id, principal, attachment_targets)
     if kind.startswith(("skills.", "nlp.teacher.", "sys.", "core.", "node.", "personalization.", "access.")):
-        DesktopAccessService().require(principal, None, administer=True)
+        service.require(principal, None, administer=True)
     target = str(payload.get("webspace_id") or payload.get("workspace_id") or
                  (payload.get("id") if kind.startswith("desktop.webspace.") else None) or desktop_id).strip()
     administrative = kind in ADMIN_COMMANDS or (
@@ -423,17 +698,17 @@ def require_desktop_command(kind: str, payload: Mapping[str, Any], desktop_id: s
     if kind.startswith("desktop.webspace.") and kind not in {
             "desktop.webspace.use", "desktop.webspace.go_home", "desktop.webspace.list", "desktop.webspace.describe"} and not delegated:
         administrative = True
-    DesktopAccessService().require(principal, None if kind == "desktop.webspace.create" else target,
-                                   administer=administrative, capability=delegated)
+    service.require(principal, None if kind == "desktop.webspace.create" else target,
+                    administer=administrative, capability=delegated)
     if kind == "device.register":
         # Registration is presence, never permission to resurrect a deleted
         # desktop while an old invitation/grant still exists.
-        DesktopAccessService().require_attachment(principal, target)
+        attachment_targets.append(target)
     if kind != "desktop.webspace.create":
         for alternate in [payload.get("workspace_id"),
                           payload.get("id") if kind.startswith("desktop.webspace.") else None]:
             if alternate:
-                DesktopAccessService().require(principal, str(alternate), administer=administrative, capability=delegated)
+                service.require(principal, str(alternate), administer=administrative, capability=delegated)
     meta = payload.get("_meta") or {}
     if isinstance(meta, Mapping) and meta.get("webspace_id"):
-        DesktopAccessService().require(principal, str(meta["webspace_id"]), administer=administrative, capability=delegated)
+        service.require(principal, str(meta["webspace_id"]), administer=administrative, capability=delegated)

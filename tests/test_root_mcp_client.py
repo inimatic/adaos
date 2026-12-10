@@ -109,6 +109,34 @@ def test_root_mcp_client_exposes_context_search_and_exact_capsule() -> None:
     }
 
 
+def test_root_mcp_client_forwards_application_registry_read_constraints() -> None:
+    stub = _StubRootHttpClient()
+    client = RootMcpClient(
+        config=RootMcpClientConfig(root_url="https://root.example.test"),
+        http=stub,  # type: ignore[arg-type]
+    )
+    arguments = {
+        "view": "summary",
+        "limit": 20,
+        "read": {
+            "mode": "at_least",
+            "cut": {
+                "authority_ref": "subnet:local",
+                "collection_ref": "applications:catalog",
+                "token": "signed-cut-token",
+            },
+        },
+    }
+
+    client.call("applications.list", arguments=arguments)
+
+    assert stub.calls[0][2]["json"] == {
+        "tool_id": "applications.list",
+        "arguments": arguments,
+        "dry_run": False,
+    }
+
+
 def test_root_mcp_client_uses_root_url_scope_and_bearer_headers() -> None:
     stub = _StubRootHttpClient()
     config = RootMcpClientConfig(

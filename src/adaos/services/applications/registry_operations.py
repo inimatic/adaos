@@ -1,0 +1,197 @@
+"""Latest ApplicationOperation observation, not an operation executor/store."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import sqlite3
+from typing import Any, Mapping, Sequence
+
+
+@dataclass(frozen=True, slots=True)
+class OperationCandidates:
+    summaries: tuple[dict[str, Any], ...]
+    pending: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PendingOperationReference:
+    application_id: str
+    operation_id: str
+    intent_token: str
+    previously_indexed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OperationRecordCandidates:
+    """One current matching operation relation and its exact undecided refs."""
+
+    summaries: tuple[dict[str, Any], ...]
+    pending: tuple[PendingOperationReference, ...]
+
+
+def operation_summary_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+    fields = ("operation_id", "application_id", "kind", "status", "revision",
+              "recovery_reason", "created_at", "updated_at")
+    return {
+        "schema": "adaos.application.operation.v1",
+        **{field: raw.get(field) for field in fields},
+        "action": (raw.get("plan") or {}).get("action"),
+        "release_digest": (raw.get("plan") or {}).get("release_digest"),
+    }
+
+
+def ensure_operations_schema(con: sqlite3.Connection) -> None:
+    columns = {row[1] for row in con.execute("PRAGMA table_info(application_navigation_state)")}
+    for name, declaration in (
+        ("operations_ready", "INTEGER NOT NULL DEFAULT 0"),
+        ("operation_generation", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in columns:
+            con.execute(f"ALTER TABLE application_navigation_state ADD COLUMN {name} {declaration}")
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS application_latest_operation_index(
+               application_id TEXT PRIMARY KEY,
+               operation_id TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               revision INTEGER NOT NULL,
+               payload_json TEXT NOT NULL
+           )"""
+    )
+    # One current scalar record for every operation, not its execution plan,
+    # attempt log or event history. Both exact Application latest and exact
+    # action/release latest use this relation; the all-Application latest
+    # summary remains a compact derived aggregate for inventory consumers.
+    con.execute("""CREATE TABLE IF NOT EXISTS application_operation_index(
+        operation_id TEXT PRIMARY KEY, application_id TEXT NOT NULL,
+        action TEXT, release_digest TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL,
+        revision INTEGER NOT NULL, payload_json TEXT NOT NULL
+    )""")
+    # A previously interrupted preparation may have created the older
+    # scalar relation. Do not certify its newly added filter as current;
+    # profile migration resets operations_ready before the owner rebuild.
+    if "status" not in {row[1] for row in con.execute("PRAGMA table_info(application_operation_index)")}:
+        con.execute("ALTER TABLE application_operation_index ADD COLUMN status TEXT NOT NULL DEFAULT 'unknown'")
+    con.execute("""CREATE INDEX IF NOT EXISTS application_operation_by_owner
+        ON application_operation_index(application_id,created_at DESC,operation_id DESC)""")
+    con.execute("""CREATE INDEX IF NOT EXISTS application_operation_by_release
+        ON application_operation_index(application_id,action,release_digest,created_at DESC,operation_id DESC)""")
+    con.execute("""CREATE INDEX IF NOT EXISTS application_operation_by_owner_status
+        ON application_operation_index(application_id,status,created_at DESC,operation_id DESC)""")
+    con.execute("""CREATE INDEX IF NOT EXISTS application_operation_by_status_action
+        ON application_operation_index(status,action,created_at DESC,operation_id DESC)""")
+
+
+def apply_operation_record(con: sqlite3.Connection, summary: Mapping[str, Any]) -> None:
+    action, release = summary.get("action"), summary.get("release_digest")
+    con.execute("""INSERT INTO application_operation_index(
+        operation_id,application_id,action,release_digest,status,created_at,revision,payload_json
+        ) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(operation_id) DO UPDATE SET
+            application_id=excluded.application_id,action=excluded.action,
+            release_digest=excluded.release_digest,status=excluded.status,created_at=excluded.created_at,
+            revision=excluded.revision,payload_json=excluded.payload_json
+        WHERE excluded.revision>=application_operation_index.revision""",
+        (summary["operation_id"], summary["application_id"],
+         action if isinstance(action, str) else None, release if isinstance(release, str) else None,
+         summary["status"], summary["created_at"], int(summary["revision"]),
+         json.dumps(dict(summary), ensure_ascii=False, sort_keys=True, separators=(",", ":"))))
+
+
+def apply_operation_summary(con: sqlite3.Connection, summary: Mapping[str, Any]) -> None:
+    """Keep the native latest-operation ordering and revision semantics."""
+    apply_operation_record(con, summary)
+    apply_latest_operation_summary(con, summary)
+
+
+def apply_latest_operation_summary(con: sqlite3.Connection, summary: Mapping[str, Any]) -> None:
+    app_id = str(summary["application_id"])
+    op_id = str(summary["operation_id"])
+    created_at = str(summary["created_at"])
+    revision = int(summary["revision"])
+    previous = con.execute(
+        "SELECT operation_id,created_at,revision FROM application_latest_operation_index WHERE application_id=?",
+        (app_id,),
+    ).fetchone()
+    if previous is not None:
+        if (created_at, op_id) < (previous[1], previous[0]):
+            return
+        if op_id == previous[0] and revision < int(previous[2]):
+            return
+    con.execute(
+        """INSERT INTO application_latest_operation_index VALUES(?,?,?,?,?)
+           ON CONFLICT(application_id) DO UPDATE SET
+               operation_id=excluded.operation_id,created_at=excluded.created_at,
+               revision=excluded.revision,payload_json=excluded.payload_json""",
+        (app_id, op_id, created_at, revision,
+         json.dumps(dict(summary), ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
+    )
+
+
+def operation_candidates(
+    con: sqlite3.Connection, application_ids: Sequence[str] | None,
+) -> OperationCandidates:
+    """Indexed latest records plus exact owner refs whose projection is pending."""
+    summaries: list[dict[str, Any]] = []
+    pending: list[tuple[str, str]] = []
+    batches = [None] if application_ids is None else [
+        application_ids[start:start + 500] for start in range(0, len(application_ids), 500)
+    ]
+    for batch in batches:
+        condition = "" if batch is None else " AND application_id IN (" + ",".join("?" for _ in batch) + ")"
+        args = () if batch is None else tuple(batch)
+        summaries.extend(json.loads(row[0]) for row in con.execute(
+            "SELECT payload_json FROM application_latest_operation_index WHERE 1=1" + condition, args,
+        ))
+        pending.extend((row[0], row[1].removeprefix("operation:")) for row in con.execute(
+            """SELECT application_id,fact FROM application_navigation_intent
+               WHERE fact LIKE 'operation:%'""" + condition, args,
+        ))
+    return OperationCandidates(tuple(summaries), tuple(pending))
+
+
+def operation_record_candidates(
+    con: sqlite3.Connection, application_id: str | None, *, statuses: Sequence[str] | None,
+    actions: Sequence[str] | None, release_digest: str | None, latest_only: bool,
+) -> OperationRecordCandidates:
+    """Select matching current records without expanding unrelated history.
+
+    An in-flight owner can have changed a previously indexed record. Exclude
+    every pending exact reference from the base relation and observe those
+    records directly at the caller. This also covers a change of filter
+    membership, without assuming the derived summary is current.
+    """
+    if statuses == () or actions == ():
+        return OperationRecordCandidates((), ())
+    predicates = ["NOT EXISTS(SELECT 1 FROM application_navigation_intent i "
+                  "WHERE i.application_id=o.application_id AND i.fact='operation:'||o.operation_id)"]
+    arguments: list[Any] = []
+    if application_id is not None:
+        predicates.append("o.application_id=?")
+        arguments.append(application_id)
+    for column, requested in (("status", statuses), ("action", actions)):
+        if requested is not None:
+            predicates.append("o." + column + " IN (" + ",".join("?" for _ in requested) + ")")
+            arguments.extend(requested)
+    if release_digest is not None:
+        predicates.append("o.release_digest=?")
+        arguments.append(release_digest)
+    scope = " FROM application_operation_index o WHERE " + " AND ".join(predicates)
+    if latest_only and application_id is None:
+        query = ("SELECT payload_json FROM (SELECT o.payload_json,o.created_at,o.operation_id,"
+                 "row_number() OVER (PARTITION BY o.application_id ORDER BY o.created_at DESC,o.operation_id DESC) AS rank"
+                 + scope + ") WHERE rank=1 ORDER BY created_at DESC,operation_id DESC")
+    else:
+        query = "SELECT o.payload_json" + scope + " ORDER BY o.created_at DESC,o.operation_id DESC"
+        if latest_only:
+            query += " LIMIT 1"
+    summaries = tuple(json.loads(row[0]) for row in con.execute(query, arguments))
+    pending_scope = " AND i.application_id=?" if application_id is not None else ""
+    pending = tuple(PendingOperationReference(
+        item[0], item[1].removeprefix("operation:"), item[2], bool(item[3]),
+    ) for item in con.execute("""SELECT i.application_id,i.fact,i.token,EXISTS(
+        SELECT 1 FROM application_operation_index o
+        WHERE o.application_id=i.application_id AND o.operation_id=substr(i.fact,11))
+        FROM application_navigation_intent i
+        WHERE i.fact LIKE 'operation:%'""" + pending_scope + " ORDER BY i.application_id,i.fact",
+        (application_id,) if application_id is not None else ()))
+    return OperationRecordCandidates(summaries, pending)

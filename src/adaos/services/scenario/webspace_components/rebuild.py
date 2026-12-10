@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Dict
 
+from adaos.domain.application import ApplicationReleaseChanged
+
 
 @dataclass(frozen=True)
 class RebuildOperations:
@@ -137,6 +139,11 @@ class WebspaceRebuildService:
         effective_switch_mode = str(switch_mode or request_status.get("switch_mode") or "").strip() or None
         if requested_action == "scenario_switch_rebuild":
             effective_switch_mode = "pointer_only"
+        from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
+
+        bound_target = navigation_target(webspace_id, request_id) if requested_action == "scenario_switch_rebuild" else None
+        release_bound = bound_target is not None and bound_target.release_expectation is not None
+        shared_projection_context: dict[str, Any] = {}
         effective_materialization_identity = dict(materialization_identity) if isinstance(materialization_identity, Mapping) else None
         startup_materialization_hydration = requested_action == "startup_materialization_hydration"
         if (
@@ -152,6 +159,7 @@ class WebspaceRebuildService:
             and target_scenario
         ):
             stage_started = time.perf_counter()
+            identity_phases: dict[str, float] = {}
             try:
                 def _resolve_materialization_identity() -> Any:
                     source_mode_started = time.perf_counter()
@@ -162,11 +170,14 @@ class WebspaceRebuildService:
                     source_mode_ms = (
                         time.perf_counter() - source_mode_started
                     ) * 1000.0
+                    identity_phases["source_mode"] = round(source_mode_ms, 3)
                     identity_started = time.perf_counter()
                     result = operations.scenario_switch_materialization_identity(
                         webspace_id=webspace_id,
                         scenario_id=target_scenario,
                         source_mode=source_mode_for_identity,
+                        timing_sink=identity_phases,
+                        **({"require_addressed": True, "retention_sink": shared_projection_context} if release_bound else {}),
                     )
                     identity_ms = (time.perf_counter() - identity_started) * 1000.0
                     if source_mode_ms >= 250.0 or identity_ms >= 250.0:
@@ -200,6 +211,10 @@ class WebspaceRebuildService:
                     exc_info=True,
                 )
             operations.record_timing(timings_ms, "resolve_materialization_identity", stage_started)
+            timings_ms.update({
+                f"resolve_materialization_identity.{key}": duration
+                for key, duration in identity_phases.items()
+            })
         running_materialization = operations.pending_materialization_snapshot(
             webspace_id,
             scenario_id=target_scenario,
@@ -207,35 +222,38 @@ class WebspaceRebuildService:
             rebuild_state=previous_status,
         )
         if request_id and requested_action == "scenario_switch_rebuild":
-            from adaos.services.yjs.projection_convergence import navigation_is_current
+            from adaos.services.yjs.projection_convergence import navigation_can_commit
 
-            if not navigation_is_current(webspace_id, request_id):
+            if not navigation_can_commit(webspace_id, request_id):
                 raise operations.stale_request_error_type(webspace_id, request_id, "newer_navigation")
-        operations.set_rebuild_status(
-            webspace_id,
-            status="running",
-            pending=True,
-            background=bool(request_status.get("background")),
-            request_id=request_id,
-            action=requested_action,
-            source_of_truth=source_of_truth,
-            scenario_id=target_scenario,
-            scenario_resolution=resolved_scenario_resolution,
-            switch_mode=effective_switch_mode,
-            requested_at=request_status.get("requested_at") or status_started_at,
-            started_at=status_started_at,
-            finished_at=None,
-            error=None,
-            projection_refresh=None,
-            registry_summary=None,
-            resolver=None,
-            apply_summary=None,
-            timings_ms=None,
-            switch_timings_ms=effective_switch_timings,
-            semantic_rebuild_timings_ms=None,
-            phase_timings_ms=None,
-            materialization=running_materialization,
-        )
+        from adaos.services.yjs.projection_convergence import navigation_commit
+
+        with navigation_commit(webspace_id, request_id if requested_action == "scenario_switch_rebuild" else None):
+            operations.set_rebuild_status(
+                webspace_id,
+                status="running",
+                pending=True,
+                background=bool(request_status.get("background")),
+                request_id=request_id,
+                action=requested_action,
+                source_of_truth=source_of_truth,
+                scenario_id=target_scenario,
+                scenario_resolution=resolved_scenario_resolution,
+                switch_mode=effective_switch_mode,
+                requested_at=request_status.get("requested_at") or status_started_at,
+                started_at=status_started_at,
+                finished_at=None,
+                error=None,
+                projection_refresh=None,
+                registry_summary=None,
+                resolver=None,
+                apply_summary=None,
+                timings_ms=None,
+                switch_timings_ms=effective_switch_timings,
+                semantic_rebuild_timings_ms=None,
+                phase_timings_ms=None,
+                materialization=running_materialization,
+            )
 
         reset_room_result: dict[str, Any] | None = None
         ystore_reset = False
@@ -286,13 +304,6 @@ class WebspaceRebuildService:
                 raise ValueError("scenario_id is required for scenario switch rebuild")
 
             timings_ms["scenario_switch_transport_preserved"] = 0.0
-
-            if operations.scenario_switch_inline_listing_sync_enabled():
-                stage_started = time.perf_counter()
-                await operations.sync_webspace_listing_target(webspace_id)
-                operations.record_timing(timings_ms, "scenario_switch_sync_listing", stage_started)
-            else:
-                timings_ms["scenario_switch_sync_listing_deferred"] = 0.0
 
         should_invalidate_loader_cache = bool(
             target_scenario
@@ -432,6 +443,8 @@ class WebspaceRebuildService:
             or bool(scenario_content_override)
         )
         try:
+            if release_bound:
+                require_navigation_release_identity(webspace_id, request_id, target_scenario, effective_materialization_identity)
             stage_started = time.perf_counter()
             rebuild_timeout_s = operations.semantic_rebuild_timeout_s(requested_action)
             initial_scenario_id = (
@@ -582,14 +595,15 @@ class WebspaceRebuildService:
         except BaseException as exc:
             if operations.is_control_flow_base_exception(exc):
                 raise
-            error_token = "webspace_rebuild_timeout" if isinstance(exc, asyncio.TimeoutError) else "webspace_rebuild_failed"
+            error_token = (exc.code if isinstance(exc, ApplicationReleaseChanged) else
+                           "webspace_rebuild_timeout" if isinstance(exc, asyncio.TimeoutError) else "webspace_rebuild_failed")
             error_detail = f"{type(exc).__name__}: {exc}"[:1000]
             finalized_timings = operations.finalize_timing_map(timings_ms, started_at=rebuild_started)
             semantic_timings = operations.copy_timing_map(getattr(runtime, "_last_rebuild_timings_ms", None))
             ydoc_timings = operations.copy_timing_map(getattr(runtime, "_last_rebuild_ydoc_timings_ms", None))
             resolver_debug = dict(getattr(runtime, "_last_resolver_debug", None) or {})
             apply_summary = dict(getattr(runtime, "_last_apply_summary", None) or {})
-            phase_timings = operations.derive_phase_timings(
+            phase_timings = None if requested_action == "scenario_switch_rebuild" else operations.derive_phase_timings(
                 switch_timings_ms=effective_switch_timings,
                 rebuild_timings_ms=finalized_timings,
                 semantic_rebuild_timings_ms=semantic_timings,
@@ -658,11 +672,68 @@ class WebspaceRebuildService:
             if isinstance(raw_materialized_payload, Mapping)
             else None
         )
-        if materialized_payload and request_id and requested_action == "scenario_switch_rebuild":
-            from adaos.services.yjs.projection_convergence import navigation_is_current
-            if not navigation_is_current(webspace_id, request_id):
-                return {"ok": False, "accepted": False, "error": "navigation_superseded", "webspace_id": webspace_id}
-            materialized_payload["navigation_id"] = request_id
+
+        def switch_superseded() -> dict[str, Any]:
+            return {"ok": False, "accepted": False, "error": "navigation_superseded",
+                    "webspace_id": webspace_id, "scenario_id": target_scenario, "request_id": request_id}
+
+        def switch_commit_failed(error: str, refresh: Mapping[str, Any] | None = None) -> dict[str, Any]:
+            from adaos.services.yjs.projection_convergence import fail_navigation_commit, navigation_selector_persistence
+
+            overlay = navigation_selector_persistence(webspace_id, request_id) if request_id else None
+            if overlay is not None and overlay.get("state") == "failed":
+                error = "navigation_selector_persistence_failed"
+            if request_id:
+                fail_navigation_commit(webspace_id, request_id)
+            finalized = operations.finalize_timing_map(timings_ms, started_at=rebuild_started)
+            # A resolved payload is not a completed materialization. Do not
+            # emit estimated pointer/structure/hydration readiness timings.
+            phases = None
+            failed_materialization = operations.pending_materialization_snapshot(
+                webspace_id, scenario_id=target_scenario, snapshot_source="rebuild:commit_failed",
+            )
+            refresh_observation = ({
+                "ok": refresh.get("ok") is True,
+                "materialized_payload_applied": refresh.get("materialized_payload_applied") is True,
+                "room_present": refresh.get("room_present"),
+                "phase_timings_ms": operations.copy_timing_map(refresh.get("phase_timings_ms")),
+            } if isinstance(refresh, Mapping) else None)
+            operations.set_rebuild_status_if_current(
+                webspace_id, request_id, status="failed", pending=False, finished_at=time.time(),
+                error=error, scenario_id=target_scenario, scenario_resolution=resolved_scenario_resolution,
+                switch_mode=effective_switch_mode, projection_refresh=projection_refresh,
+                resolver=resolver_debug or None, apply_summary=apply_summary or None,
+                timings_ms=finalized, switch_timings_ms=effective_switch_timings,
+                semantic_rebuild_timings_ms=semantic_timings, ydoc_timings_ms=ydoc_timings,
+                phase_timings_ms=phases, live_room_refresh=refresh_observation,
+                materialization=failed_materialization,
+            )
+            operations.log.warning("scenario switch commit failed webspace=%s request=%s scenario=%s reason=%s",
+                                   webspace_id, request_id, target_scenario, error)
+            return {"ok": False, "accepted": False, "error": error, "webspace_id": webspace_id,
+                    "scenario_id": target_scenario, "request_id": request_id,
+                    "timings_ms": finalized, "switch_timings_ms": effective_switch_timings,
+                    "semantic_rebuild_timings_ms": semantic_timings, "phase_timings_ms": phases,
+                    "projection_refresh": projection_refresh, "resolver": resolver_debug or None,
+                    "apply_summary": apply_summary or None, "live_room_refresh": refresh_observation,
+                    "materialization": failed_materialization, "overlay_persistence": overlay}
+
+        if scenario_switch_payload_rebuild:
+            from adaos.services.yjs.projection_convergence import navigation_can_commit
+
+            if request_id and not navigation_can_commit(webspace_id, request_id):
+                return switch_superseded()
+            if not materialized_payload or materialized_payload.get("scenario_id") != target_scenario:
+                return switch_commit_failed("scenario_materialization_target_unavailable")
+            materialized_payload.pop("_shared_projection_context", None)
+            if request_id:
+                materialized_payload["navigation_id"] = request_id
+                if release_bound and shared_projection_context:
+                    # Attach the freshly observed owner context to this one
+                    # confirmed-target apply, never to the cached payload.
+                    materialized_payload["_shared_projection_context"] = {
+                        **shared_projection_context, "navigation_id": request_id,
+                    }
         live_room_refresh_result: dict[str, Any] | None = None
 
         should_refresh_live_room = (
@@ -777,6 +848,32 @@ class WebspaceRebuildService:
                     )
                 operations.record_timing(timings_ms, "live_room_refresh", stage_started)
 
+        overlay_persistence = None
+        if scenario_switch_payload_rebuild:
+            if request_id and not navigation_can_commit(webspace_id, request_id):
+                return switch_superseded()
+            if (not isinstance(live_room_refresh_result, Mapping)
+                    or live_room_refresh_result.get("ok") is not True
+                    or live_room_refresh_result.get("materialized_payload_applied") is not True):
+                error = (ApplicationReleaseChanged.code if isinstance(live_room_refresh_result, Mapping)
+                         and live_room_refresh_result.get("error") == ApplicationReleaseChanged.code
+                         else "scenario_materialization_commit_failed")
+                return switch_commit_failed(error, live_room_refresh_result)
+            if request_id:
+                from adaos.services.yjs.projection_convergence import navigation_selector_persistence
+
+                overlay_persistence = navigation_selector_persistence(webspace_id, request_id)
+                if overlay_persistence is None or overlay_persistence.get("state") not in {"ready", "deferred"}:
+                    return switch_commit_failed("navigation_selector_commit_unconfirmed", live_room_refresh_result)
+            if operations.scenario_switch_inline_listing_sync_enabled() or (
+                    overlay_persistence and overlay_persistence.get("set_home")
+                    and overlay_persistence.get("state") == "ready"):
+                stage_started = time.perf_counter()
+                await operations.sync_webspace_listing_target(webspace_id)
+                operations.record_timing(timings_ms, "scenario_switch_sync_listing", stage_started)
+            else:
+                timings_ms["scenario_switch_sync_listing_deferred"] = 0.0
+
         if isinstance(live_room_refresh_result, Mapping):
             refresh_payload = live_room_refresh_result.get("materialized_payload")
             refresh_apply_summary = (
@@ -862,6 +959,9 @@ class WebspaceRebuildService:
                 "reason": "scenario_unresolved",
             }
 
+        if scenario_switch_payload_rebuild and request_id and not navigation_can_commit(webspace_id, request_id):
+            return switch_superseded()
+
         event_topic = None
         if requested_action in {"reload", "reset", "scenario_switch_rebuild"}:
             # A scenario materialization owns the declarative document but it
@@ -936,6 +1036,7 @@ class WebspaceRebuildService:
             "phase_timings_ms": phase_timings,
             "materialization": final_materialization,
             "materialization_identity": effective_materialization_identity,
+            "overlay_persistence": overlay_persistence,
             "live_room_update_requested": bool(live_room_update_requested),
             "live_room_publish": bool(publish_live_room),
             "live_room_refresh": live_room_refresh_result,

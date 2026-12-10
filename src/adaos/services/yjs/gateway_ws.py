@@ -60,7 +60,7 @@ from adaos.services.workspaces import ensure_workspace, get_workspace, workspace
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
-from adaos.services.yjs.projection_convergence import NavigationSuperseded
+from adaos.services.yjs.projection_convergence import NavigationSuperseded, navigation_commit
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
     current_ystore_write_metadata,
@@ -73,14 +73,22 @@ from adaos.services.yjs.update_origin import consume_backend_room_update, mark_b
 from adaos.services.yjs.webspace import default_webspace_id
 from adaos.services.scheduler import get_scheduler
 from adaos.services.webio_snapshot_demand import request_snapshot_event, snapshot_demand_snapshot
-from adaos.domain import Event as DomainEvent
+from adaos.domain import Event as DomainEvent, has_invocation_ref_claim
+from adaos.domain.application import ApplicationReleaseChanged
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
-from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+from adaos.services.runtime_executor import (
+    BROWSER_CONTROL_BUSY_CLOSE_REASON,
+    BrowserControlBusy, run_runtime_browser_control, run_runtime_attachment_control,
+    runtime_attachment_pending_limit,
+)
 
 router = APIRouter()
 _log = logging.getLogger("adaos.events_ws")
 _ylog = logging.getLogger("adaos.yjs.gateway")
+_YWS_PRE_ADMISSION_LOCK = threading.Lock()
+_YWS_PRE_ADMISSION_ACTIVE = 0
+_YWS_PRE_ADMISSION_STATS = {"peak": 0, "rejected_total": 0, "timeout_total": 0}
 
 
 def _is_control_flow_base_exception(exc: BaseException) -> bool:
@@ -992,7 +1000,7 @@ def _compact_materialized_payload_for_room_history(payload: Mapping[str, Any]) -
     compact = {
         str(key): value
         for key, value in dict(payload or {}).items()
-        if str(key) != "skill_decls"
+        if str(key) not in {"skill_decls", "_shared_projection_context"}
     }
     try:
         return json.loads(json.dumps(compact, ensure_ascii=False))
@@ -1203,6 +1211,33 @@ async def _wait_live_refresh_client_sync(
         if time.perf_counter() >= deadline:
             return _mark_live_refresh_wait_timeout(key) or _live_refresh_snapshot_by_key(key)
         await asyncio.sleep(0.002)
+
+
+def _confirmed_release_bound_owner_apply(
+    webspace_id: str, payload: Mapping[str, Any], identity: Any, result: Mapping[str, Any],
+) -> bool:
+    """The bound Client confirms its own exact live YDoc, not observer timing."""
+    from adaos.services.yjs.projection_convergence import current_navigation_projection, navigation_target
+
+    navigation_id = str(payload.get("navigation_id") or "")
+    target = navigation_target(webspace_id, navigation_id)
+    selector = result.get("overlay_persistence")
+    if (
+        target is None or target.release_expectation is None
+        or target.scenario_id != payload.get("scenario_id")
+        or not isinstance(identity, Mapping)
+        or identity.get("webspace_id") != webspace_id or identity.get("scenario_id") != target.scenario_id
+        or not target.release_expectation.matches(identity.get("application_id"), identity.get("application_release_digest"))
+        or not isinstance(selector, Mapping)
+        or selector.get("request_id") != navigation_id
+        or selector.get("scenario_id") != target.scenario_id
+        or selector.get("state") not in {"ready", "deferred"}
+    ):
+        return False
+    current = current_navigation_projection(webspace_id)
+    return (current.get("ready") is True and current.get("reason") == "projected_navigation"
+            and current.get("request_id") == navigation_id
+            and current.get("scenario_id") == target.scenario_id)
 
 
 def note_authoritative_current_scenario(webspace_id: str, scenario_id: str, *, reason: str = "scenario_switch") -> None:
@@ -1714,7 +1749,9 @@ class DiagnosticYRoom(YRoom):
                 update_bytes=update_bytes,
                 message_bytes=len(message),
             )
-            await client.send(message)
+            delivered = await client.send(message)
+            if delivered is False:
+                raise RuntimeError("yjs_transport_delivery_rejected")
         except Exception as exc:
             # A failed transport must stop participating in the room.  Keeping
             # it in ``clients`` makes every later update retry the dead
@@ -1735,10 +1772,11 @@ class DiagnosticYRoom(YRoom):
                         exc_info=True,
                     )
             self.log.warning(
-                "pruned failed YRoom client webspace=%s update_bytes=%s error=%s remaining_clients=%s",
+                "pruned failed YRoom client webspace=%s update_bytes=%s error=%s close_code=%s remaining_clients=%s",
                 self._diag_room_id(),
                 int(update_bytes or 0),
                 type(exc).__name__,
+                getattr(client, "close_code", None),
                 len(getattr(self, "clients", []) or []),
             )
         finally:
@@ -2185,6 +2223,18 @@ class DiagnosticYRoom(YRoom):
                             update, sync_mode = encode_server_sync_update(
                                 self.ydoc, inbound_payload or b"\x00", replay_budget=replay_budget,
                             )
+                            replay_evidence = None
+                            if sync_mode.endswith("_full"):
+                                from adaos.services.runtime_identity import runtime_instance_id
+
+                                replay_evidence = {
+                                    "webspace_id": self._diag_room_id(),
+                                    "mode": sync_mode,
+                                    "yws_attempt_id": _CURRENT_YWS_ATTEMPT_ID.get(),
+                                    "runtime_instance_id": runtime_instance_id(),
+                                    **replay_budget.evidence(),
+                                }
+                                _ylog.warning("yws document-state mismatch evidence=%s", replay_evidence)
                             if update is None:
                                 _ylog.warning("yws projection replay circuit open webspace=%s mode=%s", self._diag_room_id(), sync_mode)
                                 from adaos.services.incident_registry import record_incident
@@ -2194,7 +2244,7 @@ class DiagnosticYRoom(YRoom):
                                     domain="core.yjs", component="sync_protocol", source="gateway_ws",
                                     summary="Yjs closed a connection with a repeated document-state mismatch.",
                                     fingerprint_parts=("yjs_document_state", self._diag_room_id(), sync_mode),
-                                    evidence={"webspace_id": self._diag_room_id(), "mode": sync_mode},
+                                    evidence=replay_evidence or {"webspace_id": self._diag_room_id(), "mode": sync_mode},
                                     tags=("sync", "document_recovery"),
                                 )
                                 close = getattr(websocket, "aclose", None) or getattr(websocket, "close", None)
@@ -6925,6 +6975,7 @@ def _build_gateway_transport_snapshot(*, now_ts: float | None = None) -> dict[st
     yws_state = state.get("yws") if isinstance(state.get("yws"), dict) else None
     if yws_state is not None:
         yws_state.update(_yws_storm_snapshot(now))
+        yws_state["pre_admission"] = _yws_pre_admission_snapshot()
     ws_state = state.get("ws") if isinstance(state.get("ws"), dict) else None
     if ws_state is not None:
         ws_state["send_queue"] = _ws_event_send_snapshot()
@@ -8044,7 +8095,7 @@ def _materialized_payload_apply_ready_snapshot(
     except Exception:
         failed_count = 0
     failed_paths = summary.get("failed_paths") if isinstance(summary.get("failed_paths"), list) else []
-    if failed_count > 0 or failed_paths:
+    if failed_count > 0 or failed_paths or summary.get("defaults_failed") is True:
         return None
     try:
         trusted_skip_count = int(summary.get("trusted_fingerprint_unchanged_branches") or 0)
@@ -8180,6 +8231,109 @@ async def _apply_room_materialized_payload_on_owner_loop(
     return update, "direct_owner_context", result
 
 
+async def _republish_committed_navigation(
+    webspace_id: str, room: Any, *, navigation_id: str, scenario_id: str,
+) -> tuple[bytes, dict[str, Any]]:
+    """Transport-only recovery of an exact, already committed projection.
+
+    A browser missing the update must not re-execute navigation, restamp the
+    selector or publish a new semantic generation. Read the existing owner
+    document on its loop, and require the exact current convergence receipt.
+    A missing or superseded receipt needs ordinary owner reconciliation, not
+    a non-durable mutation of the live room.
+    """
+    import y_py as Y
+    from adaos.services.scenario.webspace_runtime import require_current_navigation_release
+    from adaos.services.yjs.projection_convergence import (
+        committed_navigation_contract, detach_projection_contract,
+    )
+
+    started = time.perf_counter()
+    phases: dict[str, float] = {}
+
+    def failure(code: str) -> tuple[bytes, dict[str, Any]]:
+        phases["total"] = _elapsed_ms_since(started)
+        return b"", {"ok": False, "ready": False, "error": code, "phase_timings_ms": phases,
+                     "transport_republish": True}
+
+    def current_receipt() -> dict[str, Any] | None:
+        return committed_navigation_contract(webspace_id, navigation_id, scenario_id)
+
+    try:
+        receipt = current_receipt()
+        if receipt is None:
+            return failure("committed_navigation_unavailable")
+        ydoc = getattr(room, "ydoc", None)
+        if ydoc is None:
+            return failure("missing_ydoc")
+        stage = time.perf_counter()
+        await require_current_navigation_release(webspace_id, navigation_id, scenario_id, receipt["identity"])
+        phases["current_release_check"] = _elapsed_ms_since(stage)
+        stage = time.perf_counter()
+        with navigation_commit(webspace_id, navigation_id):
+            if current_receipt() != receipt:
+                return failure("navigation_superseded")
+            raw_contract = ydoc.get_map("runtime").get("materialization")
+            if not _room_branch_is_mapping(raw_contract):
+                return failure("committed_room_projection_unavailable")
+            actual = detach_projection_contract({
+                key: _room_branch_get(raw_contract, key) for key in receipt
+            })
+            # The Yjs JSON writer omits absent optional scalar identity
+            # fields. Match exactly the canonical optional-null fields;
+            # never normalize an actual release, subject, policy digest or
+            # non-null witness into another identity.
+            for optional in ("revision", "source_fingerprint", "policy_fingerprint", "dependencies_fingerprint"):
+                if optional in receipt["identity"] and receipt["identity"][optional] is None:
+                    actual["identity"].setdefault(optional, None)
+            room_snapshot = _room_effective_branch_snapshot(ydoc)
+            if (actual != receipt or not room_snapshot.get("ready")
+                    or room_snapshot.get("current_scenario") != scenario_id):
+                return failure("committed_room_projection_mismatch")
+            clients = list(getattr(room, "clients", []) or [])
+            if not clients:
+                return failure("no_live_clients")
+            # Encoding a current YDoc is a read. It must not create another
+            # causal update, change its vector or write a store/checkpoint.
+            full_update = Y.encode_state_as_update(ydoc)
+        phases["encode_committed_state"] = _elapsed_ms_since(stage)
+    except NavigationSuperseded:
+        return failure("navigation_superseded")
+    except ApplicationReleaseChanged:
+        return failure(ApplicationReleaseChanged.code)
+    except (TypeError, ValueError, RuntimeError):
+        return failure("committed_room_projection_unavailable")
+
+    message = create_update_message(full_update)
+
+    async def send(client: Any) -> bool:
+        try:
+            return (await client.send(message)) is not False
+        except Exception:
+            return False
+
+    stage = time.perf_counter()
+    delivered = await asyncio.gather(*(send(client) for client in clients))
+    phases["direct_client_broadcast"] = _elapsed_ms_since(stage)
+    count = sum(delivered)
+    # Transport delivery is not a Client application/paint acknowledgement.
+    # If a newer navigation was admitted meanwhile, do not confirm the old
+    # generation as current, even though its causal state was transmitted.
+    still_current = current_receipt() == receipt
+    ready = bool(count) and still_current
+    phases["total"] = _elapsed_ms_since(started)
+    return b"", {
+        "ok": ready, "ready": ready, "transport_republish": True,
+        **({} if ready else {"error": "navigation_superseded" if not still_current else "client_delivery_unavailable"}),
+        "snapshot": room_snapshot, "phase_timings_ms": phases,
+        "force_full_state_update": True, "full_state_snapshot_persisted": False,
+        "full_state_update_bytes": len(full_update),
+        "direct_client_broadcast_bytes": len(full_update),
+        "direct_client_broadcast_count": count,
+        "direct_client_broadcast_failed": len(delivered) - count,
+    }
+
+
 async def _apply_room_materialized_payload(
     webspace_id: str,
     ystore: Any,
@@ -8202,31 +8356,60 @@ async def _apply_room_materialized_payload(
         phase_timings_ms["total"] = _elapsed_ms_since(total_started)
         return b"", {"ok": False, "ready": False, "error": "missing_materialized_payload", "phase_timings_ms": phase_timings_ms}
     payload_scenario = str(payload.get("scenario_id") or "").strip()
+    navigation_id = str(payload.get("navigation_id") or "").strip()
+    if navigation_id and not persist_repair and reason == "client_materialization_repair":
+        return await _republish_committed_navigation(
+            webspace_id, room, navigation_id=navigation_id, scenario_id=payload_scenario,
+        )
+    if navigation_id:
+        persist_before_observers = True
     previous_authoritative_scenario = _authoritative_current_scenario(webspace_id)
+    lease_key = _coerce_gateway_webspace_id(webspace_id)
+    owned_lease = None
+
+    def restore_selector_lease_if_owned() -> None:
+        # Scenario equality is insufficient: a newer request can select the
+        # same Application. Only this apply's actual lease may be restored.
+        if owned_lease is None or _AUTHORITATIVE_SCENARIO_LEASES.get(lease_key) is not owned_lease:
+            return
+        try:
+            current = str(ydoc.get_map("ui").get("current_scenario") or "").strip()
+        except Exception:
+            current = ""
+        if previous_authoritative_scenario and current == previous_authoritative_scenario:
+            note_authoritative_current_scenario(
+                webspace_id, previous_authoritative_scenario, reason=f"{reason}:materialized_rollback",
+            )
+        else:
+            _clear_authoritative_current_scenario(webspace_id, reason=f"{reason}:materialized_failed")
+
     try:
         import y_py as Y  # pylint: disable=import-outside-toplevel
-        from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime  # pylint: disable=import-outside-toplevel
+        from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
+            WebspaceScenarioRuntime, commit_materialization_publication,
+            _raise_if_rebuild_request_superseded, validate_materialization_publication,
+            require_current_navigation_release,
+        )
 
-        stage_started = time.perf_counter()
-        before = Y.encode_state_vector(ydoc)
-        phase_timings_ms["encode_state_vector"] = _elapsed_ms_since(stage_started)
         runtime = WebspaceScenarioRuntime()
         # Publish the selector authority before mutating the room.  The room
         # observer fans YDoc updates out asynchronously; without this ordering
         # an already-connected browser can merge and re-emit its stale selector
         # between the atomic materialization commit and the old post-apply
         # lease publication.
-        navigation_id = str(payload.get("navigation_id") or "").strip()
+        overlay_persistence = None
         if navigation_id:
-            from adaos.services.scenario.webspace_runtime import _raise_if_rebuild_request_superseded
-
             _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
-        if payload_scenario:
-            note_authoritative_current_scenario(
-                webspace_id,
-                payload_scenario,
-                reason=f"{reason}:materialized_prepare",
-            )
+            if not persist_repair or ystore is None:
+                return b"", {"ok": False, "ready": False, "error": "navigation_store_unavailable"}
+            stage_started = time.perf_counter()
+            try:
+                await require_current_navigation_release(webspace_id, navigation_id, payload_scenario, materialization_identity)
+            finally:
+                phase_timings_ms["pre_effect_release_check"] = _elapsed_ms_since(stage_started)
+        stage_started = time.perf_counter()
+        before = Y.encode_state_vector(ydoc)
+        phase_timings_ms["encode_state_vector"] = _elapsed_ms_since(stage_started)
         suppress_attr = "_suppress_backend_ystore_persist"
         previous_suppress = int(getattr(room, suppress_attr, 0) or 0)
         stage_started = time.perf_counter()
@@ -8242,18 +8425,24 @@ async def _apply_room_materialized_payload(
         try:
             stage_started = time.perf_counter()
             try:
-                with ystore_write_metadata_sync(
+                with navigation_commit(webspace_id, navigation_id or None), ystore_write_metadata_sync(
                     root_names=["ui", "data", "registry", "runtime"],
                     source=f"yjs.gateway_ws.{reason}.materialized_payload",
                     owner="core:yjs_gateway",
                     channel="core.yjs.gateway.materialized_payload",
                     governed=True,
                 ):
+                    if payload_scenario:
+                        note_authoritative_current_scenario(
+                            webspace_id, payload_scenario, reason=f"{reason}:materialized_prepare",
+                        )
+                        owned_lease = _AUTHORITATIVE_SCENARIO_LEASES.get(lease_key)
                     apply_kwargs: dict[str, Any] = {
                         "materialization_identity": materialization_identity,
                     }
                     if navigation_id:
                         apply_kwargs["expected_request_id"] = navigation_id
+                        apply_kwargs["defer_publication"] = True
                     runtime.apply_materialized_payload_to_doc(
                         ydoc,
                         webspace_id,
@@ -8280,8 +8469,10 @@ async def _apply_room_materialized_payload(
         else:
             phase_timings_ms["effective_snapshot_trusted"] = 0.0
         phase_timings_ms["effective_snapshot"] = _elapsed_ms_since(stage_started)
-        ready = bool(snapshot.get("ready"))
+        publication = getattr(runtime, "_last_projection_publication", None)
+        ready = bool(snapshot.get("ready")) and (not navigation_id or publication is not None)
         if not ready:
+            restore_selector_lease_if_owned()
             phase_timings_ms["total"] = _elapsed_ms_since(total_started)
             return b"", {
                 "ok": False,
@@ -8291,13 +8482,17 @@ async def _apply_room_materialized_payload(
                 "apply_summary": apply_summary,
                 "phase_timings_ms": phase_timings_ms,
             }
+        if navigation_id:
+            validate_materialization_publication(
+                publication, request_id=navigation_id, scenario_id=payload_scenario,
+            )
         payload_ui = payload.get("ui") if isinstance(payload.get("ui"), Mapping) else {}
         committed_scenario = str(
             payload_ui.get("current_scenario")
             or snapshot.get("current_scenario")
             or ""
         ).strip()
-        if committed_scenario:
+        if committed_scenario and not navigation_id:
             note_authoritative_current_scenario(
                 webspace_id,
                 committed_scenario,
@@ -8396,10 +8591,12 @@ async def _apply_room_materialized_payload(
                         update,
                         update_kind="diff",
                         notify=False,
+                        **({"expected_navigation_id": navigation_id} if navigation_id else {}),
                     )
                 )
             phase_timings_ms["persist_bootstrap_update"] = _elapsed_ms_since(stage_started)
             if not bootstrap_update_persisted:
+                restore_selector_lease_if_owned()
                 phase_timings_ms["total"] = _elapsed_ms_since(total_started)
                 return b"", {
                     "ok": False,
@@ -8410,6 +8607,19 @@ async def _apply_room_materialized_payload(
                 }
         else:
             phase_timings_ms["persist_bootstrap_update"] = 0.0
+        if navigation_id:
+            # For an exact switch the owner append/replace must precede the
+            # public convergence and launch-admission receipt. The document
+            # transaction itself can be visible earlier; it is not readiness.
+            if update and not (bootstrap_update_persisted or full_state_snapshot_persisted):
+                restore_selector_lease_if_owned()
+                return b"", {"ok": False, "ready": False, "error": "navigation_update_not_persisted"}
+            selector_started = time.perf_counter()
+            overlay_persistence = await commit_materialization_publication(
+                webspace_id, publication, request_id=navigation_id, scenario_id=payload_scenario,
+                phase_timings_ms=phase_timings_ms,
+            )
+            phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
         broadcast_marker: dict[str, Any] = {}
         if update:
             stage_started = time.perf_counter()
@@ -8459,8 +8669,7 @@ async def _apply_room_materialized_payload(
 
                 async def _send_materialized_update(client: Any) -> bool:
                     try:
-                        await client.send(message)
-                        return True
+                        return (await client.send(message)) is not False
                     except Exception:
                         return False
 
@@ -8477,7 +8686,9 @@ async def _apply_room_materialized_payload(
             setattr(room, "_last_materialized_payload", _compact_materialized_payload_for_room_history(payload))
         except Exception:
             try:
-                setattr(room, "_last_materialized_payload", dict(payload))
+                setattr(room, "_last_materialized_payload", {
+                    key: value for key, value in payload.items() if key != "_shared_projection_context"
+                })
             except Exception:
                 pass
         return bytes(update or b""), {
@@ -8497,31 +8708,26 @@ async def _apply_room_materialized_payload(
             "direct_client_broadcast_count": int(direct_client_broadcast_count),
             "direct_client_broadcast_failed": int(direct_client_broadcast_failed),
             "direct_client_broadcast_bytes": len(client_broadcast_update or b""),
+            **({"overlay_persistence": overlay_persistence} if overlay_persistence is not None else {}),
         }
+    except NavigationSuperseded:
+        restore_selector_lease_if_owned()
+        phase_timings_ms["total"] = _elapsed_ms_since(total_started)
+        return b"", {"ok": False, "ready": False, "error": "navigation_superseded",
+                     "phase_timings_ms": phase_timings_ms}
     except BaseException as exc:
         if _is_control_flow_base_exception(exc):
             raise
-        if payload_scenario and _authoritative_current_scenario(webspace_id) == payload_scenario:
-            if previous_authoritative_scenario:
-                note_authoritative_current_scenario(
-                    webspace_id,
-                    previous_authoritative_scenario,
-                    reason=f"{reason}:materialized_rollback",
-                )
-            else:
-                _clear_authoritative_current_scenario(
-                    webspace_id,
-                    reason=f"{reason}:materialized_failed",
-                )
+        restore_selector_lease_if_owned()
+        error = exc.code if isinstance(exc, ApplicationReleaseChanged) else f"{type(exc).__name__}: {exc}"
         _ylog.warning(
             "YRoom materialized payload apply failed webspace=%s reason=%s: %s",
             webspace_id,
             reason,
-            exc,
-            exc_info=True,
+            error,
         )
         phase_timings_ms["total"] = _elapsed_ms_since(total_started)
-        return b"", {"ok": False, "ready": False, "error": f"{type(exc).__name__}: {exc}", "phase_timings_ms": phase_timings_ms}
+        return b"", {"ok": False, "ready": False, "error": error, "phase_timings_ms": phase_timings_ms}
 
 
 def _write_detached_materialization_ready_marker(
@@ -8578,6 +8784,7 @@ def _apply_materialized_payload_detached_sync(
     phase_timings_ms: dict[str, float] = {}
     ydoc_timings_ms: dict[str, float] = {}
     worker_thread_id = threading.get_ident()
+    navigation_id = str(payload.get("navigation_id") or "").strip()
     try:
         import y_py as Y  # pylint: disable=import-outside-toplevel
         from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime  # pylint: disable=import-outside-toplevel
@@ -8588,6 +8795,7 @@ def _apply_materialized_payload_detached_sync(
         snapshot: dict[str, Any] = {"ready": False}
         with get_ydoc(
             webspace_id,
+            read_only=bool(navigation_id),
             timings=ydoc_timings_ms,
             timing_prefix="detached_",
             load_mark_roots=["ui", "data", "registry", "runtime"],
@@ -8610,7 +8818,7 @@ def _apply_materialized_payload_detached_sync(
                     webspace_id,
                     payload,
                     materialization_identity=materialization_identity,
-                    **({"expected_request_id": str(payload["navigation_id"])} if payload.get("navigation_id") else {}),
+                    **({"expected_request_id": navigation_id, "defer_publication": True} if navigation_id else {}),
                 )
             phase_timings_ms["branch_apply"] = _elapsed_ms_since(stage_started)
 
@@ -8620,7 +8828,9 @@ def _apply_materialized_payload_detached_sync(
             if snapshot is None:
                 snapshot = _room_effective_branch_snapshot(ydoc)
             phase_timings_ms["effective_snapshot"] = _elapsed_ms_since(stage_started)
-            if not bool(snapshot.get("ready")):
+            publication = getattr(runtime, "_last_projection_publication", None)
+            if (not bool(snapshot.get("ready"))
+                    or (navigation_id and (publication is None or not publication.materialization.get("ready")))):
                 phase_timings_ms["total"] = _elapsed_ms_since(total_started)
                 return b"", {
                     "ok": False,
@@ -8649,17 +8859,20 @@ def _apply_materialized_payload_detached_sync(
             update = bytes(Y.encode_state_as_update(ydoc, before) or b"")
             phase_timings_ms["encode_update"] = _elapsed_ms_since(stage_started)
 
-            # Detached startup hydration has no live room that can own a
-            # later compaction.  Returning only the incremental update leaves
-            # the next cold room to replay the previous snapshot plus this
-            # diff and makes a stale/corrupt history part of first paint.
-            # Carry a self-contained snapshot back to the async owner so it
-            # can atomically replace the persisted update log after the
-            # synchronous get_ydoc() context has flushed its diff.
-            stage_started = time.perf_counter()
-            full_state_update = bytes(Y.encode_state_as_update(ydoc) or b"")
-            state_vector = bytes(Y.encode_state_vector(ydoc) or b"")
-            phase_timings_ms["encode_full_state_update"] = _elapsed_ms_since(stage_started)
+            # An explicit navigation is staged read-only and returns only its
+            # causal diff. Replacing the store with this private snapshot
+            # could discard unrelated updates committed after the replay.
+            # The async owner admits its update-log append and publication.
+            if navigation_id:
+                full_state_update = state_vector = b""
+                phase_timings_ms["encode_full_state_update"] = 0.0
+            else:
+                # Compatibility startup hydration retains its self-contained
+                # snapshot path after get_ydoc has flushed its diff.
+                stage_started = time.perf_counter()
+                full_state_update = bytes(Y.encode_state_as_update(ydoc) or b"")
+                state_vector = bytes(Y.encode_state_vector(ydoc) or b"")
+                phase_timings_ms["encode_full_state_update"] = _elapsed_ms_since(stage_started)
 
         phase_timings_ms["total"] = _elapsed_ms_since(total_started)
         return update, {
@@ -8677,6 +8890,7 @@ def _apply_materialized_payload_detached_sync(
             "snapshot_bytes": len(full_state_update),
             "_snapshot_update": full_state_update,
             "_state_vector": state_vector,
+            **({"_publication": publication} if navigation_id else {}),
         }
     except BaseException as exc:
         if _is_control_flow_base_exception(exc):
@@ -8685,11 +8899,91 @@ def _apply_materialized_payload_detached_sync(
         return b"", {
             "ok": False,
             "ready": False,
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": exc.code if isinstance(exc, ApplicationReleaseChanged) else f"{type(exc).__name__}: {exc}",
             "ydoc_timings_ms": ydoc_timings_ms,
             "phase_timings_ms": phase_timings_ms,
             "worker_thread_id": worker_thread_id,
         }
+
+
+async def _commit_detached_navigation_update(
+    webspace_id: str, scenario_id: str, navigation_id: str, update: bytes,
+    publication: Any, result: dict[str, Any], phase_timings_ms: dict[str, float], *,
+    reason: str,
+) -> None:
+    """Admit one staged detached update at the store and publish its receipt."""
+    from adaos.services.scenario.webspace_runtime import (
+        _raise_if_rebuild_request_superseded, commit_materialization_publication,
+        validate_materialization_publication, require_current_navigation_release,
+    )
+
+    result["update_log_committed"] = False
+    result["durable_snapshot_scheduled"] = False
+    if not result.get("ready"):
+        return
+    stage_started = time.perf_counter()
+    try:
+        _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
+        publication = validate_materialization_publication(
+            publication, request_id=navigation_id, scenario_id=scenario_id,
+        )
+        check_started = time.perf_counter()
+        try:
+            await require_current_navigation_release(webspace_id, navigation_id, scenario_id, publication.contract.get("identity"))
+        finally:
+            phase_timings_ms["pre_effect_release_check"] = _elapsed_ms_since(check_started)
+        if not update:
+            raise RuntimeError("detached_navigation_update_missing")
+        ystore = get_ystore_for_webspace(webspace_id)
+        append_started = time.perf_counter()
+        async with ystore_write_metadata(
+            root_names=["ui", "data", "registry", "runtime"],
+            source=f"yjs.gateway_ws.{reason}.detached_navigation_update",
+            owner="core:yjs_gateway",
+            channel="core.yjs.gateway.detached_navigation_update",
+            governed=True,
+        ):
+            if not await ystore.write_update(
+                update, update_kind="diff", notify=False, expected_navigation_id=navigation_id,
+            ):
+                raise RuntimeError("detached_navigation_update_not_committed")
+        result["update_log_committed"] = True
+        phase_timings_ms["detached_owner_append"] = _elapsed_ms_since(append_started)
+        phase_timings_ms["persist_detached_update"] = _elapsed_ms_since(stage_started)
+        # Appending the causal update is the local owner commit. If a newer
+        # navigation arrived since that append, it may consume the log but
+        # this obsolete receipt must not establish public readiness.
+        selector_started = time.perf_counter()
+        overlay_persistence = await commit_materialization_publication(
+            webspace_id, publication, request_id=navigation_id, scenario_id=scenario_id,
+            phase_timings_ms=phase_timings_ms,
+        )
+        phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
+        if overlay_persistence is not None:
+            result["overlay_persistence"] = overlay_persistence
+        with navigation_commit(webspace_id, navigation_id):
+            note_authoritative_current_scenario(
+                webspace_id, scenario_id, reason=f"{reason}:detached_commit",
+            )
+            invalidate_live_map_value_cache(webspace_id)
+        stage_started = time.perf_counter()
+        request_compaction = getattr(ystore, "request_runtime_compaction", None)
+        if callable(request_compaction):
+            try:
+                result["durable_snapshot_scheduled"] = bool(await request_compaction(
+                    reason="scenario_switch_materialization", min_quiet_sec=0.0,
+                ))
+            except Exception:
+                _ylog.warning("failed to schedule detached navigation snapshot webspace=%s", webspace_id)
+        phase_timings_ms["durable_snapshot_schedule"] = _elapsed_ms_since(stage_started)
+    except Exception as exc:
+        result.update(ok=False, ready=False,
+                      error="navigation_superseded" if isinstance(exc, NavigationSuperseded)
+                      else exc.code if isinstance(exc, ApplicationReleaseChanged)
+                      else "detached_navigation_commit_failed")
+        phase_timings_ms.setdefault("persist_detached_update", _elapsed_ms_since(stage_started))
+        _ylog.info("detached navigation commit not established webspace=%s reason=%s error_type=%s",
+                   webspace_id, reason, type(exc).__name__)
 
 
 def _detached_live_refresh_response(
@@ -8708,6 +9002,7 @@ def _detached_live_refresh_response(
     update_size = len(update or b"")
     return {
         "ok": ready,
+        **({"error": direct_result.get("error")} if not ready and direct_result.get("error") else {}),
         "webspace_id": webspace_id,
         "reason": reason,
         "mode": "detached_no_live_transport",
@@ -8753,10 +9048,23 @@ async def _update_live_webspace_effective_branches(
     phase_timings_ms: dict[str, float] = {}
     key = str(webspace_id or "").strip() or "default"
     scenario_switch_boundary = "scenario_switch" in str(reason or "").lower()
+    exact_transport_repair = (
+        reason == "client_materialization_repair" and not persist_repair
+        and isinstance(materialized_payload, Mapping) and bool(materialized_payload.get("navigation_id"))
+    )
     room_created = False
     stage_started = time.perf_counter()
     room = y_server.rooms.get(key)
     phase_timings_ms["room_lookup"] = _elapsed_ms_since(stage_started)
+    if room is None and exact_transport_repair:
+        # There is no recipient to repair. Reattachment uses its usual
+        # authoritative sync, not creation of a detached semantic update.
+        phase_timings_ms["total"] = _elapsed_ms_since(total_started)
+        return _detached_live_refresh_response(
+            key, reason=reason, persist_repair=False, force_full_state_update=force_full_state_update,
+            result={"ok": False, "ready": False, "error": "live_room_unavailable", "transport_republish": True},
+            phase_timings_ms=phase_timings_ms,
+        )
     bootstrap_materialization: dict[str, Any] | None = None
     if room is None:
         room_lock = _room_locks.setdefault(key, asyncio.Lock())
@@ -8789,8 +9097,9 @@ async def _update_live_webspace_effective_branches(
                     )
 
                 payload_scenario = str(materialized_payload.get("scenario_id") or "").strip()
+                navigation_id = str(materialized_payload.get("navigation_id") or "").strip()
                 previous_authoritative_scenario = _authoritative_current_scenario(key)
-                if payload_scenario:
+                if payload_scenario and not navigation_id:
                     note_authoritative_current_scenario(
                         key,
                         payload_scenario,
@@ -8806,9 +9115,16 @@ async def _update_live_webspace_effective_branches(
                 )
                 snapshot_update = bytes(detached_result.pop("_snapshot_update", b"") or b"")
                 state_vector = bytes(detached_result.pop("_state_vector", b"") or b"")
+                publication = detached_result.pop("_publication", None)
                 snapshot_persisted = False
                 snapshot_result: dict[str, Any] | None = None
-                if bool(detached_result.get("ready")) and snapshot_update:
+                if navigation_id:
+                    await _commit_detached_navigation_update(
+                        key, payload_scenario, navigation_id, update, publication,
+                        detached_result, phase_timings_ms, reason=reason,
+                    )
+                    phase_timings_ms["persist_detached_snapshot"] = 0.0
+                elif bool(detached_result.get("ready")) and snapshot_update:
                     snapshot_started = time.perf_counter()
                     try:
                         ystore = get_ystore_for_webspace(key)
@@ -8848,14 +9164,14 @@ async def _update_live_webspace_effective_branches(
                     phase_timings_ms["persist_detached_snapshot"] = 0.0
                 detached_result["snapshot_persisted"] = snapshot_persisted
                 detached_result["snapshot_persist_result"] = snapshot_result
-                if bool(detached_result.get("ready")) and snapshot_update and not snapshot_persisted:
+                if not navigation_id and bool(detached_result.get("ready")) and snapshot_update and not snapshot_persisted:
                     detached_result["ready"] = False
                     detached_result["ok"] = False
                     detached_result["error"] = "detached_materialized_snapshot_not_persisted"
                 phase_timings_ms["room_create"] = 0.0
                 phase_timings_ms["detached_apply"] = _elapsed_ms_since(stage_started)
                 phase_timings_ms["total"] = _elapsed_ms_since(total_started)
-                if bool(detached_result.get("ready")):
+                if not navigation_id and bool(detached_result.get("ready")):
                     committed_scenario = str(detached_result.get("committed_scenario") or payload_scenario).strip()
                     if committed_scenario:
                         note_authoritative_current_scenario(
@@ -8864,7 +9180,7 @@ async def _update_live_webspace_effective_branches(
                             reason=f"{reason}:detached_commit",
                         )
                     invalidate_live_map_value_cache(key)
-                elif payload_scenario and _authoritative_current_scenario(key) == payload_scenario:
+                elif not navigation_id and payload_scenario and _authoritative_current_scenario(key) == payload_scenario:
                     if previous_authoritative_scenario:
                         note_authoritative_current_scenario(
                             key,
@@ -9030,6 +9346,17 @@ async def _update_live_webspace_effective_branches(
                     client_count = 0
                 if client_count <= 0:
                     broadcast_diagnostics = _mark_live_refresh_no_clients(marker_key)
+                elif scenario_switch_boundary and _confirmed_release_bound_owner_apply(
+                    key, materialized_payload, materialization_identity, direct_result,
+                ):
+                    # The durable owner commit succeeded and direct delivery
+                    # has been attempted. The passive observer can finish
+                    # asynchronously; only the new bound Client decides
+                    # readiness from its own exact live projection.
+                    broadcast_diagnostics = _mark_live_refresh_wait_skipped(
+                        marker_key, client_count=client_count,
+                        reason="bound_owner_committed_client_confirms",
+                    )
                 elif float(_LIVE_ROOM_REFRESH_CLIENT_SYNC_WAIT_MS) <= 0.0:
                     broadcast_diagnostics = _mark_live_refresh_wait_skipped(
                         marker_key,
@@ -9060,7 +9387,9 @@ async def _update_live_webspace_effective_branches(
             phase_timings_ms["durable_snapshot_schedule"] = 0.0
             phase_timings_ms["client_sync_wait"] = 0.0
             _ylog.warning(
-                "materialized payload did not refresh live Yjs room; falling back to semantic repair webspace=%s reason=%s result=%s",
+                "materialized payload did not refresh live Yjs room; %s webspace=%s reason=%s result=%s",
+                "exact transport republish unavailable" if exact_transport_repair else
+                "explicit scenario switch failed" if scenario_switch_boundary else "falling back to semantic repair",
                 key,
                 reason,
                 json.dumps(
@@ -9074,7 +9403,13 @@ async def _update_live_webspace_effective_branches(
         phase_timings_ms["materialized_owner_apply"] = 0.0
         phase_timings_ms["client_sync_wait"] = 0.0
 
-    semantic_repair = not bool((direct_result or {}).get("ready"))
+    direct_ready = bool((direct_result or {}).get("ready"))
+    # An explicit switch is an exact-selector command, not an invitation to
+    # resolve another selector. General reconciliation may repair an ordinary
+    # refresh, but must not masquerade as completion of this navigation.
+    switch_failed = scenario_switch_boundary and not direct_ready
+    transport_repair_failed = exact_transport_repair and not direct_ready
+    semantic_repair = not (scenario_switch_boundary or exact_transport_repair) and not direct_ready
     fallback_repair = bool(direct_result) and bool(semantic_repair)
     if semantic_repair:
         stage_started = time.perf_counter()
@@ -9112,7 +9447,10 @@ async def _update_live_webspace_effective_branches(
         json.dumps(phase_timings_ms, ensure_ascii=True, sort_keys=True),
     )
     return {
-        "ok": True,
+        "ok": not (switch_failed or transport_repair_failed),
+        **({"error": ApplicationReleaseChanged.code if (direct_result or {}).get("error") == ApplicationReleaseChanged.code
+            else "scenario_materialization_commit_failed"} if switch_failed else {}),
+        **({"error": (direct_result or {}).get("error") or "client_delivery_unavailable"} if transport_repair_failed else {}),
         "webspace_id": key,
         "reason": reason,
         "room_present": True,
@@ -9122,7 +9460,7 @@ async def _update_live_webspace_effective_branches(
         "repair_bytes": update_size,
         "repair_persisted": bool(persist_repair and update_size > 0),
         "force_full_state_update": bool(force_full_state_update),
-        "materialized_payload_applied": bool(direct_result and direct_result.get("ready")),
+        "materialized_payload_applied": direct_ready,
         "materialized_payload_update_bytes": direct_update_size,
         "materialized_payload": direct_result,
         "broadcast_diagnostics": broadcast_diagnostics,
@@ -9673,6 +10011,20 @@ async def _finalize_room_bootstrap_rebuild_status(
         )
 
 
+def prewarm_realtime_attachment_dependencies() -> None:
+    """Cold imports belong to startup I/O, not the first carrier upgrade."""
+    import importlib
+
+    for module in (
+        "adaos.apps.api.desktop_access",
+        "adaos.services.desktop_access",
+        "adaos.services.policy.caller",
+        "adaos.services.yjs.sidecar_authority",
+        "adaos.services.access_links",
+    ):
+        importlib.import_module(module)
+
+
 async def start_y_server() -> None:
     """
     Ensure the shared Y websocket server background task is running.
@@ -9848,18 +10200,19 @@ async def _require_gateway_desktop_access(
         else:
             service.require(principal, webspace_id)
 
-    await run_runtime_browser_control(check)
+    lane = run_runtime_attachment_control if attachment else run_runtime_browser_control
+    await lane(check)
 
 
 async def _workspace_bootstrap_snapshot(webspace_id: str) -> dict[str, Any]:
-    return await run_runtime_browser_control(_workspace_bootstrap_snapshot_sync, webspace_id)
+    return await run_runtime_attachment_control(_workspace_bootstrap_snapshot_sync, webspace_id)
 
 
 async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = False) -> None:
     """Backpressure is retriable transport state, never an authentication result."""
     if accepted or await _accept_websocket(websocket, channel="browser.control.busy"):
         with contextlib.suppress(Exception):
-            await websocket.close(code=1013, reason="browser_control_busy")
+            await websocket.close(code=1013, reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
 
 
 async def ensure_webspace_ready(webspace_id: str, scenario_id: str | None = None) -> None:
@@ -9909,15 +10262,20 @@ class FastAPIWebsocketAdapter:
         self.close_reason = ""
         self.close_initiator = "unknown"
         self.close_cause = "serve_completed"
+        self._close_started = False
 
     @property
     def path(self) -> str:
         return self._path
 
-    async def close(self, code: int, reason: str) -> None:
+    async def close(self, code: int = 1011, reason: str = "yjs_send_failed") -> None:
+        if self._close_started:
+            return
+        self._close_started = True
         self.close_code, self.close_reason = code, reason
         self.close_initiator, self.close_cause = "server", reason
-        await self._ws.close(code=code, reason=reason)
+        with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+            await self._ws.close(code=code, reason=reason)
 
     def __aiter__(self):
         return self
@@ -9928,31 +10286,49 @@ class FastAPIWebsocketAdapter:
         except Exception:
             raise StopAsyncIteration()
 
-    async def send(self, message: bytes) -> None:
-        if not await self._python_room_admitted():
-            return
+    async def _frame_admitted(self) -> bool:
+        if self._close_started:
+            return False
         principal = getattr(self, "desktop_principal", None)
-        if principal is not None:
-            try:
-                await _require_gateway_desktop_access(principal, self.path)
-            except PermissionError:
-                with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                    await self.close(1008, "desktop_access_revoked")
-                return
+        if principal is None:
+            return True
+        from adaos.services.desktop_access import observe_desktop_frame_access
+        from adaos.services.personalization_access import PersonalizationAccessError
+
+        try:
+            await observe_desktop_frame_access(principal, self.path)
+            return not self._close_started
+        except (BrowserControlBusy, PersonalizationAccessError):
+            # An unavailable observation is not a denial, but must not send
+            # or consume a frame. Actually close the transport with a
+            # retryable reason before the room prunes this recipient.
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await self.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON)
+            return False
+        except (PermissionError, ValueError, RuntimeError):
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await self.close(1008, "desktop_access_revoked")
+            return False
+
+    async def send(self, message: bytes) -> bool:
+        if self._close_started or not await self._python_room_admitted():
+            return False
+        if not await self._frame_admitted():
+            return False
         try:
             await self._ws.send_bytes(message)
+            return True
         except (WebSocketDisconnect, RuntimeError):
             # Client is already gone; ypy-websocket treats send failures inside
             # its room task group as fatal unless the adapter absorbs them.
-            return
+            return False
         except Exception:
             _ylog.debug("yws send ignored after client disconnect path=%s", self._path, exc_info=True)
-            return
+            return False
 
     async def recv(self) -> bytes:
-        principal = getattr(self, "desktop_principal", None)
-        if principal is not None:
-            await _require_gateway_desktop_access(principal, self.path)
+        if not await self._frame_admitted():
+            raise RuntimeError("desktop_frame_access_unavailable")
         while True:
             try:
                 if not self._first_message_received and self._first_message_timeout_s > 0:
@@ -9966,11 +10342,18 @@ class FastAPIWebsocketAdapter:
                 self.close_initiator = "server"
                 self.close_cause = "first_message_timeout"
                 raise RuntimeError("websocket first message timeout") from exc
-            if principal is not None:
-                await _require_gateway_desktop_access(principal, self.path)
+            msg_type = msg.get("type")
+            if msg_type == "websocket.disconnect":
+                if not self._close_started:
+                    self.close_code = msg.get("code")
+                    self.close_reason = str(msg.get("reason") or "")[:240]
+                    self.close_initiator = "peer"
+                    self.close_cause = "disconnect_frame"
+                raise RuntimeError("websocket disconnected")
+            if not await self._frame_admitted():
+                raise RuntimeError("desktop_frame_access_unavailable")
             if not await self._python_room_admitted():
                 raise RuntimeError("python_yjs_authority_fenced")
-            msg_type = msg.get("type")
             if msg_type == "websocket.receive":
                 if msg.get("bytes") is not None:
                     data = msg["bytes"]
@@ -9985,12 +10368,6 @@ class FastAPIWebsocketAdapter:
                         return data
                     continue
                 continue
-            if msg_type == "websocket.disconnect":
-                self.close_code = msg.get("code")
-                self.close_reason = str(msg.get("reason") or "")[:240]
-                self.close_initiator = "peer"
-                self.close_cause = "disconnect_frame"
-                raise RuntimeError("websocket disconnected")
             raise RuntimeError(f"unexpected websocket event: {msg_type}")
 
     async def _python_room_admitted(self) -> bool:
@@ -10290,29 +10667,56 @@ async def _flush_pending_effective_repair_replays(
         await asyncio.sleep(float(_YROOM_EFFECTIVE_REPAIR_REPLAY_INTERVAL_SEC))
 
 
-async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
-    """
-    Internal Yjs sync handler used by both /yws and /yws/<room> routes.
+def _reserve_yws_pre_admission() -> bool:
+    global _YWS_PRE_ADMISSION_ACTIVE
+    limit = runtime_attachment_pending_limit()
+    with _YWS_PRE_ADMISSION_LOCK:
+        if _YWS_PRE_ADMISSION_ACTIVE >= limit:
+            _YWS_PRE_ADMISSION_STATS["rejected_total"] += 1
+            return False
+        _YWS_PRE_ADMISSION_ACTIVE += 1
+        _YWS_PRE_ADMISSION_STATS["peak"] = max(_YWS_PRE_ADMISSION_STATS["peak"], _YWS_PRE_ADMISSION_ACTIVE)
+        return True
 
-    Dev policy:
-      - if a room segment is present in the path, it is treated as webspace_id;
-      - otherwise, fallback to ?ws=<webspace_id> query param;
-      - default is "default".
-    """
-    params: Dict[str, str] = dict(websocket.query_params)
-    webspace_id = _coerce_gateway_webspace_id(room or params.get("ws"))
+
+def _release_yws_pre_admission() -> None:
+    global _YWS_PRE_ADMISSION_ACTIVE
+    with _YWS_PRE_ADMISSION_LOCK:
+        _YWS_PRE_ADMISSION_ACTIVE -= 1
+
+
+def _yws_pre_admission_snapshot() -> dict[str, Any]:
+    limit = runtime_attachment_pending_limit()
+    with _YWS_PRE_ADMISSION_LOCK:
+        return {"active": _YWS_PRE_ADMISSION_ACTIVE, "limit": limit, **_YWS_PRE_ADMISSION_STATS}
+
+
+async def _prepare_yws_admission(
+    websocket: WebSocket, webspace_id: str, params: dict[str, str], *, physical_upgrade_ms: float,
+) -> tuple[Any, ...] | None:
+    """Authorize an already-upgraded carrier without touching document state."""
+    admission_started = time.perf_counter()
+    admission_phases: dict[str, float] = {}
+    phase_started = admission_started
+
+    def mark_admission_phase(name: str) -> None:
+        nonlocal phase_started
+        now = time.perf_counter()
+        admission_phases[name] = round((now - phase_started) * 1000, 3)
+        phase_started = now
+
     from adaos.apps.api.desktop_access import connection_principal
-    from adaos.services.desktop_access import watch_desktop_access
     from adaos.services.policy.caller import CallerAccessDenied
     try:
-        desktop_principal = await run_runtime_browser_control(connection_principal, websocket)
+        desktop_principal = await run_runtime_attachment_control(connection_principal, websocket)
+        mark_admission_phase("principal")
         await _require_gateway_desktop_access(desktop_principal, webspace_id, attachment=True)
+        mark_admission_phase("desktop_access")
     except BrowserControlBusy:
-        await _close_browser_control_busy(websocket)
+        await _close_browser_control_busy(websocket, accepted=True)
         return
     except (CallerAccessDenied, ValueError):
-        if await _accept_websocket(websocket, channel="yws.desktop_access_denied"):
-            await websocket.close(code=1008, reason="desktop_access_denied")
+        await websocket.close(code=1008, reason="desktop_access_denied")
         return
     from adaos.services.yjs.sidecar_authority import (
         SidecarYjsAuthorityError, assert_python_yjs_write_authority,
@@ -10321,9 +10725,9 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         # An authoritative sidecar room cannot be read from or written to a
         # stale Core gateway merely by choosing another WebSocket endpoint.
         await assert_python_yjs_write_authority(webspace_id)
+        mark_admission_phase("authority")
     except SidecarYjsAuthorityError:
-        if await _accept_websocket(websocket, channel="yws.authority_fenced"):
-            await websocket.close(code=1012,reason="yjs_authority_changed")
+        await websocket.close(code=1012,reason="yjs_authority_changed")
         return
     dev_id = params.get("dev") or "unknown"
     attempt_id = _next_yws_attempt_id(webspace_id, dev_id)
@@ -10346,22 +10750,20 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     browser_metadata = _browser_session_metadata(params)
 
     try:
-        development_denied = await run_runtime_browser_control(
+        development_denied = await run_runtime_attachment_control(
             _development_webspace_access_denied,
             webspace_id,
             routed=str(params.get("adaos_routed") or "").strip() == "1",
             development_access=(str(params.get("adaos_development_access") or "").strip() == "1"
                                 or bool(desktop_principal.session_id)),
         )
+        mark_admission_phase("development_policy")
     except BrowserControlBusy:
-        await _close_browser_control_busy(websocket)
+        await _close_browser_control_busy(websocket, accepted=True)
         return
     if development_denied:
-        if await _accept_websocket(websocket, channel="yws.development_access_denied"):
-            try:
-                await websocket.close(code=1008, reason="development_access_required")
-            except Exception:
-                pass
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1008, reason="development_access_required")
         return
 
     if _ws_trace_enabled():
@@ -10384,7 +10786,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         reason = _browser_env_rejected_reason(dev_id, browser_metadata)
         allowed = reason is None
         if allowed:
-            allowed, reason = await run_runtime_browser_control(authorize_link, "browser", dev_id)
+            allowed, reason = await run_runtime_attachment_control(authorize_link, "browser", dev_id)
         if not allowed:
             reason_token = str(reason or "denied").strip().lower() or "denied"
             try:
@@ -10398,24 +10800,81 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
                 )
             except Exception:
                 pass
-            # Accept before closing so browsers receive a real close event with
-            # a policy reason. Closing before accept is exposed as an opaque 403
-            # in Chrome/WebView, which lets y-websocket keep reconnecting.
-            if await _accept_websocket(websocket, channel="yws.auth_denied"):
-                try:
-                    close_code, close_reason = _browser_env_rejected_yws_close(reason_token)
-                    await websocket.close(code=close_code, reason=close_reason)
-                    _remember_yws_attempt(attempt_id, "closed", close_code=close_code, close_reason=close_reason)
-                except Exception:
-                    pass
+            # The accepted physical carrier delivers the typed policy denial.
+            try:
+                close_code, close_reason = _browser_env_rejected_yws_close(reason_token)
+                await websocket.close(code=close_code, reason=close_reason)
+                _remember_yws_attempt(attempt_id, "closed", close_code=close_code, close_reason=close_reason)
+            except Exception:
+                pass
             return
     except BrowserControlBusy:
         # Do not let executor saturation fall through the legacy link-policy
         # storage-error recovery. No attachment was admitted.
-        await _close_browser_control_busy(websocket)
+        await _close_browser_control_busy(websocket, accepted=True)
         return
     except Exception:
         _ylog.debug("browser access policy check failed webspace=%s dev=%s attempt=%s", webspace_id, dev_id, attempt_id, exc_info=True)
+        # Storage unavailability is not a current permission decision.
+        # Keep reconnect retryable without admitting an unverified writer.
+        await _close_browser_control_busy(websocket, accepted=True)
+        return
+    mark_admission_phase("link_policy")
+    admission_ms = (time.perf_counter() - admission_started) * 1000
+    if admission_ms >= 250:
+        _ylog.warning(
+            "yws logical admission slow webspace=%s physical_upgrade_ms=%.1f admission_ms=%.1f phases=%s",
+            webspace_id, physical_upgrade_ms, admission_ms, admission_phases,
+        )
+    return (desktop_principal, dev_id, attempt_id, client_attempt_id,
+            browser_session_id, browser_page_id, browser_metadata)
+
+
+async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
+    """
+    Internal Yjs sync handler used by both /yws and /yws/<room> routes.
+
+    Dev policy:
+      - if a room segment is present in the path, it is treated as webspace_id;
+      - otherwise, fallback to ?ws=<webspace_id> query param;
+      - default is "default".
+    """
+    params: Dict[str, str] = dict(websocket.query_params)
+    webspace_id = _coerce_gateway_webspace_id(room or params.get("ws"))
+    # As on /ws, establish the physical carrier before asynchronous access
+    # observations. A sidecar's HTTP upgrade budget is not the logical
+    # document-admission budget. Nothing is read from or sent to the room,
+    # and no client is registered, until all existing checks below succeed.
+    preflight_started = time.perf_counter()
+    if not await _accept_websocket(websocket, channel="yws"):
+        return
+    if not _reserve_yws_pre_admission():
+        await _close_browser_control_busy(websocket, accepted=True)
+        return
+    try:
+        # Reuse the existing first-message latency budget as a hard ceiling
+        # for pending logical admission. The underlying native executor
+        # retains its pending count until the actual worker finishes.
+        budget_s = max(0.25, min(12.0, _YWS_FIRST_MESSAGE_TIMEOUT_S or 12.0))
+        async with asyncio.timeout(budget_s):
+            admission = await _prepare_yws_admission(
+                websocket, webspace_id, params,
+                physical_upgrade_ms=(time.perf_counter() - preflight_started) * 1000,
+            )
+    except asyncio.TimeoutError:
+        with _YWS_PRE_ADMISSION_LOCK:
+            _YWS_PRE_ADMISSION_STATS["timeout_total"] += 1
+        _ylog.warning("yws logical admission budget exceeded webspace=%s budget_s=%.3f", webspace_id, budget_s)
+        await _close_browser_control_busy(websocket, accepted=True)
+        return
+    finally:
+        _release_yws_pre_admission()
+    if admission is None:
+        return
+    (desktop_principal, dev_id, attempt_id, client_attempt_id,
+     browser_session_id, browser_page_id, browser_metadata) = admission
+    from adaos.services.desktop_access import watch_desktop_access
+
     if not _yws_direct_transport_enabled():
         try:
             from adaos.services.access_links import touch_browser_session
@@ -10430,16 +10889,15 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             )
         except Exception:
             pass
-        if await _accept_websocket(websocket, channel="yws.disabled"):
-            try:
-                hold_s = _yws_disabled_reject_hold_sec()
-                if hold_s > 0.0:
-                    await asyncio.sleep(min(hold_s, 120.0))
-                close_reason = "yws_guard_direct_yws_disabled"
-                await websocket.close(code=1013, reason=close_reason)
-                _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=close_reason)
-            except Exception:
-                pass
+        try:
+            hold_s = _yws_disabled_reject_hold_sec()
+            if hold_s > 0.0:
+                await asyncio.sleep(min(hold_s, 120.0))
+            close_reason = "yws_guard_direct_yws_disabled"
+            await websocket.close(code=1013, reason=close_reason)
+            _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=close_reason)
+        except Exception:
+            pass
         return
     # Recover a failed shared server before reconnect-storm admission. If the
     # guard rejects this particular socket, the next admitted attempt still
@@ -10452,8 +10910,6 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         browser_session_id=browser_session_id,
         client_attempt_id=client_attempt_id or None,
     )
-    if not await _accept_websocket(websocket, channel="yws"):
-        return
     guard_reason, guard_diag = _yws_guard_reject_reason(
         webspace_id,
         dev_id,
@@ -10513,7 +10969,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     try:
         room_ref = await _acquire_yws_room(webspace_id, dev_id, yws_attempt_id=attempt_id)
     except BrowserControlBusy:
-        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason="browser_control_busy")
+        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
         await _close_browser_control_busy(websocket, accepted=True)
         return
     except asyncio.TimeoutError:
@@ -10593,11 +11049,11 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             )
         )
         async def _close_revoked_desktop():
-            await websocket.close(code=1008, reason="desktop_access_revoked")
+            await adapter.close(1008, "desktop_access_revoked")
 
         desktop_access_watch = asyncio.create_task(watch_desktop_access(
             desktop_principal, webspace_id, _close_revoked_desktop,
-            close_busy=lambda: _close_browser_control_busy(websocket, accepted=True),
+            close_busy=lambda: adapter.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON),
         ))
         attachment_projection_task = asyncio.create_task(
             _project_admitted_attachment(), name=f"yws-attach-projection:{attempt_id}",
@@ -10780,7 +11236,7 @@ async def browser_session_authorize(
     if request is not None:
         from adaos.apps.api.desktop_access import connection_principal
         try:
-            principal = await run_runtime_browser_control(connection_principal, request)
+            principal = await run_runtime_attachment_control(connection_principal, request)
             await _require_gateway_desktop_access(principal, webspace_id, attachment=True)
         except BrowserControlBusy as exc:
             raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
@@ -10819,7 +11275,7 @@ async def browser_session_authorize(
             metadata_params[key] = value
     metadata = _browser_session_metadata(metadata_params)
     try:
-        development_denied = await run_runtime_browser_control(
+        development_denied = await run_runtime_attachment_control(
             _development_webspace_access_denied,
             webspace_id,
             routed=str(x_adaos_route_authenticated or "").strip() == "1",
@@ -10841,7 +11297,7 @@ async def browser_session_authorize(
         reason = _browser_env_rejected_reason(dev_id, metadata)
         allowed = reason is None
         if allowed:
-            allowed, reason = await run_runtime_browser_control(authorize_link, "browser", dev_id)
+            allowed, reason = await run_runtime_attachment_control(authorize_link, "browser", dev_id)
         if not allowed:
             try:
                 await asyncio.to_thread(
@@ -10862,20 +11318,16 @@ async def browser_session_authorize(
         )
     except BrowserControlBusy as exc:
         raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
-    except Exception:
+    except Exception as exc:
         _ylog.debug(
             "browser session authorize policy check failed webspace=%s dev=%s",
             webspace_id,
             dev_id,
             exc_info=True,
         )
-        # Match /yws behavior: policy storage failures must not lock users out.
-        return _browser_auth_response_payload(
-            dev_id=dev_id,
-            webspace_id=webspace_id,
-            allowed=True,
-            reason=None,
-        )
+        # Match /yws: a storage failure is retryable, not positive admission
+        # and not a terminal denial forcing login or invalidating a session.
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
 
 
 def _make_publish_bus(
@@ -11016,6 +11468,16 @@ async def _process_events_command_impl(
         return None
     except CallerAccessDenied as exc:
         await _ack(False, error=str(exc))
+        return None
+
+    nested_event_payload = payload.get("payload")
+    nested_event_meta = (
+        nested_event_payload.get("_meta")
+        if kind == "skill.event.publish" and isinstance(nested_event_payload, Mapping)
+        else None
+    )
+    if has_invocation_ref_claim(payload.get("_meta")) or has_invocation_ref_claim(nested_event_meta):
+        await _ack(False, error="invocation_ref_is_core_owned")
         return None
 
     # The browser sends explicit WebIO control commands over the events
@@ -11878,6 +12340,7 @@ async def _process_events_command_impl(
         return None
 
     if kind == "desktop.scenario.set":
+        started = time.monotonic()
         payload = dict(payload or {})
         target = payload.get("scenario_id")
         trace = _record_command_trace(
@@ -11935,8 +12398,17 @@ async def _process_events_command_impl(
                     ),
                     request_client=str(client_label or "").strip() or None,
                     **({"request_id": str(payload["navigation_id"])[:256]} if payload.get("navigation_id") else {}),
+                    **({"expected_application_id": payload.get("expected_application_id"),
+                        "expected_release_digest": payload.get("expected_release_digest")}
+                       if "expected_application_id" in payload or "expected_release_digest" in payload else {}),
                 )
-                await _ack(bool(result.get("accepted", result.get("ok", True))), data=result)
+                accepted = bool(result.get("accepted", result.get("ok", True)))
+                _ylog.info(
+                    "desktop.scenario.set ws receipt webspace=%s scenario=%s navigation=%s accepted=%s elapsed_ms=%.1f",
+                    target_webspace, target, str(payload.get("navigation_id") or "-"),
+                    accepted, (time.monotonic() - started) * 1000,
+                )
+                await _ack(accepted, data=result)
             except NavigationSuperseded as exc:
                 await _ack(False, error=exc.code)
             except Exception as exc:
@@ -12117,7 +12589,7 @@ async def events_ws(websocket: WebSocket):
     if not await _accept_websocket(websocket, channel="events"):
         return
     try:
-        verified_owner = await run_runtime_browser_control(_events_verified_owner, websocket)
+        verified_owner = await run_runtime_attachment_control(_events_verified_owner, websocket)
     except BrowserControlBusy:
         await _close_browser_control_busy(websocket, accepted=True)
         return

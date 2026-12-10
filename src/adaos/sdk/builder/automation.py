@@ -282,6 +282,7 @@ def retry_failed(
     conversation_id: str | None = None,
     execution_budget: Mapping[str, Any] | None = None,
     agent_profile: Mapping[str, Any] | None = None,
+    expected_retained_recovery: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Retry a failed run without accepting a replacement user instruction."""
 
@@ -294,6 +295,7 @@ def retry_failed(
             conversation_id=conversation_id,
             execution_budget=execution_budget,
             agent_profile=agent_profile,
+            **({"expected_retained_recovery": expected_retained_recovery} if expected_retained_recovery is not None else {}),
         )
         or {}
     )
@@ -422,6 +424,15 @@ def trial_verification_evidence(
         state.get("automation") if isinstance(state.get("automation"), Mapping) else {}
     )
     task_id = str(automation.get("task_id") or "").strip()
+    session = state.get("session") or {}
+    if task_id and "validation_scope" not in session and callable(getattr(service, "get_session", None)):
+        session = service.get_session(object_type, object_id) or {}
+    # A terminal projection from an older Core may contain only the primary
+    # receipt. Never treat that as full Trial qualification.
+    if (session.get("current_task_id") == task_id and session.get("validation_scope") in {"owned_artifacts", "changed_paths"}
+            and (session.get("completion_readiness") or {}).get("task_id") == task_id
+            and not service.checkpoint_coverage(session)["ok"]):
+        return {"ok": False, "status": "blocked", "reason": "checkpoint_coverage_incomplete"}
     current_task_ready = bool(
         automation.get("status") == "completed"
         and automation.get("terminal")
@@ -787,13 +798,19 @@ def _project_requires_external_effect_disclosure(
     )
 
 
-def reconcile_checkpoint(*, object_type: str, object_id: str) -> dict[str, Any]:
+def retained_recovery_offer(*, object_type: str, object_id: str) -> dict[str, Any] | None:
+    return _service().retained_recovery_offer(object_type, object_id)
+
+
+def reconcile_checkpoint(*, object_type: str, object_id: str,
+                         expected_retained_recovery: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Explicitly recover a failed post-Codex Forge checkpoint without rerunning Codex."""
 
     return dict(
         _service().reconcile_checkpoint(
             object_type=object_type,
             object_id=object_id,
+            expected_retained_recovery=expected_retained_recovery,
         )
         or {}
     )

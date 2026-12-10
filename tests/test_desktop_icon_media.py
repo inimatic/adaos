@@ -86,3 +86,43 @@ def test_raster_override_survives_shared_core_cache_without_leaking_to_other_des
     direct = runtime._resolve_webspace_uncached(runtime_module.WebspaceResolverInputs(
         webspace_id="one", overlay_snapshot={"iconMediaOverrides": {"scenario:example": MEDIA}}, **common))
     assert direct.desktop["iconMediaOverrides"] == outputs[0].desktop["iconMediaOverrides"]
+
+
+def test_shared_resolver_cache_uses_room_notice_cut_and_refreshes_only_changed_input(monkeypatch):
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.component_updates import ComponentUpdateService
+    from adaos.services.scenario import webspace_runtime as runtime_module
+
+    runtime_module._RUNTIME.cache.clear_resolved_webspaces()
+    runtime = runtime_module.WebspaceScenarioRuntime(get_ctx())
+    cuts = {"one": {"notice_id": "one-beta", "stage": "beta"},
+            "two": {"notice_id": "two-stable", "stage": "stable"}}
+    reads = []
+
+    def batch(_self, refs, *, placement_webspace_id):
+        reads.append((tuple(refs), placement_webspace_id))
+        assert placement_webspace_id in cuts, "Never read the synthetic shared-core room"
+        return {("scenario", "other"): dict(cuts[placement_webspace_id])}
+
+    monkeypatch.setattr(ComponentUpdateService, "current_component_metadata_batch", batch)
+    def resolve(room):
+        return runtime.resolve_webspace(runtime_module.WebspaceResolverInputs(
+            webspace_id=room, scenario_id="home", source_mode="workspace",
+            scenario_application={"desktop": {"pageSchema": {"id": "home"}}},
+            scenario_source="test:home", desktop_scenarios=[("other", "Other")],
+            skill_decls_fingerprint="none",
+        ))
+    def notice(output):
+        entry = next(item for item in output.catalog["apps"] if item["id"] == "scenario:other")
+        return entry["_adaos"]["componentUpdate"]
+
+    assert notice(resolve("one")) == cuts["one"]
+    assert notice(resolve("two")) == cuts["two"]
+    assert runtime._last_resolver_debug["core_cache_hit"] is False
+    assert notice(resolve("one")) == cuts["one"]
+    assert runtime._last_resolver_debug["cache_hit"] is True
+    cuts["one"] = {"notice_id": "one-stable", "stage": "stable"}
+    assert notice(resolve("one")) == cuts["one"]
+    assert runtime._last_resolver_debug["cache_hit"] is False
+    assert reads == [((("scenario", "home"), ("scenario", "other")), room)
+                     for room in ("one", "two", "one", "one")]

@@ -200,7 +200,6 @@ class BootstrapBootCoordinator:
                     os.environ.setdefault(k, "1")
                 os.environ.setdefault("HUB_NATS_WIRETAP_MAX_BYTES", "200")
                 os.environ.setdefault("HUB_ROOT_LOG_SNAPSHOT_LINES", "2000")
-                os.environ.setdefault("ADAOS_LOOP_LAG_MONITOR", "1")
                 try:
                     print("[hub-io] HUB_TRACE=1 -> enabling deep WS/NATS/route tracing")
                 except Exception:
@@ -652,167 +651,9 @@ class BootstrapBootCoordinator:
         except Exception:
             service._log.warning("failed to start durable tool continuations", exc_info=True)
 
-        # Optional: monitor asyncio event loop lag to catch blocking handlers (which can manifest as
-        # WebSocket stalls/timeouts and cascading disconnects).
-        try:
-            if os.getenv("ADAOS_LOOP_LAG_MONITOR", "0") == "1":
-                try:
-                    interval_s = float(os.getenv("ADAOS_LOOP_LAG_INTERVAL_S", "0.5") or "0.5")
-                except Exception:
-                    interval_s = 0.5
-                if interval_s < 0.05:
-                    interval_s = 0.05
-                try:
-                    # Keep normal runs readable: sub-second drift is useful for
-                    # targeted diagnostics, but too noisy under browser attach.
-                    warn_ms = float(os.getenv("ADAOS_LOOP_LAG_WARN_MS", "1000") or "1000")
-                except Exception:
-                    warn_ms = 1000.0
-                try:
-                    dump_ms = float(os.getenv("ADAOS_LOOP_LAG_DUMP_MS", "2000") or "2000")
-                except Exception:
-                    dump_ms = 2000.0
-                try:
-                    dump_top = int(os.getenv("ADAOS_LOOP_LAG_DUMP_TOP", "10") or "10")
-                except Exception:
-                    dump_top = 10
-                if dump_top < 1:
-                    dump_top = 1
-                if dump_top > 50:
-                    dump_top = 50
-
-                async def _loop_lag_monitor() -> None:
-                    # Measure *per-interval* overshoot (do not accumulate drift), so we can distinguish
-                    # a single stall from a slow-but-steady loop.
-                    last_tick = time.monotonic()
-                    last_log = 0.0
-                    last_dump = 0.0
-                    while True:
-                        await asyncio.sleep(interval_s)
-                        now = time.monotonic()
-                        drift_s = (now - last_tick) - interval_s
-                        last_tick = now
-                        if drift_s < 0:
-                            drift_s = 0.0
-                        drift_ms = drift_s * 1000.0
-                        if drift_ms >= warn_ms:
-                            try:
-                                # Local rate-limit (do not depend on hub-io _rl_log).
-                                if now - last_log >= 1.0:
-                                    last_log = now
-                                    msg = (
-                                        f"[diag] event loop lag {drift_ms:.0f}ms (interval={interval_s:.2f}s warn={warn_ms:.0f}ms dump={dump_ms:.0f}ms)"
-                                    )
-                                    print(msg)
-                                    diag_log.warning(
-                                        "event loop lag drift_ms=%.0f interval_s=%.2f warn_ms=%.0f dump_ms=%.0f",
-                                        drift_ms,
-                                        interval_s,
-                                        warn_ms,
-                                        dump_ms,
-                                    )
-                            except Exception:
-                                pass
-                        if drift_ms >= dump_ms and (now - last_dump) >= max(5.0, interval_s):
-                            last_dump = now
-                            try:
-                                tasks = list(asyncio.all_tasks())
-                                # Keep deterministic ordering for repeated dumps.
-                                tasks.sort(key=lambda t: (0 if t is asyncio.current_task() else 1, t.get_name()))
-                                lines: list[str] = []
-                                for t in tasks[:dump_top]:
-                                    try:
-                                        # Keep the in-loop diagnostic on plain
-                                        # task metadata. Live task frames can
-                                        # retain y_py locals past their owner
-                                        # lifetime and are not needed because
-                                        # the external watchdog captures the
-                                        # loop stack through faulthandler.
-                                        lines.append(
-                                            f"- task={t.get_name()} done={t.done()} cancelled={t.cancelled()}"
-                                        )
-                                    except Exception:
-                                        continue
-                                del tasks
-                                try:
-                                    backlog_fn = getattr(core_bus, "backlog_snapshot", None)
-                                    backlog = backlog_fn() if callable(backlog_fn) else {}
-                                    active_bounded = (
-                                        backlog.get("top_active_bounded_handlers")
-                                        if isinstance(backlog, dict)
-                                        else None
-                                    )
-                                    if isinstance(active_bounded, list):
-                                        for item in active_bounded[:dump_top]:
-                                            if not isinstance(item, dict):
-                                                continue
-                                            lines.append(
-                                                "- eventbus.active_bounded "
-                                                f"type={item.get('event_type')} "
-                                                f"handler={item.get('handler')} "
-                                                f"receiver={item.get('receiver')} "
-                                                f"webspace={item.get('webspace_id')} "
-                                                f"age={item.get('age_s')}s"
-                                            )
-                                    active_tasks = backlog.get("top_active_tasks") if isinstance(backlog, dict) else None
-                                    if isinstance(active_tasks, list):
-                                        for item in active_tasks[:dump_top]:
-                                            if not isinstance(item, dict):
-                                                continue
-                                            lines.append(
-                                                "- eventbus.active_task "
-                                                f"type={item.get('event_type')} "
-                                                f"handler={item.get('handler')} "
-                                                f"age={item.get('age_s')}s"
-                                            )
-                                except Exception:
-                                    pass
-                                try:
-                                    from adaos.services.yjs.doc import (
-                                        live_room_command_diagnostics_snapshot,
-                                    )
-
-                                    command_diag = live_room_command_diagnostics_snapshot()
-                                    last_command = command_diag.get("last_result")
-                                    if isinstance(last_command, dict):
-                                        lines.append(
-                                            "- yjs.live_room_command "
-                                            f"source={last_command.get('source')} "
-                                            f"webspace={last_command.get('webspace_id')} "
-                                            f"reason={last_command.get('reason')} "
-                                            f"handoff={last_command.get('handoff')} "
-                                            f"queue={last_command.get('queue_ms')}ms "
-                                            f"apply={last_command.get('apply_ms')}ms "
-                                            f"bytes={last_command.get('update_bytes')}"
-                                        )
-                                except Exception:
-                                    pass
-                                try:
-                                    from adaos.services.named_entity_projection import (
-                                        named_entity_projection_diagnostics_snapshot,
-                                    )
-
-                                    projection_diag = named_entity_projection_diagnostics_snapshot()
-                                    last_timings = projection_diag.get("last_timings_ms")
-                                    lines.append(
-                                        "- named_entities.projection "
-                                        f"webspace={projection_diag.get('last_webspace_id')} "
-                                        f"outcome={projection_diag.get('last_outcome')} "
-                                        f"payload={projection_diag.get('last_payload_bytes')}B "
-                                        f"timings={last_timings}"
-                                    )
-                                except Exception:
-                                    pass
-                                if lines:
-                                    dump = "\n".join(lines)
-                                    print("[diag] loop lag dump:\n" + dump)
-                                    diag_log.warning("event loop lag dump\n%s", dump)
-                            except Exception:
-                                pass
-
-                service._start_boot_task_once("adaos-loop-lag-monitor", _loop_lag_monitor)
-        except Exception:
-            pass
+        # The API lifespan owns the single runtime event-loop lag monitor.
+        # Do not construct backlog/projection evidence on the owner loop: a
+        # diagnostic dump must never amplify the stall it is observing.
 
         # Optional: hang watchdog (thread-based) to capture a plain-text main
         # thread stack during prolonged event-loop stalls.
@@ -826,7 +667,6 @@ class BootstrapBootCoordinator:
                     try:
                         hang_ms = float(
                             os.getenv("ADAOS_LOOP_HANG_MS")
-                            or os.getenv("ADAOS_LOOP_LAG_DUMP_MS")
                             or "3000"
                         )
                     except Exception:

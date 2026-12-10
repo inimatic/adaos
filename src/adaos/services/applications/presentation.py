@@ -5,6 +5,20 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
+def effective_release_entrypoints(
+    definition_entrypoints: Iterable[Mapping[str, Any]],
+    *, status: str, release_entrypoints: Iterable[Mapping[str, Any]] = (),
+) -> tuple[Mapping[str, Any], ...]:
+    """Do not use mutable DEV presentations for an exact frozen release."""
+    if status == "exact":
+        return tuple(release_entrypoints)
+    # Explicit historical compatibility (or an older caller without the
+    # prepared declaration fields): admission still checks release membership.
+    if status == "legacy":
+        return tuple(definition_entrypoints)
+    return ()
+
+
 def primary_scenario_entrypoint(entrypoints: Iterable[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     """Choose one Application launcher; supporting scenarios stay internal."""
     scenarios = [entry for entry in entrypoints

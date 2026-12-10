@@ -176,41 +176,41 @@ def _resolved_tool_spec(
             skill_name=skill_name,
             dev=dev,
         )
-        tools = manifest.get("tools") if isinstance(manifest, dict) else {}
-        spec = tools.get(public_tool) if isinstance(tools, dict) else {}
-        if not isinstance(spec, dict):
-            return {}
-        result = dict(spec)
-        permissions = result.get("permissions")
-        has_permissions = bool(
-            permissions
-            and (
-                not isinstance(permissions, dict)
-                or permissions.get("required")
-                or permissions.get("optional")
-            )
-        )
-        if has_permissions:
-            result["_permissions_source"] = "resolved_manifest"
-            return result
-        if isinstance(manifest, dict) and "capabilities" not in manifest:
-            # Before capability declarations became part of the compiled
-            # runtime contract, standardized workspace effects were the only
-            # package-level authority available to the executor. Preserve that
-            # narrow meaning for already installed exact slots. A manifest
-            # produced by the current compiler always has ``capabilities``;
-            # an explicit empty declaration therefore remains fail-closed.
-            permission = _LEGACY_SIDE_EFFECT_PERMISSIONS.get(
-                normalize_side_effects(
-                    _governance_side_effects(result)
-                )
-            )
-            if permission:
-                result["permissions"] = [permission]
-                result["_permissions_source"] = "legacy_side_effects"
-        return result
+        return tool_spec_from_manifest(manifest, public_tool)
     except Exception:
         return {}
+
+
+def tool_spec_from_manifest(manifest: dict[str, Any], public_tool: str) -> dict[str, Any]:
+    """Resolve the same declaration from an already verified manifest cut."""
+    tools = manifest.get("tools") if isinstance(manifest, dict) else {}
+    spec = tools.get(public_tool) if isinstance(tools, dict) else {}
+    if not isinstance(spec, dict):
+        return {}
+    result = dict(spec)
+    permissions = result.get("permissions")
+    has_permissions = bool(
+        permissions
+        and (
+            not isinstance(permissions, dict)
+            or permissions.get("required")
+            or permissions.get("optional")
+        )
+    )
+    if has_permissions:
+        result["_permissions_source"] = "resolved_manifest"
+        return result
+    if isinstance(manifest, dict) and "capabilities" not in manifest:
+        # Before capability declarations became part of the compiled runtime
+        # contract, standardized workspace effects were the package-level
+        # authority. An explicit empty modern declaration remains fail closed.
+        permission = _LEGACY_SIDE_EFFECT_PERMISSIONS.get(
+            normalize_side_effects(_governance_side_effects(result))
+        )
+        if permission:
+            result["permissions"] = [permission]
+            result["_permissions_source"] = "legacy_side_effects"
+    return result
 
 
 def _governance_side_effects(spec: dict[str, Any]) -> Any:
@@ -318,6 +318,14 @@ def declared_tool_contract(
         public_tool=public_tool,
         dev=dev,
     )
+    return _contract_from_spec(spec)
+
+
+def tool_contract_from_manifest(manifest: dict[str, Any], public_tool: str) -> dict[str, Any]:
+    return _contract_from_spec(tool_spec_from_manifest(manifest, public_tool))
+
+
+def _contract_from_spec(spec: dict[str, Any]) -> dict[str, Any]:
     raw_permissions = spec.get("permissions")
     permission_values: list[Any] = []
     if isinstance(raw_permissions, dict):

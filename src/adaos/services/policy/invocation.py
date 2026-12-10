@@ -9,10 +9,26 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator
+from dataclasses import dataclass
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any, Iterator
+
+from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
+
+if TYPE_CHECKING:
+    from adaos.domain.event_envelope import InvocationRef
 
 
-_INVOCATION: ContextVar[dict[str, str | None] | None] = ContextVar(
+@dataclass(frozen=True, slots=True)
+class _InvocationState:
+    ingress: dict[str, str | None]
+    envelope: InvocationEnvelope | None = None
+    executing: bool = False
+    attempt: Any = None
+
+
+_INVOCATION: ContextVar[_InvocationState | None] = ContextVar(
     "adaos_verified_invocation",
     default=None,
 )
@@ -22,7 +38,115 @@ def current_invocation() -> dict[str, Any] | None:
     """Return a defensive copy of the current verified ingress identity."""
 
     value = _INVOCATION.get()
-    return dict(value) if value is not None else None
+    if value is None:
+        return None
+    if value.envelope is None:
+        return dict(value.ingress)
+    return {
+        **value.ingress, **value.envelope.projection(),
+        "request_id": value.envelope.control.request_id,
+        "idempotency_key": value.envelope.control.idempotency_key,
+    }
+
+
+def current_envelope() -> InvocationEnvelope | None:
+    """The admitted Core record, never reconstructed from SDK/transport args."""
+    value = _INVOCATION.get()
+    return value.envelope if value is not None else None
+
+
+def current_invocation_ref() -> InvocationRef | None:
+    """Return correlation from the current admitted invocation, never authority."""
+    value = _INVOCATION.get()
+    if value is None or value.envelope is None:
+        return None
+    from adaos.domain.event_envelope import InvocationRef
+
+    envelope = value.envelope
+    attempt_id = getattr(value.attempt, "attempt_id", None)
+    return InvocationRef(
+        invocation_id=envelope.invocation_id,
+        root_invocation_id=envelope.root_invocation_id,
+        parent_invocation_id=envelope.parent_invocation_id,
+        attempt_id=attempt_id if isinstance(attempt_id, str) and attempt_id else None,
+    )
+
+
+def invocation_is_executing() -> bool:
+    value = _INVOCATION.get()
+    return bool(value and value.executing)
+
+
+def invocation_is_accepted() -> bool:
+    value = _INVOCATION.get()
+    return bool(value and value.executing and value.attempt is not None and value.attempt.accepted())
+
+
+@contextmanager
+def invocation_execution_scope() -> Iterator[None]:
+    """Mark the actual executor hop; a nested operation needs child admission."""
+    value = _INVOCATION.get()
+    if value is None or value.envelope is None:
+        yield
+        return
+    if value.executing:
+        raise InvocationAdmissionError("authority_invalid", "nested_admission_required")
+    marker = _INVOCATION.set(_InvocationState(value.ingress, value.envelope, True, value.attempt))
+    try:
+        yield
+    finally:
+        _INVOCATION.reset(marker)
+
+
+def mark_invocation_accepted() -> bool:
+    value = _INVOCATION.get()
+    if value is None or value.envelope is None:
+        return False
+    if not value.executing or value.attempt is None:
+        raise InvocationAdmissionError("authority_invalid", "invocation_attempt_missing")
+    value.attempt.accept()
+    return getattr(value.attempt, "journal", None) is not None
+
+
+@contextmanager
+def admitted_invocation(envelope: InvocationEnvelope, *, attempt: Any = None) -> Iterator[None]:
+    """Promote the same trusted ingress to one immutable admitted identity.
+
+    Do not create a parallel ambient authority stack. A future child adapter
+    must explicitly attenuate its parent; re-entering a root scope is not a
+    child admission.
+    """
+    from adaos.services.policy.caller import current_caller, current_caller_scope
+
+    value = _INVOCATION.get()
+    scope = current_caller_scope()
+    if (
+        value is None or value.envelope is not None
+        or current_caller() != envelope.principal.actor
+        or scope is not None and scope != envelope.effective_scope
+        or value.ingress.get("request_id") not in {None, envelope.control.request_id}
+        or value.ingress.get("idempotency_key") != envelope.control.idempotency_key
+        or value.ingress.get("webspace_id") != envelope.origin.webspace_id
+    ):
+        raise InvocationAdmissionError("authority_invalid", "invocation_ingress_mismatch")
+    if attempt is not None and attempt.envelope != envelope:
+        raise InvocationAdmissionError("authority_invalid", "attempt_envelope_mismatch")
+    marker = _INVOCATION.set(_InvocationState(dict(value.ingress), envelope, False, attempt))
+    try:
+        yield
+    finally:
+        _INVOCATION.reset(marker)
+
+
+def dialog_source_message_id(webspace_id: str) -> str | None:
+    """Address a human message by the authenticated transport event, including its scope."""
+    invocation = current_invocation() or {}
+    actor = invocation.get("conversation_actor_id")
+    event = invocation.get("idempotency_key") or invocation.get("request_id")
+    if not actor or not event or not webspace_id or invocation.get("webspace_id") != webspace_id:
+        return None
+    address = json.dumps([webspace_id, actor, event], ensure_ascii=True, separators=(",", ":"))
+    return "m.dialog." + hashlib.sha256(address.encode()).hexdigest()
 
 
 @contextmanager
@@ -32,9 +156,13 @@ def verified_invocation(
     idempotency_key: str | None,
     webspace_id: str | None = None,
     conversation_actor_id: str | None = None,
+    conversation_focus_ref: str | None = None,
+    interaction_response_id: str | None = None,
 ) -> Iterator[None]:
     """Bind request identity and addressed webspace at trusted ingress."""
 
+    if current_envelope() is not None:
+        raise InvocationAdmissionError("authority_invalid", "nested_admission_required")
     value = {
         "request_id": str(request_id or "").strip() or None,
         "idempotency_key": str(idempotency_key or "").strip() or None,
@@ -42,13 +170,20 @@ def verified_invocation(
     bound_webspace = str(webspace_id or "").strip()
     if bound_webspace:
         value["webspace_id"] = bound_webspace
+    if interaction_response_id:
+        value["interaction_response_id"] = interaction_response_id
     if conversation_actor_id:
         value["conversation_actor_id"] = conversation_actor_id
-    marker = _INVOCATION.set(value)
+        if conversation_focus_ref:
+            value["conversation_focus_ref"] = conversation_focus_ref
+    marker = _INVOCATION.set(_InvocationState(value))
     try:
         yield
     finally:
         _INVOCATION.reset(marker)
 
 
-__all__ = ["current_invocation", "verified_invocation"]
+__all__ = [
+    "admitted_invocation", "current_envelope", "current_invocation", "current_invocation_ref",
+    "verified_invocation",
+]

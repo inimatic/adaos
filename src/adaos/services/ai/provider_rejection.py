@@ -34,6 +34,11 @@ def safe_rejection(value):
     if not 100 <= value['http_status'] <= 599:
         return None
     result = {'kind': value['kind'], 'http_status': value['http_status']}
+    if value.get('before_output') is True and value['http_status'] in (429, 503):
+        result['before_output'] = True
+        deadline = value.get('retry_at')
+        if type(deadline) in (int, float) and 0 < deadline < 10**11:
+            result['retry_at'] = deadline
     for key in ('code', 'param'):
         token = _identifier(value.get(key))
         if token:
@@ -59,6 +64,21 @@ def safe_rejection(value):
     ):
         result['schema_terms'] = list(terms)
     return result
+
+
+def retry_at(header, *, now=None):
+    """Trust explicit provider time bounds only; a missing reset stays unknown."""
+    import time
+    from email.utils import parsedate_to_datetime
+
+    if not isinstance(header, str) or not header or len(header) > 80:
+        return None
+    now = time.time() if now is None else now
+    try:
+        deadline = now + int(header) if header.isascii() and header.isdigit() else parsedate_to_datetime(header).timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+    return deadline if now <= deadline <= now + 31 * 86400 else None
 
 
 def _schema_evidence(message, schema):

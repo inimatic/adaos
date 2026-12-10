@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
@@ -75,6 +76,51 @@ def test_resource_definitions_validate_and_include_dev_tickets_and_demo_metrics(
         assert definition["i18n"]["default_locale"] == "en"
         assert "access" in definition
         assert "privacy" in definition
+
+
+def test_resource_query_does_not_advertise_or_ignore_cursor_pagination(tmp_path: Path) -> None:
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+
+    assert all(definition["query"]["cursor"] is False for definition in service.definitions())
+    assert all(definition["query"]["include"] == [] for definition in service.definitions())
+    assert all(definition["query"]["sort"] == [] for definition in service.definitions())
+    with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
+        service.query({"resource_type": "demo.metric", "cursor": "next-page"})
+
+    trace = service.traces(limit=1)[0]
+    assert trace["status"] == "unsupported_query"
+    assert trace["readiness"]["unsupported_fields"] == ["cursor"]
+
+
+def test_resource_query_defaults_to_a_bounded_limit(tmp_path: Path) -> None:
+    result = ResourceWorkbenchService(state_dir=tmp_path).query(
+        {"resource_type": "demo.metric"}
+    )
+
+    assert result["trace"]["request"]["limit"] == 200
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("relation_filters", {"parent": "record:one"}),
+        ("include", ["history"]),
+        ("relevance_context", {"scenario_ref": "scenario:one"}),
+        ("locale", "ru"),
+        ("search_fields", ["title"]),
+        ("sort", ["id"]),
+    ],
+)
+def test_resource_query_rejects_ignored_extensions(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    with pytest.raises(ValueError, match=f"unsupported resource query fields: {field}"):
+        service.query({"resource_type": "demo.metric", field: value})
+
+    trace = service.traces(limit=1)[0]
+    assert trace["status"] == "unsupported_query"
+    assert trace["readiness"]["unsupported_fields"] == [field]
 
 
 def test_resource_workbench_exposes_development_feedback_triage(tmp_path: Path) -> None:
@@ -202,6 +248,18 @@ def test_resource_workbench_queries_and_operates_dev_ticket_lifecycle(tmp_path: 
     )
     assert [item["ticket_id"] for item in listed["items"]] == [ticket_id]
     assert listed["trace"]["result"]["count"] == 1
+
+    empty_page = workbench.query(
+        {
+            "schema": "adaos.resource.query.v1",
+            "resource_type": "adaos.dev.ticket",
+            "filters": {"status_group": "open", "project_id": "project:media_center"},
+            "limit": 0,
+            "actor": {"id": "codex:test", "role": "owner"},
+        }
+    )
+    assert empty_page["items"] == []
+    assert empty_page["count"] == 0
 
     workbench.operate(
         {
@@ -486,3 +544,46 @@ def test_resource_api_query_and_operation(tmp_path: Path) -> None:
         json={"resource_type": "demo.metric_note", "filters": {"unknown": "x"}},
     )
     assert unsupported.status_code == 400
+
+
+def test_resource_api_uses_verified_caller_for_query_and_operation_audit(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "adaos.services.personalization_runtime.current_user_id",
+        lambda: "verified",
+    )
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    client = _client(service)
+
+    queried = client.post(
+        "/api/resources/query",
+        headers=_headers(),
+        json={
+            "resource_type": "demo.metric_note",
+            "actor": {"id": "forged:actor", "role": "guest"},
+            "subject": {"id": "forged:subject"},
+        },
+    )
+    assert queried.status_code == 200, queried.text
+    query_trace = service.traces(resource_type="demo.metric_note", limit=1)[0]
+    assert query_trace["actor"] == {"id": "user:verified", "role": "owner"}
+    assert query_trace["subject"] == {"id": "user:verified", "kind": "user"}
+    assert query_trace["request"]["actor"] == query_trace["actor"]
+
+    operated = client.post(
+        "/api/resources/operate",
+        headers=_headers(),
+        json={
+            "resource_type": "demo.metric_note",
+            "operation_id": "create",
+            "payload": {"metric_id": "identity", "title": "Verified actor"},
+            "actor": {"id": "forged:actor", "role": "guest"},
+            "subject": {"id": "forged:subject"},
+        },
+    )
+    assert operated.status_code == 200, operated.text
+    operation_trace = service.traces(resource_type="demo.metric_note", limit=1)[0]
+    assert operation_trace["actor"] == {"id": "user:verified", "role": "owner"}
+    assert operation_trace["subject"] == {"id": "user:verified", "kind": "user"}
+    assert operated.json()["event"]["actor"] == operation_trace["actor"]

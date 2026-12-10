@@ -1,5 +1,7 @@
 import hashlib
+import time
 import traceback
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,7 @@ from adaos.services.scenario.projection_service import apply_yjs_projection_valu
 from adaos.services.scenario.webspace_components import resolution
 from adaos.services.scenario.webspace_runtime import (
     WebspaceResolverOutputs,
+    WebspaceResolverInputs,
     WebspaceScenarioRuntime,
     _resolved_outputs_to_materialized_payload,
     canonical_materialization_identity,
@@ -17,27 +20,109 @@ from adaos.services.yjs.gateway_ws import _room_effective_top_level_ready
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, effective_map_snapshot, migrate_effective_branches
 
 
-def _publish(doc, scenario, *, version="original", dependencies="desktop-catalog", user_id=None):
-    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+def _publish(doc, scenario, *, version="original", dependencies="desktop-catalog", user_id=None,
+             shared_context=None, state=None, stage="stable", room="desktop", stale_context=False,
+             defer_publish=False):
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state)) if state is not None else SimpleNamespace()
+    runtime = WebspaceScenarioRuntime(ctx)
     desktop = {"pageSchema": {"id": scenario, "widgets": []}}
     text = scenario + version + "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(1_000))
+    identity = canonical_materialization_identity(
+        webspace_id=room, scenario_id=scenario, source_fingerprint=version,
+        dependencies_fingerprint=dependencies, user_id=user_id,
+        **({
+            "application_id": scenario, "application_release_digest": "sha256:"+hashlib.sha256((scenario+version).encode()).hexdigest(),
+            "policy_fingerprint": "resolver:3:skills:shared",
+        } if shared_context is not None else {}),
+    )
+    inputs = WebspaceResolverInputs(webspace_id=room, scenario_id=scenario, source_mode="workspace",
+        metadata={"application": {"id": scenario, "stage": stage, "release_digest": identity["application_release_digest"]},
+                  "materialization": {"identity": identity}}
+    ) if shared_context is not None else None
     payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
-        webspace_id="desktop", scenario_id=scenario, source_mode="workspace",
+        webspace_id=room, scenario_id=scenario, source_mode="workspace",
         application={"desktop": desktop, "modals": {"apps_catalog": {}, "widgets_catalog": {},
             "details": {"text": text}}},
         catalog={"apps": [{"id": scenario}], "widgets": []},
         installed={"apps": [scenario], "widgets": []}, desktop=desktop,
         registry={"modals": ["details"], "widgets": []},
-    ))
+    ), inputs=inputs)
+    request_id = None
+    if shared_context is not None:
+        from adaos.domain.application import ApplicationReleaseExpectation
+        from adaos.services.yjs.projection_convergence import NavigationTarget, claim_navigation
+
+        request_id = "nav:shared-fixture:" + uuid.uuid4().hex
+        assert claim_navigation(room, request_id, target=NavigationTarget(
+            scenario, release_expectation=ApplicationReleaseExpectation(scenario, identity["application_release_digest"]),
+        ))
+        payload["_shared_projection_context"] = {
+            **shared_context, "navigation_id": "nav:retired" if stale_context else request_id,
+            "identity_key_hash": identity["key_hash"], "webspace_id": room,
+            "scenario_id": scenario, "application_id": scenario, "release_digest": identity["application_release_digest"],
+        }
     before = Y.encode_state_vector(doc)
     runtime.apply_materialized_payload_to_doc(
-        doc, "desktop", payload,
-        materialization_identity=canonical_materialization_identity(
-            webspace_id="desktop", scenario_id=scenario, source_fingerprint=version,
-            dependencies_fingerprint=dependencies, user_id=user_id,
-        ),
+        doc, room, payload,
+        materialization_identity=identity,
+        expected_request_id=request_id,
+        defer_publication=bool(request_id) or defer_publish,
     )
+    assert "_shared_projection_context" not in runtime._last_materialized_payload
+    assert "shared_projection_context" not in runtime._last_materialized_payload["metadata"]["materialization"]["identity"]
     return Y.encode_state_as_update(doc, before), runtime._last_apply_summary
+
+
+@pytest.mark.parametrize("invalidate", ["none", "owner_cut", "lease_expired", "beta", "repair", "tampered",
+                                        "stale_navigation", "private"])
+def test_addressed_application_reentry_requires_current_shared_context_and_exact_payload(
+    invalidate, tmp_path, monkeypatch,
+):
+    from adaos.services import application_registry_projection
+
+    cut = ["current-owner-cut"]
+    until = time.time() + 60
+    context = {"schema": "adaos.shared_projection_context.v1", "cut": cut[0],
+               "fingerprint": "common-launcher-overlay-admission", "valid_until": until}
+    monkeypatch.setattr(application_registry_projection, "ApplicationRegistryProjection", lambda _:
+        SimpleNamespace(navigation=SimpleNamespace(shared_render_cut=lambda: cut[0])))
+    doc = Y.YDoc()
+    room = "shared-fixture-" + invalidate
+    _publish(doc, "first", dependencies="first-authority", shared_context=context, state=tmp_path, room=room)
+    seed, _ = _publish(doc, "second", dependencies="second-authority", shared_context=context, state=tmp_path, room=room)
+    projections = doc.get_map("ui").get("application_projections")
+    assert set(projections.keys()) == {"first", "second"}
+
+    if invalidate == "owner_cut":
+        cut[0] = "new-policy-cut"
+    elif invalidate == "lease_expired":
+        monkeypatch.setattr("adaos.services.yjs.scenario_projection.time.time", lambda: until + 1)
+    elif invalidate == "tampered":
+        with doc.begin_transaction() as txn:
+            projections.get("first").set(txn, "data.installed", {"apps": ["wrong"], "widgets": []})
+    elif invalidate == "none":
+        monkeypatch.setattr(resolution, "write_projection_branch",
+            lambda *_: pytest.fail("exact shared reentry must not encode its branches"))
+
+    if invalidate == "repair":
+        # This is an in-memory native branch fixture, not an owner append.
+        # Do not turn either the bound staged state or its repair into a
+        # fabricated durable navigation receipt.
+        update, summary = _publish(doc, "first", dependencies=None, room=room, defer_publish=True)
+    else:
+        update, summary = _publish(doc, "first", dependencies="first-authority",
+            shared_context=context, state=tmp_path, stage="beta" if invalidate == "beta" else "stable",
+            room=room, stale_context=invalidate == "stale_navigation", user_id="private" if invalidate == "private" else None)
+    assert effective_branch(doc, "data", "installed")["apps"] == ["first"]
+    if invalidate == "none":
+        assert set(projections.keys()) == {"first", "second"}
+        assert summary["branch_apply_modes"]["ui.application"] == "retained:verified_projection"
+        assert len(update) < len(seed) / 10
+    elif invalidate == "tampered":
+        assert summary["branch_apply_modes"]["data.installed"] == "changed:projection_node"
+    else:
+        assert set(projections.keys()) == {"first"}
+        assert summary["branch_apply_modes"]["ui.application"] != "retained:verified_projection"
 
 
 def test_reentry_switches_pointer_and_leaves_application_nodes_in_place(monkeypatch):

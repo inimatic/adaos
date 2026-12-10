@@ -74,11 +74,15 @@ async def require_desktop_caller(request: Request):
         administrative = home_catalog or (request.method == 'GET' and suffix.endswith('/access')) or request.method == 'DELETE' or (request.method == 'PATCH' and suffix == f'/{desktop}') or (
             request.method == 'POST' and (not desktop or suffix.endswith((
                 '/reload', '/reset', '/restore', '/backup', '/set-home', '/set-home-current',
-                '/builder-materialize', '/refresh', '/access', '/access/revoke', '/access/permissions', '/access/invites', '/access/invites/revoke'))))
+                '/builder-materialize', '/builder-materialize/observe', '/refresh', '/access', '/access/revoke', '/access/permissions', '/access/invites', '/access/invites/revoke'))))
         if permissions:
             administrative = False
         if desktop or administrative:
-            await asyncio.to_thread(policy.require, principal, desktop, administer=administrative)
+            # require_attachment includes the ordinary scoped read decision.
+            # Administration is an additional distinct capability, not a
+            # reason to evaluate every ordinary read twice.
+            if administrative:
+                await asyncio.to_thread(policy.require, principal, desktop, administer=True)
             if desktop:
                 await asyncio.to_thread(policy.require_attachment, principal, desktop)
         if request.method in {'POST', 'PATCH'} and request.headers.get('content-type', '').startswith('application/json'):

@@ -388,6 +388,41 @@ def test_realtime_sidecar_rotates_diag_and_log_with_five_backups(
         assert not path.with_name(f"{path.name}.6").exists()
 
 
+def test_supervised_python_ingress_observation_does_not_depend_on_root_lifecycle_reporting(monkeypatch, tmp_path):
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_SIDECAR_LIFECYCLE_REPORT_ENABLE", "0")
+    server = RealtimeSidecarServer(host="127.0.0.1", port=7422)
+    owner_thread = threading.get_ident()
+    binding = {"source": "supervisor_active_runtime", "runtime_instance_id": "rt-a",
+               "runtime_host": "127.0.0.1", "runtime_port": 8778, "transition_role": "active", "observed_at": time.time()}
+    runtime = {"runtime_api_ready": True, "runtime_binding": binding,
+               "runtime_binding_observation": {**binding, "route_admitted": True}}
+
+    def read(*, probe_readiness):
+        assert probe_readiness and threading.get_ident() != owner_thread
+        return dict(runtime)
+
+    monkeypatch.setattr(realtime_sidecar_mod, "_sidecar_runtime_lifecycle_state", read)
+    async def exercise():
+        ready = AsyncMock(return_value=True)
+        monkeypatch.setattr(server, "_runtime_listener_ready_for_lifecycle", ready)
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding"] == binding
+        assert server._diag_snapshot()["route_tunnel_contract"]["ws"]["upstream"]["port"] == 8778
+        assert server._diag_snapshot()["route_tunnel_contract"]["yws"]["upstream"]["port"] == 8778
+        assert server._diag_snapshot()["runtime_binding_observation"]["route_admitted"] is True
+        assert server._lifecycle_report_status == {}
+        ready.return_value = False
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding"] is None
+        runtime.update(runtime_api_ready=False, runtime_binding=None, runtime_binding_observation=None)
+        await server._refresh_local_runtime_binding()
+        assert server._diag_snapshot()["runtime_binding_observation"] is None
+
+    asyncio.run(exercise())
+
+
 def test_realtime_sidecar_diag_io_cannot_block_transport_loop(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -754,10 +789,9 @@ def test_unmanaged_readiness_grace_requires_a_prior_success_and_is_not_extended_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shutdown_accepted", [True, False])
-async def test_restart_surviving_sidecar_requires_confirmed_shutdown(monkeypatch, shutdown_accepted):
+async def test_restart_surviving_sidecar_requires_proven_ownership(monkeypatch):
     replacement = SimpleNamespace(poll=lambda: None)
-    shutdown = AsyncMock(return_value=shutdown_accepted)
+    shutdown = AsyncMock()
     start = AsyncMock(return_value=replacement)
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_enabled", lambda **kwargs: True)
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_listener_snapshot",
@@ -768,17 +802,11 @@ async def test_restart_surviving_sidecar_requires_confirmed_shutdown(monkeypatch
 
     process, result = await realtime_sidecar_mod.restart_realtime_sidecar_subprocess(proc=None, role="hub")
 
-    shutdown.assert_awaited_once()
-    assert result["ok"] is shutdown_accepted
-    assert result["accepted"] is shutdown_accepted
-    if shutdown_accepted:
-        start.assert_awaited_once()
-        assert process is replacement
-        assert result["reason"] == "restarted"
-    else:
-        start.assert_not_awaited()
-        assert process is None
-        assert result["reason"] == "existing_sidecar_shutdown_failed"
+    shutdown.assert_not_awaited()
+    start.assert_not_awaited()
+    assert process is None
+    assert result["ok"] is False and result["accepted"] is False
+    assert result["reason"] == "existing_sidecar_not_owned"
 
 
 @pytest.mark.asyncio
@@ -913,8 +941,7 @@ def test_realtime_sidecar_api_serve_uses_configured_local_api_url(
         lambda: SimpleNamespace(local_api_url="http://127.0.0.1:8777"),
     )
 
-    assert realtime_sidecar_mod._route_tunnel_upstream_host() == "127.0.0.1"
-    assert realtime_sidecar_mod._route_tunnel_upstream_port() == 8777
+    assert realtime_sidecar_mod._read_route_tunnel_upstream_endpoint() == ("127.0.0.1", 8777)
 
 
 def test_realtime_sidecar_supervisor_ignores_direct_local_api_url(
@@ -928,7 +955,7 @@ def test_realtime_sidecar_supervisor_ignores_direct_local_api_url(
         lambda: SimpleNamespace(local_api_url="http://127.0.0.1:8777"),
     )
 
-    assert realtime_sidecar_mod._route_tunnel_upstream_port() == 8778
+    assert realtime_sidecar_mod._read_route_tunnel_upstream_endpoint() == ("127.0.0.1", 8778)
 
 
 def test_realtime_sidecar_route_tunnel_refreshes_upstream_after_slot_switch(
@@ -1354,7 +1381,6 @@ def test_realtime_sidecar_route_tunnel_ws_bases_use_fresh_supervisor_owned_diag(
     )
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_diag_path", lambda: diag_path)
     realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
-    realtime_sidecar_mod._ROUTE_TUNNEL_DIAG_CACHE.update({"checked_at": 0.0, "record_ts": 0.0, "contract": {}})
 
     assert realtime_sidecar_mod.realtime_sidecar_route_tunnel_ws_bases(path="/ws") == ["ws://127.0.0.1:17423"]
     assert realtime_sidecar_mod.realtime_sidecar_route_tunnel_ws_bases(path="/yws") == ["ws://127.0.0.1:17424"]
@@ -1388,7 +1414,6 @@ def test_realtime_sidecar_route_tunnel_ws_bases_reject_stale_supervisor_diag(
     )
     monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_diag_path", lambda: diag_path)
     realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
-    realtime_sidecar_mod._ROUTE_TUNNEL_DIAG_CACHE.update({"checked_at": 0.0, "record_ts": 0.0, "contract": {}})
 
     assert realtime_sidecar_mod.realtime_sidecar_route_tunnel_ws_bases(path="/ws") == []
 
@@ -1427,6 +1452,46 @@ def test_realtime_sidecar_diag_cache_does_not_block_asyncio_owner_loop(
         assert current["refresh_total"] == 1
 
     asyncio.run(_run())
+
+
+def test_owner_route_contract_never_reads_supervisor_state_or_http(monkeypatch, tmp_path):
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.delenv("ADAOS_REALTIME_CHILD", raising=False)
+    monkeypatch.setenv("ADAOS_RUNTIME_PORT", "8777")
+    diag_path = tmp_path / "realtime_sidecar.jsonl"
+    contract = {
+        kind: {
+            "current_owner": "sidecar", "handoff_ready": True,
+            "listener": {"host": "127.0.0.1", "port": port},
+            "upstream": {"host": "127.0.0.1", "port": 8778},
+        }
+        for kind, port in (("ws", 7423), ("yws", 7424))
+    }
+    diag_path.write_text(json.dumps({"ts": time.time(), "route_tunnel_contract": contract}) + "\n")
+    monkeypatch.setattr(realtime_sidecar_mod, "realtime_sidecar_diag_path", lambda: diag_path)
+    realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
+    realtime_sidecar_mod.realtime_sidecar_diag_cache_snapshot()
+
+    def forbidden():
+        pytest.fail("owner-loop route diagnostics must not read Supervisor state or HTTP")
+
+    monkeypatch.setattr(realtime_sidecar_mod, "_route_tunnel_supervisor_state_endpoint", forbidden)
+    monkeypatch.setattr(realtime_sidecar_mod, "_route_tunnel_supervisor_http_endpoint", forbidden)
+
+    async def exercise():
+        realtime_sidecar_mod._reset_route_tunnel_runtime_state()
+        for _ in range(20):
+            result = realtime_sidecar_mod.realtime_sidecar_route_tunnel_contract()
+            assert result["ws"]["upstream"]["port"] == 8778
+            assert result["yws"]["upstream"]["port"] == 8778
+            assert result["ws"]["current_owner"] == "sidecar"
+            await asyncio.sleep(0)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        realtime_sidecar_mod._reset_realtime_sidecar_diag_cache()
 
 
 @pytest.mark.parametrize(
@@ -1915,6 +1980,82 @@ def test_realtime_sidecar_protocol_opaque_proxy_fails_closed_when_upstream_is_un
             await server.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(("kind", "path"), [("ws", "/ws"), ("yws", "/yws/default")])
+@pytest.mark.parametrize(("reason", "forwarded"), [
+    ("browser_control_busy;retry_after_ms=3000", "browser_control_busy;retry_after_ms=3000"),
+    ("yws_guard_reconnect_storm;retry_after_ms=249000", "yws_guard_reconnect_storm;retry_after_ms=249000"),
+    ("browser_control_busy;retry_after_ms=3000;token=fixture", "upstream_closed"),
+])
+def test_realtime_sidecar_preserves_typed_upstream_retry(monkeypatch, kind, path, reason, forwarded):
+    runtime_port, ws_port, yws_port = _free_port(), _free_port(), _free_port()
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "0")
+    monkeypatch.setenv("ADAOS_RUNTIME_PORT", str(runtime_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_port))
+
+    async def run():
+        websockets = pytest.importorskip("websockets")
+
+        async def upstream_close(peer, _path=None):
+            await peer.close(code=1013, reason=reason)
+
+        upstream = await websockets.serve(upstream_close, "127.0.0.1", runtime_port)
+        server = RealtimeSidecarServer(host="127.0.0.1", port=0)
+        await server.start()
+        try:
+            port = ws_port if kind == "ws" else yws_port
+            async with websockets.connect(f"ws://127.0.0.1:{port}{path}") as peer:
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as closed:
+                    await asyncio.wait_for(peer.recv(), timeout=3)
+                assert closed.value.rcvd.code == 1013
+                assert closed.value.rcvd.reason == forwarded
+            sessions = realtime_sidecar_mod.realtime_sidecar_route_tunnel_listeners()[kind]["sessions"]
+            assert sessions["upstream_terminal_close_total"] == 1
+            assert sessions["last_upstream_close_reason"] == forwarded
+        finally:
+            await server.close()
+            upstream.close()
+            await upstream.wait_closed()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("kind", "path"), [("ws", "/ws"), ("yws", "/yws/default")])
+def test_realtime_sidecar_missing_runtime_binding_has_short_retry_hint(
+    monkeypatch: pytest.MonkeyPatch, kind: str, path: str,
+) -> None:
+    ws_port, yws_port = _free_port(), _free_port()
+    monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_port))
+    monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(yws_port))
+
+    async def unavailable(self, **_kwargs):
+        raise TimeoutError("runtime_binding_unavailable")
+
+    monkeypatch.setattr(RealtimeSidecarServer, "_wait_route_tunnel_target", unavailable)
+
+    async def run():
+        websockets = pytest.importorskip("websockets")
+        server = RealtimeSidecarServer(host="127.0.0.1", port=0)
+        epoch = server._lifecycle_source_epoch
+        await server.start()
+        try:
+            port = ws_port if kind == "ws" else yws_port
+            async with websockets.connect(f"ws://127.0.0.1:{port}{path}", max_size=None) as client:
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as closed:
+                    await asyncio.wait_for(client.recv(), timeout=3)
+                assert closed.value.rcvd.code == 1013
+                assert closed.value.rcvd.reason == "runtime_binding_unavailable;retry_after_ms=3000"
+            sessions = realtime_sidecar_mod.realtime_sidecar_route_tunnel_listeners()[kind]["sessions"]
+            assert sessions["upstream_connect_total"] == 0
+            assert server._lifecycle_source_epoch == epoch
+        finally:
+            await server.close()
+
+    asyncio.run(run())
 
 
 def test_realtime_sidecar_subnet_handshake_failure_does_not_reconnect_loop(
@@ -3191,50 +3332,14 @@ async def test_realtime_sidecar_subprocess_starts_for_direct_tcp_node_url(
 
 
 @pytest.mark.asyncio
-async def test_realtime_sidecar_subprocess_replaces_stale_listener(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    popen_env: dict[str, str] = {}
-    replace_calls: list[tuple[str, int]] = []
-
-    class _FakeProc:
-        def poll(self):
-            return None
-
-        def terminate(self) -> None:
-            return None
-
-    async def _fake_is_port_open(_host: str, _port: int) -> bool:
-        return not replace_calls
-
-    async def _fake_wait_bound(*, host: str, port: int, timeout_s: float = 10.0) -> bool:
-        return True
-
-    def _fake_popen(*args, **kwargs):
-        nonlocal popen_env
-        popen_env = dict(kwargs["env"])
-        return _FakeProc()
-
-    def _fake_replace_existing_realtime_listener(host: str, port: int) -> bool:
-        replace_calls.append((host, port))
-        return True
-
+async def test_realtime_sidecar_subprocess_refuses_occupied_listener(monkeypatch, tmp_path):
     monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
     monkeypatch.setenv("ADAOS_REALTIME_LOG", str(tmp_path / "sidecar.log"))
-    monkeypatch.setattr(realtime_sidecar_mod, "_is_port_open", _fake_is_port_open)
-    monkeypatch.setattr(
-        realtime_sidecar_mod,
-        "_replace_existing_realtime_listener",
-        _fake_replace_existing_realtime_listener,
-    )
-    monkeypatch.setattr(realtime_sidecar_mod, "wait_realtime_sidecar_bound", _fake_wait_bound)
-    monkeypatch.setattr(realtime_sidecar_mod.subprocess, "Popen", _fake_popen)
-
-    proc = await realtime_sidecar_mod.start_realtime_sidecar_subprocess(role="hub")
-
-    assert proc is not None
-    assert replace_calls == [("127.0.0.1", 7422)]
-    assert popen_env["ADAOS_REALTIME_WIN_LOOP"] == "proactor"
+    monkeypatch.setattr(realtime_sidecar_mod, "_is_port_open", AsyncMock(return_value=True))
+    def unexpected(*args, **kwargs):
+        pytest.fail("an occupied listener must not trigger another process")
+    monkeypatch.setattr(realtime_sidecar_mod.subprocess, "Popen", unexpected)
+    assert await realtime_sidecar_mod.start_realtime_sidecar_subprocess(role="hub") is None
 
 
 def test_realtime_sidecar_never_injects_nats_keepalive_into_byte_stream(

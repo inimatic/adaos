@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/invocation.launch_profile.v1.schema.json",
+  "title": "AdaOS non-authorizing materialized launch qualification",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "page",
+    "modals"
+  ],
+  "properties": {
+    "schema": {
+      "const": "adaos.invocation.launch_profile.v1"
+    },
+    "page": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "application_id",
+            "release_digest"
+          ],
+          "properties": {
+            "application_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+            },
+            "release_digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "modals": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "modal_id",
+              "launcher_id",
+              "presentation_ref",
+              "application_id",
+              "release_digest"
+            ],
+            "properties": {
+              "modal_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "launcher_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "presentation_ref": {
+                "type": "string",
+                "pattern": "^(?:(?:skill|scenario):)?[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "application_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "release_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "modal_id",
+              "launcher_id",
+              "presentation_ref",
+              "ambiguous"
+            ],
+            "properties": {
+              "modal_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "launcher_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "presentation_ref": {
+                "type": "string",
+                "pattern": "^(?:(?:skill|scenario):)?[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "ambiguous": {
+                "const": true
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

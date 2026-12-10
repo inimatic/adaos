@@ -35,6 +35,10 @@ def desktop_catalog(tmp_path, monkeypatch):
     projection = SimpleNamespace(
         list_workspace_projects=lambda **_: projects,
         list_development_projects=lambda **_: developments,
+        navigation=SimpleNamespace(
+            desktop_catalog_cut=lambda **_: None,
+            desktop_inventory=lambda: None,
+        ),
     )
     monkeypatch.setattr(application_store, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(application_registry_projection, "ApplicationRegistryProjection", lambda _: projection)
@@ -140,15 +144,17 @@ def test_missing_primary_does_not_fall_back_to_supporting_scenario(desktop_catal
     assert catalog.list() == []
 
 
-def test_temporary_trial_cannot_leak_through_old_installation_or_project(desktop_catalog):
+def test_temporary_beta_launcher_uses_selected_release_on_any_desktop(desktop_catalog):
     catalog = desktop_catalog
     catalog.install()
     catalog.trial()
     catalog.scenario("builder")
     catalog.projects.append(project())
-    assert catalog.list() == []
+    original = list(catalog.selections)
+    assert catalog.list()[0][1] == "Builder Beta"
     assert catalog.list(host="trial-desktop")[0][1] == "Builder Beta"
-    assert catalog.reads == [("builder", "trial")]
+    assert catalog.reads == [("builder", "trial"), ("builder", "trial")]
+    assert catalog.selections == original  # projecting a launcher is not an open
 
 
 def test_application_identity_masks_its_legacy_project_alias(desktop_catalog):
@@ -158,7 +164,10 @@ def test_application_identity_masks_its_legacy_project_alias(desktop_catalog):
     catalog.applications["builder"].legacy_project_id = "builder-project"
     catalog.scenario("builder")
     catalog.projects.append({**project(), "id": "builder-project"})
-    assert catalog.list() == []
+    assert [(entry[0], entry[1]) for entry in catalog.list()] == [("builder", "Builder Beta")]
+    catalog.admission.update(admission="expired", reason="TrialExpired")
+    catalog.change_source("applications/runtime_selections/trial-desktop/current.json")
+    assert catalog.list() == []  # no fallback to the old Stable or project
 
 
 def test_installed_beta_can_offer_its_exact_release_on_another_desktop(desktop_catalog):
@@ -196,12 +205,52 @@ def test_project_visibility_changes_invalidate_warm_launcher_cache(desktop_catal
 
 
 def test_retired_application_invalidates_its_cached_launcher(desktop_catalog):
+    from adaos.services.applications.store import application_definition_record_path
     catalog = desktop_catalog
     catalog.install()
     assert catalog.list()
     catalog.applications["builder"].lifecycle = "retired"
-    catalog.change_source("applications/definitions/builder/current.json")
+    state = catalog.runtime.ctx.paths.state_dir()
+    catalog.change_source(application_definition_record_path(state, "builder").relative_to(state))
     assert catalog.list() == []
+
+
+def test_warm_catalog_depends_on_current_edition_not_release_history(desktop_catalog, monkeypatch):
+    catalog = desktop_catalog
+    observed = [1_795_000_000.0]
+    monkeypatch.setattr(webspace_runtime.time, "time", lambda: observed[0])
+    catalog.install()
+    catalog.trial()
+    assert catalog.list()[0][1] == "Builder Beta"
+    for i in range(32):
+        catalog.change_source(f"applications/definitions/unused-{i}/current.json")
+        catalog.change_source(f"artifact_pipeline/trial-activations/historical-{i}.json")
+    # Work avoided, not a machine-specific millisecond threshold.
+    from pathlib import Path
+    scan = webspace_runtime.os.scandir
+    def scan_current_inputs(path="."):
+        if isinstance(path, (str, Path)):
+            assert Path(path).name not in {"definitions", "trial-activations"}, "Navigation scanned operation history"
+        return scan(path)
+    monkeypatch.setattr(webspace_runtime.os, "scandir", scan_current_inputs)
+    observed[0] += 3600
+    assert catalog.list()[0][1] == "Builder Beta"
+    assert catalog.reads == [("builder", "trial")], "Unchanged live inputs do not become cold after 30 seconds"
+    # The exact activation record of the selected edition is still a dependency.
+    catalog.change_source("artifact_pipeline/trial-activations/candidate.json")
+    catalog.admission.update(admission="expired", reason="TrialExpired")
+    assert catalog.list() == []
+
+
+def test_selected_release_record_change_invalidates_warm_catalog(desktop_catalog):
+    from adaos.services.applications.store import application_release_record_path
+    catalog = desktop_catalog
+    catalog.install()
+    assert catalog.list()[0][1] == "Builder"
+    state = catalog.runtime.ctx.paths.state_dir()
+    catalog.releases["installed"]["catalog"]["title"] = "New display metadata"
+    catalog.change_source(application_release_record_path(state, "builder", "installed").relative_to(state))
+    assert catalog.list()[0][1] == "New display metadata"
 
 
 def test_broken_trial_admission_does_not_hide_unrelated_application(desktop_catalog, monkeypatch):
@@ -250,7 +299,7 @@ def test_trial_launcher_publishes_one_primary_and_omits_missing_release_member(d
     catalog.applications["builder"].application_id = "builder"
     catalog.releases["trial"].update(version="1.0.0", accepted_candidate_id="candidate")
     monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: catalog.selections,
+        list_webspace_runtime_selections=lambda room: tuple(item for item in catalog.selections if item.webspace_id == room),
         get_application=lambda _: catalog.applications["builder"],
         get_verified_release_projection=lambda *_: catalog.releases["trial"],
         release_has_component=lambda *_, **component: component["artifact_id"] in catalog.releases["trial"]["scenarios"],

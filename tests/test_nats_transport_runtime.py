@@ -10,6 +10,20 @@ import pytest
 from adaos.services.bootstrap_runtime import nats_root_runtime, nats_transport_runtime
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"_meta": {"invocation_ref": None}}, True),
+        ({"_meta": {"event": {"invocation_ref": None}}}, True),
+        ({"_meta": {"trace_id": "trace-1"}}, False),
+        ({"meta": {"invocation_ref": {"schema": "legacy"}}}, False),
+        (None, False),
+    ],
+)
+def test_nats_ingress_checks_event_metadata_invocation_ref(payload, expected) -> None:
+    assert nats_transport_runtime._nats_ingress_has_untrusted_invocation_ref(payload) is expected
+
+
 @pytest.mark.asyncio
 async def test_realtime_candidate_discovery_runs_off_event_loop(monkeypatch) -> None:
     event_loop_thread = threading.get_ident()

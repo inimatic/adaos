@@ -812,6 +812,44 @@ def _ticket_detail(service: DevelopmentTicketService, ticket: dict[str, Any]) ->
     }
 
 
+def _ticket_work_progress(ticket: Mapping[str, Any]) -> dict[str, Any]:
+    """Observe the selected ticket's exact attempt without rebuilding its detail.
+
+    Worker stages belong to Automation's compact persisted projection. A newer
+    attempt for the same Project must not be attributed to an older ticket.
+    """
+    progress = {"ticket_id": ticket["ticket_id"], "revision": ticket.get("revision"),
+                "status": ticket.get("status"), "automation": None}
+    refs = [ref for ref in _mapping_list(ticket.get("builder_refs"))
+            if ref.get("automation_session_id") and ref.get("automation_task_id")]
+    if not refs:
+        return progress
+    ref = refs[-1]
+    session_id, task_id = ref["automation_session_id"], ref["automation_task_id"]
+    saved = _builder_automation_context(ref, {})
+    parts = str(session_id).split(".", 2)
+    if len(parts) == 3 and parts[0] == "automation" and parts[1] in {"scenario", "skill"}:
+        observed = _get_automation_service().projection(object_type=parts[1], object_id=parts[2])
+        automation = observed.get("automation") or {}
+        links = automation.get("links") or {}
+        if (automation.get("session_id") == session_id and automation.get("task_id") == task_id
+                and (ticket["ticket_id"] == links.get("development_ticket_id")
+                     or ticket["ticket_id"] in (links.get("development_ticket_ids") or ()))):
+            saved = automation
+    progress["automation"] = {
+        key: saved.get(key) for key in ("session_id", "task_id", "status", "phase", "busy", "terminal",
+                                        "error", "failure_stage", "retryable", "recovery", "updated_at")
+        if saved.get(key) is not None
+    }
+    # Do not transmit model output, prompts, or the complete finalization receipt.
+    worker_progress = saved.get("progress")
+    if isinstance(worker_progress, Mapping):
+        progress["automation"]["progress"] = {
+            key: worker_progress[key] for key in ("task_id", "status", "message", "updated_at", "stage") if key in worker_progress
+        }
+    return progress
+
+
 def _ticket_list_item(ticket: Mapping[str, Any]) -> dict[str, Any]:
     return project_development_ticket_summary(ticket)
 
@@ -2147,11 +2185,13 @@ def get_artifact_content(
 def get_ticket(
     ticket_id: str,
     service: DevelopmentTicketService = Depends(_get_service),
-    projection: Literal["full", "evidence"] = Query(default="full"),
+    projection: Literal["full", "evidence", "work_progress"] = Query(default="full"),
 ) -> dict[str, Any]:
     ticket = service.get_ticket(ticket_id)
     if not ticket:
         raise _not_found(ticket_id)
+    if projection == "work_progress":
+        return {"ok": True, **_ticket_work_progress(ticket)}
     if projection == "evidence":
         # Preview is a read, not Builder/source qualification. In particular,
         # do not materialize an entire project or reconcile trials here.

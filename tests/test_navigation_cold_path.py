@@ -14,7 +14,7 @@ async def test_rebuild_timing_belongs_to_its_navigation(monkeypatch, same_reques
     from adaos.services.yjs import projection_convergence
 
     monkeypatch.setattr(rebuild, "time", SimpleNamespace(time=lambda: 1000.0, perf_counter=lambda: 10.0))
-    monkeypatch.setattr(projection_convergence, "navigation_is_current", lambda *_: True)
+    assert projection_convergence.claim_navigation("test", "nav:new")
     captured = {}
 
     class StatusCaptured(Exception):

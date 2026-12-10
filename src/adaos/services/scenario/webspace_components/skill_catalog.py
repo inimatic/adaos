@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List
 
+from adaos.domain.artifact_release import sha256_digest
 from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
 
 
@@ -22,7 +23,7 @@ class WebspaceSkillCatalogOperations:
     coerce_dict: Any
     detached_member_node_ids: Any
     fingerprint_json_like: Any
-    get_local_capacity: Any
+    get_local_skill_capacity: Any
     load_config: Any
     local_node_id: Any
     logger: Any
@@ -42,6 +43,44 @@ class WebspaceSkillCatalogOperations:
 
 
 class WebspaceSkillCatalogService:
+    @staticmethod
+    def _with_current_component_updates(
+        operations: WebspaceSkillCatalogOperations,
+        declarations: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Hydrate local UI sources once from the existing notice owner.
+
+        The reusable source caches contain declarations, not notice history.
+        Selected shared providers are hydrated by the room-specific resolver,
+        and member declarations retain their own provenance. This helper
+        preserves the legacy unscoped local-skill notice selection; it does
+        not turn that metadata into runtime admission evidence.
+        """
+        refs = {
+            ("skill", str(decl["skill"]))
+            for decl in declarations
+            if decl.get("skill") and decl.get("source_authority")
+            and decl["source_authority"] != "selected_shared_application"
+        }
+        if not refs:
+            return declarations
+        try:
+            from adaos.services.component_updates import ComponentUpdateService
+
+            notices = ComponentUpdateService().current_component_metadata_batch(refs)
+        except Exception:
+            operations.logger.debug("failed to project local skill component updates", exc_info=True)
+            return declarations
+        if not notices:
+            return declarations
+        return [
+            {**decl, "component_update": notices[("skill", str(decl["skill"]))]}
+            if decl.get("source_authority") and decl["source_authority"] != "selected_shared_application"
+            and ("skill", str(decl.get("skill"))) in notices
+            else decl
+            for decl in declarations
+        ]
+
     @staticmethod
     def _manifest_projection_metadata(path: Path) -> tuple[str, str]:
         """Read the two UI projection fields without parsing a whole manifest.
@@ -81,11 +120,14 @@ class WebspaceSkillCatalogService:
         return version, ui_owner
 
     @staticmethod
-    def _active_runtime_source(paths: Any, skill_name: str) -> dict[str, Any] | None:
+    def _active_runtime_source(
+        paths: Any, skill_name: str, *, skills_root: Path | None = None,
+    ) -> dict[str, Any] | None:
         """Resolve declarations from the same immutable slot that runs the skill."""
 
         try:
-            skills_root = Path(paths.skills_dir()).expanduser().resolve()
+            if skills_root is None:
+                skills_root = Path(paths.skills_dir()).expanduser().resolve()
             environment = SkillRuntimeEnvironment(
                 skills_root=skills_root,
                 skill_name=skill_name,
@@ -125,6 +167,8 @@ class WebspaceSkillCatalogService:
         log_missing: bool = False,
         root_override: Path | None = None,
         source_authority_override: str | None = None,
+        include_component_updates: bool = True,
+        runtime_sources: Mapping[str, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any] | None:
         paths = runtime.ctx.paths
         base = (
@@ -139,11 +183,12 @@ class WebspaceSkillCatalogService:
         source_authority = str(source_authority_override or "").strip() or (
             "dev_workspace" if space == "dev" else "workspace_source"
         )
-        runtime_source = (
-            self._active_runtime_source(paths, skill_name)
-            if space != "dev" and root_override is None
-            else None
-        )
+        runtime_source = None
+        if space != "dev" and root_override is None:
+            runtime_source = (
+                runtime_sources[skill_name] if runtime_sources is not None and skill_name in runtime_sources
+                else self._active_runtime_source(paths, skill_name)
+            )
         if runtime_source is not None:
             skill_dir = Path(runtime_source["skill_dir"])
             manifest_path = Path(runtime_source["manifest_path"])
@@ -175,20 +220,14 @@ class WebspaceSkillCatalogService:
                 operations.logger.debug("webui.json missing for %s (%s) caller=%s", skill_name, space, stack)
             return {}
         cache_key = str(path.resolve())
-        component_update_service = None
-        try:
-            from adaos.services.component_updates import ComponentUpdateService
+        def observed(payload: dict[str, Any]) -> dict[str, Any]:
+            if not include_component_updates or source_authority == "selected_shared_application":
+                return payload
+            return self._with_current_component_updates(operations, [payload])[0]
 
-            component_update_service = ComponentUpdateService()
-        except Exception:
-            operations.logger.debug(
-                "failed to initialize component update projection for %s",
-                skill_name,
-                exc_info=True,
-            )
         try:
             stat = path.stat()
-            stamp_parts: list[Any] = [cache_key, int(stat.st_mtime_ns), int(stat.st_size)]
+            stamp_parts: list[Any] = [cache_key, source_authority, int(stat.st_mtime_ns), int(stat.st_size)]
             if manifest_path.exists():
                 manifest_stat = manifest_path.stat()
                 stamp_parts.extend(
@@ -198,25 +237,17 @@ class WebspaceSkillCatalogService:
                         int(manifest_stat.st_size),
                     ]
                 )
-            if component_update_service is not None and component_update_service.state_path.is_file():
-                update_stat = component_update_service.state_path.stat()
-                stamp_parts.extend(
-                    [
-                        str(component_update_service.state_path.resolve()),
-                        int(update_stat.st_mtime_ns),
-                        int(update_stat.st_size),
-                    ]
-                )
             stamp = tuple(stamp_parts)
         except Exception:
             stamp = None
         if stamp is not None:
             cached = operations.cache_state.get_webui_declaration(cache_key)
             if cached is not None and cached[0] == stamp:
-                return cached[1]
+                return observed(cached[1])
         try:
             # Accept UTF-8 with BOM produced by some Windows/PowerShell editors.
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            ui_source = path.read_bytes()
+            raw = json.loads(ui_source.decode("utf-8-sig"))
         except Exception as exc:
             operations.logger.warning("failed to read webui.json for %s: %s", skill_name, exc)
             if stamp is not None:
@@ -250,6 +281,7 @@ class WebspaceSkillCatalogService:
 
         payload = {
             "skill": skill_name,
+            "ui_source_digest": sha256_digest(ui_source),
             "space": space,
             "source_path": str(path.parent.resolve()),
             "source_authority": source_authority,
@@ -284,27 +316,13 @@ class WebspaceSkillCatalogService:
         version = str((runtime_source or {}).get("version") or manifest_version).strip()
         if version:
             payload["version"] = version
-        if component_update_service is not None:
-            try:
-                component_update = component_update_service.current_component_metadata(
-                    "skill",
-                    skill_name,
-                )
-                if component_update:
-                    payload["component_update"] = component_update
-            except Exception:
-                operations.logger.debug(
-                    "failed to project component update for %s",
-                    skill_name,
-                    exc_info=True,
-                )
         if runtime_source is not None:
             payload["runtime_version"] = str(runtime_source["version"])
             payload["runtime_slot"] = str(runtime_source["slot"])
             payload["resolved_manifest"] = str(runtime_source["resolved_manifest"])
         if stamp is not None:
             operations.cache_state.put_webui_declaration(cache_key, stamp, payload)
-        return payload
+        return observed(payload)
 
     def collect_skill_decls_from_root(
         self,
@@ -327,6 +345,7 @@ class WebspaceSkillCatalogService:
                     "trial",
                     root_override=root,
                     source_authority_override="immutable_trial_workspace",
+                    include_component_updates=False,
                 )
                 if declaration:
                     declarations.append(declaration)
@@ -337,9 +356,11 @@ class WebspaceSkillCatalogService:
                 operations,
                 "web_desktop_skill",
                 "default",
+                include_component_updates=False,
             )
             if desktop:
                 declarations.append(desktop)
+        declarations = self._with_current_component_updates(operations, declarations)
         fingerprint = operations.fingerprint_json_like(declarations)
         runtime._last_skill_decls_fingerprint = fingerprint
         return declarations
@@ -352,51 +373,104 @@ class WebspaceSkillCatalogService:
         mode: str = "mixed",
         *,
         include_remote: bool = True,
+        include_component_updates: bool = True,
     ) -> list[dict[str, Any]]:
+        timings: dict[str, float] = {}
+        runtime._last_skill_catalog_timings_ms = timings
+        generation = operations.cache_state.skill_declarations_generation()
+        stage_started = time.perf_counter()
         try:
-            cap = operations.get_local_capacity()
-            skills = cap.get("skills") or []
+            skills = operations.get_local_skill_capacity()
         except Exception:
             skills = []
         if not isinstance(skills, list):
             skills = []
+        timings["capacity"] = round((time.perf_counter() - stage_started) * 1000, 3)
 
+        stage_started = time.perf_counter()
         active_records = [
             rec
             for rec in skills
             if isinstance(rec, dict) and rec.get("active", True) and (rec.get("name") or rec.get("id"))
         ]
+        # Observe the runtime owner's existing marker selection once per
+        # addressed skill, on one normalized root. The same observation
+        # drives both the source fingerprint and a cold declaration load.
+        # This is a request-local observation, not a new active-slot owner.
+        paths = runtime.ctx.paths
+        try:
+            skills_root = Path(paths.skills_dir()).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            skills_root = None
+        runtime_sources: dict[str, dict[str, Any] | None] = {}
+
+        def observe_source(skill_name: str) -> dict[str, Any] | None:
+            if skill_name not in runtime_sources:
+                runtime_sources[skill_name] = (
+                    self._active_runtime_source(paths, skill_name, skills_root=skills_root)
+                    if skills_root is not None else None
+                )
+            return runtime_sources[skill_name]
+
+        def source_evidence(skill_name: str, *, dev: bool, source: dict[str, Any] | None) -> dict[str, Any]:
+            return {
+                "name": skill_name,
+                "dev": dev,
+                "runtime_version": str((source or {}).get("version") or ""),
+                "runtime_slot": str((source or {}).get("slot") or ""),
+                "resolved_manifest": str((source or {}).get("resolved_manifest") or ""),
+                "skill_dir": str((source or {}).get("skill_dir") or ""),
+                "manifest_path": str((source or {}).get("manifest_path") or ""),
+            }
+
         selection_evidence: list[dict[str, Any]] = []
         for rec in active_records:
             skill_name = str(rec.get("name") or rec.get("id"))
-            runtime_source = self._active_runtime_source(runtime.ctx.paths, skill_name) if mode != "dev" else None
-            selection_evidence.append(
-                {
-                    "name": skill_name,
-                    "dev": bool(rec.get("dev")),
-                    "runtime_version": str((runtime_source or {}).get("version") or ""),
-                    "runtime_slot": str((runtime_source or {}).get("slot") or ""),
-                    "resolved_manifest": str((runtime_source or {}).get("resolved_manifest") or ""),
-                }
-            )
+            source = observe_source(skill_name) if mode != "dev" else None
+            selection_evidence.append(source_evidence(skill_name, dev=bool(rec.get("dev")), source=source))
+        # The built-in desktop contributes even when absent from capacity.
+        # Its current slot must therefore be part of that same source cut.
+        if "web_desktop_skill" not in runtime_sources:
+            selection_evidence.append(source_evidence(
+                "web_desktop_skill", dev=False, source=observe_source("web_desktop_skill"),
+            ))
         selection_fingerprint = operations.fingerprint_json_like(selection_evidence)
+        timings["active_source_identity"] = round((time.perf_counter() - stage_started) * 1000, 3)
         cache_key = (
             f"{str(mode or '').strip() or 'mixed'}:{1 if include_remote else 0}:"
             f"{selection_fingerprint}"
         )
         now = time.monotonic()
-        cached = operations.cache_state.get_skill_declarations(cache_key)
-        if cached is not None and now - float(cached[0]) <= operations.skill_decls_cache_ttl_s():
-            try:
-                runtime._last_skill_decls_fingerprint = str(cached[1] or "")
-            except Exception:
-                pass
-            try:
-                return list(cached[2])
-            except Exception:
-                return [dict(item) for item in cached[2] if isinstance(item, dict)]
+        cached = operations.cache_state.get_skill_declarations(cache_key, expected_generation=generation)
 
+        def finish(declarations: list[dict[str, Any]], source_fingerprint: str) -> list[dict[str, Any]]:
+            stage_started = time.perf_counter()
+            result = (
+                self._with_current_component_updates(operations, declarations)
+                if include_component_updates else declarations
+            )
+            timings["current_notices"] = round((time.perf_counter() - stage_started) * 1000, 3)
+            stage_started = time.perf_counter()
+            fingerprint = (
+                operations.fingerprint_json_like(result)
+                if result is not declarations else source_fingerprint
+            )
+            runtime._last_skill_decls_fingerprint = fingerprint
+            timings["observed_fingerprint"] = round((time.perf_counter() - stage_started) * 1000, 3)
+            return result
+
+        if cached is not None and now - float(cached[0]) <= operations.skill_decls_cache_ttl_s():
+            return finish(list(cached[2]), str(cached[1] or ""))
+
+        stage_started = time.perf_counter()
         decls: List[Dict[str, Any]] = []
+
+        def load(skill_name: str, space: str) -> dict[str, Any] | None:
+            if space != "dev":
+                observe_source(skill_name)
+            return self.load_webui(runtime, operations, skill_name, space,
+                                   include_component_updates=False, runtime_sources=runtime_sources)
+
         for rec in active_records:
             name = rec.get("name") or rec.get("id")
             skill_name = str(name)
@@ -405,7 +479,7 @@ class WebspaceSkillCatalogService:
                 # Workspace mode: always use default webui.json regardless of
                 # dev flag so that skills remain visible even when a dev
                 # variant exists.
-                decl = runtime._load_webui(skill_name, "default")
+                decl = load(skill_name, "default")
                 if decl:
                     decls.append(decl)
                 continue
@@ -413,36 +487,36 @@ class WebspaceSkillCatalogService:
             if mode == "dev":
                 # Dev mode: include all active skills but prefer dev webui.json
                 # when present, falling back to workspace webui.json.
-                decl = runtime._load_webui(skill_name, "dev")
+                decl = load(skill_name, "dev")
                 if not decl:
-                    decl = runtime._load_webui(skill_name, "default")
+                    decl = load(skill_name, "default")
                 if decl:
                     decls.append(decl)
                 continue
 
             # Mixed mode: include both dev and default variants as-is.
             space = "dev" if rec.get("dev") else "default"
-            decl = runtime._load_webui(skill_name, space)
+            decl = load(skill_name, space)
             if decl:
                 decls.append(decl)
 
         # Always ensure desktop skill's own webui.json is loaded so that
         # base desktop modals remain available even if not listed in capacity.
         try:
-            desktop_decl = runtime._load_webui("web_desktop_skill", "default")
+            desktop_decl = load("web_desktop_skill", "default")
         except Exception:
             desktop_decl = {}
         if isinstance(desktop_decl, dict) and desktop_decl:
             decls.append(desktop_decl)
+        timings["local_sources"] = round((time.perf_counter() - stage_started) * 1000, 3)
 
+        stage_started = time.perf_counter()
         if include_remote and mode != "dev":
             decls.extend(runtime._collect_remote_skill_decls())
+        timings["member_sources"] = round((time.perf_counter() - stage_started) * 1000, 3)
 
+        stage_started = time.perf_counter()
         fingerprint = operations.fingerprint_json_like(decls)
-        try:
-            runtime._last_skill_decls_fingerprint = fingerprint
-        except Exception:
-            pass
         operations.cache_state.put_skill_declarations(
             cache_key,
             now,
@@ -451,8 +525,10 @@ class WebspaceSkillCatalogService:
             dependency_refs=frozenset({"skill:web_desktop_skill", *(
                 f"skill:{rec.get('name') or rec.get('id')}" for rec in active_records
             )}),
+            expected_generation=generation,
         )
-        return decls
+        timings["source_snapshot"] = round((time.perf_counter() - stage_started) * 1000, 3)
+        return finish(decls, fingerprint)
 
 
     def collect_remote_skill_decls(
@@ -533,7 +609,9 @@ class WebspaceSkillCatalogService:
                         continue
                     seen_skills.add(skill_name)
                     try:
-                        local_decl = runtime._load_webui(skill_name, "default")
+                        # The member fallback copies static interface fields,
+                        # never the local node's release notice or readiness.
+                        local_decl = runtime._load_webui(skill_name, "default", include_component_updates=False)
                     except Exception:
                         local_decl = None
                     if not isinstance(local_decl, Mapping) or not local_decl:

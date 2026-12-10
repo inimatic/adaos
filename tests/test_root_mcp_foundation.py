@@ -159,11 +159,138 @@ def test_root_mcp_foundation_and_contracts(monkeypatch) -> None:
     plane_registry_payload = plane_registry.json()["descriptor"]["payload"]
     assert plane_registry_payload["available"] is True
     plane_ids = {item["plane_id"] for item in plane_registry_payload["planes"]}
-    assert {"adaos_dev", "profile_ops", "nlu_authoring", "context_control"} <= plane_ids
-    nlu_plane = next(item for item in plane_registry_payload["planes"] if item["plane_id"] == "nlu_authoring")
+    assert {
+        "adaos_dev",
+        "applications",
+        "subnet_nodes",
+        "public_sites",
+        "site_studio_entitlements",
+        "users_access",
+        "profile_ops",
+        "nlu_authoring",
+        "context_control",
+    } <= plane_ids
+    subnet_nodes_plane = next(
+        item
+        for item in plane_registry_payload["planes"]
+        if item["plane_id"] == "subnet_nodes"
+    )
+    assert "subnet.nodes." in subnet_nodes_plane["tool_prefixes"]
+    assert "SubnetObserver" in subnet_nodes_plane["capability_profiles"]
+    from adaos.services.root_mcp.service import list_tool_contracts
+    from adaos.services.root_mcp.sessions import DEFAULT_CAPABILITY_PROFILES
+    from adaos.services.root_mcp.registry import list_descriptor_sets
+
+    all_contracts = list_tool_contracts()
+    descriptor_ids = {
+        item["descriptor_id"] for item in list_descriptor_sets()
+    }
+    contracts_by_id = {contract.id: contract for contract in all_contracts}
+    listed_planes_schema = contracts_by_id[
+        "development.list_planes"
+    ].output_schema["properties"]["result"]
+    assert "tool_prefixes" in listed_planes_schema["properties"]["planes"]["items"]["required"]
+    get_plane_schema = contracts_by_id["development.get_plane"].output_schema
+    assert "plane" in get_plane_schema["properties"]["result"]["required"]
+    contract_list_schema = contracts_by_id[
+        "development.list_contracts"
+    ].output_schema["properties"]["result"]
+    contract_item_schema = contract_list_schema["properties"]["contracts"]["items"]
+    assert {"input_schema", "output_schema", "required_capability"} <= set(
+        contract_item_schema["required"]
+    )
+    for contract in all_contracts:
+        published_by = str((contract.metadata or {}).get("published_by") or "")
+        if published_by.startswith("plane:"):
+            assert published_by.partition(":")[2] in plane_ids
+
+    for plane in plane_registry_payload["planes"]:
+        plane_id = plane["plane_id"]
+        assert set(plane["descriptor_ids"]) <= descriptor_ids, plane_id
+        plane_contracts_for_owner = list_tool_contracts(plane_id=plane_id)
+        if not plane_contracts_for_owner:
+            assert plane["enabled"] is False
+        for contract in plane_contracts_for_owner:
+            assert any(
+                contract.id.startswith(prefix)
+                for prefix in plane["tool_prefixes"]
+            ), (plane_id, contract.id)
+        assert all(
+            profile in DEFAULT_CAPABILITY_PROFILES
+            for profile in plane["capability_profiles"]
+        ), plane_id
+
+    assert {
+        item.id for item in list_tool_contracts(plane_id="subnet_nodes")
+    } == {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
+    assert all(
+        item.id.startswith("applications.")
+        for item in list_tool_contracts(plane_id="applications")
+    )
+    listed_planes = client.post(
+        "/v1/root/mcp/call",
+        headers=scoped_headers,
+        json={"tool_id": "development.list_planes", "arguments": {}},
+    )
+    assert listed_planes.status_code == 200
+    listed_planes_result = listed_planes.json()["response"]["result"]
+    assert set(listed_planes_schema["required"]) <= set(listed_planes_result)
+    assert any(
+        item["plane_id"] == "subnet_nodes"
+        for item in listed_planes_result["planes"]
+    )
+    plane_item_schema = listed_planes_schema["properties"]["planes"]["items"]
+    assert all(
+        set(plane_item_schema["required"]) <= set(item)
+        for item in listed_planes_result["planes"]
+    )
+    selected_plane = client.post(
+        "/v1/root/mcp/call",
+        headers=scoped_headers,
+        json={
+            "tool_id": "development.get_plane",
+            "arguments": {"plane_id": "subnet_nodes"},
+        },
+    )
+    assert selected_plane.status_code == 200
+    selected_plane_result = selected_plane.json()["response"]["result"]
+    assert (
+        selected_plane_result["plane"]["plane_id"] == "subnet_nodes"
+    )
+    get_plane_result_schema = get_plane_schema["properties"]["result"]
+    assert set(get_plane_result_schema["required"]) <= set(selected_plane_result)
+    assert set(plane_item_schema["required"]) <= set(selected_plane_result["plane"])
+    plane_contracts = client.post(
+        "/v1/root/mcp/call",
+        headers=scoped_headers,
+        json={
+            "tool_id": "development.list_contracts",
+            "arguments": {"plane_id": "subnet_nodes", "limit": 64},
+        },
+    )
+    assert plane_contracts.status_code == 200
+    plane_contracts_result = plane_contracts.json()["response"]["result"]
+    assert set(contract_list_schema["required"]) <= set(plane_contracts_result)
+    assert all(
+        set(contract_item_schema["required"]) <= set(item)
+        for item in plane_contracts_result["contracts"]
+    )
+    assert {
+        item["id"]
+        for item in plane_contracts_result["contracts"]
+    } == {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
+    nlu_plane = next(
+        item
+        for item in plane_registry_payload["planes"]
+        if item["plane_id"] == "nlu_authoring"
+    )
     assert "nlu_teacher_schema" in nlu_plane["descriptor_ids"]
     assert "NLUTeacherRead" in nlu_plane["capability_profiles"]
-    context_plane = next(item for item in plane_registry_payload["planes"] if item["plane_id"] == "context_control")
+    context_plane = next(
+        item
+        for item in plane_registry_payload["planes"]
+        if item["plane_id"] == "context_control"
+    )
     assert "context_relationship_schema" in context_plane["descriptor_ids"]
     assert "context_delta_schema" in context_plane["descriptor_ids"]
     assert "ContextAgent" in context_plane["capability_profiles"]
@@ -1186,6 +1313,21 @@ def test_root_mcp_session_lease_lifecycle_and_bearer_scope(monkeypatch, tmp_path
         "hub.get_capability_usage_summary",
         "hub.get_logs",
     }.issubset(set(session["capabilities"]))
+
+    catalog_read = client.post(
+        "/v1/root/mcp/sessions",
+        headers=owner_headers,
+        json={
+            "audience": "codex-vscode",
+            "target_id": target_id,
+            "capability_profile": "ApplicationsCatalogReader",
+            "ttl_seconds": 900,
+        },
+    )
+    assert catalog_read.status_code == 200
+    catalog_session = catalog_read.json()["session"]
+    assert catalog_session["capability_profile"] == "ApplicationsCatalogReader"
+    assert catalog_session["capabilities"] == ["applications.read"]
 
     listed = client.get(
         "/v1/root/mcp/sessions",

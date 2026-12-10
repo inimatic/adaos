@@ -9,7 +9,7 @@ def test_ready_noop_does_not_wait_for_a_rebuild_that_was_skipped(monkeypatch):
         "rebuild": {"status": "ready", "pending": False, "started_at": 1, "finished_at": 2},
     })
     result = benchmark._wait_ready("http://localhost", "token", webspace="test",
-        target="applications", since_epoch=100, timeout_s=1, poll_interval_s=.01,
+        target="applications", request_id="nav:noop", since_epoch=100, timeout_s=1, poll_interval_s=.01,
         allow_existing=True)
     assert result["timeout"] is False
     assert result["polls"] == 1
@@ -21,15 +21,17 @@ def test_ready_noop_does_not_wait_for_a_rebuild_that_was_skipped(monkeypatch):
 def test_new_switch_cannot_pass_with_a_stale_rebuild(monkeypatch):
     snapshots = iter([
         {"materialization": {"current_scenario": "applications", "ready": True},
-         "rebuild": {"status": "ready", "finished_at": 2}},
+         "rebuild": {"status": "ready", "request_id": "nav:other", "scenario_id": "applications", "finished_at": 101}},
+        {"materialization": {"current_scenario": "applications", "ready": False},
+         "rebuild": {"status": "ready", "request_id": "nav:new", "scenario_id": "applications", "finished_at": 101}},
         {"materialization": {"current_scenario": "applications", "ready": True},
-         "rebuild": {"status": "ready", "started_at": 100, "finished_at": 101}},
+         "rebuild": {"status": "ready", "request_id": "nav:new", "scenario_id": "applications", "started_at": 100, "finished_at": 101}},
     ])
     monkeypatch.setattr(benchmark, "_materialization", lambda *args, **kwargs: next(snapshots))
     result = benchmark._wait_ready("http://localhost", "token", webspace="test",
-        target="applications", since_epoch=100, timeout_s=1, poll_interval_s=.01)
+        target="applications", request_id="nav:new", since_epoch=100, timeout_s=1, poll_interval_s=.01)
     assert result["timeout"] is False
-    assert result["polls"] == 2
+    assert result["polls"] == 3
     assert result["existing_materialization"] is False
     assert result["server_rebuild_ms"] == 1000
 
@@ -42,10 +44,23 @@ def test_noop_still_waits_for_the_requested_ready_projection(monkeypatch):
     ])
     monkeypatch.setattr(benchmark, "_materialization", lambda *args, **kwargs: next(snapshots))
     result = benchmark._wait_ready("http://localhost", "token", webspace="test",
-        target="applications", since_epoch=100, timeout_s=1, poll_interval_s=.01,
+        target="applications", request_id="nav:noop", since_epoch=100, timeout_s=1, poll_interval_s=.01,
         allow_existing=True)
     assert result["timeout"] is False
     assert result["polls"] == 3
+
+
+def test_terminal_failure_belongs_to_the_exact_switch(monkeypatch):
+    snapshots = iter([
+        {"rebuild": {"request_id": "nav:other", "scenario_id": "applications", "status": "failed"}},
+        {"rebuild": {"request_id": "nav:new", "scenario_id": "applications", "status": "failed",
+                     "pending": False, "error": "scenario_switch_timeout"}},
+    ])
+    monkeypatch.setattr(benchmark, "_materialization", lambda *args, **kwargs: next(snapshots))
+    result = benchmark._wait_ready("http://localhost", "token", webspace="test",
+        target="applications", request_id="nav:new", since_epoch=100, timeout_s=1, poll_interval_s=.01)
+    assert result["timeout"] is False and result["failed"] is True
+    assert result["reason"] == "scenario_switch_timeout" and result["polls"] == 2
 
 
 def test_rejected_navigation_does_not_poll_for_readiness(monkeypatch):
@@ -89,3 +104,23 @@ def test_require_cold_does_not_pass_a_fast_existing_projection(monkeypatch, tmp_
     }]})
     monkeypatch.setattr("sys.argv", ["scenario_switch_benchmark", "--require-resolver-miss", "--out", str(tmp_path / "report.json")])
     assert benchmark.main() == 1
+
+
+def test_switch_cohorts_exclude_noops_and_keep_memory_disk_and_failure_separate():
+    def action(source, elapsed):
+        return {"target": "applications", "post": {"accepted": True}, "post_duration_ms": 10,
+            "ready_wait": {"timeout": False, "elapsed_ms": elapsed, "rebuild": {"resolver": {
+                "source": "materialization_cache", "materialization_cache_source": source,
+            }}}}
+
+    values = [action("memory", 20), action("memory", 40), action("disk", 80),
+              {"post": {"accepted": True}, "ready_wait": {"existing_materialization": True}},
+              {"post": {"accepted": True}, "ready_wait": {"failed": True}},
+              {"post": {"accepted": False}, "ready_wait": {"skipped": True}}]
+    summary = benchmark._switch_cohorts(values)
+    assert summary["measure"] == "command_to_core_ready_ms"
+    assert summary["process_source_temperature"] == "unproven"
+    assert summary["noops"] == 1 and summary["failures"] == 2
+    cohorts = {row["materialized_payload_source"]: row for row in summary["cohorts"]}
+    assert cohorts["memory"]["count"] == 2 and cohorts["memory"]["p50_ms"] == 40
+    assert cohorts["memory"]["p95_ms"] == 50 and cohorts["disk"]["p95_ms"] == 90

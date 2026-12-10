@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
 
+from adaos.domain import has_invocation_ref_claim
 from adaos.sdk.core._ctx import require_ctx
 
 __all__ = ["emit", "on", "latest_event", "get_meta", "BusNotAvailable"]
@@ -187,6 +188,8 @@ async def emit(topic: str, payload: dict, **kw: Any):
     extra_meta = dict(kw)
 
     pp = dict(payload) if isinstance(payload, dict) else {"value": payload}
+    if has_invocation_ref_claim(extra_meta) or has_invocation_ref_claim(pp.get("_meta")):
+        raise ValueError("invocation_ref_is_core_owned")
     if extra_meta:
         pp["_meta"] = {**pp.get("_meta", {}), **extra_meta}
 

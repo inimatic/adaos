@@ -1,6 +1,6 @@
 {
   "schema": "adaos.ui.capability_catalog.v1",
-  "catalog_version": "3.13.0",
+  "catalog_version": "3.13.1",
   "webui_schema": "adaos.webui.v1",
   "navigation_contracts": {
     "local_modal_close": {
@@ -776,18 +776,29 @@
         "en": [
           "form",
           "input",
-          "questionnaire"
+          "questionnaire",
+          "calendar range",
+          "date range"
         ],
         "ru": [
           "форма",
           "ввод",
-          "анкета"
+          "анкета",
+          "календарь",
+          "выбор периода"
         ]
       },
       "manifest": {
         "widget_type": "ui.form",
         "layout_property": "inputs.layout is an optional string enum: stack, responsiveGrid, responsive-grid, grid, or auto-grid. It is not a page layout object.",
         "field_type_property": "inputs.fields[*].type",
+        "date_range_calendar": {
+          "example": {"id": "period", "type": "dateRange", "presentation": "calendar", "label": "Period", "required": true, "calendarMarkersStatePath": "calendar.markers", "span": "full"},
+          "value": {"start": "2026-12-01", "end": "2026-12-07"},
+          "markers_example": [{"date": "2026-12-02", "tone": "success", "label": "Completed"}, {"date": "2026-12-05", "tone": "info", "label": "Planned"}],
+          "behavior": "Select the two inclusive dates in a single-month calendar with navigation. Same-day selection is allowed; reversed picks are ordered. Incomplete or invalid ranges cannot be submitted. A complete selection or explicit clear emits the ordinary form change event; the first pick is only a draft. Value uses local calendar dates (ISO YYYY-MM-DD) without a timezone conversion. Marks are read-only display hints, not mutations or records.",
+          "binding": "Use calendarMarkersStatePath for a bounded marker array from page state, or calendarMarkers for static fixtures. At most two distinct tones per date; optional labels produce a legend. Do not add a domain-specific calendar widget or fabricate backend dates. Use ordinary form change/submit actions and declared read contracts to query the inclusive period. Render selected-period records with a collection or cards. Without presentation=calendar the existing paired date inputs remain unchanged."
+        },
         "static_content": "staticContent renders content or markdown as guidance. A content string equal to $state.<path> reads the current page-state value at that path; missing values render empty, not the expression. Other content strings render literally; arbitrary template interpolation is not supported. Its technical field id is never a visible heading; declare label or title only when a user-facing heading is useful.",
         "enabled_state": "Fields default to editable. Literal disabled=true, readonly=true or readOnly=true disables a field; these field properties are booleans, not expressions. Controls are also disabled while uploading/submitting, while a selected record is loading, when inputs.readOnlyIf matches that stored record, or while declared choice options are unavailable. Do not remove these guards or fabricate permission/consent to enable a control. Expose a concrete loading/unavailable/read-only reason and fix the underlying datasource or authorization. visibleIf controls visibility, not authorization.",
         "representative_field_types": [
@@ -862,8 +873,9 @@
           "selection": "Bind ui.table checkbox selection to its scalar selected IDs and maxSelected. In the same select action toggle a small working record in a separate array using itemKey. Capture the canonical ID and expected revision when the reviewer selects the row.",
           "edit": {"type": "mutateState", "params": {"operations": [{"op": "patchArrayItem", "path": "draftRows", "match": {"report_id": "$event.record.report_id", "expected_revision": "$event.record.expected_revision"}, "changes": {"decision": "$event.values.decision", "reason_code": "$event.values.reason_code"}}]}},
           "commit": "Bind the editor to the selected draft record. A stale, missing or ambiguous match keeps the draft intact. Freeze the reviewed Application ID and rows together with updateState before calling the owning MCP command. Use idempotencyKey=auto and idempotencyKeyStateKey for the reviewed request, pendingStateKey for transport, and resultStateKey for the per-row outcomes. A retry sends the frozen snapshot with its original key. A fresh editing decision starts a new intent.",
-          "reconnect": "For publisher report reviews call applications.list_development_report_intakes with application_id after a browser restart. review_batches contains the authenticated actor's original decisions, idempotency_key and individual results. Pass next_batch_cursor as before_batch_id for more. A new review requires a new key."
+          "reconnect": "After a browser restart, read the owning aggregate's declared persisted batch-review receipts. For a contract with review_batches, those receipts contain the authenticated actor's original decisions, idempotency_key and individual results; use its declared cursor parameters to obtain more. Do not replay a write just because a browser reconnected. A new review requires a new key."
         },
+        "submit_values": "Use $event.values.<fieldId> for each submitted parameter or $event.values for the complete typed object. There is no $form namespace. Exact references preserve numbers, booleans, arrays, records and dateRange objects {start,end}; interpolating them into a string changes their type. Verify one real browser submit reaches the declared input contract and returns a successful readback in isolated test data, not just that a form renders.",
         "conditional_required": "Set required=true on the dependent field and use a string visibleIf expression such as $state.result === 'defect'. ui.form evaluates the expression against a snapshot that includes sibling form values and validates visible required fields before submit. Never use an object-shaped condition or synthesize errors with updateState.",
         "record_editor": "A resourceQuery with query.id=$state.<selection> loads the selected record into local fields. Empty selection means create mode, not the first returned record. inputs.buttons[*].id dispatches only matching actions[*].id in declaration order. Post-success steps share that SAME id; on=submit alone does not bind them. False/throw (including cancelled confirmation) stops the sequence. Multiple unrelated submit mutations must never execute together. Declared button enabledIf controls availability. closeOnSuccess dismisses the editor only after a successful command.",
         "dynamic_record_editor": "For trusted provider-projected schemas, inputs.recordsPath selects a record collection from the authenticated dataSource result; fieldsPath selects formField declarations in the chosen record and valuesPath selects their values. selectedStateKey chooses the record. Provider data cannot supply actions, option sources, or upload/read targets; declared package actions use $event.record for immutable identity and expected revision and $event.values for the typed draft. Missing or malformed dynamic fields block submission.",

@@ -3,7 +3,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Mapping
+import logging
+import sqlite3
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +14,7 @@ from typing import Any
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.builder.trial_presentation import primary_skill, review_component, review_notice_id
 from adaos.services.runtime_paths import current_state_dir
+from adaos.services.component_update_projection import CurrentNoticeProjection, CurrentNoticeRow
 
 
 STATE_SCHEMA = "adaos.component_updates.state.v1"
@@ -19,6 +22,7 @@ NOTICE_SCHEMA = "adaos.component_update.v1"
 VIEW_SCHEMA = "adaos.component_update.viewer_state.v1"
 ACTIVE_NOTICE_STATES = frozenset({"active"})
 CURRENT_NOTICE_STATES = frozenset({"active", "accepted"})
+_log = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -172,6 +176,9 @@ class ComponentUpdateService:
             if (stage == "beta" and notice_status == "active" and review_state in {"pending", "publishing"}
                     and evidence.get("verdict") == "accept_result"):
                 review_state = "reviewed"
+            if (stage == "beta" and review_state == "pending" and evidence.get("source_operation_id")
+                    and evidence.get("verdict") == "revise"):
+                notice_status, review_state = "withdrawn", "changes_requested"
             previous = notices.get(notice_id)
             created_at = _text((previous or {}).get("created_at")) or _text(trial.get("started_at")) or now
             revision = int((previous or {}).get("revision") or 0) + 1
@@ -316,6 +323,41 @@ class ComponentUpdateService:
         source = state.get("review_sources", {}).get((notice.get("candidate") or {}).get("id"))
         return current_review(self.root.parent, notice, source) if source else None
 
+    def trial_review_for_candidate(self, candidate_id: str) -> dict[str, Any] | None:
+        from adaos.services.builder.trial_reviews import current_review
+        state = self._read()
+        source = (state.get("review_sources") or {}).get(candidate_id)
+        if not source:
+            return None
+        notice = state["notices"].get(review_notice_id(source))
+        return current_review(self.root.parent, notice, source) if notice else None
+
+    def conversation_reviews(self, application_id: str, *, reviewer_ref: str,
+                             candidate_id: str | None, change_set_id: str | None) -> list[dict]:
+        """Find current owner-addressed Project Trials and the active change's own Trial."""
+        from adaos.services.builder.trial_reviews import current_review
+
+        state = self._read()
+        sources = state.get("review_sources") or {}
+        reviews = []
+        for notice in state["notices"].values():
+            if (notice.get("review_state") != "pending" or notice.get("status") != "active"
+                    or (notice.get("runtime_selection") or {}).get("application_id") != application_id):
+                continue
+            cid = (notice.get("candidate") or {}).get("id")
+            source = sources.get(cid)
+            if not source or notice["notice_id"] != review_notice_id(source):
+                continue
+            if source.get("source_operation_id"):
+                if source.get("reviewer_ref") != reviewer_ref:
+                    continue
+            elif not change_set_id or cid != candidate_id or source.get("change_set_id") != change_set_id:
+                continue
+            review = current_review(self.root.parent, notice, source)
+            if review:
+                reviews.append(review)
+        return reviews
+
     def trial_review_page(self, notice_id: str, *, actor: str, subnet_id: str, include_outcome: bool = False) -> dict | None:
         """Read the addressed owner's review and the same notice from one retained snapshot."""
         from adaos.services.builder.trial_reviews import current_review, review_outcome
@@ -325,7 +367,8 @@ class ComponentUpdateService:
         if not notice:
             return None
         source = (state.get("review_sources") or {}).get((notice.get("candidate") or {}).get("id"))
-        if not source or source["target"].get("subnet_id") != subnet_id:
+        if (not source or source["target"].get("subnet_id") != subnet_id
+                or source.get("source_operation_id") and source.get("reviewer_ref") != actor):
             return None
         target = source["target"]
         if notice_id != review_notice_id(source):
@@ -369,6 +412,8 @@ class ComponentUpdateService:
                     or not source or notice_id != review_notice_id(source)
                     or (notice.get("candidate") or {}).get("id") != candidate_id):
                 raise ValueError("The reviewed Trial changed. Reopen its changes.")
+            if source.get("source_operation_id") and actor != source.get("reviewer_ref"):
+                raise ValueError("This Trial is addressed to its publisher")
             if source.get("review_intent") == intent:
                 if source.get("review_receipt") == receipt:
                     return receipt
@@ -380,7 +425,11 @@ class ComponentUpdateService:
                     raise ValueError("A different decision has already been recorded")
             elif source.get("review_intent") or not current_review(self.root.parent, notice, source):
                 raise ValueError("This Trial is no longer available for review")
-            kind, identifier = source.get("source_component") or (None, None)
+            if source.get("source_operation_id") and not source.get("workflow_component"):
+                source.update(review_intent=intent, verdict="accept_result", review_receipt=receipt)
+                self._write(state)
+                return receipt
+            kind, identifier = source.get("workflow_component") or source.get("source_component") or (None, None)
             if kind not in {"skill", "scenario", "project"} or not identifier:
                 raise ValueError("The review has no originating Builder change")
             source["review_intent"] = intent
@@ -397,14 +446,42 @@ class ComponentUpdateService:
             source = state["review_sources"][candidate_id]
             if source.get("review_intent") != intent:
                 raise ValueError("The originating review changed")
+            if source.get("workflow_component"):
+                source["verdict"] = "accept_result"
             source["review_receipt"] = receipt
             self._write(state)
         return receipt
 
+    def request_checkpoint_rework(self, subject: Mapping, *, operation_id: str, change_id: str, actor: str,
+                                  iteration_id: str, package_id: str) -> None:
+        from adaos.services.builder.trial_reviews import current_review
+        from adaos.services.builder.work_plans import TrialDecisionConflict
+
+        intent = {**subject, "iteration_id": iteration_id, "package_id": package_id, "actor": actor}
+        with mutation_lock(self.lock_path, timeout_s=30):
+            state = self._read()
+            source = state.get("review_sources", {}).get(subject["candidate_id"], {})
+            notice = state["notices"].get(subject["notice_id"], {})
+            if (not operation_id or source.get("source_operation_id") != operation_id or source.get("workflow_component")
+                    or source.get("change_set_id") != change_id or source.get("reviewer_ref") != actor
+                    or source["candidate_ref"]["package_digest"] != subject["package_digest"]
+                    or review_notice_id(source) != subject["notice_id"]):
+                raise TrialDecisionConflict("The queued iteration no longer addresses this Project Trial")
+            if source.get("verdict") == "revise" and source.get("rework_intent") == intent:
+                return
+            if source.get("review_intent") or not notice or not current_review(self.root.parent, notice, source):
+                raise TrialDecisionConflict("This Project Trial is no longer awaiting a decision")
+            source.update(verdict="revise", rework_intent=intent)
+            notice.update(status="withdrawn", review_state="changes_requested", updated_at=_now(), revision=notice["revision"] + 1)
+            notice["transition"].update(state="changes_requested", requires_user_decision=False)
+            self._write(state)
+
     def reconcile_trial_reviews(self, ctx, *, recover: bool = False):
+        from adaos.services.builder import checkpoint_reviews
         from adaos.services.builder.trial_review_actions import reconcile
         if recover:
             self.reconcile_builder_sessions(review_sources_only=True)
+        checkpoint_reviews.reconcile(self, self._read(), ctx)
         state = self._read()
         sources = state.get("review_sources") or {}
         rooms = {source["target"]["webspace_id"] for source in sources.values()
@@ -492,8 +569,13 @@ class ComponentUpdateService:
         from adaos.services.artifact_pipeline.candidates import CandidateStore, CandidateError
 
         store = ApplicationStore(Path(self.state_dir or current_state_dir()))
-        selections = [item for item in store.list_runtime_selections() if item.webspace_id == webspace_id
-                      and (application_id is None or item.application_id == application_id)]
+        if application_id is None:
+            selections = store.list_webspace_runtime_selections(webspace_id)
+        else:
+            try:
+                selections = (store.get_runtime_selection(webspace_id, application_id),)
+            except FileNotFoundError:
+                selections = ()
         if not selections:
             return 0
         publisher = applications._local_subnet_ref()
@@ -710,9 +792,7 @@ class ComponentUpdateService:
             target_webspace_id = _text(notice.get("webspace_id")) or webspace_id
             candidate_release_digest = _text((notice.get("candidate") or {}).get("release_digest"))
             matches = []
-            for selection in store.list_runtime_selections():
-                if selection.webspace_id != target_webspace_id:
-                    continue
+            for selection in store.list_webspace_runtime_selections(target_webspace_id):
                 try:
                     release = store.get_release(selection.application_id, selection.release_digest)
                 except FileNotFoundError:
@@ -768,23 +848,105 @@ class ComponentUpdateService:
         component rendered in another.  Callers that materialize a webspace
         therefore pass ``placement_webspace_id`` explicitly.
         """
-        notices = self.list_notices(
-            component_type=component_type,
-            component_id=component_id,
-            status="current",
-            placement_webspace_id=placement_webspace_id,
+        ref = (_text(component_type).lower(), _text(component_id))
+        if not all(ref):
+            # Preserve the legacy wildcard behavior of this single-item API.
+            return self._component_metadata(self.list_notices(
+                component_type=component_type, component_id=component_id, status="current",
+                placement_webspace_id=placement_webspace_id,
+            ))
+        return self.current_component_metadata_batch(
+            (ref,), placement_webspace_id=placement_webspace_id,
+        ).get(ref)
+
+    def current_component_metadata_batch(
+        self,
+        component_refs: Iterable[tuple[str, str]],
+        *,
+        placement_webspace_id: str | None = None,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Observe addressed current notice metadata from one owner revision.
+
+        Component metadata has no viewer filter: only the latest current
+        notice per requested component contributes. The release cutover is
+        still observed from its owner, not inferred from notice history.
+        The prepared base relation is published by the journal owner. Live
+        cutover facts are still hydrated at effect; no cached grant or new
+        authority is introduced.
+        """
+        refs = {(_text(kind).lower(), _text(identifier)) for kind, identifier in component_refs}
+        refs = {ref for ref in refs if all(ref)}
+        if not refs:
+            return {}
+
+        placement = _text(placement_webspace_id)
+        projection = CurrentNoticeProjection(self.root)
+        revision = projection.source_revision(self.state_path)
+        prepared = projection.read(
+            revision, refs,
+            placement_webspace_id=placement if placement_webspace_id is not None else None,
         )
-        return self._component_metadata(notices)
+        if (
+            prepared is not None
+            and all(_text(item.get("status")).lower() in CURRENT_NOTICE_STATES for item in prepared.values())
+            and projection.source_revision(self.state_path) == revision
+        ):
+            # Only immutable/base notice metadata is prepared. The current
+            # runtime transition and actual placement readiness still belong
+            # to their own owners and are observed for the requested rows.
+            for item in prepared.values():
+                self._project_core_transition(item, webspace_id=placement or "desktop")
+            return prepared
+
+        # Explicit compatibility/error path. A missing, changed or damaged
+        # derived snapshot is not an empty current collection. This reader
+        # never repairs persistent state or publishes a new revision.
+        state = self._read()
+        latest: dict[tuple[str, str], Mapping[str, Any]] = {}
+        orders: dict[tuple[str, str], tuple[str, str]] = {}
+        for notice in state["notices"].values():
+            if not isinstance(notice, Mapping):
+                continue
+            if placement_webspace_id is not None and _text(notice.get("webspace_id")) != placement:
+                continue
+            if _text(notice.get("status")).lower() not in CURRENT_NOTICE_STATES:
+                continue
+            component = notice.get("component")
+            if not isinstance(component, Mapping):
+                continue
+            ref = (_text(component.get("type")), _text(component.get("id")))
+            if ref not in refs:
+                continue
+            order = (_text(notice.get("updated_at")), _text(notice.get("notice_id")))
+            if ref not in orders or order > orders[ref]:
+                orders[ref] = order
+                latest[ref] = notice
+
+        return {
+            ref: self._metadata_without_viewer(self._project_notice(
+                # Viewer fields are removed below, but the authoritative
+                # cutover's projection-ready witness must refer to the
+                # actual placement, never implicitly to Home.
+                dict(notice), state=state, actor="user:local", webspace_id=placement or "desktop",
+            ))
+            for ref, notice in latest.items()
+        }
 
     @staticmethod
-    def _component_metadata(notices: list[dict[str, Any]]) -> dict[str, Any] | None:
-        if not notices:
-            return None
-        notice = dict(notices[0])
+    def _metadata_without_viewer(notice: dict[str, Any]) -> dict[str, Any]:
+        # The caller owns this projected copy. Viewer acknowledgements are
+        # never part of the component metadata placed into a Webspace.
         notice.pop("viewer_state", None)
         notice.pop("unread", None)
         notice.pop("auto_prompt", None)
         return notice
+
+    @staticmethod
+    def _component_metadata(notices: list[dict[str, Any]]) -> dict[str, Any] | None:
+        return (
+            ComponentUpdateService._metadata_without_viewer(dict(notices[0]))
+            if notices else None
+        )
 
     def respond(
         self,
@@ -837,7 +999,10 @@ class ComponentUpdateService:
             view["component_preferences"] = preferences
             view["updated_at"] = now
             view_states[viewer_key] = view
-            self._write(state)
+            # Viewer acknowledgement changes do not alter the owner current
+            # metadata relation (including its review sources). Preserve its
+            # published revision without decoding/projecting current rows.
+            self._write(state, viewer_only=True)
             projected = self._project_notice(dict(notice), state=state, actor=actor, webspace_id=webspace_id)
         return projected
 
@@ -958,8 +1123,94 @@ class ComponentUpdateService:
             "review_sources": dict(value.get("review_sources") or {}),
         }
 
-    def _write(self, state: Mapping[str, Any]) -> None:
-        atomic_write_json(self.state_path, dict(state))
+    def _compile_current_metadata(self, state: Mapping[str, Any]) -> tuple[CurrentNoticeRow, ...]:
+        """Prepare the latest base notice per exact component/placement.
+
+        An unscoped legacy ambient view has its own latest relation;
+        neither that nor a scoped room view includes viewer receipts.
+        """
+        latest: dict[tuple[str, str, str, str], Mapping[str, Any]] = {}
+        orders: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+        for notice in (state.get("notices") or {}).values():
+            if not isinstance(notice, Mapping) or _text(notice.get("status")).lower() not in CURRENT_NOTICE_STATES:
+                continue
+            component = notice.get("component")
+            if not isinstance(component, Mapping):
+                continue
+            kind, identifier = _text(component.get("type")), _text(component.get("id"))
+            if not kind or not identifier:
+                continue
+            placement = _text(notice.get("webspace_id"))
+            order = (_text(notice.get("updated_at")), _text(notice.get("notice_id")))
+            for key in ((kind, identifier, "all", ""), (kind, identifier, "room", placement)):
+                if key not in orders or order > orders[key]:
+                    orders[key] = order
+                    latest[key] = notice
+
+        encoded: dict[int, str] = {}
+        review_state = {"review_sources": state.get("review_sources") or {}}
+        rows = []
+        for key, notice in sorted(latest.items()):
+            # The same base notice can be the room's and the unscoped
+            # latest value. Compile it once, not once per observer or scope.
+            identity = id(notice)
+            if identity not in encoded:
+                base = self._metadata_without_viewer(self._project_notice(
+                    dict(notice), state=review_state, actor="user:local",
+                    webspace_id=_text(notice.get("webspace_id")) or "desktop",
+                    include_core_transition=False,
+                ))
+                encoded[identity] = json.dumps(base, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            rows.append((*key, encoded[identity]))
+        return tuple(rows)
+
+    def prepare_current_metadata(self) -> bool:
+        """Owner maintenance/repair, never executed by a passive reader."""
+        projection = CurrentNoticeProjection(self.root)
+        if not self.state_path.is_file():
+            return True
+        if projection.is_current(projection.source_revision(self.state_path), verify=True):
+            return True
+        with mutation_lock(self.lock_path, timeout_s=5.0):
+            if not self.state_path.is_file():
+                return True
+            if projection.is_current(projection.source_revision(self.state_path), verify=True):
+                return True
+            self._write(self._read(), force_current_projection=True)
+            return projection.is_current(projection.source_revision(self.state_path), verify=True)
+
+    def _write(
+        self, state: Mapping[str, Any], *, force_current_projection: bool = False, viewer_only: bool = False,
+    ) -> None:
+        projection = CurrentNoticeProjection(self.root)
+        rows = ()
+        revision = None
+        if viewer_only:
+            # Only respond() uses this path, while holding the journal lock.
+            # Missing/obsolete legacy publication is still unknown and the
+            # owner preparation loop, not an acknowledgement, repairs it.
+            revision = projection.source_revision(self.state_path)
+        else:
+            try:
+                rows = self._compile_current_metadata(state)
+                revision = projection.revision(rows)
+            except (ValueError, TypeError, KeyError, OSError, RuntimeError, AttributeError) as exc:
+                # A derived metadata failure must not reject or misreport the
+                # authoritative journal mutation.
+                _log.warning("ComponentUpdate current metadata compilation unavailable error_type=%s", type(exc).__name__)
+        # Keep the compact semantic revision at the start of the existing
+        # atomic owner document. Prior readers ignore this additive field.
+        payload = {"schema": STATE_SCHEMA, "current_metadata_revision": revision}
+        payload.update({key: value for key, value in state.items()
+                        if key not in {"schema", "current_metadata_revision"}})
+        atomic_write_json(self.state_path, payload)
+        if not viewer_only and revision is not None and (force_current_projection or not projection.is_current(revision)):
+            try:
+                projection.publish(revision, rows)
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as exc:
+                # Source is committed; an old/missing projection cannot
+                # match its revision and will fall back to the owner read.
+                _log.warning("ComponentUpdate current metadata publication unavailable error_type=%s", type(exc).__name__)
 
 
 __all__ = [

@@ -42,12 +42,16 @@ def test_native_notice_reconciliation_never_opens_full_builder_or_journals(tmp_p
     from adaos.services.applications import store as stores
     selected = SimpleNamespace(webspace_id='desktop', application_id='sample', source='stable_installation',
         release_digest='exact-release', runtime_root_ref='workspace', revision=3)
-    foreign = SimpleNamespace(webspace_id='desktop', application_id='foreign')
     def release(app, _digest):
         assert app == 'sample'
         return SimpleNamespace(accepted_candidate_id='exact-candidate', release_digest='exact-release',
             project_release=SimpleNamespace(version='1.0.0'))
-    store = SimpleNamespace(list_runtime_selections=lambda: [selected, foreign], get_release=release,
+    def read_selection(room, app):
+        assert (room, app) == ('desktop', 'sample')
+        return selected
+    store = SimpleNamespace(get_runtime_selection=read_selection, get_release=release,
+        list_runtime_selections=lambda: pytest.fail('Do not enumerate unrelated placements'),
+        list_webspace_runtime_selections=lambda *_: pytest.fail('Use exact Application selection'),
         get_application=lambda app: SimpleNamespace(publisher_ref='subnet:home', display={'title': app}))
     monkeypatch.setattr(stores, 'ApplicationStore', lambda _: store)
     monkeypatch.setattr(applications, '_local_subnet_ref', lambda: 'subnet:home')

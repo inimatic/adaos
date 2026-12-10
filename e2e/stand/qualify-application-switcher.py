@@ -1,0 +1,214 @@
+"""Qualify the production Application switcher against a local exact Core.
+
+The caller supplies an existing task-owned Webspace and two exact release
+identities. This driver uses the ordinary Open command for warmup; it never
+mirrors placements, changes editions, modifies another Webspace, or creates
+an isolated source checkout. A static build is served on loopback only.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+from functools import partial
+import hashlib
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlparse
+import uuid
+
+import psutil
+import requests
+
+from adaos.apps.cli.active_control import resolve_control_token
+from adaos.domain.application import ApplicationReleaseExpectation
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import scenario_switch_benchmark as benchmark  # noqa: E402
+
+
+class LocalBuildHandler(SimpleHTTPRequestHandler):
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, *_args) -> None:
+        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hub", default="http://127.0.0.1:8777")
+    parser.add_argument("--port", type=int, default=8100)
+    parser.add_argument("--webspace", required=True)
+    parser.add_argument("--subnet-id", required=True)
+    parser.add_argument("--core-sha", required=True)
+    parser.add_argument("--client-sha", required=True)
+    parser.add_argument("--cases-json", type=Path, required=True)
+    parser.add_argument("--build-root", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--pairs", type=int, default=20)
+    parser.add_argument("--warmup-pairs", type=int, default=2)
+    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--transport-republish-probe", action="store_true",
+                        help="Verify a transport-only repair after the warmup, before measured switches")
+    args = parser.parse_args()
+    if urlparse(args.hub).hostname not in {"localhost", "127.0.0.1", "::1"}:
+        parser.error("this qualification profile is local-only")
+    if not args.webspace.startswith("desktop-codex-"):
+        parser.error("an explicit task-owned desktop-codex- Webspace is required")
+    if not 1 <= args.pairs <= 100 or not 1 <= args.warmup_pairs <= 10:
+        parser.error("invalid sample count")
+    output = args.output.resolve()
+    if not output.is_relative_to((ROOT / "e2e/artifacts").resolve()) or output == (ROOT / "e2e/artifacts").resolve():
+        parser.error("output must be a separate E2E artifact directory")
+    if output.exists():
+        parser.error("retain previous evidence; choose a new output directory")
+    build = args.build_root.resolve()
+    index = build / "index.html"
+    if not index.is_file():
+        parser.error("build-root must contain the actual Client entry HTML")
+    cases = json.loads(args.cases_json.read_text(encoding="utf-8"))
+    if not isinstance(cases, list) or len(cases) != 2:
+        parser.error("two exact Application cases are required")
+    for case in cases:
+        if not isinstance(case, dict) or set(case) != {"application_id", "scenario_id", "release_digest"}:
+            parser.error("each case must contain Application, scenario and release identity")
+        ApplicationReleaseExpectation(case["application_id"], case["release_digest"])
+    if len({case["scenario_id"] for case in cases}) != 2:
+        parser.error("distinct target scenarios are required")
+
+    base = args.hub.rstrip("/")
+    token = resolve_control_token(base_url=base)
+    session = requests.Session()
+    session.trust_env = False
+    session.headers["X-AdaOS-Token"] = token
+    ping = session.get(base + "/api/ping", timeout=10)
+    ping.raise_for_status()
+    identity = ping.json()["runtime"]
+    if identity["source"].get("commit") != args.core_sha:
+        raise RuntimeError("Core does not report the expected source revision")
+    room_path = f"/api/node/yjs/webspaces/{args.webspace}"
+    materialization = session.get(base + room_path + "/materialization?include_runtime=0", timeout=15)
+    materialization.raise_for_status()  # never create an absent/denied room here
+    output.mkdir(parents=True)
+    report = {
+        "schema": "adaos.rcp.live_switcher_preparation.v1",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "runtime": identity["source"], "runtime_instance_id": identity["runtime_instance_id"],
+        "webspace_id": args.webspace, "client_commit": args.client_sha,
+        "client_entry_html_digest": hashlib.sha256(index.read_bytes()).hexdigest(),
+        "cases": cases, "actions": [], "ok": False,
+    }
+    receipt = output / "preparation.json"
+
+    def persist() -> None:
+        receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    def observation() -> dict:
+        response = session.get(base + room_path + "/application-switches", timeout=20)
+        response.raise_for_status()
+        return response.json()
+
+    sampler_stop = threading.Event()
+    load_samples: list[dict] = []
+
+    def sample_load() -> None:
+        while not sampler_stop.is_set():
+            load_samples.append({"at": time.time(), "cpu_percent": psutil.cpu_percent(interval=1),
+                                 "memory_percent": psutil.virtual_memory().percent})
+
+    sampler = threading.Thread(target=sample_load, daemon=True)
+    sampler.start()
+    server = None
+    try:
+        initial = observation()
+        if initial.get("state") != "ready":
+            raise RuntimeError("current registry/switch observation is not ready")
+        for case in cases:
+            target = case["scenario_id"]
+            request_id = f"nav:rcp-qualification:{uuid.uuid4().hex}"
+            row = {"target": target, "request_id": request_id, "ok": False}
+            report["actions"].append(row)
+            start, epoch = time.perf_counter(), time.time()
+            post = benchmark._request(
+                base, token, "POST", room_path + "/scenario", {
+                    "scenario_id": target, "expected_application_id": case["application_id"],
+                    "expected_release_digest": case["release_digest"], "navigation_id": request_id,
+                    "request_source": "rcp.live_switcher.preparation", "wait_for_rebuild": False,
+                    "include_rebuild": True, "include_runtime": False,
+                }, timeout=30,
+            )
+            row.update(post=post, post_duration_ms=(time.perf_counter()-start)*1000)
+            persist()
+            if post.get("accepted") is not True:
+                raise RuntimeError("exact preparation Open rejected")
+            ready = benchmark._wait_ready(
+                base, token, webspace=args.webspace, target=target, request_id=request_id,
+                since_epoch=epoch, timeout_s=90, poll_interval_s=.2,
+            )
+            row["ready_wait"] = ready
+            convergence = ready.get("convergence") or {}
+            actual = convergence.get("identity") or {}
+            row["ok"] = not (ready.get("timeout") or ready.get("failed")) and (
+                actual.get("application_id"), actual.get("application_release_digest"),
+                convergence.get("navigation_id"),
+            ) == (case["application_id"], case["release_digest"], request_id)
+            persist()
+            print(json.dumps({"target": target, "ok": row["ok"], **benchmark._compact_action(row)}), flush=True)
+            if not row["ok"]:
+                raise RuntimeError("exact preparation owner receipt missing")
+        final_observation = observation()
+        report["switch_observation"] = final_observation
+        if final_observation.get("state") != "ready" or not all(
+            any((entry["scenario_id"], entry["application_id"], entry["release_digest"]) ==
+                (case["scenario_id"], case["application_id"], case["release_digest"])
+                for entry in final_observation.get("entries", ()))
+            for case in cases
+        ):
+            raise RuntimeError("prepared cases are not present in the actual switch observation")
+        if args.prepare_only:
+            report["ok"] = True
+            return 0
+
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), partial(LocalBuildHandler, directory=str(build)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {**os.environ, "ADAOS_E2E_API": base, "ADAOS_E2E_CLIENT": f"http://127.0.0.1:{args.port}",
+               "ADAOS_E2E_HUB_TOKEN": token, "ADAOS_E2E_WEBSPACE": args.webspace,
+               "ADAOS_E2E_SUBNET_ID": args.subnet_id, "ADAOS_E2E_CORE_SHA": args.core_sha,
+               "ADAOS_E2E_CLIENT_SHA": args.client_sha, "ADAOS_E2E_CLIENT_BUILD_DIGEST": report["client_entry_html_digest"],
+               "ADAOS_E2E_ARTIFACT_DIR": str(output), "ADAOS_E2E_PROJECTION_CASES": json.dumps(cases),
+               "ADAOS_E2E_MEASURED_PAIRS": str(args.pairs), "ADAOS_E2E_WARMUP_PAIRS": str(args.warmup_pairs),
+               "ADAOS_E2E_COMPACT": "1" if args.compact else "0",
+               "ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE": "1" if args.transport_republish_probe else "0"}
+        with (output / "browser.log").open("wb") as log:
+            result = subprocess.run(["node", str(ROOT / "e2e/stand/browser/application-switcher-qualification.mjs")],
+                                    cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+        report["browser_exit_code"] = result.returncode
+        report["ok"] = result.returncode == 0
+        return result.returncode
+    except Exception as exc:
+        report["error_type"] = type(exc).__name__
+        print(f"qualification stopped: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        sampler_stop.set()
+        sampler.join(timeout=2)
+        report["host_load"] = load_samples
+        report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        persist()
+        print("receipt:", output, flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -233,20 +233,23 @@ def _publish_rejected_action(bus: LocalEventBus, *, meta: Mapping[str, Any], rea
 
 
 def _bound_conversation_id(webspace_id: str | None, meta: Mapping[str, Any]) -> str:
+    """Resolve a conversation eligible for a plain-text action label."""
     ws = _text(webspace_id) or "default"
+    requested_channel = _text(meta.get("dialog_channel_id"))
+    if requested_channel == "builder" or meta.get("active_agent_id") == "agent:builder_skill:builder":
+        return ""
     if meta.get("io_type") in {"telegram", "max"}:
         from adaos.services import dialog_runtime
-        selected = dialog_runtime.get_active_channel(ws, scope_meta=meta)
-        if not _text(meta.get("dialog_channel_id")):
-            return selected.conversation_id if selected is not None else ""
-    requested_channel = _text(meta.get("dialog_channel_id"))
+        if not requested_channel:
+            selected = dialog_runtime.get_active_channel(ws, scope_meta=meta)
+            return selected.conversation_id if selected is not None and selected.channel_id != "builder" else ""
     if requested_channel:
         channel = conversation_store.get_dialog_channel(ws, requested_channel)
         conversation_id = _text((channel or {}).get("conversation_id"))
         if conversation_id:
             return conversation_id
     active = conversation_store.get_active_dialog_channel(ws)
-    return _text((active or {}).get("conversation_id"))
+    return _text((active or {}).get("conversation_id")) if (active or {}).get("channel_id") != "builder" else ""
 
 
 def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
@@ -369,10 +372,13 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 if idempotency_key:
                     conversation_store.mark_transport_ingress_dispatched(idempotency_key)
                 return
-            # A visible interaction label typed as text is semantically the
-            # same response as pressing its button. Resolve that exact bounded
-            # label before Builder/Automation/NLU routing. Fuzzy text remains a
-            # normal dialog turn and cannot acquire action authority here.
+            # Some channels support exact label shortcuts. Builder reserves free
+            # text for dialogue. Verified button callbacks were handled above.
+            if transport_verified:
+                # The relay can omit the workspace or use its historical "default"
+                # alias. Publish the same address that authorizes the invocation.
+                from adaos.services.yjs.webspace import coerce_webspace_id
+                webspace_id = coerce_webspace_id(webspace_id)
             conversation_id = _bound_conversation_id(webspace_id, meta)
             if conversation_id and bool(dict(meta.get("channel_capabilities") or {}).get("deterministic_actions")):
                 action_result = conversation_interactions.submit_exact_action_label(
@@ -414,11 +420,18 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 payload["webspace_id"] = webspace_id
             if meta:
                 payload["_meta"] = meta
+            from adaos.services import dialog_runtime
+            addressed = webspace_id if transport_verified else None
+            try:
+                focus = dialog_runtime.transport_focus_scope(addressed, meta) if addressed else None
+            except ValueError:
+                focus = None
             with verified_invocation(
                 request_id=idempotency_key if transport_verified else None,
                 idempotency_key=idempotency_key if transport_verified else None,
-                webspace_id=webspace_id if transport_verified else None,
+                webspace_id=addressed,
                 conversation_actor_id=actor_id if transport_verified else None,
+                conversation_focus_ref=focus,
             ):
                 bus.publish(
                     Event(

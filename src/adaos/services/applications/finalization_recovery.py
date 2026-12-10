@@ -16,7 +16,8 @@ def _settle_publication_preflight(operations, operation, runner, base):
     execution = operation.result.get("execution") or {}
     failure = execution.get("failure") or {}
     legacy_failure = (failure.get("code") == "FinalizationBlocked"
-                      and "effects_started" not in execution and operation.recovery_reason == "ValueError")
+                      and "effects_started" not in execution
+                      and operation.recovery_reason in {"ValueError", "PublicationError"})
     test_rejection = failure.get("code") == "CandidateTestsUnverified"
     plan = operation.plan
     already_settled = (operation.status == "failed" and operation.recovery_reason == "PublicationPreflightRejected"
@@ -40,11 +41,23 @@ def _settle_publication_preflight(operations, operation, runner, base):
     with (mutation_lock(runner.channel.path.with_suffix(".transition.lock"), timeout_s=.25),
           mutation_lock(promotion.with_suffix(".lock"), timeout_s=.25),
           mutation_lock(workspace / ".workspace-writer.lock", timeout_s=.25)):
-        if runner.current(base) or runner.channel.pending_transitions() or promotion.exists():
+        attempt = base + ":attempt:" + hashlib.sha256(operation.operation_id.encode()).hexdigest()
+        if runner.get(attempt) or runner.current(base) or runner.channel.pending_transitions() or promotion.exists():
             return None
         store = operations.store
-        if not same_runtime_selections(store.list_application_runtime_selections(application_id), expected):
-            return None
+        actual = store.list_application_runtime_selections(application_id)
+        if not same_runtime_selections(actual, expected):
+            # A legacy preflight rejection may outlive attachment of the same
+            # Trial to new Webspaces. This only releases the rejected review;
+            # it never authorizes publication under an expanded review scope.
+            by_webspace = {item.webspace_id: item for item in actual}
+            if (not legacy_failure or len(by_webspace) != len(actual)
+                    or len({item.webspace_id for item in expected}) != len(expected)
+                    or any(by_webspace.get(item.webspace_id) != item for item in expected)
+                    or any((item.application_id, item.source, item.runtime_root_ref, item.release_digest)
+                           != (application_id, "local_trial", f"trial:{candidate_id}", release_digest)
+                           for item in actual)):
+                return None
         if (store.get_channels(application_id).get("channels") or {}).get("stable") != baseline or baseline == release_digest:
             return None
         try:

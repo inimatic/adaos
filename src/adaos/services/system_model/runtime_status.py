@@ -390,12 +390,12 @@ def runtime_status_payload(target_node_id: str | None = None, *, include_members
 
 async def read_runtime_status(target_node_id: str | None, *, include_members: bool = False) -> dict[str, Any]:
     from adaos.services.agent_context import get_ctx
-    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control, run_runtime_interactive
+    from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_system_control, run_runtime_interactive
 
     target = node_identity_token(target_node_id)
     local_id = str(getattr(get_ctx().config, "node_id", "") or "")
     if not include_members and (not target or node_identities_match(target, local_id)):
-        return await run_runtime_browser_control(runtime_status_payload, target or None)
+        return await run_runtime_system_control(runtime_status_payload, target or None)
     # Membership can touch durable stores. Never put roster work ahead of
     # authentication or the first Yjs attachment in the browser-control lane.
     # Duplicate widget/System callers share the same admitted read, even if

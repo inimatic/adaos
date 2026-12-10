@@ -6,7 +6,7 @@ import json
 import re
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from adaos.services import conversation_links, conversation_store
 from adaos.services.eventbus import emit as bus_emit
@@ -270,6 +270,17 @@ def activate_channel(
     if bus is not None:
         bus_emit(bus, "dialog.channel.activated", state.as_dict(), source=source)
     return DialogChannelState(**state.as_dict())
+
+
+def restore_channel_if_current(
+    *, webspace_id: str, selection_is_current: Callable[[], bool], **channel: Any
+) -> DialogChannelState | None:
+    """Recheck a cold desktop selection at the point it enters the live routing cache."""
+    with _LOCK:
+        active = get_active_channel(webspace_id)
+        if active is not None or not selection_is_current():
+            return active
+        return activate_channel(webspace_id=webspace_id, **channel)
 
 
 def deactivate_channel(
@@ -569,8 +580,9 @@ def resolve_followup_action(
     route = _clean(route_id or (meta or {}).get("route_id") or (meta or {}).get("route"))
     if route and state.route_id and route != state.route_id:
         return None
-    repair_state = repair_state_for_input(text, meta)
-    if is_exit_text(text):
+    builder_turn = state.channel_id == "builder" and state.owner == conversation_links.BUILDER_OWNER
+    repair_state = "none" if builder_turn else repair_state_for_input(text, meta)
+    if not builder_turn and is_exit_text(text):
         return {
             "kind": "exit",
             "channel": state.as_dict(),

@@ -19,6 +19,25 @@ from adaos.services.artifact_identity import (
 app = typer.Typer(help="Maintenance and self-hygiene operations.")
 
 
+@app.command("reconcile-deleted-workspace-placements")
+def reconcile_deleted_workspace_placements(
+    webspace_id: str,
+    apply: bool = typer.Option(False, "--apply", help="Detach only exact redundant placements of this tombstoned Workspace."),
+) -> None:
+    """Inspect or reconcile one deleted Workspace, without changing editions."""
+    from adaos.services.applications.runtime_placement import reconcile_deleted_workspace_placements as reconcile
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    try:
+        result = reconcile(get_ctx(), webspace_id, apply=apply)
+    except (NavigationProjectionUnavailable, ValueError, OSError, RuntimeError) as exc:
+        _emit({"ok": False, "webspace_id": webspace_id, "error": str(exc)}, json_output=True)
+        raise typer.Exit(1)
+    _emit(result, json_output=True)
+    if apply and not result["complete"]:
+        raise typer.Exit(1)
+
+
 @app.command("yjs-authority-handoff")
 def yjs_authority_handoff(
     webspace_id: str,

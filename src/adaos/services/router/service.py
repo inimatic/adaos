@@ -22,6 +22,9 @@ import logging
 from adaos.domain import Event
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx
+from adaos.services.agent_context import use_ctx
+from adaos.services.applications.runtime_selection import selected_application, selected_trial_exact
+from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 from adaos.services.node_config import load_config
 from adaos.services.runtime_identity import (
     runtime_instance_id,
@@ -42,7 +45,6 @@ from adaos.services.yjs.doc import (
     async_read_ydoc,
     submit_live_room_mutation,
 )
-from adaos.services.yjs.scenario_projection import effective_branch
 from adaos.services.yjs.store import ystore_write_metadata
 from adaos.services.scenario.node_data_scope import node_scope_data_path
 from adaos.services.scenario.projection_service import _merge_nested_path
@@ -64,7 +66,6 @@ _log = logging.getLogger("adaos.router.service")
 
 
 _WEBIO_RECEIVER_METADATA_CACHE_TTL_S = 2.0
-_BUILDER_CHAT_ACK_DELAY_S = 0.75
 
 from . import dialog_registry as _dialog_registry
 from . import hub_lifecycle_chat
@@ -115,7 +116,6 @@ def _sync_router_helper_dependencies() -> None:
     _dialog_registry.load_subnet_alias = load_subnet_alias
     _dialog_registry.display_subnet_alias = display_subnet_alias
     _dialog_registry.conversation_store = conversation_store
-    _webio_stream_guard.async_get_ydoc = async_get_ydoc
 
 
 def _call_telegram_helper(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -1069,27 +1069,22 @@ class RouterService:
                 return cached[1]
 
             try:
-                async with async_read_ydoc(src_ws) as ydoc:
-                    routing = _coerce_y(effective_branch(ydoc, "data", "routing")) or {}
-                    routes = routing.get("routes") if isinstance(routing, dict) else {}
-                    if not isinstance(routes, dict):
-                        routes = {}
-                    entry = routes.get(route_id)
-                    targets: list[str] = []
-                    if isinstance(entry, list):
-                        targets = [str(x).strip() for x in entry if str(x).strip()]
-                    elif isinstance(entry, dict):
-                        raw = entry.get("webspace_ids") or entry.get("targets")
-                        if isinstance(raw, list):
-                            targets = [str(x).strip() for x in raw if str(x).strip()]
-                    if targets:
-                        # De-dup while preserving order.
-                        dedup: list[str] = []
-                        for t in targets:
-                            if t not in dedup:
-                                dedup.append(t)
-                        _route_cache[(src_ws, route_id)] = (now, dedup)
-                        return dedup
+                from adaos.services.yjs.branch_read_model import WEBIO_BRANCHES
+
+                routing = await WEBIO_BRANCHES.read(src_ws, "routing")
+                routes = routing.get("routes") if isinstance(routing.get("routes"), dict) else {}
+                entry = routes.get(route_id)
+                targets: list[str] = []
+                if isinstance(entry, list):
+                    targets = [str(x).strip() for x in entry if str(x).strip()]
+                elif isinstance(entry, dict):
+                    raw = entry.get("webspace_ids") or entry.get("targets")
+                    if isinstance(raw, list):
+                        targets = [str(x).strip() for x in raw if str(x).strip()]
+                if targets:
+                    dedup = list(dict.fromkeys(targets))
+                    _route_cache[(src_ws, route_id)] = (now, dedup)
+                    return dedup
             except Exception:
                 pass
 
@@ -1182,8 +1177,7 @@ class RouterService:
                     exc_info=True,
                 )
 
-        def _restore_active_dialog_channel_from_store(webspace_id: str) -> dialog_runtime.DialogChannelState | None:
-            ws = str(webspace_id or "default").strip() or "default"
+        def _read_saved_dialog_channel(ws: str) -> dict[str, Any] | None:
             try:
                 active_row = conversation_store.get_active_dialog_channel(ws)
             except Exception:
@@ -1193,6 +1187,11 @@ class RouterService:
                     active_row = conversation_store.latest_dialog_channel_for_webspace(ws)
                 except Exception:
                     active_row = None
+            return active_row
+
+        def _restore_active_dialog_channel_from_store(webspace_id: str) -> dialog_runtime.DialogChannelState | None:
+            ws = str(webspace_id or "default").strip() or "default"
+            active_row = _read_saved_dialog_channel(ws)
             if not isinstance(active_row, dict):
                 return None
             channel_id = str(active_row.get("channel_id") or active_row.get("id") or "").strip() or GENERAL_DIALOG_CHANNEL_ID
@@ -1233,8 +1232,9 @@ class RouterService:
                 or (_skill_conversation_id(default_skill, ws) if default_skill else f"conv.{channel_id}.{ws}")
             ).strip()
             try:
-                return dialog_runtime.activate_channel(
+                return dialog_runtime.restore_channel_if_current(
                     webspace_id=ws,
+                    selection_is_current=lambda: _read_saved_dialog_channel(ws) == active_row,
                     channel_id=channel_id,
                     owner=owner or f"channel:{channel_id}",
                     default_skill=default_skill,
@@ -1295,6 +1295,7 @@ class RouterService:
             active_channel: dict[str, Any],
             *,
             event: str,
+            snapshot_at: float | None = None,
         ) -> None:
             if active_channel.get("focus_scope_ref"):
                 return
@@ -1308,6 +1309,8 @@ class RouterService:
                     or (_general_conversation_id(ws) if cid == GENERAL_DIALOG_CHANNEL_ID else None),
                     active_agent_id=str(active_channel.get("active_agent_id") or "").strip()
                     or (GENERAL_DIALOG_AGENT_ID if cid == GENERAL_DIALOG_CHANNEL_ID else None),
+                    snapshot_at=snapshot_at,
+                    explicit_selection=snapshot_at is None,
                     meta={
                         "event": event,
                         "owner": active_channel.get("owner"),
@@ -1426,6 +1429,10 @@ class RouterService:
                     agent["owner"] = str(meta.get("conversation_owner") or owner or agent.get("owner") or "")
                 if not owner:
                     owner = str(agent.get("owner") or f"channel:{channel_id}")
+                if channel_id == BUILDER_DIALOG_CHANNEL_ID and owner == conversation_links.BUILDER_OWNER:
+                    # Previously stored messenger focus can still carry a per-desktop alias.
+                    # Journal the human turn at the same address used to materialize its reply.
+                    conversation_id = conversation_links.builder_conversation_id(ws, conversation_id)
             if not conversation_id:
                 conversation_id = _general_conversation_id(ws) if channel_id == GENERAL_DIALOG_CHANNEL_ID else f"conv.{channel_id}.{ws}"
             route_id = str(meta.get("route_id") or meta.get("route") or msg.get("route_id") or "voice_chat").strip() or "voice_chat"
@@ -1739,6 +1746,7 @@ class RouterService:
 
         def _dialog_channel_snapshot(webspace_id: str, *, event: str = "snapshot") -> dict[str, Any]:
             ws = str(webspace_id or "default").strip() or "default"
+            snapshot_at = time.time()
             active = dialog_runtime.get_active_channel(ws)
             if active is None:
                 active = _restore_active_dialog_channel_from_store(ws)
@@ -1898,7 +1906,10 @@ class RouterService:
                 active_dict.setdefault("active_agent_avatar_ref", active_agent.get("avatar_ref"))
             for channel in channels:
                 _store_dialog_channel_projection(ws, channel)
-            _persist_active_dialog_channel(ws, active_id, active_dict, event=event)
+            # A background render may finish after the author selected another agent.
+            if active is not None and active.updated_at:
+                snapshot_at = min(snapshot_at, active.updated_at)
+            _persist_active_dialog_channel(ws, active_id, active_dict, event=event, snapshot_at=snapshot_at)
             memory_owner = str(active_dict.get("owner") or active_agent.get("owner") or "core").strip() or "core"
             agent_owner = str(active_agent.get("owner") or memory_owner).strip() or memory_owner
             active_conversation_id = str(active_dict.get("conversation_id") or "").strip()
@@ -2292,6 +2303,10 @@ class RouterService:
 
         def _normalize_builder_topic_id(webspace_id: str, topic_id: Any, *sources: Any) -> str:
             token = str(topic_id or "").strip()
+            if token.startswith("thread.builder."):
+                intake = conversation_links.builder_intake_thread(webspace_id)
+                if token == intake or token.startswith(intake.removesuffix("default") + "intake."):
+                    return token
             legacy = token.startswith("thread.builder.") or token.startswith("builder:")
             if token and not legacy:
                 return token
@@ -2511,8 +2526,18 @@ class RouterService:
                         if str(key or "").strip() and str(value or "").strip()
                     }
                 )
+            # The shared WebIO cache and paginated ledger contain only conversation content.
+            # Decorate the live stream after building that cache and re-read on resubscription.
+            from adaos.services import conversation_inference
+            visible = cached_messages
+            if any(row.get("dialog_channel_id") == "builder" for row in cached_messages):
+                visible, _ = _bound_voice_chat_stream_messages(conversation_inference.overlays(cached_messages))
             parameter_signature = json.dumps(stream_params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             projection_signature = f"{signature}:agent:{resolved_active_agent_id}:params:{parameter_signature}"
+            if visible != cached_messages:
+                projection_signature += ":" + hashlib.sha256(json.dumps(
+                    [(r["id"], r["inference_revision"]) for r in visible if r.get("transient")],
+                    ensure_ascii=False).encode()).hexdigest()
             cache_key = (str(webspace_id or "").strip(), str(target_node_id or "").strip())
             current_cache = _voice_chat_stream_cache.get(cache_key) or {}
             if suppress_unchanged and str(current_cache.get("stream_signature") or "") == projection_signature:
@@ -2537,9 +2562,9 @@ class RouterService:
                 "webspace_id": webspace_id,
                 "owner": "skill:voice_chat_skill",
                 "data": {
-                    "messages": cached_messages,
+                    "messages": visible,
                     "last_refresh_ts": last_refresh_ts,
-                    "message_count": len(cached_messages),
+                    "message_count": len(visible),
                     "total_message_count": total_count,
                     "has_more_before": effective_has_more_before,
                     "before_cursor": effective_before_cursor,
@@ -3209,6 +3234,7 @@ class RouterService:
             *,
             ledger_materialized: bool = False,
             wait_for_projection: bool = False,
+            wait_for_ledger: bool = False,
             stored_thread_id: str | None = None,
         ) -> None:
             clean_msg = dict(msg)
@@ -3292,6 +3318,43 @@ class RouterService:
                 except Exception:
                     optimistic_published = False
 
+            def _persist_dialog_message_sync(local_msg, local_meta, local_turn_trace_id, *, project_channel=True):
+                conversation_store.upsert_conversation(
+                    conversation_id=conversation_id, webspace_id=worker_webspace_id, owner=owner, kind="dialog",
+                    title="General" if channel_id == GENERAL_DIALOG_CHANNEL_ID else channel_id,
+                    active_agent_id=str(worker_agent.get("id") or "") or None,
+                    meta={"route_id": route_id, "channel_id": channel_id},
+                )
+                if project_channel:
+                    _store_dialog_channel_projection(worker_webspace_id, worker_context_channel)
+                return conversation_store.materialize_message(
+                    conversation_id=conversation_id, thread_id=topic_id or None, webspace_id=worker_webspace_id,
+                    channel_id=channel_id, owner=owner, role=str(local_msg.get("from") or "hub"),
+                    text=str(local_msg.get("text") or ""), payload=local_msg, meta=local_meta,
+                    actor_id=str(local_msg.get("active_agent_id") or "") or None,
+                    actor_label=str(local_msg.get("active_agent_label") or "") or None,
+                    actor_icon=str(local_msg.get("active_agent_icon") or local_msg.get("agent_icon") or "") or None,
+                    route_id=route_id, request_id=str(local_meta.get("request_id") or local_msg.get("request_id") or "") or None,
+                    turn_trace_id=local_turn_trace_id or None,
+                    idempotency_key=str(local_meta.get("response_idempotency_key") or local_meta.get("idempotency_key") or "") or None,
+                    ts=float(local_msg.get("ts") or time.time()),
+                )
+
+            if (wait_for_ledger and not ledger_materialized and channel_id == BUILDER_DIALOG_CHANNEL_ID
+                    and owner == conversation_links.BUILDER_OWNER and worker_msg.get("from") == "user"):
+                # Admission waits for one durable ingress row, not the shared
+                # browser projection lock, history paging, or an earlier
+                # message's slow UI refresh. Builder reads this same row.
+                await asyncio.to_thread(_persist_dialog_message_sync, worker_msg, worker_meta,
+                                        turn_trace_id, project_channel=False)
+                committed = await asyncio.to_thread(conversation_store.confirm_message, str(worker_msg.get("id") or ""),
+                    conversation_id=conversation_id, thread_id=topic_id, webspace_id=worker_webspace_id,
+                    channel_id=channel_id, owner=owner, role="user", text=str(worker_msg.get("text") or ""))
+                if not committed:
+                    raise RuntimeError("Builder durable ingress was not observed")
+                ledger_materialized = True
+                wait_for_ledger = False
+
             def _append_voice_chat_message_sync() -> dict[str, Any]:
                 local_msg = dict(worker_msg)
                 local_meta = dict(worker_meta)
@@ -3340,40 +3403,7 @@ class RouterService:
 
                 stored: dict[str, Any] | None = dict(local_msg) if ledger_materialized else None
                 if not ledger_materialized:
-                    conversation_store.upsert_conversation(
-                        conversation_id=conversation_id,
-                        webspace_id=worker_webspace_id,
-                        owner=owner,
-                        kind="dialog",
-                        title="General" if channel_id == GENERAL_DIALOG_CHANNEL_ID else channel_id,
-                        active_agent_id=str(worker_agent.get("id") or "") or None,
-                        meta={"route_id": route_id, "channel_id": channel_id},
-                    )
-                    _store_dialog_channel_projection(worker_webspace_id, worker_context_channel)
-                    stored = conversation_store.materialize_message(
-                        conversation_id=conversation_id,
-                        thread_id=topic_id or None,
-                        webspace_id=worker_webspace_id,
-                        channel_id=channel_id,
-                        owner=owner,
-                        role=str(local_msg.get("from") or "hub"),
-                        text=str(local_msg.get("text") or ""),
-                        payload=local_msg,
-                        meta=local_meta,
-                        actor_id=str(local_msg.get("active_agent_id") or "") or None,
-                        actor_label=str(local_msg.get("active_agent_label") or "") or None,
-                        actor_icon=str(local_msg.get("active_agent_icon") or local_msg.get("agent_icon") or "") or None,
-                        route_id=route_id,
-                        request_id=str(local_meta.get("request_id") or local_msg.get("request_id") or "") or None,
-                        turn_trace_id=local_turn_trace_id or None,
-                        idempotency_key=str(
-                            local_meta.get("response_idempotency_key")
-                            or local_meta.get("idempotency_key")
-                            or ""
-                        )
-                        or None,
-                        ts=float(local_msg.get("ts") or time.time()),
-                    )
+                    stored = _persist_dialog_message_sync(local_msg, local_meta, local_turn_trace_id)
                 projection = conversation_store.list_projection(
                     conversation_id,
                     thread_id=topic_id or None,
@@ -3461,6 +3491,8 @@ class RouterService:
                 async with append_lock:
                     await _materialize_voice_chat_append_locked()
 
+            ledger_ready = asyncio.get_running_loop().create_future() if wait_for_ledger else None
+
             async def _materialize_voice_chat_append_locked() -> None:
                 try:
                     materialized = await asyncio.to_thread(_append_voice_chat_message_sync)
@@ -3472,6 +3504,9 @@ class RouterService:
                     if not optimistic_published and visible_in_active_stream:
                         _fallback_publish_voice_chat_message(webspace_id, target_node_id, clean_msg)
                     return
+                finally:
+                    if ledger_ready is not None and not ledger_ready.done():
+                        ledger_ready.set_result(None)
                 await _refresh_general_chat_subscriptions(worker_webspace_id)
                 if not bool(materialized.get("visible_in_active_stream")):
                     if bool(materialized.get("finished_turn_trace")):
@@ -3575,6 +3610,9 @@ class RouterService:
                     self._vlog.warning("voice_chat.append materialization task failed", exc_info=True)
 
             task.add_done_callback(_forget_append_task)
+            if ledger_ready is not None:
+                # A cancelled append must release the waiting dispatch as well.
+                await asyncio.wait((ledger_ready, task), return_when=asyncio.FIRST_COMPLETED)
             if wait_for_projection:
                 await asyncio.shield(task)
                 persist_key = _voice_chat_persist_key(webspace_id, target_node_id)
@@ -3942,6 +3980,17 @@ class RouterService:
                     persist=True,
                 )
 
+        async def _on_inference_changed(ev: Event) -> None:
+            if ev.source != "core.inference":
+                return
+            source = (ev.payload or {}).get("source_message_id")
+            human = await asyncio.to_thread(conversation_store.get_message, source)
+            if not human or human.get("dialog_channel_id") != "builder" or human.get("redaction_state") != "active":
+                return
+            await _publish_voice_chat_snapshot(human["webspace_id"], (human.get("_meta") or {}).get("target_node_id"),
+                conversation_id=human["conversation_id"], dialog_channel_id="builder", thread_id=human.get("thread_id"),
+                active_agent_id=human.get("active_agent_id"), feed_scope="agent", suppress_unchanged=True)
+
         async def _on_io_out_chat_append(ev: Event) -> None:
             payload = ev.payload or {}
             if not isinstance(payload, dict):
@@ -3975,8 +4024,11 @@ class RouterService:
                 # former Root HTTP shortcut discarded interaction actions and
                 # returned before local materialization, so a turn could be
                 # reported as successful without a Telegram-visible result.
-                max_projection.project(payload, meta)
-                projection = _telegram_output_projection(payload, meta)
+                from adaos.services.conversation_inference_delivery import owns_copy
+                managed = owns_copy(payload, meta)
+                if not managed:
+                    max_projection.project(payload, meta)
+                projection = None if managed else _telegram_output_projection(payload, meta)
                 if projection is not None:
                     subject, out_payload = projection
                     self.bus.publish(
@@ -4561,6 +4613,13 @@ class RouterService:
 
         def _call_runtime_skill_tool(skill: str, tool: str, payload: dict[str, Any], meta: dict) -> Any:
             log = logging.getLogger("adaos.router.voice_chat")
+            # A protected Builder response already has its durable user
+            # decision. Its handler revalidates owner state and may admit a
+            # long operation; the generic 30s observation timeout must not
+            # manufacture a dispatch failure while the admitted callback is
+            # still establishing its receipt. The UI received its ack before
+            # this background call. Keep a bounded handler deadline.
+            callback_timeout = {"timeout": 180.0} if skill == BUILDER_SKILL_ID and tool == "handle_interaction_response" else {}
             route_meta = dict(meta)
             # Keep the scheduling marker in the tool metadata.  Besides
             # measuring queue latency it is the explicit hand-off contract
@@ -4633,7 +4692,7 @@ class RouterService:
                                 f"DEV dialog runtime is unavailable for webspace '{webspace_id}'"
                             )
                         try:
-                            result = mgr.run_dev_tool(skill, tool, tool_payload)
+                            result = mgr.run_dev_tool(skill, tool, tool_payload, **callback_timeout)
                         except Exception:
                             log.warning(
                                 "dialog runtime tool run failed skill=%s tool=%s webspace=%s runtime=dev_authoritative manager_ms=%.1f run_ms=%.1f total_ms=%.1f",
@@ -4658,16 +4717,29 @@ class RouterService:
                             total_ms,
                         )
                         return complete_timing(result)
+                    authority = selected_application(ctx, webspace_id, "skill", skill, workspace_is_dev=False)
+                    runtime = "workspace"
                     try:
-                        result = mgr.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True)
+                        if authority is not None and authority.runtime_root_ref != "workspace":
+                            trial = selected_trial_exact(ctx, webspace_id, authority.application_id,
+                                authority.release_digest, "skill", skill, workspace_classified=True)
+                            if trial is None:
+                                raise TrialRuntimeUnavailable("The selected Trial is unavailable in this Webspace")
+                            runtime = "trial"
+                            trial_manager = trial.ready_manager(skill)
+                            with use_ctx(trial_manager.ctx):
+                                result = trial_manager.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True, **callback_timeout)
+                        else:
+                            result = mgr.run_tool(skill, tool, tool_payload, bypass_yjs_guard=True, **callback_timeout)
                         run_ms = (time.perf_counter() - run_started) * 1000.0
                         total_ms = (time.perf_counter() - worker_started) * 1000.0
                         log.log(
                             _dialog_timing_level(total_ms),
-                            "dialog runtime tool run completed skill=%s tool=%s webspace=%s fallback=workspace manager_ms=%.1f run_ms=%.1f total_ms=%.1f queue_ms=%s trace_id=%s source_message_id=%s",
+                            "dialog runtime tool run completed skill=%s tool=%s webspace=%s runtime=%s manager_ms=%.1f run_ms=%.1f total_ms=%.1f queue_ms=%s trace_id=%s source_message_id=%s",
                             skill,
                             tool,
                             webspace_id,
+                            runtime,
                             manager_ms,
                             run_ms,
                             total_ms,
@@ -4677,12 +4749,14 @@ class RouterService:
                         )
                         return complete_timing(result)
                     except Exception as workspace_exc:
-                        if not _dialog_runtime_dev_fallback_allowed(skill, workspace_exc) or not hasattr(mgr, "run_dev_tool"):
+                        if authority is not None or not _dialog_runtime_dev_fallback_allowed(skill, workspace_exc) or not hasattr(mgr, "run_dev_tool"):
                             log.warning(
-                                "dialog runtime tool run failed skill=%s tool=%s webspace=%s fallback=none manager_ms=%.1f run_ms=%.1f total_ms=%.1f",
+                                "dialog runtime tool run failed skill=%s tool=%s webspace=%s runtime=%s error_class=%s manager_ms=%.1f run_ms=%.1f total_ms=%.1f",
                                 skill,
                                 tool,
                                 webspace_id,
+                                runtime,
+                                type(workspace_exc).__name__,
                                 manager_ms,
                                 (time.perf_counter() - run_started) * 1000.0,
                                 (time.perf_counter() - worker_started) * 1000.0,
@@ -4709,7 +4783,7 @@ class RouterService:
                             exc_info=True,
                         )
                         dev_run_started = time.perf_counter()
-                        result = mgr.run_dev_tool(skill, tool, tool_payload)
+                        result = mgr.run_dev_tool(skill, tool, tool_payload, **callback_timeout)
                         dev_run_ms = (time.perf_counter() - dev_run_started) * 1000.0
                         total_ms = (time.perf_counter() - worker_started) * 1000.0
                         log.log(
@@ -4900,16 +4974,15 @@ class RouterService:
                 "interaction_response_id": str(response.get("response_id") or "").strip(),
             }
             try:
-                await asyncio.to_thread(
-                    _call_runtime_skill_tool,
-                    BUILDER_SKILL_ID,
-                    "handle_interaction_response",
-                    {
-                        "event": dict(payload),
-                        "webspace_id": execution_webspace_id,
-                    },
-                    route_meta,
-                )
+                from adaos.services.policy.invocation import verified_invocation
+
+                with verified_invocation(request_id=str(response["response_id"]),
+                                         idempotency_key=str(response["idempotency_key"]),
+                                         webspace_id=execution_webspace_id, interaction_response_id=str(response["response_id"])):
+                    await asyncio.to_thread(
+                        _call_runtime_skill_tool, BUILDER_SKILL_ID, "handle_interaction_response",
+                        {"event": dict(payload), "webspace_id": execution_webspace_id}, route_meta,
+                    )
             except Exception:
                 logging.getLogger("adaos.router.voice_chat").warning(
                     "Builder interaction response dispatch failed interaction_id=%s response_id=%s webspace=%s",
@@ -5207,47 +5280,6 @@ class RouterService:
             tool_meta = dict(action_meta)
             tool_meta["_router_tool_scheduled_at"] = tool_started
 
-            async def _acknowledge_builder_turn() -> None:
-                await asyncio.sleep(_BUILDER_CHAT_ACK_DELAY_S)
-                trace_id = str(action_meta.get("turn_trace_id") or "")
-                source_id = str(action_meta.get("source_message_id") or "")
-                source = await asyncio.to_thread(conversation_store.get_message, source_id)
-                if source is None:
-                    # The optimistic user turn can still be writing to the ledger.
-                    # Wait behind that append on this desktop before addressing the reply.
-                    append_lock = self._voice_chat_append_locks.get(_voice_chat_persist_key(webspace_id, target_node_id))
-                    if append_lock is not None:
-                        async with append_lock:
-                            source = await asyncio.to_thread(conversation_store.get_message, source_id)
-                if not source or source.get("from") != "user" or source.get("webspace_id") != webspace_id:
-                    return
-                message_id = f"m.builder.accepted.{hashlib.sha256(source_id.encode()).hexdigest()}"
-                await _append_voice_chat_message(
-                    webspace_id,
-                    {
-                        "id": message_id,
-                        "from": "system",
-                        "text": "Builder принял запрос и обрабатывает его.",
-                        "ts": time.time(),
-                        "_meta": {
-                            "route_id": route_id,
-                            "dialog_channel_id": source["dialog_channel_id"],
-                            "conversation_id": source["conversation_id"],
-                            "conversation_owner": owner,
-                            "active_agent_id": agent_id,
-                            "active_agent_label": action_meta.get("active_agent_label"),
-                            "turn_trace_id": trace_id,
-                            "source_message_id": source_id,
-                            "idempotency_key": message_id,
-                        },
-                    },
-                    target_node_id,
-                    stored_thread_id=str(source.get("thread_id") or ""),
-                )
-
-            acknowledgement = None
-            if skill == BUILDER_SKILL_ID and tool == "chat" and route_id == "voice_chat":
-                acknowledgement = asyncio.create_task(_acknowledge_builder_turn(), name="builder-chat-acknowledgement")
             try:
                 result = await asyncio.to_thread(
                     _call_runtime_skill_tool,
@@ -5291,6 +5323,14 @@ class RouterService:
                 # misleading "runtime unavailable" message.
                 if not materialized_chat_appends:
                     try:
+                        if channel_id == "builder" and skill == "builder_skill" and tool == "chat":
+                            from adaos.services.conversation_inference import recover_failed_invocation
+
+                            if recover_failed_invocation(
+                                action_meta.get("source_message_id"), webspace_id,
+                                conversation_id, action_meta.get("thread_id"),
+                            ):
+                                return True
                         if _dialog_runtime_failure_is_unavailable(exc):
                             await _append_dialog_tool_unavailable(webspace_id, channel_id, action_meta, target_node_id)
                         else:
@@ -5313,9 +5353,6 @@ class RouterService:
                 return True
             finally:
                 _unsubscribe_dialog_materialization_probe(materialization_probe)
-                if acknowledgement is not None:
-                    acknowledgement.cancel()
-                    await asyncio.gather(acknowledgement, return_exceptions=True)
             tool_ms = (time.perf_counter() - tool_started) * 1000.0
             logging.getLogger("adaos.router.voice_chat").log(
                 _dialog_timing_level(tool_ms),
@@ -5329,10 +5366,11 @@ class RouterService:
             )
             if not isinstance(result, dict) or not bool(result.get("ok")):
                 logging.getLogger("adaos.router.voice_chat").warning(
-                    "dialog follow-up tool returned non-ok skill=%s tool=%s result=%r",
+                    "dialog follow-up tool returned non-ok skill=%s tool=%s result_type=%s explicit_outcome=%s",
                     skill,
                     tool,
-                    result,
+                    type(result).__name__,
+                    isinstance(result, dict) and "ok" in result,
                 )
                 _record_voice_turn_trace(
                     webspace_id,
@@ -5355,8 +5393,8 @@ class RouterService:
                         channel_id,
                         action_meta,
                         target_node_id,
-                        error_class=str(result.get("error") or result.get("status") or "tool_non_ok"),
-                        failure=result,
+                        error_class=str(result.get("error") or result.get("status") or "tool_non_ok") if isinstance(result, dict) else "tool_non_ok",
+                        failure=result if isinstance(result, dict) else None,
                     )
                 except Exception:
                     logging.getLogger("adaos.router.voice_chat").debug(
@@ -5870,6 +5908,7 @@ class RouterService:
                 and str(active.owner or "").strip() == owner
                 and str(active.default_skill or "").strip() == default_skill
                 and str(active.default_tool or "").strip() == default_tool
+                and str(active.route_id or "").strip() == str(meta.get("route_id") or channel.get("route_id") or "voice_chat").strip()
                 and (
                     not str(meta.get("active_agent_id") or "").strip()
                     or str(active.active_agent_id or "").strip() == str(meta.get("active_agent_id") or "").strip()
@@ -5948,6 +5987,15 @@ class RouterService:
                 return False
             return True
 
+        def _dialog_failure_id(webspace_id, channel_id, meta):
+            if channel_id == "builder":
+                from adaos.services.conversation_inference import reply_for
+                key = reply_for(meta.get("source_message_id"), webspace_id, meta.get("conversation_id"),
+                                "skill:builder_skill", thread=meta.get("thread_id"))
+                if key:
+                    return key
+            return _make_id("m")
+
         async def _append_dialog_tool_unavailable(
             webspace_id: str,
             channel_id: str,
@@ -5995,7 +6043,7 @@ class RouterService:
             else:
                 text = f"{label} channel selected, but its runtime tool is not available yet."
             response = {
-                "id": _make_id("m"),
+                "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
                 "text": text,
                 "ts": time.time(),
@@ -6027,11 +6075,16 @@ class RouterService:
             failure: Mapping[str, Any] | None = None,
         ) -> None:
             label = str(meta.get("active_agent_label") or _dialog_channel_label(channel_id)).strip() or "Dialog"
-            from adaos.services.builder.task_diagnostics import interpretation_refusal_text
-            language = meta.get('locale') or ('ru' if re.search('[а-яА-Я]', label) else 'en')
+            from adaos.services.builder.task_diagnostics import interpretation_refusal_text, topic_refusal_reason
+            language = meta.get('locale') or meta.get('language_code') or ('ru' if re.search('[а-яА-Я]', label) else 'en')
             refusal = interpretation_refusal_text(failure, locale=language) if channel_id == 'builder' else None
+            reason = topic_refusal_reason(failure) if channel_id == 'builder' else None
+            if channel_id == 'builder' and error_class == 'BuilderProjectCatalogBusy':
+                from adaos.services.builder.surface import builder_turn_decision
+                refusal = builder_turn_decision("project_catalog_busy", language)
+                reason = "project_catalog_busy"
             response = {
-                "id": _make_id("m"),
+                "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
                 "text": refusal or (
                     f"{label} could not complete the request ({error_class}). "
@@ -6040,7 +6093,8 @@ class RouterService:
                 "ts": time.time(),
                 "active_agent_id": str(meta.get("active_agent_id") or "").strip() or None,
                 "active_agent_label": label,
-                "_meta": {**dict(meta), "dialog_error_class": error_class},
+                "_meta": {**dict(meta), "dialog_error_class": error_class,
+                          **({"dialog_error_reason": reason} if reason else {})},
             }
             await _append_voice_chat_message(webspace_id, response, target_node_id)
             if str(meta.get("io_type") or "").strip().lower() in {"telegram", "max"}:
@@ -6354,8 +6408,17 @@ class RouterService:
             ):
                 requested_dialog_channel_id = CONVERSATIONAL_DIALOG_CHANNEL_ID
                 meta["dialog_channel_id"] = CONVERSATIONAL_DIALOG_CHANNEL_ID
+            if not requested_dialog_channel_id and requested_active_agent_id == "agent:builder_skill:builder":
+                requested_dialog_channel_id = BUILDER_DIALOG_CHANNEL_ID
+                meta["dialog_channel_id"] = requested_dialog_channel_id
+            selected_focus = None
+            if not requested_dialog_channel_id and not requested_active_agent_id:
+                selected_focus = await asyncio.to_thread(dialog_runtime.get_active_channel, ws, scope_meta=meta)
+                if selected_focus and selected_focus.channel_id == BUILDER_DIALOG_CHANNEL_ID:
+                    requested_dialog_channel_id = selected_focus.channel_id
+                    meta["dialog_channel_id"] = requested_dialog_channel_id
             try:
-                pre_addressed_agent = _extract_addressed_agent(text)
+                pre_addressed_agent = None if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID else _extract_addressed_agent(text)
             except Exception:
                 pre_addressed_agent = None
             if pre_addressed_agent is not None:
@@ -6373,16 +6436,14 @@ class RouterService:
                     meta["voice_gender"] = str(pre_agent.get("gender") or "").strip()
                     meta["voice"] = str(pre_agent.get("voice") or "").strip()
                     meta["voice_profile"] = _agent_voice_profile(pre_agent)
-            elif not requested_dialog_channel_id and not requested_active_agent_id and meta.get("io_type") in {"telegram", "max"}:
-                selected_focus = await asyncio.to_thread(dialog_runtime.get_active_channel, ws, scope_meta=meta)
-                if selected_focus is not None:
-                    requested_dialog_channel_id = selected_focus.channel_id
-                    meta["dialog_channel_id"] = selected_focus.channel_id
-                    for field in ("active_agent_id", "active_agent_label", "active_agent_owner", "active_agent_kind",
-                                  "active_agent_gender", "active_agent_voice", "active_agent_icon", "active_agent_avatar_ref"):
-                        value = getattr(selected_focus, field, None)
-                        if value:
-                            meta[field] = value
+            elif selected_focus is not None and meta.get("io_type") in {"telegram", "max"}:
+                requested_dialog_channel_id = selected_focus.channel_id
+                meta["dialog_channel_id"] = selected_focus.channel_id
+                for field in ("active_agent_id", "active_agent_label", "active_agent_owner", "active_agent_kind",
+                              "active_agent_gender", "active_agent_voice", "active_agent_icon", "active_agent_avatar_ref"):
+                    value = getattr(selected_focus, field, None)
+                    if value:
+                        meta[field] = value
             _log_voice_phase(
                 "metadata_prepared",
                 extra=(
@@ -6462,7 +6523,8 @@ class RouterService:
                     )
                 )
                 if (
-                    meta.get("voice_long_form_replay") is not True
+                    requested_dialog_channel_id != BUILDER_DIALOG_CHANNEL_ID
+                    and meta.get("voice_long_form_replay") is not True
                     and (voice_input or long_form_state.get("state") == "recording")
                 ):
                     control_texts = [text]
@@ -6497,8 +6559,39 @@ class RouterService:
                     pass
                 _log_voice_phase("general_channel_requested")
             # Ensure voice chat history is updated even if io.out.chat.append routing breaks.
+            ingress_id = None
+            ingress_thread = None
+            ingress_catalog_busy = False
+            if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
+                from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
+                # Do not trust a client-supplied historical author marker.
+                # The invocation identifies the user who actually owns this
+                # admitted Router turn; future draft recovery can use it.
+                meta.pop("verified_user_ref", None)
+                meta.pop("builder_route_resolution", None)
+                meta.pop("builder_requested_topic", None)
+                ingress_id = dialog_source_message_id(ws)
+                if ingress_id:
+                    verified_actor = (current_invocation() or {}).get("conversation_actor_id") or ""
+                    if verified_actor.startswith("user:") and verified_actor[5:]:
+                        meta["verified_user_ref"] = verified_actor
+                    from adaos.services.builder.dialogue_ingress import route_thread, retain_unresolved_route
+                    from adaos.services.mutation_lock import MutationLockTimeout
+                    route_context = _voice_message_dialog_context(ws, {"from": "user", "text": text, "_meta": meta})
+                    requested_topic = _voice_chat_topic_id_from_sources(meta, payload)
+                    try:
+                        ingress_thread = await asyncio.to_thread(route_thread, ws, route_context["conversation_id"],
+                                                                  requested_topic, meta)
+                    except MutationLockTimeout:
+                        ingress_thread = retain_unresolved_route(ws, requested_topic, meta)
+                        ingress_catalog_busy = True
+                    # All projections of this admitted message must use the
+                    # owner-resolved topic, not a stale asynchronous UI binding.
+                    meta["thread_id"] = ingress_thread
+                    meta["conversation_topic_id"] = ingress_thread
+                    meta["topic_id"] = ingress_thread
             msg = {
-                "id": _make_id("m"),
+                "id": ingress_id or _make_id("m"),
                 "from": "user",
                 "text": text,
                 "ts": time.time(),
@@ -6520,9 +6613,15 @@ class RouterService:
             )
             msg["_meta"] = dict(meta)
             try:
-                await _append_voice_chat_message(ws, msg, target_node_id)
+                await _append_voice_chat_message(ws, msg, target_node_id, stored_thread_id=ingress_thread,
+                                                 wait_for_ledger=bool(ingress_id))
             except Exception:
-                pass
+                if ingress_id:
+                    logging.getLogger("adaos.router.dialog").warning(
+                        "Builder ingress was not committed; no model or workflow action dispatched", exc_info=True)
+                    await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
+                                                     error_class="BuilderIngressUncommitted")
+                    return
             _log_voice_phase("append_user_message")
             try:
                 self.bus.publish(
@@ -6542,6 +6641,90 @@ class RouterService:
             except Exception:
                 pass
             _log_voice_phase("publish_user_echo")
+
+            if ingress_catalog_busy:
+                await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
+                                                 error_class="BuilderProjectCatalogBusy")
+                return
+
+            async def dispatch_followup(utterance: str) -> bool:
+                try:
+                    requested_non_general_channel = (
+                        requested_dialog_channel_id
+                        if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID
+                        else ""
+                    )
+                    if requested_non_general_channel:
+                        await _activate_requested_dialog_channel(ws, requested_non_general_channel, meta)
+                        _log_voice_phase("requested_dialog_channel_activated", extra=f"channel={requested_non_general_channel}")
+                    if requested_non_general_channel == BUILDER_DIALOG_CHANNEL_ID and ingress_id:
+                        from adaos.services.builder.dialogue_ingress import verified_followup
+                        dialog_action = verified_followup(ws, utterance, turn_route_id,
+                            {**meta, "dialog_policy_reason": "verified_builder_channel"})
+                    else:
+                        dialog_action = dialog_runtime.resolve_followup_action(
+                            webspace_id=ws,
+                            text=utterance,
+                            route_id=turn_route_id,
+                            meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
+                        )
+                except Exception:
+                    dialog_action = None
+                _log_voice_phase("followup_action_resolved", extra=f"has_action={isinstance(dialog_action, dict)}")
+                if requested_dialog_channel_id == "builder":
+                    from adaos.services.turn_timing import record_turn_timing
+                    record_turn_timing(meta=meta, stage="router_ingress", timings={**voice_phases,
+                        "until_tool_ms": (time.perf_counter() - voice_started) * 1000})
+                if (requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID and isinstance(dialog_action, dict)
+                        and dialog_action.get("skill") != BUILDER_SKILL_ID):
+                    dialog_action = None
+                if isinstance(dialog_action, dict) and await _handle_dialog_action(
+                    dialog_action=dialog_action,
+                    webspace_id=ws,
+                    meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
+                    route_id=turn_route_id,
+                    mark_request=False,
+                ):
+                    _log_voice_phase("followup_action_handled")
+                    try:
+                        await _ensure_tts_state(ws)
+                    except Exception:
+                        pass
+                    _log_voice_phase("ensure_tts_after_followup")
+                    return True
+                if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID:
+                    _record_voice_turn_trace(
+                        ws,
+                        meta,
+                        text=utterance,
+                        selected_tool="dialog.requested_channel.unavailable",
+                        reason="requested_dialog_tool_unavailable",
+                        renderer={"receiver": "voice_chat.messages", "projection": "tool_unavailable"},
+                        status="failed",
+                        target_node_id=target_node_id,
+                    )
+                    try:
+                        await _append_dialog_tool_unavailable(ws, requested_dialog_channel_id, meta, target_node_id)
+                    except Exception:
+                        logging.getLogger("adaos.router.voice_chat").debug(
+                            "requested dialog tool unavailable message failed webspace=%s channel=%s",
+                            ws,
+                            requested_dialog_channel_id,
+                            exc_info=True,
+                        )
+                    try:
+                        await _ensure_tts_state(ws)
+                    except Exception:
+                        pass
+                    return True
+                return False
+
+            if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
+                # The verified channel owns free language across Web, voice and messengers.
+                # Preserve quoted commands, names and short replies through owner dispatch.
+                utterance = pre_addressed_agent[1] if pre_addressed_agent and pre_addressed_agent[1] else text
+                await dispatch_followup(utterance)
+                return
             try:
                 from adaos.services.nlu.teacher_confirmation_runtime import (
                     should_consume_voice_confirmation_answer,
@@ -6939,66 +7122,7 @@ class RouterService:
                 except Exception:
                     pass
                 return
-            try:
-                requested_non_general_channel = (
-                    requested_dialog_channel_id
-                    if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID
-                    else ""
-                )
-                if requested_non_general_channel:
-                    await _activate_requested_dialog_channel(ws, requested_non_general_channel, meta)
-                    _log_voice_phase("requested_dialog_channel_activated", extra=f"channel={requested_non_general_channel}")
-                dialog_action = dialog_runtime.resolve_followup_action(
-                    webspace_id=ws,
-                    text=text,
-                    route_id=turn_route_id,
-                    meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
-                )
-            except Exception:
-                dialog_action = None
-            _log_voice_phase("followup_action_resolved", extra=f"has_action={isinstance(dialog_action, dict)}")
-            if requested_dialog_channel_id == "builder":
-                from adaos.services.turn_timing import record_turn_timing
-                record_turn_timing(meta=meta, stage="router_ingress", timings={**voice_phases,
-                    "until_tool_ms": (time.perf_counter() - voice_started) * 1000})
-            if isinstance(dialog_action, dict) and await _handle_dialog_action(
-                dialog_action=dialog_action,
-                webspace_id=ws,
-                meta={**meta, "route_id": turn_route_id, "dialog_policy_reason": "active_dialog_followup"},
-                route_id=turn_route_id,
-                mark_request=False,
-            ):
-                _log_voice_phase("followup_action_handled")
-                try:
-                    await _ensure_tts_state(ws)
-                except Exception:
-                    pass
-                _log_voice_phase("ensure_tts_after_followup")
-                return
-            if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID:
-                _record_voice_turn_trace(
-                    ws,
-                    meta,
-                    text=text,
-                    selected_tool="dialog.requested_channel.unavailable",
-                    reason="requested_dialog_tool_unavailable",
-                    renderer={"receiver": "voice_chat.messages", "projection": "tool_unavailable"},
-                    status="failed",
-                    target_node_id=target_node_id,
-                )
-                try:
-                    await _append_dialog_tool_unavailable(ws, requested_dialog_channel_id, meta, target_node_id)
-                except Exception:
-                    logging.getLogger("adaos.router.voice_chat").debug(
-                        "requested dialog tool unavailable message failed webspace=%s channel=%s",
-                        ws,
-                        requested_dialog_channel_id,
-                        exc_info=True,
-                    )
-                try:
-                    await _ensure_tts_state(ws)
-                except Exception:
-                    pass
+            if await dispatch_followup(text):
                 return
             # Fire-and-forget NLU detection so that text commands can be
             # mapped to scenario/skill actions via an external interpreter.
@@ -7243,6 +7367,7 @@ class RouterService:
             ("conversation.interaction.responded", _on_conversation_interaction_responded),
             ("tg.delivery.receipt", self._on_telegram_delivery_receipt),
             ("io.out.chat.append", _on_io_out_chat_append),
+            ("conversation.inference.changed", _on_inference_changed),
             ("io.out.say", _on_io_out_say),
             ("io.out.media.route", _on_io_out_media_route),
             ("io.out.stream.publish", _on_io_out_stream_publish),

@@ -307,7 +307,9 @@ wait_for_autostart_activation() {
       active="$("$ADAOS_PY" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); v=d.get("active"); print("" if v is None else str(bool(v)).lower())' <<<"$as_json" 2>/dev/null || true)"
       listening="$("$ADAOS_PY" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); v=d.get("listening"); print("" if v is None else str(bool(v)).lower())' <<<"$as_json" 2>/dev/null || true)"
       if [[ "${active:-}" == "true" && "${listening:-}" != "false" ]]; then
-        return 0
+        if [[ "${ENV_TYPE:-prod}" != "dev" ]] || "$ADAOS_PY" -c 'import json,sys; d=json.load(sys.stdin); raise SystemExit(0 if d.get("enabled") is True and d.get("listening") is True and d.get("supervisor_source_mode")=="checkout" and (d.get("server_owner") or {}).get("source")=="supervisor" else 1)' <<<"$as_json" 2>/dev/null; then
+          return 0
+        fi
       fi
     fi
     sleep 2
@@ -404,7 +406,7 @@ print_next_steps() {
     echo "     Then open https://inimatic.com/?mode=registration and enter the code."
   fi
   echo "  3) Start/stop/restart AdaOS API:"
-  echo "     Start (foreground): ${ADAOS_PY} -m adaos api serve --host ${serve_host} --port ${serve_port}"
+  echo "     Start (foreground): ${ADAOS_PY} -m adaos start --foreground --host ${serve_host} --port ${serve_port}"
   echo "     Stop:              ${ADAOS_PY} -m adaos api stop"
   echo "     Restart:           ${ADAOS_PY} -m adaos api restart"
   echo "  4) Web UI:"
@@ -545,7 +547,7 @@ while [[ $# -gt 0 ]]; do
 Usage: tools/bootstrap_uv.sh [options]
   --join-code CODE
   --role hub|member
-  --install-service auto|always|never
+  --install-service auto|always|never  In dev, auto requires a healthy autostart service; never opts out
   --serve-host HOST
   --serve-port PORT
   --control-port PORT
@@ -567,7 +569,7 @@ Usage: tools/bootstrap_uv.sh [options]
   --adaosd-approval-id ID
   --adaosd-approval-stand STAND
   --no-core-update      Disable hub/member core updates from CI/CD signals for this node
-  --dev
+  --dev                Supervise this checkout (without A/B Core slots)
   --build-vendored-y-py Build repository vendor/y-py (requires Rust/Cargo >=1.72)
   --no_voice            Disable optional Rasa NLU service/training
 EOF
@@ -612,6 +614,13 @@ case "$UPDATE_IMPLEMENTATION" in
 esac
 if [[ "$UPDATE_IMPLEMENTATION" == "go" && "$SUPERVISOR_IMPLEMENTATION" != "go" ]]; then
   die "Go core update orchestration requires --supervisor-implementation go"
+fi
+case "$INSTALL_SERVICE" in
+  auto|always|never) ;;
+  *) die "install-service must be auto, always or never" ;;
+esac
+if [[ "$DEV_MODE" == "1" && "$SUPERVISOR_IMPLEMENTATION" != "python" ]]; then
+  die "Development checkout requires the Python Supervisor; choose Python or Go independently for the sidecar"
 fi
 case "$ADAOSD_APPROVAL_SCOPE" in
   m4c_canary|production) ;;
@@ -759,6 +768,30 @@ if [[ -n "${ZONE_ID:-}" ]]; then
 fi
 write_env_var "ADAOS_LANG" "$LANGUAGE" ".env"
 export ADAOS_LANG="$LANGUAGE"
+if [[ -z "${ENV_TYPE:-}" ]]; then
+  ENV_TYPE="$(read_env_type_from_file ".env" || true)"
+fi
+if [[ "${DEV_MODE:-0}" == "1" ]]; then
+  ENV_TYPE="dev"
+fi
+export ENV_TYPE="${ENV_TYPE:-prod}"
+AUTOSTART_SOURCE_ARG="--managed-slot"
+if [[ "$ENV_TYPE" == "dev" ]]; then
+  [[ "$SUPERVISOR_IMPLEMENTATION" == "python" ]] || die "Development checkout requires the Python Supervisor"
+  AUTOSTART_SOURCE_ARG="--checkout"
+  if [[ "$INSTALL_SERVICE" == "auto" ]]; then
+    INSTALL_SERVICE="always"
+  fi
+fi
+ADAOS_BASE_DIR="$(resolve_adaos_base_dir)"
+export ADAOS_BASE_DIR
+"$ADAOS_PY" -m adaos.services.realtime_profile --implementation "$SIDECAR_IMPLEMENTATION" --base-dir "$ADAOS_BASE_DIR" --dotenv "$PWD/.env" \
+  || die "Realtime profile rejected; existing Yjs authority was not changed"
+mkdir -p "$ADAOS_BASE_DIR"
+if [[ "$ENV_TYPE" == "dev" ]]; then
+  write_env_var "ADAOS_SUPERVISOR_ENABLED" "1" ".env"
+  export ADAOS_SUPERVISOR_ENABLED=1
+fi
 write_env_var "ADAOS_SUPERVISOR_IMPLEMENTATION" "$SUPERVISOR_IMPLEMENTATION" ".env"
 write_env_var "ADAOS_SIDECAR_IMPLEMENTATION" "$SIDECAR_IMPLEMENTATION" ".env"
 write_env_var "ADAOS_REALTIME_IMPLEMENTATION" "$SIDECAR_IMPLEMENTATION" ".env"
@@ -783,7 +816,6 @@ else
 fi
 if [[ "${DEV_MODE:-0}" == "1" ]]; then
   write_env_var "ENV_TYPE" "dev" ".env"
-  write_env_var "ADAOS_SUPERVISOR_ENABLED" "0" ".env"
 fi
 if [[ -n "${ADAOS_CORE_UPDATE_REPO_URL:-}" ]]; then
   write_env_var "ADAOS_CORE_UPDATE_REPO_URL" "${ADAOS_CORE_UPDATE_REPO_URL}" ".env"
@@ -799,22 +831,11 @@ if [[ -d ".venv/bin" ]]; then
 fi
 
 # 6) Default webspace content (scenarios + skills) via built-in `adaos install`
-if [[ -z "${ENV_TYPE:-}" ]]; then
-  ENV_TYPE="$(read_env_type_from_file ".env" || true)"
-fi
-if [[ "${DEV_MODE:-0}" == "1" ]]; then
-  ENV_TYPE="dev"
-fi
-export ENV_TYPE="${ENV_TYPE:-prod}"
 if [[ "$ENV_TYPE" != "dev" ]]; then
   # Managed runtime consumes archives/packages; Git in PATH is not delivery policy.
   export ADAOS_GIT_MODE=disabled
   write_env_var "ADAOS_GIT_MODE" "disabled" ".env"
 fi
-ADAOS_BASE_DIR="$(resolve_adaos_base_dir)"
-mkdir -p "$ADAOS_BASE_DIR"
-export ADAOS_BASE_DIR
-
 print_bootstrap_config
 
 export ADAOS_REV="$REV"
@@ -990,7 +1011,7 @@ if [[ "$go_service_managed" == "1" ]]; then
   ok "Go-managed AdaOS service refreshed"
 elif [[ "$INSTALL_SERVICE" != "never" ]]; then
   set +e
-  autostart_enable_output="$("$ADAOS_PY" -m adaos autostart enable --host "$SERVE_HOST" --port "$SERVE_PORT" 2>&1)"
+  autostart_enable_output="$("$ADAOS_PY" -m adaos autostart enable "$AUTOSTART_SOURCE_ARG" --host "$SERVE_HOST" --port "$SERVE_PORT" 2>&1)"
   autostart_enable_rc=$?
   set -e
   if [[ $autostart_enable_rc -eq 0 ]]; then
@@ -1002,11 +1023,16 @@ elif [[ "$INSTALL_SERVICE" != "never" ]]; then
     if have schtasks; then
       schtasks /Run /TN "AdaOS" >/dev/null 2>&1 || true
     fi
-    if ! wait_for_autostart_activation 45; then
+    activation_grace=45
+    [[ "$ENV_TYPE" != "dev" ]] || activation_grace=120
+    if ! wait_for_autostart_activation "$activation_grace"; then
       warn "Autostart did not become active within startup grace period"
       print_autostart_diagnostics
       if [[ "$SUPERVISOR_IMPLEMENTATION" == "go" ]]; then
         die "Python fallback service must be healthy before Go service handoff"
+      fi
+      if [[ "$INSTALL_SERVICE" == "always" ]]; then
+        die "Required Supervisor autostart is not active; refusing detached fallback"
       fi
       warn "Falling back to background run"
       service_installed=0
@@ -1019,6 +1045,9 @@ elif [[ "$INSTALL_SERVICE" != "never" ]]; then
     print_autostart_diagnostics
     if [[ "$SUPERVISOR_IMPLEMENTATION" == "go" ]]; then
       die "Python fallback service installation is required before Go service handoff"
+    fi
+    if [[ "$INSTALL_SERVICE" == "always" ]]; then
+      die "Required Supervisor autostart installation failed; refusing detached fallback"
     fi
     warn "Falling back to background run"
   fi
@@ -1047,16 +1076,22 @@ log "Waiting for ready=true ..."
 deadline=$(( $(date +%s) + 120 ))
 ready_json=""
 connected_to_hub=""
+node_ready=0
 while [[ $(date +%s) -lt $deadline ]]; do
   if ready_json="$(http_get "${control_base}/api/node/status" "X-AdaOS-Token: ${token}" 2>/dev/null)"; then
     if "$ADAOS_PY" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); exp=sys.argv[1]; ok=bool(d.get("ready")); nid=str(d.get("node_id") or ""); raise SystemExit(0 if (ok and (not exp or nid==exp)) else 1)' "$expected_node_id" <<<"$ready_json" >/dev/null 2>&1; then
       ok "READY: ${ready_json}"
+      node_ready=1
       connected_to_hub="$("$ADAOS_PY" -c 'import json,sys; d=json.loads(sys.stdin.read() or \"{}\"); v=d.get(\"connected_to_hub\"); print(\"\" if v is None else str(bool(v)).lower())' <<<"$ready_json" 2>/dev/null || true)"
       break
     fi
   fi
   sleep 2
 done
+if [[ "$node_ready" != "1" && ( "$ENV_TYPE" == "dev" || "$INSTALL_SERVICE" == "always" ) ]]; then
+  print_autostart_diagnostics
+  die "Node did not become ready; inspect Supervisor status (use adaos start to resume an intentional stop)"
+fi
 
 deep_link=""
 tg_pair_code=""

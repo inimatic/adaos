@@ -23,15 +23,15 @@ def placement(tmp_path, monkeypatch):
     before_save = []
 
     class Store:
-        def application_ids_for_entrypoint(self, ref):
+        def runtime_application_ids_for_entrypoint(self, ref, **_kwargs):
             return ("sample",) if ref == "scenario:editor" else ()
 
-        def list_application_runtime_selections(self, application_id):
+        def list_application_runtime_selections(self, application_id, **_kwargs):
             assert application_id == "sample"
             return channel.read()
 
-        def release_has_component(self, application_id, digest, **kwargs):
-            return kwargs == {"kind": "scenario", "artifact_id": "editor"}
+        def release_has_runtime_entrypoint(self, application_id, digest, presentation_ref):
+            return presentation_ref == "scenario:editor"
 
         def save_runtime_selection(self, value, **kwargs):
             calls.append((value, kwargs))
@@ -75,6 +75,31 @@ def test_entrypoint_index_observes_definition_creation_and_change(tmp_path, edit
     assert reader.application_ids_for_entrypoint("scenario:overview") == ("sample",)
 
 
+def test_navigation_entrypoint_index_ignores_unselected_definitions(tmp_path, editor_application, monkeypatch):
+    from adaos.services.applications import store as store_module
+
+    store = ApplicationStore(tmp_path)
+    store.save_application(editor_application, expected_revision=0)
+    store.save_runtime_selection(RuntimeSelection(
+        webspace_id="desktop", application_id="sample", source="local_trial",
+        release_digest="sha256:" + "a" * 64, runtime_root_ref="trial:sample-beta", revision=1,
+    ), expected_revision=0)
+    unused = replace(editor_application, application_id="unused", slug="unused",
+                     legacy_project_id="unused")
+    store.save_application(unused, expected_revision=0)
+    original = store_module._read
+    unused_path = store_module.application_definition_record_path(tmp_path, "unused")
+
+    def read(path):
+        assert path != unused_path, "An unselected definition is not a navigation input"
+        return original(path)
+
+    monkeypatch.setattr(store_module, "_read", read)
+    store_module._application_entrypoint_index.cache_clear()
+    assert store.runtime_application_ids_for_entrypoint("scenario:editor") == ("sample",)
+    assert store.runtime_application_ids_for_entrypoint("scenario:other") == ()
+
+
 def test_open_ignores_locked_channel_of_unrelated_application(tmp_path, editor_application, monkeypatch):
     store = ApplicationStore(tmp_path)
     store.save_application(editor_application, expected_revision=0)
@@ -89,10 +114,12 @@ def test_open_ignores_locked_channel_of_unrelated_application(tmp_path, editor_a
     store.save_runtime_selection(selected, expected_revision=0)
     other_channel = ApplicationRuntimeChannel(tmp_path, "unrelated")
     other_channel.retire()
-    monkeypatch.setattr(ApplicationStore, "release_has_component", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(ApplicationStore, "release_has_runtime_entrypoint", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(runtime_placement, "observe_runtime_admission", lambda *_args, **_kwargs: {
         "admission": "admitted", "admission_kind": "installed_local_beta",
     })
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(is_dev=False))
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     with sqlite3.connect(other_channel.path) as lock:
         lock.execute("BEGIN EXCLUSIVE")
@@ -100,10 +127,69 @@ def test_open_ignores_locked_channel_of_unrelated_application(tmp_path, editor_a
     assert store.get_runtime_selection("second", "sample").release_digest == selected.release_digest
 
 
+def test_join_cannot_resurrect_a_tombstoned_workspace(placement, monkeypatch):
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: True)
+    with pytest.raises(TrialRuntimeUnavailable, match="Workspace no longer admits"):
+        runtime_placement.attach_scenario_runtime(
+            placement.ctx, "deleted", "editor", workspace=SimpleNamespace(is_dev=False),
+        )
+    assert placement.calls == []
+    assert [item.webspace_id for item in placement.channel.read()] == ["desktop"]
+
+
+def test_deleted_workspace_reconciliation_detaches_only_redundant_exact_placements(editor_application, monkeypatch):
+    from pathlib import Path
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.workspaces import index
+    from test_application_registry_navigation import release, selection
+
+    ctx = get_ctx()
+    store = ApplicationStore(Path(ctx.paths.state_dir()))
+    store.save_application(editor_application, expected_revision=0)
+    value = release(editor_application)
+    store.put_release(value)
+    keep = selection(value, room="retained")
+    removed = selection(value, room="deleted")
+    store.save_runtime_selection(keep, expected_revision=0)
+    store.save_runtime_selection(removed, expected_revision=0)
+    ApplicationRegistryProjection(store.state_dir).navigation.rebuild(store)
+    index.ensure_workspace("retained")
+    index.ensure_workspace("deleted")
+    with pytest.raises(ValueError, match="not a committed deletion"):
+        runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted", apply=True)
+    index.delete_workspace("deleted")
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections",
+                        lambda *_: pytest.fail("scoped cleanup enumerated unrelated channels"))
+    preview = runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted")
+    assert preview["applied"] is False and preview["placements"][0]["status"] == "detachable"
+    assert store.get_runtime_selection("deleted", editor_application.application_id) == removed
+    result = runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted", apply=True)
+    assert result["complete"] is True and result["placements"][0]["status"] == "detached"
+    assert store.list_webspace_runtime_selections("deleted", require_addressed=True) == ()
+    assert store.list_application_runtime_selections(editor_application.application_id, require_addressed=True) == (keep,)
+    assert runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted", apply=True)["complete"]
+
+    # The existing channel model cannot represent a selected edition with
+    # zero placements. Preserve that anchor rather than revoke the edition.
+    index.delete_workspace("retained")
+    last = runtime_placement.reconcile_deleted_workspace_placements(ctx, "retained", apply=True)
+    assert not last["complete"] and last["placements"][0]["status"] == "channel_anchor_retained"
+    assert store.get_runtime_selection("retained", editor_application.application_id) == keep
+
+
+def test_redundant_detach_rejects_changed_exact_selection(placement):
+    first = placement.channel.read()[0]
+    second = replace(first, webspace_id="second", revision=1)
+    placement.channel.select(second, expected_revision=0, join_existing=True)
+    with pytest.raises(RuntimeChannelConflict, match="changed before detachment"):
+        placement.channel.detach_redundant_placement(replace(second, revision=2))
+    assert len(placement.channel.read()) == 2
+
+
 def test_targeted_admission_preserves_ambiguity(placement, monkeypatch):
     store = runtime_placement.ApplicationStore(None)
     first = placement.channel.read()[0]
-    store.application_ids_for_entrypoint = lambda ref: ("sample", "other")
+    store.runtime_application_ids_for_entrypoint = lambda ref: ("sample", "other")
     store.list_application_runtime_selections = lambda app: (replace(first, application_id=app),)
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     with pytest.raises(RuntimeChannelConflict, match="Ambiguous Application owner"):
@@ -111,7 +197,12 @@ def test_targeted_admission_preserves_ambiguity(placement, monkeypatch):
     assert placement.calls == []
 
 
-def test_open_new_desktop_joins_exact_installed_beta_and_keeps_existing_placements(placement):
+@pytest.mark.parametrize("admission_kind", ["temporary_trial", "installed_local_beta"])
+@pytest.mark.parametrize("admission", ["admitted", "expiring"])
+def test_open_new_desktop_joins_exact_beta_and_keeps_existing_placements(placement, admission_kind, admission):
+    placement.admission.update(admission_kind=admission_kind, admission=admission,
+                               expires_at="2027-01-01T00:00:00Z")
+    original_admission = dict(placement.admission)
     before = placement.channel.read()
     assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
     after = placement.channel.read()
@@ -122,14 +213,25 @@ def test_open_new_desktop_joins_exact_installed_beta_and_keeps_existing_placemen
     assert target.revision == 1
     assert not runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
     assert len(placement.calls) == 1
+    assert placement.admission == original_admission
 
 
-@pytest.mark.parametrize("unavailable", ["temporary", "expired", "fenced"])
-def test_open_cannot_extend_temporary_or_unavailable_trial(placement, unavailable):
-    if unavailable == "temporary":
-        placement.admission["admission_kind"] = "temporary_trial"
-    else:
-        placement.admission.update(admission=unavailable, reason="NotAdmitted")
+def test_release_bound_open_does_not_join_a_changed_channel(placement):
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+
+    before = placement.channel.read()
+    with pytest.raises(ApplicationReleaseChanged):
+        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor",
+            release_expectation=ApplicationReleaseExpectation("sample", "sha256:" + "b" * 64))
+    assert placement.channel.read() == before
+    assert not placement.calls
+    assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor",
+        release_expectation=ApplicationReleaseExpectation("sample", before[0].release_digest))
+
+
+@pytest.mark.parametrize("unavailable", ["expired", "recovery_required", "unavailable"])
+def test_open_cannot_join_unavailable_trial(placement, unavailable):
+    placement.admission.update(admission=unavailable, reason="NotAdmitted", admission_kind="temporary_trial")
     with pytest.raises(TrialRuntimeUnavailable):
         runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
     assert placement.calls == []
@@ -175,17 +277,14 @@ def test_stable_channel_does_not_need_a_beta_placement(placement):
 def test_explicit_core_home_is_not_claimed_by_an_unrelated_temporary_trial(placement, monkeypatch):
     placement.admission["admission_kind"] = "temporary_trial"
     store = runtime_placement.ApplicationStore(None)
-    store.release_has_component = lambda *_, **__: True
-    store.application_ids_for_entrypoint = lambda ref: ("sample",)
+    store.release_has_runtime_entrypoint = lambda *_, **__: True
+    store.runtime_application_ids_for_entrypoint = lambda ref: ("sample",)
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
-    # The same temporary scenario remains confined outside its admitted room.
-    with pytest.raises(TrialRuntimeUnavailable):
-        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop")
     before = placement.channel.read()
     monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(
         is_dev=False, effective_home_scenario="web_desktop",
         home_scenario_ref_overlay={"application_id":"core:desktop","scenario_id":"web_desktop"}))
-    store.application_ids_for_entrypoint = lambda ref: pytest.fail("Core Home must not look up unrelated placements")
+    store.runtime_application_ids_for_entrypoint = lambda ref: pytest.fail("Core Home must not look up unrelated placements")
     assert not runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop")
     assert placement.channel.read() == before
     assert placement.calls == []
@@ -195,52 +294,53 @@ def test_explicit_core_home_is_not_claimed_by_an_unrelated_temporary_trial(place
 def test_go_home_distinguishes_a_legacy_desktop_from_an_explicit_application(placement, monkeypatch, home_ref):
     placement.admission["admission_kind"] = "temporary_trial"
     store = runtime_placement.ApplicationStore(None)
-    store.release_has_component = lambda *_, **__: True
-    store.application_ids_for_entrypoint = lambda ref: ("sample",)
+    store.release_has_runtime_entrypoint = lambda *_, **__: True
+    store.runtime_application_ids_for_entrypoint = lambda ref: ("sample",)
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(
         is_dev=False, effective_home_scenario="web_desktop", home_scenario_ref_overlay=home_ref))
     before = placement.channel.read()
 
-    with pytest.raises(TrialRuntimeUnavailable):
-        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop")
     if home_ref:
-        with pytest.raises(TrialRuntimeUnavailable):
-            runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop", home_navigation=True)
+        assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop", home_navigation=True)
+        assert len(placement.calls) == 1
+        assert next(item for item in placement.channel.read() if item.webspace_id == "second").release_digest == before[0].release_digest
     else:
         assert not runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop", home_navigation=True)
-    assert placement.channel.read() == before
-    assert placement.calls == []
+        assert placement.channel.read() == before
+        assert placement.calls == []
 
 
 @pytest.mark.parametrize("versioned", [False, True])
-def test_legacy_management_home_uses_the_builtin_outside_its_temporary_trial(placement, monkeypatch, versioned):
+def test_legacy_management_home_preserves_builtin_until_explicit_versioned_launch(placement, monkeypatch, versioned):
     selection = replace(placement.channel.read()[0], application_id="web_desktop")
     home = {"scenario_id": "web_desktop", "application_id": "web_desktop", "title": "Management"}
     if versioned:
         home["release_digest"] = selection.release_digest
-    store = SimpleNamespace(application_ids_for_entrypoint=lambda ref: ("web_desktop",),
+    calls = []
+    store = SimpleNamespace(runtime_application_ids_for_entrypoint=lambda ref: ("web_desktop",),
         list_application_runtime_selections=lambda app: (selection,),
-        release_has_component=lambda *_, **__: True,
-        save_runtime_selection=lambda *_args, **_kwargs: pytest.fail("Temporary Trial must stay in its desktop"))
+        release_has_runtime_entrypoint=lambda *_, **__: True,
+        save_runtime_selection=lambda value, **kwargs: calls.append((value, kwargs)))
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(
         is_dev=False, effective_home_scenario="web_desktop", home_scenario_ref_overlay=home))
     placement.admission["admission_kind"] = "temporary_trial"
-    with pytest.raises(TrialRuntimeUnavailable):
-        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop")
     if versioned:
-        with pytest.raises(TrialRuntimeUnavailable):
-            runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop", home_navigation=True)
+        assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop", home_navigation=True)
+        assert len(calls) == 1 and calls[0][0].release_digest == selection.release_digest
     else:
         assert not runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop", home_navigation=True)
+        assert calls == []
+        # Explicit Application navigation is distinct from the legacy Home.
+        assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "web_desktop")
+        assert len(calls) == 1 and calls[0][0].runtime_root_ref == selection.runtime_root_ref
 
 
-def test_core_home_reference_cannot_extend_an_unrelated_temporary_scenario(placement, monkeypatch):
+def test_core_home_reference_does_not_block_an_explicit_beta_launch(placement, monkeypatch):
     placement.admission["admission_kind"] = "temporary_trial"
     monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: SimpleNamespace(
         is_dev=False, effective_home_scenario="web_desktop",
         home_scenario_ref_overlay={"application_id":"core:desktop","scenario_id":"web_desktop"}))
-    with pytest.raises(TrialRuntimeUnavailable):
-        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
-    assert placement.calls == []
+    assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
+    assert len(placement.calls) == 1

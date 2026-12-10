@@ -14,8 +14,8 @@ def test_scenario_invalidation_preserves_unrelated_catalog_inputs():
         dependency_refs=frozenset({"skill:builder"}),
     )
     cache.put_skill_source_fingerprint("workspace", 0, "sources")
-    cache.put_desktop_scenarios("host", 0, (), [("changed", "Changed", "")])
-    cache.put_desktop_scenarios("other", 0, (), [("other", "Other", "")])
+    cache.put_desktop_scenarios("host", 0, 31, (), [("changed", "Changed", "")])
+    cache.put_desktop_scenarios("other", 0, 31, (), [("other", "Other", "")])
     result = cache.invalidate_catalog_dependencies(("scenario:changed",))
     assert result["skill_declarations"] == 0
     assert result["desktop_scenarios"] == 1
@@ -43,7 +43,7 @@ def test_unknown_mutation_conservatively_invalidates_catalogs():
     cache = WebspaceCacheState()
     cache.put_skill_declarations("workspace", 0, "fp", [])
     cache.put_skill_source_fingerprint("workspace", 0, "fp")
-    cache.put_desktop_scenarios("host", 0, (), [])
+    cache.put_desktop_scenarios("host", 0, 31, (), [])
     assert (
         cache.invalidate_catalog_dependencies(None)["scope"] == "unknown_dependencies"
     )
@@ -52,11 +52,22 @@ def test_unknown_mutation_conservatively_invalidates_catalogs():
     assert cache.get_desktop_scenarios("host") is None
 
 
+def test_catalog_invalidation_fences_an_inflight_snapshot():
+    cache = WebspaceCacheState()
+    generation = cache.desktop_scenarios_generation()
+    cache.invalidate_catalog_dependencies(("scenario:changed",))
+    assert not cache.put_desktop_scenarios(
+        "host", 0, 31, (), [("changed", "Changed", "")],
+        expected_generation=generation,
+    )
+    assert cache.get_desktop_scenarios("host") is None
+
+
 def test_unrecognized_artifact_ref_conservatively_invalidates_catalogs():
     cache = WebspaceCacheState()
     cache.put_skill_declarations("workspace", 0, "fp", [])
     cache.put_skill_source_fingerprint("workspace", 0, "fp")
-    cache.put_desktop_scenarios("host", 0, (), [])
+    cache.put_desktop_scenarios("host", 0, 31, (), [])
 
     result = cache.invalidate_catalog_dependencies(("application:changed",))
 

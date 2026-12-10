@@ -1,0 +1,229 @@
+"""Bounded catalog candidate page through the existing SDK consumer."""
+from dataclasses import replace
+import sqlite3
+
+import pytest
+
+from adaos.sdk import applications as sdk
+from adaos.sdk.developer import compositions
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+from adaos.services.applications.service import ApplicationService
+from adaos.services.applications.store import ApplicationStore
+from test_application_registry_navigation import application, installation, release, selection
+from test_application_registry_projection import _project, _write_project
+
+
+def ready(projection, value):
+    # Fixture-only switch between the retained unprepared compatibility
+    # consumer and the current indexed page over exactly the same authorities.
+    with sqlite3.connect(projection.db_path) as con:
+        con.execute("UPDATE application_navigation_state SET ready=? WHERE singleton=1", (value,))
+
+
+@pytest.fixture
+def catalog(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    projection = ApplicationRegistryProjection(state)
+    public = replace(application("alpha", "alpha_screen"), visibility="public",
+                     display={"title": "Straße alpha", "summary": "Public catalog"})
+    private = replace(application("beta", "beta_screen"), legacy_project_id="claimed_legacy")
+    trial = application("trial_app", "trial_screen")
+    managed = replace(application("managed", "managed_screen"), kind="project",
+                      owner_application_id="alpha")
+    for value in (public, private, trial, managed):
+        store.save_application(value, expected_revision=0)
+    public_release = release(public, "alpha_screen")
+    store.put_release(public_release)
+    store.set_channel("alpha", "stable", public_release.release_digest, expected_release_digest=None)
+    store.save_installation(installation(public_release), expected_revision=0)
+    trial_release = release(trial, "trial_screen")
+    store.put_release(trial_release)
+    store.save_runtime_selection(selection(trial_release), expected_revision=0)
+    private_release = release(private, "beta_screen")
+    store.put_release(private_release)
+    store.save_installation(installation(private_release, status="removed"), expected_revision=0)
+    projects = tmp_path / "projects"
+    for identity in ("alpha", "claimed_legacy", "legacy_a", "legacy_z"):
+        _write_project(projects, _project(identity, f"scenario:{identity}"))
+    projection.rebuild_workspace_projects(
+        projects, parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes(),
+    )
+    projection.navigation.rebuild(store)
+    service = ApplicationService(store)
+    monkeypatch.setattr(sdk, "_state_dir", lambda: state)
+    monkeypatch.setattr(sdk, "_service", lambda: service)
+    monkeypatch.setattr(sdk, "_local_subnet_ref", lambda: "subnet:publisher")
+    # Keep this proof on candidate membership and existing service hydration;
+    # placement, contract-evolution and Home enrichment have their own tests.
+    monkeypatch.setattr(sdk, "_enrich_application_models", lambda models, **kwargs: models)
+    return store, projection, service
+
+
+def identities(rows):
+    return [(
+        value["application"]["application_id"], value["application"].get("aggregate_backed"),
+        value.get("installed"), value.get("local_beta_active"),
+        (value.get("channels") or {}).get("stable"),
+    ) for value in rows]
+
+
+@pytest.mark.parametrize("filters", [
+    {},
+    {"installed_only": True},
+    {"available_only": True},
+    {"catalog_only": True},
+    {"include_projects": True},
+    {"owner_application_id": "alpha"},
+    {"query": "STRASSE"},
+    {"query": "legacy"},
+    {"offset": 2, "limit": 3},
+    {"installed_only": True, "offset": 2, "limit": 3},
+    {"offset": 100},
+])
+def test_current_page_matches_legacy_filters_and_order(catalog, monkeypatch, filters):
+    store, projection, service = catalog
+    args = {"view": "summary", "offset": 0, "limit": 2, **filters}
+    ready(projection, 0)
+    expected = identities(sdk.list_applications(**args))
+    ready(projection, 1)
+    with monkeypatch.context() as patch:
+        hydrated = []
+        get_model = service.get_model
+        def addressed(application_id, **kwargs):
+            hydrated.append(application_id)
+            return get_model(application_id, **kwargs)
+        def explode(*args, **kwargs):
+            pytest.fail("current catalog page expanded the unrelated model collection")
+        patch.setattr(service, "get_model", addressed)
+        patch.setattr(service, "list_models", explode)
+        patch.setattr(store, "list_applications", explode)
+        patch.setattr(store, "list_runtime_selections", explode)
+        patch.setattr(store, "list_installations", explode)
+        assert identities(sdk.list_applications(**args)) == expected
+        assert len(hydrated) <= args["limit"]
+
+
+def test_page_reuses_only_its_prepared_release_summaries_on_the_membership_cut(catalog, monkeypatch):
+    store, projection, service = catalog
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+    original = ApplicationNavigationProjection._release_interface_in_cut
+    prepared = []
+    def tracked(self, con, application_id, release_digest, **kwargs):
+        prepared.append((application_id, release_digest))
+        return original(self, con, application_id, release_digest, **kwargs)
+    monkeypatch.setattr(ApplicationNavigationProjection, "_release_interface_in_cut", tracked)
+    monkeypatch.setattr(store, "get_release_summary",
+                        lambda *_: pytest.fail("page reopened an already prepared exact summary"))
+    stable = store.get_channels("alpha")["channels"]["stable"]
+    rows = sdk.list_applications(view="summary", limit=1)
+    assert rows[0]["installed_release"]["release_digest"] == stable
+    assert rows[0]["marketplace_release"]["release_digest"] == stable
+    assert prepared == [("alpha", stable)]
+
+
+def test_page_can_recover_one_missing_prepared_summary_by_exact_id(catalog, monkeypatch):
+    store, projection, _ = catalog
+    stable = store.get_channels("alpha")["channels"]["stable"]
+    with sqlite3.connect(projection.db_path) as con:
+        con.execute("DELETE FROM application_release_interface WHERE application_id=? AND release_digest=?",
+                    ("alpha", stable))
+    original = store.get_release_summary
+    reads = []
+    def tracked(application_id, release_digest):
+        reads.append((application_id, release_digest))
+        return original(application_id, release_digest)
+    monkeypatch.setattr(store, "get_release_summary", tracked)
+    monkeypatch.setattr(store, "list_releases", lambda *_: pytest.fail("page repair scanned release history"))
+    rows = sdk.list_applications(view="summary", limit=1)
+    assert rows[0]["installed_release"]["release_digest"] == stable
+    assert reads == [("alpha", stable)]
+
+
+def test_channel_and_installation_change_page_membership_without_rebuild(catalog):
+    store, projection, _ = catalog
+    assert identities(sdk.list_applications(view="summary", limit=10, catalog_only=True))[0][0] == "alpha"
+    channels = store.get_channels("alpha")
+    stable = channels["channels"]["stable"]
+    store.set_channel("alpha", "stable", None, expected_release_digest=stable)
+    assert sdk.list_applications(view="summary", limit=10, catalog_only=True) == []
+    store.set_channel("alpha", "stable", stable, expected_release_digest=None)
+    assert identities(sdk.list_applications(view="summary", limit=10, catalog_only=True))[0][0] == "alpha"
+    assert projection.navigation.diagnostics()["pending_intents"] == 0
+
+
+def test_dirty_catalog_cut_is_not_an_empty_page(catalog):
+    store, projection, _ = catalog
+    definition = store.get_application("alpha")
+    navigation = projection.navigation
+    # Simulate a crash after the recoverable obligation, before the source effect.
+    navigation.begin_definition("alpha", replace(definition, revision=2))
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.list_applications(view="summary", limit=3)
+    assert navigation.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    assert sdk.list_applications(view="summary", limit=3)
+
+
+def test_missing_current_header_leaves_owner_effect_pending_until_repair(catalog):
+    store, projection, _ = catalog
+    # Synthetic damaged derived row, never an authority edit.
+    with sqlite3.connect(projection.db_path) as con:
+        with projection._ignore_missing_fts(con):
+            con.execute("""DELETE FROM application_index_fts WHERE rowid IN (
+                SELECT rowid FROM application_index WHERE source_kind='application_store' AND application_id='alpha')""")
+        con.execute("DELETE FROM application_index WHERE source_kind='application_store' AND application_id='alpha'")
+    current = store.get_installation("alpha")
+    changed = replace(current, revision=current.revision + 1, status="degraded")
+    assert store.save_installation(changed, expected_revision=current.revision) == changed
+    assert store.get_installation("alpha") == changed
+    assert projection.navigation.diagnostics()["pending_intents"] == 1
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.list_applications(view="summary", limit=3)
+    projection.navigation.rebuild(store)
+    assert projection.navigation.diagnostics()["pending_intents"] == 0
+    assert sdk.list_applications(view="summary", limit=3)
+
+
+def test_existing_mcp_page_uses_index_and_reports_unavailable_not_absence(catalog, monkeypatch):
+    from adaos.services.root_mcp import applications_plane
+    from adaos.services.root_mcp_errors import RootMcpToolError
+
+    store, projection, service = catalog
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("MCP expanded the entire catalog"))
+    handler = applications_plane.handlers()["applications.list"]
+    result = handler({"view": "summary", "limit": 2, "offset": 0}, dry_run=True)
+    assert len(result["applications"]) == 2
+    assert result["page"]["has_more"]
+    current = store.get_application("alpha")
+    projection.navigation.begin_definition("alpha", replace(current, revision=2))
+    with pytest.raises(RootMcpToolError) as unavailable:
+        handler({"view": "summary", "limit": 2}, dry_run=True)
+    assert unavailable.value.code == "application_registry_unavailable"
+    assert unavailable.value.details == {"reason_code": "catalog_projection_pending", "retryable": True}
+
+
+def test_catalog_cut_includes_the_workspace_compatibility_projection(catalog):
+    store, projection, service = catalog
+    nav = projection.navigation
+    previous = nav.current_generation()
+    projects = store.state_dir.parent / "projects"
+    _write_project(projects, _project("new_legacy", "scenario:new_legacy"))
+    projection.rebuild_workspace_projects(
+        projects, parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes(),
+    )
+    assert not nav.catalog_cut_current(previous)
+    assert "new_legacy" in [row[0] for row in identities(sdk.list_applications(view="summary", limit=50))]
+
+
+def test_managed_owner_relation_uses_index_without_weakening_write_invariants(catalog, monkeypatch):
+    store, projection, _ = catalog
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "list_applications", lambda: pytest.fail("owner query scanned unrelated definitions"))
+        assert [value.application_id for value in store.list_managed_applications("alpha")] == ["managed"]
+    # Retirement/deletion still use the file owner checks, not a projected
+    # absence as permission to violate the aggregate invariant.
+    current = store.get_application("alpha")
+    with pytest.raises(Exception, match="managed Projects"):
+        store.save_application(replace(current, lifecycle="retired", revision=2), expected_revision=1)

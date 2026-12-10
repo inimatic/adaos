@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -179,3 +180,73 @@ def test_dev_bucket_transition_detects_test_mutation_before_activation(
         match="skill memory changed",
     ):
         lifecycle.prepare(mutating_prepare)
+
+
+def _empty_legacy_native_transition(tmp_path: Path):
+    skills = tmp_path / "dev" / "sn_test" / "skills"
+    skills.mkdir(parents=True)
+    env = SkillRuntimeEnvironment(skills_root=skills, skill_name="recipes_skill")
+    env.prepare_version("1.0.2")
+    manifest_path = env.build_slot_paths("1.0.2", env.read_active_slot("1.0.2")).resolved_manifest
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps({"name": "recipes_skill", "version": "1.0.2"}), encoding="utf-8")
+    source = env.data_root("1.0.2")
+    log = source / "logs" / "tests.dev.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("retained Core DEV qualification", encoding="utf-8")
+    target = {
+        "name": "recipes_skill", "version": "1.1.0",
+        "data_lifecycle": {
+            "schema": "adaos.skill.data_lifecycle.v1", "execution": "native_tools",
+            "databases": [{"path": "planner.sqlite3", "migrations": [{
+                "version": 1, "name": "planning_state",
+                "statements": ["CREATE TABLE IF NOT EXISTS planning_state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)"],
+            }]}],
+            "state_files": [{"path": "recipes.json", "format": "json", "max_bytes": 16777216}],
+        },
+    }
+    def admission():
+        return LocalDevSkillDataLifecycle(private_root=tmp_path, skills_root=skills,
+            skill_id="recipes_skill", target_version="1.1.0", target_manifest=target, request_id="task.empty-dev")
+    return env, source, log, target, admission
+
+
+def test_empty_legacy_dev_source_can_introduce_native_database_without_adopting_test_log(tmp_path):
+    env, source, log, target, admission = _empty_legacy_native_transition(tmp_path)
+    lifecycle = admission()
+    assert lifecycle.legacy_empty_source
+    assert lifecycle.contract_payload["legacy_empty_source"] is True
+    def prepare():
+        assert is_adopted_native_data(env.data_root("1.1.0"), target)
+        with sqlite3.connect(env.data_root("1.1.0") / "planner.sqlite3") as db:
+            assert db.execute("SELECT COUNT(*) FROM planning_state").fetchone()[0] == 0
+            assert db.execute("SELECT version FROM adaos_schema_migrations").fetchone()[0] == 1
+        return SimpleNamespace(version="1.1.0", slot="B", resolved_manifest=tmp_path / "resolved.json")
+    prepared, evidence = lifecycle.prepare(prepare)
+    assert evidence.transfer_receipt["legacy_empty_source"] is True
+    assert evidence.transfer_receipt["state_files"]["recipes.json"] == {"present": False}
+    assert log.read_text(encoding="utf-8") == "retained Core DEV qualification"
+    assert not (source / "planner.sqlite3").exists()
+    assert not (env.data_root("1.1.0") / "logs" / "tests.dev.log").exists()
+    lifecycle.complete(prepared=prepared, active_slot="B",
+                       runtime_status={"ready": True, "active": True, "version": "1.1.0"})
+
+
+@pytest.mark.parametrize("path", ["recipes.json", "planner.sqlite3", "files/unknown"])
+def test_empty_legacy_dev_source_refuses_any_application_owned_data_even_if_target_declares_it(tmp_path, path):
+    _env, source, _log, _target, admission = _empty_legacy_native_transition(tmp_path)
+    file = source / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(b"must be preserved by an explicit adoption contract")
+    with pytest.raises(ValueError, match="Undeclared runtime data"):
+        admission()
+    assert file.read_bytes() == b"must be preserved by an explicit adoption contract"
+
+
+def test_empty_source_admission_is_rechecked_before_transfer(tmp_path):
+    env, source, _log, _target, admission = _empty_legacy_native_transition(tmp_path)
+    lifecycle = admission()
+    (source / "recipes.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Undeclared runtime data"):
+        lifecycle.prepare(lambda: pytest.fail("new legacy data requires its own adoption contract"))
+    assert not (env.data_root("1.1.0") / "planner.sqlite3").exists()

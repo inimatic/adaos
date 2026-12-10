@@ -173,17 +173,18 @@ def _patch_reload_dependencies(
     )
 
 
-def _pair_preview(target):
+def _pair_preview(source):
     from adaos.services.workspaces.relations import WebspaceRelationshipRegistry, BUILDER_PROJECT_PREVIEW
 
-    ensure_workspace("preview-owner")
-    WebspaceRelationshipRegistry().ensure(
-        "preview-owner", purpose=BUILDER_PROJECT_PREVIEW, legacy_target_webspace_id=target,
+    ensure_workspace(source)
+    relation, _ = WebspaceRelationshipRegistry().ensure(
+        source, purpose=BUILDER_PROJECT_PREVIEW,
     )
+    return relation.target_webspace_id
 
 
 def test_webspace_service_create_persists_manifest(monkeypatch) -> None:
-    _pair_preview("prompt-lab")
+    preview = _pair_preview("prompt-lab")
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:
         return None
 
@@ -195,14 +196,14 @@ def test_webspace_service_create_persists_manifest(monkeypatch) -> None:
 
     info = asyncio.run(
         webspace_runtime_module.WebspaceService().create(
-            "prompt-lab",
+            preview,
             "Prompt Lab",
             scenario_id="prompt_engineer_scenario",
             dev=True,
         )
     )
 
-    row = get_workspace("prompt-lab")
+    row = get_workspace(preview)
     assert row is not None
     assert row.kind == "dev"
     assert row.home_scenario == "prompt_engineer_scenario"
@@ -215,7 +216,7 @@ def test_webspace_service_create_persists_manifest(monkeypatch) -> None:
 
 
 def test_webspace_service_list_filters_by_manifest_kind(monkeypatch) -> None:
-    _pair_preview("dev-space")
+    preview = _pair_preview("dev-space")
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:
         return None
 
@@ -227,10 +228,10 @@ def test_webspace_service_list_filters_by_manifest_kind(monkeypatch) -> None:
 
     service = webspace_runtime_module.WebspaceService()
     asyncio.run(service.create("regular-space", "Regular Space", scenario_id="web_desktop", dev=False))
-    asyncio.run(service.create("dev-space", "Prompt Lab", scenario_id="prompt_engineer_scenario", dev=True))
+    asyncio.run(service.create(preview, "Prompt Lab", scenario_id="prompt_engineer_scenario", dev=True))
 
     set_workspace_manifest(
-        "dev-space",
+        preview,
         display_name="Prompt Lab",
         kind="dev",
         source_mode="dev",
@@ -241,12 +242,12 @@ def test_webspace_service_list_filters_by_manifest_kind(monkeypatch) -> None:
     dev_ids = {item.id for item in service.list(mode="dev")}
 
     assert "regular-space" in workspace_ids
-    assert "dev-space" not in workspace_ids
-    assert "dev-space" in dev_ids
+    assert preview not in workspace_ids
+    assert preview in dev_ids
 
 
 def test_webspace_listing_exposes_manifest_metadata(monkeypatch) -> None:
-    _pair_preview("metadata-space")
+    preview = _pair_preview("metadata-space")
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:
         return None
 
@@ -257,14 +258,14 @@ def test_webspace_listing_exposes_manifest_metadata(monkeypatch) -> None:
     monkeypatch.setattr(webspace_runtime_module, "_sync_webspace_listing", _fake_sync_listing)
 
     service = webspace_runtime_module.WebspaceService()
-    asyncio.run(service.create("metadata-space", "Metadata Space", scenario_id="prompt_engineer_scenario", dev=True))
+    asyncio.run(service.create(preview, "Metadata Space", scenario_id="prompt_engineer_scenario", dev=True))
     set_workspace_home_scenario_ref_overlay(
-        "metadata-space",
+        preview,
         {"scenario_id": "prompt_engineer_scenario", "node_id": "member-01", "node_label": "Edge One"},
     )
 
     items = {item["id"]: item for item in webspace_runtime_module._webspace_listing()}
-    row = items["metadata-space"]
+    row = items[preview]
 
     assert row["title"] == "DEV: Metadata Space"
     assert row["kind"] == "dev"
@@ -410,6 +411,59 @@ def test_deferred_current_scenario_overlay_retries_sqlite_lock(monkeypatch) -> N
     assert snapshot["overlay_inflight_total"] == 0
     assert snapshot["overlay_retry_total"] >= baseline["overlay_retry_total"] + 1
     assert snapshot["overlay_recovered_total"] >= baseline["overlay_recovered_total"] + 1
+
+
+def test_confirmed_selection_retry_is_bound_to_actual_commit_not_newer_intent(monkeypatch):
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = "manifest-confirmed-selector-retry"
+    ensure_workspace(webspace_id)
+    workspace_index_module.set_workspace_manifest(webspace_id, home_scenario="web_desktop")
+    workspace_index_module.set_workspace_current_scenario_overlay(webspace_id, "web_desktop")
+    workspace_index_module.set_workspace_pinned_applications_overlay(webspace_id, ["pin-preserved"])
+    assert convergence.claim_navigation(
+        webspace_id, "nav:confirmed", target=convergence.NavigationTarget("editor", set_home=True),
+    )
+    receipt = convergence.confirm_navigation_selection(webspace_id, "nav:confirmed", "editor")
+    original = workspace_index_module._set_workspace_current_scenario_overlay
+    queued = []
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(workspace_index_module, "_set_workspace_current_scenario_overlay", locked)
+    monkeypatch.setattr(workspace_index_module, "_enqueue_current_scenario_overlay",
+                        lambda webspace, pending: queued.append((webspace, pending)))
+    result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    assert result["state"] == "deferred"
+    assert result["pending"] is True
+    assert queued[0][1].selector_receipt == receipt
+    assert get_workspace(webspace_id).current_scenario_overlay == "web_desktop"
+    assert get_workspace(webspace_id).home_scenario == "web_desktop"
+    assert convergence.claim_navigation(
+        webspace_id, "nav:rejected", target=convergence.NavigationTarget("missing"),
+    )
+    assert convergence.reject_navigation_before_materialization(webspace_id, "nav:rejected")
+    monkeypatch.setattr(workspace_index_module, "_set_workspace_current_scenario_overlay", original)
+    workspace_index_module._persist_navigation_selector(receipt)
+    row = get_workspace(webspace_id)
+    assert row.current_scenario_overlay == "editor" and row.home_scenario == "editor"
+    assert row.pinned_applications_overlay == ["pin-preserved"]
+    assert convergence.navigation_selector_persistence(webspace_id, "nav:confirmed")["state"] == "ready"
+
+    assert convergence.claim_navigation(
+        webspace_id, "nav:home", target=convergence.NavigationTarget("editor", home_navigation=True),
+    )
+    latest = convergence.confirm_navigation_selection(webspace_id, "nav:home", "editor")
+    with pytest.raises(convergence.NavigationSuperseded):
+        workspace_index_module._persist_navigation_selector(receipt)
+    assert workspace_index_module.apply_navigation_selector_receipt(latest)["state"] == "ready"
+    row = get_workspace(webspace_id)
+    assert row.current_scenario_overlay is None and row.home_scenario == "editor"
+    assert row.pinned_applications_overlay == ["pin-preserved"]
+    workspace_index_module.set_workspace_current_scenario_overlay(webspace_id, "manual-recovery")
+    with pytest.raises(convergence.NavigationSuperseded):
+        workspace_index_module._persist_navigation_selector(latest)
 
 
 def test_operational_state_ignores_stale_live_current_when_manifest_home_is_explicit(monkeypatch) -> None:

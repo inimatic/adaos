@@ -48,7 +48,8 @@ class ApplicationRuntimeChannel:
         if not application_id:
             raise ValueError("Application identity is required")
         self.application_id = application_id
-        self.path = Path(state_dir) / "applications/runtime_channels" / (
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / "applications/runtime_channels" / (
             hashlib.sha256(application_id.encode("utf-8")).hexdigest() + ".sqlite3")
 
     def _decode(self, raw: str) -> tuple[RuntimeSelection, ...]:
@@ -88,14 +89,43 @@ class ApplicationRuntimeChannel:
         exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'").fetchone()
         if exists:
             return
-        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("BEGIN EXCLUSIVE")
         try:
             connection.execute("CREATE TABLE IF NOT EXISTS channel (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL)")
             connection.execute("INSERT OR IGNORE INTO channel VALUES (1, ?)", (self._encode(legacy),))
-            connection.commit()
+            # Another initializer may have won before the exclusive lock.
+            # Project the actual authority row, not the caller's legacy copy.
+            actual = self._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            self._commit_selection(connection, actual, write_document=False)
         except BaseException:
             connection.rollback()
             raise
+
+    def _commit_selection(
+        self, connection: sqlite3.Connection, values: Sequence[RuntimeSelection],
+        *, write_document: bool = True,
+    ) -> None:
+        """Commit the channel and its recoverable APREG update obligation.
+
+        All callers hold the exclusive channel transaction. Transition
+        completion may already be staged in that same transaction. The
+        addressed projection intent is durable *before* either becomes
+        authoritative; application of the exact committed values is derived.
+        """
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        self._validate(values)
+        projection = ApplicationRegistryProjection(self.state_dir).navigation
+        try:
+            descriptor = projection.prepare_selection_interface(self.application_id, values)
+            intent = projection.begin_selection(self.application_id, descriptor, selections=values)
+        except NavigationProjectionUnavailable as exc:
+            raise RuntimeChannelConflict("Application registry update obligation unavailable") from exc
+        if write_document:
+            connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode(values),))
+        connection.commit()
+        projection.finish_selection(intent, values, descriptor)
 
     def read(self) -> tuple[RuntimeSelection, ...] | None:
         if not self.path.is_file():
@@ -116,7 +146,8 @@ class ApplicationRuntimeChannel:
 
     @classmethod
     def read_catalog_snapshot(
-        cls, state_dir: Path, *, include_pending: bool = False
+        cls, state_dir: Path, *, include_pending: bool = False,
+        pending_application_ids: set[str] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...], frozenset[str]]:
         """Read selections, transition targets and empty-channel identities once.
 
@@ -126,6 +157,8 @@ class ApplicationRuntimeChannel:
         values = []
         targets = []
         identities = set()
+        if pending_application_ids is not None:
+            pending_application_ids.clear()
         # The channel root is local authority, not an untrusted path.  Resolve
         # it lexically once; resolving every SQLite file performs avoidable
         # filesystem realpath work and was visible as an owner-loop stall.
@@ -145,8 +178,15 @@ class ApplicationRuntimeChannel:
                         raise RuntimeChannelConflict("Application channel path identity mismatch")
                     values.extend(channel._decode(row[0]))
                     identities.add(identity)
-                    if include_pending and connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'").fetchone():
-                        for pending in cls._pending_transitions(connection):
+                    if (include_pending or pending_application_ids is not None) and connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'"
+                    ).fetchone():
+                        pending_records = cls._pending_transitions(connection)
+                        if pending_records and pending_application_ids is not None:
+                            # A retirement/restoration without a target still
+                            # has a real transition fence for this channel.
+                            pending_application_ids.add(identity)
+                        for pending in pending_records if include_pending else ():
                             if not pending.get("intent", {}).get("target"):
                                 # Retirement/restoration journals fence the
                                 # existing channel but introduce no Trial target.
@@ -195,8 +235,7 @@ class ApplicationRuntimeChannel:
                                    updated_at=value.updated_at)
                 projected.append(item)
             projected.append(value)
-            connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode(projected),))
-            connection.commit()
+            self._commit_selection(connection, projected)
             return value
 
     def retire(self, *, legacy: Sequence[RuntimeSelection] = ()) -> None:
@@ -206,10 +245,37 @@ class ApplicationRuntimeChannel:
             self._initialize(connection, legacy)
             connection.execute("BEGIN EXCLUSIVE")
             self._assert_available(connection)
-            connection.execute(
-                "UPDATE channel SET document=? WHERE id=1", (self._encode(()),)
-            )
-            connection.commit()
+            self._commit_selection(connection, ())
+
+    def detach_redundant_placement(
+        self, expected: RuntimeSelection, *, legacy: Sequence[RuntimeSelection] = (),
+    ) -> str:
+        """Remove one exact redundant placement, never retire the chosen edition.
+
+        The compatibility channel still represents its selected edition through
+        at least one placement. Until that selection has its independent
+        authority, the last placement is an explicit retained anchor.
+        """
+        if expected.application_id != self.application_id:
+            raise RuntimeChannelConflict("Placement belongs to a different Application")
+        if not self.path.is_file() and not legacy:
+            return "absent"
+        with self._connection() as connection:
+            self._initialize(connection, legacy)
+            connection.execute("BEGIN EXCLUSIVE")
+            self._assert_available(connection)
+            values = self._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            current = next((item for item in values if item.webspace_id == expected.webspace_id), None)
+            if current is None:
+                connection.rollback()
+                return "absent"
+            if current != expected:
+                raise RuntimeChannelConflict("Application placement changed before detachment")
+            if len(values) <= 1:
+                connection.rollback()
+                return "channel_anchor_retained"
+            self._commit_selection(connection, [item for item in values if item.webspace_id != expected.webspace_id])
+            return "detached"
 
     def pending_transitions(self) -> tuple[dict, ...]:
         """Read persisted execution fences without creating channel state."""
@@ -222,20 +288,36 @@ class ApplicationRuntimeChannel:
 
     @contextmanager
     def execution(self, runtime_root_ref: str, release_digest: str, *,
-                  legacy: Sequence[RuntimeSelection] = (), unplaced_home_read: str = "") -> Iterator[None]:
+                  legacy: Sequence[RuntimeSelection] = (), unplaced_home_read: str = "",
+                  expected_selection: tuple[str, int, str] | None = None) -> Iterator[None]:
+        if expected_selection is not None and not self.path.is_file():
+            raise RuntimeChannelConflict("Admitted runtime channel is missing")
         with self._connection() as connection:
-            self._initialize(connection, legacy)
+            if expected_selection is not None:
+                if not connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
+                ).fetchone():
+                    raise RuntimeChannelConflict("Admitted runtime channel is missing")
+            else:
+                self._initialize(connection, legacy)
             connection.execute("BEGIN")
             self._assert_available(connection)
-            values = self._decode(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            record = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+            if record is None:
+                raise RuntimeChannelConflict("Application channel record is missing")
+            values = self._decode(record[0])
             selected = bool(values) and all(
                 item.runtime_root_ref == runtime_root_ref and item.release_digest == release_digest for item in values)
+            if expected_selection is not None and not any(
+                (item.webspace_id, item.revision, item.source) == expected_selection for item in values
+            ):
+                raise RuntimeChannelConflict("Admitted runtime selection changed")
             # A verified read of installed Home can share this lease while a
             # Trial is selected in other rooms. Pending cutovers fence both.
             home_read = (self.application_id == "web_desktop" and runtime_root_ref == "workspace"
                          and bool(unplaced_home_read and values)
                          and all(item.source == "local_trial" and item.webspace_id != unplaced_home_read for item in values))
-            if not selected and not home_read:
+            if not selected and (expected_selection is not None or not home_read):
                 raise RuntimeChannelConflict("This Application runtime is inactive; reopen the selected channel")
             yield
             connection.rollback()

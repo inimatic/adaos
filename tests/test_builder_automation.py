@@ -3451,9 +3451,11 @@ def test_manifest_guard_retries_same_candidate_before_model_without_waiver(
     assert checkpoint["allow_large_manifest_rewrite"] is True
 
 
+@pytest.mark.parametrize("model_required", [False, True])
 def test_initial_manifest_guard_failure_preserves_its_own_candidate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    model_required: bool,
 ) -> None:
     service = _service(tmp_path)
     task_id = "task.initial-manifest-candidate"
@@ -3478,6 +3480,12 @@ def test_initial_manifest_guard_failure_preserves_its_own_candidate(
             "failure_history": [
                 {
                     "failure_id": "failure.initial-manifest",
+                    **({"stage": "deterministic_validation", "details": {
+                        "classification": {
+                            "schema": "adaos.builder.failure_classification.v1",
+                            "model_rerun_required": True,
+                        },
+                    }} if model_required else {}),
                     "message": (
                         "RuntimeError: Generated project validation failed: large "
                         "declarative manifest rewrite is not admitted for this "
@@ -3505,8 +3513,76 @@ def test_initial_manifest_guard_failure_preserves_its_own_candidate(
     assert checkpoint is not None
     assert checkpoint["source_task_id"] == task_id
     assert checkpoint["failure_id"] == "failure.initial-manifest"
-    assert checkpoint["reason"] == "manifest_scope_requalified_after_guard"
-    assert automation_module._continuation_allows_large_manifest_rewrite(checkpoint)
+    assert checkpoint["reason"] == (
+        "deterministic_validation_failure" if model_required else "manifest_scope_requalified_after_guard"
+    )
+    assert checkpoint["mode"] == (
+        "resume_preserved_candidate" if model_required else "validate_preserved_candidate"
+    )
+    assert automation_module._continuation_allows_large_manifest_rewrite(checkpoint) is not model_required
+
+
+@pytest.mark.parametrize("sdk_refresh", [False, True])
+def test_failed_validation_only_descendant_keeps_required_model_repair_and_source_guard(tmp_path, monkeypatch, sdk_refresh):
+    service = _service(tmp_path)
+    source_id, child_id = "task.source-repair", "task.validation-only"
+    contract = automation_module._continuation_contract()
+    source_contract = {**contract, "sdk_contract_digest": "sha256:" + "a" * 64} if sdk_refresh else contract
+    source_failure = {
+        "failure_id": "failure.source",
+        "stage": "deterministic_validation",
+        "message": "Generated project validation failed: large declarative manifest rewrite is not admitted",
+        "details": {"classification": {
+            "schema": "adaos.builder.failure_classification.v1",
+            "candidate_checkpoint_ready": True,
+            "model_rerun_required": True,
+        }},
+    }
+    child_failure = {
+        "failure_id": "failure.import",
+        "stage": "workspace_preparing",
+        "failure_class": "policy_failure",
+        "message": "large declarative manifest rewrite is not admitted",
+    }
+    tasks = {
+        source_id: {"status": "failed", "failure_history": [source_failure]},
+        child_id: {"status": "failed", "failure_history": [child_failure]},
+    }
+    for task_id in tasks:
+        root = service.runs_root / task_id
+        (root / "workspace" / ".git").mkdir(parents=True)
+        (root / "input").mkdir()
+        artifacts = {"continuation_contract": source_contract}
+        if task_id == child_id:
+            artifacts["continuation_checkpoint"] = {
+                "mode": "validate_preserved_candidate",
+                "model_policy": "forbid",
+                "reason": "deterministic_validation_failure",
+                "source_task_id": source_id,
+                "failure_id": "failure.source",
+                "continuation_contract": source_contract,
+            }
+        (root / "input" / "assignment.json").write_text(
+            json.dumps({"realize_request": {"artifacts": artifacts}}), encoding="utf-8")
+    service.factory = SimpleNamespace(read_task=tasks.__getitem__)
+    monkeypatch.setattr(automation_module, "_preserved_candidate_has_changes",
+                        lambda root: root.name == source_id)
+    monkeypatch.setattr(automation_module, "_preserved_candidate_changed_paths",
+                        lambda root: ["scenarios/recipes/scenario.json"] if root.name == source_id else [])
+    checkpoint = service._budget_continuation_checkpoint({
+        "current_task_id": child_id, "task_history": [source_id, child_id],
+    })
+    assert checkpoint["source_task_id"] == source_id
+    assert checkpoint["trigger_failure_id"] == "failure.import"
+    assert checkpoint["mode"] == "resume_preserved_candidate"
+    assert checkpoint["source_continuation_contract"] == source_contract
+    assert checkpoint["continuation_contract"] == contract
+    assert checkpoint.get("model_policy") != "forbid"
+    assert not automation_module._continuation_allows_large_manifest_rewrite(checkpoint)
+    assert automation_module._retained_retry_brief({
+        "last_execution_brief": automation_module._PRESERVED_VALIDATION_INSTRUCTION,
+        "implementation_brief": "Keep the approved application requirements.",
+    }, checkpoint) == "Keep the approved application requirements."
 
 
 def test_structured_manifest_conflict_skips_the_extra_model_retry(
@@ -5192,6 +5268,183 @@ def test_retry_after_validation_stop_revalidates_without_reapplying_edits(tmp_pa
     assert result["model_started"] is False and result["retried_unchanged_request"] is True
 
 
+def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    classification = {
+        "schema": "adaos.builder.failure_classification.v1",
+        "candidate_checkpoint_ready": True,
+        "model_rerun_required": True,
+    }
+    failure = {
+        "stage": "deterministic_validation",
+        "failure_class": "application_failure",
+        "message": "Generated project validation failed: source boundary rejected a field deletion",
+        "details": {"classification": classification},
+    }
+    run = service.runs_root / "task.source-failure"
+    (run / "runtime").mkdir(parents=True)
+    (run / "runtime" / "state.json").write_text(json.dumps({
+        "status": "failed", "stage": "deterministic_validation",
+        "error": failure["message"], "classification": classification,
+    }), encoding="utf-8")
+    observed = {
+        "status": "failed", "current_task_id": "task.source-failure",
+        "last_failure": failure, "last_execution_brief": "Approved scope",
+    }
+    monkeypatch.setattr(type(service), "get_session", lambda *_: observed)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _self, value: value)
+    monkeypatch.setattr(type(service), "_workflow", lambda _self:
+                        SimpleNamespace(describe=lambda *_: {"active_phase": "automation"}))
+    monkeypatch.setattr(type(service), "_save_session", lambda *_: None)
+    monkeypatch.setattr(type(service), "validate_preserved_candidate",
+                        lambda *_args, **_kwargs: pytest.fail("Source failure requires a repair"))
+    calls = []
+    monkeypatch.setattr(type(service), "submit_turn",
+                        lambda _self, **kwargs: calls.append(kwargs) or {"status": "automation_queued"})
+    result = service.retry_failed(object_type="scenario", object_id="recipes")
+    assert result["retried_unchanged_request"] is True
+    assert len(calls) == 1 and calls[0]["text"] == _UNCHANGED_RETRY_INSTRUCTION
+
+
+@pytest.mark.parametrize("amended", [False, True])
+@pytest.mark.parametrize("stage", ["activation", "candidate_materialization", "trial_projection"])
+def test_retry_after_dev_activation_failure_reuses_completed_task_only_for_same_reviewed_scope(tmp_path, monkeypatch, amended, stage):
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    issue = {"issue_id": "I-1", "title": "Keep records", "lane": "automation",
+             "acceptance_criteria": ["Preserve the original records."], "source_message_ids": ["message.1"],
+             "structural_status": "active", "status": "open"}
+    prior_change = {"change_id": "CH-1", "issues": [issue]}
+    current_change = {"change_set_id": "CH-1", "issues": [
+        {**issue, "status": "resolved"},
+        *([{"issue_id": "I-2", "title": "Extra check", "lane": "automation",
+             "acceptance_criteria": ["New authored requirement."]}] if amended else []),
+    ]}
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    session = {
+        "status": "failed", "current_task_id": task_id,
+        "last_failure": {"stage": stage}, "last_execution_brief": "Approved",
+        "last_result": result,
+        "task": {"status": "completed", "task_id": task_id, "result": result,
+                 "realize_request": {"artifacts": {"change_set": prior_change}}},
+        "completion_readiness": {"stage": stage, "task_id": task_id, "ok": False},
+    }
+    if stage == "trial_projection":
+        error = "SourceValidationEnvironmentChanged: Core or test environment changed during validation; package result not reusable"
+        session["last_failure"]["message"] = error
+        session["completion_readiness"]["error"] = error
+    monkeypatch.setattr(type(service), "get_session", lambda *_: session)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _self, value: value)
+    monkeypatch.setattr(type(service), "_workflow", lambda _self:
+                        SimpleNamespace(describe=lambda *_: {"active_phase": "automation", "change": current_change}))
+    monkeypatch.setattr(type(service), "_save_session", lambda *_: None)
+    calls = []
+    monkeypatch.setattr(type(service), "recover_validated_result", lambda _self, **kw:
+                        calls.append(("recover", kw)) or {"status": "automation_recovery_queued"})
+    monkeypatch.setattr(type(service), "submit_turn", lambda _self, **kw:
+                        calls.append(("model", kw)) or {"status": "automation_queued"})
+    outcome = service.retry_failed(object_type="scenario", object_id="recipes")
+    assert calls[0][0] == ("model" if amended else "recover")
+    assert outcome["status"] == ("automation_queued" if amended else "automation_recovery_queued")
+    if not amended:
+        assert outcome["model_started"] is False
+
+
+@pytest.mark.parametrize("failure_kind", ["structured_environment", "legacy_environment", "source_tests"])
+def test_trial_recovery_offer_distinguishes_changed_environment_from_source_defect(tmp_path, monkeypatch, failure_kind):
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    change = {"change_id": "CH-1", "issues": [{
+        "issue_id": "I-1", "title": "Keep period data", "lane": "automation",
+        "acceptance_criteria": ["Preserve existing periods."], "status": "resolved",
+    }]}
+    error = (
+        "SourceValidationTestsFailed: Frozen Project tests failed"
+        if failure_kind == "source_tests" else
+        "SourceValidationEnvironmentChanged: Core or test environment changed during validation; package result not reusable"
+    )
+    failure = {"stage": "trial_projection", "message": error}
+    if failure_kind == "structured_environment":
+        failure["details"] = {
+            "reason": "project_source_validation_environment_changed",
+            "preserved_task_id": task_id, "model_rerun_required": False,
+        }
+        # The structured reason remains authoritative when the user-facing
+        # message is translated or shortened.
+        failure["message"] = "Repeat checks for saved candidate"
+    session = {
+        "status": "failed", "current_task_id": task_id, "last_result": result,
+        "task": {"task_id": task_id, "status": "completed", "result": result,
+                 "realize_request": {"artifacts": {"change_set": change}}},
+        "completion_readiness": {"stage": "trial_projection", "task_id": task_id,
+                                 "ok": False, "error": error},
+        "last_failure": failure,
+    }
+    monkeypatch.setattr(type(service), "_workflow", lambda _self:
+                        SimpleNamespace(describe=lambda *_: {"change": change}))
+    offer = service.retained_recovery_offer("scenario", "recipes", session=session)
+    if failure_kind == "source_tests":
+        assert offer is None
+    else:
+        assert offer["task_id"] == task_id and offer["model_policy"] == "forbid"
+        assert offer["recovery_command"] == "recover_validated_result"
+        assert offer["failed_stage"] == "trial_projection"
+
+
+def test_changed_trial_validation_gate_does_not_request_source_repair(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    monkeypatch.setattr(type(service), "_workflow", lambda self:
+                        SimpleNamespace(describe=lambda *_: {}))
+    error = "SourceValidationEnvironmentChanged: Core or test environment changed during validation; package result not reusable"
+    session = {
+        "object_type": "scenario", "object_id": "recipes", "current_task_id": "task.validated",
+        "completion_readiness": {"stage": "trial_projection", "error": error},
+        "last_failure": {"stage": "trial_projection", "message": error},
+    }
+    report = service._report_publication_gate_failure(session, gate="trial_projection", error=error)
+    ticket = report["ticket"]
+    assert ticket["policy"]["run_policy"] == "retry_validation"
+    assert ticket["policy"]["autonomous_repair_eligible"] is False
+    assert ticket["policy"]["design_time_fixable"] is False
+    assert ticket["metadata"]["requires_user_action"] is False
+    assert ticket["metadata"]["validation_recovery"]["model_rerun_required"] is False
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_signed_forge_recovery_cannot_fall_through_to_model_retry(tmp_path, monkeypatch, changed):
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    session = {
+        "status": "failed", "current_task_id": task_id, "change_id": "checkpoint-original",
+        "task": {"task_id": task_id, "status": "completed", "result": result},
+        "last_result": result,
+        "last_failure": {"stage": "forge_checkpoint", "details": {
+            "preserved_task_id": task_id, "recovery_command": "reconcile_checkpoint", "model_rerun_required": False}},
+        "completion_readiness": {"task_id": task_id, "stage": "forge_checkpoint", "ok": False,
+                                 "vcs_checkpoints": [{"ok": False, "recovery": {"write_outcome": "not_started"}}]},
+    }
+    offer = service.retained_recovery_offer("scenario", "recipes", session=session)
+    assert offer["task_id"] == task_id and offer["model_policy"] == "forbid"
+    assert offer["write_outcome"] == "not_started"
+    if changed:
+        session["current_task_id"] = "task.other"
+    monkeypatch.setattr(type(service), "get_session", lambda *_: session)
+    calls = []
+    monkeypatch.setattr(type(service), "reconcile_checkpoint", lambda _self, **kw:
+                        calls.append(kw) or {"status": "automation_recovery_queued"})
+    monkeypatch.setattr(type(service), "submit_turn", lambda *_a, **_kw: pytest.fail("New model work is forbidden"))
+    if changed:
+        with pytest.raises(ValueError, match="retained recovery changed"):
+            service.retry_failed(object_type="scenario", object_id="recipes", expected_retained_recovery=offer)
+        assert calls == []
+    else:
+        receipt = service.retry_failed(object_type="scenario", object_id="recipes", expected_retained_recovery=offer)
+        assert receipt["model_started"] is False
+        assert calls[0]["expected_retained_recovery"] == offer
+
+
 @pytest.mark.parametrize("retained_scope", [False, True])
 @pytest.mark.parametrize("repair", [False, True])
 def test_preserved_candidate_validation_submits_successor_with_no_model_policy(
@@ -6137,6 +6390,19 @@ def test_core_unblocked_dev_ticket_resume_reuses_waiting_session(
     assert submitted[0]["workflow_transition_count"] == int(failed_task != "task.current")
     assert submitted[0]["execution_budget"]["max_tokens"] == 24000
     assert result["resumed_core_unblocked_dev_ticket"] is True
+
+
+def test_publisher_continuation_inherits_actual_wall_time_and_preserves_its_token_limit():
+    from adaos.services.builder.automation import _continuation_execution_budget
+    from adaos.services.skill_factory import DEFAULT_TASK_TIMEOUT_SECONDS
+    budget = {"source": "publisher_iteration", "max_tokens": 300000}
+    session = {"execution_budget": budget, "current_task_id": "t1", "task": {"task_id": "t1", "timeout_seconds": 900}}
+    continued = _continuation_execution_budget(budget, session)
+    assert continued["max_wall_seconds"] == 900 and continued["max_model_tokens"] == 300000
+    assert _continuation_execution_budget(budget, {})["max_wall_seconds"] == DEFAULT_TASK_TIMEOUT_SECONDS
+    assert _continuation_execution_budget({**budget, "max_wall_seconds": 600}, session)["max_wall_seconds"] == 600
+    with pytest.raises(ValueError, match="between 60 and 86400"):
+        _continuation_execution_budget({**budget, "max_wall_seconds": 0}, session)
 
 
 def test_terminal_codex_usage_reports_live_budget_estimate(tmp_path: Path) -> None:
@@ -7242,6 +7508,37 @@ def test_background_automation_launches_durable_worker_process(
         if breakaway:
             assert launched[0][1]["creationflags"] & breakaway
             assert launch["resource_policy"]["job_breakaway"] is True
+
+
+def test_canonical_worker_session_lookup_reads_only_its_record(tmp_path: Path, monkeypatch):
+    service = _service(tmp_path)
+    identity = "automation.scenario.recipes.edition"
+    path = service._session_path("scenario", "recipes.edition")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"session_id": identity, "object_type": "scenario", "object_id": "recipes.edition"}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(BuilderAutomationService, "_hydrate_session_compatibility", lambda self, value: dict(value))
+
+    def reject_scan(*args, **kwargs):
+        pytest.fail("The addressed worker must not scan other sessions")
+
+    with monkeypatch.context() as addressed:
+        addressed.setattr(Path, "glob", reject_scan)
+        assert service._find_session_by_id(identity) == record
+        assert service._find_session_by_id("automation.scenario.unknown") is None
+        path.write_text(json.dumps({**record, "session_id": "automation.scenario.other"}), encoding="utf-8")
+        assert service._find_session_by_id(identity) is None
+
+
+def test_legacy_worker_session_identity_retains_lookup_compatibility(tmp_path: Path, monkeypatch):
+    service = _service(tmp_path)
+    path = service._session_path("skill", "demo")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"session_id": "legacy-session", "object_type": "skill", "object_id": "demo"}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(BuilderAutomationService, "_hydrate_session_compatibility", lambda self, value: dict(value))
+
+    assert service._find_session_by_id("legacy-session") == record
 
 
 def test_background_automation_accepts_booting_handshake(
@@ -9639,6 +9936,13 @@ def test_refresh_fails_nonterminal_orphan_and_exposes_retryable_continuation(
     service._save_session(session)
     output_dir = Path(service.runs_root) / task_id / "output"
     output_dir.mkdir(parents=True)
+    # The orphan recovery owner admits only a task with a retained assignment.
+    # Without this fixture it is indistinguishable from a newly claimed task.
+    (output_dir.parent / "input").mkdir()
+    (output_dir.parent / "input" / "assignment.json").write_text(
+        json.dumps({"task_id": task_id, "target": {"type": "scenario", "id": "recipes"}}),
+        encoding="utf-8",
+    )
     (output_dir / "codex-live.jsonl").write_text(
         '{"type":"item.completed"}\n', encoding="utf-8"
     )
@@ -10545,7 +10849,9 @@ def test_finalize_activates_isolated_trial_after_checkpoint(
                 "commit": "forge-1",
                 "package_digest": "sha256:" + "1" * 64,
                 "source_revision": "forge-1",
-            }
+            },
+            {"ok": True, "kind": "skill", "name": "recipes_skill", "commit": "forge-skill", "version": "0.1.1",
+             "source_revision": "forge-skill", "package_digest": "sha256:" + "3" * 64},
         ],
     )
     monkeypatch.setattr(
@@ -10627,6 +10933,7 @@ def test_finalize_activates_isolated_trial_after_checkpoint(
     assert calls == [
         "dev:recipes_skill",
         "checkpoint",
+        "dev:recipes_skill",
         "trial",
         "notify",
     ]
@@ -10652,7 +10959,7 @@ def test_project_composition_checkpoint_reserves_one_unused_version(
         "id": "recipes_project",
         "version": "0.10.3",
         "components": {
-            "owned": [{"ref": "scenario:recipes", "role": "primary"}],
+            "owned": [{"ref": "scenario:recipes", "role": "primary"}, {"ref": "skill:recipes_skill", "role": "companion"}],
             "dependencies": [],
         },
     }
@@ -10684,6 +10991,7 @@ def test_project_composition_checkpoint_reserves_one_unused_version(
     session = {
         "change_id": "builder_change.demo",
         "current_task_id": "task.demo",
+        "object_type": "scenario", "object_id": "recipes",
         "links": {"development_ticket_project_ref": "project:recipes_project"},
     }
     checkpoints = [{"ok": True, "kind": "scenario", "name": "recipes"}]
@@ -10701,6 +11009,15 @@ def test_project_composition_checkpoint_reserves_one_unused_version(
     assert created["duplicate"] is False
     assert replayed["version"] == "0.10.6"
     assert replayed["duplicate"] is True
+    # The historical reservation was incomplete. The same exact task may
+    # extend its receipt set without consuming another Project version.
+    actual = service._ensure_project_composition_checkpoint(
+        {**session, "companion_skill_ids": ["recipes_skill"], "validation_scope": "owned_artifacts"},
+        checkpoints=[*checkpoints, {"ok": True, "kind": "skill", "name": "recipes_skill"}],
+    )
+    assert actual["version"] == "0.10.6" and actual["duplicate"] is True
+    assert actual["checkpointed_component_refs"] == ["scenario:recipes", "skill:recipes_skill"]
+    assert actual["previous_checkpointed_component_refs"] == ["scenario:recipes"]
     assert replacements == ["0.10.6"]
 
 
@@ -13511,10 +13828,12 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
             raise ValueError("Builder is not active in Webspace 'desktop'")
 
         async def ensure_dev_webspace(self, source_webspace_id, **kwargs):  # noqa: ARG002
+            assert kwargs.get("prepare_runtime") is False
             calls.append("materialize")
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     class FakeBrowserFeedback:
@@ -13642,6 +13961,7 @@ def test_browser_feedback_temporarily_borrows_and_restores_unrelated_preview(
         async def ensure_dev_webspace(
             self, source_webspace_id, *, runtime_scenario_id, **_kwargs
         ):
+            assert _kwargs.get("prepare_runtime") is False
             calls.append(
                 (
                     "topology",
@@ -13651,7 +13971,8 @@ def test_browser_feedback_temporarily_borrows_and_restores_unrelated_preview(
             )
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     def fake_owner_materialize(
@@ -13700,11 +14021,11 @@ def test_browser_feedback_temporarily_borrows_and_restores_unrelated_preview(
     assert calls == [
         ("prepare", "desktop", "applications"),
         ("select", "desktop", "applications"),
-        ("topology", "desktop", "applications:force=True"),
+        ("topology", "desktop", "applications:force=None"),
         ("owner", "applications", "automation:task.applications"),
         ("prepare", "desktop", "web_desktop"),
         ("select", "desktop", "web_desktop"),
-        ("topology", "desktop", "web_desktop:force=True"),
+        ("topology", "desktop", "web_desktop:force=None"),
         ("owner", "web_desktop", "prototype:004"),
     ]
 
@@ -13739,6 +14060,7 @@ def test_browser_feedback_resolves_preview_to_its_builder_owner(
             return {}
 
         async def ensure_dev_webspace(self, source_webspace_id, **_kwargs):
+            assert _kwargs.get("prepare_runtime") is False
             calls.append(("topology", source_webspace_id))
             if not preview_available:
                 return {"preview_webspace_id": "desktop-dev", "runtime": {}, "dev_webspace": {
@@ -13746,7 +14068,8 @@ def test_browser_feedback_resolves_preview_to_its_builder_owner(
                     "detail": "WorkspaceDeletedError: workspace_deleted:desktop-dev"}}
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     monkeypatch.setattr(
@@ -13972,10 +14295,12 @@ def test_browser_feedback_restore_advances_follow_active_automation_revision(
         async def ensure_dev_webspace(
             self, source_webspace_id, *, runtime_scenario_id, **_kwargs
         ):
+            assert _kwargs.get("prepare_runtime") is False
             calls.append(("topology", source_webspace_id, runtime_scenario_id))
             return {
                 "preview_webspace_id": "desktop-dev",
-                "runtime": {"ok": True, "webspace_id": "desktop-dev"},
+                "runtime": {},
+                "dev_webspace": {"id": "desktop-dev", "kind": "dev"},
             }
 
     def fake_owner_materialize(
@@ -14910,6 +15235,124 @@ def test_finalize_fails_when_forge_checkpoint_is_not_confirmed(
     assert "Forge checkpoint failed" in saved[-1]["completion_readiness"]["error"]
     assert saved[-1]["last_failure"]["stage"] == "forge_checkpoint"
     assert activations == ["recipes_skill"]
+
+
+def test_partial_checkpoint_cannot_be_reused_as_a_complete_project(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    monkeypatch.setenv("ADAOS_BUILDER_BROWSER_FEEDBACK", "0")
+    saved, checkpoint_calls = [], []
+    primary = {"ok": True, "kind": "scenario", "name": "recipes", "package_digest": "sha256:primary", "commit": "revision"}
+    monkeypatch.setattr(BuilderAutomationService, "_prepare_and_activate_dev_skill",
+                        lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(BuilderAutomationService, "_checkpoint_completed_artifacts",
+                        lambda *_a: checkpoint_calls.append(True) or [primary])
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda _self, value: saved.append(dict(value)))
+    monkeypatch.setattr(BuilderAutomationService, "_ensure_project_composition_checkpoint",
+                        lambda *_a, **_kw: pytest.fail("Incomplete set must not reserve a release"))
+    service._finalize_completed_session({"object_type": "scenario", "object_id": "recipes",
+        "companion_skill_ids": ["recipes_skill"], "validation_scope": "owned_artifacts", "webspace_id": "prompt-dev",
+        "current_task_id": "task.1", "iteration": 1, "reuse_confirmed_checkpoints": True,
+        "completion_readiness": {"vcs_checkpoints": [primary]}})
+    assert checkpoint_calls == [True]
+    assert saved[-1]["status"] == "failed"
+    assert saved[-1]["last_failure"]["stage"] == "forge_checkpoint"
+    assert service.checkpoint_coverage(saved[-1])["missing_refs"] == ["skill:recipes_skill"]
+
+
+@pytest.mark.parametrize("retry_interrupted_recovery", [False, True, "browser_environment"])
+def test_completed_incomplete_checkpoint_offers_exact_model_free_coverage_recovery(tmp_path, monkeypatch, retry_interrupted_recovery):
+    from adaos.services.builder.automation import _prefer_persisted_session
+
+    service = _service(tmp_path)
+    task_id = "task.validated"
+    result = {"task_id": task_id, "commit_hash": "a" * 40}
+    change = {"change_id": "CH-one", "issues": [{"issue_id": "I1", "title": "Search", "lane": "automation",
+                                              "acceptance_criteria": ["Search returns results"]}]}
+    primary = {"ok": True, "kind": "scenario", "name": "recipes", "package_digest": "sha256:primary", "commit": "revision"}
+    session = {"session_id": "automation.scenario.recipes", "object_type": "scenario", "object_id": "recipes",
+               "status": "completed", "current_task_id": task_id, "change_id": "forge-change",
+               "companion_skill_ids": ["recipes_skill"], "validation_scope": "owned_artifacts",
+               "last_result": result, "task": {"task_id": task_id, "status": "completed", "result": result,
+                                               "realize_request": {"artifacts": {"change_set": change}}},
+               "completion_readiness": {"task_id": task_id, "ok": True, "workflow_checkpoint": {"ok": True},
+                                        "vcs_checkpoints": [primary]}}
+    workflow = {"change": change, "automation": {"status": "completed", "head_task_id": task_id},
+                "delivery": {"status": "checkpoint", "checkpoint_change_id": "forge-change",
+                             "package_digest": "sha256:primary", "source_revision": "revision"}}
+    if retry_interrupted_recovery:
+        session.update(status="failed", complete_checkpoint_coverage=True,
+            last_failure={"stage": "forge_checkpoint", "details": {"model_rerun_required": False}})
+        session["completion_readiness"].update(ok=False)
+    if retry_interrupted_recovery == "browser_environment":
+        session["last_failure"] = {"stage": "browser_feedback"}
+        session["completion_readiness"].update(vcs_checkpoints=[], browser_feedback={
+            "fault_attribution": {"classification": "environment", "source_rewrite_authorized": False}})
+        monkeypatch.setattr(BuilderAutomationService, "_coverage_recovery_receipts", lambda *_: [primary])
+    monkeypatch.setattr(BuilderAutomationService, "_workflow", lambda *_: SimpleNamespace(describe=lambda *_: workflow))
+    monkeypatch.setattr(BuilderAutomationService, "get_session", lambda *_: session)
+    monkeypatch.setattr(BuilderAutomationService, "refresh_session", lambda _self, value: value)
+    offer = service.retained_recovery_offer("scenario", "recipes")
+    assert offer["command"] == "start_trial" and offer["model_policy"] == "forbid"
+    assert offer["missing_refs"] == ["skill:recipes_skill"]
+    assert service._reconcile_completed_workflow(session) is None
+    saved, verified = [], []
+    monkeypatch.setattr(BuilderAutomationService, "_verify_coverage_recovery_sources",
+                        lambda _self, _s, refs: verified.extend(refs))
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda _self, value: saved.append(dict(value)))
+    monkeypatch.setattr(BuilderAutomationService, "_finalize_completed_session", lambda *_: None)
+    monkeypatch.setattr(BuilderAutomationService, "project_session", lambda *_: {})
+    service.reconcile_checkpoint(object_type="scenario", object_id="recipes", expected_retained_recovery=offer)
+    assert verified == ["skill:recipes_skill"]
+    assert saved[0]["complete_checkpoint_coverage"] is True
+    assert saved[0]["status"] == "commit_ready"
+    assert saved[0]["reconciliation_history"][-1]["mode"] == "complete_coverage"
+    assert not _prefer_persisted_session(session, saved[0])
+    assert service._reconcile_completed_workflow(saved[0]) is None
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_lost_primary_receipt_is_recovered_only_from_matching_owner_checkpoint(tmp_path, monkeypatch, matches):
+    from adaos.services.root import service as root_module
+    from adaos.services import agent_context
+
+    service = _service(tmp_path)
+    session = {"object_type": "scenario", "object_id": "recipes", "current_task_id": "task.validated",
+               "change_id": "change-exact", "complete_checkpoint_coverage": True,
+               "companion_skill_ids": ["recipes_skill"], "completion_readiness": {"vcs_checkpoints": []}}
+    workflow = {"automation": {"status": "completed", "head_task_id": "task.validated"},
+                "delivery": {"status": "checkpoint", "checkpoint_change_id": "change-exact",
+                             "source_revision": "commit-exact", "package_digest": "sha256:exact"}}
+    record = SimpleNamespace(kind="scenario", artifact_id="recipes", change_ids=["change-exact"],
+        source_ref=SimpleNamespace(revision="commit-exact"),
+        package=SimpleNamespace(digest="sha256:exact" if matches else "sha256:other", version="0.1.2"), source_tree="tree-exact")
+    verified = []
+    publication = SimpleNamespace(load_pushed_source=lambda *_: record,
+                                  verify_pushed_source_content=lambda *_: verified.append(True))
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: SimpleNamespace())
+    monkeypatch.setattr(root_module, "RootDeveloperService", lambda **_kw: SimpleNamespace(
+        _load_config=lambda: None, _artifact_publication_service=lambda *_a, **_kw: publication))
+    receipts = service._coverage_recovery_receipts(session, workflow)
+    if matches:
+        assert verified == [True] and len(receipts) == 1
+        assert receipts[0]["source_revision"] == "commit-exact"
+        assert service.checkpoint_coverage(session, receipts)["missing_refs"] == ["skill:recipes_skill"]
+    else:
+        assert not receipts and not verified
+
+
+def test_later_activation_failure_does_not_erase_confirmed_checkpoint_receipts(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    saved = []
+    primary = {"ok": True, "kind": "scenario", "name": "recipes", "commit": "exact"}
+    monkeypatch.setattr(BuilderAutomationService, "_prepare_and_activate_dev_skill",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("runtime unavailable")))
+    monkeypatch.setattr(BuilderAutomationService, "_save_session", lambda _self, value: saved.append(dict(value)))
+    service._finalize_completed_session({"object_type": "scenario", "object_id": "recipes",
+        "companion_skill_ids": ["recipes_skill"], "current_task_id": "task.1", "webspace_id": "desktop",
+        "complete_checkpoint_coverage": True,
+        "completion_readiness": {"task_id": "task.1", "vcs_checkpoints": [primary]}})
+    assert saved[-1]["status"] == "failed"
+    assert saved[-1]["completion_readiness"]["vcs_checkpoints"] == [primary]
 
 
 def test_explicit_checkpoint_reconciliation_does_not_rerun_codex(

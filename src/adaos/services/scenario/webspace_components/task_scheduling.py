@@ -412,8 +412,19 @@ class WebspaceTaskSchedulingService:
         request_source: str | None = None,
         request_client: str | None = None,
     ) -> None:
+        from adaos.services.yjs.projection_convergence import (
+            NavigationSuperseded, NavigationTarget, claim_navigation, fail_navigation_commit,
+            navigation_can_commit, navigation_commit,
+        )
+
         switch_mode = "pointer_only"
-        request_id = str(request_id or "").strip() or secrets.token_hex(8)
+        request_id = str(request_id or "").strip()
+        if not request_id:
+            request_id = f"nav:core:{secrets.token_hex(16)}"
+            if not claim_navigation(webspace_id, request_id, target=NavigationTarget(scenario_id)):
+                raise NavigationSuperseded()
+        if not navigation_can_commit(webspace_id, request_id):
+            raise NavigationSuperseded()
         initial_phase_timings = operations.derive_phase_timings(
             switch_timings_ms=switch_timings_ms,
             rebuild_timings_ms=None,
@@ -424,37 +435,40 @@ class WebspaceTaskSchedulingService:
             scenario_id=scenario_id,
             snapshot_source="rebuild:scheduled",
         )
-        operations.set_webspace_rebuild_status(
-            webspace_id,
-            status="scheduled",
-            pending=True,
-            background=True,
-            request_id=request_id,
-            request_source=str(request_source or "").strip() or None,
-            request_client=str(request_client or "").strip() or None,
-            action="scenario_switch_rebuild",
-            source_of_truth="scenario_switch",
-            scenario_id=scenario_id,
-            scenario_resolution=scenario_resolution,
-            switch_mode=str(switch_mode or "") or None,
-            requested_at=time.time(),
-            started_at=None,
-            finished_at=None,
-            error=None,
-            projection_refresh=None,
-            registry_summary=None,
-            resolver=None,
-            apply_summary=None,
-            timings_ms=None,
-            switch_timings_ms=operations.copy_timing_map(switch_timings_ms),
-            semantic_rebuild_timings_ms=None,
-            phase_timings_ms=initial_phase_timings,
-            materialization=initial_materialization,
-        )
+        with navigation_commit(webspace_id, request_id):
+            operations.set_webspace_rebuild_status(
+                webspace_id,
+                status="scheduled",
+                pending=True,
+                background=True,
+                request_id=request_id,
+                request_source=str(request_source or "").strip() or None,
+                request_client=str(request_client or "").strip() or None,
+                action="scenario_switch_rebuild",
+                source_of_truth="scenario_switch",
+                scenario_id=scenario_id,
+                scenario_resolution=scenario_resolution,
+                switch_mode=str(switch_mode or "") or None,
+                requested_at=time.time(),
+                started_at=None,
+                finished_at=None,
+                error=None,
+                projection_refresh=None,
+                registry_summary=None,
+                resolver=None,
+                apply_summary=None,
+                timings_ms=None,
+                switch_timings_ms=operations.copy_timing_map(switch_timings_ms),
+                semantic_rebuild_timings_ms=None,
+                phase_timings_ms=initial_phase_timings,
+                materialization=initial_materialization,
+            )
         async def _operation() -> None:
             route_yield_s = operations.scenario_switch_background_route_yield_s()
             if route_yield_s > 0:
                 await asyncio.sleep(route_yield_s)
+            if not navigation_can_commit(webspace_id, request_id):
+                return
             operations.set_webspace_rebuild_status_if_current(
                 webspace_id,
                 request_id,
@@ -490,7 +504,10 @@ class WebspaceTaskSchedulingService:
                 webspace_id,
                 **rebuild_kwargs,
             )
-            if bool(result.get("accepted")) or str(result.get("error") or "").strip() == "stale_rebuild_superseded":
+            if bool(result.get("accepted")) and result.get("ok") is not False:
+                return
+            fail_navigation_commit(webspace_id, request_id)
+            if str(result.get("error") or "").strip() == "stale_rebuild_superseded":
                 return
             operations.set_webspace_rebuild_status_if_current(
                 webspace_id,
@@ -508,7 +525,10 @@ class WebspaceTaskSchedulingService:
                 timings_ms=operations.copy_timing_map(result.get("timings_ms")),
                 switch_timings_ms=operations.copy_timing_map(result.get("switch_timings_ms") or switch_timings_ms),
                 semantic_rebuild_timings_ms=operations.copy_timing_map(result.get("semantic_rebuild_timings_ms")),
-                phase_timings_ms=operations.copy_timing_map(result.get("phase_timings_ms")),
+                phase_timings_ms=None,
+                materialization=operations.pending_materialization_snapshot(
+                    webspace_id, scenario_id=scenario_id, snapshot_source="rebuild:failed",
+                ),
             )
             operations.logger.warning(
                 "background scenario switch rebuild rejected webspace=%s scenario=%s error=%s",
@@ -518,6 +538,7 @@ class WebspaceTaskSchedulingService:
             )
 
         def _on_cancel() -> None:
+            fail_navigation_commit(webspace_id, request_id)
             operations.set_webspace_rebuild_status_if_current(
                 webspace_id,
                 request_id,
@@ -526,10 +547,15 @@ class WebspaceTaskSchedulingService:
                 background=True,
                 finished_at=time.time(),
                 error="cancelled",
+                phase_timings_ms=None,
+                materialization=operations.pending_materialization_snapshot(
+                    webspace_id, scenario_id=scenario_id, snapshot_source="rebuild:cancelled",
+                ),
             )
 
         def _on_error(exc: Exception) -> None:
             timeout = isinstance(exc, asyncio.TimeoutError)
+            fail_navigation_commit(webspace_id, request_id)
             operations.set_webspace_rebuild_status_if_current(
                 webspace_id,
                 request_id,
@@ -541,6 +567,10 @@ class WebspaceTaskSchedulingService:
                     "scenario_switch_timeout"
                     if timeout
                     else f"background_scenario_switch_rebuild_failed:{type(exc).__name__}"
+                ),
+                phase_timings_ms=None,
+                materialization=operations.pending_materialization_snapshot(
+                    webspace_id, scenario_id=scenario_id, snapshot_source="rebuild:failed",
                 ),
             )
             operations.logger.warning(

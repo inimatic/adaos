@@ -1,0 +1,155 @@
+from collections import OrderedDict
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from adaos.services.scenario import webspace_runtime as runtime
+from adaos.services.scenario.application_switch_observation import observe_application_switches
+from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+from adaos.services.skill import service_supervisor
+from adaos.services.yjs import projection_convergence as convergence
+
+
+@pytest.fixture
+def observation_fixture(monkeypatch, tmp_path):
+    from adaos.services import application_registry_projection as registry_module
+    from adaos.services.workspaces import index
+
+    webspace = "owner-observation"
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits", "_browser_navigation_sequences"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(runtime, "_RUNTIME", replace(runtime._RUNTIME, cache=cache))
+    monkeypatch.setattr(runtime, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path)))
+    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace")
+    workspace_reads = []
+    def get_workspace(target):
+        assert target == webspace
+        workspace_reads.append(target)
+        return row
+    monkeypatch.setattr(index, "get_workspace", get_workspace)
+    monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
+    names = ("active", "warm", "recent", "preparing", "background", "stale", "private", "foreign")
+    rows = tuple((name, name.title(), "apps-outline", "", f"app-{name}") for name in names)
+    basis = runtime.ScenarioSwitchIdentityBasis(webspace, "workspace", 7, "skills", rows, {})
+    def prepare(*_, workspace_row):
+        assert workspace_row is row
+        return basis
+    def overlay(_, *, workspace_row):
+        assert workspace_row is row
+        return {}
+    monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis", prepare)
+    monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay", overlay)
+    cut = {"current": True}
+    monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
+                        SimpleNamespace(navigation=SimpleNamespace(catalog_cut_current=lambda gen: gen == 7 and cut["current"])))
+
+    def identity(name, *, release=None, user=None, room=None):
+        return runtime.canonical_materialization_identity(
+            webspace_id=room or webspace, scenario_id=name, source_fingerprint="source",
+            application_id=f"app-{name}", application_release_digest=release or f"sha256:{name}", user_id=user,
+        )
+
+    def selected(**kwargs):
+        assert kwargs["basis"] is basis and kwargs["require_addressed"] is True
+        name = kwargs["scenario_id"]
+        kwargs["authority_sink"]["runtime_root_ref"] = "workspace"
+        kwargs["authority_sink"]["selected_placement"] = True
+        return identity(name)
+
+    monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", selected)
+    status = {"status": "ready", "pending": False, "request_id": "nav:active", "scenario_id": "active"}
+    monkeypatch.setattr(runtime, "describe_webspace_rebuild_state", lambda _: dict(status))
+    services = (
+        service_supervisor.ApplicationServiceExecutionObservation("app-warm", "sha256:warm", "workspace", "one", "running"),
+        service_supervisor.ApplicationServiceExecutionObservation("app-background", "sha256:background", "workspace", "two", "listener_ready"),
+        # A healthy process of a different release cannot warm the current view.
+        service_supervisor.ApplicationServiceExecutionObservation("app-stale", "sha256:old", "workspace", "three", "running"),
+    )
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda *_: (services, False))
+
+    def publish(name):
+        request = f"nav:{name}"
+        assert convergence.claim_navigation(webspace, request, target=convergence.NavigationTarget(name))
+        convergence.publish(webspace, {
+            "generation": name, "scenario_id": name, "payload_hash": name, "navigation_id": request,
+            "complete": True, "identity": identity(name),
+        })
+
+    for name in ("recent", "warm", "active"):
+        publish(name)
+    for value in (identity("warm"), identity("stale", release="sha256:old"),
+                  identity("private", user="different"), identity("foreign", room="other")):
+        key = runtime._materialized_webspace_cache_key(value, cache_mode="payload_only")
+        cache.put_materialized_webspace(key, {
+            "identity": value, "cache_mode": "payload_only", "materialized_payload": {
+                "webspace_id": value["webspace_id"], "scenario_id": value["scenario_id"], "metadata": {
+                    "materialization": {"identity": value},
+                    "application": {"id": value["application_id"], "release_digest": value["application_release_digest"]},
+                },
+            },
+            "_cache_size_bytes": 100, "created_at": 1.0,
+        }, max_entries=16, max_bytes=10240)
+    return SimpleNamespace(webspace=webspace, cache=cache, basis=basis, identity=identity, status=status, cut=cut,
+                           workspace_reads=workspace_reads)
+
+
+def test_switch_observation_distinguishes_residency_history_execution_and_preparation(observation_fixture):
+    fixture = observation_fixture
+    lru = tuple(fixture.cache._materialized_webspaces)
+    result = observe_application_switches(fixture.webspace)
+    assert result["state"] == "ready"
+    assert fixture.workspace_reads == [fixture.webspace, fixture.webspace]
+    assert result["open_precondition"] == "application_release.v1"
+    entries = {item["scenario_id"]: item for item in result["entries"]}
+    assert set(entries) == {"active", "warm", "recent", "background"}
+    assert entries["active"]["view_state"] == "foreground"
+    assert entries["warm"]["view_state"] == "warm_view"
+    assert entries["warm"]["execution_state"] == "running"
+    assert entries["recent"]["view_state"] == "cold"
+    assert entries["recent"]["execution_state"] == "unknown"
+    assert entries["background"]["view_state"] == "cold"
+    assert entries["background"]["execution_state"] == "listener_ready"
+    assert tuple(fixture.cache._materialized_webspaces) == lru  # no LRU touch
+
+    key = runtime._materialized_webspace_cache_key(fixture.identity("warm"), cache_mode="payload_only")
+    fixture.cache.discard_materialized_webspace(key)
+    assert convergence.claim_navigation(fixture.webspace, "nav:preparing", target=convergence.NavigationTarget("preparing"))
+    fixture.status.update(status="running", pending=True, request_id="nav:preparing", scenario_id="preparing")
+    changed = {item["scenario_id"]: item for item in observe_application_switches(fixture.webspace)["entries"]}
+    assert changed["active"]["view_state"] == "retained"
+    assert changed["preparing"]["view_state"] == "preparing"
+    assert changed["preparing"]["selectable"] is False
+    assert changed["warm"]["view_state"] == "cold"
+    assert changed["warm"]["execution_state"] == "running"
+
+
+def test_changed_authority_cut_never_returns_obsolete_warm_entries(observation_fixture):
+    fixture = observation_fixture
+    fixture.cut["current"] = False
+    result = observe_application_switches(fixture.webspace)
+    assert result["state"] == "changing"
+    assert result["entries"] == []
+
+
+def test_current_cache_envelope_cannot_certify_a_different_release_payload(observation_fixture):
+    fixture = observation_fixture
+    identity = fixture.identity("warm")
+    key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
+    # A stale reconstruction or older disk hydration must not acquire a
+    # warm label merely from the identity on its cache envelope.
+    fixture.cache._materialized_webspaces[key]["materialized_payload"]["metadata"]["application"]["release_digest"] = "sha256:old"
+    assert not fixture.cache.resident_payload_matches(key, identity)
+    assert fixture.cache.get_materialized_webspace(key, identity=identity, cache_mode="payload_only") is None
+    entry = next(item for item in observe_application_switches(fixture.webspace)["entries"] if item["scenario_id"] == "warm")
+    assert entry["view_state"] == "cold"
+    assert entry["execution_state"] == "running"
+
+
+def test_unprepared_profile_does_not_load_resident_payload_or_service_owners(observation_fixture, monkeypatch):
+    monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis", lambda *_, **__: None)
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution",
+                        lambda *_: pytest.fail("unprepared read must not enumerate service owners"))
+    result = observe_application_switches(observation_fixture.webspace)
+    assert result["state"] == "unavailable" and result["entries"] == []

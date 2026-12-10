@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Mapping
 
-from adaos.domain import enrich_event_payload
+from adaos.domain import enrich_event_payload, has_invocation_ref_claim
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.core._service_event_bridge import publish as publish_service_event
 from adaos.sdk.io.context import get_current_meta
@@ -25,6 +25,16 @@ def _ensure_bus(ctx: Any):
     return publish
 
 
+def _reject_untrusted_invocation_ref(
+    payload: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+) -> None:
+    """SDK producers may publish facts, but Core owns invocation correlation."""
+    payload_meta = payload.get("_meta") if isinstance(payload, Mapping) else None
+    if has_invocation_ref_claim(meta) or has_invocation_ref_claim(payload_meta):
+        raise ValueError("invocation_ref_is_core_owned")
+
+
 def publish(topic: str, payload: Mapping[str, Any] | None = None, **meta: Any) -> Any:
     """Publish an event via the runtime event bus."""
     origin = get_current_meta() if topic == "ui.notify" else {}
@@ -33,6 +43,7 @@ def publish(topic: str, payload: Mapping[str, Any] | None = None, **meta: Any) -
         # like SDK IO output. Domain events keep their independent envelope.
         payload = dict(payload or {})
         payload["_meta"] = {**origin, **dict(payload.get("_meta") or {})}
+    _reject_untrusted_invocation_ref(payload, meta)
     data = enrich_event_payload(
         payload,
         event_id=meta.get("event_id"),

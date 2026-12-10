@@ -3,7 +3,9 @@
 The HTTP discovery address is not a realtime transport address. Only a fresh
 sidecar observation bound to the current active Core may advertise a different
 loopback listener. This is a transport proxy, not an independent session or
-document authority. Older/unverified profiles retain explicit Core fallback.
+document authority. An enabled sidecar is the selected owner even while its
+binding is unverified; absence of a fresh observation is not a Core failover
+authorization. Only explicit sidecar disablement selects the Core listener.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ def build_local_realtime_ingress(
     enabled: bool,
     expected_ports: dict[str, int],
     now: float,
+    supervised: bool = False,
 ) -> dict[str, Any] | None:
     """Build a bounded discovery contract without publishing URLs or secrets."""
     node = _identity(node_id)
@@ -61,6 +64,12 @@ def build_local_realtime_ingress(
     def fallback(reason: str) -> dict[str, Any]:
         return {"owner": "runtime", "state": "fallback", "reason": reason, "port": None}
 
+    def waiting(reason: str) -> dict[str, Any]:
+        # Do not announce a port or epoch until independently verified. A
+        # consumer may retain its previous verified carrier, or wait for the
+        # observation; it must not turn temporary absence into Core ingress.
+        return {"owner": "sidecar_proxy", "state": "waiting", "reason": reason, "port": None}
+
     result: dict[str, Any] = {
         "schema": SCHEMA,
         "node_id": node,
@@ -70,9 +79,7 @@ def build_local_realtime_ingress(
         "sidecar_epoch": None,
         "mode": "local_loopback",
         "routes": {
-            kind: fallback(
-                "sidecar_disabled" if not enabled else "sidecar_binding_unverified"
-            )
+            kind: fallback("sidecar_disabled") if not enabled else waiting("sidecar_binding_unverified")
             for kind in ("ws", "yws")
         },
     }
@@ -107,7 +114,15 @@ def build_local_realtime_ingress(
         and not isinstance(binding_observed, bool)
         and 0 <= now - binding_observed <= MAX_OBSERVATION_AGE_S
     )
-    if not (nats_binding or supervisor_binding):
+    observation = _mapping(record.get("runtime_binding_observation"))
+    if observation and (observation.get("route_admitted") is not True
+                        or observation.get("runtime_instance_id") != instance
+                        or _port(observation.get("runtime_port")) != upstream_port):
+        supervisor_binding = False
+    # On supervised nodes the sidecar tunnel admits using the independent
+    # active-writer binding. A connected NATS client cannot overrule the
+    # Supervisor's recovering, stopped, expired or unverified observation.
+    if not (supervisor_binding if supervised else nats_binding):
         return result
     if (
         type(record.get("pid")) is not int
@@ -146,8 +161,8 @@ def build_local_realtime_ingress(
                 "port": port,
             }
         else:
-            result["routes"][kind] = fallback("sidecar_route_unverified")
-    if any(route["owner"] == "sidecar_proxy" for route in result["routes"].values()):
+            result["routes"][kind] = waiting("sidecar_route_unverified")
+    if any(route["state"] == "ready" for route in result["routes"].values()):
         result["sidecar_epoch"] = epoch
     return result
 
@@ -156,6 +171,7 @@ def current_local_realtime_ingress(
     *, identity: dict[str, Any], runtime: dict[str, Any], runtime_port: int | None
 ) -> dict[str, Any] | None:
     """Project only cached sidecar evidence; never wait on a filesystem worker."""
+    from adaos.services.env_policy import env_bool
     from adaos.services.realtime_sidecar import (
         _route_tunnel_listener_port,
         realtime_sidecar_diag_cache_snapshot,
@@ -184,6 +200,7 @@ def current_local_realtime_ingress(
             kind: _route_tunnel_listener_port(kind) for kind in ("ws", "yws")
         },
         now=time.time(),
+        supervised=env_bool("ADAOS_SUPERVISOR_ENABLED"),
     )
 
 

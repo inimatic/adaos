@@ -16,6 +16,7 @@ def checkpoint_identity(value: Mapping) -> dict:
 
 def prepare_source_trial(application, *, source_checkpoint, verification_evidence,
                          source_webspace_id, actor_ref, idempotency_key, permission_decision):
+    from adaos.services.applications.development import publication_stage
     from . import applications, artifacts
     checkpoint = checkpoint_identity(source_checkpoint)
     evidence = dict(verification_evidence or {})
@@ -29,6 +30,7 @@ def prepare_source_trial(application, *, source_checkpoint, verification_evidenc
             or evidence.get('source_snapshot_digest') != checkpoint['source_snapshot_digest']):
         raise ValueError('Source Trial requires passed checks of the exact frozen Project')
     webspace = applications.production_webspace_id(source_webspace_id)
+    publication_stage("testing")
     prepared = artifacts.prepare_project_candidate(project_id=application.legacy_project_id,
         change_id=checkpoint['change_id'], operation_id=checkpoint['operation_id'],
         validation_evidence=evidence, target_webspace_id=webspace, target_space_kind='workspace',
@@ -46,10 +48,12 @@ def prepare_source_trial(application, *, source_checkpoint, verification_evidenc
         'access_matrix_evidence', 'pending_action_evidence', 'audit_evidence', 'disclosure_evidence', 'redaction_evidence'}
     if access_evidence is None and access_fields.intersection(evidence):
         access_evidence = evidence
+    publication_stage("verification")
     access = applications.verify_candidate_access(application.legacy_project_id, candidate['candidate_id'],
         evidence=({**dict(access_evidence), 'source_commit': commit} if access_evidence is not None else None),
         actor_ref=actor_ref, webspace_id=webspace,
         application_id=application.application_id)
+    publication_stage("confirming")
     placement = applications.place_local_trial(candidate['candidate_id'], webspace_id=webspace,
         actor_ref=actor_ref, application_id=application.application_id)
     return {**prepared, 'application_verification': access, 'placement': placement,

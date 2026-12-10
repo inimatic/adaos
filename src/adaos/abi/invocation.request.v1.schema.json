@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/invocation.request.v1.schema.json",
+  "title": "AdaOS normalized local InvocationRequest (untrusted transport claims)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "operation_ref",
+    "input_digest",
+    "input_size_bytes",
+    "invocation_context_ref",
+    "webspace_id",
+    "scenario_id",
+    "projection_generation",
+    "application_id",
+    "application_release_digest",
+    "request_id",
+    "idempotency_key",
+    "intent",
+    "deadline_at"
+  ],
+  "properties": {
+    "schema": {
+      "const": "adaos.invocation.request.v1"
+    },
+    "operation_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 262,
+      "pattern": "^tool:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "input_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "input_size_bytes": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 33554432
+    },
+    "invocation_context_ref": {
+      "type": "string",
+      "pattern": "^ic\\.v1\\.[A-Za-z0-9_-]{43}$",
+      "writeOnly": true
+    },
+    "webspace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "scenario_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "projection_generation": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "application_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "application_release_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "request_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "idempotency_key": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "intent": {
+      "enum": [
+        "read",
+        "mutation",
+        null
+      ]
+    },
+    "deadline_at": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    }
+  }
+}

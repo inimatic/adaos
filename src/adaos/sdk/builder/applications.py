@@ -77,14 +77,15 @@ def get_work_plan(application_id: str) -> dict[str, Any]:
     return development_tickets.get_work_plan(application_id)
 
 
-def get_conversation_context(application_id: str, locale: str = "en") -> dict[str, Any]:
+def get_conversation_context(application_id: str, locale: str = "en", *, reference_projects=()) -> dict[str, Any]:
     """Publisher-scoped process observation for interpreting a turn in the active Builder project."""
     from adaos.sdk import development_tickets
     from adaos.sdk.builder import workflow
     from adaos.sdk.developer import compositions
-    from adaos.services.builder.conversation_turn import TurnTools, turn_view
+    from adaos.services.builder.dialogue_observation import observe
 
-    app = development_tickets._publisher_plans("applications.develop").publisher_application(application_id)
+    plans = development_tickets._publisher_plans("applications.develop")
+    app = plans.publisher_application(application_id)
     project = compositions.get(app.legacy_project_id)
     primary = [r["ref"] for r in project.get("components", {}).get("owned", ())
                if r.get("role") == "primary" and r.get("ref")]
@@ -94,9 +95,9 @@ def get_conversation_context(application_id: str, locale: str = "en") -> dict[st
     if kind not in {"skill", "scenario"} or not identity:
         raise ValueError("Unsupported primary Builder component")
     frame = workflow.get_interaction_frame(kind, identity, locale=locale)
-    tools = TurnTools(turn_view(frame))
-    return {"application_id": app.application_id, "project_id": app.legacy_project_id,
-            "context_digest": tools.digest, "view": tools.view}
+    if not isinstance(reference_projects, (list, tuple)) or len(reference_projects) > 8:
+        raise ValueError("Select up to eight reference projects for the current conversation")
+    return observe(plans, app, frame, kind, identity, reference_projects=reference_projects)
 
 
 def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,
@@ -139,11 +140,24 @@ def _distribution_service():
 
 
 def _application_for_project(project_id: str) -> Application | None:
-    matches = [
-        item
-        for item in _application_service().store.list_applications()
-        if item.legacy_project_id == str(project_id or "").strip()
-    ]
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+
+    project_id = str(project_id or "").strip()
+    if not project_id:
+        return None
+    store = _application_service().store
+    # A serving Builder read must not reinterpret an unprepared registry as
+    # an absent Project association. The actual register command still owns
+    # uniqueness under its authority mutation lock.
+    try:
+        ctx = _ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None  # explicitly injected standalone service
+    matches = store.list_source_applications(
+        "project", project_id,
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+    )
     if len(matches) > 1:
         raise ValueError("Project is bound to multiple Application aggregates")
     return matches[0] if matches else None
@@ -1162,6 +1176,13 @@ def create_application(
     expected_revision: int,
     idempotency_key: str,
 ) -> dict[str, Any]:
+    """Create a publisher-owned Application with the supplied title, brief and visibility.
+
+    The returned durable operation has operation_id and status. On success decision_receipt has
+    status=succeeded, receipt_ref=operation_id and selected_project_ref from the persisted
+    result.application.legacy_project_id. Use the reviewed title and visibility='private' for a chat draft.
+    A component ID or proposed slug alone is insufficient to identify its owning Project.
+    """
     publisher = publisher_context()
     if subnet_ref != publisher["publisher_ref"]:
         raise ValueError("Builder subnet does not match the local publisher identity")
@@ -1196,7 +1217,7 @@ def create_application(
             protection=protection,
         )
 
-    return _execute_development(
+    operation = _execute_development(
         "create",
         application_id,
         actor_ref=actor_ref,
@@ -1207,6 +1228,12 @@ def create_application(
         intent=intent,
         callback=execute,
     )
+    saved = (operation.get("result") or {}).get("application") or {}
+    if (operation.get("status") == "succeeded" and operation.get("operation_id")
+            and saved.get("application_id") == application_id and saved.get("legacy_project_id")):
+        return {**operation, "decision_receipt": {"status": "succeeded", "receipt_ref": operation["operation_id"],
+                                                 "selected_project_ref": "project:" + saved["legacy_project_id"]}}
+    return operation
 
 
 def _delete_application_development_effect(
@@ -2575,11 +2602,14 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
         application = _application(application_id, expected_revision)
         if action == 'create_trial' and intent.get('source_checkpoint') is not None:
             from .source_trials import prepare_source_trial
+            decision = intent.get('permission_decision')
+            if operation.get('source_trial_permission') and operation.get('source_trial_review'):
+                decision = {**operation['source_trial_permission'], **operation['source_trial_review']}
             return prepare_source_trial(application, source_checkpoint=intent['source_checkpoint'],
                 verification_evidence=intent.get('verification_evidence'),
                 source_webspace_id=str(intent.get('source_webspace_id') or 'desktop'),
                 actor_ref=actor_ref, idempotency_key=idempotency_key,
-                permission_decision=intent.get('permission_decision'))
+                permission_decision=decision)
         from . import lifecycle
         scenario_id = _primary_scenario(application)
         if action == "create_trial":
@@ -2608,6 +2638,9 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                             or "unknown"
                         )
                     )
+            permission = intent.get("permission_decision")
+            if operation.get("source_trial_permission") and operation.get("source_trial_review"):
+                permission = {**operation["source_trial_permission"], **operation["source_trial_review"]}
             return lifecycle.prepare_trial(
                 "scenario",
                 scenario_id,
@@ -2617,11 +2650,7 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                 publication_project_ref=f"project:{application.legacy_project_id}",
                 application_id=application.application_id,
                 _workflow_basis=intent.get('workflow_basis'),
-                permission_decision=(
-                    intent.get("permission_decision")
-                    if isinstance(intent.get("permission_decision"), (bool, Mapping))
-                    else None
-                ),
+                permission_decision=permission if isinstance(permission, (bool, Mapping)) else None,
                 verification_evidence=verification_evidence,
             )
         return lifecycle.decide_trial(

@@ -170,13 +170,28 @@ class PublicationError(RuntimeError):
     pass
 
 
+def read_candidate_promotion(path: Path, candidate_id: str) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PublicationError(f"cannot read promotion operation: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("schema") != PROMOTION_OPERATION_SCHEMA:
+        raise PublicationError("unsupported promotion operation")
+    if payload.get("candidate_id") != candidate_id:
+        raise PublicationError("promotion operation belongs to another candidate")
+    return payload
+
+
 class TrialPermissionReviewRequired(PublicationError):
     """A deterministic Trial rejection before remote release publication."""
 
     code = "trial_permission_approval_required"
 
-    def __init__(self, introduced):
+    def __init__(self, introduced, *, review=None):
         self.requirements = tuple(introduced)
+        self.review = review
         super().__init__("Trial introduces permissions and requires an explicit approved permission decision")
 
 
@@ -529,34 +544,7 @@ class ArtifactPublicationService:
                 from adaos.services.applications.private_storage import enroll_candidate_storage
                 enroll_candidate_storage(self.workspace_root.parent, candidate_id, release,
                                          workspace_root=self.workspace_root)
-            workspace, migration = self.trial_workspaces.ensure(candidate_id)
-            if migration is not None:
-                activation = self.trial_activations.load(candidate_id)
-                if activation is not None:
-                    binding = (
-                        dict(activation.get("runtime_binding") or {})
-                        if isinstance(activation.get("runtime_binding"), Mapping)
-                        else {}
-                    )
-                    binding.update(
-                        {
-                            "kind": "isolated_trial_workspace",
-                            "path": str(workspace),
-                            "channel": "beta",
-                            "authority": "immutable_candidate",
-                            "layout_schema": TRIAL_WORKSPACE_LAYOUT_SCHEMA,
-                        }
-                    )
-                    if (
-                        activation.get("runtime_binding") != binding
-                        or activation.get("layout_migration") != migration
-                    ):
-                        self.trial_activations.update(
-                            candidate_id,
-                            runtime_binding=binding,
-                            layout_migration=migration,
-                        )
-            return workspace
+            return self.trial_workspaces.ensure_for_activation(candidate_id, self.trial_activations)
         except TrialActivationError as exc:
             raise PublicationError(str(exc)) from exc
 
@@ -1650,18 +1638,7 @@ class ArtifactPublicationService:
         return self.state_root / "promotions" / f"{self.candidate_store.path(candidate_id).stem}.lock"
 
     def load_promotion(self, candidate_id: str) -> dict[str, Any] | None:
-        path = self.promotion_path(candidate_id)
-        if not path.is_file():
-            return None
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise PublicationError(f"cannot read promotion operation: {exc}") from exc
-        if not isinstance(payload, dict) or payload.get("schema") != PROMOTION_OPERATION_SCHEMA:
-            raise PublicationError("unsupported promotion operation")
-        if payload.get("candidate_id") != candidate_id:
-            raise PublicationError("promotion operation belongs to another candidate")
-        return payload
+        return read_candidate_promotion(self.promotion_path(candidate_id), candidate_id)
 
     def _write_promotion(self, operation: dict[str, Any]) -> None:
         operation["updated_at"] = _now()
@@ -2628,6 +2605,13 @@ class ArtifactPublicationService:
         # visible. Authorization failure must not consume a remote version.
         release_digest = plan.release.release_digest or plan.release.computed_digest()
         candidate_id = f"{project_id}-{plan.release.version.replace('.', '-')}-{release_digest[-12:]}"
+        composition = plan.release.composition_lock
+        primary_ref = next(
+            (member.ref for member in (composition.members if composition is not None else ()) if member.role == "primary"),
+            plan.release.components[0].key,
+        )
+        primary_package = next((package for package in plan.release.components if package.key == primary_ref),
+                               plan.release.components[0])
         trial_workspace = self._trial_workspace(candidate_id, release=plan.release)
         trial_manager = WorkspaceActivationManager(
             workspace_root=trial_workspace,
@@ -2642,10 +2626,19 @@ class ArtifactPublicationService:
             decision = permission_decision(dict(permission_plan)) if callable(permission_decision) else permission_decision
             if isinstance(decision, Mapping):
                 approved = decision.get("approved") is True or decision.get("allowed") is True
+                if "reviewed_release_digest" in decision:
+                    approved = (approved and decision["reviewed_release_digest"] == release_digest
+                                and decision.get("package_digest") == primary_package.digest
+                                and decision.get("reviewed_permissions") == sorted(permission_plan["introduced"]))
             else:
                 approved = decision is True
             if not approved:
-                raise TrialPermissionReviewRequired(permission_plan["introduced"])
+                raise TrialPermissionReviewRequired(permission_plan["introduced"], review={
+                    "project_id": project_id, "version": plan.release.version, "candidate_id": candidate_id,
+                    "release_digest": release_digest, "component_type": primary_package.kind,
+                    "component_id": primary_package.artifact_id, "package_digest": primary_package.digest,
+                    "package_version": primary_package.version,
+                })
             permission_decision = decision
 
         archives: dict[str, bytes] = {}
@@ -2657,23 +2650,6 @@ class ArtifactPublicationService:
                 self.package_store.put(archive, expected_digest=package.digest)
             archives[package.digest] = archive
         self.remote.put_release(plan, archives)
-        composition = plan.release.composition_lock
-        primary_ref = next(
-            (
-                member.ref
-                for member in (composition.members if composition is not None else ())
-                if member.role == "primary"
-            ),
-            plan.release.components[0].key,
-        )
-        primary_package = next(
-            (package for package in plan.release.components if package.key == primary_ref),
-            plan.release.components[0],
-        )
-        release_digest = plan.release.release_digest or plan.release.computed_digest()
-        candidate_id = (
-            f"{project_id}-{plan.release.version.replace('.', '-')}-{release_digest[-12:]}"
-        )
         try:
             existing_candidate = self.candidate_store.load(candidate_id)
         except FileNotFoundError:

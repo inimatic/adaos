@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from typing import Annotated
 
 from jsonschema import Draft202012Validator
 
@@ -30,6 +31,51 @@ _BUILD_METADATA_SPEC.loader.exec_module(build_sdk_metadata)
 def test_sdk_export_std():
     data = sdk_export(level="std")
     assert "tools" in data and isinstance(data["tools"], list)
+
+
+def test_sdk_exporter_applies_annotated_schema_metadata() -> None:
+    def bounded(value: Annotated[str, {"minLength": 1, "maxLength": 8}]) -> Annotated[
+        str, {"maxLength": 16}
+    ]:
+        return value
+
+    input_schema, output_schema = sdk_exporter._signature_schemas(bounded)
+
+    assert input_schema["properties"]["value"] == {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 8,
+    }
+    assert output_schema == {"type": "string", "maxLength": 16}
+
+
+def test_sdk_exporter_handles_optional_annotated_schema_metadata() -> None:
+    def bounded_optional(
+        value: Annotated[str, {"minLength": 1, "maxLength": 8}] | None = None,
+    ) -> None:
+        return None
+
+    input_schema, _output_schema = sdk_exporter._signature_schemas(bounded_optional)
+
+    assert input_schema["properties"]["value"] == {
+        "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 8},
+            {"type": "null"},
+        ]
+    }
+
+
+def test_sdk_discovery_scores_declared_capabilities() -> None:
+    score = sdk_exporter._selection_score(
+        {
+            "name": "adaos.sdk.workflow.create_interaction",
+            "summary": "Present workflow choices for the current snapshot.",
+            "contract": {"capabilities": ["human_decision.publish"]},
+        },
+        ["human", "decision", "approval"],
+    )
+
+    assert score >= 4
 
 
 def test_sdk_compatibility_report_rejects_removal_and_required_input() -> None:

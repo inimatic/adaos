@@ -11,6 +11,7 @@ def isolated_receipts(monkeypatch):
     monkeypatch.setattr(convergence, "_repairs", OrderedDict())
     monkeypatch.setattr(convergence, "_navigations", OrderedDict())
     monkeypatch.setattr(convergence, "_navigation_requests", OrderedDict())
+    monkeypatch.setattr(convergence, "_selector_commits", OrderedDict())
     monkeypatch.setattr(convergence, "_browser_navigation_sequences", OrderedDict())
 
 
@@ -46,6 +47,102 @@ def test_browser_navigation_rejects_an_earlier_intent_that_first_arrives_late():
     assert convergence.claim_navigation('desktop', independent)
     assert not convergence.claim_navigation('desktop', delayed)
     assert convergence.navigation_is_current('desktop', independent)
+
+
+def test_navigation_admission_never_uses_missing_or_evicted_history_as_write_permission(monkeypatch):
+    monkeypatch.setattr(convergence, "_MAX_WEBSPACES", 2)
+    monkeypatch.setattr(convergence, "_MAX_NAVIGATION_REQUESTS", 3)
+    assert not convergence.navigation_can_commit("unknown", "nav:never-admitted")
+    assert convergence.claim_navigation("a", "nav:a")
+    assert convergence.claim_navigation("b", "nav:b")
+    assert not convergence.claim_navigation("c", "nav:c")  # both current intents are unfinished
+    assert convergence.navigation_can_commit("a", "nav:a")
+    convergence.publish("a", contract() | {"navigation_id": "nav:a"})
+    # An unrelated projection can evict the completed page before claim
+    # capacity is needed. Completion belongs to the admitted request.
+    convergence.publish("unrelated-one", contract())
+    convergence.publish("unrelated-two", contract())
+    assert convergence.snapshot("a")["state"] == "unpublished"
+    assert convergence.claim_navigation("c", "nav:c")
+    assert not convergence.navigation_can_commit("a", "nav:a")
+    assert not convergence.claim_navigation("a", "nav:a")
+    for sequence in range(8):
+        assert convergence.claim_navigation("b", f"nav:b-{sequence}")
+    assert len(convergence._navigation_requests) <= 3
+    assert convergence.navigation_can_commit("c", "nav:c")
+    assert not convergence.navigation_can_commit("a", "nav:a")
+
+
+def test_navigation_target_and_last_committed_selector_have_distinct_fences():
+    target = convergence.NavigationTarget("editor", set_home=True)
+    assert convergence.claim_navigation("desk", "nav:first")  # Home preflight can bind later
+    assert convergence.claim_navigation("desk", "nav:first", target=target)
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:first", target=convergence.NavigationTarget("other"))
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.confirm_navigation_selection("desk", "nav:first", "other")
+    receipt = convergence.confirm_navigation_selection("desk", "nav:first", "editor")
+    assert receipt.target == target and receipt.overlay_scenario_id == "editor"
+    assert convergence.claim_navigation("desk", "nav:rejected", target=convergence.NavigationTarget("missing"))
+    with convergence.navigation_selector_write(receipt):
+        pass  # the newer intent has not changed the confirmed selection
+    assert convergence.reject_navigation_before_materialization("desk", "nav:rejected")
+    with convergence.navigation_selector_write(receipt):
+        pass
+    with pytest.raises(convergence.NavigationSuperseded):
+        convergence.confirm_navigation_selection("desk", "nav:rejected", "missing")
+    home = convergence.NavigationTarget("desktop", home_navigation=True)
+    assert convergence.claim_navigation("desk", "nav:home", target=home)
+    new_receipt = convergence.confirm_navigation_selection("desk", "nav:home", "desktop")
+    assert new_receipt.overlay_scenario_id is None
+    with pytest.raises(convergence.NavigationSuperseded):
+        with convergence.navigation_selector_write(receipt):
+            pytest.fail("old confirmed selector cannot overwrite a newer actual selection")
+    with convergence.navigation_selector_write(new_receipt):
+        pass
+
+
+def test_release_bound_navigation_cannot_change_release_or_publish_wrong_target():
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+
+    first = ApplicationReleaseExpectation("applications", "sha256:" + "a" * 64)
+    second = ApplicationReleaseExpectation("applications", "sha256:" + "b" * 64)
+    target = convergence.NavigationTarget("applications", release_expectation=first)
+    assert convergence.claim_navigation("desk", "nav:bound", target=target)
+    assert convergence.claim_navigation("desk", "nav:bound", target=target)
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:bound",
+            target=convergence.NavigationTarget("applications", release_expectation=second))
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:bound", target=convergence.NavigationTarget("applications"))
+
+    def publication(expectation):
+        return contract() | {"navigation_id": "nav:bound", "identity": {
+            "schema": "adaos.materialization.identity.v1", "webspace_id": "desk", "scenario_id": "applications",
+            "application_id": expectation.application_id, "application_release_digest": expectation.release_digest,
+        }}
+
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.publish("desk", publication(second))
+    assert convergence.snapshot("desk")["state"] == "unpublished"
+    assert not convergence.current_navigation_projection("desk")["ready"]
+    convergence.publish("desk", publication(first))
+    assert convergence.current_navigation_projection("desk")["ready"]
+    # The Open precondition is not an update-follow pin. A later owner-driven
+    # refresh of the successfully committed view can follow a new release.
+    convergence.publish("desk", publication(second) | {"generation": "g2"})
+    assert convergence.snapshot("desk")["identity"]["application_release_digest"] == second.release_digest
+
+
+@pytest.mark.parametrize("application_id,release", [
+    (None, "sha256:" + "a" * 64), ("app", None), ("", "sha256:" + "a" * 64),
+    ("app", "sha256:invalid"), ("APP", "sha256:" + "a" * 64), ([], "sha256:" + "a" * 64),
+])
+def test_malformed_release_expectations_are_not_normalized_to_unbound_launch(application_id, release):
+    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
+
+    with pytest.raises(ApplicationContractError, match="invalid_application_release_expectation"):
+        ApplicationReleaseExpectation.optional(application_id, release)
 
 
 def test_a_durable_commit_does_not_serialize_other_desktops():
@@ -153,6 +250,57 @@ def test_new_navigation_fences_the_old_one_before_rebuild_status_changes():
     assert convergence.navigation_is_current("isolated", "nav:second")
 
 
+def test_nonprefixed_navigation_receipt_cannot_write_late_ready_status():
+    from adaos.services.scenario import webspace_runtime as runtime
+
+    key = "navigation-nonprefixed-status"
+    assert convergence.claim_navigation(key, "legacy-first", target=convergence.NavigationTarget("first"))
+    runtime._set_webspace_rebuild_status(
+        key, request_id="legacy-first", scenario_id="first", action="scenario_switch_rebuild",
+        status="running", pending=True,
+    )
+    assert convergence.claim_navigation(key, "legacy-second", target=convergence.NavigationTarget("second"))
+    # No new rebuild record has been written yet: the admission fence alone
+    # must prevent the old worker from marking even its own status ready.
+    runtime._set_webspace_rebuild_status_if_current(key, "legacy-first", status="ready", pending=False)
+    assert runtime.describe_webspace_rebuild_state(key)["status"] == "running"
+    assert not convergence.navigation_can_commit(key, "legacy-first")
+    with pytest.raises(runtime._StaleRebuildRequestError):
+        runtime._raise_if_rebuild_request_superseded(key, "legacy-first")
+
+
+@pytest.mark.parametrize("request_id", ["nav:prepared", "legacy-prepared"])
+def test_prepared_payload_does_not_establish_effective_navigation_readiness(request_id):
+    from types import SimpleNamespace
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.scenario.webspace_components.materialization_runtime import _observe_resolved_payload
+
+    webspace = f"prepared-observation-{request_id}"
+    assert convergence.claim_navigation(webspace, request_id, target=convergence.NavigationTarget("editor"))
+    pending = runtime._pending_materialization_snapshot(webspace, scenario_id="editor", snapshot_source="fixture")
+    runtime._set_webspace_rebuild_status(
+        webspace, action="scenario_switch_rebuild", request_id=request_id, status="running",
+        pending=True, scenario_id="editor", materialization=pending,
+    )
+    _observe_resolved_payload(
+        runtime._materialization_operations(), webspace, request_id,
+        SimpleNamespace(scenario_id="editor"), None, snapshot_source="semantic_rebuild:cache",
+    )
+    status = runtime.describe_webspace_rebuild_state(webspace)
+    assert status["materialization"]["ready"] is False
+    assert status["payload_preparation"] == {
+        "state": "resolved", "scenario_id": "editor", "source": "semantic_rebuild:cache",
+    }
+    assert convergence.current_navigation_projection(webspace)["ready"] is False
+    assert convergence.claim_navigation(webspace, "nav:new")
+    runtime._set_webspace_rebuild_status(webspace, request_id="nav:new", status="scheduled", scenario_id="next")
+    _observe_resolved_payload(
+        runtime._materialization_operations(), webspace, request_id,
+        SimpleNamespace(scenario_id="editor"), None, snapshot_source="late",
+    )
+    assert runtime.describe_webspace_rebuild_state(webspace)["payload_preparation"] is None
+
+
 def test_background_refresh_fence_prefers_claim_then_published_navigation():
     convergence.publish(
         "isolated",
@@ -196,6 +344,72 @@ def test_retained_navigation_completion_releases_refresh_without_faking_a_projec
     assert convergence.claim_navigation('retained', 'nav:new')
     assert not convergence.complete_retained_navigation('retained', 'nav:reopen', 'applications')
     assert not convergence.current_navigation_projection('retained')['ready']
+
+
+def test_rejected_preflight_retains_only_the_complete_previous_publication():
+    convergence.publish('retained', contract() | {'navigation_id': 'nav:old'})
+    before = convergence.snapshot('retained')
+    assert convergence.claim_navigation('retained', 'nav:missing')
+    assert convergence.reject_navigation_before_materialization(
+        'retained', 'nav:missing', previous_scenario='applications')
+    assert convergence.snapshot('retained') == before
+    assert convergence.current_navigation_projection('retained') == {
+        'ready': True, 'reason': 'navigation_rejected_retained',
+        'request_id': 'nav:missing', 'scenario_id': 'applications'}
+    assert not convergence.navigation_is_current('retained', 'nav:old')
+    assert not convergence.complete_retained_navigation('retained', 'nav:missing', 'missing')
+
+    # A newer successful publication to the retained scenario may refresh it.
+    convergence.publish('retained', contract('g2') | {'navigation_id': 'nav:missing'})
+    assert convergence.current_navigation_projection('retained')['scenario_id'] == 'applications'
+    assert convergence.claim_navigation('retained', 'nav:new')
+    assert not convergence.reject_navigation_before_materialization(
+        'retained', 'nav:missing', previous_scenario='applications')
+    assert convergence.current_navigation_projection('retained')['reason'] == 'navigation_in_progress'
+
+
+@pytest.mark.parametrize('previous,publication', [
+    ('applications', None),
+    ('applications', {'complete': False}),
+    ('different', {'complete': True}),
+    (None, {'complete': True}),
+])
+def test_rejected_preflight_without_verified_previous_is_terminal_but_not_ready(previous, publication):
+    if publication is not None:
+        convergence.publish('unverified', contract() | publication | {'navigation_id': 'nav:old'})
+    convergence.claim_navigation('unverified', 'nav:missing')
+    assert convergence.reject_navigation_before_materialization(
+        'unverified', 'nav:missing', previous_scenario=previous)
+    assert convergence.current_navigation_projection('unverified') == {
+        'ready': False, 'reason': 'navigation_rejected',
+        'request_id': 'nav:missing', 'scenario_id': None}
+
+
+def test_failed_commit_is_terminal_and_never_certifies_a_previous_or_late_projection():
+    convergence.publish("failed", contract() | {"navigation_id": "nav:old"})
+    assert convergence.claim_navigation("failed", "nav:attempt")
+    assert convergence.fail_navigation_commit("failed", "nav:attempt")
+    assert convergence.navigation_is_current("failed", "nav:attempt")
+    assert not convergence.navigation_can_commit("failed", "nav:attempt")
+    assert not convergence.claim_navigation("failed", "nav:attempt")
+    assert not convergence.complete_retained_navigation("failed", "nav:attempt", "applications")
+    assert not convergence.reject_navigation_before_materialization(
+        "failed", "nav:attempt", previous_scenario="applications")
+    with pytest.raises(convergence.NavigationSuperseded):
+        with convergence.navigation_commit("failed", "nav:attempt"):
+            pytest.fail("terminal navigation cannot commit")
+
+    # Even if a prior publication was visible or a worker had published before
+    # persistence failed, it cannot establish readiness for this intent.
+    convergence.publish("failed", contract("g2") | {"navigation_id": "nav:attempt"})
+    assert convergence.current_navigation_projection("failed") == {
+        "ready": False, "reason": "navigation_commit_failed",
+        "request_id": "nav:attempt", "scenario_id": None,
+    }
+    assert convergence.claim_navigation("failed", "nav:new")
+    assert not convergence.fail_navigation_commit("failed", "nav:attempt")
+    assert convergence.navigation_can_commit("failed", "nav:new")
+    assert convergence.current_navigation_projection("failed")["reason"] == "navigation_in_progress"
 
 
 def test_persisted_ready_navigation_can_complete_after_core_restart():

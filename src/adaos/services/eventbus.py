@@ -7,10 +7,12 @@ import os
 import time
 from collections import defaultdict, deque
 from contextvars import Context, copy_context
+from dataclasses import replace
 from threading import RLock
-from typing import Callable, Awaitable, Any, DefaultDict, List
+from typing import Callable, Awaitable, Any, DefaultDict, List, Mapping
 
 from adaos.domain import Event, enrich_event_payload
+from adaos.domain.event_envelope import event_payload_envelope_meta
 from adaos.ports import EventBus
 
 
@@ -28,6 +30,40 @@ _IO_OUT_STREAM_PUBLISH_EVENT = "io.out.stream.publish"
 _BROWSER_SESSION_CHANGED_EVENT = "browser.session.changed"
 _STATUS_CARD_CHANGED_EVENT = "adaos.status.card.changed"
 _PROJECTION_LIFECYCLE_EVENT = "adaos.projection.lifecycle.changed"
+
+
+def _bind_current_invocation_reference(event: Event) -> Event:
+    """Bind local event correlation to the current admitted Core context."""
+    try:
+        from adaos.services.policy.invocation import current_invocation_ref
+
+        invocation_ref = current_invocation_ref()
+        if invocation_ref is None:
+            return event
+        payload = getattr(event, "payload", None)
+        if not isinstance(payload, Mapping):
+            return event
+        existing = event_payload_envelope_meta(payload).get("invocation_ref")
+        try:
+            from adaos.domain.event_envelope import InvocationRef
+
+            if existing is not None and InvocationRef.from_value(existing) == invocation_ref:
+                return event
+        except (TypeError, ValueError):
+            # A stale/self-asserted ref is replaced by the current admitted
+            # execution's correlation at this local publish boundary.
+            pass
+        enriched = enrich_event_payload(payload, invocation_ref=invocation_ref)
+        try:
+            return replace(event, payload=enriched)
+        except (TypeError, ValueError):
+            return Event(
+                type=str(getattr(event, "type", "")), payload=enriched,
+                source=str(getattr(event, "source", "")), ts=float(getattr(event, "ts", time.time())),
+            )
+    except Exception:
+        _log.debug("could not attach current invocation reference to event", exc_info=True)
+        return event
 
 
 def _trace_subscribe_enabled() -> bool:
@@ -1088,6 +1124,7 @@ class LocalEventBus(EventBus):
         return removed
 
     def publish(self, event: Event) -> None:
+        event = _bind_current_invocation_reference(event)
         event_type = str(getattr(event, "type", "<unknown>") or "<unknown>")
         dispatch_loop, dispatch_threadsafe = self._resolve_dispatch_loop()
         with self._lock:

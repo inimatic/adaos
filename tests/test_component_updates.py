@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
@@ -95,7 +96,13 @@ def test_missing_dev_or_stale_selection_does_not_hide_other_trial_notices(tmp_pa
             raise FileNotFoundError(scenario)
         return {"delivery": {"candidate_id": "candidate", "package_digest": "package", "status": "trial"},
                 "change": {"request": "Private raw task prompt must never be release notes"}}
-    store = SimpleNamespace(list_runtime_selections=lambda: selections, get_release=release,
+    def exact(room, application_id):
+        assert room == "desktop"
+        return next(item for item in selections if item.application_id == application_id)
+    store = SimpleNamespace(list_webspace_runtime_selections=lambda room: [
+            item for item in selections if item.webspace_id == room],
+        get_runtime_selection=exact, get_release=release,
+        list_runtime_selections=lambda: pytest.fail("No global placement read during notice recovery"),
         get_application=lambda identifier: SimpleNamespace(publisher_ref="subnet:local", display={"title": identifier}))
     monkeypatch.setattr(stores, "ApplicationStore", lambda _root: store)
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:local")
@@ -143,7 +150,8 @@ def test_reconcile_local_trial_recovers_selected_candidate_from_immutable_eviden
         project_release=SimpleNamespace(version="0.3.48"),
     )
     store = SimpleNamespace(
-        list_runtime_selections=lambda: [selection],
+        list_webspace_runtime_selections=lambda room: [selection] if room == "desktop" else [],
+        list_runtime_selections=lambda: pytest.fail("No global placement read during notice recovery"),
         get_application=lambda _application_id: SimpleNamespace(
             publisher_ref="subnet:local",
             display={"title": "Web Desktop", "summary": "Selected immutable Beta"},
@@ -419,6 +427,203 @@ def test_component_metadata_is_scoped_to_its_runtime_webspace(tmp_path: Path) ->
     # The global changelog remains available to callers that intentionally do
     # not select a placement boundary.
     assert service.current_component_metadata("scenario", "infra_ops") is not None
+
+
+def test_current_metadata_batch_reads_one_cut_and_projects_only_requested_current_notices(tmp_path, monkeypatch):
+    service = ComponentUpdateService(state_dir=tmp_path)
+    created = {}
+    rows = [
+        ("scenario", "infra", "old", "desktop", "accepted", "2026-01-01"),
+        ("scenario", "infra", "new", "desktop", "active", "2026-01-02"),
+        ("scenario", "infra", "tie", "desktop", "active", "2026-01-02"),
+        ("scenario", "infra", "withdrawn", "desktop", "withdrawn", "2026-01-04"),
+        ("scenario", "infra", "other-room", "dev", "active", "2026-01-05"),
+        ("skill", "infra", "skill", "desktop", "accepted", "2026-01-01"),
+        ("skill", "other", "unrelated", "desktop", "active", "2026-01-05"),
+    ]
+    for kind, name, candidate, room, _, _ in rows:
+        notice = service.record_aprobation(
+            component_type=kind, component_id=name,
+            aprobation=_aprobation(candidate_id=candidate),
+            webspace_id=room,
+        )
+        created[candidate] = notice["notice_id"]
+    state = service._read()
+    for _, _, candidate, _, status, updated in rows:
+        state["notices"][created[candidate]].update(status=status, updated_at=updated)
+    # Legacy component keys cannot hide another exact component reference.
+    state["notices"][created["skill"]]["component"]["key"] = "scenario:infra"
+    service._write(state)
+    service.respond(created["new"], action="review_started")
+    refs = [("scenario", "infra"), ("skill", "infra"), ("skill", "absent")]
+    baseline = {
+        ref: service._component_metadata(service.list_notices(
+            component_type=ref[0], component_id=ref[1], status="current",
+            placement_webspace_id="desktop",
+        ))
+        for ref in refs
+    }
+    baseline = {ref: row for ref, row in baseline.items() if row is not None}
+    assert baseline[("scenario", "infra")]["notice_id"] == max(created["new"], created["tie"])
+    assert baseline[("skill", "infra")]["notice_id"] == created["skill"]
+
+    reads, projected = [], []
+    original = ComponentUpdateService._read
+    original_project = ComponentUpdateService._project_notice
+
+    def read(self):
+        reads.append(True)
+        return original(self)
+
+    def project(self, notice, **kwargs):
+        projected.append(notice["notice_id"])
+        return original_project(self, notice, **kwargs)
+
+    monkeypatch.setattr(ComponentUpdateService, "_read", read)
+    monkeypatch.setattr(ComponentUpdateService, "_project_notice", project)
+    assert service.current_component_metadata_batch([]) == {}
+    assert reads == []
+    observed = service.current_component_metadata_batch(
+        [*refs, (" SCENARIO ", " infra ")], placement_webspace_id="desktop",
+    )
+    assert observed == baseline
+    # The current metadata partition was prepared by the notice owner at
+    # commit. Do not decode history or re-project its immutable base facts.
+    assert reads == []
+    assert projected == []
+    assert all(not {"viewer_state", "unread", "auto_prompt"} & row.keys() for row in observed.values())
+
+    state["notices"][created["new"]]["updated_at"] = "2026-02-01"
+    service._write(state)
+    assert service.current_component_metadata("scenario", "infra", placement_webspace_id="desktop")[
+        "notice_id"] == created["new"]
+    projection_rooms = []
+    monkeypatch.setattr(ComponentUpdateService, "_project_core_transition",
+        lambda _self, _notice, *, webspace_id: projection_rooms.append(webspace_id))
+    assert service.current_component_metadata_batch(refs, placement_webspace_id="dev")[
+        ("scenario", "infra")]["notice_id"] == created["other-room"]
+    assert projection_rooms == ["dev"]
+
+
+def test_legacy_notice_metadata_is_read_only_until_owner_prepares_current_view(tmp_path, monkeypatch):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    notice = service.record_aprobation(component_type="skill", component_id="demo", aprobation=_aprobation())
+    state = service._read()
+    # An older/migration writer has no prepared view revision.
+    atomic_write_json(service.state_path, state)
+    original = service.state_path.read_bytes()
+    reads = []
+    read = ComponentUpdateService._read
+    monkeypatch.setattr(ComponentUpdateService, "_read",
+                        lambda self: reads.append(True) or read(self))
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == notice["notice_id"]
+    assert reads == [True] and service.state_path.read_bytes() == original
+    assert service.prepare_current_metadata()
+    reads.clear()
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == notice["notice_id"]
+    assert reads == []
+
+
+def test_current_notice_projection_never_serves_a_superseded_owner_revision(tmp_path, monkeypatch):
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    old = service.record_aprobation(component_type="skill", component_id="demo",
+                                     aprobation=_aprobation(candidate_id="old"))
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == old["notice_id"]
+    with monkeypatch.context() as patch:
+        def interrupted(*_, **__):
+            raise OSError("synthetic projection publication failure")
+        patch.setattr(CurrentNoticeProjection, "publish", interrupted)
+        new = service.record_aprobation(component_type="skill", component_id="demo",
+                                         aprobation=_aprobation(candidate_id="new"))
+        # The actual notice mutation committed even if its disposable
+        # current projection did not. The old view cannot certify absence
+        # or return the old notice.
+        assert service.current_component_metadata("skill", "demo")["notice_id"] == new["notice_id"]
+    assert service.prepare_current_metadata()
+    monkeypatch.setattr(ComponentUpdateService, "_read",
+                        lambda *_: pytest.fail("repaired metadata read decoded history"))
+    assert service.current_component_metadata("skill", "demo")["notice_id"] == new["notice_id"]
+
+
+def test_current_notice_view_is_independent_of_acknowledgement_state_and_rebuilds_corruption(tmp_path, monkeypatch):
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    notice = service.record_aprobation(component_type="skill", component_id="demo", aprobation=_aprobation())
+    before = service.current_component_metadata("skill", "demo")
+    projection = CurrentNoticeProjection(service.root)
+    initial_revision = projection.source_revision(service.state_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(CurrentNoticeProjection, "publish",
+                      lambda *_: pytest.fail("viewer-only change rebuilt the current metadata view"))
+        patch.setattr(ComponentUpdateService, "_compile_current_metadata",
+                      lambda *_: pytest.fail("viewer-only change recompiled current metadata"))
+        service.respond(notice["notice_id"], action="review_started", actor="browser", webspace_id="another")
+        service.respond(notice["notice_id"], action="dismiss_auto", actor="browser", webspace_id="another")
+    assert projection.source_revision(service.state_path) == initial_revision
+    assert service.current_component_metadata("skill", "demo") == before
+    # Disposable derived corruption falls back to the actual owner. Its
+    # repair is performed by the explicit owner preparation, not the reader.
+    projection.path.write_bytes(b"not a sqlite database")
+    assert service.current_component_metadata("skill", "demo") == before
+    assert service.prepare_current_metadata()
+    monkeypatch.setattr(ComponentUpdateService, "_read",
+                        lambda *_: pytest.fail("prepared metadata decoded history"))
+    assert service.current_component_metadata("skill", "demo") == before
+
+
+def test_current_notice_projection_rechecks_source_revision_after_read(tmp_path, monkeypatch):
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    service = ComponentUpdateService(state_dir=tmp_path)
+    old = service.record_aprobation(component_type="skill", component_id="demo",
+                                     aprobation=_aprobation(candidate_id="old"))
+    read = CurrentNoticeProjection.read
+    committed = []
+
+    def replaced(self, revision, refs, **kwargs):
+        rows = read(self, revision, refs, **kwargs)
+        assert rows[("skill", "demo")]["notice_id"] == old["notice_id"]
+        committed.append(service.record_aprobation(component_type="skill", component_id="demo",
+                                                   aprobation=_aprobation(candidate_id="new")))
+        return rows
+
+    monkeypatch.setattr(CurrentNoticeProjection, "read", replaced)
+    observed = service.current_component_metadata("skill", "demo")
+    assert observed["notice_id"] == committed[0]["notice_id"]
+
+
+def test_current_notice_projection_batches_addressed_rows_instead_of_scanning(tmp_path):
+    from contextlib import closing
+    from adaos.services.component_update_projection import CurrentNoticeProjection
+
+    projection = CurrentNoticeProjection(tmp_path)
+    refs = [("skill", f"skill-{i:04}") for i in range(501)]
+    rows = tuple((kind, identifier, "room", "desktop", json.dumps({
+        "component": {"type": kind, "id": identifier}, "webspace_id": "desktop",
+        "status": "active", "notice_id": identifier,
+    }, sort_keys=True)) for kind, identifier in refs)
+    revision = projection.revision(rows)
+    projection.publish(revision, rows)
+    # More than two batches, including exact absence and another placement.
+    requested = [*refs[::2], ("skill", "missing")]
+    observed = projection.read(revision, requested, placement_webspace_id="desktop")
+    assert set(observed) == set(refs[::2])
+    assert projection.read(revision, refs, placement_webspace_id="another") == {}
+    assert projection.is_current(revision, verify=True)
+    with closing(projection._read_connection()) as connection:
+        plan = connection.execute("""EXPLAIN QUERY PLAN
+            WITH requested(kind,id) AS (VALUES (?,?),(?,?))
+            SELECT m.kind,m.component_id,m.payload,m.payload_digest
+            FROM requested r CROSS JOIN current_notice m
+            ON m.kind=r.kind AND m.component_id=r.id
+            WHERE m.scope=? AND m.room=?""", (*refs[0], *refs[1], "room", "desktop")).fetchall()
+        assert any("SEARCH m USING PRIMARY KEY" in step[3] for step in plan)
+        assert not any("SCAN m" in step[3] for step in plan)
 
 
 def test_component_update_keeps_failed_publication_in_beta(tmp_path: Path) -> None:
@@ -921,7 +1126,8 @@ def test_legacy_local_trial_acceptance_uses_notice_release_to_disambiguate(
         release_digest="sha256:other-release",
     )
     store = SimpleNamespace(
-        list_runtime_selections=lambda: [selected, collision],
+        list_webspace_runtime_selections=lambda room: [selected, collision] if room == "desktop" else [],
+        list_runtime_selections=lambda: pytest.fail("Legacy review must use its exact placement"),
         get_release=lambda _application_id, release_digest: SimpleNamespace(
             accepted_candidate_id="legacy-candidate",
             release_digest=release_digest,

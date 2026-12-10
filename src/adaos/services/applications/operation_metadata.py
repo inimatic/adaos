@@ -19,6 +19,8 @@ def application_metadata(operation, node_id, subnet_id):
     stage = None
     if operation.get("schema") == "adaos.application.development_operation.v1":
         kind = {"publish_prerelease": "publish_beta", "publish_to_registry": "publish_stable"}.get(operation.get("action"))
+        if operation.get("action") == "create_trial" and (operation.get("source_checkpoint") or intent.get("source_checkpoint")):
+            kind = "workflow"
         if not kind:
             return None
         status = {"planned": "queued", "applying": "running", "succeeded": "completed",
@@ -26,6 +28,15 @@ def application_metadata(operation, node_id, subnet_id):
         stage = operation.get("stage")
         if result.get("status") in {"qualification_required", "input_required"}:
             status = "input_required"
+        if kind == "workflow":
+            if stage == "awaiting_permission" or status == "input_required":
+                status, stage = "input_required", "waiting"
+            elif stage == "permission_denied":
+                status, stage = "cancelled", "blocked"
+            elif status == "completed":
+                stage = "completed"
+            elif status == "running" and stage in {None, "queued"}:
+                stage = "applying"
     else:
         kind = operation.get("kind")
         if plan.get("action") == "promote_stable":

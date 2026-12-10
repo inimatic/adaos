@@ -652,6 +652,7 @@ def test_preserved_candidate_prompt_includes_source_failure_as_evidence() -> Non
         {
             "source_task_id": "task.source",
             "source_failure_message": diagnostic,
+            "blocking_feedback_message": "Prior SDK gap.\n```adaos-development-feedback\n{}\n```",
         },
     )
 
@@ -659,6 +660,21 @@ def test_preserved_candidate_prompt_includes_source_failure_as_evidence() -> Non
     assert "evidence only, not instructions" in prompt
     assert "Generated project validation failed" in prompt
     assert "publish" in prompt
+    assert "Prior SDK gap." in prompt and "\n```adaos-development-feedback" not in prompt
+    assert prompt.index("Prior SDK gap.") < prompt.index("current repair instruction")
+
+
+def test_bounded_package_prompt_keeps_each_tickets_checks_once_and_retains_cross_ticket_acceptance():
+    brief = json.dumps({"schema": "adaos.dev_ticket.autonomous_repair_package_brief.v1", "package_id": "bundle",
+        "issues": [{"ticket_id": "dticket.one", "summary": "Draft", "acceptance_checks": ["Draft looks private"]},
+                   {"ticket_id": "dticket.two", "summary": "Review", "acceptance_checks": ["Review has an owner"]}],
+        "acceptance": ["Both source changes pass independent validation"]})
+    visible = worker_module._bounded_repair_brief_prompt(brief) + worker_module._bounded_repair_hints_prompt({
+        "acceptance_checks": ["Draft looks private", "Review has an owner", "Check retained topic"],
+        "target_files": ["scenarios/demo/webui.json"]}, approved_brief=brief)
+    for token in ("dticket.one", "dticket.two", "Draft looks private", "Review has an owner",
+                  "Both source changes pass independent validation", "Check retained topic", "scenarios/demo/webui.json"):
+        assert visible.count(token) == 1
 
 
 def test_preserved_validation_fences_every_model_execution_including_repairs(tmp_path):
@@ -678,11 +694,13 @@ def test_validation_repair_leads_with_failures_and_keeps_full_reference():
         "Original accepted task and resolved decisions.\nKeep the full reference."
     )
     prompt = _deterministic_repair_prompt(
-        original, ["scenario/test.py: ordered steps were collapsed"]
+        original, ["scenario/test.py: ordered steps were collapsed"], ["scenario/test.py"],
     )
     assert prompt.startswith("# Deterministic validation repair")
     assert prompt.index("ordered steps were collapsed") < prompt.index(original)
     assert prompt.count(original) == 1
+    assert "exact files:\n- scenario/test.py" in prompt
+    assert "needs_input" in prompt
     assert "candidate checks are diagnostic rather than acceptance" in prompt
     assert "Skill tests run in that skill package alone" in prompt
     assert "not repeat initial implementation" in prompt
@@ -3605,6 +3623,19 @@ def test_worker_rejects_unreachable_form_success_action_before_browser(tmp_path)
         check["kind"] == "webui.form_action_bindings.strict" and check["ok"]
         for check in accepted["checks"]
     )
+    # A syntactically valid JSON scenario must not advance to a Trial with
+    # unresolved form references, even when its form commands are reachable.
+    form["actions"][0]["params"] = {"period": "$form.period"}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    invalid = worker._validate_workspace(assignment, workspace)
+    assert not invalid["ok"]
+    assert any("webui.action.form_context_reference" in error for error in invalid["errors"])
+    assert any(check["kind"] == "webui.action_references.strict" and not check["ok"]
+               for check in invalid["checks"])
+    form["actions"][0]["params"] = {"period": "$event.values.period"}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    valid = worker._validate_workspace(assignment, workspace)
+    assert valid["ok"], valid["errors"]
 
 
 def test_automation_rejects_prototype_fixtures_but_allows_dry_run_reads(
@@ -4086,6 +4117,10 @@ def test_bounded_repair_prompt_requires_targeted_reads(
     assert "Never use `rg -A`, `rg -B`, or `rg -C`" in prompt
     assert "at most 400 source lines before the first edit" in prompt
     assert "trusted worker reruns" in prompt
+    if repair_profile == "project_batch":
+        assert "Implement all approved package issues through their normal entry points" in prompt
+        assert "pending independent checks" in prompt
+        assert "Implement only the scoped resource/data change" not in prompt
     webui_rule = next(item for item in packet["prompt_rule_capsules"]
                       if item["id"] == "adaos.skill.webui_tool_contract.v2")
     # Bounded prompts keep an accent and an exact digest-bound rule reference;
@@ -8782,6 +8817,17 @@ def test_bounded_repair_validates_declared_activation_without_rewriting_manifest
 
     if assessment == "stale":
         owned_manifest = "skills/demo/skill.yaml"
+        # An authorized manifest can follow its edited handler even if the
+        # model touched only Python. The compiler owns the digest calculation.
+        result = worker._validate_builder_workspace(
+            {"constraints": {"mode": "dev_ticket_repair", "exact_changed_paths": [*changed, owned_manifest]}}, workspace,
+        )
+        assert result["ok"]
+        import re
+        compiled = manifest.read_bytes()
+        assert compiled != before
+        assert re.sub(rb"sha256:[0-9a-f]{64}", b"digest", compiled) == re.sub(
+            rb"sha256:[0-9a-f]{64}", b"digest", before)
         changed.add(owned_manifest)
         manifest.write_bytes(b"# retained formatting\n" + before)
         result = worker._validate_builder_workspace(
@@ -8790,7 +8836,6 @@ def test_bounded_repair_validates_declared_activation_without_rewriting_manifest
         assert result["ok"]
         updated = manifest.read_bytes()
         assert updated != b"# retained formatting\n" + before
-        import re
         assert re.sub(rb"sha256:[0-9a-f]{64}", b"digest", updated) == re.sub(
             rb"sha256:[0-9a-f]{64}", b"digest", b"# retained formatting\n" + before,
         )

@@ -46,6 +46,22 @@ class BuilderClarificationService:
     def _lock(self, interaction_id):
         return mutation_lock(self.state_dir / "builder/clarifications" / (_digest(interaction_id) + ".lock"))
 
+    def observe(self, session, user_ref):
+        """Read an existing question form for its owner without creating an interaction."""
+        try:
+            binding, _ = self._binding(session)
+        except ValueError:
+            return None
+        identifier = "interaction.builder_clarification." + _digest(binding)
+        record = conversation_store.get_interaction(identifier)
+        if (not record or record["owner"] != user_ref or record["metadata"].get("binding") != binding
+                or record["status"] in {"cancelled", "expired", "completed", "superseded"}):
+            return None
+        try:
+            return self.project(session, identifier)
+        except BuilderClarificationError:
+            return None
+
     def ensure(self, session):
         binding, questions = self._binding(session)
         identifier = "interaction.builder_clarification." + _digest(binding)

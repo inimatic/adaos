@@ -15,6 +15,23 @@ DEFAULT_RUNTIME_PORT: Final[int] = 8777
 DEFAULT_CANDIDATE_RUNTIME_PORT: Final[int] = 8778
 DEFAULT_DEV_RUNTIME_PORT: Final[int] = 8779
 
+
+def runtime_graceful_shutdown_timeout_sec() -> int:
+    """Bound residual ASGI work after the governed runtime drain."""
+    return max(5, min(120, env_int("ADAOS_RUNTIME_ASGI_DRAIN_TIMEOUT_SEC", 30)))
+
+
+def runtime_shutdown_completion_timeout_sec(*, signal_delay_sec: float) -> float:
+    """Bound Supervisor's post-admission wait, including lifespan finalization.
+
+    The shutdown response comes before the delayed signal. Uvicorn first drains
+    its remaining ASGI tasks, then runs lifespan cleanup, including the final
+    Yjs checkpoint. The process deadline must not preempt that inner deadline.
+    Reserve a separate 30s for lifespan; exit early when the process has stopped.
+    """
+    return max(0.0, float(signal_delay_sec)) + runtime_graceful_shutdown_timeout_sec() + 30.0
+
+
 LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset(
     {DEFAULT_LOOPBACK_HOST, LOCALHOST_HOST, IPV6_LOOPBACK_HOST, "[::1]"}
 )

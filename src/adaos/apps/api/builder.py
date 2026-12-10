@@ -190,6 +190,7 @@ class BuilderWorkbenchEnsureRequest(BaseModel):
     webspace_id: str | None = None
     active_draft_id: str | None = None
     runtime_scenario_id: str | None = None
+    prototype_review_revision: str | None = Field(default=None, min_length=1, max_length=80)
 
 
 class BuilderActiveDraftRequest(BaseModel):
@@ -780,11 +781,15 @@ async def ensure_workbench(
     service: BuilderWorkbenchService = Depends(_get_workbench_service),
 ) -> dict[str, Any]:
     try:
-        binding = await service.ensure_dev_webspace(
-            body.webspace_id,
-            active_draft_id=body.active_draft_id,
-            runtime_scenario_id=body.runtime_scenario_id,
-        )
+        if body.prototype_review_revision is not None:
+            if not body.webspace_id or not body.runtime_scenario_id or body.active_draft_id:
+                raise ValueError("Provide the source desktop, scenario and exact prototype revision")
+            await service.ensure_dev_webspace(body.webspace_id, runtime_scenario_id=body.runtime_scenario_id,
+                prototype_review_revision=body.prototype_review_revision, wait_for_rebuild=False)
+            review = service.observed_prototype_preview(body.webspace_id, body.runtime_scenario_id, body.prototype_review_revision)
+            return {"ok": bool(review.get("operation_id") and review["status"] not in {"failed", "drifted"}), "review": review}
+        binding = await service.ensure_dev_webspace(body.webspace_id, active_draft_id=body.active_draft_id,
+                                                    runtime_scenario_id=body.runtime_scenario_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "binding": binding}

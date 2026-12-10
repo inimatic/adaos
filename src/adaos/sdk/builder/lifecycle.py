@@ -190,6 +190,14 @@ def prepare_trial(
             # Its own selected Candidate is output of this admitted operation,
             # not an external change of the immutable implementation basis.
             delivery_status = 'activating'
+        elif (observed_delivery.get('status') == 'checkpoint'
+                and all(observed_delivery.get(key) == delivery.get(key) for key in
+                        ('source_revision', 'checkpoint_change_id', 'package_digest'))):
+            # A known permission rejection closes the workflow attempt, not
+            # the admitted Application operation. Its owner-approved replay
+            # requires a fresh attempt key at the same immutable checkpoint.
+            delivery = observed_delivery
+            delivery_status = 'checkpoint'
     if delivery_status not in {"checkpoint", "activating"}:
         raise ValueError("Trial requires an exact Automation checkpoint or resumable activation")
     change_ids = list(
@@ -247,6 +255,8 @@ def prepare_trial(
         "change_id": change.get("change_id") or change.get("change_set_id"),
     }
     scope = navigation.runtime_scope()
+    from adaos.services.applications.development import publication_stage
+    publication_stage("testing")
     try:
         stale_candidate = str(delivery.get("replaces_candidate_id") or "").strip()
         project_ref = str(publication_project_ref or "").strip()
@@ -351,6 +361,7 @@ def prepare_trial(
             },
         )
         raise ValueError("Candidate preparation returned incomplete immutable identity")
+    publication_stage("verification")
     try:
         from adaos.sdk.builder import applications
 
@@ -424,6 +435,7 @@ def prepare_trial(
     # A change in an owned skill is delivered as the complete Application.
     # Its immutable activation identifies the entry Scenario to admit on the desktop.
     places_application = object_type == "scenario" or bool(project_ref and target_scenario)
+    publication_stage("confirming")
     if places_application and activation:
         from adaos.sdk.builder.applications import place_local_trial
 
@@ -557,7 +569,10 @@ def decide_trial(
     idempotency_key: str,
     expected_candidate_id: str | None = None,
     expected_candidate_digest: str | None = None,
+    review_feedback: str | None = None,
 ) -> dict[str, Any]:
+    if review_feedback is not None and (not isinstance(review_feedback, str) or not 1 <= len(review_feedback.strip()) <= 2000):
+        raise ValueError("A Trial review note must have between 1 and 2000 characters")
     state = workflow.get_state(object_type, object_id)
     candidate_id, candidate_digest = _candidate_identity(state)
     if (expected_candidate_id is not None or expected_candidate_digest is not None) and (
@@ -586,6 +601,7 @@ def decide_trial(
                     else "changes_requested",
                     "idempotency_key": idempotency_key,
                     "evidence_refs": evidence_refs,
+                    **({"review_feedback": review_feedback.strip()} if review_feedback is not None else {}),
                 }
             ],
         )
@@ -862,13 +878,18 @@ def invoke_activity_command(
                 change.get("change_id") or change.get("change_set_id") or ""
             ).strip()
             or None,
+            execution_budget=details.get("execution_budget"),
         )
     if token == "retry_automation":
+        if details.get("expected_retained_recovery") is not None and str(details.get("implementation_brief") or "").strip():
+            raise ValueError("A confirmed retained recovery cannot start new model work")
+        if not str(details.get("implementation_brief") or "").strip():
+            return automation.retry_failed(object_type=object_type, object_id=object_id,
+                webspace_id=webspace_id, conversation_id=conversation_id,
+                **({"expected_retained_recovery": details["expected_retained_recovery"]}
+                   if details.get("expected_retained_recovery") is not None else {}))
         return automation.submit(
-            str(
-                details.get("implementation_brief")
-                or "Continue the active Builder Change and resolve the remaining acceptance criteria."
-            ),
+            str(details["implementation_brief"]),
             object_type=object_type,
             object_id=object_id,
             webspace_id=webspace_id,
@@ -881,6 +902,13 @@ def invoke_activity_command(
             webspace_id=webspace_id,
         )
     if token == "start_trial":
+        recovery = details.get("expected_retained_recovery")
+        if recovery is not None:
+            if (recovery.get("command") != "start_trial" or recovery.get("failed_stage") != "checkpoint_coverage"
+                    or recovery.get("model_policy") != "forbid"):
+                raise ValueError("The confirmed checkpoint recovery changed")
+            return automation.reconcile_checkpoint(object_type=object_type, object_id=object_id,
+                                                   expected_retained_recovery=recovery)
         verification_evidence = (
             dict(details["verification_evidence"])
             if isinstance(details.get("verification_evidence"), Mapping)
@@ -891,6 +919,11 @@ def invoke_activity_command(
             )
         )
         if verification_evidence.get("ok") is not True:
+            if verification_evidence.get("reason") == "checkpoint_coverage_incomplete":
+                offer = automation.retained_recovery_offer(object_type=object_type, object_id=object_id)
+                if offer and offer.get("failed_stage") == "checkpoint_coverage":
+                    return automation.reconcile_checkpoint(object_type=object_type, object_id=object_id,
+                                                           expected_retained_recovery=offer)
             raise ValueError(
                 "Builder Trial verification evidence is unavailable: "
                 + str(
@@ -908,6 +941,32 @@ def invoke_activity_command(
             )
             if isinstance(project, Mapping):
                 publication_project_ref = str(project.get("ref") or "").strip()
+        # A user-confirmed primary Application Trial belongs to the same
+        # durable operation owner as the Applications UI. This path preserves
+        # permission review and continuation instead of surfacing a raw SDK
+        # exception as an unknown conversational outcome.
+        from adaos.services.policy.caller import current_caller
+        caller = current_caller()
+        if (caller and caller.ref().startswith("user:") and object_type == "scenario"
+                and publication_project_ref.startswith("project:")
+                and not details.get("target_webspace_id")):
+            from adaos.sdk.builder import applications
+
+            app = applications._application_for_project(publication_project_ref.split(":", 1)[1])
+            if app is not None and applications._primary_scenario(app) == object_id:
+                operation = applications.create_trial(
+                    app.application_id, actor_ref=caller.ref(),
+                    subnet_ref=applications._local_subnet_ref(), capability="applications.develop",
+                    expected_revision=app.revision, idempotency_key=idempotency_key,
+                    source_webspace_id=webspace_id,
+                    permission_decision=(details.get("permission_decision")
+                        if isinstance(details.get("permission_decision"), (bool, Mapping)) else None),
+                    verification_evidence=verification_evidence,
+                )
+                return {**dict(operation.get("result") or {}),
+                        "ok": operation["status"] == "succeeded",
+                        "development_operation": {key: operation.get(key) for key in
+                            ("operation_id", "status", "stage", "recovery_reason")}}
         return prepare_trial(
             object_type,
             object_id,
@@ -933,6 +992,7 @@ def invoke_activity_command(
             idempotency_key=idempotency_key,
             expected_candidate_id=details.get("expected_candidate_id"),
             expected_candidate_digest=details.get("expected_candidate_digest"),
+            review_feedback=details.get("review_feedback"),
         )
     return publish_candidate(
         object_type,

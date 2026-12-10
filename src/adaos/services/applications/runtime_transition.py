@@ -126,9 +126,8 @@ class ApplicationRuntimeTransition:
                     raise RuntimeChannelConflict("Channel changed during fenced transition")
                 record["completed"] = True
                 record["progress"] = {"state": "succeeded", "updated_at": utc_now()}
-                connection.execute("UPDATE channel SET document=? WHERE id=1", (self.channel._encode(projected),))
                 connection.execute("UPDATE transitions SET completed=1, document=? WHERE operation_id=?", (_json(record), operation_id))
-                connection.commit()
+                self.channel._commit_selection(connection, projected)
             return record
 
     def current(self, operation_id: str) -> dict[str, Any] | None:
@@ -319,9 +318,8 @@ class ApplicationRuntimeTransition:
                 if not same_runtime_selections(actual, selected):
                     raise RuntimeChannelConflict("Application channel changed during Beta rejection")
                 record["completed"] = True
-                connection.execute("UPDATE channel SET document=? WHERE id=1", (self.channel._encode(restored),))
                 connection.execute("UPDATE transitions SET completed=1, document=? WHERE operation_id=?", (_json(record), rejection_id))
-                connection.commit()
+                self.channel._commit_selection(connection, restored)
             return record
 
     def _begin(self, operation_id, fingerprint, intent, expected):
@@ -382,9 +380,8 @@ class ApplicationRuntimeTransition:
                 if not same_runtime_selections(actual, values):
                     raise RuntimeChannelConflict("Channel changed during retirement")
                 record["completed"] = True
-                db.execute("UPDATE channel SET document=? WHERE id=1", (self.channel._encode(()),))
                 db.execute("UPDATE transitions SET completed=1,document=? WHERE operation_id=?", (_json(record), operation_id))
-                db.commit()
+                self.channel._commit_selection(db, ())
             return record
 
     def _write(self, operation_id, record):

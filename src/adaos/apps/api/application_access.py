@@ -12,6 +12,10 @@ from adaos.services.applications.access_management import (
     ROLE_TEMPLATES,
     ApplicationAccessManagementService,
 )
+from adaos.services.applications.access import (
+    deferred_application_access_audit_queue_snapshot,
+    decision_input_cache_diagnostics_snapshot,
+)
 from adaos.services.applications.runtime import (
     get_application_distribution_service,
     get_application_service,
@@ -152,9 +156,59 @@ class ConversationRequest(BaseModel):
     pending_action_id: str | None = None
 
 
+class ApplicationAccessAuditQueueDiagnostics(BaseModel):
+    schema_version: Literal[
+        "adaos.application_access_audit_queue_diagnostics.v1"
+    ] = Field(alias="schema")
+    scope: Literal["process"]
+    capacity: int = Field(ge=1)
+    queued: int = Field(ge=0)
+    in_flight: int = Field(ge=0)
+    worker_alive: bool
+    enqueued_total: int = Field(ge=0)
+    persisted_total: int = Field(ge=0)
+    failed_total: int = Field(ge=0)
+    inline_fallback_total: int = Field(ge=0)
+    inline_fallback_failed_total: int = Field(ge=0)
+
+
+class ApplicationAccessInputCacheDiagnostics(BaseModel):
+    schema_version: Literal[
+        "adaos.application_access_input_cache_diagnostics.v1"
+    ] = Field(alias="schema")
+    scope: Literal["process"]
+    capacity: int = Field(ge=1)
+    size: int = Field(ge=0)
+    hit_total: int = Field(ge=0)
+    miss_total: int = Field(ge=0)
+    signature_invalidation_total: int = Field(ge=0)
+    release_invalidation_total: int = Field(ge=0)
+    grant_collection_invalidation_total: int = Field(ge=0)
+    source_retry_total: int = Field(ge=0)
+    eviction_total: int = Field(ge=0)
+    prepared_owner_bypass_total: int = Field(ge=0)
+    uncacheable_store_bypass_total: int = Field(ge=0)
+
+
 @router.get("/application-access/surface-contract")
 def surface_contract() -> dict[str, Any]:
     return ApplicationAccessManagementService.surface_contract()
+
+
+@router.get(
+    "/application-access/diagnostics/audit-queue",
+    response_model=ApplicationAccessAuditQueueDiagnostics,
+)
+def audit_queue_diagnostics() -> dict[str, Any]:
+    return deferred_application_access_audit_queue_snapshot()
+
+
+@router.get(
+    "/application-access/diagnostics/decision-input-cache",
+    response_model=ApplicationAccessInputCacheDiagnostics,
+)
+def decision_input_cache_diagnostics() -> dict[str, Any]:
+    return decision_input_cache_diagnostics_snapshot()
 
 
 @router.get("/application-access/role-templates")

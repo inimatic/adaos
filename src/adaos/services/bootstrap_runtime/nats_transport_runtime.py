@@ -2,23 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json as _json
 import logging
 import os
 import time
 import traceback
 import uuid
-from collections import deque
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Mapping
 
 import nats as _nats
 
-from adaos.domain import Event
-from adaos.services.bootstrap_runtime.hub_route_proxy import (
-    _dev_api_serve_core_update_sync_disabled,
-)
+from adaos.domain import Event, has_invocation_ref_claim
+from adaos.services.core_update_policy import core_update_reactions_disabled_reason
 from adaos.services.bootstrap_runtime.nats_credentials import NatsCredentialService
 from adaos.services.bootstrap_runtime.route_tunnel_runtime import NatsRouteTunnelRuntime
 from adaos.services.bootstrap_runtime.status_policy import (
@@ -29,11 +25,7 @@ from adaos.services.bootstrap_runtime.transport_cleanup import (
     _current_async_task_is_cancelling,
     _run_bounded_async_cleanup,
 )
-from adaos.services.hub_root_outbox_store import (
-    load_outbox_items,
-    outbox_store_path,
-    save_outbox_items,
-)
+from adaos.services.bootstrap_runtime.telegram_outbox import TelegramOutboxBridge
 from adaos.services.incident_registry import record_hub_root_transport_incident
 from adaos.services.nats_config import (
     nats_url_uses_websocket,
@@ -66,15 +58,23 @@ from adaos.services.reliability import (
     mark_root_control_up,
     mark_route_degraded,
     note_root_control_reconnect,
-    observe_hub_root_integration_outbox,
     observe_hub_root_protocol_publish,
     observe_hub_root_protocol_subscription,
     record_hub_root_transport_event,
     set_integration_readiness,
 )
 from adaos.services.root.core_update_sync import reconcile_hub_core_update
-from adaos.services.runtime_identity import runtime_connect_name, runtime_identity_snapshot
+from adaos.services.runtime_identity import (
+    runtime_connect_name, runtime_identity_snapshot, runtime_shared_state_write_authorized,
+)
 from adaos.services.subnet_alias import save_subnet_alias
+
+
+def _nats_ingress_has_untrusted_invocation_ref(payload: Any) -> bool:
+    """NATS input/receipt publishers cannot assert Core invocation identity."""
+
+    metadata = payload.get("_meta") if isinstance(payload, Mapping) else None
+    return has_invocation_ref_claim(metadata)
 
 
 def _sidecar_tail_log_each_enabled() -> bool:
@@ -365,20 +365,6 @@ async def _run_nats_root_transport(
                     )
                 except Exception:
                     realtime_remote_candidates = []
-                # Best-effort outbox for telegram replies when NATS is flapping.
-                try:
-                    if not hasattr(service, "_tg_output_pending"):
-                        setattr(service, "_tg_output_pending", load_outbox_items("telegram"))
-                        setattr(service, "_tg_output_persisted_size", len(service._tg_output_pending))
-                        setattr(service, "_tg_output_persist_error", None)
-                    setattr(service, "_tg_output_persist_path", outbox_store_path("telegram"))
-                except Exception:
-                    try:
-                        setattr(service, "_tg_output_pending", deque())
-                        setattr(service, "_tg_output_persist_error", "load_failed:explicit_recovery_required")
-                        service._log.error("Telegram outbox could not be loaded; retained bytes require explicit recovery")
-                    except Exception:
-                        pass
                 if realtime_enabled and realtime_remote_candidates:
                     last_ws_transport = "sidecar"
                     if os.getenv("HUB_NATS_VERBOSE", "0") == "1" or trace:
@@ -2145,300 +2131,25 @@ async def _run_nats_root_transport(
                             sub_workers.append(task)
                             return sub
 
-                        # Outbound bridge: local bus -> root NATS.
-                        # This lets skills/router publish `tg.output.<bot>.chat.<chat_id>` and have
-                        # the backend deliver it to Telegram, without requiring TG_BOT_TOKEN on the hub.
-                        try:
-                            setattr(service, "_tg_output_nats_nc", nc)
-                        except Exception:
-                            pass
-
-                        def _report_tg_outbox(
-                            *,
-                            drained: int = 0,
-                            dropped: int = 0,
-                            publish_ok: int = 0,
-                            publish_fail: int = 0,
-                            operation_key: str | None = None,
-                            last_error: str | None = None,
-                        ) -> None:
-                            try:
-                                q0 = getattr(service, "_tg_output_pending", None)
-                                size0 = len(q0) if q0 is not None else 0
-                            except Exception:
-                                size0 = 0
-                            try:
-                                persist_path0 = getattr(service, "_tg_output_persist_path", None)
-                                persist_path0 = str(persist_path0) if persist_path0 else ""
-                            except Exception:
-                                persist_path0 = ""
-                            try:
-                                max_outbox0 = int(os.getenv("HUB_TG_OUTBOX_MAX", "200") or "200")
-                            except Exception:
-                                max_outbox0 = 200
-                            try:
-                                observe_hub_root_integration_outbox(
-                                    "telegram",
-                                    size=size0,
-                                    max_size=max_outbox0,
-                                    durable_store=not bool(getattr(service, "_tg_output_persist_error", None)),
-                                    persist_path=persist_path0,
-                                    persisted_size=int(getattr(service, "_tg_output_persisted_size", 0)),
-                                    drained=drained,
-                                    dropped=dropped,
-                                    publish_ok=publish_ok,
-                                    publish_fail=publish_fail,
-                                    connected=bool(getattr(service, "_tg_output_nats_nc", None)),
-                                    operation_key=operation_key,
-                                    last_error=last_error or getattr(service, "_tg_output_persist_error", None),
+                        # A durable integration lane is independent of the
+                        # NATS control subscriptions and owner-loop disk I/O.
+                        if not candidate_passive_mode:
+                            async def _telegram_output_worker(nc=nc, hub_id=hub_id) -> None:
+                                # Promotion may establish the upstream link
+                                # before shared-state authority is committed.
+                                while not runtime_shared_state_write_authorized():
+                                    await asyncio.sleep(0.25)
+                                bridge = getattr(service, "_telegram_outbox", None)
+                                if bridge is None:
+                                    bridge = await TelegramOutboxBridge.open(core_bus, hub_id)
+                                    service._telegram_outbox = bridge
+                                await bridge.run_connected(
+                                    nc, is_current=lambda: getattr(service, "_hub_root_nc", None) is nc,
                                 )
-                            except Exception:
-                                pass
 
-                        def _persist_tg_outbox() -> None:
-                            try:
-                                q0 = getattr(service, "_tg_output_pending", None)
-                                if q0 is None:
-                                    return
-                                persisted = save_outbox_items("telegram", q0)
-                                setattr(service, "_tg_output_persisted_size", persisted)
-                                setattr(service, "_tg_output_persist_error", None)
-                            except Exception:
-                                setattr(service, "_tg_output_persist_error", "persist_failed")
-                                try:
-                                    _report_tg_outbox(last_error="persist_failed")
-                                except Exception:
-                                    pass
-
-                        def _tg_subject_protocol(subj0: str, payload0: Any) -> tuple[dict[str, Any], dict[str, Any] | None]:
-                            try:
-                                payload_dict = dict(payload0 or {}) if isinstance(payload0, dict) else {}
-                            except Exception:
-                                payload_dict = {}
-                            existing = payload_dict.get("_protocol")
-                            if isinstance(existing, dict) and str(existing.get("operation_key") or "").strip():
-                                return payload_dict, existing
-                            parts = str(subj0 or "").split(".")
-                            bot_id = ""
-                            chat_id = ""
-                            if len(parts) >= 5 and parts[0] == "tg" and parts[1] == "output":
-                                bot_id = str(parts[2] or "").strip()
-                                if str(parts[3] or "").strip() == "chat":
-                                    chat_id = ".".join(parts[4:]).strip()
-                            target = payload_dict.get("target") if isinstance(payload_dict.get("target"), dict) else {}
-                            bot_id = str(target.get("bot_id") or bot_id or "main-bot").strip() or "main-bot"
-                            chat_id = str(target.get("chat_id") or chat_id).strip()
-                            hub_ref = str(target.get("hub_id") or hub_id or "").strip() or "unknown_hub"
-                            normalized = dict(payload_dict)
-                            normalized.pop("_protocol", None)
-                            try:
-                                raw = _json.dumps(
-                                    {"subject": subj0, "payload": normalized},
-                                    ensure_ascii=False,
-                                    sort_keys=True,
-                                    separators=(",", ":"),
-                                )
-                            except Exception:
-                                raw = _json.dumps({"subject": subj0, "repr": repr(normalized)}, ensure_ascii=False)
-                            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-                            protocol = {
-                                "flow_id": "hub_root.integration.telegram",
-                                "message_type": "command",
-                                "delivery_class": "must_not_lose",
-                                "stream_id": f"hub-integration:telegram:{hub_ref}:{bot_id}:{chat_id or 'unknown_chat'}",
-                                "message_id": f"tgmsg:{digest[:24]}",
-                                "operation_key": f"tgop:{hub_ref}:{bot_id}:{chat_id or 'unknown_chat'}:{digest[:24]}",
-                                "authority_epoch": f"hub:{hub_ref}",
-                                "issued_at": time.time(),
-                                "ttl_ms": 600_000,
-                            }
-                            payload_dict["_protocol"] = protocol
-                            return payload_dict, protocol
-
-                        def _split_tg_outbox_item(item: Any) -> tuple[str, bytes, dict[str, Any] | None]:
-                            if isinstance(item, tuple):
-                                if len(item) >= 3:
-                                    subj0 = str(item[0] or "")
-                                    data0 = bytes(item[1] or b"")
-                                    meta0 = item[2] if isinstance(item[2], dict) else None
-                                    return subj0, data0, meta0
-                                if len(item) == 2:
-                                    return str(item[0] or ""), bytes(item[1] or b""), None
-                            return "", b"", None
-
-                        # Drain outbox (replay replies produced while NATS was down/flapping).
-                        try:
-                            q = getattr(service, "_tg_output_pending", None)
-                            if q:
-                                drained = 0
-                                max_drain = 200
-                                try:
-                                    max_drain = int(os.getenv("HUB_TG_OUTBOX_DRAIN_MAX", "200") or "200")
-                                except Exception:
-                                    max_drain = 200
-                                while q and (max_drain <= 0 or drained < max_drain):
-                                    try:
-                                        subj0, data0, meta0 = _split_tg_outbox_item(q[0])
-                                    except Exception:
-                                        break
-                                    try:
-                                        await nc.publish(str(subj0), bytes(data0))
-                                        fp = getattr(nc, "_flush_pending", None)
-                                        if callable(fp):
-                                            await fp(force_flush=True)
-                                        try:
-                                            q.popleft()
-                                        except Exception:
-                                            pass
-                                        _persist_tg_outbox()
-                                        drained += 1
-                                        try:
-                                            observe_hub_root_protocol_publish(
-                                                str(subj0),
-                                                ok=True,
-                                                traffic_class="integration",
-                                                payload_bytes=len(bytes(data0)),
-                                            )
-                                        except Exception:
-                                            pass
-                                        try:
-                                            _report_tg_outbox(
-                                                drained=1,
-                                                operation_key=str((meta0 or {}).get("operation_key") or "").strip() or None,
-                                            )
-                                        except Exception:
-                                            pass
-                                    except Exception:
-                                        try:
-                                            observe_hub_root_protocol_publish(
-                                                str(subj0),
-                                                ok=False,
-                                                traffic_class="integration",
-                                                payload_bytes=len(bytes(data0)),
-                                                error="drain_failed",
-                                            )
-                                        except Exception:
-                                            pass
-                                        break
-                                if drained and (hub_nats_verbose or trace):
-                                    _rl_log("nats.outbox", f"[hub-io] tg outbox drained={drained}", every_s=1.0)
-                                if not drained:
-                                    _report_tg_outbox()
-                            else:
-                                _report_tg_outbox()
-                        except Exception:
-                            try:
-                                _report_tg_outbox(last_error="drain_failed")
-                            except Exception:
-                                pass
-
-                        try:
-                            if candidate_passive_mode:
-                                pass
-                            elif not bool(getattr(service, "_tg_output_bridge_hooked", False)):
-
-                                def _on_local_output(ev: Event) -> None:
-                                    try:
-                                        subj = ev.type
-                                        if not isinstance(subj, str) or not subj.startswith("tg.output."):
-                                            return
-                                        try:
-                                            payload_dict, protocol_meta = _tg_subject_protocol(subj, ev.payload or {})
-                                            data = _json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
-                                        except Exception:
-                                            protocol_meta = None
-                                            data = b"{}"
-                                        max_outbox = 200
-                                        try:
-                                            max_outbox = int(os.getenv("HUB_TG_OUTBOX_MAX", "200") or "200")
-                                        except Exception:
-                                            max_outbox = 200
-
-                                        def _queue() -> None:
-                                            dropped = 0
-                                            last_op = str((protocol_meta or {}).get("operation_key") or "").strip() or None
-                                            try:
-                                                q = getattr(service, "_tg_output_pending", None)
-                                                if q is None:
-                                                    q = deque()
-                                                    setattr(service, "_tg_output_pending", q)
-                                                while max_outbox > 0 and len(q) >= max_outbox:
-                                                    dropped_item = q.popleft()
-                                                    _, _, dropped_meta = _split_tg_outbox_item(dropped_item)
-                                                    dropped_op = str((dropped_meta or {}).get("operation_key") or "").strip() or None
-                                                    if dropped_op and not last_op:
-                                                        last_op = dropped_op
-                                                    dropped += 1
-                                                q.append((subj, data, protocol_meta))
-                                                _persist_tg_outbox()
-                                            except Exception:
-                                                return
-                                            try:
-                                                _report_tg_outbox(dropped=dropped, operation_key=last_op)
-                                            except Exception:
-                                                pass
-
-                                        nc2 = getattr(service, "_tg_output_nats_nc", None)
-                                        if not nc2:
-                                            _queue()
-                                            return
-
-                                        async def _publish_or_queue() -> None:
-                                            try:
-                                                await nc2.publish(subj, data)
-                                                fp = getattr(nc2, "_flush_pending", None)
-                                                if callable(fp):
-                                                    await fp(force_flush=True)
-                                                try:
-                                                    observe_hub_root_protocol_publish(
-                                                        subj,
-                                                        ok=True,
-                                                        traffic_class="integration",
-                                                        payload_bytes=len(data),
-                                                    )
-                                                except Exception:
-                                                    pass
-                                                try:
-                                                    _report_tg_outbox(
-                                                        publish_ok=1,
-                                                        operation_key=str((protocol_meta or {}).get("operation_key") or "").strip() or None,
-                                                    )
-                                                except Exception:
-                                                    pass
-                                            except Exception:
-                                                try:
-                                                    observe_hub_root_protocol_publish(
-                                                        subj,
-                                                        ok=False,
-                                                        traffic_class="integration",
-                                                        payload_bytes=len(data),
-                                                        error="publish_failed",
-                                                    )
-                                                except Exception:
-                                                    pass
-                                                try:
-                                                    _report_tg_outbox(
-                                                        publish_fail=1,
-                                                        operation_key=str((protocol_meta or {}).get("operation_key") or "").strip() or None,
-                                                        last_error="publish_failed",
-                                                    )
-                                                except Exception:
-                                                    pass
-                                                _queue()
-
-                                        try:
-                                            loop = asyncio.get_running_loop()
-                                            loop.create_task(_publish_or_queue())
-                                        except RuntimeError:
-                                            _queue()
-                                    except Exception:
-                                        return
-
-                                # Prefix subscription on LocalEventBus works as "starts with".
-                                core_bus.subscribe("tg.output.", _on_local_output)
-                                setattr(service, "_tg_output_bridge_hooked", True)
-                        except Exception:
-                            pass
+                            sub_workers.append(asyncio.create_task(
+                                _telegram_output_worker(), name="adaos-nats-telegram-outbox",
+                            ))
                         subj = f"tg.input.{hub_id}"
                         subj_legacy = f"io.tg.in.{hub_id}.text"
                         if candidate_passive_mode:
@@ -2549,7 +2260,7 @@ async def _run_nats_root_transport(
                                 getattr(conf_local, "role", None) == "hub"
                                 and bool(getattr(conf_local, "core_update_enabled", True))
                                 and not candidate_passive_mode
-                                and not _dev_api_serve_core_update_sync_disabled()
+                                and core_update_reactions_disabled_reason() is None
                             ):
                                 async def _reconcile_core_release_after_connect() -> None:
                                     try:
@@ -2678,6 +2389,8 @@ async def _run_nats_root_transport(
                         data = _json.loads(msg.data.decode("utf-8"))
                     except Exception:
                         data = {}
+                    if _nats_ingress_has_untrusted_invocation_ref(data):
+                        return
                     try:
                         # Media fetch: if event includes telegram media, download to local cache and annotate path
                         p = (data or {}).get("payload") or {}
@@ -2759,7 +2472,10 @@ async def _run_nats_root_transport(
                             receipt_payload = _json.loads(msg.data.decode("utf-8"))
                         except Exception:
                             receipt_payload = {}
-                        if not isinstance(receipt_payload, dict):
+                        if (
+                            not isinstance(receipt_payload, dict)
+                            or _nats_ingress_has_untrusted_invocation_ref(receipt_payload)
+                        ):
                             return
                         try:
                             service.ctx.bus.publish(
@@ -3220,11 +2936,6 @@ async def _run_nats_root_transport(
                             except Exception:
                                 pass
                             raw_keepalive_task = None
-                    except Exception:
-                        pass
-                    try:
-                        if getattr(service, "_tg_output_nats_nc", None) is nc:
-                            setattr(service, "_tg_output_nats_nc", None)
                     except Exception:
                         pass
                     try:

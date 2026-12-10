@@ -1,0 +1,340 @@
+{
+  "schema": "adaos.invocation.examples.v1",
+  "description": "Synthetic local-profile vectors. Canonical bytes use AdaOS UTF-8 sorted compact JSON; no real credentials.",
+  "request": {
+    "input": {
+      "message": "Тест — 田",
+      "limit": 3,
+      "enabled": true,
+      "nested": {
+        "z": 0,
+        "a": null
+      }
+    },
+    "record": {
+      "schema": "adaos.invocation.request.v1",
+      "operation_ref": "tool:shared_reader:read",
+      "input_digest": "sha256:9ee418879b9aeafac352efb88dd378376bd473d2718f69f2c8a5976d356704e5",
+      "input_size_bytes": 81,
+      "invocation_context_ref": "ic.v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "webspace_id": "desktop",
+      "scenario_id": "web_desktop",
+      "projection_generation": "generation-one",
+      "application_id": "example-reader",
+      "application_release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+      "request_id": "req:fixture",
+      "idempotency_key": "intent:fixture",
+      "intent": "read",
+      "deadline_at": 1796760030
+    },
+    "canonical_digest": "sha256:28d076fab0bb9b0b15369435732b8908d45823857ff611ff33a2bdb18564856e"
+  },
+  "envelopes": [
+    {
+      "name": "selected_provider",
+      "record": {
+        "schema": "adaos.invocation.envelope.v1",
+        "invocation_id": "inv:example-one",
+        "root_invocation_id": "inv:example-one",
+        "parent_invocation_id": null,
+        "created_at": 1796760000.125,
+        "principal": {
+          "actor": {
+            "kind": "session",
+            "id": "example-session"
+          },
+          "subject": {
+            "kind": "user",
+            "id": "example-reader"
+          },
+          "session_ref": "session:example-session",
+          "holder_ref": "session:example-session",
+          "device_ref": "device:example-device",
+          "device_trusted": true,
+          "session_trusted": true
+        },
+        "authority": {
+          "kind": "application",
+          "application_id": "example-reader",
+          "release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+          "permission_profile_digest": "sha256:1f2c6422442bad8507b5bd838216273f05c1e0e8c4a31dfa5b92d3d5f8e75093",
+          "release_interface_digest": "sha256:9162715ed440708908494250e737ca9aba979614d63e0126e6346c59528c62fe",
+          "webspace_id": "desktop",
+          "runtime_root_ref": "workspace",
+          "runtime_source": "stable_installation",
+          "selection_revision": 7,
+          "installation_id": "installation:example-reader",
+          "installation_revision": 3,
+          "effective_scope": {
+            "kind": "webspace",
+            "id": "desktop"
+          },
+          "permission_id": "workspace.read",
+          "app_capability": "app.view",
+          "decision_digest": "sha256:15b00ba3cdfd688902f372e956f58ffa040ced7936b493d35fddf92581517362",
+          "grant_ref": "grant:fixture",
+          "grant_revision": 4,
+          "grant_set_digest": "sha256:0f2992379de6f41d439638108f027760e9e2646eee13df307e196496771a6051",
+          "approval_ref": null
+        },
+        "origin": {
+          "webspace_id": "desktop",
+          "scenario_id": "web_desktop",
+          "presentation_ref": "reader_launcher",
+          "materialization_generation": "generation-one",
+          "materialization_digest": "sha256:f056d755160704aa8d27247f51e4870b87d6e6a9d8f012e725b8ddbc454ad148",
+          "launch_id": "launch:example",
+          "modal_ref": "node:example:reader",
+          "launcher_ref": "reader_launcher",
+          "channel": "web"
+        },
+        "target": {
+          "operation_ref": "shared_reader.read",
+          "input_digest": "sha256:9ee418879b9aeafac352efb88dd378376bd473d2718f69f2c8a5976d356704e5",
+          "effect": "read_only"
+        },
+        "binding": {
+          "component_ref": "skill:shared_reader",
+          "package_digest": "sha256:5c2c437096ebf4bc411560588fac2a82cd0ec1d22964dab537bb0fdac2061e6f",
+          "package_version": "1.0.0",
+          "entry_point": "shared_reader.read",
+          "contract_digest": "sha256:e79fd5e9ebc9b8b7473575acf7d8f992a4369732cf4e61239fd0920db6f8bc37",
+          "runtime_slot_ref": "slot:1.0.0:A",
+          "provider": {
+            "application_id": "shared-provider",
+            "release_digest": "sha256:b275828da5eda8980e0d50de9b2174aca5936bf5f3cf179c80e29c3113b830b2",
+            "permission_profile_digest": "sha256:ce73a55cd87ce241cbc4bf5ce45622da653a877294c18137850174b08bfc8ae8",
+            "release_interface_digest": "sha256:cdaa974be4c06ab07eca3a198b891e2736fdae391086dd163af366450c8a0283",
+            "webspace_id": "another-desktop",
+            "runtime_root_ref": "workspace",
+            "runtime_source": "stable_installation",
+            "selection_revision": 5,
+            "installation_id": "installation:shared-provider",
+            "installation_revision": 2
+          },
+          "package_manifest_digest": "sha256:3ca8dafb6e79d3af636ea729bb91caad5f7f6bfb961f6bc56543ca1e6a2c03cd",
+          "resolved_manifest_digest": "sha256:115a5a5258cef7f4cce4a99519d4ce0d9ccbb496efa68e691baaf36d49a8aa0e"
+        },
+        "control": {
+          "request_id": "req:fixture",
+          "idempotency_key": "intent:fixture",
+          "deadline_at": 1796760030
+        },
+        "admission": {
+          "admitted_by": "node:example"
+        }
+      },
+      "canonical_digest": "sha256:5902d7e90e6d425fe053ab8ef3011764dd8f539f37925e55d8e327b3d89e06c1",
+      "projection": {
+        "schema": "adaos.invocation.context_projection.v1",
+        "invocation_id": "inv:example-one",
+        "root_invocation_id": "inv:example-one",
+        "parent_invocation_id": null,
+        "application_id": "example-reader",
+        "release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+        "component_ref": "skill:shared_reader",
+        "package_digest": "sha256:5c2c437096ebf4bc411560588fac2a82cd0ec1d22964dab537bb0fdac2061e6f",
+        "webspace_id": "desktop",
+        "scenario_id": "web_desktop",
+        "modal_ref": "node:example:reader",
+        "materialization_generation": "generation-one"
+      }
+    },
+    {
+      "name": "runtime_closure",
+      "record": {
+        "schema": "adaos.invocation.envelope.v1",
+        "invocation_id": "inv:example-two",
+        "root_invocation_id": "inv:example-two",
+        "parent_invocation_id": null,
+        "created_at": 1796760000.125,
+        "principal": {
+          "actor": {
+            "kind": "session",
+            "id": "example-session"
+          },
+          "subject": {
+            "kind": "user",
+            "id": "example-reader"
+          },
+          "session_ref": "session:example-session",
+          "holder_ref": "session:example-session",
+          "device_ref": "device:example-device",
+          "device_trusted": true,
+          "session_trusted": true
+        },
+        "authority": {
+          "kind": "application",
+          "application_id": "example-reader",
+          "release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+          "permission_profile_digest": "sha256:1f2c6422442bad8507b5bd838216273f05c1e0e8c4a31dfa5b92d3d5f8e75093",
+          "release_interface_digest": "sha256:9162715ed440708908494250e737ca9aba979614d63e0126e6346c59528c62fe",
+          "webspace_id": "desktop",
+          "runtime_root_ref": "workspace",
+          "runtime_source": "stable_installation",
+          "selection_revision": 7,
+          "installation_id": "installation:example-reader",
+          "installation_revision": 3,
+          "effective_scope": {
+            "kind": "webspace",
+            "id": "desktop"
+          },
+          "permission_id": "workspace.read",
+          "app_capability": "app.view",
+          "decision_digest": "sha256:15b00ba3cdfd688902f372e956f58ffa040ced7936b493d35fddf92581517362",
+          "grant_ref": "grant:fixture",
+          "grant_revision": 4,
+          "grant_set_digest": "sha256:0f2992379de6f41d439638108f027760e9e2646eee13df307e196496771a6051",
+          "approval_ref": null
+        },
+        "origin": {
+          "webspace_id": "desktop",
+          "scenario_id": "web_desktop",
+          "presentation_ref": "reader_launcher",
+          "materialization_generation": "generation-one",
+          "materialization_digest": "sha256:f056d755160704aa8d27247f51e4870b87d6e6a9d8f012e725b8ddbc454ad148",
+          "launch_id": "launch:example",
+          "modal_ref": "node:example:reader",
+          "launcher_ref": "reader_launcher",
+          "channel": "web"
+        },
+        "target": {
+          "operation_ref": "shared_reader.read",
+          "input_digest": "sha256:9ee418879b9aeafac352efb88dd378376bd473d2718f69f2c8a5976d356704e5",
+          "effect": "read_only"
+        },
+        "binding": {
+          "component_ref": "skill:shared_reader",
+          "package_digest": "sha256:5c2c437096ebf4bc411560588fac2a82cd0ec1d22964dab537bb0fdac2061e6f",
+          "package_version": "1.0.0",
+          "entry_point": "shared_reader.read",
+          "contract_digest": "sha256:e79fd5e9ebc9b8b7473575acf7d8f992a4369732cf4e61239fd0920db6f8bc37",
+          "runtime_slot_ref": "slot:1.0.0:A",
+          "provider": {
+            "consumer_application_id": "example-reader",
+            "consumer_release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+            "runtime_root_ref": "workspace",
+            "binding_digest": "sha256:76dbf565f195a6e71343b5acf4a452517b29d6a2b246efaba081f12468363957",
+            "kind": "runtime_closure"
+          },
+          "package_manifest_digest": "sha256:3ca8dafb6e79d3af636ea729bb91caad5f7f6bfb961f6bc56543ca1e6a2c03cd",
+          "resolved_manifest_digest": "sha256:115a5a5258cef7f4cce4a99519d4ce0d9ccbb496efa68e691baaf36d49a8aa0e"
+        },
+        "control": {
+          "request_id": "req:fixture",
+          "idempotency_key": "intent:fixture",
+          "deadline_at": 1796760030
+        },
+        "admission": {
+          "admitted_by": "node:example"
+        }
+      },
+      "canonical_digest": "sha256:8303623dfffb3e0281a462a11060a0896c5dc1c1c353fdb7cb43892912e04eff",
+      "projection": {
+        "schema": "adaos.invocation.context_projection.v1",
+        "invocation_id": "inv:example-two",
+        "root_invocation_id": "inv:example-two",
+        "parent_invocation_id": null,
+        "application_id": "example-reader",
+        "release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+        "component_ref": "skill:shared_reader",
+        "package_digest": "sha256:5c2c437096ebf4bc411560588fac2a82cd0ec1d22964dab537bb0fdac2061e6f",
+        "webspace_id": "desktop",
+        "scenario_id": "web_desktop",
+        "modal_ref": "node:example:reader",
+        "materialization_generation": "generation-one"
+      }
+    }
+  ],
+  "attempt": {
+    "record": {
+      "schema": "adaos.invocation.attempt.v1",
+      "attempt_id": "attempt:fixture",
+      "invocation_id": "inv:example-one",
+      "ordinal": 1,
+      "node_ref": "node:example",
+      "runtime_root_ref": "workspace",
+      "started_at": 1796760001,
+      "accepted_at": 1796760001.25,
+      "finished_at": 1796760002,
+      "outcome": "completed",
+      "failure_code": null,
+      "result_digest": "sha256:d57eeafbac63ec7ce39c9bf12d2025138d4ad9b7ced56187c90fb21374cddd44"
+    },
+    "canonical_digest": "sha256:127a6ea39d538b1542efd082e2af89c34f81705671ad5f56cc2dcc496cb8baf5",
+    "projection": {
+      "schema": "adaos.invocation.attempt_projection.v1",
+      "attempt_id": "attempt:fixture",
+      "invocation_id": "inv:example-one",
+      "ordinal": 1,
+      "accepted": true,
+      "outcome": "completed",
+      "failure_code": null,
+      "result_digest": "sha256:d57eeafbac63ec7ce39c9bf12d2025138d4ad9b7ced56187c90fb21374cddd44"
+    }
+  },
+  "launch_receipt": {
+    "schema": "adaos.invocation.context_ref.v1",
+    "invocation_context_ref": "ic.v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expires_at": 1796760300,
+    "application_id": "example-reader",
+    "application_release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+    "webspace_id": "desktop",
+    "scenario_id": "web_desktop",
+    "projection_generation": "generation-one",
+    "modal_id": "node:example:reader",
+    "launcher_id": "reader_launcher"
+  },
+  "launch_profile": {
+    "schema": "adaos.invocation.launch_profile.v1",
+    "page": null,
+    "modals": [
+      {
+        "modal_id": "node:example:reader",
+        "launcher_id": "reader_launcher",
+        "presentation_ref": "reader_launcher",
+        "application_id": "example-reader",
+        "release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350"
+      }
+    ]
+  },
+  "result": {
+    "schema": "adaos.invocation.result.v1",
+    "invocation": {
+      "schema": "adaos.invocation.context_projection.v1",
+      "invocation_id": "inv:example-one",
+      "root_invocation_id": "inv:example-one",
+      "parent_invocation_id": null,
+      "application_id": "example-reader",
+      "release_digest": "sha256:e11b117e60d46a8f1e2c4e8493c82db67d78945ef985239c7d6879779b7ac350",
+      "component_ref": "skill:shared_reader",
+      "package_digest": "sha256:5c2c437096ebf4bc411560588fac2a82cd0ec1d22964dab537bb0fdac2061e6f",
+      "webspace_id": "desktop",
+      "scenario_id": "web_desktop",
+      "modal_ref": "node:example:reader",
+      "materialization_generation": "generation-one"
+    },
+    "attempt": {
+      "schema": "adaos.invocation.attempt_projection.v1",
+      "attempt_id": "attempt:fixture",
+      "invocation_id": "inv:example-one",
+      "ordinal": 1,
+      "accepted": true,
+      "outcome": "completed",
+      "failure_code": null,
+      "result_digest": "sha256:d57eeafbac63ec7ce39c9bf12d2025138d4ad9b7ced56187c90fb21374cddd44"
+    },
+    "status": "completed",
+    "deadline_at": 1796760030,
+    "failure_reason": null,
+    "result_digest": "sha256:d57eeafbac63ec7ce39c9bf12d2025138d4ad9b7ced56187c90fb21374cddd44",
+    "timing": {
+      "started_at": 1796760001,
+      "accepted_at": 1796760001.25,
+      "finished_at": 1796760002
+    },
+    "result_payload_retained": false,
+    "re_admission_possible": false,
+    "supersedes_invocation_id": null
+  }
+}

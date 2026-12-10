@@ -16,10 +16,14 @@ BUILDER_SURFACE_DEFAULT_LOCALE = "en"
 BUILDER_SURFACE_LOCALES = ("en", "ru")
 
 _ACTION_LABELS: dict[str, dict[str, str]] = {
+    "builder.project.create": {"en": "Create an application draft", "ru": "Создать черновик приложения"},
+    "builder.project.select": {"en": "Continue project", "ru": "Продолжить проект"},
     "builder.process.inspect": {"en": "Show process", "ru": "Показать процесс"},
     "builder.change.plan": {"en": "Refine project", "ru": "Доработать проект"},
+    "builder.change.plan_and_start": {"en": "Approve and start", "ru": "Утвердить и запустить"},
     "builder.change.extend": {"en": "Add requirement", "ru": "Добавить требование"},
     "builder.prototype.edit": {"en": "Correct prototype", "ru": "Исправить прототип"},
+    "builder.prototype.create_first": {"en": "Create the first prototype", "ru": "Создать первый прототип"},
     "builder.prototype.approve": {"en": "Approve prototype", "ru": "Согласовать прототип"},
     "builder.implementation.start": {"en": "Start implementation", "ru": "Начать автоматизацию"},
     "builder.implementation.iterate": {"en": "Continue implementation", "ru": "Доработать автоматизацию"},
@@ -28,6 +32,9 @@ _ACTION_LABELS: dict[str, dict[str, str]] = {
     "builder.trial.prepare": {"en": "Start trial", "ru": "Начать апробацию"},
     "builder.trial.accept": {"en": "Accept trial", "ru": "Принять апробацию"},
     "builder.trial.reject": {"en": "Request changes", "ru": "Вернуть на доработку"},
+    "builder.recovery.checkpoint": {"en": "Resume the saved Forge checkpoint", "ru": "Продолжить сохранённый результат в Forge"},
+    "builder.recovery.coverage": {"en": "Complete the missing component checkpoints", "ru": "Завершить сохранение всех компонентов"},
+    "builder.recovery.finalize": {"en": "Finish the validated result", "ru": "Завершить проверенный результат"},
     "builder.publication.publish": {"en": "Begin publication", "ru": "Начать публикацию"},
     "builder.publication.open": {"en": "Open published project", "ru": "Открыть опубликованный проект"},
     "builder.publication.place": {"en": "Place in Webspace", "ru": "Разместить в Webspace"},
@@ -43,6 +50,10 @@ _ACTION_LABELS: dict[str, dict[str, str]] = {
 }
 
 _INPUT_PROMPTS: dict[str, dict[str, str]] = {
+    "builder.project.create": {
+        "en": "What would you like the new application to do, and what shall we call it?",
+        "ru": "Что должно делать новое приложение и как его назвать?",
+    },
     "builder.change.plan": {
         "en": "Describe what should be changed. Builder will turn the request into Issues and a Change.",
         "ru": "Опишите, что нужно изменить. Строитель разложит запрос на Issues и Change.",
@@ -59,6 +70,10 @@ _INPUT_PROMPTS: dict[str, dict[str, str]] = {
         "en": "Describe what should be corrected in the current implementation.",
         "ru": "Опишите, что нужно исправить в текущей реализации.",
     },
+    "builder.trial.reject": {
+        "en": "What did you observe in this Trial, and what should change? I'll include your feedback in the review.",
+        "ru": "Что вы увидели при проверке Trial и что нужно исправить? Я приложу ваше замечание к решению.",
+    },
     "builder.publication.place": {
         "en": "Enter the target Workspace Webspace id for the published project.",
         "ru": "Укажите id целевого Workspace Webspace для опубликованного проекта.",
@@ -72,6 +87,29 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "dialogue_cancelled": {"en": "This dialogue request was cancelled.", "ru": "Запрос в этом диалоге отменён."},
+    "dialogue_root_upgrade": {
+        "en": "The Root server needs an update to accept private API requests. Once its operator updates the service, send your question here again.",
+        "ru": "Чтобы обработать личный запрос к API, серверу Root нужно обновление. После обновления сервиса оператором повторите вопрос здесь.",
+    },
+    "dialogue_private_route": {
+        "en": "The Hub could not start this private request. Ask the Hub owner to check its certificate and its connection to the executing Root, then send your message again.",
+        "ru": "Hub не смог запустить личный запрос. Попросите владельца Hub проверить его сертификат и подключение к исполняющему Root, затем повторите сообщение.",
+    },
+    "dialogue_recovery_access": {"en": "Builder could not read the original result with the current connection. Check the selected connection in Development.",
+                                 "ru": "Builder не смог прочитать исходный результат с текущим подключением. Проверьте выбранное подключение в разделе «Разработка»."},
+    "dialogue_recovery_context": {"en": "The saved model step is complete. Builder needs the current project context to continue. Send “Continue” in this conversation.",
+                                  "ru": "Сохранённый шаг модели завершён. Для продолжения Builder нужен актуальный контекст проекта. Напишите «Продолжить» в этой теме."},
+    "dialogue_outcome_unknown": {"en": "Builder could not confirm the provider's final result. The original request is saved in this conversation. Starting a new attempt requires your decision.",
+                                 "ru": "Builder не получил подтверждения результата от провайдера. Исходный запрос сохранён в этой теме. Новая попытка требует вашего решения."},
+    "dialogue_already_dispatched": {
+        "en": "The provider had already started this request when you stopped waiting. Its usage may count toward your plan.",
+        "ru": "Когда вы остановили ожидание, провайдер уже выполнял запрос. Расход может быть учтён в подписке.",
+    },
+    "dialogue_personal_limit": {"en": "Your personal ChatGPT plan has reached a usage limit. Check usage in ChatGPT and repeat this message when usage becomes available.",
+                               "ru": "Личный план ChatGPT достиг лимита. Проверьте расход в ChatGPT и повторите сообщение, когда лимит обновится."},
+    "dialogue_personal_unavailable": {"en": "Your personal ChatGPT plan is temporarily unavailable for this request. Return to this chat and repeat the message later.",
+                                     "ru": "Личный план ChatGPT сейчас недоступен для этого запроса. Вернитесь в этот чат и повторите сообщение позже."},
     "draft_plan": {"en": "The proposed plan is ready to review.", "ru": "Предложенный план готов к просмотру."},
     "draft_project": {"en": "Review the proposed project.", "ru": "Проверьте предложение о создании проекта."},
     "draft_selection": {"en": "Review the project selection.", "ru": "Проверьте выбор проекта."},
@@ -88,6 +126,30 @@ _TURN_DECISIONS = {
                 "ru": "Проверьте предложенное действие перед подтверждением."},
     "unavailable": {"en": "Read the current process status and available actions.",
                     "ru": "Откройте текущее состояние процесса и доступные действия."},
+    "select_dialogue_model": {"en": "Select the conversation model and account in Development, then repeat your request here.",
+                              "ru": "Выберите разговорную модель и аккаунт в разделе «Разработка», затем повторите запрос здесь."},
+    "dialogue_rate_limit": {"en": "The API model reached its request limit. Wait a little and repeat this message.",
+                            "ru": "Достигнут лимит запросов к API-модели. Немного подождите и повторите сообщение."},
+    "dialogue_capacity_busy": {"en": "The dialogue service is busy processing other requests. Wait a little and repeat this message in the same chat.",
+                               "ru": "Сервис диалога сейчас обрабатывает другие запросы. Немного подождите и повторите сообщение в этом чате."},
+    "dialogue_api_access": {"en": "Root denied access to the selected API model. Check the API connection and model access in Development, then repeat your message here.",
+                            "ru": "Root отклонил запрос к выбранной API-модели. Проверьте подключение API и доступ к модели в настройках разработки, затем повторите сообщение здесь."},
+    "dialogue_reconnect": {"en": "Open Subscriptions and verify the ChatGPT connection, then repeat your request here.",
+                          "ru": "Откройте «Подписки» и проверьте подключение ChatGPT, затем повторите запрос здесь."},
+    "dialogue_provider_unavailable": {"en": "The selected model is temporarily unavailable. Repeat the message in this conversation.",
+                                      "ru": "Выбранная модель временно недоступна. Повторите сообщение в этом диалоге."},
+    "dialogue_project_model": {"en": "This project uses {model} ({channel}). You can change its dialogue model in Builder.",
+                              "ru": "Для этого проекта выбрана модель {model} ({channel}). Вы можете изменить модель диалога в Builder."},
+    "dialogue_current_reviews": {"en": "You can open the result awaiting your review.",
+                                 "ru": "Вы можете открыть результат, который ждёт вашей проверки."},
+    "dialogue_invalid_response": {"en": "Builder could not verify the model's answer. Open the project status or repeat the question.",
+                                 "ru": "Builder не смог проверить ответ модели. Откройте состояние проекта или повторите вопрос."},
+    "discussion_review_required": {"en": "The reviewed discussion scope is no longer current. Your draft is retained. Ask to see and approve the current plan; no work was started.",
+                                  "ru": "Условия плана обсуждения изменились. Черновик сохранён. Попросите показать и утвердить актуальный план; работа не запущена."},
+    "dialogue_research_unavailable": {"en": "Public search is unavailable with this selected model. No paid fallback or application action was started. Try public research later or select a model that supports web search.",
+                                      "ru": "Публичный поиск недоступен у выбранной модели. Другой тариф и действия приложения не запускались. Повторите поиск позже или выберите модель с поддержкой поиска."},
+    "project_catalog_busy": {"en": "The application catalog is being updated. Your request is retained in Builder intake; its project could not be verified yet. No model or work was started. Repeat the request in the selected project when the catalog is ready.",
+                             "ru": "Каталог приложений обновляется. Запрос сохранён во входящем диалоге Builder: пока нельзя проверить проект. Модель и работа не запускались. Повторите запрос в выбранном проекте, когда каталог будет готов."},
 }
 
 

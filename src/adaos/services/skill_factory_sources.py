@@ -8,6 +8,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
+from adaos.services.authoring_source_policy import (
+    LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+)
 from adaos.services.artifact_pipeline.storage import (
     atomic_write_json,
     replace_with_retry,
@@ -17,8 +20,7 @@ from adaos.services.artifact_pipeline.storage import (
 SOURCE_SNAPSHOT_SCHEMA = "adaos.skill_factory.source_snapshot.v1"
 _IGNORED_DIRS = {
     ".tmp",
-    ".builder_current_publication",
-    ".builder_previous_automation",
+    *WORKER_CONTEXT_ATTACHMENT_DIRS,
     ".git",
     ".mypy_cache",
     ".pytest_cache",
@@ -29,26 +31,15 @@ _IGNORED_DIRS = {
     "__pycache__",
     "build",
     "dist",
-    "llm_jobs",
     "node_modules",
-    "prep",
-    "tz",
+    *LOCAL_AUTHORING_STATE_DIRS,
     "ui_revisions",
 }
-_IGNORED_FILES = {
-    "builder.draft.json",
-    "builder_memory.md",
-    "builder_system_prompt.md",
-    "prep_prompt.md",
-    "prep_result.json",
-    "prep_result_prompt.md",
-    "prompt_state.json",
-    "skill_prompt.md",
-}
+_IGNORED_FILES = LOCAL_AUTHORING_STATE_FILES
 _IGNORED_SUFFIXES = {".pyc", ".pyo"}
 # Authoring history/state is not model input and is not owned by source activation.
 # Caches and generated context attachments deliberately remain outside this set.
-PRESERVED_AUTHORING_PATHS = frozenset({"ui_revisions", "llm_jobs", "prep", "tz", *_IGNORED_FILES})
+PRESERVED_AUTHORING_PATHS = frozenset({"ui_revisions", *LOCAL_AUTHORING_STATE_DIRS, *_IGNORED_FILES})
 _RESERVED_PROJECT_INPUT_DIRS = {"artifacts"}
 _SNAPSHOT_ARCHIVE = "payload.zip"
 

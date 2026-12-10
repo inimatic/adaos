@@ -1,0 +1,155 @@
+"""Authenticated browser ingress adapter for Core-owned launch references."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from adaos.domain.invocation import InvocationAdmissionError, InvocationPrincipal, normalize_idempotency_key
+from adaos.domain.personalization_access import ScopeRef, SubjectRef
+from adaos.services.applications.invocation_context import InvocationContextService
+from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+from adaos.services.policy.caller import CallerAccessDenied
+from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
+
+
+CONTEXT_HEADER = "X-AdaOS-Invocation-Context"
+WEBSPACE_HEADER = "X-AdaOS-Webspace-Id"
+
+
+class BrowserInvocationContextRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    projection_generation: str = Field(min_length=1, max_length=200)
+    scenario_id: str = Field(min_length=1, max_length=200)
+    modal_id: str | None = Field(default=None, min_length=1, max_length=256)
+    launcher_id: str | None = Field(default=None, min_length=1, max_length=256)
+    application_id: str | None = Field(default=None, min_length=1, max_length=200)
+    application_release_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class BrowserInvocationObservationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invocation_id: str | None = Field(default=None, pattern=r"^inv:[0-9a-f]{32}$")
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=512)
+
+    @model_validator(mode="after")
+    def one_selector(self):
+        if (self.invocation_id is None) == (self.idempotency_key is None):
+            raise ValueError("one invocation observation selector required")
+        if self.idempotency_key is not None and not normalize_idempotency_key(self.idempotency_key):
+            raise ValueError("idempotency key is empty")
+        return self
+
+
+def invocation_failure_http(exc: InvocationAdmissionError) -> HTTPException:
+    status = {
+        "context_missing": 409,
+        "context_stale": 409,
+        "context_ambiguous": 409,
+        "authority_invalid": 403,
+        "not_authorized": 403,
+        "binding_unavailable": 503,
+        "binding_mismatch": 409,
+        "deadline_exceeded": 408,
+        "cancelled": 409,
+        "idempotency_conflict": 409,
+        "invalid_input": 422,
+        "outcome_unknown": 409,
+        "result_unavailable": 409,
+        "execution_failed": 500,
+    }[exc.code]
+    return HTTPException(status_code=status, detail=exc.to_dict())
+
+
+def invocation_context_service(ctx: Any) -> InvocationContextService:
+    return InvocationContextService(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
+
+
+def verified_browser_invocation_principal(
+    request: Request, ctx: Any, webspace_id: str,
+) -> tuple[InvocationPrincipal, DesktopPrincipal]:
+    """Use only the actual authenticated transport principal.
+
+    Desktop-purpose credentials and the verified local owner ingress can
+    use browser launch references. A scoped skill credential with a claimed
+    browser scope cannot be promoted to a Desktop session here.
+    """
+    actor = getattr(request.state, "adaos_verified_caller", None)
+    principal = getattr(request.state, "adaos_desktop_principal", None)
+    if not isinstance(actor, SubjectRef):
+        raise InvocationAdmissionError("not_authorized", "verified_browser_principal_required")
+    if principal is None and getattr(request.state, "adaos_owner_node_credential", False):
+        principal = DesktopPrincipal(actor)
+    if not isinstance(principal, DesktopPrincipal) or principal.actor != actor:
+        raise InvocationAdmissionError("not_authorized", "verified_browser_principal_required")
+    try:
+        from adaos.services.personalization_runtime import personalization_access_service
+
+        desktop = DesktopAccessService(access=personalization_access_service(ctx))
+        desktop.require_attachment(principal, webspace_id)
+        subject, session_ref = desktop.invocation_subject(principal)
+    except (CallerAccessDenied, ValueError) as exc:
+        raise InvocationAdmissionError("not_authorized", "desktop_authority_unavailable") from exc
+    return InvocationPrincipal(actor, subject, session_ref, session_ref or actor.ref()), principal
+
+
+async def issue_browser_invocation_context(
+    request: Request, ctx: Any, webspace_id: str, body: BrowserInvocationContextRequest,
+) -> dict[str, Any]:
+    def issue():
+        principal, desktop = verified_browser_invocation_principal(request, ctx, webspace_id)
+        return invocation_context_service(ctx).issue(
+            principal, webspace_id=webspace_id, generation=body.projection_generation,
+            scenario_id=body.scenario_id, modal_id=body.modal_id, launcher_id=body.launcher_id,
+            claimed_application_id=body.application_id, claimed_release_digest=body.application_release_digest,
+            session_expires_at=desktop.expires_at,
+        ).to_dict()
+
+    try:
+        return await run_runtime_browser_control(issue)
+    except InvocationAdmissionError as exc:
+        raise invocation_failure_http(exc) from exc
+    except BrowserControlBusy as exc:
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
+
+
+async def observe_browser_invocation(
+    request: Request, ctx: Any, webspace_id: str, body: BrowserInvocationObservationRequest, *,
+    cancel_unaccepted: bool = False,
+) -> dict[str, Any]:
+    """Observe a human's own redacted durable receipt, not an execution grant."""
+    from adaos.services.invocation_journal import InvocationJournal, invocation_responses
+
+    def observe():
+        principal, _ = verified_browser_invocation_principal(request, ctx, webspace_id)
+        scope = ScopeRef("webspace", webspace_id)
+        journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
+        if cancel_unaccepted:
+            if body.invocation_id is None:
+                raise InvocationAdmissionError("authority_invalid", "invocation_cancel_address_required")
+            observed = journal.cancel_unaccepted(principal, scope, body.invocation_id)
+        else:
+            observed = journal.observe(
+                principal, scope, invocation_id=body.invocation_id,
+                key=normalize_idempotency_key(body.idempotency_key) if body.idempotency_key is not None else None,
+            )
+        if observed is None:
+            # Unknown and someone else's invocation are indistinguishable.
+            raise HTTPException(status_code=404, detail={"code": "invocation_not_found"})
+        result = observed.projection(response_retained=invocation_responses.retains(
+            journal, observed.attempt.invocation_id,
+        ))
+        if cancel_unaccepted:
+            result["cancel_applied"] = observed.attempt.outcome == "cancelled" and observed.attempt.accepted_at is None
+        return result
+
+    try:
+        return await run_runtime_browser_control(observe)
+    except InvocationAdmissionError as exc:
+        raise invocation_failure_http(exc) from exc
+    except BrowserControlBusy as exc:
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc

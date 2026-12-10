@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/invocation.result.v1.schema.json",
+  "title": "AdaOS redacted durable local invocation status (no result payload)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "invocation",
+    "attempt",
+    "status",
+    "deadline_at",
+    "failure_reason",
+    "result_digest",
+    "timing",
+    "result_payload_retained",
+    "re_admission_possible",
+    "supersedes_invocation_id"
+  ],
+  "properties": {
+    "schema": {
+      "const": "adaos.invocation.result.v1"
+    },
+    "invocation": {
+      "$ref": "https://adaos.dev/abi/invocation.context_projection.v1.schema.json"
+    },
+    "attempt": {
+      "$ref": "https://adaos.dev/abi/invocation.attempt_projection.v1.schema.json"
+    },
+    "status": {
+      "enum": [
+        "in_progress",
+        "completed",
+        "failed",
+        "cancelled",
+        "outcome_unknown"
+      ]
+    },
+    "deadline_at": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "failure_reason": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "result_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "started_at",
+        "accepted_at",
+        "finished_at"
+      ],
+      "properties": {
+        "started_at": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "accepted_at": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "result_payload_retained": {
+      "type": "boolean"
+    },
+    "re_admission_possible": {
+      "type": "boolean"
+    },
+    "supersedes_invocation_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cancel_applied": {
+      "type": "boolean"
+    }
+  }
+}

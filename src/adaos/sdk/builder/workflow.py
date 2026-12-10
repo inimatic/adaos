@@ -158,15 +158,84 @@ def invoke_interaction_response(
     actor: str,
     metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return dict(
-        _service().invoke_interaction_response(
-            object_type,
-            object_id,
-            response,
-            actor=actor,
-            metadata=metadata,
-        )
-    )
+    """Apply the admitted response and return the workflow together with a bounded decision_receipt.
+
+    The receipt is succeeded with a persisted receipt_ref, dispatched with the owner's attempt_id,
+    input_required with a reason_code, or outcome_unknown when the owner cannot establish an effect.
+    A Builder chat handler can return result["decision_receipt"] from handle_confirmed_action's callback.
+    """
+    result = dict(_service().invoke_interaction_response(object_type, object_id, response, actor=actor, metadata=metadata))
+    result["decision_receipt"] = _decision_receipt(result)
+    return result
+
+
+def _decision_receipt(result: Mapping[str, Any]) -> dict[str, str]:
+    invocation = result["invocation"]
+    command = invocation["command"]["command_id"]
+    state = result.get("workflow") or {}
+    invocation_id = invocation["invocation_id"]
+    response_id = invocation["response_ref"]["id"]
+    if command == "start_trial" and isinstance(result.get("development_operation"), Mapping):
+        operation = result["development_operation"]
+        recovery = result.get("recovery") or {}
+        if operation.get("status") == "failed" and recovery.get("action") == "review_trial_permissions":
+            return {"status": "input_required", "reason_code": "trial_permission_approval_required",
+                    "message": "Для запуска Trial подтвердите запрошенные права в «Требуемых действиях». Та же операция продолжится после решения."}
+        if operation.get("status") in {"planned", "applying"} and operation.get("operation_id"):
+            return {"status": "dispatched", "attempt_id": operation["operation_id"]}
+        if operation.get("status") == "failed" and (result.get("error") or {}).get("code"):
+            return {"status": "rejected", "reason_code": result["error"]["code"]}
+    for row in reversed(state.get("history") or ()):
+        details = row.get("metadata") or {}
+        if details.get("workflow_invocation_id") == invocation_id and details.get("interaction_response_id") == response_id:
+            return {"status": "succeeded", "receipt_ref": invocation_id}
+
+    if command in {"start_automation", "retry_automation", "request_prototype_derivation"}:
+        session = result.get("session") or {}
+        task = session.get("current_task_id")
+        status = session.get("status")
+        if status in {"awaiting_input", "waiting_for_user"}:
+            return {"status": "input_required", "reason_code": "builder_input_required"}
+        if (task and result.get("ok") is True and result.get("status") == "automation_recovery_queued"
+                and status == "commit_ready" and session.get("finalizing_task_id") == task
+                and result.get("model_started") is False):
+            return {"status": "dispatched", "attempt_id": task}
+        if task and result.get("ok", True) and status in {"queued", "assigned", "running", "processing", "completed"}:
+            return {"status": "dispatched", "attempt_id": task}
+    if command == "accept_prototype":
+        acceptance = result.get("acceptance") or {}
+        stored = (state.get("prototype") or {}).get("acceptance") or {}
+        if acceptance.get("acceptance_id") and stored.get("digest") == acceptance.get("digest") and stored.get("digest"):
+            return {"status": "succeeded", "receipt_ref": acceptance["acceptance_id"]}
+    if command in {"accept_trial", "reject_trial"}:
+        candidate = result.get("candidate") or {}
+        ref = invocation.get("target_ref") or {}
+        identity = str(candidate.get("candidate_id") or "") + "@" + str(candidate.get("package_digest") or "")
+        expected = "accepted" if command == "accept_trial" else "rejected"
+        if ref.get("kind") == "candidate" and ref.get("id") == identity and candidate.get("status") == expected:
+            return {"status": "succeeded", "receipt_ref": "candidate:" + identity}
+    if command == "start_trial":
+        session = result.get("session") or {}
+        task = session.get("current_task_id")
+        if (task and result.get("ok") is True and result.get("status") == "automation_recovery_queued"
+                and result.get("model_started") is False and session.get("status") == "commit_ready"
+                and session.get("finalizing_task_id") == task):
+            return {"status": "dispatched", "attempt_id": task}
+        delivery = state.get("delivery") or {}
+        if delivery.get("status") == "trial" and delivery.get("candidate_id") and delivery.get("package_digest"):
+            return {"status": "succeeded", "receipt_ref": f"candidate:{delivery['candidate_id']}@{delivery['package_digest']}"}
+        if delivery.get("status") == "activating" and delivery.get("activity_attempt_id"):
+            return {"status": "dispatched", "attempt_id": delivery["activity_attempt_id"]}
+    if command == "begin_publication":
+        publication = state.get("publication") or {}
+        release = publication.get("release_record") or {}
+        target = invocation.get("target_ref") or {}
+        if (publication.get("status") == "published" and release.get("release_digest") and target.get("kind") == "candidate"
+                and target.get("id") == f"{release.get('candidate_id')}@{release.get('package_digest')}"):
+            return {"status": "succeeded", "receipt_ref": "release:" + release["release_digest"]}
+        if publication.get("status") == "publishing" and publication.get("activity_attempt_id"):
+            return {"status": "dispatched", "attempt_id": publication["activity_attempt_id"]}
+    return {"status": "outcome_unknown", "reason_code": "inspect_builder_owner_receipt"}
 
 
 def invoke_command(
@@ -268,6 +337,22 @@ def transition(
             expected_generation=expected_generation,
         )
     )
+
+
+def stage_prototype_review_evidence(object_type: str, object_id: str, *, expected_change_id: str,
+                                    expected_generation: int, expected_revision: str, expected_webui_digest: str,
+                                    behavior_checks: list[Mapping[str, Any]], visual_checks: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Retain this verifier's observations of an exact Prototype for a later author decision."""
+    from adaos.sdk import access
+
+    access.require("applications.develop")
+    actor = access.caller()
+    if not actor:
+        raise PermissionError("An authenticated prototype verifier is required")
+    reviewer = {"kind": "human" if actor["kind"] == "user" else "agent", "id": actor["kind"] + ":" + actor["id"]}
+    return _service().stage_prototype_review_evidence(object_type, object_id, reviewer=reviewer,
+        expected_change_id=expected_change_id, expected_generation=expected_generation, expected_revision=expected_revision,
+        expected_webui_digest=expected_webui_digest, behavior_checks=behavior_checks, visual_checks=visual_checks)
 
 
 def accept_prototype(
@@ -372,6 +457,7 @@ __all__ = [
     "get_prototype_intake_context",
     "save_specification_delta",
     "accept_prototype",
+    "stage_prototype_review_evidence",
     "build_context_packet",
     "create_conversation_interaction",
     "create_conversation_input_interaction",

@@ -58,15 +58,21 @@ def _materialization_identity(application_id: str, selections, rooms, priority) 
 
 
 def _record_materialization_request(state: Path, application_id: str, selections, webspace_ids, *,
-                                    retained_webspace_ids=(), expected_request_digest: str | None = None) -> dict:
+                                    retained_webspace_ids=(), expected_request_digest: str | None = None,
+                                    preserve_priority: bool = False) -> dict:
     priority = sorted(set(webspace_ids))
-    rooms = sorted(set(priority) | set(retained_webspace_ids) | {s.webspace_id for s in selections})
-    identity = _materialization_identity(application_id, selections, rooms, priority)
     path = request_path(state, application_id)
     with mutation_lock(path.with_suffix(".lock")):
         prior = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
         if expected_request_digest is not None and prior.get("request_digest") != expected_request_digest:
             return {"status": "superseded"}
+        if preserve_priority:
+            # A startup/catalog recovery must not replace an addressed
+            # request or make it wait as ambient work.
+            priority = sorted(set(priority) | set(prior.get("priority_webspace_ids", ())))
+            retained_webspace_ids = set(retained_webspace_ids) | set(prior.get("webspace_ids", ()))
+        rooms = sorted(set(priority) | set(retained_webspace_ids) | {s.webspace_id for s in selections})
+        identity = _materialization_identity(application_id, selections, rooms, priority)
         if prior.get("request_digest") == identity and prior.get("status") in {"pending", "completed"}:
             return {"ok": prior["status"] == "completed", "pending": prior["status"] != "completed",
                     "status": "refreshed" if prior["status"] == "completed" else "refresh_pending",
@@ -75,7 +81,7 @@ def _record_materialization_request(state: Path, application_id: str, selections
         # A background catalog reconciliation preserves the time a user or
         # lifecycle operation actually requested this priority room.
         priority_at = requested_at
-        if expected_request_digest is not None:
+        if expected_request_digest is not None or (preserve_priority and prior):
             priority_at = prior.get("priority_requested_at") or prior["requested_at"]
         atomic_write_json(path, {"schema": "adaos.application.materialization_request.v1",
             "application_id": application_id, "request_digest": identity, "webspace_ids": rooms,
@@ -86,6 +92,40 @@ def _record_materialization_request(state: Path, application_id: str, selections
             "status": "pending", "requested_at": requested_at, "attempts": 0})
     return {"ok": False, "pending": True, "status": "refresh_pending",
             "request_digest": identity, "webspace_ids": rooms}
+
+
+def recover_materialization_requests(owner: Any, *, application_ids: set[str] | None = None) -> dict:
+    """Recover missing/changed stable selection receipts through one queue.
+
+    This is metadata settlement, not an eager sweep of Yjs rooms. A completed
+    identical request stays complete; first attachment still validates the
+    live projection. Any affected room is rebuilt by the bounded scheduler
+    from its current navigation, not from a historical registry event.
+    """
+    owner = getattr(owner, "authority_context", None) or owner
+    if application_ids is not None and not application_ids:
+        return {"status": "not_required", "requests": []}
+    from adaos.services.workspaces.index import deleted_workspace_ids
+
+    retired = deleted_workspace_ids()
+    state = Path(owner.paths.state_dir())
+    grouped = {}
+    selected = set()
+    for selection in ApplicationStore(state).list_runtime_selections():
+        app_id = selection.application_id
+        if application_ids is not None and app_id not in application_ids:
+            continue
+        grouped.setdefault(app_id, []).append(selection)
+        if (selection.source == "stable_installation" and selection.runtime_root_ref == "workspace"
+                and selection.webspace_id not in retired):
+            selected.add(app_id)
+    requests = [
+        {"application_id": app_id, **_record_materialization_request(
+            state, app_id, grouped[app_id], (), preserve_priority=True)}
+        for app_id in sorted(selected)
+    ]
+    return {"status": "queued" if any(item["pending"] for item in requests)
+            else "receipts_current" if requests else "not_required", "requests": requests}
 
 
 @dataclass(slots=True)
@@ -99,7 +139,7 @@ class _ProjectionRequest:
     last_dispatch: int
 
 
-def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now: datetime):
+def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now: datetime, *, allow_ambient: bool = True):
     """One metadata snapshot per tick; no filesystem work on the Yjs owner."""
     paths = sorted((state / "applications/materialization_requests").glob("*.json"))
     if not paths:
@@ -143,7 +183,8 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
         for room, observation in observations.items():
             retry = observation.get("next_retry_at")
             ready_at = datetime.fromisoformat(retry).timestamp() if retry else requested
-            if not observation["ok"] and (not retry or ready_at <= now_ts):
+            if (not observation["ok"] and (not retry or ready_at <= now_ts)
+                    and (allow_ambient or room in priority)):
                 due.append((entry, room, ready_at))
         if all(item["ok"] for item in observations.values()):
             due.append((entry, None, requested))
@@ -207,49 +248,75 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
                                     now: datetime | None = None) -> list[dict]:
     """Refresh current selected authority; never replay migrations or publications."""
     from adaos.services.component_updates import ComponentUpdateService
+    from adaos.services.runtime_lifecycle import admit_runtime_work_async, runtime_lifecycle_snapshot
+    from adaos.services.runtime_pressure import DEFERRABLE_OWNERS
     from adaos.services.scenario.webspace_runtime import rebuild_webspace_from_sources
+    from adaos.services.workspaces.index import WorkspaceDeletedError
     from adaos.services.yjs.projection_convergence import current_navigation_projection
 
     owner = getattr(owner, "authority_context", None) or owner
     state = Path(owner.paths.state_dir())
     results = {}
     observed = now or datetime.now(timezone.utc)
+    lifecycle = runtime_lifecycle_snapshot()
+    admission = lifecycle["resource_admission"]
+    active_deferrable = sum(item["owner"] in DEFERRABLE_OWNERS for item in lifecycle["active_work"])
+    allow_ambient = admission["state"] == "not_observed" or (
+        admission["state"] == "normal" and active_deferrable < admission["deferrable_active_limit"]
+    )
     work = await asyncio.to_thread(_prepare_materialization_work, state, max(1, min(limit, 32)),
-                                   max(1, min(room_limit, 32)), observed)
+                                   max(1, min(room_limit, 32)), observed, allow_ambient=allow_ambient)
     obsolete = set()
     for entry, room, sequence, streak in work:
         if entry.path in obsolete:
             continue
         request = entry.record
         application_id = request["application_id"]
-        if room is not None:
-            failures = int(entry.observations[room].get("failure_count") or 0)
-            try:
-                navigation = current_navigation_projection(room)
-                if navigation["ready"]:
-                    await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
-                        room, application_id=application_id))
-                    result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
-                        source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
-                        scenario_id=navigation["scenario_id"],
-                        scenario_resolution="active_projection" if navigation["scenario_id"] else None,
-                        request_id=navigation["request_id"])
-                    observation = {"webspace_id": room, "ok": bool(result.get("ok"))}
-                else:
-                    observation = {"webspace_id": room, "ok": False, "reason": navigation["reason"]}
-            except Exception as exc:
-                observation = {"webspace_id": room, "ok": False, "reason": type(exc).__name__}
-            if not observation['ok']:
-                delay = min((5 if room in entry.priority else 30) * 2 ** min(failures, 6), 300)
-                observation.update(failure_count=failures + 1,
-                    next_retry_at=(observed + timedelta(seconds=delay)).isoformat())
-            entry.observations[room] = observation
-        status = await asyncio.to_thread(_record_materialization_observations, entry.path, request["request_digest"],
-            list(entry.observations.values()), dispatch=sequence, priority_streak=streak,
-            advance_attempt=room is not None and application_id not in results)
-        if status is None:
-            obsolete.add(entry.path)
-            results.pop(application_id, None)
-        else:
-            results[application_id] = {"application_id": application_id, "status": status}
+        # Addressed rooms remain on the admitted realtime path. Ambient
+        # projection/replay leaves its durable request untouched while the
+        # resource admission gate is protecting that path.
+        work_class = (
+            "applications.materialization_settlement" if room is None
+            else "applications.materialization_addressed" if room in entry.priority
+            else "applications.materialization_background"
+        )
+        async with admit_runtime_work_async(work_class, request["request_digest"] + ":" + str(room or "")) as admitted:
+            if not admitted:
+                continue
+            if room is not None:
+                failures = int(entry.observations[room].get("failure_count") or 0)
+                try:
+                    navigation = current_navigation_projection(room)
+                    if navigation["ready"]:
+                        await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
+                            room, application_id=application_id))
+                        result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
+                            source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
+                            scenario_id=navigation["scenario_id"],
+                            scenario_resolution="active_projection" if navigation["scenario_id"] else None,
+                            request_id=navigation["request_id"])
+                        observation = {"webspace_id": room, "ok": bool(result.get("ok"))
+                                       and result.get("accepted") is not False}
+                    else:
+                        observation = {"webspace_id": room, "ok": False, "reason": navigation["reason"]}
+                except WorkspaceDeletedError:
+                    # A retirement after request creation wins. It is a
+                    # terminal observation, not an endless background retry.
+                    observation = {"webspace_id": room, "ok": True, "skipped": True,
+                                   "reason": "workspace_deleted"}
+                except Exception as exc:
+                    observation = {"webspace_id": room, "ok": False, "reason": type(exc).__name__}
+                if not observation['ok']:
+                    delay = min((5 if room in entry.priority else 30) * 2 ** min(failures, 6), 300)
+                    observation.update(failure_count=failures + 1,
+                        next_retry_at=(observed + timedelta(seconds=delay)).isoformat())
+                entry.observations[room] = observation
+            status = await asyncio.to_thread(_record_materialization_observations, entry.path, request["request_digest"],
+                list(entry.observations.values()), dispatch=sequence, priority_streak=streak,
+                advance_attempt=room is not None and application_id not in results)
+            if status is None:
+                obsolete.add(entry.path)
+                results.pop(application_id, None)
+            else:
+                results[application_id] = {"application_id": application_id, "status": status}
     return list(results.values())

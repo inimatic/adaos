@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import stat as stat_module
 from typing import Any, Callable, Dict, Tuple
 
 import yaml
@@ -13,24 +14,27 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.workspace_registry import resolve_workspace_registry_install_name
 
 _log = logging.getLogger("adaos.scenarios.loader")
-_CONTENT_CACHE: Dict[Tuple[str, str], Tuple[Tuple[str, int, int], Dict[str, Any]]] = {}
-_MANIFEST_CACHE: Dict[Tuple[str, str], Tuple[Tuple[str, int, int], Dict[str, Any]]] = {}
+FileStamp = Tuple[str, int, int, int]
+_CONTENT_CACHE: Dict[Tuple[str, str], Tuple[FileStamp, Dict[str, Any]]] = {}
+_MANIFEST_CACHE: Dict[Tuple[str, str], Tuple[FileStamp, Dict[str, Any]]] = {}
 _SOURCE_FINGERPRINT_CACHE: Dict[
     Tuple[str, str],
-    Tuple[Tuple[Tuple[str, int, int], ...], str],
+    Tuple[Tuple[FileStamp, ...], str],
 ] = {}
 
 
-def _file_stamp(path: Path) -> Tuple[str, int, int]:
+def _file_stamp(path: Path) -> FileStamp:
     stat = path.stat()
-    return (str(path.resolve()), int(stat.st_mtime_ns), int(stat.st_size))
+    return (str(path.resolve()), int(stat.st_mtime_ns), int(stat.st_ctime_ns), int(stat.st_size))
 
 
-def _safe_file_stamp(path: Path) -> Tuple[str, int, int] | None:
+def _safe_file_stamp(path: Path, *, resolved: bool = False) -> FileStamp | None:
     try:
-        if not path.is_file():
+        observed = path.stat()
+        if not stat_module.S_ISREG(observed.st_mode):
             return None
-        return _file_stamp(path)
+        return (str(path if resolved else path.resolve()), int(observed.st_mtime_ns),
+                int(observed.st_ctime_ns), int(observed.st_size))
     except Exception:
         return None
 
@@ -56,13 +60,15 @@ def _safe_file_content_fingerprint(path: Path) -> Tuple[str, int] | None:
 
 def _read_cached_mapping_file(
     *,
-    cache: Dict[Tuple[str, str], Tuple[Tuple[str, int, int], Dict[str, Any]]],
+    cache: Dict[Tuple[str, str], Tuple[FileStamp, Dict[str, Any]]],
     key: Tuple[str, str],
     path: Path,
     reader: Callable[[str], Any],
     encoding: str,
+    stamp: FileStamp | None = None,
 ) -> Dict[str, Any]:
-    stamp = _file_stamp(path)
+    if stamp is None:
+        stamp = _file_stamp(path)
     cached = cache.get(key)
     if cached is not None and cached[0] == stamp:
         return cached[1]
@@ -161,15 +167,23 @@ def scenario_root_for_space(scenario_id: str, space: str) -> Path:
     return _scenario_root_for_space(scenario_id, space)
 
 
-def read_manifest(scenario_id: str, *, space: str = "workspace") -> Dict[str, Any]:
+def read_manifest(
+    scenario_id: str, *, space: str = "workspace",
+    observe_candidate: Callable[[Path], None] | None = None,
+) -> Dict[str, Any]:
     """
     Read scenario.yaml for a given scenario id. Returns {} if missing.
 
     When ``space="dev"`` the loader looks under ``dev_scenarios_dir``.
+    An observation records the exact addressed inputs before reading, including
+    missing candidates that could subsequently take precedence.
     """
     key = (str(scenario_id), str(space))
-    for root in _candidate_roots(scenario_id, space):
-        path = root / "scenario.yaml"
+    candidates = tuple(root / "scenario.yaml" for root in _candidate_roots(scenario_id, space))
+    if observe_candidate is not None:
+        for path in candidates:
+            observe_candidate(path)
+    for path in candidates:
         if not path.exists():
             continue
         data = _read_cached_mapping_file(
@@ -266,7 +280,10 @@ def scenario_source_fingerprint(scenario_id: str, *, space: str = "workspace") -
         root = Path(root)
         manifest_name = ""
         yaml_path = root / "scenario.yaml"
-        if yaml_path.is_file():
+        content_path = root / "scenario.json"
+        yaml_stamp = _safe_file_stamp(yaml_path)
+        content_stamp = _safe_file_stamp(content_path)
+        if yaml_stamp is not None:
             try:
                 raw = _read_cached_mapping_file(
                     cache=_MANIFEST_CACHE,
@@ -274,6 +291,7 @@ def scenario_source_fingerprint(scenario_id: str, *, space: str = "workspace") -
                     path=yaml_path,
                     reader=yaml.safe_load,
                     encoding="utf-8",
+                    stamp=yaml_stamp,
                 )
             except Exception:
                 raw = {}
@@ -285,8 +303,7 @@ def scenario_source_fingerprint(scenario_id: str, *, space: str = "workspace") -
             manifest_name = (
                 str(ui.get("manifest") or "").strip() if isinstance(ui, dict) else ""
             )
-        content_path = root / "scenario.json"
-        if not manifest_name and content_path.is_file():
+        if not manifest_name and content_stamp is not None:
             try:
                 raw = _read_cached_mapping_file(
                     cache=_CONTENT_CACHE,
@@ -294,6 +311,7 @@ def scenario_source_fingerprint(scenario_id: str, *, space: str = "workspace") -
                     path=content_path,
                     reader=json.loads,
                     encoding="utf-8-sig",
+                    stamp=content_stamp,
                 )
             except Exception:
                 raw = {}
@@ -306,12 +324,14 @@ def scenario_source_fingerprint(scenario_id: str, *, space: str = "workspace") -
                 str(ui.get("manifest") or "").strip() if isinstance(ui, dict) else ""
             )
         source_paths = [root / "scenario.yaml", root / "scenario.json"]
+        source_stamps = [yaml_stamp, content_stamp]
         if manifest_name:
             try:
                 manifest_path = (root / manifest_name).resolve()
                 root_resolved = root.resolve()
                 if manifest_path.parent == root_resolved:
                     source_paths.append(manifest_path)
+                    source_stamps.append(_safe_file_stamp(manifest_path, resolved=True))
             except Exception:
                 pass
 
@@ -321,11 +341,10 @@ def scenario_source_fingerprint(scenario_id: str, *, space: str = "workspace") -
         # a 230 KiB source into seconds of repeated I/O.  File stamps are the
         # invalidation key; bytes are hashed only after an actual source
         # change.  The digest itself remains location-independent.
-        stamps = tuple(
-            stamp
-            for path in source_paths
-            if (stamp := _safe_file_stamp(Path(path))) is not None
-        )
+        # One actual witness for each file drives both the parsed manifest
+        # and its content identity. Do not stat/resolve the same source again
+        # after reading its cached mapping.
+        stamps = tuple(stamp for stamp in source_stamps if stamp is not None)
         if not stamps:
             continue
         cache_key = (token, normalized_space)

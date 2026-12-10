@@ -127,6 +127,21 @@ def test_concurrent_first_network_access_constructs_one_transport(tmp_path, monk
     assert constructed == [True]
 
 
+@pytest.mark.parametrize("code, kind", [
+    ("subscription_sharing_usage_limit_exceeded", "quota"),
+    ("subscription_sharing_usage_unavailable", "provider_unavailable"),
+])
+def test_streamed_subscription_limits_keep_the_provider_reason(tmp_path, code, kind):
+    event = {"type": "response.failed", "response": {"error": {"code": code}}}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text="data: " + json.dumps(event) + "\n\n"))
+    with httpx.Client(transport=transport) as http:
+        account = ChatGPTAccount(Store(tmp_path), Vault({"access_token": "fixture", "scope": PLAN_SCOPE,
+                                 "expires_at": time.time() + 3600}), http)
+        with pytest.raises(AccountError) as caught:
+            list(account.stream("selected", [], "", threading.Event()))
+    assert caught.value.provider_rejection == {"kind": kind, "http_status": 200, "code": code}
+
+
 def test_web_search_is_opt_in_and_persists_safe_citations(tmp_path):
     seen, citations = [], []
     output = 'Fresh fact [1]'
@@ -142,6 +157,28 @@ def test_web_search_is_opt_in_and_persists_safe_citations(tmp_path):
     assert ''.join(account.stream('fixture', [], '', threading.Event(), web_search=True, on_citations=citations.extend)) == output
     assert seen[1]['tools'] == [{'type':'web_search'}] and seen[1]['store'] is False
     assert len(citations) == 1 and citations[0]['url'] == 'https://example.org/source'
+
+
+def test_web_search_retains_completed_sources_when_final_envelope_omits_output(tmp_path):
+    cited = 'https://example.org/source'
+    unverified = 'https://example.net/model-only'
+    output = f'Compared [{cited}] and [{unverified}]'
+    citations = []
+    def handler(request):
+        assert json.loads(request.content)['include'] == ['web_search_call.action.sources']
+        events = [
+            {'type':'response.output_item.done','output_index':0,'item':{'type':'web_search_call','status':'completed',
+                'action':{'type':'search','sources':[{'url':cited,'title':'Observed source'},
+                    {'url':'https://example.org/not-cited'}, {'url':'file:///private'}]}}},
+            {'type':'response.output_text.delta','delta':output},
+            {'type':'response.completed','response':{}},
+        ]
+        return httpx.Response(200,text='\n\n'.join('data: '+json.dumps(e) for e in events)+'\n\n')
+    account=ChatGPTAccount(Store(tmp_path),Vault({'access_token':'fixture','expires_at':time.time()+3600,'scope':PLAN_SCOPE}),
+        httpx.Client(transport=httpx.MockTransport(handler)))
+    assert ''.join(account.stream('fixture',[], '',threading.Event(),web_search=True,on_citations=citations.extend))==output
+    assert citations==[{'url':cited,'title':'Observed source','start_index':output.index(cited),
+                       'end_index':output.index(cited)+len(cited)}]
 
 
 def test_web_search_rejection_has_actionable_error_and_does_not_retry(tmp_path):

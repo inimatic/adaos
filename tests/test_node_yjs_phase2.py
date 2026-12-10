@@ -29,6 +29,35 @@ from adaos.services.io_web.desktop import WebDesktopInstalled, WebDesktopSnapsho
 from adaos.services.scenario import webspace_runtime as webspace_runtime_module
 
 
+def test_application_switch_observation_requires_qualified_owner_visibility(monkeypatch):
+    from adaos.services import desktop_access
+    from adaos.services.scenario import application_switch_observation
+
+    calls = []
+    principal = SimpleNamespace(actor="guest")
+    policy = SimpleNamespace(
+        access=SimpleNamespace(owner="owner"),
+        require=lambda *_: pytest.fail("attachment already checks the current scope"),
+        require_attachment=lambda actor, desktop: calls.append(("attachment", actor.actor, desktop)),
+    )
+    monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
+    monkeypatch.setattr(node_api_module, "current_desktop_principal", lambda: principal)
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches",
+                        lambda desktop, **_: calls.append(("observe", desktop)) or {"entries": [{"scenario_id": "warm"}]})
+    result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
+    assert result["state"] == "unavailable"
+    assert result["reason"] == "visibility_profile_unqualified" and result["entries"] == []
+    assert calls == []
+
+    principal.actor = "owner"
+    result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
+    assert result["entries"] == [{"scenario_id": "warm"}]
+    assert calls == [
+        ("attachment", "owner", "desktop"), ("observe", "desktop"), ("attachment", "owner", "desktop"),
+    ]
+
+
 def test_materialization_snapshot_cache_identity_tracks_fresh_source_fingerprint() -> None:
     base = {
         "scenario_id": "builder",
@@ -334,6 +363,40 @@ def test_materialization_repair_reuses_recent_success(monkeypatch) -> None:
     assert second[1] is True
 
 
+def test_exact_navigation_repair_coalesces_only_same_inflight_receipt(monkeypatch) -> None:
+    node_api_module._YJS_MATERIALIZATION_REPAIR_INFLIGHT.clear()
+    node_api_module._YJS_MATERIALIZATION_REPAIR_RECENT.clear()
+    calls = []
+
+    async def apply(_webspace_id, *, materialized_payload, **_kwargs):
+        navigation = materialized_payload["navigation_id"]
+        calls.append(navigation)
+        await asyncio.sleep(0.01)
+        return {"ok": True, "materialized_payload_applied": True, "navigation": navigation}
+
+    monkeypatch.setattr("adaos.services.yjs.gateway.apply_materialized_payload_to_live_room", apply)
+
+    async def run():
+        def repair(navigation):
+            return node_api_module._coalesced_materialization_repair("desktop", {
+                "scenario_id": "applications", "navigation_id": navigation,
+                "runtime": {"environment": {"materialization": {
+                    "identity": {"source_fingerprint": "same-release"}
+                }}},
+            })
+        first, same, newer = await asyncio.gather(repair("nav:one"), repair("nav:one"), repair("nav:two"))
+        # A later transport may not have received the prior broadcast.
+        later = await repair("nav:two")
+        return first, same, newer, later
+
+    first, same, newer, later = asyncio.run(run())
+    assert calls == ["nav:one", "nav:two", "nav:two"]
+    assert first[0]["navigation"] == same[0]["navigation"] == "nav:one"
+    assert newer[0]["navigation"] == later[0]["navigation"] == "nav:two"
+    assert [first[1], same[1], newer[1], later[1]] == [False, True, False, False]
+    assert node_api_module._YJS_MATERIALIZATION_REPAIR_INFLIGHT == {}
+
+
 def test_node_yjs_switch_scenario_endpoint_forwards_set_home(monkeypatch) -> None:
     captured: list[tuple[str, str, bool, bool, str | None, str | None, str | None]] = []
     published: list[tuple[str, str, str | None, bool, str | None]] = []
@@ -404,6 +467,29 @@ def test_node_yjs_switch_scenario_endpoint_forwards_set_home(monkeypatch) -> Non
     assert result["runtime"]["webspace_id"] == "phase2-node"
     assert result["rebuild"]["status"] == "scheduled"
     assert published == [("scenario", "phase2-node", "prompt_engineer_scenario", False, None)]
+
+
+def test_node_yjs_switch_scenario_endpoint_forwards_exact_release_precondition(monkeypatch) -> None:
+    captured = []
+
+    async def switch(webspace_id, scenario_id, **kwargs):
+        captured.append((webspace_id, scenario_id, kwargs))
+        return {"accepted": False, "ok": False, "error": "application_release_changed"}
+
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(node_api_module, "switch_webspace_scenario", switch)
+    monkeypatch.setattr(node_api_module, "_publish_yjs_control_event", lambda **_: None)
+    release = "sha256:" + "a" * 64
+    result = asyncio.run(node_api_module.node_yjs_switch_scenario(
+        "phase2-node", node_api_module.WebspaceYjsActionRequest(scenario_id="editor",
+            expected_application_id="actual_app", expected_release_digest=release, navigation_id="nav:bound"),
+        _fake_request(port=8899),
+    ))
+    assert not result["accepted"] and result["error"] == "application_release_changed"
+    assert captured[0][0:2] == ("phase2-node", "editor")
+    assert captured[0][2]["expected_application_id"] == "actual_app"
+    assert captured[0][2]["expected_release_digest"] == release
+    assert captured[0][2]["request_id"] == "nav:bound"
 
 
 def test_node_yjs_switch_scenario_endpoint_preserves_implicit_set_home(monkeypatch) -> None:
@@ -747,6 +833,78 @@ def test_builder_materialization_unavailable_revision_is_conflict_not_server_err
             node_api_module.BuilderRevisionMaterializationRequest(scenario_id="test_owned", revision="001"), request))
     assert error.value.status_code == 409
     assert error.value.detail == "Builder prototype revision is unavailable: 001"
+
+
+@pytest.mark.parametrize("condition", ["ready", "stale", "wrong_revision", "target_changed", "pending", "dependency_changed"])
+def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_owner_receipt(monkeypatch, condition):
+    from fastapi import HTTPException
+    revision = "task.validated"
+    identity = {
+        "schema": "adaos.materialization.identity.v1",
+        "webspace_id": "desktop-dev",
+        "scenario_id": "recipes",
+        "revision": "task.other" if condition == "wrong_revision" else revision,
+        "source_fingerprint": "automation_sha256_match",
+    }
+    active = {**identity, "user_id": "guest", "roles": [], "policy_fingerprint": None,
+              "dependencies_fingerprint": "sha256_" + "1" * 64}
+    rebuild = {
+        "status": "running" if condition == "pending" else "ready",
+        "scenario_id": "recipes", "request_id": "owner-exact",
+        "builder_preview_receipt": {"request_id": "owner-exact", "identity": identity},
+    }
+    prewarmed = []
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.observe_dev_prototype_dependencies",
+                        lambda *_args, **_kwargs: {"ok": True, "fingerprint": "sha256:" +
+                            ("2" if condition == "dependency_changed" else "1") * 64})
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda *_: rebuild)
+    monkeypatch.setattr(
+        "adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
+        lambda: SimpleNamespace(
+            existing_preview_target=lambda *_: {
+                "stage": "automation", "scenario_id": "recipes",
+                "revision": "task.new" if condition == "target_changed" else revision,
+            },
+            resolve_source_webspace_id=lambda *_: "desktop",
+        ),
+    )
+
+    async def snapshot(*_args, **_kwargs):
+        return {
+            "state": "ready", "stale": condition == "stale", "degraded": False,
+            "materialization": {"ready": True, "current_scenario": "recipes"},
+            "rebuild": rebuild,
+            "snapshot": {"runtime": {"environment": {"materialization": {"identity": active}}}},
+        }
+
+    async def prewarm(webspace, **kwargs):
+        prewarmed.append(webspace)
+        return {"ok": True, "ready": True}
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Observation must not execute materialization")
+
+    monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", snapshot)
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
+    payload = node_api_module.BuilderRevisionMaterializationRequest(
+        scenario_id="recipes", revision=revision, preview_stage="automation",
+        source_webspace_id="desktop", prewarm_room=True,
+    )
+    if condition == "target_changed":
+        with pytest.raises(HTTPException, match="builder_preview_target_changed"):
+            asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev", payload))
+    else:
+        result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev", payload))
+        assert result["accepted"] is (condition == "ready")
+        if condition == "ready":
+            assert result["retained_owner_materialization"] is True
+            assert result["materialization_identity"] == active
+            assert result["room_prewarm"]["ready"] is True
+        else:
+            assert result["status"] == ("pending" if condition == "pending" else "not_observed")
+    assert prewarmed == (["desktop-dev"] if condition == "ready" else [])
 
 
 def test_node_yjs_go_home_endpoint_uses_helper(monkeypatch) -> None:
@@ -1129,6 +1287,52 @@ def test_node_skill_event_publish_endpoint_publishes_generic_event(monkeypatch) 
     assert payload["_meta"]["webspace_id"] == "desktop"
     assert payload["_meta"]["target_node_id"] == "member-1"
     assert payload["_meta"]["trace_id"] == "trace-1"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}},
+        {"event": {"invocation_ref": {"schema": "adaos.invocation.ref.v1"}}},
+    ],
+)
+@pytest.mark.parametrize("metadata_source", ["payload", "request"])
+def test_node_skill_event_publish_rejects_unverified_invocation_reference(
+    monkeypatch, metadata, metadata_source
+) -> None:
+    published: list[object] = []
+
+    class _FakeBus:
+        def publish(self, event) -> None:
+            published.append(event)
+
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(
+        node_api_module,
+        "get_ctx",
+        lambda: SimpleNamespace(bus=_FakeBus()),
+    )
+    event_payload = {"city": "Berlin"}
+    request = {
+        "event_type": "custom.location.requested",
+        "payload": event_payload,
+        "webspace_id": "default",
+    }
+    if metadata_source == "payload":
+        event_payload["_meta"] = metadata
+    else:
+        request["_meta"] = metadata
+
+    with pytest.raises(node_api_module.HTTPException) as rejected:
+        asyncio.run(
+            node_api_module.node_skill_event_publish(
+                node_api_module.SkillEventPublishRequest(**request)
+            )
+        )
+
+    assert rejected.value.status_code == 403
+    assert rejected.value.detail == "node_event_invocation_ref_untrusted"
+    assert published == []
 
 
 def test_node_infrastate_action_marketplace_install_returns_fast_operation_ack(monkeypatch) -> None:

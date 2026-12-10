@@ -27,14 +27,17 @@ async def test_async_ws_http_retries_share_cold_admission_without_cancelling_it(
         return {"accepted": True}
 
     monkeypatch.setattr(service, "_switch_impl", admit)
-    options = dict(wait_for_rebuild=False, request_id="nav:shared-receipt")
+    options = dict(wait_for_rebuild=False, request_id="nav:shared-receipt",
+                   expected_application_id="chat", expected_release_digest="sha256:" + "a" * 64)
     primary = asyncio.create_task(service.switch(None, "isolated-shared", "chat", **options))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=10.0)
     retry = asyncio.create_task(service.switch(None, "isolated-shared", "chat", **options))
     await asyncio.sleep(0)
     assert calls == ["nav:shared-receipt"]
     with pytest.raises(ValueError, match="identity_conflict"):
         await service.switch(None, "isolated-shared", "other", **options)
+    with pytest.raises(ValueError, match="identity_conflict"):
+        await service.switch(None, "isolated-shared", "chat", **(options | {"expected_release_digest": "sha256:" + "b" * 64}))
     primary.cancel()
     with pytest.raises(asyncio.CancelledError):
         await primary
@@ -89,17 +92,38 @@ async def test_slow_home_resolution_cannot_supersede_a_newer_navigation(monkeypa
         return SimpleNamespace(effective_home_scenario="desktop", source_mode="workspace")
 
     switch = Mock()
-    monkeypatch.setattr(webspace_runtime, "describe_webspace_operational_state", describe)
+    monkeypatch.setattr(webspace_runtime, "_describe_webspace_switch_state", describe)
     monkeypatch.setattr(webspace_runtime, "_preflight_validated_scenario",
                         lambda *_args, **_kwargs: ("desktop", "manifest_home", {}))
     monkeypatch.setattr(webspace_runtime, "switch_webspace_scenario", switch)
     home = asyncio.create_task(webspace_runtime.go_home_webspace("isolated-home-fence", request_id="nav:home"))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=10.0)
     assert claim_navigation("isolated-home-fence", "nav:newer")
     finish.set()
     with pytest.raises(RuntimeError, match="navigation_superseded"):
         await home
     switch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unresolved_home_rejection_retains_the_previous_published_view(monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace = 'isolated-missing-home'
+    convergence.publish(webspace, {'generation': 'g1', 'scenario_id': 'applications',
+        'payload_hash': 'hash', 'complete': True, 'navigation_id': 'nav:old'})
+    monkeypatch.setattr(webspace_runtime, '_describe_webspace_switch_state',
+        lambda *_: asyncio.sleep(0, result=SimpleNamespace(current_scenario='applications',
+            effective_home_scenario='missing-home', source_mode='workspace')))
+    monkeypatch.setattr(webspace_runtime, '_preflight_validated_scenario',
+        lambda *args, **kwargs: (None, 'manifest_home', {}))
+    monkeypatch.setattr(webspace_runtime, 'describe_webspace_rebuild_state', lambda _: {'pending': False})
+    result = await webspace_runtime.go_home_webspace(webspace, request_id='nav:home')
+    assert result['accepted'] is False and result['request_id'] == 'nav:home'
+    assert convergence.current_navigation_projection(webspace) == {
+        'ready': True, 'reason': 'navigation_rejected_retained',
+        'request_id': 'nav:home', 'scenario_id': 'applications'}
 
 
 @pytest.mark.asyncio
@@ -134,7 +158,7 @@ async def test_synchronous_navigation_keeps_request_identity_and_rejects_slow_ol
         complete_scenario_switch_rebuild=rebuild,
     )
     old = asyncio.create_task(service.switch(operations, "isolated-atomic-admission", "old", request_id="nav:old"))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=10.0)
     result = await service.switch(operations, "isolated-atomic-admission", "new", request_id="nav:new")
     release.set()
     with pytest.raises(RuntimeError, match="navigation_superseded"):
@@ -286,9 +310,15 @@ async def test_scenario_switching_service_bounds_background_rebuild() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unavailable", [False, True])
 async def test_scenario_switching_service_offloads_blocking_source_reads(unavailable) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
     main_thread_id = threading.get_ident()
     workspace_thread_ids: list[int] = []
     scenario_thread_ids: list[int] = []
+    rejected_statuses = []
+    webspace = f'isolated-rejected-preflight-{unavailable}'
+    convergence.publish(webspace, {'generation': 'g1', 'scenario_id': 'builder',
+        'payload_hash': 'hash', 'complete': True, 'navigation_id': 'nav:previous'})
     row = SimpleNamespace(
         effective_kind="development",
         effective_source_mode="dev",
@@ -333,26 +363,28 @@ async def test_scenario_switching_service_offloads_blocking_source_reads(unavail
         derive_phase_timings=lambda **_kwargs: None,
         finalize_timing_map=lambda timings, **_kwargs: dict(timings),
         scenario_exists_for_switch=scenario_exists,
-        set_rebuild_status=lambda _webspace_id, **fields: fields,
+        set_rebuild_status=lambda _webspace_id, **fields: rejected_statuses.append(fields),
         set_rebuild_status_if_current=lambda _webspace_id, _request_id, **fields: fields,
         sync_webspace_listing_target=lambda _webspace_id: asyncio.sleep(0),
         schedule_scenario_switch_rebuild=lambda *_args, **_kwargs: None,
         complete_scenario_switch_rebuild=lambda *_args, **_kwargs: asyncio.sleep(0, result={}),
-        set_map_value_if_changed=lambda *_args, **_kwargs: None,
-        write_meta=lambda *_args, **_kwargs: None,
-        async_get_ydoc=lambda *_args, **_kwargs: None,
-        mutate_live_room=lambda *_args, **_kwargs: False,
     )
 
     result = await WebspaceScenarioSwitchingService().switch(
         operations,
-        "builder-dev",
+        webspace,
         "missing-scenario",
         wait_for_rebuild=False,
+        request_id='nav:rejected',
     )
 
     assert result["accepted"] is False
     assert result["error"] == ("scenario_runtime_unavailable" if unavailable else "scenario_not_found")
+    assert result['request_id'] == rejected_statuses[0]['request_id'] == 'nav:rejected'
+    assert rejected_statuses[0]['status'] == 'failed' and rejected_statuses[0]['pending'] is False
+    assert convergence.current_navigation_projection(webspace) == {
+        'ready': True, 'reason': 'navigation_rejected_retained',
+        'request_id': 'nav:rejected', 'scenario_id': 'builder'}
     if unavailable:
         assert result["error_detail"] == "TrialRuntimeUnavailable: Trial has expired"
     assert workspace_thread_ids and all(thread_id != main_thread_id for thread_id in workspace_thread_ids)
@@ -390,8 +422,7 @@ async def test_existing_scenario_is_rebuilt_after_runtime_placement_changes(mode
         scenario_exists_for_switch=lambda *args, **kwargs: False,
         set_rebuild_status=lambda *args, **kwargs: None, set_rebuild_status_if_current=None,
         sync_webspace_listing_target=None, schedule_scenario_switch_rebuild=None,
-        complete_scenario_switch_rebuild=None, set_map_value_if_changed=None,
-        write_meta=None, async_get_ydoc=None, mutate_live_room=None,
+        complete_scenario_switch_rebuild=None,
         prepare_scenario_runtime=prepare,
     )
     result = await WebspaceScenarioSwitchingService().switch(operations, "second", "editor")
@@ -406,3 +437,63 @@ async def test_existing_scenario_is_rebuilt_after_runtime_placement_changes(mode
         # reach source validation instead of reusing the old Stable page.
         assert not result["accepted"]
         assert result["error"] == ("scenario_runtime_unavailable" if mode == "blocked" else "scenario_not_found")
+        from adaos.services.yjs.projection_convergence import current_navigation_projection
+        navigation = current_navigation_projection("second")
+        assert navigation['reason'] == 'navigation_rejected' and navigation['ready'] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["mismatch", "placement_changed", "same_scenario", "malformed"])
+async def test_release_bound_switch_checks_preflight_before_placement_and_rebuild(case):
+    from adaos.domain.application import ApplicationReleaseChanged
+    from adaos.services.yjs import projection_convergence as convergence
+
+    room = f"isolated-release-{case}"
+    current = "editor" if case == "same_scenario" else "home"
+    convergence.publish(room, {"generation": "prior", "scenario_id": current, "complete": True,
+        "payload_hash": "prior", "navigation_id": "nav:prior"})
+    row = SimpleNamespace(effective_kind="workspace", effective_source_mode="workspace", effective_home_scenario="home")
+    prepare, verify, schedule, status = Mock(), Mock(return_value=case != "mismatch"), Mock(), Mock()
+    if case == "placement_changed":
+        prepare.side_effect = ApplicationReleaseChanged()
+    else:
+        prepare.return_value = False
+    operations = ScenarioSwitchOperations(
+        task_state=WebspaceTaskState(), log=Mock(), workspace_index=SimpleNamespace(get_workspace=lambda _: row),
+        describe_operational_state=lambda _: asyncio.sleep(0, result=SimpleNamespace(current_scenario=current, effective_home_scenario="home")),
+        describe_rebuild_state=lambda _: {"pending": False, "status": "ready", "scenario_id": current},
+        record_timing=lambda *args: None, materialization_scenario_from_rebuild_state=lambda _: current,
+        read_effective_materialization_scenario=None, scenario_switch_mode=lambda: "pointer_only",
+        copy_timing_map=lambda _: {}, derive_phase_timings=lambda **kwargs: {}, finalize_timing_map=lambda value, **kwargs: value,
+        scenario_exists_for_switch=lambda *args, **kwargs: True, set_rebuild_status=status,
+        set_rebuild_status_if_current=Mock(), sync_webspace_listing_target=None, schedule_scenario_switch_rebuild=schedule,
+        complete_scenario_switch_rebuild=None, prepare_scenario_runtime=prepare, verify_scenario_release=verify,
+    )
+    request_id = f"nav:release-{case}"
+    result = await WebspaceScenarioSwitchingService().switch(
+        operations, room, "editor", request_id=request_id, wait_for_rebuild=False,
+        expected_application_id="app", expected_release_digest=None if case == "malformed" else "sha256:" + "a" * 64,
+    )
+    if case == "same_scenario":
+        assert result["accepted"] is True and not result.get("switch_skipped")
+        schedule.assert_called_once()
+        verify.assert_called_once()
+        assert prepare.call_args.kwargs["release_expectation"].application_id == "app"
+    else:
+        assert result["accepted"] is False
+        schedule.assert_not_called()
+        if case == "malformed":
+            assert result["error"] == "invalid_application_release_expectation"
+            assert not convergence.navigation_request_known(room, request_id)
+            verify.assert_not_called()
+            prepare.assert_not_called()
+            status.assert_not_called()
+        else:
+            assert result["error"] == "application_release_changed"
+            assert status.call_args.kwargs["status"] == "failed"
+            assert convergence.current_navigation_projection(room)["scenario_id"] == "home"
+            verify.assert_called_once()
+            if case == "mismatch":
+                prepare.assert_not_called()
+            else:
+                prepare.assert_called_once()

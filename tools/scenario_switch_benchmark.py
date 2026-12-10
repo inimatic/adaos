@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import statistics
 import time
 import urllib.parse
 import urllib.request
@@ -131,6 +133,7 @@ def _wait_ready(
     *,
     webspace: str,
     target: str,
+    request_id: str,
     since_epoch: float,
     timeout_s: float,
     poll_interval_s: float,
@@ -143,7 +146,8 @@ def _wait_ready(
     while time.perf_counter() - started < timeout_s:
         polls += 1
         poll_started = time.perf_counter()
-        payload = _materialization(base_url, token, webspace, timeout=15.0)
+        remaining = timeout_s - (poll_started - started)
+        payload = _materialization(base_url, token, webspace, timeout=max(0.1, min(15.0, remaining)))
         poll_ms = (time.perf_counter() - poll_started) * 1000.0
         rebuild = payload.get("rebuild") if isinstance(payload.get("rebuild"), dict) else {}
         materialization = payload.get("materialization") if isinstance(payload.get("materialization"), dict) else {}
@@ -151,23 +155,26 @@ def _wait_ready(
             "last_poll_ms": round(poll_ms, 3),
             "rebuild": rebuild,
             "materialization": materialization,
+            "convergence": payload.get("convergence"),
         }
         started_at = _float_or_zero(rebuild.get("started_at"))
         finished_at = _float_or_zero(rebuild.get("finished_at"))
-        if first_new_seen_ms is None and (started_at >= since_epoch - 0.05 or finished_at >= since_epoch - 0.05):
+        matches_request = rebuild.get("request_id") == request_id and rebuild.get("scenario_id") == target
+        if first_new_seen_ms is None and matches_request:
             first_new_seen_ms = (time.perf_counter() - started) * 1000.0
+        if matches_request and not rebuild.get("pending") and rebuild.get("status") in {"failed", "cancelled"}:
+            return {"timeout": False, "failed": True, "reason": rebuild.get("error") or rebuild["status"],
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                    "polls": polls, **last}
         if (
             str(materialization.get("current_scenario") or "") == target
+            and materialization.get("ready") is True
             and not bool(rebuild.get("pending"))
             and (
-                (allow_existing and materialization.get("ready") is True)
-                or (
-                    str(rebuild.get("status") or "") == "ready"
-                    and finished_at >= since_epoch - 0.05
-                )
+                allow_existing or (matches_request and rebuild.get("status") == "ready")
             )
         ):
-            existing = allow_existing and finished_at < since_epoch - 0.05
+            existing = allow_existing
             return {
                 "timeout": False,
                 "existing_materialization": existing,
@@ -223,6 +230,47 @@ def _cache_temperature(action: dict[str, Any]) -> str:
     return "unknown"
 
 
+def _payload_cache_source(action: dict[str, Any]) -> str:
+    ready = action.get("ready_wait") or {}
+    if ready.get("existing_materialization"):
+        return "not_applicable"
+    resolver = (ready.get("rebuild") or {}).get("resolver") or {}
+    source = resolver.get("materialization_cache_source")
+    if source in {"memory", "disk"}:
+        return source
+    return "not_used" if _cache_temperature(action) == "cold" else "unobserved"
+
+
+def _switch_cohorts(actions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Group measured command-to-Core-ready samples; no-op opens are separate."""
+    samples: dict[tuple[str, str, str], list[float]] = {}
+    noops = failures = unmeasured = 0
+    for action in actions:
+        post, ready = action.get("post") or {}, action.get("ready_wait") or {}
+        if (post.get("ok") is False or post.get("accepted") is not True or ready.get("timeout")
+                or ready.get("failed") or ready.get("skipped")):
+            failures += 1
+        elif ready.get("existing_materialization"):
+            noops += 1
+        elif not all(isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+                     for value in (action.get("post_duration_ms"), ready.get("elapsed_ms"))):
+            unmeasured += 1
+        else:
+            key = (str(action.get("target") or ""), _cache_temperature(action), _payload_cache_source(action))
+            samples.setdefault(key, []).append(float(action["post_duration_ms"]) + float(ready["elapsed_ms"]))
+    cohorts = []
+    for (target, temperature, source), values in sorted(samples.items()):
+        ordered = sorted(values)
+        cohorts.append({"target": target, "resolver_cache_temperature": temperature,
+                        "materialized_payload_source": source, "count": len(ordered),
+                        "p50_ms": round(statistics.median(ordered), 3),
+                        "p95_ms": round(ordered[math.ceil(len(ordered) * .95) - 1], 3),
+                        "p99_ms": round(ordered[math.ceil(len(ordered) * .99) - 1], 3),
+                        "max_ms": round(ordered[-1], 3)})
+    return {"measure": "command_to_core_ready_ms", "process_source_temperature": "unproven",
+            "noops": noops, "failures": failures, "unmeasured": unmeasured, "cohorts": cohorts}
+
+
 def _compact_action(action: dict[str, Any]) -> dict[str, Any]:
     ready = action.get("ready_wait") if isinstance(action.get("ready_wait"), dict) else {}
     rebuild = ready.get("rebuild") if isinstance(ready.get("rebuild"), dict) else {}
@@ -232,7 +280,9 @@ def _compact_action(action: dict[str, Any]) -> dict[str, Any]:
         "target": action.get("target"),
         "accepted": (action.get("post") or {}).get("accepted"),
         "error": (action.get("post") or {}).get("error"),
+        "request_id": action.get("request_id"),
         "ready_timeout": ready.get("timeout"),
+        "ready_failure": ready.get("reason") if ready.get("failed") else None,
         "existing_materialization": ready.get("existing_materialization"),
         "post_ms": action.get("post_duration_ms"),
         "ready_wait_ms": ready.get("elapsed_ms"),
@@ -240,6 +290,7 @@ def _compact_action(action: dict[str, Any]) -> dict[str, Any]:
         "server_accept_to_finish_ms": ready.get("server_accept_to_finish_ms"),
         "server_queue_ms": ready.get("server_queue_ms"),
         "resolver_cache_temperature": _cache_temperature(action),
+        "materialized_payload_source": _payload_cache_source(action),
         "process_source_temperature": "unproven",
         "post_timings": (action.get("post") or {}).get("timings_ms") if isinstance(action.get("post"), dict) else None,
         "rebuild_timings": rebuild.get("timings_ms"),
@@ -282,6 +333,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         before = _memory_snapshot(pid)
         started_epoch = time.time()
         started = time.perf_counter()
+        request_id = f"nav:benchmark:{args.label}:{index}:{int(started_epoch * 1000)}"
         post = _request(
             base_url,
             args.token,
@@ -293,7 +345,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "include_runtime": False,
                 "wait_for_rebuild": False,
                 "request_source": request_source,
-                "request_id": f"nav:benchmark:{args.label}:{index}:{int(started_epoch * 1000)}",
+                "request_id": request_id,
             },
             timeout=args.timeout,
         )
@@ -306,6 +358,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             args.token,
             webspace=args.webspace,
             target=target,
+            request_id=request_id,
             since_epoch=started_epoch,
             timeout_s=args.poll_timeout,
             poll_interval_s=args.poll_interval,
@@ -315,6 +368,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         report["actions"].append(
             {
                 "target": target,
+                "request_id": request_id,
                 "started_at": started_epoch,
                 "post_duration_ms": round(post_ms, 3),
                 "post": post,
@@ -335,6 +389,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         before = _memory_snapshot(pid)
         started_epoch = time.time()
         started = time.perf_counter()
+        request_id = f"nav:benchmark:{args.label}:restore:{int(started_epoch * 1000)}"
         post = _request(
             base_url,
             args.token,
@@ -346,7 +401,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "include_runtime": False,
                 "wait_for_rebuild": False,
                 "request_source": request_source,
-                "request_id": f"nav:benchmark:{args.label}:restore:{int(started_epoch * 1000)}",
+                "request_id": request_id,
             },
             timeout=args.timeout,
         )
@@ -359,6 +414,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             args.token,
             webspace=args.webspace,
             target=initial_current,
+            request_id=request_id,
             since_epoch=started_epoch,
             timeout_s=args.poll_timeout,
             poll_interval_s=args.poll_interval,
@@ -367,6 +423,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         after_ready = _memory_snapshot(pid)
         report["restore_current"] = {
             "target": initial_current,
+            "request_id": request_id,
             "started_at": started_epoch,
             "post_duration_ms": round(post_ms, 3),
             "post": post,
@@ -383,6 +440,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     report["finished_at"] = _now_iso()
     report["final_memory"] = final_memory
     report["total_memory_delta"] = _memory_delta(initial_memory, final_memory)
+    report["switch_cohorts"] = _switch_cohorts(report["actions"])
     return report
 
 
@@ -418,6 +476,7 @@ def main() -> int:
 
     print(f"report: {out_path}")
     print("total_memory_delta:", json.dumps(report.get("total_memory_delta"), ensure_ascii=False))
+    print("switch_cohorts:", json.dumps(report.get("switch_cohorts"), ensure_ascii=False))
     for action in report.get("actions", []):
         print(json.dumps(_compact_action(action), ensure_ascii=False))
     if isinstance(report.get("restore_current"), dict):
@@ -431,6 +490,7 @@ def main() -> int:
         (action.get("post") or {}).get("ok") is False
         or (action.get("post") or {}).get("accepted") is False
         or (action.get("ready_wait") or {}).get("timeout") is True
+        or (action.get("ready_wait") or {}).get("failed") is True
         for action in actions
     ))
 

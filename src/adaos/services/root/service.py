@@ -66,6 +66,9 @@ from adaos.services.artifact_pipeline import (
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot, SourceSnapshotError
+from adaos.services.authoring_source_policy import (
+    LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
+)
 from adaos.services.artifact_pipeline.project_build import (
     DEV_PROJECT_RELEASE_BUILDER,
     project_release_build_evidence,
@@ -660,6 +663,8 @@ class ArtifactPublishResult:
 
 _SKIP_DIRS = {
     ".git",
+    *LOCAL_AUTHORING_STATE_DIRS,
+    *WORKER_CONTEXT_ATTACHMENT_DIRS,
     # Project-owned source artifacts are immutable Builder/LLM inputs, not
     # component source. They are bound separately by artifact-group digest
     # and may be private or non-redistributable.
@@ -673,7 +678,9 @@ _SKIP_DIRS = {
     "build",
     ".idea",
 }
-_SKIP_FILES = {".DS_Store"}
+# Worker snapshots and package builders already retain these host-owned
+# files locally rather than treating them as application source.
+_SKIP_FILES = {".DS_Store", *LOCAL_AUTHORING_STATE_FILES}
 
 
 def assert_safe_name(name: str) -> None:
@@ -3095,12 +3102,16 @@ class RootDeveloperService:
         accepted: bool,
         observations: tuple[Mapping[str, Any], ...] = (),
     ) -> dict[str, Any]:
-        cfg = self._load_config()
-        candidate = self._artifact_publication_service(cfg).decide_candidate(
-            candidate_id,
-            accepted=accepted,
-            observations=observations,
-        )
+        from adaos.services.artifact_pipeline.candidate_decisions import LocalCandidateDecisionError, LocalCandidateDecisionService
+        from adaos.services.artifact_pipeline.publication import PublicationError
+        from adaos.services.artifact_pipeline.trial_activation import TrialActivationError
+
+        service = LocalCandidateDecisionService(state_root=Path(self.ctx.paths.state_dir()) / "artifact_pipeline",
+                                                workspace_root=Path(self.ctx.paths.workspace_dir()))
+        try:
+            candidate = service.decide_candidate(candidate_id, accepted=accepted, observations=observations)
+        except (LocalCandidateDecisionError, TrialActivationError) as exc:
+            raise PublicationError(str(exc)) from exc
         return {
             "ok": True,
             "lifecycle_phase": "beta" if accepted else "changes_requested",
@@ -3108,13 +3119,21 @@ class RootDeveloperService:
         }
 
     def get_artifact_candidate(self, candidate_id: str) -> dict[str, Any]:
-        cfg = self._load_config()
+        from adaos.services.artifact_pipeline.candidates import CandidateStore
+        from adaos.services.artifact_pipeline.publication import PublicationError, read_candidate_promotion
+        from adaos.services.artifact_pipeline.trial_activation import TrialActivationError, TrialActivationStore
+
         token = str(candidate_id or "").strip()
-        # Observing one Candidate must not migrate every historical Trial.
-        # Mutating entry points retain their normal legacy-layout preparation.
-        publication = self._artifact_publication_service(cfg, migrate_legacy_layouts=False)
-        candidate = publication.get_candidate(token)
-        promotion = publication.load_promotion(token)
+        if not token:
+            raise PublicationError("candidate_id is required")
+        state = Path(self.ctx.paths.state_dir()) / "artifact_pipeline"
+        store = CandidateStore(state / "candidates")
+        candidate = store.load(token)
+        promotion = read_candidate_promotion(state / "promotions" / store.path(token).name, token)
+        try:
+            activation = TrialActivationStore(state / "trial-activations").load(token)
+        except TrialActivationError as exc:
+            raise PublicationError(str(exc)) from exc
         promotion_receipts = (
             promotion.get("receipts")
             if isinstance(promotion, Mapping)
@@ -3139,7 +3158,7 @@ class RootDeveloperService:
             "lifecycle_phase": lifecycle_phase,
             "candidate": candidate.to_dict(),
             "trial_workspace": str(trial_workspace),
-            "trial_activation": publication.get_trial_activation(token),
+            "trial_activation": activation,
             "promotion": dict(promotion) if isinstance(promotion, Mapping) else None,
         }
 
@@ -4414,6 +4433,10 @@ class RootDeveloperService:
                 prototype_value = template if template else "default"
                 return candidate, prototype_value
 
+        if kind == "scenarios" and template == "empty" and (builtin_dir / default_name).is_dir():
+            # Published Application SDKs request this name for the built-in empty desktop canvas.
+            return builtin_dir / default_name, "default"
+
         available_user = self._collect_templates(workspace_dir)
         available_builtin = self._collect_templates(builtin_dir)
 
@@ -4676,11 +4699,12 @@ class RootDeveloperService:
             rejected_status = _definitive_remote_rejection_status(intent)
             if rejected_status is not None:
                 write_intent("rejected", remote_status=rejected_status)
+        retained_archive: bytes | None = None
         if intent.get("status") != "rejected" and intent_archive_path is not None and intent_archive_path.is_file():
-            retained = intent_archive_path.read_bytes()
-            if hashlib.sha256(retained).hexdigest() != str(intent.get("archive_sha256") or ""):
+            retained_archive = intent_archive_path.read_bytes()
+            if hashlib.sha256(retained_archive).hexdigest() != str(intent.get("archive_sha256") or ""):
                 raise RootServiceError("Retained checkpoint archive differs from its journal")
-            freeze_archive(retained)
+            freeze_archive(retained_archive)
 
         def result_from_checkpoint(
             *,
@@ -4781,6 +4805,20 @@ class RootDeveloperService:
                         f"checkpoint id {change_id} was already used for different content"
                     ) from exc
                 archive_bytes = timed("archive_create", lambda: create_zip_bytes(source))
+                if retained_archive is not None and frozen_snapshot is not None:
+                    from adaos.services.artifact_pipeline.project_source_sync import project_component_source
+
+                    # The current authoring-state policy may differ from
+                    # the one used at commit time. Check the actual source
+                    # (including tests), but report the original archive and
+                    # tree rather than a new archive with an old revision.
+                    if (recorded.source_tree and frozen_snapshot.tree(recorded.source_tree) != recorded.source_tree
+                            or project_component_source(frozen_snapshot).digest
+                            != project_component_source(SourceSnapshot.from_archive(archive_bytes)).digest):
+                        raise RootServiceError(
+                            f"checkpoint id {change_id} was already used for different content"
+                        )
+                    archive_bytes = retained_archive
                 stored_path = str(recorded.source_ref.path_scope[0]).rstrip("/")
                 return result_from_checkpoint(
                     source_ref=recorded.source_ref,

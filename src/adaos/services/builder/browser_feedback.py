@@ -378,6 +378,7 @@ class BuilderBrowserFeedbackService:
                 text=True,
                 encoding="utf-8",
                 timeout=max(30, int(self.timeout_seconds)),
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
             )
             stdout = str(getattr(completed, "stdout", "") or "")
             stderr = str(getattr(completed, "stderr", "") or "")

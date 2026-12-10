@@ -166,6 +166,11 @@ def test_new_release_components_are_fenced_before_selection_commits(tmp_path, mo
     def activate(_key):
         assert ApplicationRuntimeChannel.list_selections(tmp_path) == (stable,)
         assert beta in ApplicationRuntimeChannel.list_selections(tmp_path, include_pending=True)
+        pending_apps: set[str] = set()
+        selected, targets, _ = ApplicationRuntimeChannel.read_catalog_snapshot(
+            tmp_path, include_pending=False, pending_application_ids=pending_apps,
+        )
+        assert selected == (stable,) and not targets and pending_apps == {"sample"}
         with pytest.raises(RuntimeChannelConflict, match="fenced"):
             with runtime_selection.application_execution(ctx, "new_skill"):
                 pytest.fail("New skill must not escape pending application cutover")

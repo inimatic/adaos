@@ -36,6 +36,18 @@ def test_fast_authority_read_once_for_single_source(original, monkeypatch):
     assert proof["allowed"] and proof["valid_until"] == clock[0] + 1 and len(calls) == 1
 
 
+def test_ordinary_notice_does_not_spend_its_freshness_window_loading_trial_permissions(original, monkeypatch):
+    _, _, clock, authorize = original
+    # Loading the Pending Actions service in a cold worker can take over one second.
+    def cold_permission_check(trials, now):
+        clock[0] += 1.8
+        return None, float("inf")
+
+    monkeypatch.setattr(relay, "_pending_trial_window", cold_permission_check)
+    proof = authorize()
+    assert proof["allowed"] and proof["valid_until"] == clock[0] + 1
+
+
 def test_slow_actual_trial_ticket_allows_one_fresh_send_in_each_selected_channel(trial_request, notification_runtime, monkeypatch):
     from adaos.services.trial_permission_actions import owner_ref
 

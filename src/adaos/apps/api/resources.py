@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from adaos.apps.api.auth import require_token
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.personalization_access import SubjectRef
 from adaos.services.resources import ResourceAccessDenied, ResourceConflict, ResourceWorkbenchService
 from adaos.services.resources.prototype import PrototypeResourceService
 from adaos.services.resources.prototype_attachments import MAX_ATTACHMENT_BYTES, PrototypeAttachmentStore
@@ -69,8 +70,6 @@ class ResourceQueryRequest(BaseModel):
     limit: int = Field(default=200, ge=0, le=1000)
     include: list[str] = Field(default_factory=list)
     locale: str = ""
-    actor: dict[str, Any] = Field(default_factory=lambda: {"id": "api", "role": "owner"})
-    subject: dict[str, Any] = Field(default_factory=dict)
 
 
 class ResourceOperationRequest(BaseModel):
@@ -81,8 +80,6 @@ class ResourceOperationRequest(BaseModel):
     operation_id: str = Field(..., min_length=1)
     record_id: str = ""
     payload: dict[str, Any] = Field(default_factory=dict)
-    actor: dict[str, Any] = Field(default_factory=lambda: {"id": "api", "role": "owner"})
-    subject: dict[str, Any] = Field(default_factory=dict)
     delegation: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str = ""
     expected_revision: int | str | None = None
@@ -105,6 +102,20 @@ def _recovery_key(request: Request, idempotency_key: str, resume_ref: str) -> st
         "intent": idempotency_key.strip(),
         "resume_ref": resume_ref,
     })
+
+
+def _verified_resource_identity(request: Request) -> dict[str, dict[str, str]]:
+    """Use only the authenticated owner-node caller in Workbench audit facts."""
+    if not getattr(request.state, "adaos_owner_node_credential", False):
+        raise HTTPException(status_code=403, detail="resource_workbench_owner_required")
+    caller = getattr(request.state, "adaos_verified_caller", None)
+    if not isinstance(caller, SubjectRef):
+        raise HTTPException(status_code=401, detail="verified_caller_required")
+    caller_ref = caller.ref()
+    return {
+        "actor": {"id": caller_ref, "role": "owner"},
+        "subject": {"id": caller_ref, "kind": caller.kind},
+    }
 
 
 @router.get("/definitions")
@@ -136,10 +147,13 @@ def get_resource_definition(
 @router.post("/query")
 def query_resources(
     body: ResourceQueryRequest,
+    request: Request,
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
     try:
-        return service.query(body.model_dump(by_alias=True))
+        payload = body.model_dump(by_alias=True)
+        payload.update(_verified_resource_identity(request))
+        return service.query(payload)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -152,6 +166,7 @@ def operate_resource(
 ) -> dict[str, Any]:
     try:
         payload = body.model_dump(by_alias=True, exclude={"resume_ref"})
+        payload.update(_verified_resource_identity(request))
         if body.resume_ref:
             return service.operate(payload, recovery_key=_recovery_key(request, body.idempotency_key, body.resume_ref))
         return service.operate(payload)
@@ -168,10 +183,13 @@ def operate_resource(
 @router.post("/operation-outcome")
 def observe_resource_operation(
     body: ResourceOperationRequest,
+    request: Request,
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
     try:
-        return service.observe_operation(body.model_dump(by_alias=True, exclude={"resume_ref"}))
+        payload = body.model_dump(by_alias=True, exclude={"resume_ref"})
+        payload.update(_verified_resource_identity(request))
+        return service.observe_operation(payload)
     except ResourceAccessDenied as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ResourceConflict as exc:

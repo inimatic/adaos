@@ -58,6 +58,19 @@ def test_choices_are_installed_and_authorized_for_the_current_subject(pins):
     assert [item['application_id'] for item in desktop_applications.desktop_application_choices('desk', pins.owner)] == ['allowed', 'private']
 
 
+def test_pin_aliases_and_title_follow_the_exact_release_not_the_dev_definition(pins):
+    frozen = pins.store.get_release('allowed', 'allowed').project_release
+    frozen.catalog['title'] = 'Frozen edition'
+    frozen.composition_lock = SimpleNamespace(
+        members=(SimpleNamespace(ref='scenario:frozen_allowed'),),
+        entrypoints=({'id': 'main', 'presentation': 'scenario:frozen_allowed'},),
+    )
+    choices = desktop_applications.desktop_application_choices('desk', pins.user)
+    assert choices[0]['application_ref'] == 'scenario:frozen_allowed'
+    assert choices[0]['aliases'] == ['scenario:frozen_allowed']
+    assert choices[0]['title'] == 'Frozen edition'
+
+
 @pytest.mark.parametrize('change', ['revoked', 'expired', 'profile', 'scope', 'denied'])
 def test_access_is_rechecked_for_each_choice_read(pins, change):
     original = pins.grants[0]
@@ -101,7 +114,7 @@ def test_legacy_pin_refs_cannot_bypass_application_access(pins):
 
 @pytest.mark.parametrize(('admission', 'host', 'kind', 'available'), [
     ('admitted', 'desk', 'temporary_trial', True), ('expiring', 'desk', 'temporary_trial', True),
-    ('expired', 'desk', 'temporary_trial', False), ('admitted', 'another', 'temporary_trial', False),
+    ('expired', 'desk', 'temporary_trial', False), ('admitted', 'another', 'temporary_trial', True),
     ('admitted', 'another', 'installed_local_beta', True),
 ])
 def test_checklist_respects_trial_admission_and_desktop(pins, monkeypatch, admission, host, kind, available):
@@ -111,6 +124,22 @@ def test_checklist_respects_trial_admission_and_desktop(pins, monkeypatch, admis
     monkeypatch.setattr(lifecycle, 'observe_runtime_admission', lambda *_, **__: {'admission': admission, 'admission_kind': kind})
     choices = desktop_applications.desktop_application_choices('desk', pins.user)
     assert bool(choices) == available
+
+
+def test_first_temporary_beta_is_pinnable_without_a_stable_installation(pins, monkeypatch):
+    from adaos.services.applications import lifecycle
+    original = pins.store.list_installations()
+    pins.store.list_installations = lambda: [item for item in original if item.application_id != 'allowed']
+    pins.store.list_runtime_selections = lambda: [SimpleNamespace(application_id='allowed', webspace_id='other',
+        source='local_trial', release_digest='allowed')]
+    monkeypatch.setattr(lifecycle, 'observe_runtime_admission', lambda *_, **__: {
+        'admission': 'admitted', 'admission_kind': 'temporary_trial'})
+    assert [item['application_id'] for item in desktop_applications.desktop_application_choices('desk', pins.user)] == ['allowed']
+    result = desktop_applications.set_desktop_application_pins('desk', ['allowed'], pins.user)
+    assert result[0]['pinned'] is True
+    assert pins.store.list_runtime_selections()[0].webspace_id == 'other'  # no effect on runtime placement
+    pins.grants.clear()
+    assert desktop_applications.desktop_application_choices('desk', pins.user) == []  # grants still govern access
 
 
 def test_checklist_does_not_offer_a_scenario_missing_from_the_selected_release(pins):

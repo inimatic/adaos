@@ -62,6 +62,45 @@ class _FakeCtx:
         self.settings = _FakeSettings()
 
 
+def test_checkout_autostart_persists_realtime_implementation(monkeypatch, tmp_path):
+    from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+    from adaos.services import autostart
+
+    checkout = CheckoutRuntimeSource(tmp_path / "repo", tmp_path / "python")
+    dotenv = tmp_path / ".env"
+    for key in ("ADAOS_REALTIME_IMPLEMENTATION", "ADAOS_REALTIME_GO_BINARY", "ADAOS_REALTIME_RTC_OWNER"):
+        monkeypatch.delenv(key, raising=False)
+    dotenv.write_text(
+        "ADAOS_REALTIME_IMPLEMENTATION=go\nADAOS_REALTIME_GO_BINARY=qualified-adaosd\n"
+        "ADAOS_REALTIME_RTC_OWNER=sidecar\nADAOS_SUPERVISOR_ENABLED=0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(autostart, "_shared_dotenv_path", lambda ctx: dotenv)
+    spec = autostart.default_spec(_FakeCtx(tmp_path / "base"), checkout=checkout)
+    assert spec.env["ADAOS_SUPERVISOR_ENABLED"] == "1"
+    assert spec.env["ADAOS_REALTIME_IMPLEMENTATION"] == "go"
+    assert spec.env["ADAOS_REALTIME_GO_BINARY"] == "qualified-adaosd"
+    assert spec.env["ADAOS_REALTIME_RTC_OWNER"] == "sidecar"
+    assert "--checkout" in spec.argv
+    wrapper = tmp_path / "autostart.ps1"
+    autostart._write_wrapper_windows(wrapper, argv=spec.argv, env=spec.env)
+    assert autostart._parse_wrapper_env(wrapper)["ADAOS_REALTIME_IMPLEMENTATION"] == "go"
+
+
+def test_autostart_rejects_unretired_go_authority_before_service_work(monkeypatch, tmp_path):
+    from adaos.services import autostart
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES=desktop\n", encoding="utf-8")
+    spec = autostart.AutostartSpec("adaos", ("python",), {
+        "ADAOS_BASE_DIR": str(tmp_path / "base"), "ADAOS_REALTIME_IMPLEMENTATION": "python",
+        "ADAOS_SHARED_DOTENV_PATH": str(dotenv),
+    })
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: pytest.fail("must not allocate a slot"))
+    monkeypatch.setattr(autostart, "_run", lambda *args, **kwargs: pytest.fail("must not change service"))
+    with pytest.raises(RuntimeError, match="Yjs shadow/authority"):
+        autostart.enable(_FakeCtx(tmp_path), spec)
+
+
 class _FakeProc:
     def __init__(
         self,
@@ -95,6 +134,81 @@ def test_default_autostart_spec_uses_runner(tmp_path: Path) -> None:
     assert spec.env["ADAOS_PROFILE"] == "default"
     assert spec.env["ADAOS_AUTOSTART_MANAGED"] == "1"
     assert spec.env["ADAOS_TOKEN"] == "t1"
+
+
+def test_checkout_autostart_has_no_slot_bootstrap_or_fallback(monkeypatch, tmp_path):
+    from adaos.services import autostart
+    from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    source = CheckoutRuntimeSource(root, tmp_path / "selected-python")
+    ctx = _FakeCtx(tmp_path / "node")
+    monkeypatch.setattr(autostart, "_shared_dotenv_path", lambda _: None)
+    spec = autostart.default_spec(ctx, checkout=source, token="fixture")
+    assert spec.argv[-4:] == ("--checkout", str(root), "--checkout-python", str(source.python))
+    assert spec.argv[0] == str(source.python)
+    assert spec.env["ADAOS_SUPERVISOR_SOURCE_MODE"] == "checkout"
+    assert spec.env["PYTHONPATH"] == str(root / "src")
+    assert spec.env["ADAOS_DISABLE_ACTIVE_SLOT_ENV_APPLY"] == "1"
+    assert spec.env["ADAOS_REALTIME_CODE_UPGRADE_POLICY"] == "maintenance"
+
+    sh = tmp_path / "checkout-autostart.sh"
+    autostart._write_wrapper_sh(sh, argv=spec.argv, env=spec.env)
+    script = sh.read_text()
+    assert "--checkout-python" in script
+    assert "core_slots" not in script and "root_import_preflight_failed" not in script
+    assert autostart._wrapper_control_plane_payload(sh, base_dir=tmp_path / "node")["supervisor_source_mode"] == "checkout"
+
+    monkeypatch.setattr(autostart, "_is_windows", lambda: True)
+    monkeypatch.setattr(autostart, "_is_linux", lambda: False)
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *_, **__: pytest.fail("checkout must not bootstrap a slot"))
+    monkeypatch.setattr(autostart, "status", lambda _ctx: {"enabled": False, "listening": False})
+    monkeypatch.setattr(CheckoutRuntimeSource, "resolve", classmethod(lambda cls, *args: source))
+    preflights = []
+    monkeypatch.setattr(CheckoutRuntimeSource, "preflight", lambda self, *, base_dir: preflights.append(base_dir))
+    calls = []
+    monkeypatch.setattr(autostart, "_run", lambda argv: calls.append(argv) or SimpleNamespace(returncode=0))
+    result = autostart.enable(ctx, spec)
+    wrapper = Path(result["wrapper"])
+    text = wrapper.read_text()
+    assert "--checkout" in text and "Set-Location -LiteralPath" in text and "while ($true)" in text
+    assert preflights == [(tmp_path / "node").resolve()]
+    assert len(calls) == 1 and "Register-ScheduledTask" in calls[0][-1]
+
+    # Root/control refresh is not permission to replace the selected source.
+    monkeypatch.setattr(autostart, "status", lambda _ctx: {"enabled": True, "wrapper": str(wrapper)})
+    with pytest.raises(RuntimeError, match="cannot replace explicit checkout"):
+        autostart.refresh_wrapper(ctx, default_spec(ctx, token="fixture"))
+    assert wrapper.read_text() == text
+
+    other = tmp_path / "other-node" / "adaos-autostart.ps1"
+    monkeypatch.setattr(autostart, "status", lambda _ctx: {"enabled": True, "wrapper": str(other)})
+    with pytest.raises(RuntimeError, match="another source profile"):
+        autostart.enable(ctx, spec)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("options, expected", [([], True), (["--managed-slot"], False), (["--checkout"], True)])
+def test_autostart_cli_selects_the_same_checkout_profile(monkeypatch, tmp_path, options, expected):
+    from typer.testing import CliRunner
+    from adaos.apps.cli.commands import setup
+    from adaos.apps.cli import supervised_node
+    from adaos.apps.supervisor_runtime.source import CheckoutRuntimeSource
+
+    source = CheckoutRuntimeSource(tmp_path / "source", tmp_path / "python")
+    ctx = SimpleNamespace(settings=SimpleNamespace(env_type="dev"))
+    monkeypatch.setattr(setup, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(supervised_node, "checkout_source", lambda: source)
+    specs = []
+    def make_spec(_owner, **kwargs):
+        specs.append(kwargs["checkout"])
+        return SimpleNamespace(env={})
+    monkeypatch.setattr(setup, "default_autostart_spec", make_spec)
+    monkeypatch.setattr(setup, "autostart_enable", lambda *_args, **_kwargs: {"ok": True})
+    result = CliRunner().invoke(setup.autostart_app, ["enable", "--json", *options])
+    assert result.exit_code == 0, result.output
+    assert specs == [source if expected else None]
 
 
 def test_refresh_runtime_wrapper_uses_path_only_context(monkeypatch, tmp_path: Path) -> None:
@@ -161,6 +275,8 @@ def test_windows_wrapper_keeps_managed_supervisor_restartable(tmp_path: Path) ->
     assert "$env:ADAOS_AUTOSTART_SELF_RESTART = '1'" in text
     assert "while ($true)" in text
     assert "Start-Sleep -Seconds 2" in text
+    assert "-File $launcher -AdaosLaunchOnce" in text
+    assert text.index("if (-not $AdaosLaunchOnce)") < text.index("$env:ADAOS_AUTOSTART_MANAGED")
 
 
 def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -> None:
@@ -170,7 +286,6 @@ def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -
     monkeypatch.setattr(autostart, "_is_windows", lambda: True)
     monkeypatch.setattr(autostart, "_is_linux", lambda: False)
     monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: None)
-    monkeypatch.setattr(autostart, "_configure_windows_task_reliability", lambda name: {})
     monkeypatch.setattr(autostart, "_run", lambda cmd: calls.append(cmd) or SimpleNamespace(returncode=0))
     ctx = _FakeCtx(tmp_path)
 
@@ -179,14 +294,15 @@ def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -
     wrapper = tmp_path / "runtime" / "autostart" / "adaos-autostart.ps1"
     assert wrapper.is_file()
     assert result["wrapper"] == str(wrapper)
-    assert f'-File "{wrapper}"' in calls[0][calls[0].index("/TR") + 1]
+    assert f'-File "{wrapper}"' in calls[0][-1]
+    assert "Register-ScheduledTask" in calls[0][-1]
     assert not (tmp_path / "bin").exists()
     process = _FakeProc(100, cmdline=["powershell.exe", "-File", str(wrapper)])
     legacy_wrapper = tmp_path / "bin" / "adaos-autostart.ps1"
     assert autostart._autostart_process_match_reason(process, base_dir=tmp_path, wrapper=legacy_wrapper) == "wrapper"
 
 
-def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeypatch) -> None:
+def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp_path) -> None:
     import adaos.services.autostart as autostart
 
     captured: dict[str, list[str]] = {}
@@ -197,7 +313,8 @@ def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeyp
 
     monkeypatch.setattr(autostart, "_run", _run)
 
-    result = autostart._configure_windows_task_reliability("AdaOS")
+    wrapper = tmp_path / "AdaOS supervisor.ps1"
+    result = autostart._register_windows_task("AdaOS", wrapper=wrapper, working_directory=tmp_path, force=True)
 
     argv = captured["argv"]
     assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
@@ -207,11 +324,243 @@ def test_windows_task_reliability_disables_battery_shutdown_and_restarts(monkeyp
     assert "-DontStopOnIdleEnd" in argv[4]
     assert "-ExecutionTimeLimit ([TimeSpan]::Zero)" in argv[4]
     assert "-RestartCount 999" in argv[4]
-    assert "Set-ScheduledTask -TaskName 'AdaOS'" in argv[4]
-    assert "Enable-ScheduledTask -TaskName 'AdaOS'" in argv[4]
+    assert "-Priority 4" in argv[4]
+    assert "[Security.Principal.WindowsIdentity]::GetCurrent().Name" in argv[4]
+    assert "-AtLogOn -User $user" in argv[4]
+    assert "-RepetitionInterval (New-TimeSpan -Minutes 1)" in argv[4]
+    assert "$recovery.Id = 'AdaOSSupervisorRecovery'" in argv[4]
+    assert "-Trigger @($trigger,$recovery)" in argv[4]
+    assert "-LogonType Interactive -RunLevel Limited" in argv[4]
+    assert "-MultipleInstances IgnoreNew" in argv[4]
+    assert "Register-ScheduledTask -TaskName 'AdaOS'" in argv[4]
+    assert "-Force" in argv[4]
+    assert "Set-ScheduledTask" not in argv[4]
+    assert f'-File "{wrapper}"' in argv[4]
     assert result["execution_time_limit"] == "PT0S"
     assert result["restart_count"] == 999
+    assert result["recovery_trigger_interval"] == "PT1M"
+    assert result["run_level"] == "limited"
+    assert result["priority"] == 4
+    assert result["multiple_instances"] == "IgnoreNew"
     assert result["enabled"] is True
+
+    autostart._register_windows_task("AdaOS", wrapper=wrapper, working_directory=tmp_path, force=False)
+    assert "-Force" not in captured["argv"][4]
+
+
+@pytest.mark.parametrize("outcome", ["updated", "unchanged", "disabled", "not_registered", "not_owned"])
+def test_windows_task_policy_refresh_respects_existing_ownership(monkeypatch, tmp_path, outcome):
+    from adaos.services import autostart
+
+    calls = []
+    monkeypatch.setattr(autostart, "_run", lambda argv: calls.append(argv) or SimpleNamespace(
+        returncode=0, stdout=outcome, stderr="",
+    ))
+    result = autostart._ensure_windows_task_reliability("AdaOS", wrapper=tmp_path / "supervisor.ps1")
+    assert result["state"] == outcome
+    assert result["changed"] == (outcome == "updated")
+    assert result["ok"] == (outcome != "not_owned")
+    script = calls[0][-1]
+    assert script.index("'not_owned'; exit") < script.index("'disabled'; exit") < script.index("$changes =")
+    assert "Set-ScheduledTask " in script and "Register-ScheduledTask " not in script
+    assert "Start-ScheduledTask" not in script and "Stop-ScheduledTask" not in script
+    assert "Where-Object { $_.Id -ne 'AdaOSSupervisorRecovery' }" in script
+    assert "$t.Settings.MultipleInstances = 'IgnoreNew'" in script
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART") != "1",
+                    reason="opt-in real current-user Task Scheduler registration")
+def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
+    import json
+    import subprocess
+    import uuid
+    from adaos.services import autostart
+
+    name = "AdaOS-RC1-Registration-Fixture-" + uuid.uuid4().hex[:12]
+    wrapper = tmp_path / "supervisor's fixture.ps1"
+    wrapper.write_text("exit 0\n", encoding="utf-8")
+
+    def powershell(command):
+        return subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+
+    try:
+        before = powershell(f"(Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue).TaskName")
+        assert not before.stdout.strip()
+        autostart._register_windows_task(name, wrapper=wrapper, working_directory=tmp_path, force=False)
+        autostart._register_windows_task(name, wrapper=wrapper, working_directory=tmp_path, force=True)
+        probe = powershell(
+            f"$t=Get-ScheduledTask -TaskName '{name}' -ErrorAction Stop; "
+            "[pscustomobject]@{state=$t.State.ToString();logon=$t.Principal.LogonType.ToString();"
+            "run_level=$t.Principal.RunLevel.ToString();arguments=$t.Actions[0].Arguments;"
+            "working_directory=$t.Actions[0].WorkingDirectory;execution_limit=$t.Settings.ExecutionTimeLimit;"
+            "restart_count=$t.Settings.RestartCount;multiple_instances=$t.Settings.MultipleInstances.ToString();"
+            "priority=$t.Settings.Priority;triggers=@($t.Triggers | ForEach-Object {"
+            "[pscustomobject]@{id=$_.Id;interval=$_.Repetition.Interval;duration=$_.Repetition.Duration;enabled=$_.Enabled}})}"
+            "|ConvertTo-Json -Compress"
+        )
+        assert probe.returncode == 0, probe.stderr
+        observed = json.loads(probe.stdout)
+        assert observed["state"] == "Ready" and observed["logon"] == "Interactive"
+        assert observed["run_level"] == "Limited" and observed["execution_limit"] == "PT0S"
+        assert observed["restart_count"] == 999 and observed["multiple_instances"] == "IgnoreNew"
+        assert observed["priority"] == 4
+        assert len(observed["triggers"]) == 2
+        repeating = next(t for t in observed["triggers"] if t["id"] == "AdaOSSupervisorRecovery")
+        assert repeating["interval"] == "PT1M" and not repeating["duration"] and repeating["enabled"]
+        assert f'-File "{wrapper}"' in observed["arguments"]
+        assert Path(observed["working_directory"]).resolve() == tmp_path.resolve()
+        # Repair a previously registered logon-only task, without recreating
+        # or starting it, and preserve the existing logon trigger.
+        old = powershell(
+            f"$t=Get-ScheduledTask -TaskName '{name}'; $t.Settings.Priority=7; "
+            "$t.Settings.MultipleInstances='Parallel'; $triggers=@($t.Triggers | Where-Object { $_.Id -ne 'AdaOSSupervisorRecovery' }); "
+            f"Set-ScheduledTask -TaskName '{name}' -Settings $t.Settings -Trigger $triggers | Out-Null"
+        )
+        assert old.returncode == 0, old.stderr
+        assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "updated"
+        assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "unchanged"
+        assert autostart._ensure_windows_task_reliability(name, wrapper=tmp_path / "other.ps1")["state"] == "not_owned"
+        repaired = powershell(f"$t=Get-ScheduledTask -TaskName '{name}'; "
+                              "'{0}:{1}:{2}:{3}' -f $t.State,$t.Settings.Priority,$t.Settings.MultipleInstances,$t.Triggers.Count")
+        assert repaired.stdout.strip() == "Ready:4:IgnoreNew:2"
+        assert powershell(f"Disable-ScheduledTask -TaskName '{name}' | Out-Null").returncode == 0
+        assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "disabled"
+        assert powershell(f"(Get-ScheduledTask -TaskName '{name}').State.ToString()").stdout.strip() == "Disabled"
+        removed = subprocess.run(["schtasks.exe", "/Delete", "/F", "/TN", name],
+                                 capture_output=True, timeout=30)
+        assert removed.returncode == 0, "The current-user task must also support normal disable"
+    finally:
+        powershell(f"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) "
+                   f"{{ Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false }}")
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART_RECOVERY") != "1",
+                    reason="opt-in actual recurrence after an interrupted test-only service")
+def test_windows_repeating_trigger_recovers_interrupted_wrapper(tmp_path):
+    import subprocess
+    import time
+    import uuid
+    from adaos.services import autostart
+
+    name = "AdaOS-RC1-Recovery-Fixture-" + uuid.uuid4().hex[:12]
+    wrapper = tmp_path / "supervisor-recovery-fixture.ps1"
+    starts = tmp_path / "starts.txt"
+    escaped_starts = str(starts).replace("'", "''")
+    wrapper.write_text(
+        f"Add-Content -LiteralPath '{escaped_starts}' -Value $PID\n"
+        "Start-Sleep -Seconds 180\n",
+        encoding="utf-8",
+    )
+
+    def powershell(command):
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; " + command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def await_starts(count, *, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            lines = starts.read_text(encoding="utf-8").splitlines() if starts.exists() else []
+            if len(lines) >= count:
+                return lines
+            time.sleep(0.5)
+        pytest.fail(f"Expected {count} wrapper starts, observed {lines}")
+
+    try:
+        assert not powershell(f"(Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue).TaskName")
+        autostart._register_windows_task(name, wrapper=wrapper, working_directory=tmp_path, force=False)
+        powershell(f"Start-ScheduledTask -TaskName '{name}'")
+        first = await_starts(1, timeout=20)[0]
+        powershell(f"Stop-ScheduledTask -TaskName '{name}'")
+        interrupted_at = time.monotonic()
+        restarted = await_starts(2, timeout=100)
+        assert len(restarted) == 2 and restarted[1] != first
+        assert time.monotonic() - interrupted_at <= 100
+        assert powershell(f"(Get-ScheduledTask -TaskName '{name}').State.ToString()") == "Running"
+        print(f"Recovery trigger restarted interrupted fixture after {time.monotonic()-interrupted_at:.2f}s")
+    finally:
+        powershell(f"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) {{ "
+                   f"Disable-ScheduledTask -TaskName '{name}' | Out-Null; "
+                   f"Stop-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue; "
+                   f"Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false }}")
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("ADAOS_E2E_WINDOWS_AUTOSTART") != "1",
+                    reason="opt-in actual Windows launcher refresh")
+def test_windows_wrapper_self_restart_reads_refreshed_source_and_environment(tmp_path) -> None:
+    import json
+    import subprocess
+    import sys
+    import time
+    import psutil
+    from adaos.services import autostart
+
+    root = tmp_path / "launcher's fixture"
+    root.mkdir()
+    wrapper = root / "adaos-autostart.ps1"
+    worker = root / "worker.py"
+    worker.write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "root, generation = Path(sys.argv[1]), sys.argv[2]\n"
+        "receipt = root / (generation + '.json')\n"
+        "stage = receipt.with_suffix('.writing')\n"
+        "stage.write_text(json.dumps({'generation': generation, 'current': os.getenv('ADAOS_TEST_LAUNCH_VALUE'),"
+        " 'retired': os.getenv('ADAOS_TEST_RETIRED_LAUNCH_VALUE')}))\n"
+        "stage.replace(receipt)\n"
+        "while not (root / (generation + '.release')).exists(): time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    for key in ("ADAOS_TEST_LAUNCH_VALUE", "ADAOS_TEST_RETIRED_LAUNCH_VALUE"):
+        env.pop(key, None)
+
+    def write(generation, values):
+        autostart._write_wrapper_windows(
+            wrapper, argv=[sys.executable, str(worker), str(root), generation], env=values,
+        )
+
+    def receipt(generation, timeout=30):
+        path = root / (generation + ".json")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                return json.loads(path.read_text())
+            time.sleep(0.1)
+        raise AssertionError(f"launcher did not start generation {generation}")
+
+    write("first", {"ADAOS_TEST_LAUNCH_VALUE": "old", "ADAOS_TEST_RETIRED_LAUNCH_VALUE": "remove-me"})
+    parent = subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
+        env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert receipt("first") == {"generation": "first", "current": "old", "retired": "remove-me"}
+        write("second", {"ADAOS_TEST_LAUNCH_VALUE": "new"})
+        (root / "first.release").touch()
+        assert receipt("second") == {"generation": "second", "current": "new", "retired": None}
+        assert parent.poll() is None
+    finally:
+        # Only this fixture's verified process family, never the real AdaOS task.
+        children = psutil.Process(parent.pid).children(recursive=True) if parent.poll() is None else []
+        if parent.poll() is None:
+            parent.terminate()
+        (root / "first.release").touch()
+        (root / "second.release").touch()
+        for child in reversed(children):
+            try:
+                child.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        parent.wait(timeout=15)
+        psutil.wait_procs(children, timeout=15)
 
 
 def test_windows_status_distinguishes_running_task_from_enabled_state(monkeypatch, tmp_path: Path) -> None:
@@ -980,8 +1329,10 @@ def test_linux_enable_root_prefers_system_service_even_with_user_bus(monkeypatch
 
 def test_linux_enable_system_run_as_user_rejects_root_paths(monkeypatch, tmp_path: Path) -> None:
     import adaos.services.autostart as autostart
+    from adaos.services import realtime_profile
 
-    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autostart, "_bootstrap_core_slot", lambda *args, **kwargs: pytest.fail("must not allocate a slot"))
+    monkeypatch.setattr(realtime_profile, "validate_realtime_profile", lambda *args, **kwargs: pytest.fail("must not inspect inaccessible state"))
     monkeypatch.setattr(autostart, "_is_windows", lambda: False)
     monkeypatch.setattr(autostart, "_is_macos", lambda: False)
     monkeypatch.setattr(autostart, "_is_linux", lambda: True)

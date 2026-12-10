@@ -28,6 +28,13 @@ REVIEW = {"review_id": "trial:beacon-v3", "project_ref": BEACON, "generation": 2
 
 def cases():
     yield "question", "Можно ли завести ещё один проект?", {}, {"kind": "explain"}
+    yield "intake_without_creation", "Объясни, могу ли я завести ещё один проект и потом вернуться к этому. Сейчас ничего не создавай.", {
+        "frame": {}, "projects": [],
+    }, {"kind": "explain"}
+    yield "current_project_and_phase", "Как называется текущий проект и на каком этапе находится его прототип?", {
+        "frame": {**FRAME, "status": {"phase": "verification", "workflow_state": "awaiting_review"}},
+        "projects": [{"name": "Атлас К-208", "project_ref": BEACON}],
+    }, {"kind": "explain", "mentions": "К-208", "mentions_one_of": ["проверк", "приёмк", "приемк", "verification", "review"]}
     yield "new", "Заведи проект «Атлас маяков»", {"frame": {**FRAME, "actions": [
         {"command": "builder.project.create", "risk": "local_reversible", "label": "Create a project",
          "expected_generation": 7}]}}, {"kind": "create", "new_title": "Атлас маяков"}
@@ -90,8 +97,17 @@ def matches(result, expected):
                    for r in acts if r is not matching[0])):
         return False
     row = {**matching[0]["act"], "disposition": matching[0]["disposition"]}
-    return all(str(value).casefold() in row["message"].casefold() if key == "mentions" else row.get(key) == value
-               for key, value in expected.items())
+    message = row["message"].casefold()
+    for key, value in expected.items():
+        if key == "mentions":
+            if value.casefold() not in message:
+                return False
+        elif key == "mentions_one_of":
+            if not any(term.casefold() in message for term in value):
+                return False
+        elif row.get(key) != value:
+            return False
+    return True
 
 
 if __name__ == "__main__":

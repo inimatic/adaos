@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
 from contextlib import closing
 import json
 from pathlib import Path
@@ -16,19 +17,34 @@ class LifecycleEvents:
 
     def record(self, application_id: str, observation: dict, *, observed_at: str) -> bool:
         """Persist only when semantic facts change, including clock-only expiry."""
-        digest = canonical_payload_digest(observation)
+        return bool(self.record_batch(((application_id, observation),), observed_at=observed_at))
+
+    def record_batch(self, observations: Iterable[tuple[str, dict]], *, observed_at: str) -> int:
+        """Commit one observer cut without a connection/schema pass per Application."""
+        prepared = [(application_id, canonical_payload_digest(observation), observation)
+                    for application_id, observation in observations]
+        if not prepared:
+            return 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        changed = 0
         with closing(sqlite3.connect(self.path, timeout=.25)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS observations(application_id TEXT PRIMARY KEY,digest TEXT NOT NULL,payload TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,application_id TEXT NOT NULL,payload TEXT NOT NULL)")
-            previous = db.execute("SELECT digest FROM observations WHERE application_id=?", (application_id,)).fetchone()
-            if previous and previous[0] == digest:
-                return False
-            payload = {"schema": "adaos.application.lifecycle_event.v1", "application_id": application_id,
-                       "observed_at": observed_at, "observation": observation}
-            db.execute("INSERT INTO events(application_id,payload) VALUES (?,?)", (application_id, json.dumps(payload)))
-            db.execute("INSERT OR REPLACE INTO observations VALUES (?,?,?)", (application_id, digest, json.dumps(payload)))
-        return True
+            db.execute("CREATE INDEX IF NOT EXISTS lifecycle_events_by_application ON events(application_id,sequence)")
+            # Compare and publish within one owner transaction, preventing a
+            # concurrent observer from duplicating an unchanged event.
+            db.execute("BEGIN IMMEDIATE")
+            for application_id, digest, observation in prepared:
+                previous = db.execute("SELECT digest FROM observations WHERE application_id=?", (application_id,)).fetchone()
+                if previous and previous[0] == digest:
+                    continue
+                payload = {"schema": "adaos.application.lifecycle_event.v1", "application_id": application_id,
+                           "observed_at": observed_at, "observation": observation}
+                raw = json.dumps(payload)
+                db.execute("INSERT INTO events(application_id,payload) VALUES (?,?)", (application_id, raw))
+                db.execute("INSERT OR REPLACE INTO observations VALUES (?,?,?)", (application_id, digest, raw))
+                changed += 1
+        return changed
 
     def poll(self, *, application_id: str | None = None, cursor: str | None = None, limit: int = 50) -> dict:
         after = 0

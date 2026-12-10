@@ -11,7 +11,6 @@ import tempfile
 import time
 import traceback
 import uuid
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, List, TypeVar
@@ -20,7 +19,6 @@ import nats as _nats
 
 from adaos.domain import Event
 from adaos.services.bootstrap_runtime.hub_route_proxy import (
-    _dev_api_serve_core_update_sync_disabled,
     _dev_without_supervisor,
     _hub_route_node_status_supervisor_runtime,
 )
@@ -35,11 +33,6 @@ from adaos.services.bootstrap_runtime.transport_cleanup import (
     _close_route_tunnels_bounded,
     _current_async_task_is_cancelling,
     _run_bounded_async_cleanup,
-)
-from adaos.services.hub_root_outbox_store import (
-    load_outbox_items,
-    outbox_store_path,
-    save_outbox_items,
 )
 from adaos.services.media_core import media_path_source_kind
 from adaos.services.isolated_media_reader import _IsolatedMediaFileReader
@@ -81,7 +74,6 @@ from adaos.services.reliability import (
     mark_route_ready,
     note_root_control_reconnect,
     note_route_incident,
-    observe_hub_root_integration_outbox,
     observe_hub_root_protocol_publish,
     observe_hub_root_protocol_subscription,
     observe_hub_root_route_flow,

@@ -4,9 +4,10 @@ import base64
 import hashlib
 import json
 import os
+import stat
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar, TYPE_CHECKING
 
 from adaos.domain.project_deployment import (
     ComponentActivation,
@@ -18,6 +19,9 @@ from adaos.domain.project_deployment import (
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.runtime_paths import current_state_dir
+
+if TYPE_CHECKING:
+    from .activation_observation import ActivationObservations
 
 
 class ProjectDeploymentStoreError(RuntimeError):
@@ -285,6 +289,8 @@ class ProjectDeploymentStore:
         return plan
 
     def put_activation(self, activation: ComponentActivation) -> ComponentActivation:
+        from .activation_observation import ActivationObservationIndex
+
         path = self.root / "activations" / f"{_token(activation.activation_id)}.json"
         with mutation_lock(self.lock_path, timeout_s=30.0):
             if path.is_file():
@@ -306,7 +312,12 @@ class ProjectDeploymentStore:
                     raise ProjectDeploymentStoreError(
                         "component activation immutable identity changed"
                     )
+            # The file remains authoritative. Fence a prepared observation
+            # before committing it and resolve the exact obligation afterwards.
+            observation = ActivationObservationIndex(self)
+            token = observation.begin(activation.deployment_id)
             atomic_write_json(path, activation.to_dict())
+            observation.finish(token, activation)
             self._audit(
                 "deployment.activation.observed",
                 deployment_id=activation.deployment_id,
@@ -329,6 +340,57 @@ class ProjectDeploymentStore:
             )
         return activation
 
+    def activation_inventory_revision(self) -> tuple[int, int] | None:
+        """Cheap generation observation: activation writes replace files atomically."""
+        try:
+            info = (self.root / "activations").stat()
+            if not stat.S_ISDIR(info.st_mode):
+                return None
+            return int(info.st_mtime_ns), int(info.st_ctime_ns)
+        except FileNotFoundError:
+            return (0, 0)
+        except OSError:
+            return None
+
+    def iter_authoritative_activations(self) -> Iterator[ComponentActivation]:
+        """Inventory/repair path only; ordinary addressed reads use observations."""
+        root = self.root / "activations"
+        if root.exists() and not root.is_dir():
+            raise ProjectDeploymentStoreError("activation inventory is not a directory")
+        if root.is_dir():
+            for path in root.glob("*.json"):
+                record = ComponentActivation.from_mapping(_read_mapping(path))
+                if path.stem != _token(record.activation_id):
+                    raise ProjectDeploymentStoreError("component activation path identity mismatch")
+                yield record
+
+    def observe_activations(
+        self, deployment_ids: Sequence[str], *, limit_per_deployment: int = 200
+    ) -> ActivationObservations:
+        from .activation_observation import ActivationObservationIndex, ActivationObservations
+
+        requested = tuple(sorted(set(deployment_ids)))
+        limit = min(1000, max(1, int(limit_per_deployment)))
+        if not requested:
+            return ActivationObservations({})
+        observed = ActivationObservationIndex(self).read(requested, limit_per_deployment=limit)
+        if observed is not None:
+            return observed
+        # Migration compatibility only, before a current profile is prepared.
+        # One pass for the entire batch, not one inventory pass per application
+        # or per page of activation history. Pending/dirty prepared profiles
+        # report unavailable instead of taking this path.
+        records: dict[str, list[ComponentActivation]] = {identity: [] for identity in requested}
+        for record in self.iter_authoritative_activations():
+            if record.deployment_id in records:
+                records[record.deployment_id].append(record)
+        partial = frozenset(identity for identity, values in records.items() if len(values) > limit)
+        return ActivationObservations(
+            {identity: tuple(sorted(values, key=lambda record: record.activation_id)[:limit])
+             for identity, values in records.items()},
+            partial=partial, profile="legacy_unprepared",
+        )
+
     def list_activations(
         self,
         *,
@@ -337,12 +399,9 @@ class ProjectDeploymentStore:
         limit: int = 50,
     ) -> tuple[tuple[ComponentActivation, ...], str | None]:
         records: list[ComponentActivation] = []
-        root = self.root / "activations"
-        if root.is_dir():
-            for path in root.glob("*.json"):
-                record = ComponentActivation.from_mapping(_read_mapping(path))
-                if deployment_id is None or record.deployment_id == deployment_id:
-                    records.append(record)
+        for record in self.iter_authoritative_activations():
+            if deployment_id is None or record.deployment_id == deployment_id:
+                records.append(record)
         return _page(
             records,
             key=lambda item: item.activation_id,

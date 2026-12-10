@@ -22,12 +22,22 @@ def current_caller() -> SubjectRef | None:
 
 
 def current_caller_scope() -> ScopeRef | None:
+    from .invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is not None:
+        return envelope.effective_scope
     return _SCOPE.get()
 
 
 @contextmanager
 def verified_caller(actor: SubjectRef | None, scope: ScopeRef | None = None) -> Iterator[None]:
     """Bind identity at a trusted ingress; never deserialize it from tool arguments."""
+    from .invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is not None and (actor != envelope.principal.actor or scope != envelope.effective_scope):
+        raise CallerAccessDenied("nested_caller_admission_required")
     marker = _CALLER.set(actor)
     scope_marker = _SCOPE.set(scope)
     try:

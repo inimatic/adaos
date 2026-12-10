@@ -16,11 +16,11 @@ _LOG = logging.getLogger(__name__)
 
 def selected_test_blocker(owner, store, application_id, candidate):
     """Read the latest Stable attempt for the selected immutable Beta."""
-    operations = store.list_operations(application_id, actions={"promote_stable"},
-        release_digest=candidate.release_digest, latest_only=True)
-    if not operations:
+    operation = store.latest_application_operation(application_id, action="promote_stable",
+        release_digest=candidate.release_digest,
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)))
+    if operation is None:
         return None
-    operation = operations[0]
     execution = operation.result.get("execution") or {}
     failure = execution.get("failure") or {}
     if (operation.status != "failed" or execution.get("status") != "blocked"

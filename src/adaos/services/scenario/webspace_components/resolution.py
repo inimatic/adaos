@@ -14,12 +14,17 @@ from typing import Any, Dict, List
 from adaos.services.yjs.scenario_projection import (
     commit_projection,
     effective_branch,
+    is_shared_projection_scope,
     open_projection,
     projection_can_be_retained,
     projection_scope,
     retained_projection_matches,
     write_projection_branch,
 )
+from adaos.services.scenario.invocation_surfaces import (
+    MaterializedLauncher, local_immutable_ui_source, resolved_launch_surfaces,
+)
+from adaos.services.yjs.projection_convergence import detach_projection_contract, navigation_commit, navigation_target, publish
 
 
 _SHARED_UI_CACHE_LOCK = RLock()
@@ -55,8 +60,25 @@ def _application_scenario_launchers(items, launchers, local_node_id):
     return result
 
 
-def _verified_shared_ui(runtime, provider, skill, webspace_id):
-    """Cache verified immutable UI bytes, never selection validity or grants."""
+def read_scenario_component_updates(webspace_id, scenario_id, desktop_scenarios):
+    """Read one mutable, room-specific input cut for the scenario resolver."""
+    try:
+        from adaos.services.component_updates import ComponentUpdateService
+
+        service = ComponentUpdateService()
+    except Exception:
+        return {}
+    notices = service.current_component_metadata_batch(
+        [("scenario", scenario_id), *(
+            ("scenario", str(item[0])) for item in desktop_scenarios
+        )],
+        placement_webspace_id=webspace_id,
+    )
+    return {identifier: notice for (_, identifier), notice in notices.items()}
+
+
+def _verified_shared_ui(runtime, provider, skill):
+    """Cache verified immutable UI bytes, never selection validity or notices."""
     global _SHARED_UI_CACHE_BYTES
     package = provider.component("skill", skill)
     digest = getattr(package, "digest", None)
@@ -65,27 +87,14 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
     if digest and release:
         key = (str(provider.root), release, skill, digest)
 
-    def annotate(value):
-        if not isinstance(value, dict):
-            return value
-        from adaos.services.component_updates import ComponentUpdateService
-        # Notices and viewer acknowledgements are mutable Core observations,
-        # not package content. Refresh them without rehashing/extracting the
-        # entire immutable provider whenever any user opens a changelog.
-        notice = ComponentUpdateService().current_component_metadata(
-            "skill",
-            skill,
-            placement_webspace_id=webspace_id,
-        )
-        value.pop("component_update", None)
-        if notice:
-            value["component_update"] = notice
-        return value
-
     def load():
         source = provider.verified_source(package)
-        return runtime._load_webui(skill, "trial", root_override=source.parent,
-                                  source_authority_override="selected_shared_application")
+        value = runtime._load_webui(skill, "trial", root_override=source.parent,
+                                   source_authority_override="selected_shared_application")
+        if isinstance(value, dict):
+            value = dict(value)
+            value.pop("component_update", None)
+        return value
 
     if key is None:
         return load()
@@ -96,12 +105,12 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
         else:
             lock = _SHARED_UI_KEY_LOCKS.setdefault(key, RLock())
     if value is not None:
-        return annotate(json.loads(value))
+        return json.loads(value)
     with lock:
         with _SHARED_UI_CACHE_LOCK:
             value = _SHARED_UI_CACHE.get(key)
         if value is not None:
-            return annotate(json.loads(value))
+            return json.loads(value)
         try:
             selected = load()
         except BaseException:
@@ -111,10 +120,7 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
         # Keeping the old verified UI for an immutable package cannot admit a
         # manually edited source as that package. Dispatch/publication still
         # verify current bytes and the caller's current authorization.
-        immutable = dict(selected) if isinstance(selected, dict) else selected
-        if isinstance(immutable, dict):
-            immutable.pop("component_update", None)
-        serialized = json.dumps(immutable, ensure_ascii=True, separators=(",", ":"))
+        serialized = json.dumps(selected, ensure_ascii=True, separators=(",", ":"))
         if len(serialized) <= 2 * 1024 * 1024:
             with _SHARED_UI_CACHE_LOCK:
                 _SHARED_UI_CACHE[key] = serialized
@@ -124,7 +130,7 @@ def _verified_shared_ui(runtime, provider, skill, webspace_id):
                     _SHARED_UI_CACHE_BYTES -= len(removed)
         with _SHARED_UI_CACHE_LOCK:
             _SHARED_UI_KEY_LOCKS.pop(key, None)
-        return annotate(selected)
+        return selected
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +195,41 @@ class WebspaceResolutionOperations:
     validate_application_ui_contract: Any
     write_effective_branch_fingerprints: Any
     workspace_index: Any
+
+
+@dataclass(frozen=True, slots=True)
+class MaterializationPublication:
+    """Private, detached observation of one applied resolver result.
+
+    A caller staging a payload on a private/native document can carry this
+    value to the commit owner without carrying YDoc/YMap objects or publishing
+    readiness before the owner confirms the write.
+    """
+
+    request_id: str | None
+    status_request_id: str | None
+    contract: dict[str, Any]
+    launch_surfaces: list[dict[str, str]] | None
+    materialization: dict[str, Any]
+
+
+def publish_materialization_observation(
+    operations: WebspaceResolutionOperations, webspace_id: str,
+    publication: MaterializationPublication,
+) -> None:
+    request_id = publication.request_id
+    navigation_id = request_id if str(request_id or "").startswith("nav:") else None
+    with navigation_commit(webspace_id, navigation_id):
+        operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
+        publish(webspace_id, publication.contract, launch_surfaces=publication.launch_surfaces)
+        # Never use a newer request's ID for the result of an older apply.
+        current_status_id = (
+            str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
+        )
+        if current_status_id == publication.status_request_id:
+            operations.set_webspace_rebuild_status_if_current(
+                webspace_id, publication.status_request_id, materialization=publication.materialization,
+            )
 
 
 def _strip_authored_review_candidate(value):
@@ -319,6 +360,7 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
         return declarations
     local_node = str(operations.local_node_id() or "")
     result = []
+    selected_outputs = []
     for declaration in declarations:
         skill = str(declaration.get("skill") or "")
         node = str(declaration.get("node_id") or "")
@@ -334,7 +376,7 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
             if provider is None:
                 result.append(declaration)
                 continue
-            selected = _verified_shared_ui(runtime, provider, skill, webspace_id)
+            selected = _verified_shared_ui(runtime, provider, skill)
         except (TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
             if required_skills is None or skill in required_skills:
                 raise
@@ -359,6 +401,20 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
             output["review_candidate"].update(application_id=authority.application_id, source=source,
                                               webspace_id=webspace_id, node_id=local_node)
         result.append(output)
+        selected_outputs.append((skill, output))
+    if selected_outputs:
+        from adaos.services.component_updates import ComponentUpdateService
+
+        # One mutable notice cut for the actual local immutable providers.
+        # Never annotate a member contribution or a different host's release.
+        notices = ComponentUpdateService().current_component_metadata_batch(
+            (("skill", skill) for skill, _ in selected_outputs),
+            placement_webspace_id=webspace_id,
+        )
+        for skill, output in selected_outputs:
+            notice = notices.get(("skill", skill))
+            if notice:
+                output["component_update"] = dict(notice)
     return result
 
 
@@ -395,7 +451,7 @@ class WebspaceResolutionService:
         # The workspace read normalizes the UI overlay. Share this classification
         # across the scenario and its providers within this materialization.
         workspace_is_dev = application_workspace_is_dev(runtime.ctx, webspace_id)
-        trial = _selected_ui_trial(runtime.ctx, webspace_id, "scenario", scenario_id,
+        trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id,
             workspace_is_dev=workspace_is_dev)
         if trial is not None:
             verified_scenario_root = trial.verified_source(trial.component("scenario", scenario_id))
@@ -414,7 +470,7 @@ class WebspaceResolutionService:
                 "scenario_id": scenario_id,
                 "revision": trial.candidate_id,
                 "source_fingerprint": f"trial:{trial.release_digest}",
-                "application_id": trial.project_id,
+                "application_id": trial_authority.application_id,
                 "application_release_digest": trial.release_digest,
             }
         source_timings["selected_ui"] = round((time.perf_counter() - stage_started) * 1000, 3)
@@ -516,7 +572,7 @@ class WebspaceResolutionService:
             if isinstance(prepared_identity, Mapping):
                 materialization_identity = dict(prepared_identity)
         else:
-            trial = _selected_ui_trial(runtime.ctx, webspace_id, "scenario", scenario_id)
+            trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id)
             trial_active = trial is not None
         if external_inputs is None and trial_active:
             ambient_skill_decls = skill_decls_override
@@ -537,7 +593,7 @@ class WebspaceResolutionService:
             materialization_identity = dict(materialization_identity or {}) | {
                 "webspace_id": webspace_id, "scenario_id": scenario_id,
                 "revision": trial.candidate_id, "source_fingerprint": f"trial:{trial.release_digest}",
-                "application_id": trial.project_id,
+                "application_id": trial_authority.application_id,
                 "application_release_digest": trial.release_digest,
             }
         scenarios_ui = operations.mapping_get(ui_map, "scenarios") or {}
@@ -802,21 +858,12 @@ class WebspaceResolutionService:
         base_registry_widgets = [str(x) for x in (scenario_registry.get("widgets") or [])]
 
         skill_decls = list(inputs.skill_decls or [])
-        try:
-            from adaos.services.component_updates import ComponentUpdateService
-
-            component_updates = ComponentUpdateService()
-        except Exception:
-            component_updates = None
-        scenario_update = (
-            component_updates.current_component_metadata(
-                "scenario",
-                scenario_id,
-                placement_webspace_id=inputs.webspace_id,
+        scenario_updates = getattr(inputs, "scenario_component_updates", None)
+        if scenario_updates is None:
+            scenario_updates = read_scenario_component_updates(
+                inputs.webspace_id, scenario_id, inputs.desktop_scenarios,
             )
-            if component_updates is not None
-            else None
-        )
+        scenario_update = scenario_updates.get(scenario_id)
         try:
             scenario_manifest = operations.coerce_dict(
                 operations.scenarios_loader.read_manifest(scenario_id, space=scenario_space)
@@ -841,6 +888,8 @@ class WebspaceResolutionService:
         detached_remote_node_ids = operations.detached_member_node_ids()
         local_display = operations.node_display_from_config(operations.load_config())
 
+        launchers: list[tuple[dict[str, Any], MaterializedLauncher]] = []
+        local_launch_node = str(operations.local_node_id() or "")
         for decl in skill_decls:
             skill_name = decl.get("skill") or ""
             space = decl.get("space") or "default"
@@ -867,6 +916,7 @@ class WebspaceResolutionService:
             )
             reg = decl.get("registry") or {}
             modal_id_map = operations.node_scoped_modal_ids(reg, node_id=node_id) if node_owned else {}
+            launch_source = local_immutable_ui_source(decl, local_launch_node)
             for app in decl.get("apps") or []:
                 if isinstance(app, dict):
                     entry = operations.mark_entry(app, source=source, dev=dev_flag)
@@ -880,7 +930,22 @@ class WebspaceResolutionService:
                     )
                     if node_owned and node_id:
                         entry = operations.apply_node_context_to_ui(entry, decl_display, node_id=node_id, modal_id_map=modal_id_map)
-                    skill_apps.append(operations.apply_node_display_to_entry(entry, decl_display, node_id=node_id))
+                    rendered = operations.apply_node_display_to_entry(entry, decl_display, node_id=node_id)
+                    skill_apps.append(rendered)
+                    if launch_source and app.get("launchModal") and rendered.get("launchModal"):
+                        try:
+                            launchers.append((rendered, MaterializedLauncher(
+                                presentation_ref=str(app.get("id") or ""),
+                                launcher_id=str(rendered.get("id") or ""),
+                                modal_id=str(rendered.get("launchModal") or ""),
+                                declared_modal_id=str(app["launchModal"]),
+                                component_ref=launch_source[0],
+                                ui_source_digest=launch_source[1],
+                            )))
+                        except ValueError:
+                            # A malformed/nonstandard launcher can remain a
+                            # compatibility view, but cannot issue this receipt.
+                            pass
             for widget in decl.get("widgets") or []:
                 if isinstance(widget, dict):
                     entry = operations.mark_entry(widget, source=source, dev=dev_flag)
@@ -1019,15 +1084,7 @@ class WebspaceResolutionService:
                         ),
                         component_type="scenario",
                         component_id=sid,
-                        component_update=(
-                            component_updates.current_component_metadata(
-                                "scenario",
-                                sid,
-                                placement_webspace_id=inputs.webspace_id,
-                            )
-                            if component_updates is not None
-                            else None
-                        ),
+                        component_update=scenario_updates.get(str(sid)),
                     ),
                     local_display,
                     node_id=operations.local_node_id(),
@@ -1094,6 +1151,7 @@ class WebspaceResolutionService:
         )
 
         merged_modals_map: Dict[str, Any] = {}
+        modal_sources: dict[str, tuple[str, str, str]] = {}
         base_modals_map = operations.coerce_dict(scenario_application.get("modals") or {})
         for key, value in base_modals_map.items():
             merged_modals_map[str(key)] = _strip_authored_review_candidate(value)
@@ -1114,10 +1172,13 @@ class WebspaceResolutionService:
             if not any(decl_display.values()):
                 decl_display = local_display
             modal_id_map = operations.node_scoped_modal_ids(reg, node_id=node_id) if node_owned else {}
+            launch_source = local_immutable_ui_source(decl, local_launch_node)
             for key, value in mod_spec.items():
                 raw_token = str(key)
                 token = modal_id_map.get(raw_token, raw_token)
                 if token and token not in merged_modals_map:
+                    if launch_source:
+                        modal_sources[token] = (*launch_source, raw_token)
                     modal_def = (
                         operations.apply_node_context_to_ui(value, decl_display, node_id=node_id, modal_id_map=modal_id_map)
                         if node_owned and node_id
@@ -1353,6 +1414,7 @@ class WebspaceResolutionService:
             webio=webio_dict,
             routing=routing_dict,
             skill_decls=skill_decls,
+            launch_surfaces=resolved_launch_surfaces(launchers, merged_apps, modal_sources),
         )
         return resolved
 
@@ -1369,8 +1431,13 @@ class WebspaceResolutionService:
         resolved_branch_fingerprints_override: Mapping[str, Any] | None = None,
         expected_request_id: str | None = None,
         force_selector_write: bool = False,
+        defer_publication: bool = False,
     ) -> None:
+        runtime._last_projection_publication = None
         operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
+        status_request_id = expected_request_id or (
+            str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
+        )
         effective_inputs = inputs or operations.resolver_inputs_type(
             webspace_id=webspace_id,
             scenario_id=str(resolved.scenario_id or ""),
@@ -1415,12 +1482,61 @@ class WebspaceResolutionService:
         # collaborative edits. Reuse it on idempotent same-payload rebuilds.
         identity = operations.coerce_dict(materialization_contract.get("identity") or {})
         projection_scenario = str(resolved.scenario_id or ui_map.get("current_scenario") or "").strip()
-        scope = projection_scope(identity, resolved.source_mode)
+        shared_cut = None
+        shared_context = getattr(effective_inputs, "shared_projection_context", None)
+        application_metadata = effective_inputs.metadata.get("application")
+        bound = navigation_target(webspace_id, expected_request_id) if expected_request_id and shared_context else None
+        if (
+            isinstance(shared_context, Mapping)
+            and bound is not None and bound.release_expectation is not None
+            and bound.scenario_id == projection_scenario
+            and bound.release_expectation.matches(identity.get("application_id"), identity.get("application_release_digest"))
+            and shared_context.get("navigation_id") == expected_request_id
+            and isinstance(application_metadata, Mapping)
+            and application_metadata.get("stage") == "stable"
+            and application_metadata.get("id") == identity.get("application_id")
+            and application_metadata.get("release_digest") == identity.get("application_release_digest")
+        ):
+            try:
+                from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+                state = Path(getattr(runtime.ctx, "authority_state_dir", None) or runtime.ctx.paths.state_dir())
+                shared_cut = ApplicationRegistryProjection(state).navigation.shared_render_cut()
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                # Unknown/changing policy cannot qualify cross-Application
+                # retention. The target still follows its ordinary exact
+                # admission and conservative projection path.
+                pass
+        scope = projection_scope(identity, resolved.source_mode,
+                                 shared_context=shared_context, current_shared_cut=shared_cut)
+        # Advertise only this rendered cut's selected exact launchers/page.
+        # This is one APREG query over actual presentation refs, not a
+        # per-widget authority lookup. Client-visible metadata is a hint
+        # only; the issuer still consults the private resolver receipt.
+        invocation_profile = None
+        launch_surfaces = getattr(resolved, "launch_surfaces", None)
+        if isinstance(launch_surfaces, list) and str(resolved.source_mode).lower() != "dev":
+            try:
+                from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+                state = Path(getattr(runtime.ctx, "authority_state_dir", None) or runtime.ctx.paths.state_dir())
+                invocation_profile = ApplicationRegistryProjection(state).navigation.invocation_launch_profile(
+                    webspace_id, projection_scenario, identity, launch_surfaces,
+                )
+            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
+                # The new profile is an opt-in migration observation. Its
+                # absence is not permission or a successful admission.
+                logging.getLogger(__name__).debug("invocation launch profile unavailable webspace=%s", webspace_id)
+        materialization_contract = dict(materialization_contract)
+        materialization_contract.pop("invocation_context_profile", None)
+        if invocation_profile is not None:
+            materialization_contract["invocation_context_profile"] = invocation_profile
         payload_hash = operations.fingerprint_json_like({
             "scenario_id": resolved.scenario_id,
             "identity": identity,
             "branches": {key: value for key, value in resolved_branch_fingerprints.items()
                          if key not in {"runtime.environment", "runtime.materialization"}},
+            **({"invocation_context_profile": invocation_profile} if invocation_profile is not None else {}),
         })
         previous_contract = operations.coerce_dict(runtime_map.get("materialization") or {})
         generation = (previous_contract.get("generation")
@@ -1443,7 +1559,7 @@ class WebspaceResolutionService:
         )
         persisted_branch_fingerprints = operations.read_effective_branch_fingerprints(registry_map)
 
-        def _update_materialization_snapshot(phase_name: str) -> None:
+        def _materialization_snapshot(phase_name: str) -> dict[str, Any]:
             application = operations.coerce_dict(resolved.application or {})
             desktop = operations.coerce_dict(application.get("desktop") or {})
             modals = operations.coerce_dict(application.get("modals") or {})
@@ -1452,7 +1568,7 @@ class WebspaceResolutionService:
             page_widgets = page_schema.get("widgets") if isinstance(page_schema.get("widgets"), list) else []
             installed = operations.coerce_dict(resolved.installed or {})
             include_catalog = phase_name != "structure"
-            snapshot = operations.build_materialization_snapshot(
+            return operations.build_materialization_snapshot(
                 webspace_id=webspace_id,
                 current_scenario=resolved.scenario_id,
                 has_ui_application=bool(application),
@@ -1482,12 +1598,6 @@ class WebspaceResolutionService:
                 or list(operations.default_materialization_required_branches),
                 snapshot_source=f"semantic_rebuild:{phase_name}",
                 stale=False,
-            )
-            current_request_id = str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
-            operations.set_webspace_rebuild_status_if_current(
-                webspace_id,
-                current_request_id,
-                materialization=snapshot,
             )
 
         def _write_runtime_state(txn: Any) -> None:
@@ -1536,7 +1646,9 @@ class WebspaceResolutionService:
             "data.routing": resolved.routing,
         }
         combined_started = time.perf_counter()
-        with ydoc.begin_transaction() as txn:
+        navigation_id = expected_request_id if str(expected_request_id or "").startswith("nav:") else None
+        with navigation_commit(webspace_id, navigation_id), ydoc.begin_transaction() as txn:
+            operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
             try:
                 projections, node = open_projection(
                     ui_map, txn, projection_scenario, scope, retain=projection_can_be_retained(identity),
@@ -1591,12 +1703,25 @@ class WebspaceResolutionService:
                 _mark_incomplete(txn)
                 raise
         phase_timings_ms["apply_combined_transaction"] = operations.elapsed_ms(combined_started)
-        _update_materialization_snapshot("interactive")
-
         if not defaults_failed:
-            from adaos.services.yjs.projection_convergence import publish
-
-            publish(webspace_id, materialization_contract)
+            detached_surfaces = None
+            if isinstance(launch_surfaces, list) and str(resolved.source_mode).lower() != "dev":
+                try:
+                    detached_surfaces = json.loads(json.dumps(launch_surfaces, allow_nan=False))
+                except (ValueError, TypeError):
+                    # Preserve ordinary projection publication without
+                    # promoting malformed launch facts to admission.
+                    pass
+            publication = MaterializationPublication(
+                request_id=expected_request_id,
+                status_request_id=status_request_id,
+                contract=detach_projection_contract(materialization_contract),
+                launch_surfaces=detached_surfaces,
+                materialization=_materialization_snapshot("interactive"),
+            )
+            runtime._last_projection_publication = publication
+            if not defer_publication:
+                publish_materialization_observation(operations, webspace_id, publication)
 
         runtime._last_apply_summary = {
             "branch_count": len(target_paths),
@@ -1613,6 +1738,7 @@ class WebspaceResolutionService:
             "selector_reasserted": selector_apply_mode == "reasserted",
             "selector_apply_mode": selector_apply_mode,
             "projection_layout": "by_scenario",
+            "projection_retention_scope": "shared_workspace" if is_shared_projection_scope(scope) else "exact_target",
         }
         runtime._last_apply_phase_timings_ms = phase_timings_ms or None
 

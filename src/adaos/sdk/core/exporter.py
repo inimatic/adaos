@@ -16,7 +16,7 @@ import types
 from collections import abc as collections_abc
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Tuple, Union, get_args, get_origin, get_type_hints, is_typeddict
+from typing import Annotated, Any, Dict, List, Literal, Tuple, Union, get_args, get_origin, get_type_hints, is_typeddict
 
 from .capability_packs import human_decision_capability_pack
 from .notification_capabilities import notification_capability_pack
@@ -28,12 +28,15 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
     "adaos.sdk.ai",
     "adaos.sdk.developer.compositions",
     "adaos.sdk.developer.conversational",
+    "adaos.sdk.developer.prompt_context",
     "adaos.sdk.development_tickets",
     "adaos.sdk.access",
     "adaos.sdk.applications",
     "adaos.sdk.automation",
     "adaos.sdk.builder.applications",
     "adaos.sdk.builder.automation",
+    "adaos.sdk.builder.conversation",
+    "adaos.sdk.builder.preview",
     "adaos.sdk.builder.prototype",
     "adaos.sdk.builder.workflow",
     "adaos.sdk.builder.semantic_ui",
@@ -64,14 +67,20 @@ _PUBLIC_FACADE_MODULES: Tuple[str, ...] = (
     "adaos.sdk.developer.documents",
     "adaos.sdk.research",
     "adaos.sdk.resources",
+    "adaos.sdk.root.management",
     "adaos.sdk.site_studio",
     "adaos.sdk.status",
+    "adaos.sdk.subnet_nodes",
     "adaos.sdk.subscriptions",
     "adaos.sdk.system",
     "adaos.sdk.web",
     "adaos.sdk.workflow",
 )
 _PUBLIC_FACADE_SUMMARIES: dict[str, str] = {
+    "adaos.sdk.root.management": "Configure the Global Root LLM scheduler using an authenticated Root operator client.",
+    "adaos.sdk.builder.conversation": "Answer a free Builder turn using the selected model, scoped project evidence and the current conversation. Proposed actions require the owner's admission.",
+    "adaos.sdk.builder.preview": "Select an owned project and resolve its Preview destination, including the exact revision associated with an Alpha review.",
+    "adaos.sdk.developer.prompt_context": "Read project development preferences, select a conversation model or restore the desktop default.",
     "adaos.sdk.ai": "Use an explicit personal AI resource through Core; connection management requires verified owner consent. Credentials and provider transport never belong to an Application.",
     "adaos.sdk.developer.compositions": "Author distributable DEV Projects and attach package-neutral CBS capability requirements through manifest CAS; declarations never grant access or activate a provider.",
     "adaos.sdk.builder.observability": "Read source-attributed attempt observations and durable project USD commitments. Unknown provider charges retain their reservation; estimates are not invoices.",
@@ -107,6 +116,7 @@ _PUBLIC_FACADE_SUMMARIES: dict[str, str] = {
     "adaos.sdk.research": "Use governed research inquiry, synthesis, and evidence workflows.",
     "adaos.sdk.resources": "Query and mutate current-skill Resource Workbench records through declared operations.",
     "adaos.sdk.site_studio": "Compile and retain governed static-site revisions, semantic change sets, exact previews, bounded authoring context, and material provenance. The facade does not publish a site or bypass owner acceptance.",
+    "adaos.sdk.subnet_nodes": "Read bounded stable node descriptors and owner changes within the explicitly scoped local subnet. Liveness, capacity, endpoint and runtime observations remain separate owners.",
     "adaos.sdk.status": "Publish bounded skill and scenario status projections.",
     "adaos.sdk.subscriptions": "Read bounded subscription usage and quota projections.",
     "adaos.sdk.system": "Read bounded system operations projections and rename the local subnet or current node through stable public identities.",
@@ -262,7 +272,16 @@ def _schema_digest(value: Any) -> str | None:
 def _annotation_schema(annotation: Any) -> dict[str, Any]:
     """Translate supported Python annotations into a bounded JSON Schema fragment."""
 
-    if annotation in {inspect.Signature.empty, Any}:
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Annotated and args:
+        schema = _annotation_schema(args[0])
+        for metadata in args[1:]:
+            if isinstance(metadata, collections_abc.Mapping):
+                schema.update(dict(metadata))
+        return schema
+
+    if annotation is inspect.Signature.empty or annotation is Any:
         return {}
     if annotation is None or annotation is type(None):
         return {"type": "null"}
@@ -276,9 +295,9 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
         return {"type": "number"}
     if annotation is Path:
         return {"type": "string", "format": "path"}
-    if annotation in {dict, collections_abc.Mapping}:
+    if annotation is dict or annotation is collections_abc.Mapping:
         return {"type": "object"}
-    if annotation in {list, tuple, set, frozenset, collections_abc.Sequence}:
+    if annotation in (list, tuple, set, frozenset, collections_abc.Sequence):
         return {"type": "array"}
 
     if is_typeddict(annotation):
@@ -321,8 +340,6 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
             "additionalProperties": False,
         }
 
-    origin = get_origin(annotation)
-    args = get_args(annotation)
     if str(origin) in {"typing.Required", "typing.NotRequired"}:
         return _annotation_schema(args[0]) if args else {}
     if origin in {Union, types.UnionType}:
@@ -370,6 +387,19 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
     return {"x-python-type": str(annotation)}
 
 
+def _schema_allows_null(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    schema_type = schema.get("type")
+    if schema_type == "null" or isinstance(schema_type, list) and "null" in schema_type:
+        return True
+    return any(
+        _schema_allows_null(variant)
+        for keyword in ("anyOf", "oneOf")
+        for variant in schema.get(keyword, ())
+    )
+
+
 def _signature_schemas(fn: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     """Generate stable input/output schemas from the callable's resolved annotations."""
 
@@ -378,7 +408,7 @@ def _signature_schemas(fn: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     except (TypeError, ValueError):
         return {}, {}
     try:
-        hints = get_type_hints(fn)
+        hints = get_type_hints(fn, include_extras=True)
     except Exception:
         hints = {}
     properties: dict[str, Any] = {}
@@ -401,11 +431,12 @@ def _signature_schemas(fn: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         if parameter.default is inspect.Parameter.empty:
             required.append(name)
         elif parameter.default is None:
-            properties[name] = (
-                {"anyOf": [schema, {"type": "null"}]}
-                if schema and schema != {"type": "null"}
-                else {"type": "null"}
-            )
+            if not schema:
+                properties[name] = {"type": "null"}
+            elif _schema_allows_null(schema):
+                properties[name] = schema
+            else:
+                properties[name] = {"anyOf": [schema, {"type": "null"}]}
         elif isinstance(parameter.default, (str, int, float, bool)):
             properties[name] = {**schema, "default": parameter.default}
     input_schema = {
@@ -551,6 +582,20 @@ def _query_terms(query: str | None) -> list[str]:
 def _selection_score(item: dict[str, Any], terms: list[str]) -> int:
     name = str(item.get("name") or "").lower()
     summary = str(item.get("summary") or "").lower()
+    semantic_terms: list[str] = []
+    for source_name in ("meta", "contract"):
+        source = item.get(source_name)
+        if not isinstance(source, dict):
+            continue
+        for field in ("capabilities", "permissions", "effects", "errors"):
+            values = source.get(field)
+            if isinstance(values, str):
+                semantic_terms.append(values.lower())
+            elif isinstance(values, collections_abc.Sequence) and not isinstance(
+                values, (str, bytes)
+            ):
+                semantic_terms.extend(str(value).lower() for value in values)
+    semantic_text = " ".join(semantic_terms)
     name_tokens = set(re.findall(r"[a-z0-9]+", name.replace("_", " ")))
     score = 0
     for term in terms:
@@ -560,7 +605,7 @@ def _selection_score(item: dict[str, Any], terms: list[str]) -> int:
             score += 8
         elif term in name:
             score += 5
-        if term in summary:
+        if term in summary or term in semantic_text:
             score += 2
     return score
 

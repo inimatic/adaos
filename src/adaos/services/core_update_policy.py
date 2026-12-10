@@ -20,8 +20,8 @@ def current_env_type(settings: Any | None = None) -> str:
 
 
 def core_update_reactions_disabled_reason(settings: Any | None = None) -> str | None:
-    if _api_serve_core_update_disabled():
-        return "dev_api_serve_core_update_sync_disabled"
+    if str(os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") or "").strip() == "checkout":
+        return "supervised_checkout_core_update_disabled"
     if current_env_type(settings) != "dev":
         return None
     if _dev_core_update_allowed():
@@ -29,19 +29,8 @@ def core_update_reactions_disabled_reason(settings: Any | None = None) -> str | 
     return "dev_core_update_reactions_disabled"
 
 
-def _api_serve_core_update_disabled() -> bool:
-    launch_mode = str(os.getenv("ADAOS_RUNTIME_LAUNCH_MODE") or "").strip().lower()
-    if launch_mode != "api_serve":
-        return False
-    if _dev_core_update_allowed():
-        return False
-    return not _truthy(os.getenv("ADAOS_API_SERVE_ALLOW_CORE_UPDATE"))
-
-
 def _dev_core_update_allowed() -> bool:
-    return _truthy(os.getenv("ADAOS_DEV_ALLOW_CORE_UPDATE")) or _truthy(
-        os.getenv("ADAOS_API_SERVE_ALLOW_CORE_UPDATE")
-    )
+    return _truthy(os.getenv("ADAOS_DEV_ALLOW_CORE_UPDATE"))
 
 
 def _resolve_raw_env_type(settings: Any | None = None) -> str:

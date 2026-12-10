@@ -154,7 +154,8 @@ def test_question_ids_and_unknown_fields_fail_closed():
         normalize_clarification_questions([{**question, "answer": "guessed"}])
 
 
-def test_worker_questions_pause_and_resume_same_change_once(batch, tmp_path):
+@pytest.mark.parametrize("channel", ["owner_form", "project_chat"])
+def test_worker_questions_pause_and_resume_same_change_once(batch, tmp_path, monkeypatch, channel):
     from test_builder_automation import _service
     from adaos.services.skill_factory_worker import CodexRunResult
 
@@ -201,20 +202,73 @@ def test_worker_questions_pause_and_resume_same_change_once(batch, tmp_path):
         automation.submit_turn(text="Retry", object_type="scenario", object_id="recipes")
     with pytest.raises(ValueError, match="clarification"):
         automation.retry_failed(object_type="scenario", object_id="recipes")
-    answered = automation.answer_clarification(object_type="scenario", object_id="recipes", interaction_id=state["interaction_id"],
-        expected_generation=state["generation"], answers={"scope": "Local owner", "retention": "30 days"}, idempotency_key="answers")["clarification"]
-    resumed = automation.resume_clarification(object_type="scenario", object_id="recipes", interaction_id=state["interaction_id"],
-        expected_generation=answered["generation"], confirmed=True)
-    assert resumed["ok"]
-    duplicate = automation.resume_clarification(object_type="scenario", object_id="recipes", interaction_id=state["interaction_id"],
-        expected_generation=answered["generation"], confirmed=True)
-    assert duplicate["duplicate"]
+    if channel == "project_chat":
+        _resolve_in_project_chat(automation, source_run, monkeypatch)
+    else:
+        answered = automation.answer_clarification(object_type="scenario", object_id="recipes", interaction_id=state["interaction_id"],
+            expected_generation=state["generation"], answers={"scope": "Local owner", "retention": "30 days"}, idempotency_key="answers")["clarification"]
+        resumed = automation.resume_clarification(object_type="scenario", object_id="recipes", interaction_id=state["interaction_id"],
+            expected_generation=answered["generation"], confirmed=True)
+        assert resumed["ok"]
+        duplicate = automation.resume_clarification(object_type="scenario", object_id="recipes", interaction_id=state["interaction_id"],
+            expected_generation=answered["generation"], confirmed=True)
+        assert duplicate["duplicate"]
     current = automation.get_session("scenario", "recipes")
     assert current["status"] == "completed"
     assert current["canonical_change_id"] == change
     assert current["clarification_continuation"]["source_run_id"] == source_run
     assert len(calls) == 2
     assert "30 days" in calls[1] and "Local owner" in calls[1]
+
+
+def _resolve_in_project_chat(automation, source_run, monkeypatch):
+    from uuid import uuid4
+    from adaos.sdk.builder import conversation
+    from adaos.services import conversation_interactions
+    from adaos.services.builder import dialogue_clarification, dialogue_ingress, dialogue_observation
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from test_builder_dialogue_choices import _callback, _proposal, _receiver
+
+    workflow = automation._workflow()
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: workflow)
+    monkeypatch.setattr(type(automation), "from_context", lambda: automation)
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component",
+                        lambda ref: {"id": "recipes", "ref": "project:recipes", "primary_ref": ref})
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": "scenario:recipes",
+            "actor_ref": "user:owner", "webspace_id": "desktop", "thread_id": "prompt-project:scenario:recipes",
+            "conversation_id": "chat:" + uuid4().hex, "locale": "en"}
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+    for index, (question, answer) in enumerate([("Which group owns the records?", "Local owner"),
+            ("How long must deleted records be retained?", "30 days"), (None, None)]):
+        turn["source_message_id"] = "turn:" + uuid4().hex
+        _, apps = _receiver(monkeypatch, turn, [{"project_ref": "project:recipes", "name": "Recipes"}],
+                            text=answer or "Continue this task")
+        frame = workflow.interaction_frame("scenario", "recipes", locale="en")
+        plans = SimpleNamespace(publisher_applications=lambda: apps, conversation_tracks=lambda _: [],
+                                state_dir=workflow.state_dir)
+        view = dialogue_observation.observe(plans, apps[0], frame, "scenario", "recipes")["view"]
+        form = view["process"]["clarification"]
+        assert form["answered"] == index and form["total"] == 2 and form["can_resume"] is (answer is None)
+        assert form.get("question") == question
+        assert dialogue_clarification.current("scenario:recipes", frame["context"]["change_ref"], "user:other") is None
+        operation = dialogue_clarification.ANSWER if answer else dialogue_clarification.RESUME
+        action, = [a for a in view["actions"] if a["command"].startswith("builder.clarification.")]
+        assert action["command"] == operation
+        assert all(a.get("workflow_command") != "retry_automation" for a in view["actions"])
+        prepared = conversation.prepare_reply(_proposal(turn, {**frame, "actions": view["actions"]}, operation, answer))
+        envelope = prepared["response_envelope"]
+        assert (question or source_run) in envelope["content"][0]["text"]
+        submitted = conversation_interactions.submit_action_token(envelope["actions"][0]["token"], actor_id=turn["actor_ref"],
+                                                                 idempotency_key="click:" + turn["source_message_id"])
+        rid = submitted["response"]["response_id"]
+        with _callback(turn, rid):
+            outcome = conversation.invoke_confirmed_workflow(rid)["outcome"]
+            assert outcome == conversation.invoke_confirmed_workflow(rid)["outcome"]
+        if answer:
+            assert outcome["status"] == "succeeded" and outcome["outcome"]["receipt_ref"]
+            assert automation.get_session("scenario", "recipes")["current_task_id"] == source_run
+        else:
+            assert outcome["status"] == "dispatched" and outcome["outcome"]["attempt_id"] != source_run
 
 
 def test_canonical_change_switch_rejects_stale_question_form(batch, tmp_path, monkeypatch):

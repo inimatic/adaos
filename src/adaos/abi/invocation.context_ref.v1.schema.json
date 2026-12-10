@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/invocation.context_ref.v1.schema.json",
+  "title": "AdaOS authenticated opaque launch receipt (private tab memory)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "invocation_context_ref",
+    "expires_at",
+    "application_id",
+    "application_release_digest",
+    "webspace_id",
+    "scenario_id",
+    "projection_generation",
+    "modal_id",
+    "launcher_id"
+  ],
+  "properties": {
+    "schema": {
+      "const": "adaos.invocation.context_ref.v1"
+    },
+    "invocation_context_ref": {
+      "type": "string",
+      "pattern": "^ic\\.v1\\.[A-Za-z0-9_-]{43}$",
+      "description": "Private opaque issued reference; never shared projection or log data."
+    },
+    "expires_at": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "application_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "application_release_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "webspace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "projection_generation": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "modal_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "launcher_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

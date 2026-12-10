@@ -778,7 +778,15 @@ class RootHttpClient:
         # transient ingress failure must not discard an already validated
         # candidate. Writes retain their separate reconciliation protocol.
         deadline = time.monotonic() + max(0.1, float(timeout))
+        last_error: RootHttpError | None = None
         for attempt in range(3):
+            # Reserve time for the next connection attempt. Giving the first
+            # read the whole deadline meant a real connection timeout never
+            # exercised the retry policy at all.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and last_error is not None:
+                raise last_error
+            attempt_timeout = remaining / (3 - attempt)
             try:
                 return dict(
                     self._request(
@@ -787,15 +795,16 @@ class RootHttpClient:
                         params=params,
                         verify=(self.verify if verify is None else verify),
                         cert=(self.cert if cert is None else cert),
-                        timeout=max(0.1, deadline - time.monotonic()),
+                        timeout=max(0.001, attempt_timeout),
                     )
                 )
             except RootHttpError as exc:
+                last_error = exc
                 remaining = deadline - time.monotonic()
                 if attempt == 2 or exc.status_code not in {0, 502, 503, 504} or remaining <= 0:
                     raise
-                _ROOT_HTTP_LOG.warning("forge draft read retry kind=%s status=%s attempt=%s", kind, exc.status_code, attempt + 1)
-                time.sleep(min(0.25 * 2 ** attempt, remaining))
+                _ROOT_HTTP_LOG.warning("forge draft read retry kind=%s status=%s attempt=%s remaining_s=%.3f", kind, exc.status_code, attempt + 1, remaining)
+                time.sleep(min(0.25 * 2 ** attempt, remaining / (3 - attempt)))
 
     def get_skill_draft_info(self, **kw) -> dict:
         kw["kind"] = "skills"

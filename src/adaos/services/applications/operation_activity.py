@@ -76,6 +76,9 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dic
             task = observed_finalization_task(operation, state)
             if ((operation.result.get("execution") or {}).get("failure") or {}).get("code") == "CandidateTestExecutionUnavailable":
                 task["error_key"] = "StableChecksInterrupted"
+            elif (operation.recovery_reason == "PublicationPreflightRejected" and operation.status == "failed"
+                  and ((operation.result.get("execution") or {}).get("failure") or {}).get("code") == "FinalizationBlocked"):
+                task["error_key"] = "StablePreflightRecovered"
         elif operation.kind in {"install", "update"}:
             label = ("automatic_update" if operation.actor_ref == "service:application-auto-update"
                      else operation.kind)

@@ -54,3 +54,23 @@ def test_job_environment_does_not_use_runner_context() -> None:
                 f"{workflow.relative_to(ROOT)} uses the runner context in a job-level env; "
                 "GitHub evaluates that scope before the runner context exists"
             )
+
+
+def test_exact_go_profile_is_a_required_private_consumer_gate():
+    workflow = yaml.safe_load((WORKFLOW_ROOT / "ci.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["realtime_contracts"]
+    assert job["environment"] == "private-contract-consumers"
+    steps = {step.get("name"): step for step in job["steps"]}
+    checkout = steps["Checkout exact Go sidecar contract consumer"]["with"]
+    assert checkout["repository"] == "inimatic/adaosd"
+    assert checkout["ref"] == "${{ steps.sidecar-pin.outputs.revision }}"
+    assert checkout["ssh-key"] == "${{ secrets.ADAOS_SIDECAR_READONLY_DEPLOY_KEY }}"
+    assert checkout["persist-credentials"] is False
+    build = steps["Build exact sidecar for isolated continuity qualification"]["run"]
+    assert "vcs.modified=false" in build and "vcs.revision=" in build
+    for name in ("Qualify common Supervisor with real Go sidecar and companion",
+                 "Qualify integrated Go Yjs authority, RTC, Root route and protected pressure"):
+        assert "--require-complete" in steps[name]["run"]
+        assert "continue-on-error" not in steps[name] and "if" not in steps[name]
+    assert "realtime_contracts" in workflow["jobs"]["record-qualification"]["needs"]
+    assert job["name"] in (WORKFLOW_ROOT / "core-delivery.yml").read_text(encoding="utf-8")

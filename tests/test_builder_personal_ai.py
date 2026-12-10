@@ -14,6 +14,15 @@ def metadata():
         'builder_ai_expected_binding': 'frozen-binding'}
 
 
+def test_observing_a_failed_personal_job_preserves_its_typed_limit(monkeypatch):
+    rejection = {'kind': 'quota', 'http_status': 200, 'code': 'subscription_sharing_usage_limit_exceeded'}
+    monkeypatch.setattr(ai, 'submit', lambda **kwargs: {'status': 'failed', 'output_text': '',
+                        'error': 'plan limit', 'tool_telemetry': {'provider_rejection': rejection}})
+    with pytest.raises(ai.AccountError) as caught:
+        list(ai.stream(model='selected', inputs=[], expected_binding='frozen-binding'))
+    assert caught.value.provider_rejection == rejection
+
+
 def test_full_prototype_preserves_identity_and_never_forwards_root_only_options(monkeypatch):
     calls = []
     monkeypatch.setattr(ai, 'submit', lambda **kw: calls.append(kw) or {
@@ -92,7 +101,9 @@ def test_ai_cbs_contract_is_discoverable_but_never_grants_or_fabricates_activati
     install_contracts(tmp_path)
     catalog = PortableContractCatalog(tmp_path / 'capability-binding-state/portable')
     assert catalog.matching_capabilities('capability:ai.inference', '^1.0.0')[0].digest == inference_contract().digest
-    assert catalog.matching_bindings('capability:ai.inference', '1.3.0')[0].digest == chatgpt_binding().digest
+    version = descriptor['contract']['version']
+    assert catalog.matching_bindings('capability:ai.inference', version)[0].digest == chatgpt_binding().digest
+    assert catalog.matching_bindings('capability:ai.inference', '1.3.0')[0].digest == chatgpt_binding('1.3.0').digest
     assert catalog.matching_bindings('capability:ai.inference', '1.2.0')[0].digest == chatgpt_binding('1.2.0').digest
     assert catalog.matching_bindings('capability:ai.inference', '1.1.0')[0].digest == chatgpt_binding('1.1.0').digest
     assert catalog.matching_bindings('capability:ai.inference', '1.0.0')[0].digest == chatgpt_binding('1.0.0').digest

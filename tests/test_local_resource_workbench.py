@@ -185,6 +185,30 @@ def test_local_resource_survives_declaration_refresh_and_supports_crud(tmp_path:
     )["result"]["deleted"] is True
 
 
+def test_workbench_reports_only_implemented_local_query_capabilities(tmp_path: Path) -> None:
+    bundle = _bundle()
+    bundle["resource_definition"]["query"]["cursor"] = True
+    bundle["resource_definition"]["query"]["include"] = ["history"]
+    LocalCrudResourceService(state_dir=tmp_path).materialize(bundle)
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+
+    definition = workbench.definition("skill.flowboard_skill.work_items")
+    assert definition["query"]["cursor"] is False
+    assert definition["query"]["include"] == []
+    assert definition["query"]["sort"] == ["title"]
+    sorted_items = workbench.query(
+        {"resource_type": "skill.flowboard_skill.work_items", "sort": ["title"], "limit": 2}
+    )
+    assert [item["title"] for item in sorted_items["items"]] == ["Plan release", "Ship release"]
+    with pytest.raises(ValueError, match="unsupported resource query sort fields: revision"):
+        workbench.query({"resource_type": "skill.flowboard_skill.work_items", "sort": ["revision"]})
+    trace = workbench.traces(limit=1)[0]
+    assert trace["status"] == "unsupported_query"
+    assert trace["readiness"]["unsupported_sort_fields"] == ["revision"]
+    with pytest.raises(ValueError, match="unsupported resource query fields: cursor"):
+        workbench.query({"resource_type": "skill.flowboard_skill.work_items", "cursor": "next-page"})
+
+
 def test_identical_local_resource_mount_does_not_take_mutation_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

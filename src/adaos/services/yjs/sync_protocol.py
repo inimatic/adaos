@@ -11,12 +11,17 @@ class SyncReplayBudget:
 
     def __init__(self) -> None:
         self.full_replays = 0
+        self.last_mismatch: dict[str, int] = {}
 
     def admit(self, mode: str) -> bool:
         if not mode.endswith("_full"):
             return True
         self.full_replays += 1
         return self.full_replays <= 1
+
+    def evidence(self) -> dict[str, int]:
+        # Aggregate sizes/counts only; never retain a peer's CRDT clocks.
+        return {"full_replay_attempts": self.full_replays, **self.last_mismatch}
 
 
 def decode_state_vector(value: bytes) -> dict[int, int]:
@@ -75,9 +80,15 @@ def encode_server_sync_update(
     """
     import y_py as Y
 
-    def full_replay(mode: str) -> tuple[bytes | None, str]:
-        if replay_budget is not None and not replay_budget.admit(mode):
-            return None, mode
+    def full_replay(mode: str, **counts: int) -> tuple[bytes | None, str]:
+        if replay_budget is not None:
+            replay_budget.last_mismatch = {
+                "client_vector_bytes": len(client_vector),
+                "server_vector_bytes": len(server_vector),
+                **counts,
+            }
+            if not replay_budget.admit(mode):
+                return None, mode
         return Y.encode_state_as_update(ydoc), mode
 
     server_vector = Y.encode_state_vector(ydoc)
@@ -87,7 +98,13 @@ def encode_server_sync_update(
     except ValueError:
         return full_replay("invalid_vector_full")
     if any(clock > server[client_id] for client_id, clock in client.items() if client_id in server):
-        return full_replay("foreign_generation_full")
+        return full_replay(
+            "foreign_generation_full",
+            client_clock_count=len(client),
+            server_clock_count=len(server),
+            foreign_clock_count=sum(client_id not in server for client_id in client),
+            ahead_clock_count=sum(clock > server[client_id] for client_id, clock in client.items() if client_id in server),
+        )
     if any(client_id not in server for client_id in client):
         known = {client_id: clock for client_id, clock in client.items() if client_id in server}
         encoded = bytearray()

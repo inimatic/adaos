@@ -4853,6 +4853,12 @@ class DevelopmentTicketService:
             qualifications=qualifications,
             repair_hints=repair_hints,
         )
+        if execution_route == "prototype_first" and (work_plan or {}).get("reviewed_trial_repair"):
+            # The publisher work-plan owner already bound an implementation
+            # review to its exact Trial (or its recorded successor basis).
+            # Correct the delivered source and tests. Re-generating an
+            # unrelated historical Prototype loses the approved baseline.
+            execution_route = "bounded_patch_agent"
         repair_hints["execution_route"] = execution_route
         repair_hints["model_call_expected"] = execution_route not in {
             "structured_edits",
@@ -6864,7 +6870,20 @@ class DevelopmentTicketService:
             if not continuation or self._core_repair_continuation(ticket) != continuation:
                 return
             if continuation.get("package_id"):
-                return self.start_autonomous_package(continuation["package_id"], actor=responder["actor"], webspace_id=ref["webspace_id"])
+                package_id = continuation["package_id"]
+                repairs = BuilderRepairService(state_dir=self.state_dir).list(package_id=package_id)
+                if len(repairs) != 1:
+                    raise ValueError("The original Builder package is unavailable")
+                plan = repairs[0]["context"]["package"].get("work_plan")
+                if plan:
+                    from adaos.services.builder.automation import BuilderAutomationService
+                    from adaos.services.builder.work_plans import BuilderWorkPlans
+                    from adaos.services.applications.store import ApplicationStore
+                    app = ApplicationStore(self.state_dir).get_application(plan["application_id"])
+                    return BuilderWorkPlans(self.state_dir, app.publisher_ref).resume_core_package(
+                        plan, package_id, task_id=continuation["task_id"], actor=responder["actor"],
+                        webspace_id=ref["webspace_id"], automation=BuilderAutomationService.from_context())
+                return self.start_autonomous_package(package_id, actor=responder["actor"], webspace_id=ref["webspace_id"])
             return self.start_autonomous_repair(ticket_id, actor=responder["actor"], webspace_id=ref["webspace_id"])
 
     def record_sdk_understanding_signal(
@@ -9230,6 +9249,14 @@ class DevelopmentTicketService:
         from adaos.services.trial_permission_actions import active_request, matches_action, require_response_authority
 
         for ticket in self.list_tickets(status="accepted,waiting_for_user", source="builder_publication_gate"):
+            metadata = _mapping(ticket.get("metadata"))
+            if metadata.get("source_trial_operation_id") and metadata.get("publication_permission_decision"):
+                from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+                try:
+                    ApplicationDevelopmentCoordinator(self.state_dir or current_authority_state_dir()).apply_source_trial_permission(ticket["ticket_id"])
+                except (KeyError, OSError, RuntimeError, ValueError):
+                    _log.warning("Source Trial decision recovery failed ticket=%s", ticket["ticket_id"], exc_info=True)
+                continue
             if self.publication_permission_request(ticket) is None:
                 continue
             ticket_id = ticket["ticket_id"]
@@ -9365,7 +9392,11 @@ class DevelopmentTicketService:
             except Exception:
                 _log.warning("Could not wake Trial permission message delivery ticket=%s", ticket_id, exc_info=True)
         recovery = None
-        if approved and resume:
+        if resume and metadata.get("source_trial_operation_id"):
+            from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+            operation = ApplicationDevelopmentCoordinator(self.state_dir or current_authority_state_dir()).apply_source_trial_permission(ticket_id)
+            recovery = {"ok": True, "operation_id": operation["operation_id"], "status": operation["status"]}
+        elif approved and resume:
             from adaos.services.builder.automation import BuilderAutomationService
 
             recovery = BuilderAutomationService.from_context(
@@ -10343,6 +10374,9 @@ class DevelopmentTicketService:
                 "result_branch": projection.get("result_branch"),
                 "summary": projection.get("summary"),
                 "error": projection.get("error"),
+                "failure_stage": projection.get("failure_stage"),
+                "retryable": projection.get("retryable"),
+                "recovery": projection.get("recovery"),
                 "links": _automation_correlation(automation),
             },
         }

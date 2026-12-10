@@ -160,6 +160,41 @@ def _mapping_tuple(value: Any, field_name: str) -> tuple[Mapping[str, Any], ...]
     return tuple(dict(item) for item in value)
 
 
+class ApplicationReleaseChanged(RuntimeError):
+    """The observed release is no longer the intended current release."""
+
+    code = "application_release_changed"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationReleaseExpectation:
+    """An exact release precondition, not a selection or access grant."""
+
+    application_id: str
+    release_digest: str
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.application_id, str) or not _ID_RE.fullmatch(self.application_id)
+                or not isinstance(self.release_digest, str) or not _DIGEST_RE.fullmatch(self.release_digest)):
+            raise ApplicationContractError("invalid_application_release_expectation")
+
+    @classmethod
+    def optional(cls, application_id: Any, release_digest: Any) -> ApplicationReleaseExpectation | None:
+        if application_id is None and release_digest is None:
+            return None
+        return cls(application_id, release_digest)
+
+    def matches(self, application_id: Any, release_digest: Any) -> bool:
+        return self.application_id == application_id and self.release_digest == release_digest
+
+    def require(self, application_id: Any, release_digest: Any) -> None:
+        if not self.matches(application_id, release_digest):
+            raise ApplicationReleaseChanged()
+
+
 @dataclass(frozen=True, slots=True)
 class Application:
     application_id: str

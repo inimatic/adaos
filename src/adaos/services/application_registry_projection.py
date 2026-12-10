@@ -5,11 +5,12 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 import uuid
 
 from adaos.domain.application_access import (
@@ -28,6 +29,10 @@ WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND = "workspace_project_manifest"
 APPLICATION_STORE_SOURCE_KIND = "application_store"
 APPLICATION_STORE_RECORD_SOURCE_KIND = "application_store_record"
 RUNTIME_START_SNAPSHOT_TRUST_META_KEY = "runtime_start_snapshot_trust"
+SNAPSHOT_FAILURE_EVIDENCE_MAX_BYTES = 65_536
+ApplicationRegistryStartupStatus = Literal[
+    "ready", "warming", "untrusted_rebuild", "invalid", "degraded",
+]
 
 
 class ApplicationRegistryProjectionError(RuntimeError):
@@ -97,6 +102,35 @@ def _fts_query(value: str) -> str:
 
 def _bounded_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"[:2000]
+
+
+def _application_registry_startup_status(
+    snapshot_trust: Mapping[str, Any],
+    runtime_start_trust: Mapping[str, Any],
+    navigation: Mapping[str, Any],
+) -> tuple[ApplicationRegistryStartupStatus, str | None]:
+    """Summarize current navigation readiness without conflating snapshot trust."""
+    if str(snapshot_trust.get("projection_status") or "") == "invalid":
+        return "invalid", str(snapshot_trust.get("reason") or "projection_invalid")
+
+    navigation_status = str(navigation.get("status") or "")
+    if navigation_status == "ready":
+        pending = navigation.get("pending_intents")
+        if type(pending) is not int or pending < 0:
+            return "degraded", "navigation_pending_state_invalid"
+        if pending:
+            return "degraded", "navigation_authority_obligations_pending"
+        if navigation.get("operations_ready") is not True:
+            return "degraded", "operation_projection_unprepared"
+        return "ready", None
+
+    if navigation_status in {"unprepared", "rebuilding"}:
+        if runtime_start_trust.get("trusted_snapshot") is True:
+            return "warming", "navigation_profile_not_ready"
+        reason = str(runtime_start_trust.get("reason") or "").strip()
+        return "untrusted_rebuild", reason or "prior_snapshot_untrusted"
+
+    return "degraded", "navigation_status_unknown"
 
 
 def _record_payload(value: Any) -> dict[str, Any] | None:
@@ -219,7 +253,15 @@ class ApplicationRegistryProjection:
     """
 
     def __init__(self, state_dir: Path) -> None:
-        self.state_dir = Path(state_dir).expanduser().resolve()
+        # AgentPaths supplies the local state directory. Navigation readers
+        # need not realpath every registry construction on the request path.
+        self.state_dir = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
+
+    @property
+    def navigation(self):
+        from .applications.registry_navigation import ApplicationNavigationProjection
+
+        return ApplicationNavigationProjection(self)
 
     @property
     def root(self) -> Path:
@@ -233,15 +275,67 @@ class ApplicationRegistryProjection:
     def lock_path(self) -> Path:
         return self.root / ".registry-projection.lock"
 
+    @property
+    def snapshot_failure_evidence_path(self) -> Path:
+        return self.root / "snapshot-failure-evidence.json"
+
     def _connect(self) -> sqlite3.Connection:
+        from .applications.registry_navigation import navigation_schema_current
+
         self.root.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(self.db_path)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA foreign_keys=ON")
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA busy_timeout=5000")
-        self._ensure_schema(con)
-        return con
+
+        def connect() -> sqlite3.Connection:
+            con = sqlite3.connect(self.db_path)
+            try:
+                con.row_factory = sqlite3.Row
+                con.execute("PRAGMA foreign_keys=ON")
+                con.execute("PRAGMA busy_timeout=5000")
+                return con
+            except BaseException:
+                con.close()
+                raise
+
+        def busy(exc: sqlite3.OperationalError) -> bool:
+            return (int(getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+        def finish(con: sqlite3.Connection, *, initialize: bool) -> sqlite3.Connection:
+            try:
+                if initialize:
+                    deadline = time.monotonic() + 5.0
+                    while True:
+                        try:
+                            mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                            if mode != "wal":
+                                raise ApplicationRegistryProjectionError("Application registry requires WAL journal mode")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if not busy(exc) or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.05)
+                self._ensure_schema(con)
+                return con
+            except BaseException:
+                con.close()
+                raise
+
+        if self.db_path.is_file():
+            con = connect()
+            try:
+                current = navigation_schema_current(con) and con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            except sqlite3.DatabaseError as exc:
+                con.close()
+                if not isinstance(exc, sqlite3.OperationalError) or not busy(exc):
+                    raise
+                # Another local owner can be establishing WAL/schema on a
+                # fresh database. Retry only under the initialization lock.
+            else:
+                if current:
+                    return finish(con, initialize=False)
+                con.close()
+        # Opening a fresh DB and changing its journal mode is itself part
+        # of schema initialization. Two first-open owners must not race it.
+        with mutation_lock(self.lock_path):
+            return finish(connect(), initialize=True)
 
     def _ensure_schema(self, con: sqlite3.Connection) -> None:
         con.executescript(
@@ -432,6 +526,15 @@ class ApplicationRegistryProjection:
                 ON projection_journal(action, source_path, updated_at DESC);
             """
         )
+        from .applications.registry_navigation import ensure_navigation_schema, navigation_schema_current
+
+        if not navigation_schema_current(con):
+            # Several local owners (Core/SDK/CLI) may open the projection at
+            # upgrade time. Serialize the one profile migration, not reads of
+            # an already prepared schema. Recheck after taking the barrier.
+            with mutation_lock(self.lock_path):
+                if not navigation_schema_current(con):
+                    ensure_navigation_schema(con)
         self._ensure_fts(con)
         con.commit()
 
@@ -543,6 +646,9 @@ class ApplicationRegistryProjection:
                 self._set_meta(
                     con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, start_trust_payload
                 )
+                from .applications.registry_navigation import reset_navigation_epoch
+
+                reset_navigation_epoch(con, epoch_id)
                 con.commit()
         return payload
 
@@ -565,31 +671,81 @@ class ApplicationRegistryProjection:
                 "reason": "registry_projection_absent",
                 "projection_status": "untrusted_rebuild",
                 "sqlite_integrity_ms": 0.0,
+                "sqlite_open_ms": 0.0,
+                "sqlite_epoch_query_ms": 0.0,
+                "sqlite_quick_check_ms": 0.0,
             }
-        with self._connect() as con:
-            row = con.execute(
-                """
-                SELECT *
-                FROM projection_epoch
-                ORDER BY started_at DESC, rowid DESC
-                LIMIT 1
-                """
-            ).fetchone()
-            # The complete integrity check walks every index and used to add
-            # double-digit seconds to every cold runtime start on the real
-            # registry.  The projection is still fully checked when an epoch
-            # is sealed; startup only needs SQLite's bounded structural check
-            # before deciding whether the sealed snapshot can be reused.
-            integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+        sqlite_open_ms = None
+        sqlite_epoch_query_ms = None
+        sqlite_quick_check_ms = None
+        open_started = time.perf_counter()
+        try:
+            connection = self._connect()
+            sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
+            with closing(connection) as con:
+                phase_started = time.perf_counter()
+                try:
+                    row = con.execute(
+                        """
+                        SELECT *
+                        FROM projection_epoch
+                        ORDER BY started_at DESC, rowid DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                finally:
+                    sqlite_epoch_query_ms = round(
+                        (time.perf_counter() - phase_started) * 1000.0, 3
+                    )
+                # The complete integrity check walks every index and used to add
+                # double-digit seconds to every cold runtime start on the real
+                # registry.  The projection is still fully checked when an epoch
+                # is sealed; startup only needs SQLite's bounded structural check
+                # before deciding whether the sealed snapshot can be reused.
+                phase_started = time.perf_counter()
+                try:
+                    integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+                finally:
+                    sqlite_quick_check_ms = round(
+                        (time.perf_counter() - phase_started) * 1000.0, 3
+                    )
+        except sqlite3.DatabaseError as exc:
+            if sqlite_open_ms is None:
+                sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
+            integrity_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            error_reason = self._snapshot_database_error_reason(exc)
+            evidence = self._record_snapshot_failure_evidence(
+                reason=error_reason,
+                error=exc,
+            )
+            return {
+                "trusted_snapshot": False,
+                "reason": error_reason,
+                "projection_status": "invalid" if error_reason == "sqlite_database_invalid" else "untrusted_rebuild",
+                "sqlite_integrity_ms": integrity_ms,
+                "sqlite_open_ms": sqlite_open_ms,
+                "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+                "sqlite_quick_check_ms": sqlite_quick_check_ms,
+                "sqlite_integrity_mode": "quick_check",
+                "snapshot_failure_evidence": evidence,
+            }
         integrity_ms = round((time.perf_counter() - started) * 1000.0, 3)
         if str(integrity) != "ok":
+            evidence = self._record_snapshot_failure_evidence(
+                reason="sqlite_integrity_failed",
+                integrity_result=str(integrity),
+            )
             return {
                 "trusted_snapshot": False,
                 "reason": "sqlite_integrity_failed",
                 "projection_status": "invalid",
                 "sqlite_integrity_ms": integrity_ms,
+                "sqlite_open_ms": sqlite_open_ms,
+                "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+                "sqlite_quick_check_ms": sqlite_quick_check_ms,
                 "sqlite_integrity_mode": "quick_check",
                 "integrity": str(integrity),
+                "snapshot_failure_evidence": evidence,
             }
         if row is None:
             return {
@@ -597,6 +753,9 @@ class ApplicationRegistryProjection:
                 "reason": "projection_epoch_absent",
                 "projection_status": "untrusted_rebuild",
                 "sqlite_integrity_ms": integrity_ms,
+                "sqlite_open_ms": sqlite_open_ms,
+                "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+                "sqlite_quick_check_ms": sqlite_quick_check_ms,
                 "sqlite_integrity_mode": "quick_check",
             }
         reasons = []
@@ -623,6 +782,9 @@ class ApplicationRegistryProjection:
             "source_watermark": row["source_watermark"],
             "projection_digest": row["projection_digest"],
             "sqlite_integrity_ms": integrity_ms,
+            "sqlite_open_ms": sqlite_open_ms,
+            "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
+            "sqlite_quick_check_ms": sqlite_quick_check_ms,
             "sqlite_integrity_mode": "quick_check",
         }
 
@@ -633,7 +795,7 @@ class ApplicationRegistryProjection:
                 "reason": "registry_projection_absent",
                 "projection_status": "untrusted_rebuild",
             }
-        with self._connect() as con:
+        with closing(self._connect()) as con:
             payload = self._get_meta(con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, None)
         if not isinstance(payload, Mapping):
             return {
@@ -695,6 +857,26 @@ class ApplicationRegistryProjection:
                 return True
         return False
 
+    def invalidate_closed_epoch(self, con: sqlite3.Connection) -> None:
+        """Invalidate a previous seal in the same transaction as new facts."""
+        row = con.execute(
+            "SELECT epoch_id,state,trusted,payload_json FROM projection_epoch "
+            "ORDER BY started_at DESC,rowid DESC LIMIT 1"
+        ).fetchone()
+        if row is None or row["state"] != "closed" or not row["trusted"]:
+            return
+        payload = {
+            **_load_json(row["payload_json"], {}),
+            "state": "dirty",
+            "trusted": False,
+            "seal_status": "superseded_by_mutation",
+            "invalidated_at": _now(),
+        }
+        con.execute(
+            "UPDATE projection_epoch SET state='dirty',trusted=0,seal_status=?,payload_json=? WHERE epoch_id=?",
+            (payload["seal_status"], _json_pretty(payload), row["epoch_id"]),
+        )
+
     def seal_epoch(
         self,
         epoch_id: str,
@@ -704,8 +886,13 @@ class ApplicationRegistryProjection:
         shutdown_scope: str | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
     ) -> dict[str, Any]:
+        lock_started = time.perf_counter()
         with mutation_lock(self.lock_path):
-            with self._connect() as con:
+            mutation_lock_wait_ms = round((time.perf_counter() - lock_started) * 1000.0, 3)
+            open_started = time.perf_counter()
+            connection = self._connect()
+            sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
+            with closing(connection) as con:
                 row = con.execute(
                     "SELECT * FROM projection_epoch WHERE epoch_id=?",
                     (str(epoch_id or "").strip(),),
@@ -714,11 +901,32 @@ class ApplicationRegistryProjection:
                     raise ApplicationRegistryProjectionError(
                         f"projection epoch not found: {epoch_id}"
                     )
+                watermark_started = time.perf_counter()
                 source_watermark = self._source_watermark(con)
+                source_watermark_ms = round((time.perf_counter() - watermark_started) * 1000.0, 3)
+                digest_started = time.perf_counter()
                 projection_digest = self._projection_digest(con)
+                projection_digest_ms = round((time.perf_counter() - digest_started) * 1000.0, 3)
+                integrity_started = time.perf_counter()
                 integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+                integrity_check_ms = round((time.perf_counter() - integrity_started) * 1000.0, 3)
+                checkpoint_started = time.perf_counter()
                 checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                trusted = str(integrity) == "ok"
+                checkpoint_ms = round((time.perf_counter() - checkpoint_started) * 1000.0, 3)
+                pending_started = time.perf_counter()
+                pending_navigation = int(con.execute(
+                    "SELECT count(*) FROM application_navigation_intent"
+                ).fetchone()[0])
+                pending_navigation_ms = round((time.perf_counter() - pending_started) * 1000.0, 3)
+                if str(integrity) != "ok":
+                    seal_status = "integrity_failed"
+                elif checkpoint is None or checkpoint[0] != 0:
+                    seal_status = "checkpoint_incomplete"
+                elif pending_navigation:
+                    seal_status = "navigation_pending"
+                else:
+                    seal_status = "complete"
+                trusted = seal_status == "complete"
                 timestamp = _now()
                 payload = {
                     **_load_json(row["payload_json"], {}),
@@ -728,12 +936,22 @@ class ApplicationRegistryProjection:
                     or None,
                     "shutdown_reason": str(shutdown_reason or "").strip() or None,
                     "shutdown_scope": str(shutdown_scope or "").strip() or None,
-                    "seal_status": "complete" if trusted else "integrity_failed",
+                    "seal_status": seal_status,
                     "trusted": trusted,
+                    "pending_navigation_intents": pending_navigation,
                     "source_watermark": source_watermark,
                     "projection_digest": projection_digest,
                     "integrity": str(integrity),
                     "checkpoint": list(checkpoint) if checkpoint is not None else None,
+                    "timings_ms": {
+                        "mutation_lock_wait": mutation_lock_wait_ms,
+                        "sqlite_open": sqlite_open_ms,
+                        "source_watermark": source_watermark_ms,
+                        "projection_digest": projection_digest_ms,
+                        "integrity_check": integrity_check_ms,
+                        "checkpoint": checkpoint_ms,
+                        "pending_navigation": pending_navigation_ms,
+                    },
                     "sealed_at": timestamp,
                     "completed_at": timestamp,
                 }
@@ -928,10 +1146,20 @@ class ApplicationRegistryProjection:
                 SELECT ps.source_id, ps.content_digest, ps.schema_digest,
                        ps.validation_status, ps.payload_json AS source_payload_json,
                        ai.payload_digest AS application_payload_digest,
-                       ai.payload_json AS application_payload_json
+                       ai.payload_json AS application_payload_json,
+                       vr.validator_version AS validation_validator_version,
+                       vr.checked_digest AS validation_checked_digest,
+                       vr.status AS validation_report_status,
+                       vr.last_known_good_digest AS validation_last_known_good_digest
                 FROM projection_source ps
                 LEFT JOIN application_index ai
                   ON ai.source_kind=? AND ai.source_id=ps.source_id
+                LEFT JOIN validation_report vr
+                  ON vr.report_id=(
+                      SELECT report_id FROM validation_report
+                      WHERE source_id=ps.source_id
+                      ORDER BY checked_at DESC, rowid DESC LIMIT 1
+                  )
                 WHERE ps.source_kind=?
                 """,
                 (application_source_kind, manifest_source_kind),
@@ -951,6 +1179,10 @@ class ApplicationRegistryProjection:
                     else None
                 ),
                 "payload_digest": row["application_payload_digest"],
+                "validator_version": row["validation_validator_version"],
+                "validation_checked_digest": row["validation_checked_digest"],
+                "validation_report_status": row["validation_report_status"],
+                "validation_last_known_good_digest": row["validation_last_known_good_digest"],
             }
         return cache
 
@@ -1049,6 +1281,7 @@ class ApplicationRegistryProjection:
         scanned = 0
         reused = 0
         changed = 0
+        manifest_parse_validation_ms = 0.0
         cached_sources = (
             self._project_rebuild_cache(
                 application_source_kind=application_source_kind,
@@ -1081,6 +1314,12 @@ class ApplicationRegistryProjection:
                         "reused": reused,
                         "changed": changed,
                         "allow_reuse": bool(allow_reuse),
+                        "timings_ms": {
+                            "manifest_parse_validation": round(
+                                manifest_parse_validation_ms, 3
+                            ),
+                        },
+                        "manifest_parse_validation_calls": changed,
                     },
                     action=action,
                     application_source_kind=application_source_kind,
@@ -1100,6 +1339,10 @@ class ApplicationRegistryProjection:
                     and cached.get("source")
                     and cached.get("content_digest") == source_digest
                     and cached.get("schema_digest") == schema_digest
+                    and cached.get("validator_version") == validator_version
+                    and cached.get("validation_checked_digest") == source_digest
+                    and cached.get("validation_report_status")
+                    == cached.get("validation_status")
                 ):
                     source_payload = dict(cached.get("source") or {})
                     source_payload.update(
@@ -1156,7 +1399,13 @@ class ApplicationRegistryProjection:
                             )
                         continue
                 changed += 1
-                project = dict(parser(raw, schema_bytes))
+                parser_started = time.perf_counter()
+                try:
+                    project = dict(parser(raw, schema_bytes))
+                finally:
+                    manifest_parse_validation_ms += (
+                        time.perf_counter() - parser_started
+                    ) * 1000.0
                 project_id = str(project.get("id") or manifest_path.parent.name).strip()
                 row_payload = _project_row(
                     project,
@@ -1234,6 +1483,17 @@ class ApplicationRegistryProjection:
                     "payload_digest": None,
                     "error": error,
                 }
+                cached = cached_sources.get(source_id) or {}
+                last_known_good_digest = str(
+                    cached.get("validation_last_known_good_digest") or ""
+                ).strip() or None
+                if (
+                    last_known_good_digest is None
+                    and cached.get("validation_status") == "valid"
+                    and cached.get("validation_report_status") == "valid"
+                    and cached.get("validation_checked_digest") == cached.get("content_digest")
+                ):
+                    last_known_good_digest = str(cached.get("content_digest") or "").strip() or None
                 validation_rows.append(
                     self._validation_report(
                         source_id=source_id,
@@ -1242,6 +1502,7 @@ class ApplicationRegistryProjection:
                         checked_digest=source_digest,
                         checked_at=observed_at,
                         errors=[error],
+                        last_known_good_digest=last_known_good_digest,
                     )
                 )
             source_rows.append(source_payload)
@@ -1264,6 +1525,12 @@ class ApplicationRegistryProjection:
                 "reused": reused,
                 "changed": changed,
                 "allow_reuse": bool(allow_reuse),
+                "timings_ms": {
+                    "manifest_parse_validation": round(
+                        manifest_parse_validation_ms, 3
+                    ),
+                },
+                "manifest_parse_validation_calls": changed,
             },
             action=action,
             application_source_kind=application_source_kind,
@@ -1317,6 +1584,11 @@ class ApplicationRegistryProjection:
         with mutation_lock(self.lock_path):
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
+                self.invalidate_closed_epoch(con)
+                previous = con.execute(
+                    "SELECT payload_digest FROM application_index WHERE source_kind=? AND application_id=?",
+                    (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+                ).fetchone()
                 self._delete_development_project(con, project_id)
                 self._upsert_source(con, source_payload)
                 self._insert_project(
@@ -1351,6 +1623,10 @@ class ApplicationRegistryProjection:
                         last_known_good_digest=source_digest,
                     ),
                 )
+                if previous is None or previous[0] != payload_digest:
+                    from .applications.registry_catalog import advance_desktop_cut
+
+                    advance_desktop_cut(con, development=True)
                 con.commit()
         return payload
 
@@ -1361,6 +1637,11 @@ class ApplicationRegistryProjection:
         with mutation_lock(self.lock_path):
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
+                self.invalidate_closed_epoch(con)
+                previous = con.execute(
+                    "SELECT 1 FROM application_index WHERE source_kind=? AND application_id=?",
+                    (DEVELOPMENT_PROJECT_SOURCE_KIND, token),
+                ).fetchone()
                 self._delete_development_project(con, token)
                 con.execute(
                     """
@@ -1369,6 +1650,10 @@ class ApplicationRegistryProjection:
                     """,
                     (DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, f"project:{token}"),
                 )
+                if previous is not None:
+                    from .applications.registry_catalog import advance_desktop_cut
+
+                    advance_desktop_cut(con, development=True)
                 con.commit()
 
     def rebuild_application_store(
@@ -1378,25 +1663,61 @@ class ApplicationRegistryProjection:
         operation_id: str | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
     ) -> dict[str, Any]:
+        # This repair also writes the shared definition/component indexes.
+        # Do not replace newer owner-driven rows with an older file snapshot.
+        lock_path = getattr(store, "lock_path", None)
+        if lock_path is not None:
+            with mutation_lock(lock_path, timeout_s=30.0):
+                was_current = self.navigation.invalidate_for_repair()
+                record = self._rebuild_application_store(
+                    store, operation_id=operation_id, validator_version=validator_version,
+                )
+                if was_current:
+                    # The legacy repair also expands route-independent
+                    # permission/role history. Re-establish the compact
+                    # current header/selection cut from actual owners.
+                    self.navigation.rebuild(store)
+                return record
+        return self._rebuild_application_store(
+            store, operation_id=operation_id, validator_version=validator_version,
+        )
+
+    def _rebuild_application_store(
+        self,
+        store: Any,
+        *,
+        operation_id: str | None,
+        validator_version: str,
+    ) -> dict[str, Any]:
         op_id = str(operation_id or _operation_id("store_rebuild")).strip()
         started_at = _now()
         source_root = str(
             Path(getattr(store, "root", self.root)).expanduser().resolve()
         )
+        phase_started = time.perf_counter()
         applications = list(store.list_applications())
+        application_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
+        phase_started = time.perf_counter()
         installations = {
             str(_field(item, "application_id") or ""): item
             for item in store.list_installations()
             if str(_field(item, "status") or "") != "removed"
         }
+        installation_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         runtime_selections: dict[str, list[Any]] = {}
+        phase_started = time.perf_counter()
         for selection in store.list_runtime_selections():
             runtime_selections.setdefault(
                 str(_field(selection, "application_id") or ""), []
             ).append(selection)
+        runtime_selection_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         rows: list[dict[str, Any]] = []
         source_rows: list[dict[str, Any]] = []
         validation_rows: list[dict[str, Any]] = []
+        channel_read_ms = 0.0
+        release_read_ms = 0.0
+        releases_read = 0
+        row_transform_started = time.perf_counter()
         for application in applications:
             application_payload = _record_payload(application)
             if application_payload is None:
@@ -1416,11 +1737,15 @@ class ApplicationRegistryProjection:
                 )
                 if payload is not None
             ]
+            phase_started = time.perf_counter()
             try:
                 channels_payload = store.get_channels(application_id)
                 channels = dict(channels_payload.get("channels") or {})
             except Exception:
                 channels = {}
+            finally:
+                channel_read_ms += (time.perf_counter() - phase_started) * 1000.0
+            phase_started = time.perf_counter()
             try:
                 releases_payload = [
                     payload
@@ -1432,6 +1757,9 @@ class ApplicationRegistryProjection:
                 ]
             except Exception:
                 releases_payload = []
+            finally:
+                release_read_ms += (time.perf_counter() - phase_started) * 1000.0
+            releases_read += len(releases_payload)
             display = (
                 application_payload.get("display")
                 if isinstance(application_payload.get("display"), Mapping)
@@ -1528,9 +1856,22 @@ class ApplicationRegistryProjection:
                     "source_id": source_id,
                 }
             )
+        row_transform_inclusive_ms = round(
+            (time.perf_counter() - row_transform_started) * 1000.0, 3
+        )
+        registry_lock_started = time.perf_counter()
         with mutation_lock(self.lock_path):
-            with self._connect() as con:
+            registry_lock_wait_ms = round(
+                (time.perf_counter() - registry_lock_started) * 1000.0, 3
+            )
+            sqlite_open_started = time.perf_counter()
+            connection = self._connect()
+            sqlite_open_ms = round(
+                (time.perf_counter() - sqlite_open_started) * 1000.0, 3
+            )
+            with connection as con:
                 con.execute("BEGIN IMMEDIATE")
+                projection_materialization_started = time.perf_counter()
                 with self._ignore_missing_fts(con):
                     con.execute(
                         """
@@ -1582,10 +1923,18 @@ class ApplicationRegistryProjection:
                     )
                 for report in validation_rows:
                     self._insert_validation_report(con, report)
+                projection_materialization_ms = round(
+                    (time.perf_counter() - projection_materialization_started) * 1000.0,
+                    3,
+                )
+                projection_seal_started = time.perf_counter()
                 source_watermark = self._source_watermark(
                     con, APPLICATION_STORE_RECORD_SOURCE_KIND
                 )
                 projection_digest = self._projection_digest(con)
+                projection_seal_ms = round(
+                    (time.perf_counter() - projection_seal_started) * 1000.0, 3
+                )
                 completed_at = _now()
                 record = {
                     "schema": "adaos.application.registry_projection_journal.v1",
@@ -1600,7 +1949,20 @@ class ApplicationRegistryProjection:
                     "projection_digest": projection_digest,
                     "scanned": len(applications),
                     "indexed": len(rows),
+                    "releases_read": releases_read,
                     "invalid": 0,
+                    "timings_ms": {
+                        "application_list": application_list_ms,
+                        "installation_list": installation_list_ms,
+                        "runtime_selection_list": runtime_selection_list_ms,
+                        "channel_reads": round(channel_read_ms, 3),
+                        "release_reads": round(release_read_ms, 3),
+                        "row_transform_inclusive": row_transform_inclusive_ms,
+                        "registry_lock_wait": registry_lock_wait_ms,
+                        "sqlite_open": sqlite_open_ms,
+                        "projection_materialization": projection_materialization_ms,
+                        "projection_seal": projection_seal_ms,
+                    },
                 }
                 con.execute(
                     """
@@ -1731,6 +2093,34 @@ class ApplicationRegistryProjection:
                 tuple(params),
             ).fetchall()
         return [deepcopy(_load_json(row["payload_json"], {})) for row in rows]
+
+    def workspace_projects_by_ids(
+        self, project_ids: Sequence[str], *, include_hidden: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Exact projected project metadata for the already selected page."""
+        identities = tuple(sorted({str(value).strip() for value in project_ids if str(value).strip()}))
+        if not identities or not self.db_path.is_file():
+            return []
+        result = []
+        try:
+            with closing(sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=ro",
+                                         uri=True, timeout=0.25)) as con:
+                con.row_factory = sqlite3.Row
+                con.execute("BEGIN")
+                for start in range(0, len(identities), 500):
+                    batch = identities[start:start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    visibility = "" if include_hidden else " AND visibility!='hidden'"
+                    rows = con.execute(
+                        f"""SELECT payload_json FROM application_index
+                           WHERE source_kind=? AND validation_status='valid'
+                             AND application_id IN ({placeholders}){visibility}""",
+                        (WORKSPACE_PROJECT_SOURCE_KIND, *batch),
+                    ).fetchall()
+                    result.extend(_load_json(row["payload_json"], {}) for row in rows)
+        except sqlite3.DatabaseError as exc:
+            raise ApplicationRegistryProjectionError("workspace project projection unavailable") from exc
+        return result
 
     def get_development_project(self, project_id: str) -> dict[str, Any] | None:
         with self._connect() as con:
@@ -1936,7 +2326,213 @@ class ApplicationRegistryProjection:
 
     def diagnostics(self) -> dict[str, Any]:
         started = time.perf_counter()
-        with self._connect() as con:
+        try:
+            return self._diagnostics_payload(started=started)
+        except sqlite3.DatabaseError as exc:
+            return self._unavailable_diagnostics(exc, started=started)
+
+    def _unavailable_diagnostics(
+        self, exc: sqlite3.DatabaseError, *, started: float,
+    ) -> dict[str, Any]:
+        reason = self._snapshot_database_error_reason(exc)
+        evidence = self._record_snapshot_failure_evidence(reason=reason, error=exc)
+        invalid = reason == "sqlite_database_invalid"
+        status = "invalid" if invalid else "degraded"
+        projection_status = "invalid" if invalid else "untrusted_rebuild"
+        trust = {
+            "trusted_snapshot": False,
+            "reason": reason,
+            "projection_status": projection_status,
+        }
+        return {
+            "schema": "adaos.application.registry_projection.diagnostics.v1",
+            "db_path": str(self.db_path),
+            "schema_version": APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION,
+            "trusted_snapshot": trust,
+            "runtime_start_snapshot_trust": dict(trust),
+            "projection_status": projection_status,
+            "startup_status": status,
+            "startup_status_reason": reason,
+            "diagnostics_available": False,
+            "diagnostics_error": _bounded_error(exc),
+            "snapshot_failure_evidence": evidence,
+            "navigation": {
+                "status": "unavailable",
+                "pending_intents": None,
+                "process_lookup_counts": {},
+            },
+            "epoch": None,
+            "seal_receipt": None,
+            "source_counts": [],
+            "application_counts": [],
+            "validation_counts": {},
+            "builder_catalog_file_metadata": {"status": "not_read"},
+            "stale_rows": [],
+            "recent_operations": [],
+            "query_sources": {
+                "development_project_list": "unavailable",
+                "development_project_detail": "unavailable",
+                "development_component_owner": "unavailable",
+                "workspace_project_list": "unavailable",
+                "application_installed_summaries": "unavailable",
+                "application_release_channels": "unavailable",
+                "authoritative_sources": [
+                    "dev_project_manifest",
+                    "workspace_project_manifest",
+                    "application_store_record",
+                    "federated_application_fact",
+                ],
+            },
+            "query_ms": round((time.perf_counter() - started) * 1000.0, 3),
+        }
+
+    @staticmethod
+    def _snapshot_database_error_reason(exc: sqlite3.DatabaseError) -> str:
+        error_code = getattr(exc, "sqlite_errorcode", None)
+        base_error_code = int(error_code) & 0xFF if error_code is not None else None
+        error_text = str(exc).casefold()
+        invalid = base_error_code in {
+            getattr(sqlite3, "SQLITE_CORRUPT", -1),
+            getattr(sqlite3, "SQLITE_NOTADB", -1),
+        } or any(
+            marker in error_text
+            for marker in ("database disk image is malformed", "file is not a database")
+        )
+        return "sqlite_database_invalid" if invalid else "registry_projection_database_unavailable"
+
+    def _load_snapshot_failure_evidence(self) -> dict[str, Any] | None:
+        path = self.snapshot_failure_evidence_path
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            if path.stat().st_size > SNAPSHOT_FAILURE_EVIDENCE_MAX_BYTES:
+                return {"status": "unavailable", "reason": "evidence_record_too_large"}
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return {"status": "unavailable", "reason": "evidence_record_unreadable"}
+        if not isinstance(payload, Mapping) or payload.get("schema") != (
+            "adaos.application.registry_snapshot_failure_evidence.v1"
+        ):
+            return {"status": "unavailable", "reason": "evidence_record_invalid"}
+        observations = payload.get("observations")
+        if not isinstance(observations, list):
+            return {"status": "unavailable", "reason": "evidence_record_invalid"}
+        return {
+            "status": "retained",
+            "observations": [
+                dict(item) for item in observations[-8:] if isinstance(item, Mapping)
+            ],
+        }
+
+    def _record_snapshot_failure_evidence(
+        self,
+        *,
+        reason: str,
+        error: sqlite3.DatabaseError | None = None,
+        integrity_result: str | None = None,
+    ) -> dict[str, Any]:
+        path = self.snapshot_failure_evidence_path
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            stat = self.db_path.stat()
+            database = {
+                "file_name": self.db_path.name,
+                "size_bytes": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        except OSError as exc:
+            database = {
+                "file_name": self.db_path.name,
+                "stat_error": type(exc).__name__,
+            }
+
+        error_code = getattr(error, "sqlite_errorcode", None) if error else None
+        error_name = getattr(error, "sqlite_errorname", None) if error else None
+        error_text = _bounded_error(error)[:256] if error else None
+        fingerprint = _digest(
+            {
+                "reason": reason,
+                "database": database,
+                "sqlite_errorcode": error_code,
+                "sqlite_errorname": error_name,
+                "integrity_result": str(integrity_result or "")[:256],
+            }
+        )
+        try:
+            payload: dict[str, Any] = {
+                "schema": "adaos.application.registry_snapshot_failure_evidence.v1",
+                "observations": [],
+            }
+            if path.is_file() and not path.is_symlink():
+                if path.stat().st_size > SNAPSHOT_FAILURE_EVIDENCE_MAX_BYTES:
+                    return {
+                        "status": "unavailable",
+                        "record_id": fingerprint,
+                        "reason": "evidence_record_too_large",
+                    }
+                try:
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError):
+                    existing = None
+                if (
+                    isinstance(existing, Mapping)
+                    and existing.get("schema") == payload["schema"]
+                    and isinstance(existing.get("observations"), list)
+                ):
+                    payload["observations"] = [
+                        dict(item)
+                        for item in existing["observations"]
+                        if isinstance(item, Mapping)
+                    ][-8:]
+
+            observations = payload["observations"]
+            if not any(item.get("record_id") == fingerprint for item in observations):
+                observations.append(
+                    {
+                        "record_id": fingerprint,
+                        "observed_at": _now(),
+                        "reason": reason,
+                        "database": database,
+                        "sqlite_errorcode": error_code,
+                        "sqlite_errorname": error_name,
+                        "integrity_result": str(integrity_result or "")[:256] or None,
+                        "error": error_text,
+                    }
+                )
+                payload["observations"] = observations[-8:]
+                temporary = self.root / f".snapshot-failure-evidence.{uuid.uuid4().hex}.tmp"
+                descriptor = os.open(
+                    temporary,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+                try:
+                    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+                        stream.write(_json_pretty(payload))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temporary, path)
+                finally:
+                    try:
+                        temporary.unlink()
+                    except FileNotFoundError:
+                        pass
+            retained = self._load_snapshot_failure_evidence()
+            return {
+                "status": "retained" if retained else "unavailable",
+                "record_id": fingerprint,
+                "observation_count": len(payload["observations"]),
+                **({"reason": retained.get("reason")} if retained and retained.get("reason") else {}),
+            }
+        except OSError as exc:
+            return {
+                "status": "unavailable",
+                "record_id": fingerprint,
+                "reason": type(exc).__name__,
+            }
+
+    def _diagnostics_payload(self, *, started: float) -> dict[str, Any]:
+        with closing(self._connect()) as con:
             source_counts = con.execute(
                 """
                 SELECT source_kind, validation_status, COUNT(*) AS count
@@ -1990,6 +2586,10 @@ class ApplicationRegistryProjection:
             and str(epoch.get("shutdown_kind") or "") == "graceful"
             else None
         )
+        navigation = self.navigation.diagnostics()
+        startup_status, startup_status_reason = _application_registry_startup_status(
+            trust, runtime_start_trust, navigation,
+        )
         return {
             "schema": "adaos.application.registry_projection.diagnostics.v1",
             "db_path": str(self.db_path),
@@ -1997,6 +2597,12 @@ class ApplicationRegistryProjection:
             "trusted_snapshot": trust,
             "runtime_start_snapshot_trust": runtime_start_trust,
             "projection_status": trust.get("projection_status", "warming"),
+            "startup_status": startup_status,
+            "startup_status_reason": startup_status_reason,
+            "diagnostics_available": True,
+            "diagnostics_error": None,
+            "snapshot_failure_evidence": self._load_snapshot_failure_evidence(),
+            "navigation": navigation,
             "epoch": epoch,
             "seal_receipt": seal_receipt,
             "source_counts": [
@@ -2130,6 +2736,10 @@ class ApplicationRegistryProjection:
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
                 if status == "completed":
+                    self.invalidate_closed_epoch(con)
+                    from .applications.registry_catalog import advance_desktop_cut, project_launcher_witness
+
+                    previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
                         con.execute(
                             """
@@ -2194,6 +2804,14 @@ class ApplicationRegistryProjection:
                         )
                     for report in validation_rows:
                         self._insert_validation_report(con, report)
+                    if previous_projects != project_launcher_witness(con, application_source_kind):
+                        advance_desktop_cut(con, development=application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND)
+                        if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:
+                            # The compact Application page merges Workspace
+                            # compatibility rows in this same database.
+                            con.execute(
+                                "UPDATE application_navigation_state SET generation=generation+1 WHERE singleton=1"
+                            )
                 source_watermark = self._source_watermark(con, manifest_source_kind)
                 projection_digest = self._projection_digest(con)
                 completed_at = _now()
@@ -2391,6 +3009,9 @@ class ApplicationRegistryProjection:
             """,
             row_values,
         )
+        from .applications.registry_catalog import update_header_columns
+
+        update_header_columns(con, source_kind, application_id, title, description)
         rowid = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
             (source_kind, application_id),
@@ -2483,6 +3104,10 @@ class ApplicationRegistryProjection:
                 _json_pretty(dict(payload)),
             ),
         )
+        from .applications.registry_catalog import update_header_columns
+
+        update_header_columns(con, APPLICATION_STORE_SOURCE_KIND, application_id, title, description,
+                              definition=payload.get("application"))
         rowid = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
             (APPLICATION_STORE_SOURCE_KIND, application_id),

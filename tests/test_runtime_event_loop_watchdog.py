@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import threading
+import time
+
+import pytest
 
 from adaos.services import incident_registry, reliability
 from adaos.services import runtime_event_loop_watchdog as watchdog_module
@@ -23,6 +27,104 @@ class _DelayedLoop:
 
     def call_soon_threadsafe(self, callback) -> None:
         threading.Timer(self.delay_s, callback).start()
+
+
+@pytest.mark.asyncio
+async def test_lag_sampling_continues_while_diagnostic_worker_is_blocked(monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    samples = []
+
+    def evidence(**kwargs):
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(watchdog_module, "record_runtime_event_loop_lag", evidence)
+    monkeypatch.setattr(watchdog_module, "record_runtime_event_loop_lag_sample", lambda **kw: samples.append(kw))
+    monitor = asyncio.create_task(watchdog_module.monitor_runtime_event_loop_lag(
+        interval_sec=.01, threshold_ms=5, report_interval_sec=30,
+    ))
+    try:
+        await asyncio.sleep(.02)
+        time.sleep(.06)  # one bounded synthetic scheduling stall
+        assert await asyncio.to_thread(started.wait, 3)
+        before = len(samples)
+        deadline = asyncio.get_running_loop().time() + 2
+        while len(samples) < before + 3 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(.01)
+        assert len(samples) >= before + 3
+        assert not release.is_set()
+    finally:
+        release.set()
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+
+
+def test_watchdog_ack_timestamp_excludes_slow_observer_and_evidence(monkeypatch) -> None:
+    observed = threading.Event()
+    evidence_started = threading.Event()
+    evidence_release = threading.Event()
+    probes = []
+    callbacks = []
+
+    class HeldLoop:
+        def call_soon_threadsafe(self, callback):
+            callbacks.append(callback)
+
+    def sample_stack(_thread_id):
+        # The owner executes the pending ACK while the observer is sampling.
+        # Further observer work must not be counted as owner-loop latency.
+        if callbacks:
+            callbacks.pop(0)()
+        time.sleep(.15)
+        return [{"filename": "fixture.py", "lineno": 1, "function": "held"}]
+
+    def report(**kwargs):
+        evidence_started.set()
+        assert evidence_release.wait(5)
+
+    def probe(**kwargs):
+        probes.append(kwargs)
+        if kwargs.get("completed_stall"):
+            observed.set()
+
+    monkeypatch.setattr(watchdog_module, "_stack_frames", sample_stack)
+    monkeypatch.setattr(watchdog_module, "record_runtime_event_loop_stall", report)
+    monkeypatch.setattr(watchdog_module, "record_runtime_event_loop_watchdog_probe", probe)
+    monkeypatch.setattr(watchdog_module, "latest_process_activity_sample", lambda: {})
+    monkeypatch.setattr(watchdog_module, "set_runtime_event_loop_watchdog_state", lambda **kw: {})
+    watchdog = watchdog_module.RuntimeEventLoopWatchdog(
+        loop=HeldLoop(), loop_thread_id=threading.get_ident(),  # type: ignore[arg-type]
+        config=watchdog_module.RuntimeEventLoopWatchdogConfig(interval_sec=.05, threshold_ms=10),
+    )
+    watchdog.start()
+    try:
+        assert observed.wait(3)
+        assert evidence_started.wait(3)
+        completed = next(p for p in probes if p.get("completed_stall"))
+        assert completed["observer_delay_ms"] >= 100
+        assert completed["elapsed_ms"] < completed["observer_delay_ms"]
+        assert not evidence_release.is_set()
+    finally:
+        evidence_release.set()
+        watchdog.stop()
+
+
+def test_event_loop_telemetry_does_not_wait_for_channel_projection_lock() -> None:
+    completed = threading.Event()
+
+    def sample():
+        reliability.record_runtime_event_loop_lag_sample(lag_ms=1, interval_sec=1, threshold_ms=250)
+        reliability.record_runtime_event_loop_watchdog_probe(elapsed_ms=1, stalled=False)
+        completed.set()
+
+    with reliability._LOCK:
+        thread = threading.Thread(target=sample)
+        thread.start()
+        assert completed.wait(3)
+    thread.join(3)
+    assert not thread.is_alive()
 
 
 def test_watchdog_captures_loop_stack_while_probe_is_unacknowledged(monkeypatch) -> None:

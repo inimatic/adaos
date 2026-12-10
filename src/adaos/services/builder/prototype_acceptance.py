@@ -133,9 +133,8 @@ def _visual_checks(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return checks
 
 
-def build_prototype_acceptance(
+def assess_prototype(
     *,
-    acceptance_id: str,
     project_ref: str,
     change_id: str,
     revision: str,
@@ -152,11 +151,14 @@ def build_prototype_acceptance(
     intent: Mapping[str, Any] | None = None,
     prototype_brief: Mapping[str, Any] | None = None,
     meaning_evidence: Mapping[str, Any] | None = None,
-    accepted_at: str | None = None,
 ) -> dict[str, Any]:
-    """Build acceptance only after deterministic, behavioral, and visual checks pass."""
+    """Validate observations against the executable prototype without recording a verdict."""
+
+    from .prototype_stage import is_initial_canvas
 
     _validate("webui.v1.schema.json", webui, label="prototype WebUI")
+    if is_initial_canvas(webui):
+        raise BuilderWorkflowError("The initial canvas has no authored prototype to review")
     if prototype_builder_metadata(webui).get("capability_gaps"):
         raise BuilderWorkflowError("prototype acceptance has unresolved platform capability gaps")
     if any(value is not None for value in (intent, prototype_brief, meaning_evidence)) and not all(
@@ -201,18 +203,13 @@ def build_prototype_acceptance(
     cbs_intent = prototype_cbs_intent(webui)
     if cbs_intent is not None:
         cbs_intent = validate_cbs_intent(cbs_intent)
-    timestamp = str(accepted_at or datetime.now(timezone.utc).isoformat()).strip()
     payload: dict[str, Any] = {
-        "schema": PROTOTYPE_ACCEPTANCE_SCHEMA,
-        "acceptance_id": str(acceptance_id).strip(),
         "project_ref": str(project_ref).strip(),
         "change_id": str(change_id).strip(),
         "revision": str(revision).strip(),
         "webui_digest": prototype_webui_digest(webui),
         "request_digest": canonical_payload_digest({"request": str(request)}),
         "reviewer": copy.deepcopy(dict(reviewer)),
-        "decision": "accepted",
-        "acceptance_stage": "prototype",
         "automation_requirements": prototype_automation_requirements(webui),
         "deterministic_evaluation": copy.deepcopy(dict(evaluation)),
         "prototype_resources": [
@@ -220,12 +217,26 @@ def build_prototype_acceptance(
         ],
         "behavior_checks": checks,
         "visual_checks": visuals,
-        "accepted_at": timestamp,
     }
     if cbs_intent is not None:
         payload["cbs_intent"] = cbs_intent
     if meaning_evidence is not None:
         payload['admitted_meaning'] = copy.deepcopy(dict(meaning_evidence))
+    schema = _schema("builder.prototype_acceptance.v1.schema.json")
+    try:
+        Draft202012Validator({**schema, "required": [key for key in schema["required"] if key not in {
+            "schema", "acceptance_id", "accepted_at", "decision", "digest"}]}).validate(payload)
+    except ValidationError as exc:
+        location = ".".join(str(item) for item in exc.absolute_path)
+        raise BuilderWorkflowError(f"Invalid prototype review evidence at {location}: {exc.message}") from exc
+    return payload
+
+
+def acceptance_from_assessment(assessment: Mapping[str, Any], *, acceptance_id: str,
+                               accepted_at: str | None = None) -> dict[str, Any]:
+    payload = {**copy.deepcopy(dict(assessment)), "schema": PROTOTYPE_ACCEPTANCE_SCHEMA,
+               "acceptance_id": str(acceptance_id).strip(), "decision": "accepted",
+               "acceptance_stage": "prototype", "accepted_at": str(accepted_at or datetime.now(timezone.utc).isoformat()).strip()}
     payload["digest"] = canonical_payload_digest(payload)
     _validate(
         "builder.prototype_acceptance.v1.schema.json",
@@ -233,6 +244,11 @@ def build_prototype_acceptance(
         label="prototype acceptance",
     )
     return payload
+
+
+def build_prototype_acceptance(*, acceptance_id: str, accepted_at: str | None = None, **inputs) -> dict[str, Any]:
+    """Build acceptance only after deterministic, behavioral, and visual checks pass."""
+    return acceptance_from_assessment(assess_prototype(**inputs), acceptance_id=acceptance_id, accepted_at=accepted_at)
 
 
 def admit_prototype_acceptance(

@@ -1,0 +1,471 @@
+"""Current Application catalog headers in the existing APREG application_index.
+
+Domain records are still authoritative. These compact headers prepare
+filter/order/page membership before any release, operation, placement or
+publisher model is expanded. Workspace-project compatibility is explicitly
+merged after the aggregate sequence, preserving the existing SDK ordering.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import sqlite3
+from typing import Any, Mapping, Sequence
+
+from adaos.domain.application_access import canonical_payload_digest
+from adaos.services.application_registry_projection import (
+    APPLICATION_STORE_RECORD_SOURCE_KIND,
+    APPLICATION_STORE_SOURCE_KIND,
+    WORKSPACE_PROJECT_SOURCE_KIND,
+    _source_identity,
+)
+from adaos.domain.application import RuntimeSelection, utc_now
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogCandidates:
+    application_ids: tuple[str, ...]
+    workspace_projects: tuple[dict[str, Any], ...]
+    local_publisher_definition: dict[str, Any] | None
+    generation: int
+    release_refs: tuple[tuple[str, str], ...] = ()
+    release_summaries: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    epoch_id: str = ""
+    change_epoch_id: str = ""
+    change_sequence: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogSummaryPage:
+    """Current Application membership cut plus detached consumer models."""
+
+    models: tuple[dict[str, Any], ...]
+    epoch_id: str
+    generation: int
+    change_epoch_id: str = ""
+    change_sequence: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopInstallationFact:
+    application_id: str
+    installed_release_digest: str
+    revision: int
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopInventory:
+    installations: tuple[DesktopInstallationFact, ...]
+    selections: tuple[RuntimeSelection, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleDefinitionFact:
+    application_id: str
+    revision: int
+    publisher_ref: str
+    publisher: dict[str, Any]
+
+
+def lifecycle_definition_facts(con: sqlite3.Connection) -> tuple[LifecycleDefinitionFact, ...]:
+    """Prepared definition metadata for the periodic non-authorizing observer."""
+    result = []
+    for row in con.execute("""SELECT application_id,definition_revision,
+        json_extract(payload_json,'$.application.application_id'),
+        json_extract(payload_json,'$.application.revision'),
+        json_extract(payload_json,'$.application.publisher_ref'),
+        json_extract(payload_json,'$.application.publisher')
+        FROM application_index WHERE source_kind=? AND validation_status='valid'
+        ORDER BY application_id""", (APPLICATION_STORE_SOURCE_KIND,)):
+        app_id, revision, bound_id, bound_revision, publisher_ref, raw = tuple(row)
+        if app_id != bound_id or type(revision) is not int or revision != bound_revision:
+            raise ValueError("Lifecycle definition observation identity differs from owner header")
+        publisher = json.loads(raw) if raw else {}
+        if not isinstance(publisher, dict):
+            raise ValueError("Lifecycle publisher observation is invalid")
+        result.append(LifecycleDefinitionFact(app_id, revision, str(publisher_ref or ""), publisher))
+    return tuple(result)
+
+
+def ensure_catalog_schema(con: sqlite3.Connection) -> None:
+    state_columns = {row[1] for row in con.execute("PRAGMA table_info(application_navigation_state)")}
+    for name in ("desktop_generation", "desktop_dev_generation"):
+        if name not in state_columns:
+            con.execute(f"ALTER TABLE application_navigation_state ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+    columns = {row[1] for row in con.execute("PRAGMA table_info(application_index)")}
+    for name, declaration in (
+        ("legacy_project_id", "TEXT"),
+        ("owner_application_id", "TEXT"),
+        ("definition_revision", "INTEGER"),
+        ("title_folded", "TEXT NOT NULL DEFAULT ''"),
+        ("description_folded", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in columns:
+            con.execute(f"ALTER TABLE application_index ADD COLUMN {name} {declaration}")
+    con.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS application_index_legacy_identity
+            ON application_index(source_kind, legacy_project_id, application_id);
+        CREATE INDEX IF NOT EXISTS application_index_managed_owner
+            ON application_index(source_kind, owner_application_id, kind, application_id);
+        CREATE INDEX IF NOT EXISTS application_index_catalog_channel
+            ON application_index(source_kind, visibility, stable_release_digest, application_id);
+        CREATE INDEX IF NOT EXISTS application_index_installed_catalog
+            ON application_index(source_kind,application_id)
+            WHERE installed=1 OR local_beta=1;
+        """
+    )
+    # One profile migration, not a query-time traversal of manifests. Repeat
+    # safely if the process stopped between ALTER and backfill.
+    for row in con.execute(
+        "SELECT source_kind,application_id,title,description,payload_json FROM application_index"
+    ).fetchall():
+        source_kind, app_id, title, description, raw = tuple(row)
+        definition = {}
+        if source_kind == APPLICATION_STORE_SOURCE_KIND:
+            try:
+                definition = json.loads(raw).get("application") or {}
+            except (ValueError, AttributeError):
+                pass  # the current owner rebuild replaces this legacy row
+        update_header_columns(con, source_kind, app_id, title, description, definition=definition)
+
+
+def update_header_columns(
+    con: sqlite3.Connection, source_kind: str, application_id: str,
+    title: str, description: str, *, definition: Mapping[str, Any] | None = None,
+) -> None:
+    definition = definition or {}
+    con.execute(
+        """UPDATE application_index SET legacy_project_id=?,owner_application_id=?,
+                  definition_revision=?,title_folded=?,description_folded=?
+           WHERE source_kind=? AND application_id=?""",
+        (
+            definition.get("legacy_project_id") or application_id,
+            definition.get("owner_application_id"),
+            definition.get("revision"),
+            str(title or "").casefold(), str(description or "").casefold(),
+            source_kind, application_id,
+        ),
+    )
+
+
+def _existing(con: sqlite3.Connection, application_id: str) -> dict[str, Any] | None:
+    row = con.execute(
+        """SELECT payload_json FROM application_index WHERE source_kind=? AND application_id=?""",
+        (APPLICATION_STORE_SOURCE_KIND, application_id),
+    ).fetchone()
+    return json.loads(row[0]) if row is not None else None
+
+
+def write_catalog_header(
+    registry, con: sqlite3.Connection, definition: Mapping[str, Any], *,
+    installation: Mapping[str, Any] | None = None,
+    selections: Sequence[Mapping[str, Any]] = (),
+    channels: Mapping[str, Any] | None = None,
+) -> None:
+    from .store import application_definition_record_path
+
+    application_id = str(definition["application_id"])
+    if installation is not None and installation.get("status") == "removed":
+        installation = None
+    display = definition.get("display") or {}
+    channel_values = channels or {}
+    payload = {
+        "schema": "adaos.application.registry_application_summary.v1",
+        "source_kind": APPLICATION_STORE_SOURCE_KIND,
+        "application_id": application_id,
+        "source_ref": f"application:{application_id}",
+        "legacy_project_id": definition.get("legacy_project_id"),
+        "kind": definition.get("kind") or "application",
+        "owner_application_id": definition.get("owner_application_id"),
+        "publisher_ref": definition.get("publisher_ref"),
+        "title": str(display.get("title") or application_id),
+        "description": str(display.get("summary") or ""),
+        "visibility": definition.get("visibility"),
+        "lifecycle": definition.get("lifecycle"),
+        "installed": installation is not None,
+        "local_beta_active": any(item.get("source") == "local_trial" for item in selections),
+        "release_digest": installation.get("installed_release_digest") if installation else None,
+        "channels": {key: channel_values.get(key) for key in ("stable", "prerelease")},
+        "application": dict(definition),
+        "installation": dict(installation) if installation else None,
+        "runtime_selections": list(selections),
+        # Historical release payloads are not a catalog header dependency.
+        "releases": [],
+    }
+    digest = canonical_payload_digest(payload)
+    source_path = application_definition_record_path(registry.state_dir, application_id)
+    source_id = _source_identity(APPLICATION_STORE_RECORD_SOURCE_KIND, source_path)
+    previous = con.execute(
+        "SELECT payload_digest,source_id FROM application_index WHERE source_kind=? AND application_id=?",
+        (APPLICATION_STORE_SOURCE_KIND, application_id),
+    ).fetchone()
+    if previous is not None and previous[0] == digest and previous[1] == source_id:
+        return
+    con.execute(
+        "DELETE FROM projection_source WHERE source_kind=? AND source_ref=? AND source_id!=?",
+        (APPLICATION_STORE_RECORD_SOURCE_KIND, payload["source_ref"], source_id),
+    )
+    now = utc_now()
+    registry._upsert_source(con, {
+        "schema": "adaos.application.registry_projection_source.v1",
+        "source_id": source_id, "source_kind": APPLICATION_STORE_RECORD_SOURCE_KIND,
+        "source_ref": payload["source_ref"], "source_path": str(source_path),
+        "content_digest": digest, "parse_status": "parsed", "validation_status": "valid",
+        "observed_at": now, "validated_at": now, "payload_digest": digest,
+    })
+    registry._insert_application_store_summary(con, payload, source_id=source_id, payload_digest=digest)
+
+
+def update_catalog_definition(registry, con: sqlite3.Connection, application_id: str,
+                              definition: Mapping[str, Any] | None) -> None:
+    if definition is None:
+        with registry._ignore_missing_fts(con):
+            con.execute(
+                """DELETE FROM application_index_fts WHERE rowid IN
+                   (SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?)""",
+                (APPLICATION_STORE_SOURCE_KIND, application_id),
+            )
+        con.execute("DELETE FROM application_index WHERE source_kind=? AND application_id=?",
+                    (APPLICATION_STORE_SOURCE_KIND, application_id))
+        con.execute("DELETE FROM projection_source WHERE source_kind=? AND source_ref=?",
+                    (APPLICATION_STORE_RECORD_SOURCE_KIND, f"application:{application_id}"))
+        return
+    previous = _existing(con, application_id) or {}
+    write_catalog_header(registry, con, definition, installation=previous.get("installation"),
+                         selections=previous.get("runtime_selections") or (),
+                         channels=previous.get("channels"))
+
+
+def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, fact: str, value: Any) -> None:
+    previous = _existing(con, application_id)
+    if previous is None:
+        # Older authority state has not been prepared yet. The explicit
+        # initial reconciliation establishes full header coverage. In a
+        # current profile a nonempty fact without its definition is instead
+        # a dirty obligation, not a successfully observed absent Application.
+        state = con.execute("SELECT ready FROM application_navigation_state WHERE singleton=1").fetchone()
+        if value and state is not None and state[0] == 1:
+            from .registry_navigation import NavigationProjectionUnavailable
+
+            raise NavigationProjectionUnavailable("catalog_definition_unresolved")
+        return
+    previous[fact] = value
+    write_catalog_header(registry, con, previous["application"], installation=previous.get("installation"),
+                         selections=previous.get("runtime_selections") or (),
+                         channels=previous.get("channels"))
+
+
+def clear_catalog_headers(registry, con: sqlite3.Connection) -> None:
+    with registry._ignore_missing_fts(con):
+        con.execute(
+            """DELETE FROM application_index_fts WHERE rowid IN
+               (SELECT rowid FROM application_index WHERE source_kind=?)""",
+            (APPLICATION_STORE_SOURCE_KIND,),
+        )
+    con.execute("DELETE FROM application_index WHERE source_kind=?", (APPLICATION_STORE_SOURCE_KIND,))
+    con.execute("DELETE FROM projection_source WHERE source_kind=?", (APPLICATION_STORE_RECORD_SOURCE_KIND,))
+
+
+def _substring_clause(alias: str) -> str:
+    # Python casefold is prepared at projection time. Preserve SDK substring
+    # semantics (not SQL LIKE wildcard or token-only FTS semantics).
+    return "(" + " OR ".join(
+        f"instr(COALESCE({alias}.{column},''),?)>0"
+        for column in ("application_id", "legacy_project_id", "title_folded", "description_folded")
+    ) + ")"
+
+
+def catalog_candidates(
+    con: sqlite3.Connection, *, generation: int, installed_only: bool,
+    catalog_only: bool, available_only: bool, include_projects: bool,
+    owner_application_id: str, query: str, offset: int, limit: int,
+    local_publisher_ref: str,
+    exact_application_id: str | None = None,
+    exact_project_id: str | None = None,
+    include_workspace_compatibility: bool = True,
+    after_application_id: str | None = None,
+) -> CatalogCandidates:
+    """Page membership in SQL, then decode only requested compatibility rows."""
+    if exact_application_id is not None and exact_project_id is not None:
+        raise ValueError("catalog lookup cannot address both Application and Project")
+    common = ["a.source_kind=?", "a.validation_status='valid'"]
+    common_args: list[Any] = [APPLICATION_STORE_SOURCE_KIND]
+    if installed_only:
+        common.append("(a.installed=1 OR a.local_beta=1)")
+    where = list(common)
+    args = list(common_args)
+    if exact_application_id is not None:
+        where.append("a.application_id=?")
+        args.append(exact_application_id)
+    if after_application_id is not None:
+        if include_workspace_compatibility or offset or exact_application_id is not None:
+            raise ValueError("keyset anchor requires aggregate-only pagination")
+        where.append("a.application_id>?")
+        args.append(after_application_id)
+    if owner_application_id:
+        where.extend(("a.kind='project'", "a.owner_application_id=?"))
+        args.append(owner_application_id)
+    elif not include_projects:
+        where.append("a.kind!='project'")
+    if available_only:
+        where.append("(a.installed=1 OR a.local_beta=1 OR (a.visibility='public' AND COALESCE(a.stable_release_digest,'')!=''))")
+    if catalog_only:
+        where.extend(("a.kind='application'", "a.visibility='public'", "COALESCE(a.stable_release_digest,'')!=''"))
+    if query:
+        where.append(_substring_clause("a"))
+        args.extend([query] * 4)
+    clause = " AND ".join(where)
+    application_rows = () if exact_project_id is not None else con.execute(
+        f"""SELECT a.application_id,a.payload_json FROM application_index a WHERE {clause}
+            ORDER BY a.application_id LIMIT ? OFFSET ?""", (*args, limit, offset),
+    ).fetchall()
+    application_ids = tuple(row[0] for row in application_rows)
+    # Prepare only the display references of the selected page, in its
+    # current membership cut. Exact-id fallback remains available if an
+    # immutable summary is not prepared. Never enumerate release history.
+    release_refs = set()
+    for app_id, raw in application_rows:
+        header = json.loads(raw)
+        digests = set((header.get("channels") or {}).values())
+        digests.add((header.get("installation") or {}).get("installed_release_digest"))
+        digests.update(item.get("release_digest") for item in header.get("runtime_selections") or ())
+        release_refs.update((app_id, str(digest)) for digest in digests if digest)
+    projects: tuple[dict[str, Any], ...] = ()
+    local_definition = None
+    # The historical compatibility sequence follows aggregate models, and
+    # is excluded by the catalog or managed-project filter.
+    if exact_project_id is not None and include_workspace_compatibility:
+        claim_predicate = (
+            f"NOT EXISTS(SELECT 1 FROM application_index a WHERE {' AND '.join(common)} "
+            "AND (a.application_id=w.application_id OR a.legacy_project_id=w.application_id))"
+        )
+        row = con.execute(
+            f"""SELECT w.payload_json FROM application_index w
+                WHERE w.source_kind=? AND w.application_id=? AND w.validation_status='valid'
+                  AND w.visibility!='hidden' AND {claim_predicate} LIMIT 1""",
+            (WORKSPACE_PROJECT_SOURCE_KIND, exact_project_id, *common_args),
+        ).fetchone()
+        projects = (json.loads(row[0]),) if row is not None else ()
+    elif (include_workspace_compatibility and len(application_ids) < limit and not catalog_only
+            and not owner_application_id and exact_application_id is None and exact_project_id is None):
+        aggregate_count = con.execute(
+            f"SELECT count(*) FROM application_index a WHERE {clause}", args,
+        ).fetchone()[0]
+        compat_offset = max(0, offset - aggregate_count)
+        compat_where = [
+            f"""NOT EXISTS(SELECT 1 FROM application_index a WHERE {" AND ".join(common)}
+                  AND (a.application_id=w.application_id OR a.legacy_project_id=w.application_id))"""
+        ]
+        compat_args = list(common_args)
+        if query:
+            compat_where.append(_substring_clause("w"))
+            compat_args.extend([query] * 4)
+        projects = tuple(json.loads(row[0]) for row in con.execute(
+            f"""WITH workspace_rows AS (
+                   SELECT * FROM application_index WHERE source_kind=?
+                     AND validation_status='valid' AND visibility!='hidden'
+                   ORDER BY application_id COLLATE NOCASE LIMIT 5000
+               )
+               SELECT w.payload_json FROM workspace_rows w
+               WHERE {" AND ".join(compat_where)}
+               ORDER BY w.application_id COLLATE NOCASE LIMIT ? OFFSET ?""",
+            (WORKSPACE_PROJECT_SOURCE_KIND, *compat_args, limit - len(application_ids), compat_offset),
+        ))
+        if projects:
+            row = con.execute(
+                f"""SELECT a.payload_json FROM application_index a WHERE {" AND ".join(common)}
+                     AND a.publisher_ref=? COLLATE NOCASE ORDER BY a.application_id LIMIT 1""",
+                (*common_args, local_publisher_ref),
+            ).fetchone()
+            if row is not None:
+                local_definition = json.loads(row[0]).get("application")
+    return CatalogCandidates(application_ids, projects, local_definition, generation, tuple(sorted(release_refs)))
+
+
+def desktop_projection_pending(con: sqlite3.Connection) -> bool:
+    """An unrelated unpublished definition/release is not a launcher change."""
+    return con.execute(
+        """SELECT 1 FROM application_navigation_intent i
+           WHERE i.fact IN ('installation','selection')
+              OR (i.fact IN ('definition','channels') AND (
+                  EXISTS(SELECT 1 FROM application_installation_index a WHERE a.application_id=i.application_id)
+                  OR EXISTS(SELECT 1 FROM application_selected_release_index s WHERE s.application_id=i.application_id)))
+              OR (i.fact LIKE 'release:%' AND (
+                  EXISTS(SELECT 1 FROM application_installation_index a WHERE a.application_id=i.application_id
+                         AND i.fact='release:'||a.release_digest)
+                  OR EXISTS(SELECT 1 FROM application_selected_release_index s WHERE s.application_id=i.application_id
+                         AND i.fact='release:'||s.release_digest)))
+           LIMIT 1"""
+    ).fetchone() is not None
+
+
+def desktop_inventory(con: sqlite3.Connection) -> DesktopInventory:
+    return DesktopInventory(
+        installations=tuple(DesktopInstallationFact(
+            row["application_id"], row["release_digest"], row["revision"], row["status"],
+        ) for row in con.execute("SELECT * FROM application_installation_index ORDER BY application_id")),
+        selections=tuple(
+            RuntimeSelection.from_mapping(item)
+            for row in con.execute("SELECT selections_json FROM application_selected_release_index ORDER BY application_id")
+            for item in json.loads(row[0])
+        ),
+    )
+
+
+def application_launcher_witness(con: sqlite3.Connection, application_id: str) -> tuple | None:
+    """One owner's launcher-affecting facts, compared at its commit boundary."""
+    from .release_interface import RELEASE_INTERFACE_COMPILER_VERSION
+
+    installation = con.execute(
+        "SELECT release_digest,revision,status FROM application_installation_index WHERE application_id=?",
+        (application_id,),
+    ).fetchone()
+    selection = con.execute(
+        "SELECT release_digest,selection_digest,entrypoint_status FROM application_selected_release_index WHERE application_id=?",
+        (application_id,),
+    ).fetchone()
+    if installation is None and selection is None:
+        return None
+    header = con.execute(
+        "SELECT payload_digest FROM application_index WHERE source_kind=? AND application_id=?",
+        (APPLICATION_STORE_SOURCE_KIND, application_id),
+    ).fetchone()
+    refs = {selection[0]} if selection is not None else set()
+    if installation is not None and installation[2] == "active":
+        refs.add(installation[0])
+    descriptors = []
+    for ref in sorted(refs):
+        descriptor = con.execute(
+            """SELECT descriptor_digest FROM application_release_interface
+               WHERE application_id=? AND release_digest=? AND compiler_version=?""",
+            (application_id, ref, RELEASE_INTERFACE_COMPILER_VERSION),
+        ).fetchone()
+        descriptors.append((ref, descriptor[0] if descriptor else None))
+    return (tuple(installation) if installation else None, tuple(selection) if selection else None,
+            header[0] if header else None, tuple(descriptors))
+
+
+def advance_desktop_cut(con: sqlite3.Connection, *, development: bool = False) -> None:
+    column = "desktop_dev_generation" if development else "desktop_generation"
+    con.execute(f"UPDATE application_navigation_state SET {column}={column}+1 WHERE singleton=1")
+
+
+def project_launcher_witness(con: sqlite3.Connection, source_kind: str) -> tuple:
+    """Only for the explicit project projection rebuild, never a launcher read."""
+    visibility = " AND visibility!='hidden'" if source_kind == WORKSPACE_PROJECT_SOURCE_KIND else ""
+    return tuple(tuple(row) for row in con.execute(
+        "SELECT application_id,payload_digest FROM application_index "
+        "WHERE source_kind=? AND validation_status='valid'" + visibility + " ORDER BY application_id",
+        (source_kind,),
+    ))
+
+
+def desktop_catalog_cut(state: sqlite3.Row, *, space: str, profile_version: int) -> str:
+    """Owner-maintained launcher checkpoint; no repeated active-inventory scan."""
+    return canonical_payload_digest({
+        "profile": profile_version, "epoch": state["epoch_id"],
+        "generation": state["desktop_generation"],
+        "development_generation": state["desktop_dev_generation"] if space == "dev" else None,
+    })

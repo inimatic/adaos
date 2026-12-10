@@ -155,7 +155,7 @@ except Exception:
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Request
 from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.gzip import GZipMiddleware
+from adaos.apps.api.response_work import WorkerGZipMiddleware
 from adaos.apps.api.notification_relay_http import NotificationRelayEgress
 from contextlib import asynccontextmanager
 
@@ -212,12 +212,7 @@ from adaos.services.bootstrap import (
 from adaos.services.observe import start_observer, stop_observer
 from adaos.services.agent_context import get_ctx
 from adaos.services.router import RouterService
-from adaos.services.realtime_sidecar import (
-    realtime_sidecar_enabled,
-    start_realtime_sidecar_subprocess,
-    stop_realtime_sidecar_subprocess,
-)
-from adaos.services.reliability import ReadinessStatus, record_runtime_event_loop_lag_sample, set_integration_readiness
+from adaos.services.reliability import ReadinessStatus, set_integration_readiness
 from adaos.services.skill.service_supervisor import get_service_supervisor
 from adaos.services.registry.subnet_directory import get_directory
 from adaos.services.agent_context import get_ctx as _get_ctx
@@ -341,46 +336,12 @@ def _runtime_event_loop_watchdog_report_interval_sec() -> float:
 
 
 async def _runtime_event_loop_lag_monitor() -> None:
-    interval_sec = _runtime_event_loop_lag_interval_sec()
-    threshold_ms = _runtime_event_loop_lag_threshold_ms()
-    loop = asyncio.get_running_loop()
-    monitor_started_at = time.time()
-    next_tick = loop.time() + interval_sec
-    last_warning_at = 0.0
-    while True:
-        await asyncio.sleep(max(0.0, next_tick - loop.time()))
-        observed = loop.time()
-        lag_ms = max(0.0, (observed - next_tick) * 1000.0)
-        record_runtime_event_loop_lag_sample(
-            lag_ms=lag_ms,
-            interval_sec=interval_sec,
-            threshold_ms=threshold_ms,
-            monitor_started_at=monitor_started_at,
-        )
-        now = time.time()
-        if lag_ms >= threshold_ms and now - last_warning_at >= 30.0:
-            last_warning_at = now
-            _runtime_log.warning(
-                "runtime event loop lag exceeded threshold lag_ms=%.1f threshold_ms=%.1f interval_sec=%.3f",
-                lag_ms,
-                threshold_ms,
-                interval_sec,
-            )
-            try:
-                from adaos.services.incident_registry import record_runtime_event_loop_lag
+    from adaos.services.runtime_event_loop_watchdog import monitor_runtime_event_loop_lag
 
-                await asyncio.to_thread(
-                    record_runtime_event_loop_lag,
-                    lag_ms=lag_ms,
-                    threshold_ms=threshold_ms,
-                    interval_sec=interval_sec,
-                )
-            except Exception:
-                _runtime_log.debug("runtime event loop lag incident recording failed", exc_info=True)
-        if observed - next_tick > interval_sec:
-            next_tick = observed + interval_sec
-        else:
-            next_tick += interval_sec
+    await monitor_runtime_event_loop_lag(
+        interval_sec=_runtime_event_loop_lag_interval_sec(),
+        threshold_ms=_runtime_event_loop_lag_threshold_ms(),
+    )
 
 
 async def _runtime_process_activity_monitor() -> None:
@@ -412,6 +373,8 @@ async def _restore_runtime_incidents() -> None:
 
 
 async def _run_boot_sequence_logged(app: FastAPI) -> None:
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase
+
     readiness = {
         "state": "starting",
         "ready": False,
@@ -421,6 +384,9 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
     }
     app.state.runtime_boot_readiness = readiness
     try:
+        # Publish in-memory readiness before the first asynchronous IO yield.
+        # The diagnostic marker is not the runtime's readiness authority.
+        await asyncio.to_thread(publish_runtime_boot_phase, "boot_sequence")
         with _StartupTimer("run_boot_sequence"):
             await run_boot_sequence(app)
     except asyncio.CancelledError:
@@ -432,6 +398,7 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
                 "error_type": "CancelledError",
             }
         )
+        await asyncio.to_thread(publish_runtime_boot_phase, "cancelled")
         raise
     except Exception as exc:
         readiness.update(
@@ -443,6 +410,7 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
             }
         )
         _startup_log.exception("runtime boot sequence failed")
+        await asyncio.to_thread(publish_runtime_boot_phase, "failed")
         raise
     else:
         readiness.update(
@@ -453,6 +421,7 @@ async def _run_boot_sequence_logged(app: FastAPI) -> None:
                 "error_type": None,
             }
         )
+        await asyncio.to_thread(publish_runtime_boot_phase, "ready")
         _startup_log.info(
             "runtime boot readiness reached elapsed_s=%.3f role=%s",
             max(0.0, float(readiness["completed_at"]) - float(readiness["started_at"])),
@@ -703,23 +672,6 @@ def _yjs_owner_gc_interval_sec() -> float:
     return max(5.0, min(value, 300.0))
 
 
-def _yjs_owner_gc_generation(collection_number: int) -> int:
-    """Choose a bounded collection generation for the owner-thread worker.
-
-    A full collection can block the API event loop for more than a second on
-    long-lived nodes.  Newly unreachable Yjs wrapper cycles begin in the young
-    generation, so collect that generation on every pass while still giving
-    older generations deterministic, substantially less frequent service.
-    """
-
-    number = max(1, int(collection_number))
-    if number % 20 == 0:
-        return 2
-    if number % 4 == 0:
-        return 1
-    return 0
-
-
 def _y_py_loaded() -> bool:
     return any(name == "y_py" or name.startswith("y_py.") for name in sys.modules)
 
@@ -727,40 +679,67 @@ def _y_py_loaded() -> bool:
 async def _yjs_owner_gc_worker(app: FastAPI) -> None:
     """Collect cyclic Yjs wrappers only from the API event-loop owner thread."""
 
+    from adaos.services.runtime_executor import runtime_control_work_pending
+    from adaos.services.yjs.owner_gc import OwnerGcSchedule
+
     owner_thread_id = threading.get_ident()
     interval_sec = _yjs_owner_gc_interval_sec()
+    poll_sec = min(0.1, interval_sec)
+    thresholds = gc.get_threshold()
+    young_threshold = max(128, min(1024, int(thresholds[0] or 700)))
+    middle_threshold = max(10, int(thresholds[1] or 10))
+    schedule = OwnerGcSchedule.start(now=time.monotonic(), base_interval=interval_sec)
     app.state.yjs_owner_gc = {
         "active": True,
         "owner_thread_id": owner_thread_id,
         "interval_sec": interval_sec,
+        "poll_sec": poll_sec,
+        "young_threshold": young_threshold,
+        "middle_threshold": middle_threshold,
         "collections": 0,
         "collected": 0,
     }
     while True:
-        await asyncio.sleep(interval_sec)
-        collection_number = int(app.state.yjs_owner_gc.get("collections") or 0) + 1
-        generation = _yjs_owner_gc_generation(collection_number)
+        await asyncio.sleep(poll_sec)
+        if threading.get_ident() != owner_thread_id:
+            raise RuntimeError("Yjs cyclic collection left its owner thread")
+        counts = gc.get_count()
+        now = time.monotonic()
+        control_busy = runtime_control_work_pending()
+        decision = schedule.choose(
+            now=now, young_count=counts[0], young_threshold=young_threshold,
+            control_busy=control_busy, middle_count=counts[1], middle_threshold=middle_threshold,
+        )
+        if decision is None:
+            continue
+        generation, reason = decision
         started = time.perf_counter()
         collected = int(gc.collect(generation) or 0)
         duration_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        schedule.collected(generation, now=time.monotonic())
         state = app.state.yjs_owner_gc
-        state["collections"] = collection_number
+        state["collections"] = int(state.get("collections") or 0) + 1
         state["collected"] = int(state.get("collected") or 0) + collected
         state[f"generation_{generation}_collections"] = (
             int(state.get(f"generation_{generation}_collections") or 0) + 1
         )
         state["last_generation"] = generation
+        state["last_reason"] = reason
+        state["last_counts_before"] = tuple(counts)
+        state["last_control_busy"] = control_busy
         state["last_collected"] = collected
         state["last_duration_ms"] = duration_ms
+        state["max_duration_ms"] = max(float(state.get("max_duration_ms") or 0.0), duration_ms)
         state["last_completed_at"] = time.time()
-        if threading.get_ident() != owner_thread_id:
-            raise RuntimeError("Yjs cyclic collection left its owner thread")
         if duration_ms >= 250.0:
             logging.getLogger("adaos.yjs.owner_gc").warning(
-                "Yjs owner-thread cyclic collection slow generation=%d duration_ms=%.1f collected=%d",
+                "Yjs owner-thread cyclic collection slow generation=%d duration_ms=%.1f collected=%d reason=%s young_count=%d control_busy=%s",
                 generation,
                 duration_ms,
                 collected,
+                reason,
+                counts[0],
+                control_busy,
             )
 
 
@@ -1648,6 +1627,8 @@ def _runtime_identity_public_payload() -> dict[str, Any]:
         identity.get("shared_state_write_authorized", runtime_shared_state_write_authorized())
     )
     source = runtime_source_identity()
+    if os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") == "checkout":
+        slot_name = ""
     return {
         "runtime_instance_id": str(identity.get("runtime_instance_id") or "").strip() or None,
         "source": {
@@ -1683,11 +1664,6 @@ def _compact_public_update_status(status: dict[str, Any] | None) -> dict[str, An
         "restart_requested_at": source.get("restart_requested_at"),
         "updated_at": source.get("updated_at"),
     }
-
-
-def _supervisor_manages_sidecar() -> bool:
-    raw = str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
 
 
 def _ensure_runtime_admin_mutation_allowed(action: str) -> None:
@@ -1980,6 +1956,83 @@ def _new_shutdown_request_id(prefix: str = "runtime.shutdown") -> str:
     return f"{token}.{uuid.uuid4().hex}"
 
 
+def _read_supervisor_forced_stop_marker() -> dict[str, Any] | None:
+    raw_path = str(os.getenv("ADAOS_RUNTIME_FORCED_STOP_MARKER") or "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "path": path,
+            "valid": False,
+            "error": f"{type(exc).__name__}: {exc}"[:500],
+        }
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != "adaos.supervisor.forced_runtime_stop.v1"
+        or not str(payload.get("runtime_instance_id") or "").strip()
+        or payload.get("stage") not in {"forced_terminate", "forced_kill"}
+    ):
+        return {"path": path, "valid": False, "error": "forced_stop_marker_contract_invalid"}
+    return {"path": path, "valid": True, "payload": payload}
+
+
+def _apply_supervisor_forced_stop_marker(
+    snapshot_trust: dict[str, Any], marker: dict[str, Any] | None,
+) -> tuple[dict[str, Any], bool]:
+    if marker is None:
+        return snapshot_trust, False
+    payload = marker.get("payload") if isinstance(marker.get("payload"), dict) else {}
+    previous_runtime_instance_id = str(snapshot_trust.get("runtime_instance_id") or "")
+    matches_previous_runtime = (
+        marker.get("valid") is not True
+        or not previous_runtime_instance_id
+        or str(payload.get("runtime_instance_id") or "") == previous_runtime_instance_id
+    )
+    if not matches_previous_runtime:
+        return snapshot_trust, False
+    reason = (
+        "supervisor_forced_termination"
+        if marker.get("valid") is True
+        else "supervisor_forced_stop_marker_invalid"
+    )
+    result = {
+        **snapshot_trust,
+        "trusted_snapshot": False,
+        "reason": reason,
+        "projection_status": "untrusted_rebuild",
+        "supervisor_forced_stop": (
+            {
+                "runtime_instance_id": payload.get("runtime_instance_id"),
+                "stage": payload.get("stage"),
+                "marked_at": payload.get("marked_at"),
+                "reason": payload.get("reason"),
+            }
+            if marker.get("valid") is True
+            else {"status": "invalid"}
+        ),
+    }
+    return result, True
+
+
+def _consume_supervisor_forced_stop_marker(marker: dict[str, Any] | None) -> None:
+    if marker is None or marker.get("valid") is not True:
+        return
+    path = marker.get("path")
+    if not isinstance(path, Path):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logging.getLogger("adaos.application.registry_projection").warning(
+            "failed to consume supervisor forced-stop marker path=%s", path,
+        )
+
+
 def _application_registry_projection_service():
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
@@ -1987,8 +2040,17 @@ def _application_registry_projection_service():
 
 
 def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]:
+    # Require a current Application navigation profile even if opening the
+    # epoch fails before a database/epoch row can be established.
+    ctx = getattr(app.state, "ctx", None)
+    if ctx is not None:
+        ctx.application_registry_profile_required = True
     service = _application_registry_projection_service()
     previous_trust = service.snapshot_trust_state()
+    forced_stop_marker = _read_supervisor_forced_stop_marker()
+    previous_trust, forced_stop_applied = _apply_supervisor_forced_stop_marker(
+        previous_trust, forced_stop_marker,
+    )
     runtime = _runtime_identity_public_payload()
     epoch = service.start_epoch(
         runtime_instance_id=runtime.get("runtime_instance_id"),
@@ -2002,8 +2064,10 @@ def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]
     app.state.application_registry_projection_epoch_id = epoch["epoch_id"]
     app.state.application_registry_projection_startup = payload
     app.state.application_registry_projection_previous_snapshot_trust = previous_trust
+    app.state.application_registry_projection_forced_stop = forced_stop_applied
     app.state.application_registry_projection_seal_receipt = None
     app.state.application_registry_projection_seal_error = None
+    _consume_supervisor_forced_stop_marker(forced_stop_marker)
     return payload
 
 
@@ -2096,6 +2160,11 @@ def _mount_browser_assets_static(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def _runtime_context(app: FastAPI):
+    from adaos.adapters.db.access_link_store import require_indexed_access_controller
+
+    # An old Supervisor must reject this candidate *before* prewarm becomes
+    # ready, not after retiring its legacy writer during promotion.
+    require_indexed_access_controller()
     # Runtime internals remain lazy so AgentContext initialization completes
     # before gateway and subnet modules resolve their dependencies.
     from adaos.services.yjs.gateway import start_y_server, stop_y_server
@@ -2128,7 +2197,6 @@ async def _runtime_context(app: FastAPI):
         app.state.core_update_reconcile_task = None
         app.state.artifact_delayed_verification_task = None
         app.state.restart_marker = _consume_restart_marker(os.getenv("ADAOS_SELF_BASE_URL"))
-        app.state.realtime_sidecar_proc = None
         app.state.status_registry = app.state.ctx.status_registry
 
         # Public OAuth ingress acknowledges only after Core has durably stored
@@ -2141,6 +2209,15 @@ async def _runtime_context(app: FastAPI):
         schedule_pending_oauth_ingress_recovery(app.state.ctx)
     except Exception:
         pass
+
+    # Import the old access registry exactly once before this runtime can
+    # accept browser/control work. Passive candidates may only observe an
+    # already initialized store; they must not migrate shared authority.
+    if runtime_shared_state_write_authorized():
+        from adaos.adapters.db.access_link_store import initialize_access_link_store
+
+        with _StartupTimer("initialize_access_link_store"):
+            await asyncio.to_thread(initialize_access_link_store)
 
     try:
         with _StartupTimer("application_registry_projection_epoch_open"):
@@ -2204,6 +2281,16 @@ async def _runtime_context(app: FastAPI):
         )
         event_loop_watchdog.start()
     app.state.runtime_event_loop_watchdog = event_loop_watchdog
+    from adaos.services.realtime_sidecar import RealtimeSidecarDiagMonitor
+
+    sidecar_diag_monitor = RealtimeSidecarDiagMonitor()
+    sidecar_diag_monitor.start()
+    app.state.sidecar_diag_monitor = sidecar_diag_monitor
+    from adaos.services.runtime_pressure import RuntimePressureMonitor
+    pressure_monitor = RuntimePressureMonitor(observe_event_loop=_runtime_event_loop_lag_monitor_enabled(),
+                                              shared_state_dir=Path(get_ctx().paths.state_dir()))
+    pressure_monitor.start()
+    app.state.runtime_pressure_monitor = pressure_monitor
     if runtime_shared_state_write_authorized():
         await _restore_runtime_incidents()
     process_activity_task = asyncio.create_task(
@@ -2217,13 +2304,16 @@ async def _runtime_context(app: FastAPI):
         await start_observer()
     # Start Yjs websocket server background task
     try:
+        from adaos.services.yjs.gateway_ws import prewarm_realtime_attachment_dependencies
+        with _StartupTimer("prewarm_realtime_attachment_dependencies"):
+            await asyncio.to_thread(prewarm_realtime_attachment_dependencies)
         with _StartupTimer("start_y_server"):
             await start_y_server()
     except Exception:
         logging.getLogger("adaos.yjs.gateway").warning("failed to start Yjs websocket server", exc_info=True)
     # Start router early so ui.notify/ui.say from boot sequence are routed.
     if runtime_transition_role() != "candidate":
-        delivery_worker.start()
+        await asyncio.to_thread(delivery_worker.start)
     try:
         with _StartupTimer("start_router_service"):
             await router_service.start()
@@ -2238,13 +2328,6 @@ async def _runtime_context(app: FastAPI):
                 save_config(conf)
     except Exception:
         pass
-    try:
-        conf = get_ctx().config
-        role = str(getattr(conf, "role", "") or "").strip().lower()
-        if not _supervisor_manages_sidecar() and realtime_sidecar_enabled(role=role):
-            app.state.realtime_sidecar_proc = await start_realtime_sidecar_subprocess(role=role)
-    except Exception:
-        logging.getLogger("adaos.realtime").warning("failed to start adaos-realtime sidecar", exc_info=True)
     boot_task: asyncio.Task[Any] | None = None
     app.state.runtime_boot_task = None
     app.state.runtime_startup_tail_tasks = []
@@ -2396,6 +2479,21 @@ async def _runtime_context(app: FastAPI):
 
     _schedule_startup_tail(_dispatch_work_plans(), name="runtime-builder-work-plans")
 
+    async def _recover_personal_inference() -> None:
+        from adaos.services.ai.service import ai_service
+        await _wait_for_runtime_boot_task()
+        ctx = get_ctx()
+        if ctx.config.role != "hub":
+            return
+        # A standby must leave the active slot's durable queue with its owner.
+        while not is_draining():
+            if runtime_shared_state_write_authorized():
+                await asyncio.to_thread(ai_service, ctx, existing_only=True)
+                return
+            await asyncio.sleep(5)
+
+    _schedule_startup_tail(_recover_personal_inference(), name="runtime-personal-inference-recovery")
+
     async def _recover_builder_reviews() -> None:
         from adaos.services.component_updates import ComponentUpdateService
         await _wait_for_runtime_boot_task()
@@ -2406,6 +2504,12 @@ async def _runtime_context(app: FastAPI):
         recover = True
         while True:
             if not is_draining() and runtime_shared_state_write_authorized():
+                try:
+                    await asyncio.to_thread(service.prepare_current_metadata)
+                except Exception:
+                    logging.getLogger("adaos.builder.reviews").warning(
+                        "Current component metadata projection preparation will retry", exc_info=True,
+                    )
                 try:
                     await asyncio.to_thread(service.reconcile_trial_reviews, ctx, recover=recover)
                     recover = False
@@ -2907,6 +3011,8 @@ async def _runtime_context(app: FastAPI):
     try:
         yield
     finally:
+        sidecar_diag_monitor.stop()
+        app.state.sidecar_diag_monitor = None
         await asyncio.to_thread(stop_worker, maintenance_service)
         try:
             watchdog = getattr(app.state, "runtime_event_loop_watchdog", None)
@@ -2947,6 +3053,10 @@ async def _runtime_context(app: FastAPI):
             await _cancel_background_task(getattr(app.state, "runtime_event_loop_lag_task", None))
         finally:
             app.state.runtime_event_loop_lag_task = None
+        pressure_monitor = getattr(app.state, "runtime_pressure_monitor", None)
+        if pressure_monitor is not None:
+            await asyncio.to_thread(pressure_monitor.stop)
+            app.state.runtime_pressure_monitor = None
         try:
             await _cancel_background_task(getattr(app.state, "runtime_process_activity_task", None))
         finally:
@@ -3068,11 +3178,6 @@ async def _runtime_context(app: FastAPI):
             pass
         except Exception:
             pass
-        if not _supervisor_manages_sidecar():
-            try:
-                await stop_realtime_sidecar_subprocess(getattr(app.state, "realtime_sidecar_proc", None))
-            except Exception:
-                logging.getLogger("adaos.realtime").warning("failed to stop adaos-realtime sidecar", exc_info=True)
         with _StartupTimer("application_registry_projection_epoch_seal"):
             await asyncio.to_thread(_seal_application_registry_projection_epoch, app)
         await shutdown()
@@ -3099,6 +3204,12 @@ async def lifespan(app: FastAPI):
             finally:
                 await lifecycle.stop()
     finally:
+        # Also stop the independent reader if startup failed before the
+        # runtime context entered its normal shutdown finalizer.
+        sidecar_monitor = getattr(app.state, "sidecar_diag_monitor", None)
+        if sidecar_monitor is not None:
+            sidecar_monitor.stop()
+            app.state.sidecar_diag_monitor = None
         if reporting_task:
             reporting_task.cancel()
             try:
@@ -3117,7 +3228,7 @@ app = FastAPI(title="AdaOS API", lifespan=lifespan, version=BUILD_INFO.version)
 # Materialization snapshots and bounded SDK projections are JSON-heavy. The
 # browser advertises gzip support, so transferring their repeated schema keys
 # uncompressed wastes startup latency and routed-hub bandwidth.
-app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+app.add_middleware(WorkerGZipMiddleware, minimum_size=1024, compresslevel=5)
 
 app.add_middleware(
     CORSMiddleware,
@@ -3265,6 +3376,7 @@ class ShutdownRequest(BaseModel):
     signal_delay_sec: float = Field(default=_DEFAULT_SHUTDOWN_SIGNAL_DELAY_SEC, ge=0.0, le=5.0)
     lifecycle_scope: Literal["subnet", "runtime_retire"] = "subnet"
     shutdown_request_id: str | None = Field(default=None, max_length=180)
+    expected_runtime_instance_id: str | None = Field(default=None, min_length=1, max_length=180)
 
 
 class ShutdownResponse(BaseModel):
@@ -3414,7 +3526,7 @@ async def _wait_for_promoted_service_start_admission(reason: str) -> dict[str, A
 async def _start_service_skills_after_promotion(reason: str) -> None:
     delivery_worker = getattr(app.state, "conversation_delivery_worker", None)
     if delivery_worker is not None:
-        delivery_worker.start()
+        await asyncio.to_thread(delivery_worker.start)
     materialization_task = asyncio.create_task(
         _commit_startup_materializations_after_promotion(reason),
         name="runtime-promote-materialization-commit",
@@ -3687,6 +3799,9 @@ async def set_alias(body: SetAliasRequest, background: BackgroundTasks, token=De
 
 @app.post("/api/admin/shutdown", response_model=ShutdownResponse, dependencies=[Depends(require_token)])
 async def admin_shutdown(body: ShutdownRequest, background: BackgroundTasks):
+    if (body.expected_runtime_instance_id is not None
+            and body.expected_runtime_instance_id != runtime_identity_snapshot().get("runtime_instance_id")):
+        raise HTTPException(status_code=409, detail="runtime_shutdown_instance_mismatch")
     conf = get_ctx().config
     request_drain(reason=body.reason)
     if getattr(app.state, "shutdown_requested", False):
@@ -3978,6 +4093,10 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "desktop.preview_action": "development.read.descriptors",
         "nlu_authoring.check_phrase": "development.read.descriptors",
         "applications.list": "applications.read",
+        "applications.changes": "applications.read",
+        "subnet.nodes.list": "subnet.nodes.read",
+        "subnet.nodes.show": "subnet.nodes.read",
+        "subnet.nodes.changes": "subnet.nodes.read",
         "applications.list_components": "applications.read",
         "applications.list_placements": "applications.read",
         "applications.assess_updates": "applications.read",
@@ -4102,6 +4221,10 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         auth_context={
             "method": "root_token",
             "actor": actor,
+            # This context is assembled only after require_token authenticated
+            # the local Core control request. RegistryReadPort uses the marker
+            # to distinguish this trusted bridge from a caller-asserted actor.
+            "local_control_authenticated": True,
             "capabilities": capabilities,
             "capability_profile": profile or None,
             "grant_source": grant_source,
@@ -4357,6 +4480,16 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
             "reconnect": None,
         }
 
+    from adaos.adapters.db.access_link_store import require_indexed_access_controller
+
+    try:
+        require_indexed_access_controller()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"ok": False, "error": "access_link_store_requires_qualified_supervisor"},
+        ) from exc
+
     boot_readiness = _runtime_boot_readiness_payload()
     if not bool(boot_readiness.get("ready")):
         raise HTTPException(
@@ -4472,6 +4605,24 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
             },
         ) from exc
     os.environ["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] = "1"
+    from adaos.adapters.db.access_link_store import initialize_access_link_store
+
+    try:
+        await asyncio.to_thread(initialize_access_link_store)
+    except Exception as exc:
+        os.environ["ADAOS_RUNTIME_TRANSITION_ROLE"] = previous_transition_role
+        if previous_shared_state_authority is None:
+            os.environ.pop("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", None)
+        else:
+            os.environ["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] = previous_shared_state_authority
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "ok": False,
+                "error": "access_link_store_authority_promotion_failed",
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
     await _restore_runtime_incidents()
     service_start = _schedule_promoted_runtime_service_start(body.reason)
     migration_start = asyncio.create_task(

@@ -436,6 +436,92 @@ def test_response_job_submit_prefers_global_root_by_default(monkeypatch: pytest.
     ]
 
 
+@pytest.mark.parametrize(("regional_status", "missing_route"), [(421, False), (404, False), (404, True)])
+def test_viewer_submit_never_downgrades_and_reuses_the_executing_root(monkeypatch, regional_status, missing_route):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.sdk.llm import llm_client as llm
+    from adaos.services.ai.queue_visibility import viewer_tag
+    from adaos.services.policy.caller import verified_caller
+
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("ADAOS_ROOT_LLM_PREFER_GLOBAL", "0")
+    monkeypatch.setenv("ADAOS_ROOT_LLM_HEALTHCHECK_PRIMARY", "0")
+    monkeypatch.setattr(llm, "_ROOT_LLM_HEALTH_CACHE", {})
+    regional, executing = "https://ru.api.inimatic.com", "https://api.inimatic.com"
+    monkeypatch.setattr(llm, "_current_ctx", lambda: SimpleNamespace(
+        settings=SimpleNamespace(api_base=regional), config=SimpleNamespace(subnet_id="alpha")))
+    calls = []
+
+    class Transport:
+        def __init__(self, base_url, **options):
+            self.base_url = base_url
+
+        def request(self, method, path, *, headers, **options):
+            calls.append((self.base_url, method, path, headers["X-AdaOS-Inference-Viewer"]))
+            if self.base_url == regional:
+                if missing_route:
+                    body = "<html><body><pre>Cannot POST /v1/hub/llm/jobs</pre></body></html>"
+                    raise llm.RootHttpError(body, status_code=404, payload=body)
+                code = "llm_viewer_executing_root_required" if regional_status == 421 else "not_found"
+                raise llm.RootHttpError(code, status_code=regional_status, error_code=code)
+            return {"job_id": "job:1", "request_id": "turn", "status": "queued"}
+
+    monkeypatch.setattr(llm, "RootHttpClient", Transport)
+    with verified_caller(SubjectRef("user", "alice")):
+        viewer = viewer_tag("alpha")
+        if regional_status == 404:
+            with pytest.raises(llm.RootHttpError) as outcome:
+                llm.submit_response_job([], request_id="turn")
+            assert outcome.value.status_code == 404
+            assert outcome.value.error_code == ("llm_viewer_route_unavailable" if missing_route else "not_found")
+            assert calls == [(regional, "POST", "/v1/hub/llm/jobs", viewer)]
+            return
+        job = llm.submit_response_job([], request_id="turn")
+        assert job["_client"]["base_url"] == executing
+        llm.get_response_job(job["job_id"], base_url=executing)
+        llm.cancel_response_job(job["job_id"], base_url=executing)
+        for read in [llm.get_response_job, llm.cancel_response_job]:
+            with pytest.raises(llm.RootHttpError, match="configured routes"):
+                read("job:1", base_url="https://unconfigured.invalid")
+    assert calls == [
+        (regional, "POST", "/v1/hub/llm/jobs", viewer),
+        (executing, "POST", "/v1/hub/llm/jobs", viewer),
+        (executing, "GET", "/v1/hub/llm/jobs/job:1", viewer),
+        (executing, "POST", "/v1/hub/llm/jobs/job:1/cancel", viewer),
+    ]
+
+
+@pytest.mark.parametrize("endpoint,jobs,allowed", [
+    ("https://custom.invalid/v1/llm/response", None, True),
+    ("https://custom.invalid/v1/llm/response", "https://custom.invalid/v1/llm/jobs", True),
+    ("https://custom.invalid/v1/hub/llm/response", "https://CUSTOM.invalid:443/v1/hub/llm/jobs", True),
+    ("http://[::1]:8777/v1/llm/response", None, True),
+    ("http://custom.invalid/v1/llm/response", None, False),
+    ("https://custom.invalid/something-else", None, False),
+    ("https://custom.invalid/v1/llm/response", "https://other.invalid/v1/llm/jobs", False),
+])
+def test_private_legacy_origin_retains_the_original_funding_destination(monkeypatch, endpoint, jobs, allowed):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.sdk.llm import llm_client as llm
+    from adaos.services.policy.caller import verified_caller
+
+    monkeypatch.setenv("ADAOS_LLM_ENDPOINT", endpoint)
+    monkeypatch.delenv("ADAOS_LLM_JOBS_ENDPOINT", raising=False)
+    if jobs:
+        monkeypatch.setenv("ADAOS_LLM_JOBS_ENDPOINT", jobs)
+    assert llm._legacy_http_enabled()
+    with verified_caller(SubjectRef("user", "alice")):
+        if allowed:
+            assert not llm._legacy_http_enabled()
+            assert llm._root_llm_base_urls(SimpleNamespace(base_url="https://default.invalid")) == [
+                endpoint.partition("/v1/")[0]
+            ]
+        else:
+            with pytest.raises(llm.RootHttpError) as outcome:
+                llm._legacy_http_enabled()
+            assert outcome.value.error_code == "llm_viewer_executing_root_required"
+
+
 def test_response_job_submit_does_not_healthcheck_preferred_global_root(monkeypatch: pytest.MonkeyPatch) -> None:
     from adaos.sdk.llm import llm_client as llm
 
@@ -885,3 +971,48 @@ def test_provider_retry_cap_is_validated_as_transport_metadata():
     for value in (True, "1", 0, 5, 1.5):
         with pytest.raises(ValueError, match="provider_max_attempts"):
             _llm_root_payload([], provider_max_attempts=value)
+def test_durable_cancellation_addresses_only_the_accepted_job(monkeypatch):
+    import threading
+    from adaos.sdk.llm import llm_client as client
+    from adaos.services.root.client import RootHttpError
+    stop = threading.Event()
+    calls = []
+
+    def submit(*args, **kwargs):
+        calls.append("submit")
+        stop.set()
+        return {"job_id": "job.one", "status": "queued", "_client": {"base_url": "https://root.test"}}
+
+    monkeypatch.setattr(client, "submit_response_job", submit)
+    monkeypatch.setattr(client, "_legacy_http_enabled", lambda: True)
+    monkeypatch.setattr(client, "cancel_response_job", lambda job_id, **kwargs: calls.append((job_id, kwargs["base_url"])))
+    with pytest.raises(InterruptedError, match="cancelled"):
+        client.send_response([], durable=True, cancelled=stop)
+    assert calls == ["submit", ("job.one", "https://root.test")]
+    with pytest.raises(InterruptedError, match="before submission"):
+        client.send_response([], durable=True, cancelled=stop)
+    monkeypatch.setattr(client, "submit_response_job", lambda *a, **k: {
+        "job_id": "job.failed", "status": "failed", "error": {"error": "llm_upstream_error", "status": 503}})
+    with pytest.raises(RootHttpError) as failed:
+        client.send_response([], durable=True)
+    assert failed.value.status_code == 503
+
+def test_conversation_observation_timeout_resumes_the_same_job_without_repaying(monkeypatch):
+    from adaos.sdk.llm import llm_client as llm
+
+    submits, polls = [], []
+    def submit(*args, **kwargs):
+        submits.append(kwargs['request_id'])
+        return {'job_id': 'paid-job', 'status': 'queued', '_client': {'base_url': 'https://root.test'}}
+    def wait(job_id, **kwargs):
+        polls.append((job_id, kwargs['base_url'], kwargs['timeout_s']))
+        if len(polls) == 1:
+            raise llm.LlmJobWaitTimeout(dict(job_id=job_id, root_status='queued', reason='wait_budget_exhausted',
+                                                elapsed_ms=60000, last_poll_error=None))
+        return {'job_id': job_id, 'status': 'succeeded', 'output_text': 'ready'}
+    monkeypatch.setattr(llm,'submit_response_job',submit)
+    monkeypatch.setattr(llm,'wait_response_job',wait)
+    result = llm.send_response([], durable=True, request_id='original', timeout=60, on_admission=lambda _: None)
+    assert submits == ['original']
+    assert polls == [('paid-job','https://root.test',60)] * 2
+    assert result['output_text'] == 'ready'

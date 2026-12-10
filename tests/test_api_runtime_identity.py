@@ -9,7 +9,7 @@ import time
 import types
 
 import pytest
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.responses import Response
@@ -34,6 +34,7 @@ if "ypy_websocket" not in sys.modules:
 
 from adaos.apps.api import server as api_server
 from adaos.apps.api import node_api
+from adaos.apps.api.response_work import WorkerGZipMiddleware
 from adaos.services.system_model import service as system_model_service
 
 
@@ -41,10 +42,11 @@ def test_api_compresses_large_json_responses() -> None:
     middleware = [
         item
         for item in api_server.app.user_middleware
-        if item.cls is GZipMiddleware
+        if issubclass(item.cls, GZipMiddleware)
     ]
 
     assert len(middleware) == 1
+    assert middleware[0].cls is WorkerGZipMiddleware
     assert middleware[0].kwargs["minimum_size"] == 1024
     assert middleware[0].kwargs["compresslevel"] == 5
 
@@ -443,6 +445,116 @@ def test_runtime_retire_shutdown_skips_subnet_lifecycle(monkeypatch) -> None:
     assert api_server.app.state.shutdown_lifecycle_scope == "runtime_retire"
     assert api_server.app.state.shutdown_stopping_emitted is True
     assert len(background.tasks) == 1
+
+
+def test_application_registry_start_rejects_supervisor_forced_stop_marker(
+    monkeypatch, tmp_path,
+) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    state_dir = tmp_path / "node-state"
+    service = ApplicationRegistryProjection(state_dir)
+    previous_epoch = service.start_epoch(runtime_instance_id="runtime.forced")
+    service.seal_epoch(previous_epoch["epoch_id"], shutdown_request_id="shutdown.forced")
+    marker = tmp_path / "supervisor" / "application-registry-forced-stop.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(
+        json.dumps({
+            "schema": "adaos.supervisor.forced_runtime_stop.v1",
+            "runtime_instance_id": "runtime.forced",
+            "stage": "forced_kill",
+            "reason": "test.forced_stop",
+            "marked_at": 10.0,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ADAOS_RUNTIME_FORCED_STOP_MARKER", str(marker))
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: types.SimpleNamespace(
+            paths=types.SimpleNamespace(state_dir=lambda: str(state_dir)),
+        ),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "_runtime_identity_public_payload",
+        lambda: {"runtime_instance_id": "runtime.next"},
+    )
+
+    startup = api_server._start_application_registry_projection_epoch(FastAPI())
+    runtime_start_trust = ApplicationRegistryProjection(state_dir).runtime_start_snapshot_trust_state()
+    diagnostics = ApplicationRegistryProjection(state_dir).diagnostics()
+
+    assert startup["previous_snapshot_trust"]["trusted_snapshot"] is False
+    assert startup["previous_snapshot_trust"]["reason"] == "supervisor_forced_termination"
+    assert startup["previous_snapshot_trust"]["supervisor_forced_stop"]["stage"] == "forced_kill"
+    assert runtime_start_trust["trusted_snapshot"] is False
+    assert runtime_start_trust["reason"] == "supervisor_forced_termination"
+    assert diagnostics["startup_status"] == "untrusted_rebuild"
+    assert diagnostics["startup_status_reason"] == "supervisor_forced_termination"
+    assert diagnostics["runtime_start_snapshot_trust"]["projection_status"] == "untrusted_rebuild"
+    assert diagnostics["runtime_start_snapshot_trust"]["reason"] == "supervisor_forced_termination"
+    assert marker.exists() is False
+
+
+def test_serving_core_requires_current_registry_even_if_epoch_open_fails(monkeypatch):
+    from adaos.services.agent_context import get_ctx
+
+    app = FastAPI()
+    app.state.ctx = get_ctx()
+    assert app.state.ctx.application_registry_profile_required is False
+
+    def unavailable():
+        raise OSError("controlled projection open failure")
+
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", unavailable)
+    with pytest.raises(OSError, match="controlled projection open failure"):
+        api_server._start_application_registry_projection_epoch(app)
+    assert app.state.ctx.application_registry_profile_required is True
+
+
+def test_application_registry_start_consumes_stale_forced_stop_marker_without_distrust(
+    monkeypatch, tmp_path,
+) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    state_dir = tmp_path / "node-state"
+    service = ApplicationRegistryProjection(state_dir)
+    previous_epoch = service.start_epoch(runtime_instance_id="runtime.previous")
+    service.seal_epoch(previous_epoch["epoch_id"], shutdown_request_id="shutdown.previous")
+    marker = tmp_path / "supervisor" / "application-registry-forced-stop.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(
+        json.dumps({
+            "schema": "adaos.supervisor.forced_runtime_stop.v1",
+            "runtime_instance_id": "runtime.older",
+            "stage": "forced_terminate",
+            "reason": "test.stale_marker",
+            "marked_at": 10.0,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ADAOS_RUNTIME_FORCED_STOP_MARKER", str(marker))
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: types.SimpleNamespace(
+            paths=types.SimpleNamespace(state_dir=lambda: str(state_dir)),
+        ),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "_runtime_identity_public_payload",
+        lambda: {"runtime_instance_id": "runtime.next"},
+    )
+
+    startup = api_server._start_application_registry_projection_epoch(FastAPI())
+    runtime_start_trust = ApplicationRegistryProjection(state_dir).runtime_start_snapshot_trust_state()
+
+    assert startup["previous_snapshot_trust"]["trusted_snapshot"] is True
+    assert runtime_start_trust["trusted_snapshot"] is True
+    assert marker.exists() is False
 
 
 def test_shutdown_request_defaults_to_subnet_lifecycle() -> None:
@@ -1025,8 +1137,150 @@ def test_admin_root_mcp_call_delegates_companion_profile_to_skill_actor(monkeypa
     assert calls[0]["actor"] == "skill:conversation_companions"
     assert calls[0]["auth_context"]["capability_profile"] == "CompanionOperator"
     assert calls[0]["auth_context"]["grant_source"] == "local_capability_profile"
+    assert calls[0]["auth_context"]["local_control_authenticated"] is True
     assert "companion.read" in calls[0]["auth_context"]["capabilities"]
     assert "companion.execute" in calls[0]["auth_context"]["capabilities"]
+
+
+def test_admin_root_mcp_call_uses_least_privilege_application_reader_profile(
+    monkeypatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    class _Resp:
+        ok = True
+
+        def to_dict(self) -> dict[str, object]:
+            return {"ok": True, "status": "ok", "result": {"applications": []}}
+
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: types.SimpleNamespace(config=types.SimpleNamespace(subnet_id="sn-test")),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "invoke_root_mcp_tool",
+        lambda requested_tool_id, **kwargs: calls.append(
+            {"tool_id": requested_tool_id, **kwargs}
+        )
+        or _Resp(),
+    )
+
+    payload = asyncio.run(
+        api_server.admin_root_mcp_call(
+            api_server.AdminRootMcpCallRequest(
+                tool_id="applications.list",
+                arguments={"view": "summary", "read": {"mode": "current"}},
+                capability_profile="ApplicationsCatalogReader",
+                actor="skill:mail_reader",
+            )
+        )
+    )
+
+    assert payload["ok"] is True
+    assert calls[0]["actor"] == "skill:mail_reader"
+    assert calls[0]["auth_context"]["capabilities"] == ["applications.read"]
+    assert calls[0]["auth_context"]["capability_profile"] == "ApplicationsCatalogReader"
+    assert calls[0]["auth_context"]["grant_source"] == "local_capability_profile"
+    assert calls[0]["auth_context"]["local_control_authenticated"] is True
+
+
+def test_admin_root_mcp_call_uses_least_privilege_subnet_observer_profile(
+    monkeypatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    class _Resp:
+        ok = True
+
+        def to_dict(self) -> dict[str, object]:
+            return {"ok": True, "status": "ok", "result": {"nodes": []}}
+
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: types.SimpleNamespace(config=types.SimpleNamespace(subnet_id="sn-test")),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "invoke_root_mcp_tool",
+        lambda requested_tool_id, **kwargs: calls.append(
+            {"tool_id": requested_tool_id, **kwargs}
+        )
+        or _Resp(),
+    )
+
+    payload = asyncio.run(
+        api_server.admin_root_mcp_call(
+            api_server.AdminRootMcpCallRequest(
+                tool_id="subnet.nodes.list",
+                arguments={"limit": 10, "read": {"mode": "current"}},
+                capability_profile="SubnetObserver",
+                actor="skill:node_reader",
+            )
+        )
+    )
+
+    assert payload["ok"] is True
+    assert calls[0]["actor"] == "skill:node_reader"
+    assert calls[0]["auth_context"]["capabilities"] == ["subnet.nodes.read"]
+    assert calls[0]["auth_context"]["capability_profile"] == "SubnetObserver"
+    assert calls[0]["auth_context"]["grant_source"] == "local_capability_profile"
+    assert calls[0]["auth_context"]["local_control_authenticated"] is True
+
+
+def test_admin_root_mcp_http_bridge_authenticates_before_subnet_dispatch(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(
+        api_server,
+        "get_ctx",
+        lambda: types.SimpleNamespace(config=types.SimpleNamespace(subnet_id="sn-test")),
+    )
+    calls: list[dict[str, object]] = []
+
+    class _Resp:
+        ok = True
+
+        def to_dict(self) -> dict[str, object]:
+            return {"ok": True, "status": "ok", "result": {"nodes": []}}
+
+    monkeypatch.setattr(
+        api_server,
+        "invoke_root_mcp_tool",
+        lambda requested_tool_id, **kwargs: calls.append(
+            {"tool_id": requested_tool_id, **kwargs}
+        )
+        or _Resp(),
+    )
+    client = TestClient(api_server.app)
+    body = {
+        "tool_id": "subnet.nodes.list",
+        "arguments": {"limit": 10, "read": {"mode": "current"}},
+        "capability_profile": "SubnetObserver",
+        "actor": "skill:node_reader",
+    }
+
+    denied = client.post("/api/admin/root_mcp/call", json=body)
+    assert denied.status_code == 401
+    assert calls == []
+
+    accepted = client.post(
+        "/api/admin/root_mcp/call",
+        headers={"X-AdaOS-Token": "fixture-local-token"},
+        json=body,
+    )
+
+    assert accepted.status_code == 200
+    assert accepted.json()["ok"] is True
+    assert calls[0]["tool_id"] == "subnet.nodes.list"
+    assert calls[0]["actor"] == "skill:node_reader"
+    assert calls[0]["scope"] == {"subnet_id": "sn-test", "target_id": "hub:sn-test"}
+    assert calls[0]["auth_context"]["capabilities"] == ["subnet.nodes.read"]
+    assert calls[0]["auth_context"]["grant_source"] == "local_capability_profile"
+    assert calls[0]["auth_context"]["local_control_authenticated"] is True
 
 
 def test_admin_root_mcp_call_rejects_non_skill_delegated_actor() -> None:
@@ -1195,6 +1449,7 @@ def test_admin_root_mcp_call_allows_read_only_descriptor_tools(monkeypatch, tool
     ("tool_id", "capability"),
     [
         ("applications.list", "applications.read"),
+        ("applications.changes", "applications.read"),
         ("dev_ticket.list", "development.read.tickets"),
         ("dev_ticket.show", "development.read.tickets"),
         ("dev_ticket.events", "development.read.tickets"),
@@ -1593,12 +1848,8 @@ def test_admin_update_status_includes_runtime_identity(monkeypatch) -> None:
     assert all(thread_id != owner_thread for thread_id in read_threads)
 
 
-def test_supervisor_manages_sidecar_helper(monkeypatch) -> None:
-    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
-    assert api_server._supervisor_manages_sidecar() is True
 
-    monkeypatch.delenv("ADAOS_SUPERVISOR_ENABLED", raising=False)
-    assert api_server._supervisor_manages_sidecar() is False
+
 
 
 def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:

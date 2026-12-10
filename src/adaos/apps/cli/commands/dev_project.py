@@ -51,8 +51,31 @@ def _place_local_trial(
 
 def _registry_diagnostics() -> dict[str, Any]:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
+    from adaos.services.project_deployment.store import ProjectDeploymentStore
 
-    return ApplicationRegistryProjection(Path(get_ctx().paths.state_dir())).diagnostics()
+    state = Path(get_ctx().paths.state_dir())
+    result = ApplicationRegistryProjection(state).diagnostics()
+    result["placement_observation"] = ActivationObservationIndex(ProjectDeploymentStore(state_dir=state)).diagnostics()
+    return result
+
+
+def _shared_registry_state() -> Path:
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        raise typer.BadParameter("Shared Application repair denied in this runtime.")
+    ctx = get_ctx()
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return Path(owner.paths.state_dir())
+
+
+def _application_registry_owner():
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+
+    state = _shared_registry_state()
+    return ApplicationRegistryProjection(state).navigation, ApplicationStore(state)
 
 
 def _dev_workspace_root(service: BuilderWorkspaceService) -> Path:
@@ -167,8 +190,33 @@ def list_projects(
 @app.command("registry-rebuild")
 def registry_rebuild(
     json_output: bool = typer.Option(False, "--json"),
+    application_profile: bool = typer.Option(False, "--application-profile", help="Rebuild current Application and operation observations instead of DEV Projects."),
+    placement_profile: bool = typer.Option(False, "--placement-profile", help="Rebuild addressed deployment activation observations instead of DEV Projects."),
 ) -> None:
-    """Rebuild the private SQLite Application registry projection for DEV Projects."""
+    """Explicit projection repair; does not execute lifecycle operations."""
+
+    if application_profile and placement_profile:
+        raise typer.BadParameter("Choose one registry profile.")
+    if placement_profile:
+        from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
+        from adaos.services.project_deployment.store import ProjectDeploymentStore
+
+        result = ActivationObservationIndex(ProjectDeploymentStore(state_dir=_shared_registry_state())).rebuild()
+        if json_output:
+            _echo({"placement_observation": result}, json_output=True)
+        else:
+            typer.echo(f"placement_observation={result['status']} activation_refs={result['activation_refs']}")
+        return
+
+    if application_profile:
+        navigation, store = _application_registry_owner()
+        result = {"navigation": navigation.rebuild(store), "operations": navigation.rebuild_operations(store)}
+        if json_output:
+            _echo(result, json_output=True)
+        else:
+            typer.echo(f"navigation={result['navigation']['status']} definitions={result['navigation']['definitions']} "
+                       f"operations={result['operations']['status']} latest={result['operations']['latest_operations']}")
+        return
 
     result = compositions.rebuild_registry_projection()
     if json_output:
@@ -185,6 +233,24 @@ def registry_rebuild(
             )
         )
     )
+
+
+@app.command("registry-recover")
+def registry_recover(
+    limit: int = typer.Option(16, "--limit", min=1, max=100),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Reconcile exact pending Application registry obligations, not effects."""
+    navigation, store = _application_registry_owner()
+    if navigation.work_state() == "unprepared":
+        raise typer.BadParameter("Prepare the profile with registry-rebuild --application-profile first.")
+    result = navigation.recover_pending(store, limit=limit, older_than_seconds=0)
+    diagnostics = navigation.diagnostics()
+    if json_output:
+        _echo({"recovery": result, "navigation": diagnostics}, json_output=True)
+    else:
+        typer.echo(f"examined={result['examined']} recovered={result['recovered']} "
+                   f"pending_total={diagnostics.get('pending_intents', 0)}")
 
 
 @app.command("registry-diagnostics")
@@ -243,6 +309,21 @@ def registry_diagnostics(
         )
     if count_text:
         typer.echo(f"sources={count_text}")
+    navigation = result.get("navigation")
+    if isinstance(navigation, Mapping):
+        typer.echo(" ".join((
+            f"navigation={navigation.get('status') or '-'}",
+            f"pending={navigation.get('pending_intents', 0)}",
+            f"oldest_pending={navigation.get('oldest_pending_at') or '-'}",
+            f"operations_ready={bool(navigation.get('operations_ready'))}",
+        )))
+    placement = result.get("placement_observation")
+    if isinstance(placement, Mapping):
+        typer.echo(" ".join((
+            f"placement_observation={placement.get('status') or '-'}",
+            f"reason={placement.get('reason_code') or '-'}",
+            f"generation={placement.get('generation', '-')}",
+        )))
     typer.echo(
         " ".join(
             str(item)

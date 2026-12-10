@@ -56,6 +56,8 @@ def is_current(action: Mapping[str, Any]) -> bool:
 
 
 _PERMISSIONS = {
+    "ai.inference": ("request model responses", "отправлять запросы модели"),
+    "network.egress": ("make outgoing network requests", "выполнять исходящие сетевые запросы"),
     "applications.read": ("read the application catalog", "читать каталог приложений"),
     "applications.plan": ("plan application changes", "планировать изменения приложений"),
     "applications.apply": ("apply application changes", "применять изменения приложений"),

@@ -27,6 +27,32 @@ class PrototypeExecutionPort(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
+def _edit_outcome(
+    execution: Mapping[str, Any], *, scenario_id: str, previous_revision: str
+) -> dict[str, str]:
+    """Translate the addressed execution owner's evidence for a signed chat decision."""
+    if execution.get("ok") is not True:
+        return {"status": "input_required", "reason_code": "prototype_owner_unavailable"}
+    if execution.get("scenario_id") != scenario_id:
+        return {"status": "input_required", "reason_code": "prototype_target_mismatch"}
+
+    if execution.get("status") == "llm_pending":
+        job = execution.get("llm_job")
+        if isinstance(job, Mapping) and job.get("status") in ("queued", "running"):
+            job_id = job.get("job_id")
+            if isinstance(job_id, str) and job_id.strip():
+                return {"status": "dispatched", "attempt_id": job_id}
+    snapshot = execution.get("ui_revision")
+    patch = execution.get("patch")
+    if isinstance(snapshot, Mapping) and isinstance(patch, Mapping) and patch.get("status") == "applied":
+        revision = snapshot.get("revision")
+        if (isinstance(revision, str) and revision.strip() and revision != previous_revision
+                and patch.get("revision") == revision and execution.get("status") != "llm_pending"):
+            return {"status": "succeeded", "receipt_ref": revision}
+
+    return {"status": "input_required", "reason_code": "prototype_result_unconfirmed"}
+
+
 def submit_request(
     port: PrototypeExecutionPort,
     statement: str,
@@ -37,6 +63,7 @@ def submit_request(
     interface_context: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
     source_kind: Literal["chat", "api", "e2e", "unknown"] = "api",
+    expected_ui_revision: str | None = None,
     auto_apply: bool = True,
     timeout_seconds: float = 300.0,
 ) -> dict[str, Any]:
@@ -50,7 +77,9 @@ def submit_request(
         raise ValueError("Builder Prototype request webspace_id is required")
     language = str(locale or "").strip().lower() or "en"
     meta = dict(metadata) if isinstance(metadata, Mapping) else {}
+    meta.pop("reviewed_native_edit", None)
     meta.setdefault("message_id", f"m.builder.request.{uuid4().hex}")
+    source_ref = meta.get("source_message_id") if source_kind == "chat" else None
     from .task_spec import selected_target_ref
     project_ref = selected_target_ref(meta)
     intent = capture_intent(
@@ -60,7 +89,7 @@ def submit_request(
         change_ref=meta.get("builder_change_ref"),
         source={
             "kind": source_kind,
-            "ref": str(meta["message_id"]),
+            "ref": str(source_ref or meta["message_id"]),
         },
     )
     brief = compile_prototype_brief(
@@ -87,11 +116,16 @@ def submit_request(
             "prototype_request_source": source_kind,
         },
     }
-    from .semantic_request_scope import request_target
+    if expected_ui_revision is not None:
+        if not isinstance(expected_ui_revision, str) or not 1 <= len(expected_ui_revision.strip()) <= 180:
+            raise ValueError("A retained prototype revision is required")
+        payload["expected_ui_revision"] = expected_ui_revision.strip()
+    from .semantic_request_scope import matches_reviewed_edit, request_target
     target_ref = None
     selected = meta.get('builder_selected_target') or {}
     from .semantic_edit_requests import parse_request
-    semantic_request = (selected.get('object_type') == 'scenario' and parse_request(text) is not None)
+    semantic_request = (selected.get('object_type') == 'scenario'
+                        and (source_kind == 'chat' or parse_request(text) is not None))
     if meta.get('builder_semantic_edit_mode') in {'bounded_ops', 'full_document', 'option_set'} or semantic_request:
         if selected.get('object_type') != 'scenario' or not selected.get('object_id'):
             raise ValueError('A bounded SDK edit requires an explicit scenario target')
@@ -102,19 +136,38 @@ def submit_request(
                 raise ValueError('The selected semantic project and conversation target disagree')
         payload['_meta']['thread_id'] = thread_id
         payload['_meta']['builder_topic'] = {'scenario_id': selected['object_id'], 'thread_id': thread_id}
+    if source_kind == "chat":
+        submission = {
+            "project_ref": project_ref,
+            "change_ref": meta.get("builder_change_ref"),
+            "prototype_revision": payload.get("expected_ui_revision"),
+            "webspace_id": target_webspace,
+            "source_message_id": source_ref,
+            "conversation_id": meta.get("conversation_id"),
+            "thread_id": meta.get("thread_id"),
+            "response_id": meta["message_id"],
+            "input_text": text,
+        }
+        if matches_reviewed_edit(submission):
+            payload["_meta"]["reviewed_native_edit"] = True
     with request_target(target_ref):
         execution = port.submit_turn(payload, timeout_seconds=max(0.1, timeout_seconds))
     if not isinstance(execution, Mapping):
         raise RuntimeError("Builder Prototype execution port returned a non-object")
+    receipt = {
+        "schema": "adaos.builder.prototype_request_receipt.v1",
+        "intent": intent,
+        "brief": brief,
+        "task_spec": task_spec,
+        "execution_adapter": str(port.adapter_id),
+    }
+    if source_kind == "chat" and target_ref and expected_ui_revision is not None:
+        receipt["decision_outcome"] = _edit_outcome(
+            execution, scenario_id=selected["object_id"], previous_revision=payload["expected_ui_revision"]
+        )
     return {
         **dict(execution),
-        "sdk": {
-            "schema": "adaos.builder.prototype_request_receipt.v1",
-            "intent": intent,
-            "brief": brief,
-            "task_spec": task_spec,
-            "execution_adapter": str(port.adapter_id),
-        },
+        "sdk": receipt,
     }
 
 
