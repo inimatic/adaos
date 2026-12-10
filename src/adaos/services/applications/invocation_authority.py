@@ -148,7 +148,7 @@ class ApplicationInvocationAuthority:
         if selection.source == "stable_installation" and exact_installation is None:
             raise InvocationAdmissionError("context_stale", "installation_changed")
         if observe_runtime_admission(
-            self.state_dir, selection, store=self.store,
+            self.state_dir, selection, store=self.store, installation=installation,
         ).get("admission") not in {"admitted", "expiring"}:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         return release, interface, {

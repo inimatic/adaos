@@ -23,6 +23,7 @@ def test_transition_fences_both_channels_and_commits_all_webspaces(tmp_path):
     channel, stable, beta = initial(tmp_path)
     channel.select(replace(stable, webspace_id="mobile"), expected_revision=0)
     expected = channel.read()
+    review = channel.read_snapshot().review_payload()
     effects = []
 
     def migrate(key):
@@ -39,14 +40,16 @@ def test_transition_fences_both_channels_and_commits_all_webspaces(tmp_path):
 
     steps = [TransitionStep("snapshot-and-migrate", migrate)]
     runner = ApplicationRuntimeTransition(channel)
-    result = runner.run("cycle1", contract_digest=DIGEST, expected=expected, target=beta, steps=steps)
+    result = runner.run("cycle1", contract_digest=DIGEST, expected=expected, expected_channel=review,
+                        target=beta, steps=steps)
     assert result["completed"]
     assert len(effects) == 1
     assert {v.runtime_root_ref for v in channel.read()} == {"trial:candidate"}
     assert {v.revision for v in channel.read()} == {2}
     with channel.execution("trial:candidate", DIGEST):
         pass
-    assert runner.run("cycle1", contract_digest=DIGEST, expected=expected, target=beta, steps=steps) == result
+    assert runner.run("cycle1", contract_digest=DIGEST, expected=expected, expected_channel=review,
+                      target=beta, steps=steps) == result
     assert len(effects) == 1
 
 
@@ -250,13 +253,11 @@ def test_recovery_rejects_wrong_contract_and_completed_transition(tmp_path):
 
 
 def unplaced(channel):
-    """Synthetic native fixture until the ordinary last-detach gate opens."""
-    before = channel.read_snapshot()
-    snapshot = before.with_edition(before.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, snapshot)
-    return snapshot
+    """Produce the unplaced source through the ordinary native owner."""
+    for placement in channel.read_snapshot().placements:
+        before = channel.read_snapshot()
+        assert channel.detach_placement(placement, expected_channel=before.review_payload()) == "detached"
+    return channel.read_snapshot()
 
 
 def test_reviewed_channel_rejects_placement_set_aba_even_with_identical_records(tmp_path):
@@ -275,6 +276,9 @@ def test_reviewed_channel_rejects_placement_set_aba_even_with_identical_records(
     with pytest.raises(RuntimeChannelConflict, match="changed before"):
         runner.run("stale", contract_digest=DIGEST, expected=before.placements,
                    expected_channel=before.review_payload(), target=beta, steps=steps)
+    with pytest.raises(RuntimeChannelConflict, match="changed before"):
+        runner.run("legacy-stale", contract_digest=DIGEST, expected=before.placements,
+                   target=beta, steps=steps)
     assert runner.get("stale") is None
 
 
@@ -316,6 +320,7 @@ def test_unplaced_transition_fences_logical_target_and_recovers_exact_cut(tmp_pa
         steps=[TransitionStep("effect", lambda key: effects.append(key) or {"ok": True})])
     assert result["completed"] and effects[0] == effects[1]
     current = channel.read_snapshot()
+    assert result["completed_channel"] == current.review_payload()
     assert current.selected_edition.matches(target)
     assert current.edition_revision == target.revision
     assert current.placements == ()

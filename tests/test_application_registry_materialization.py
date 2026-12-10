@@ -528,9 +528,7 @@ def test_unplaced_trial_has_logical_discovery_but_no_scoped_materialization_owne
     store, nav, ctx, app, value = fixture_state(tmp_path, trial=True)
     channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
     current = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, current.with_edition(current.selected_edition, ()))
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
     edition = channel.read_edition()
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
     monkeypatch.setattr(index, "get_workspace", lambda _: SimpleNamespace(is_dev=False))

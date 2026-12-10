@@ -114,9 +114,7 @@ def test_unplaced_selected_release_remains_protected_without_public_channel_or_i
     channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
     channel.select(selection(value), expected_revision=0)
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     retention = ApplicationRetentionService(ApplicationService(store))
     assert value.release_digest in retention.protected_digests()
     assert channel.read() == ()

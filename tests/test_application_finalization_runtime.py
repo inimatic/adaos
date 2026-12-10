@@ -378,10 +378,8 @@ def test_finalize_of_unplaced_edition_reviews_owner_without_inventing_room(verif
     ops, subnet, _, candidate = verified_operations
     channel = ApplicationRuntimeChannel(ops.state, "example")
     current = channel.read_snapshot()
-    cut = current.with_edition(current.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, cut)
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    cut = channel.read_snapshot()
     receipt = confirm(ops, subnet, candidate)
     plan = receipt["plan"]
     assert plan["webspace_id"] is None and plan["requested_webspace_id"] == "desktop"
@@ -406,10 +404,8 @@ def test_unplaced_finalize_does_not_reuse_review_after_an_actual_join(verified_o
     ops, subnet, _, candidate = verified_operations
     channel = ApplicationRuntimeChannel(ops.state, "example")
     current = channel.read_snapshot()
-    cut = current.with_edition(current.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, cut)
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    cut = channel.read_snapshot()
     receipt = confirm(ops, subnet, candidate)
     channel.select(cut.selected_edition.place("desktop"), expected_revision=0, join_existing=True,
                    expected_edition_revision=cut.edition_revision)

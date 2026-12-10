@@ -131,9 +131,7 @@ def test_prepared_configuration_uses_logical_edition_without_placement(setup, mo
     store.put_release(exact)
     channel.select(replace(stable, release_digest=exact.release_digest, revision=2), expected_revision=1)
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     ApplicationRegistryProjection(store.state_dir).navigation.rebuild(store)
     monkeypatch.setattr(module, "ApplicationStore", ApplicationStore)
     monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",

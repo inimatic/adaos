@@ -132,10 +132,10 @@ class RuntimeChannelSnapshot:
         """Check a complete owner cut; old list-only journals cannot certify zero.
 
         A retained legacy transition fence proves that no channel writer ran
-        after its old placement-only review. An unstarted legacy review of
-        an empty channel cannot prove an intervening retire/reselect did not
-        happen. Neither form can name an independently selected unplaced
-        edition; only the explicit header can do so.
+        after its old placement-only review. An unstarted legacy review
+        is comparable only at the migration/initial cut, not after native
+        edition or placement history. Neither form can name an independently
+        selected unplaced edition; only the explicit header can do so.
         """
         if not same_runtime_selections(self.placements, placements):
             return False
@@ -143,12 +143,14 @@ class RuntimeChannelSnapshot:
             return isinstance(review, Mapping) and self.review_payload() == dict(review)
         if self.selected_edition is not None and not self.placements:
             return False
-        return bool(placements) or retained_fence or not (self.edition_revision or self.placements_revision)
-
-    def with_placements(self, placements: Sequence[RuntimeSelection]) -> RuntimeChannelSnapshot:
-        """Compatibility writer until zero-placement consumers are qualified."""
-        values = tuple(placements)
-        return self.with_edition(values[0] if values else None, values)
+        if retained_fence:
+            return True
+        if placements:
+            # An unstarted pre-header review is only comparable at its
+            # unchanged migration cut. Native membership/edition history
+            # can contain an ABA invisible to placement-only equality.
+            return self.edition_revision == 1 and self.placements_revision == 1
+        return not (self.edition_revision or self.placements_revision)
 
     def with_edition(self, target: SelectedRuntimeEdition | RuntimeSelection | None,
                      placements: Sequence[RuntimeSelection]) -> RuntimeChannelSnapshot:
@@ -198,9 +200,6 @@ class ApplicationRuntimeChannel:
                                           document["placements_revision"])
         except (ValueError, KeyError, TypeError) as exc:
             raise RuntimeChannelConflict("Application channel document is invalid") from exc
-
-    def _decode(self, raw: str) -> tuple[RuntimeSelection, ...]:
-        return self._decode_snapshot(raw).placements
 
     def _validate(self, values: Sequence[RuntimeSelection]) -> None:
         if (any(item.application_id != self.application_id for item in values)
@@ -263,18 +262,6 @@ class ApplicationRuntimeChannel:
         if not RuntimeChannelSnapshot.from_legacy(self.application_id, legacy).matches_review(expected, review):
             raise RuntimeChannelConflict("Channel changed before transition; review the current release")
         self._initialize(connection, legacy)
-
-    def _commit_selection(
-        self, connection: sqlite3.Connection, values: Sequence[RuntimeSelection],
-        *, write_document: bool = True,
-    ) -> None:
-        """Compatibility transition writer: an empty target means retirement."""
-        row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
-        if row is None:
-            raise RuntimeChannelConflict("Application channel record is missing")
-        current = self._decode_snapshot(row[0])
-        snapshot = current.with_placements(values) if write_document else current
-        self._commit_snapshot(connection, snapshot, write_document=write_document)
 
     def _commit_snapshot(self, connection: sqlite3.Connection, snapshot: RuntimeChannelSnapshot,
                          *, write_document: bool = True) -> None:
@@ -494,17 +481,18 @@ class ApplicationRuntimeChannel:
             self._initialize(connection, legacy)
             connection.execute("BEGIN EXCLUSIVE")
             self._assert_available(connection)
-            self._commit_selection(connection, ())
+            actual = self._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            self._commit_snapshot(connection, actual.with_edition(None, ()))
 
-    def detach_redundant_placement(
+    def detach_placement(
         self, expected: RuntimeSelection, *, legacy: Sequence[RuntimeSelection] = (),
         expected_channel: Mapping | None = None,
     ) -> str:
-        """Remove one exact redundant placement, never retire the chosen edition.
+        """Remove one exact actual placement, retaining the selected edition.
 
-        The compatibility channel still represents its selected edition through
-        at least one placement. Until that selection has its independent
-        authority, the last placement is an explicit retained anchor.
+        Last placement removal has exactly the same owner semantics. The
+        complete reviewed cut fences membership ABA; retirement is another
+        effect and detachment has no data/admission side effects.
         """
         if expected.application_id != self.application_id:
             raise RuntimeChannelConflict("Placement belongs to a different Application")
@@ -522,14 +510,16 @@ class ApplicationRuntimeChannel:
                 return "absent"
             if current != expected:
                 raise RuntimeChannelConflict("Application placement changed before detachment")
-            if expected_channel is not None and snapshot.review_payload() != dict(expected_channel):
+            if expected_channel is None:
+                raise RuntimeChannelConflict("Exact Application channel witness required for detachment")
+            if snapshot.review_payload() != dict(expected_channel):
                 raise RuntimeChannelConflict("Application placement cut changed before detachment")
-            if len(values) <= 1:
-                connection.rollback()
-                return "channel_anchor_retained"
             self._commit_snapshot(connection, snapshot.with_edition(
                 snapshot.selected_edition, [item for item in values if item.webspace_id != expected.webspace_id]))
             return "detached"
+
+    # Retain the previous internal method name without a second owner path.
+    detach_redundant_placement = detach_placement
 
     def pending_transitions(self) -> tuple[dict, ...]:
         """Read persisted execution fences without creating channel state."""

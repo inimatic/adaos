@@ -11,7 +11,7 @@ from threading import RLock
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
-from adaos.domain.application import ApplicationRelease, utc_now
+from adaos.domain.application import ApplicationRelease, SelectedRuntimeEdition, utc_now
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.domain.application_access import (
@@ -509,16 +509,24 @@ class ApplicationAccessManagementService:
             except FileNotFoundError:
                 exact_selection = None
             selected_values = (exact_selection,) if exact_selection is not None else ()
+        elif webspace_id:
+            # The compatibility caller still has a real host. Its prepared
+            # relation is addressed by that host, not a node-wide enumeration.
+            from .registry_navigation import NavigationProjectionUnavailable
+            try:
+                selected_values = self.store.list_webspace_runtime_selections(webspace_id)
+            except NavigationProjectionUnavailable as exc:
+                raise ApplicationAccessError("Application runtime context unavailable") from exc
+        elif requested_application_id:
+            edition = self.store.read_application_runtime_channel(requested_application_id).selected_edition
+            selected_values = (edition,) if edition is not None else ()
         else:
-            selected_values = tuple(
-                item
-                for item in self.store.list_runtime_selections()
-                if (not webspace_id or item.webspace_id == webspace_id)
-                and (
-                    not requested_application_id
-                    or item.application_id == requested_application_id
-                )
-            )
+            selected_values = self.store.list_selected_runtime_editions()
+
+        def selection_fields(value):
+            if isinstance(value, SelectedRuntimeEdition):
+                return {"runtime_selection": None, "selected_edition": value.to_dict()}
+            return {"runtime_selection": value.to_dict() if value else None}
         selected = {
             (item.application_id, item.release_digest): item
             for item in selected_values
@@ -571,7 +579,7 @@ class ApplicationAccessManagementService:
                     "release_digest": release.release_digest,
                     "permission_profile_digest": release.permission_profile.digest,
                     "installation_revision": installation.revision,
-                    "runtime_selection": selection.to_dict() if selection else None,
+                    **selection_fields(selection),
                     "release": release,
                 }
             )
@@ -594,7 +602,7 @@ class ApplicationAccessManagementService:
                     "release_digest": release.release_digest,
                     "permission_profile_digest": release.permission_profile.digest,
                     "installation_revision": None,
-                    "runtime_selection": selection.to_dict(),
+                    **selection_fields(selection),
                     "release": release,
                 }
             )
@@ -618,7 +626,17 @@ class ApplicationAccessManagementService:
             return None
         if len(candidates) != 1:
             raise ApplicationAccessError("Application runtime context is ambiguous")
-        return candidates[0]
+        result = candidates[0]
+        logical = result.get("selected_edition")
+        if logical is not None:
+            # Legacy ingress cannot turn a logical Trial observation into a
+            # scoped invocation. The admitted InvocationEnvelope path owns
+            # logical provider binding and still checks the caller's scope.
+            if logical["runtime_root_ref"] != "workspace":
+                raise ApplicationAccessError("Application runtime context requires an actual Webspace placement")
+            if result["installation_revision"] is None:
+                raise ApplicationAccessError("Selected Workspace edition requires its exact installation")
+        return result
 
     def resolve_runtime_context(
         self,

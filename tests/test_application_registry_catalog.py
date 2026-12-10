@@ -74,9 +74,7 @@ def test_selected_unplaced_beta_stays_in_catalog_and_sdk_model_without_host_auth
     store, projection, service = catalog
     channel = ApplicationRuntimeChannel(store.state_dir, "trial_app")
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     for summary in (False, True):
         model = service.get_model("trial_app", summary=summary)
         assert model["installed"] and model["local_beta_active"]

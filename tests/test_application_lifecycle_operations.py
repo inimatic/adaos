@@ -712,9 +712,7 @@ def test_deactivation_retains_candidate_decision_and_beta_data(operations, monke
     data.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
     if unplaced:
         current = channel.read_snapshot()
-        with channel._connection() as db:
-            db.execute("BEGIN EXCLUSIVE")
-            channel._commit_snapshot(db, current.with_edition(current.selected_edition, ()))
+        assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
     monkeypatch.setattr(local_release_transition, "bind_local_data_lifecycle", lambda *_, **kw: data)
     root = trial_workspace_root(ops.workspace, candidate.candidate_id)
     (root / ".adaos/data-transition.json").write_text('{"stable_release_digest":null}', encoding="utf-8")
@@ -749,10 +747,8 @@ def test_admission_only_preserves_live_execution_and_exact_channel(operations, u
     channel = ApplicationRuntimeChannel(ops.state, "example")
     before = channel.read_snapshot()
     if unplaced:
-        before = before.with_edition(before.selected_edition, ())
-        with channel._connection() as db:
-            db.execute("BEGIN EXCLUSIVE")
-            channel._commit_snapshot(db, before)
+        assert channel.detach_placement(before.placements[0], expected_channel=before.review_payload()) == "detached"
+        before = channel.read_snapshot()
     planned = plan(ops, subnet, "retain_local_beta")
     assert planned["plan"]["expected_channel"] == before.review_payload()
     with channel.execution("trial:candidate-example", candidate.release_digest):
@@ -765,10 +761,8 @@ def test_unplaced_selected_trial_renewal_changes_lease_not_placement(verified_op
     ops, subnet, activations, candidate = verified_operations
     channel = ApplicationRuntimeChannel(ops.state, "example")
     before = channel.read_snapshot()
-    before = before.with_edition(before.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, before)
+    assert channel.detach_placement(before.placements[0], expected_channel=before.review_payload()) == "detached"
+    before = channel.read_snapshot()
     activations.update(candidate.candidate_id, expires_at="2000-01-01T00:00:00+00:00")
     reviewed = plan(ops, subnet, "renew_beta")
     assert reviewed["plan"]["expected_channel"] == before.review_payload()
@@ -831,9 +825,7 @@ def test_core_clock_observes_unplaced_edition_without_reopening_channel_for_pend
     from adaos.services.applications.lifecycle_events import LifecycleEvents
     channel = ApplicationRuntimeChannel(ops.state, "example")
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions",
                         lambda *_: pytest.fail("observer reopened an already observed native fence"))
     assert observe_lifecycle_leases(ops.owner, now=datetime(2039, 12, 30, tzinfo=timezone.utc))["changed"] == 1

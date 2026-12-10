@@ -641,7 +641,7 @@ def observed_scenario_open_authority(
 
         snapshot = scenario_runtime_channel(ApplicationStore(Path(ctx.paths.state_dir())), scenario_id,
             require_addressed=True, candidate_application_ids=indexed_application_ids)
-        if snapshot is not None and snapshot.selected_edition is not None and snapshot.selected_edition.runtime_root_ref != "workspace":
+        if snapshot is not None and snapshot.selected_edition is not None:
             return snapshot.placement(webspace_id) or snapshot.selected_edition
     return authority
 

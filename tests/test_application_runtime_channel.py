@@ -71,13 +71,18 @@ def test_native_edition_revision_changes_only_when_edition_changes(tmp_path):
     assert attached.selected_edition == initial.selected_edition
     assert attached.placements == (first, second)
     assert attached.placements_revision == initial.placements_revision + 1
-    assert channel.detach_redundant_placement(second) == "detached"
+    assert channel.detach_placement(second, expected_channel=attached.review_payload()) == "detached"
     detached = channel.read_snapshot()
     assert detached.selected_edition == initial.selected_edition and detached.placements == initial.placements
     assert detached.placements_revision == initial.placements_revision + 2
-    # Last-anchor removal stays disabled until all zero-placement consumers
-    # (especially retention and reviewed effects) are able to represent it.
-    assert channel.detach_redundant_placement(first) == "channel_anchor_retained"
+    with pytest.raises(RuntimeChannelConflict, match="Exact Application channel witness"):
+        channel.detach_placement(first)
+    assert channel.detach_placement(first, expected_channel=detached.review_payload()) == "detached"
+    empty = channel.read_snapshot()
+    assert empty.selected_edition == initial.selected_edition and empty.placements == ()
+    assert empty.placements_revision == detached.placements_revision + 1
+    channel.select(first, expected_revision=0, join_existing=True, expected_edition_revision=empty.edition_revision)
+    assert channel.read_snapshot().selected_edition == initial.selected_edition
     beta = channel.select(selection(beta=True, revision=2), expected_revision=1)
     changed = channel.read_snapshot()
     assert changed.edition_revision == 2 and changed.selected_edition.matches(beta)
@@ -192,9 +197,7 @@ def test_local_definition_deletion_refuses_unplaced_selected_edition(tmp_path):
     channel = ApplicationRuntimeChannel(tmp_path, app.application_id)
     channel.select(selection(), expected_revision=0)
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     with pytest.raises(ApplicationStoreError, match="selected"):
         store.delete_unpublished_application(app.application_id, expected_revision=1)
     assert store.get_application(app.application_id) == app
@@ -206,13 +209,11 @@ def test_unplaced_selected_channel_has_logical_lease_but_no_scoped_placement(tmp
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     current = channel.select(selection(beta=True), expected_revision=0)
     before = channel.read_snapshot()
-    unplaced = before.with_edition(before.selected_edition, ())
+    assert channel.detach_placement(current, expected_channel=before.review_payload()) == "detached"
+    unplaced = channel.read_snapshot()
     assert unplaced.edition_revision == before.edition_revision
     assert unplaced.placements_revision == before.placements_revision + 1
     assert RuntimeChannelSnapshot.from_review("sample", (), unplaced.review_payload()) == unplaced
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, unplaced)
     assert channel.read() == ()
     assert channel.read_edition() == before.selected_edition
     with sqlite3.connect(channel.path) as con:
@@ -258,9 +259,7 @@ def test_unplaced_edition_still_fences_verified_and_internal_execution(tmp_path,
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     current = channel.select(selection(beta=True), expected_revision=0)
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     monkeypatch.setattr(ApplicationStore, "release_has_component", lambda *_a, **_k: True)
     stable = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path, runtime_channel_ref="workspace"))
     trial = SimpleNamespace(authority_state_dir=tmp_path,

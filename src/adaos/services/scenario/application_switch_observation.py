@@ -245,8 +245,7 @@ def observe_application_switches(
                     if trial_launcher_blocker(observe_runtime_admission(state_dir, intended)):
                         unqualified += 1
                         continue
-                    placement_needed = (intended.runtime_root_ref != "workspace"
-                                        and getattr(intended, "webspace_id", None) != webspace_id)
+                    placement_needed = (getattr(intended, "webspace_id", None) != webspace_id)
                 release, runtime_root = intended.release_digest, intended.runtime_root_ref
             except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
                 unqualified += 1

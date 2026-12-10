@@ -53,7 +53,7 @@ def attach_scenario_runtime(
     workspace: WebspaceManifest | None = None,
     release_expectation: ApplicationReleaseExpectation | None = None,
 ) -> bool:
-    """Join the same admitted Beta; never select another edition or copy data.
+    """Join the same admitted edition; never select another or copy data.
 
     Home pinning is a presentation operation. Opening its launcher is the point
     at which a previously unused desktop needs an exact runtime placement.
@@ -84,8 +84,6 @@ def attach_scenario_runtime(
         # A stale observation may not attach a desktop to a different release
         # even if the channel cutover occurred after navigation preflight.
         release_expectation.require(selected.application_id, selected.release_digest)
-    if selected.runtime_root_ref == "workspace":
-        return False
     if snapshot.placement(webspace_id) is not None:
         return False
     admission = observe_runtime_admission(state, selected, store=store)
@@ -127,11 +125,11 @@ def attach_scenario_runtime(
 
 
 def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool = False) -> dict:
-    """Scoped maintenance of a tombstoned Workspace's redundant placements.
+    """Scoped maintenance of a tombstoned Workspace's actual placements.
 
     Deleting a desktop must never accept/revoke an edition or retire the
-    Application-wide channel. Unresolved or last-anchor placements are
-    returned explicitly; the operator can retry this exact owner repair.
+    Application-wide channel. Removing its last placement retains the
+    native edition. An unresolved owner obligation is returned explicitly.
     """
     from .registry_navigation import NavigationProjectionUnavailable
     from .runtime_selection import invalidate_placement_observation
@@ -149,7 +147,7 @@ def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool
         for expected in candidates:
             try:
                 if apply:
-                    status = store.detach_redundant_runtime_placement(expected)
+                    status = store.detach_runtime_placement(expected)
                     if status == "detached":
                         invalidate_placement_observation(state, target, expected.application_id)
                 else:
@@ -157,7 +155,7 @@ def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool
                     actual = snapshot.placement(target)
                     if actual != expected:
                         raise RuntimeChannelConflict("Application placement changed during observation")
-                    status = "detachable" if len(snapshot.placements) > 1 else "channel_anchor_retained"
+                    status = "detachable"
             except (NavigationProjectionUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
                 status = "reconciliation_required"
             receipts.append({"application_id": expected.application_id, "release_digest": expected.release_digest,

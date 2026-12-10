@@ -154,9 +154,7 @@ def test_logical_provider_can_be_unplaced_without_changing_caller_authority(grap
     original = authority.component(host, "skill:worker")
     channel = ApplicationRuntimeChannel(store.state_dir, provider.application_id)
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     assert authority.component(host, "skill:worker") == original
     assert authority.recheck_edition(original.provider.identity) == original.provider
     assert authority.recheck(host.identity).identity == host.identity
@@ -304,9 +302,7 @@ def test_execution_holds_logical_provider_lease_without_creating_placement(graph
     store, _, _, _, provider, _ = graph
     channel = ApplicationRuntimeChannel(store.state_dir, provider.application_id)
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     envelope = envelope_for(graph)
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: store.state_dir,
         workspace_dir=lambda: tmp_path/"workspace", runtime_channel_ref="workspace"))

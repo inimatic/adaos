@@ -158,9 +158,9 @@ def test_prepared_service_resolves_independent_edition_without_any_placement(pre
     world = prepared_services
     channel = runtime_channel.ApplicationRuntimeChannel(world.store.state_dir, world.app.application_id)
     current = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, current.with_edition(current.selected_edition, ()))
+    while current.placements:
+        assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+        current = channel.read_snapshot()
     monkeypatch.setattr(application_store.ApplicationStore, 'list_selected_runtime_editions',
                         lambda *_: pytest.fail('prepared service route enumerated editions'))
     monkeypatch.setattr(application_store.ApplicationStore, 'get_runtime_selection',

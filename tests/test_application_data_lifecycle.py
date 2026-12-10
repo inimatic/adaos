@@ -247,11 +247,8 @@ def test_stable_data_adoption_retains_zero_placement_selected_edition(tmp_path):
     beta_data = tmp_path / "beta1/data/records.sqlite"
     sql(beta_data, "INSERT INTO records(id,value) VALUES(2,'reviewed-beta')")
     before = channel.read_snapshot()
-    unplaced = before.with_edition(before.selected_edition, ())
-    # Native fixture: ordinary last-placement removal is still gated.
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, unplaced)
+    assert channel.detach_placement(before.placements[0], expected_channel=before.review_payload()) == "detached"
+    unplaced = channel.read_snapshot()
     calls = []
     def publish(key):
         calls.append(key)

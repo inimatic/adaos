@@ -486,6 +486,34 @@ def test_webspace_selection_disambiguates_installed_stable_and_trial(
         assert resolved["runtime_selection"] is None
 
 
+def test_legacy_unscoped_access_does_not_infer_installed_fallback_from_unplaced_trial(tmp_path, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    applications, management, stable = _services(tmp_path)
+    trial = _release(applications, version="1.1.0", updated=True)
+    applications.store.save_installation(ApplicationInstallation(
+        installation_id="installation:family_tasks", application_id="family_tasks",
+        installed_release_digest=stable.release_digest,
+        component_refs=({"component_ref": "skill:family_tasks_skill", "package_digest": DIGEST_A, "lifecycle": "bound"},),
+        data_policy="retain", status="active", revision=1), expected_revision=0)
+    placement = applications.store.save_runtime_selection(RuntimeSelection(
+        webspace_id="desktop", application_id="family_tasks", source="local_trial",
+        release_digest=trial.release_digest, runtime_root_ref="trial:family-tasks", revision=1), expected_revision=0)
+    channel = ApplicationRuntimeChannel(applications.store.state_dir, "family_tasks")
+    current = channel.read_snapshot()
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    monkeypatch.setattr(applications.store, "list_runtime_selections",
+                        lambda: pytest.fail("Logical access observation must not enumerate placements"))
+    query = dict(skill_name="family_tasks_skill", requested_application_id="family_tasks")
+    with pytest.raises(ApplicationAccessError, match="ambiguous"):
+        management.resolve_runtime_context(**query)
+    with pytest.raises(ApplicationAccessError, match="actual Webspace placement"):
+        management.resolve_runtime_context(**query, requested_release_digest=placement.release_digest)
+    # This existing host-scoped compatibility observation is not an
+    # execution grant. The native admission fence still owns the effect.
+    scoped = management.resolve_runtime_context(**query, webspace_id="desktop")
+    assert scoped["release_digest"] == stable.release_digest and scoped["runtime_selection"] is None
+
+
 @pytest.mark.parametrize("requested_application_id", ("family_tasks", ""))
 def test_runtime_context_cache_reuses_stable_authority_and_invalidates_on_selection(
     tmp_path: Path,

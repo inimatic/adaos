@@ -88,9 +88,7 @@ def test_completed_forward_upgrade_removes_old_trial_without_age_or_last_three_e
 def test_unplaced_successor_keeps_its_trial_and_preserves_verified_predecessor_collection(upgraded):
     _, _, workspace, channel, _, retention = upgraded
     snapshot = channel.read_snapshot()
-    with channel._connection() as con:
-        con.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
     refs, _ = retention._protected()
     assert "trial:new" in refs and "trial:old" not in refs
     plan = retention.plan()

@@ -81,10 +81,8 @@ def test_reviewed_retained_edition_change_does_not_attach_unplaced_host(editions
     ops, subnet, _, candidate, stable = editions
     channel = ApplicationRuntimeChannel(ops.state, "example")
     before = channel.read_snapshot()
-    before = before.with_edition(before.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, before)
+    assert channel.detach_placement(before.placements[0], expected_channel=before.review_payload()) == "detached"
+    before = channel.read_snapshot()
     reviewed = plan(ops, subnet, "select_runtime", target_position_id="private_stable",
                     release_digest=stable.release_digest)
     assert reviewed["plan"]["expected_channel"] == before.review_payload()

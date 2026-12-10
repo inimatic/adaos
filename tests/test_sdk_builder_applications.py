@@ -443,10 +443,9 @@ def test_promote_stable_publishes_attested_project_and_link_trial_first(
     for placement in cut_fixture.placements:
         channel.select(placement, expected_revision=0)
     if unplaced:
-        cut = channel.read_snapshot()
-        with channel._connection() as db:
-            db.execute("BEGIN EXCLUSIVE")
-            channel._commit_snapshot(db, cut.with_edition(cut.selected_edition, ()))
+        for placement in channel.read_snapshot().placements:
+            cut = channel.read_snapshot()
+            assert channel.detach_placement(placement, expected_channel=cut.review_payload()) == "detached"
 
     class _Store:
         @staticmethod

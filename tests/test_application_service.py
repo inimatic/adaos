@@ -3529,10 +3529,7 @@ def test_native_cbs_update_advances_reviewed_stable_runtime(
         assert channel.detach_redundant_placement(current.placement("desktop"),
             expected_channel=current.review_payload()) == "detached"
     elif placement_state == "unplaced":
-        # Synthetic native fixture until the ordinary last-detach gate.
-        with channel._connection() as db:
-            db.execute("BEGIN EXCLUSIVE")
-            channel._commit_snapshot(db, current.with_edition(current.selected_edition, ()))
+        assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
     reviewed = channel.read_snapshot()
     update = service.plan_operation(
         "app_recipes",
@@ -3576,10 +3573,8 @@ def test_unplaced_beta_blocks_workspace_upgrade_but_retains_reviewed_baseline_re
         capability="applications.apply", **common)
     channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
     selected = channel.read_snapshot()
-    cut = selected.with_edition(selected.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, cut)
+    assert channel.detach_placement(selected.placements[0], expected_channel=selected.review_payload()) == "detached"
+    cut = channel.read_snapshot()
     with pytest.raises(ApplicationServiceError, match="reviewed lifecycle"):
         service.plan_operation("app_recipes", "update", release_digest=beta.release_digest, expected_revision=1,
             capability="applications.plan", idempotency_key="no-implicit-beta-replacement", **common)
@@ -3613,10 +3608,8 @@ def test_aggregate_removal_checks_unplaced_trial_jobs_before_retiring_edition(se
         capability="applications.apply", **common)
     channel = ApplicationRuntimeChannel(service.store.state_dir, app_id)
     selected = channel.read_snapshot()
-    cut = selected.with_edition(selected.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, cut)
+    assert channel.detach_placement(selected.placements[0], expected_channel=selected.review_payload()) == "detached"
+    cut = channel.read_snapshot()
     reviewed = service.plan_operation(app_id, "remove", expected_revision=1, data_policy="retain",
         capability="applications.plan", idempotency_key="unplaced-aggregate-removal", **common)
     assert reviewed.plan["expected_runtime_selections"] == []
@@ -3652,10 +3645,8 @@ def test_auto_reconciliation_uses_unplaced_installed_edition_without_placement_s
         actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.apply")
     channel = ApplicationRuntimeChannel(service.store.state_dir, app_id)
     selected = channel.read_snapshot()
-    cut = selected.with_edition(selected.selected_edition, ())
-    with channel._connection() as db:
-        db.execute("BEGIN EXCLUSIVE")
-        channel._commit_snapshot(db, cut)
+    assert channel.detach_placement(selected.placements[0], expected_channel=selected.review_payload()) == "detached"
+    cut = channel.read_snapshot()
     monkeypatch.setattr(service.store, "list_runtime_selections",
         lambda: pytest.fail("Logical reconciliation must not scan placements"))
     result = ApplicationAutoUpdateService(service.store.state_dir, service)._reconcile_stable_runtime(

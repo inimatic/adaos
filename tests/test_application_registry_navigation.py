@@ -536,7 +536,7 @@ def test_workspace_selection_intent_covers_old_and_proposed_placements_without_b
     r = registry
     old = r.store.get_runtime_selection("desktop", r.app.application_id)
     proposed = replace(old, webspace_id="new-room")
-    snapshot = r.store.read_application_runtime_channel(r.app.application_id).with_placements((proposed,))
+    snapshot = r.store.read_application_runtime_channel(r.app.application_id).with_edition(proposed, (proposed,))
     descriptor = r.nav.prepare_selection_interface(snapshot)
     r.nav.begin_selection(snapshot, descriptor)
     for room in ("desktop", "new-room"):
@@ -572,20 +572,18 @@ def test_workspace_selection_rechecks_actual_authority_and_legacy_unscoped_inten
     assert r.store.list_webspace_runtime_selections("desktop") == (old,)
 
 
-def test_unplaced_selected_edition_rebuild_and_interrupted_owner_obligation(registry):
+def test_unplaced_selected_edition_rebuild_and_interrupted_owner_obligation(registry, monkeypatch):
     r = registry
     channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
     current = channel.read_snapshot()
-    # Deliberately seed the new native format at this boundary. Production
-    # last-placement detachment stays gated until the effect/retention
-    # consumers adopt the same witness. This is not a projection-only seed.
-    unplaced = replace(current, placements=(), placements_revision=current.placements_revision + 1)
-    descriptor = r.nav.prepare_selection_interface(unplaced)
-    with channel._connection() as connection:
-        connection.execute("BEGIN EXCLUSIVE")
-        r.nav.begin_selection(unplaced, descriptor)
-        connection.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(unplaced),))
-        connection.commit()
+    unplaced = current.with_edition(current.selected_edition, ())
+    # Lose the projection acknowledgement in the ordinary native last
+    # detachment path, after the owner commit. No raw authority seeding.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(type(r.nav), "finish_selection",
+            lambda *_args, **_kw: (_ for _ in ()).throw(OSError("lost projection acknowledgement")))
+        with pytest.raises(OSError, match="lost projection acknowledgement"):
+            channel.detach_placement(current.placements[0], expected_channel=current.review_payload())
     # Lost projection acknowledgement: only the old placement's room is
     # dirty. A subsequent recovery reads the exact native edition.
     with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
@@ -618,7 +616,7 @@ def test_unplaced_selected_edition_rebuild_and_interrupted_owner_obligation(regi
             assert header["placements_revision"] == unplaced.placements_revision
     # Explicit zero -> zero owner intent is scoped, not an old writer's
     # unknown membership change.
-    r.nav.begin_selection(unplaced, descriptor)
+    r.nav.begin_selection(unplaced, r.nav.prepare_selection_interface(unplaced))
     assert r.nav.selections_for_webspace("desktop") == ()
     assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
 

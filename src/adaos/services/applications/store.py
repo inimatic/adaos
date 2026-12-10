@@ -1185,7 +1185,7 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("workspace_selection_authority_changed")
         return values
 
-    def detach_redundant_runtime_placement(self, expected: RuntimeSelection) -> str:
+    def detach_runtime_placement(self, expected: RuntimeSelection) -> str:
         """Owner CAS for a single placement; retain an application-wide edition."""
         from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 
@@ -1198,13 +1198,12 @@ class ApplicationStore:
                 return "absent"
             if current != expected:
                 raise RuntimeChannelConflict("Application placement changed before detachment")
-            if len(values) <= 1:
-                return "channel_anchor_retained"
             # The current channel owns its transaction. Migration-era
             # selections, when present, initialize it from the verified
             # addressed Application cut, never a global scan.
-            return channel.detach_redundant_placement(expected, legacy=values,
-                                                      expected_channel=snapshot.review_payload())
+            return channel.detach_placement(expected, legacy=values, expected_channel=snapshot.review_payload())
+
+    detach_redundant_runtime_placement = detach_runtime_placement
 
     def list_application_runtime_selections(
         self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,

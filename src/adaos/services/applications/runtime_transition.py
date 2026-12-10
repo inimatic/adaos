@@ -151,10 +151,12 @@ class ApplicationRuntimeTransition:
                 actual = self.channel._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
                 if not actual.matches_review(values, record["intent"].get("expected_channel"), retained_fence=True):
                     raise RuntimeChannelConflict("Channel changed during fenced transition")
+                committed = actual.with_edition(target, projected)
                 record["completed"] = True
+                record["completed_channel"] = committed.review_payload()
                 record["progress"] = {"state": "succeeded", "updated_at": utc_now()}
                 connection.execute("UPDATE transitions SET completed=1, document=? WHERE operation_id=?", (_json(record), operation_id))
-                self.channel._commit_snapshot(connection, actual.with_edition(target, projected))
+                self.channel._commit_snapshot(connection, committed)
             return record
 
     def current(self, operation_id: str) -> dict[str, Any] | None:
@@ -234,6 +236,7 @@ class ApplicationRuntimeTransition:
                     raise RuntimeChannelConflict("Recovery source channel changed")
                 record["aborted"] = True
                 recovery["completed_at"] = utc_now()
+                recovery["observed_channel"] = actual.review_payload()
                 connection.execute("UPDATE transitions SET document=? WHERE operation_id=? AND completed=0", (_json(record), operation_id))
                 connection.commit()
             return record
@@ -264,6 +267,11 @@ class ApplicationRuntimeTransition:
             expected = source.placements
             target = decode_runtime_target(origin["intent"]["target"])
             selected = _project_target(expected, target)
+            if expected_current is None and expected_current_channel is None:
+                # A direct origin-based rejection can reuse its own exact
+                # retained completion witness, not reconstruct a fresh
+                # review from a placement list that might have undergone ABA.
+                expected_current_channel = origin.get("completed_channel")
             if expected_current is not None:
                 selected = tuple(expected_current)
                 self.channel._validate(selected)
@@ -337,9 +345,11 @@ class ApplicationRuntimeTransition:
                 actual = self.channel._decode_snapshot(connection.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
                 if not actual.matches_review(selected, record["intent"].get("expected_channel"), retained_fence=True):
                     raise RuntimeChannelConflict("Application channel changed during Beta rejection")
+                committed = actual.with_edition(restored_target, restored)
                 record["completed"] = True
+                record["completed_channel"] = committed.review_payload()
                 connection.execute("UPDATE transitions SET completed=1, document=? WHERE operation_id=?", (_json(record), rejection_id))
-                self.channel._commit_snapshot(connection, actual.with_edition(restored_target, restored))
+                self.channel._commit_snapshot(connection, committed)
             return record
 
     def _begin(self, operation_id, intent, expected, *, schema="adaos.application.runtime_transition.v1",
@@ -420,9 +430,11 @@ class ApplicationRuntimeTransition:
                 actual = self.channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
                 if not actual.matches_review(values, record["intent"].get("expected_channel"), retained_fence=True):
                     raise RuntimeChannelConflict("Channel changed during retirement")
+                committed = actual.with_edition(None, ())
                 record["completed"] = True
+                record["completed_channel"] = committed.review_payload()
                 db.execute("UPDATE transitions SET completed=1,document=? WHERE operation_id=?", (_json(record), operation_id))
-                self.channel._commit_snapshot(db, actual.with_edition(None, ()))
+                self.channel._commit_snapshot(db, committed)
             return record
 
     def _write(self, operation_id, record):
