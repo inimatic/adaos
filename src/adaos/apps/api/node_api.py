@@ -4112,7 +4112,7 @@ def _normalize_yjs_projection_bridge_path(path: str) -> tuple[str, str]:
 
 _YJS_MATERIALIZATION_REPAIR_LOCK = threading.RLock()
 _YJS_MATERIALIZATION_REPAIR_INFLIGHT: dict[
-    str,
+    tuple[str, str, str],
     tuple[asyncio.AbstractEventLoop, asyncio.Task[dict[str, Any]]],
 ] = {}
 _YJS_MATERIALIZATION_REPAIR_RECENT: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -4145,12 +4145,18 @@ async def _coalesced_materialization_repair(
         )
         or ""
     ).strip()
+    navigation_id = str(materialized_payload.get("navigation_id") or "").strip()
+    # Do not join another navigation's broadcast merely because the room
+    # or scenario matches. A recent send is not delivery to a newly
+    # attached client of an exact navigation; only concurrent requests for
+    # that same committed receipt may coalesce.
+    repair_key = (key, scenario_id, navigation_id or source_fingerprint)
     # A recent-result shortcut is valid only for an immutable materialization
     # identity. A same-scenario Trial publication can change within the TTL;
     # never reuse a broadcast merely because its Webspace/scenario match.
     recent_key = (
         f"{key}|{scenario_id}|{source_fingerprint}"
-        if source_fingerprint
+        if source_fingerprint and not navigation_id
         else None
     )
     loop = asyncio.get_running_loop()
@@ -4162,7 +4168,7 @@ async def _coalesced_materialization_repair(
             if age_s <= _YJS_MATERIALIZATION_REPAIR_RECENT_TTL_S:
                 return dict(recent[1]), True
             _YJS_MATERIALIZATION_REPAIR_RECENT.pop(recent_key, None)
-        current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(key)
+        current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(repair_key)
         if current is not None and current[0] is loop and not current[1].done():
             task = current[1]
         else:
@@ -4176,7 +4182,7 @@ async def _coalesced_materialization_repair(
                 ),
                 name=f"yjs-materialization-repair:{key}",
             )
-            _YJS_MATERIALIZATION_REPAIR_INFLIGHT[key] = (loop, task)
+            _YJS_MATERIALIZATION_REPAIR_INFLIGHT[repair_key] = (loop, task)
             created = True
     try:
         result = dict(await asyncio.shield(task))
@@ -4194,9 +4200,9 @@ async def _coalesced_materialization_repair(
     finally:
         if task.done():
             with _YJS_MATERIALIZATION_REPAIR_LOCK:
-                current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(key)
+                current = _YJS_MATERIALIZATION_REPAIR_INFLIGHT.get(repair_key)
                 if current is not None and current[1] is task:
-                    _YJS_MATERIALIZATION_REPAIR_INFLIGHT.pop(key, None)
+                    _YJS_MATERIALIZATION_REPAIR_INFLIGHT.pop(repair_key, None)
 
 
 class WebspaceCreateRequest(BaseModel):

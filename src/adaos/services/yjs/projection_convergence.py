@@ -451,6 +451,23 @@ def current_navigation_projection(webspace: str) -> dict[str, Any]:
         }
 
 
+def committed_navigation_contract(webspace: str, request_id: str, scenario_id: str) -> dict[str, Any] | None:
+    """One exact current convergence cut for transport-only republication.
+
+    A retained previous scenario, pending intent and a complete receipt for
+    another navigation are not an exact committed-navigation observation.
+    """
+    with _lock:
+        current = current_navigation_projection(webspace)
+        receipt = _projections.get(webspace) or {}
+        if (not current.get("ready") or current.get("reason") != "projected_navigation"
+                or current.get("request_id") != request_id or current.get("scenario_id") != scenario_id
+                or receipt.get("navigation_id") != request_id or receipt.get("scenario_id") != scenario_id
+                or receipt.get("complete") is not True or not receipt.get("generation") or not receipt.get("payload_hash")):
+            return None
+        return detach_projection_contract(receipt)
+
+
 @dataclass(frozen=True, slots=True)
 class MaterializationLaunchObservation:
     webspace_id: str

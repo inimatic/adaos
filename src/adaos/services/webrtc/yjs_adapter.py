@@ -141,18 +141,18 @@ class DataChannelYjsAdapter:
         except Exception:
             raise StopAsyncIteration()
 
-    async def send(self, message: bytes) -> None:
+    async def send(self, message: bytes) -> bool:
         # One refused/slow/closed channel must not terminate the shared room's
         # fan-out task group and disconnect its other participants.
         if self._closed:
-            return
+            return False
         size = len(message or b"")
         if (
             self._outbound_pending_messages >= _MAX_QUEUE_MESSAGES
             or (self._outbound_pending_messages and self._outbound_pending_bytes + size > _MAX_MESSAGE_BYTES)
         ):
             self._close_for_pressure("outbound_send_queue_full")
-            return
+            return False
         self._outbound_pending_messages += 1
         self._outbound_pending_bytes += size
         try:
@@ -160,16 +160,18 @@ class DataChannelYjsAdapter:
             # executor threads. Keep protocol messages/chunks in room order.
             async with self._outbound_send_lock:
                 if not self._closed:
-                    await self._send_checked(message)
+                    return await self._send_checked(message)
+                return False
         except RuntimeError:
             self._close_for_pressure("outbound_failed")
+            return False
         finally:
             self._outbound_pending_messages -= 1
             self._outbound_pending_bytes -= size
 
-    async def _send_checked(self, message: bytes) -> None:
+    async def _send_checked(self, message: bytes) -> bool:
         if not await self._admitted():
-            return
+            return False
         if self._closed:
             raise RuntimeError("webrtc_yjs_adapter_closed")
         channel_state = str(getattr(self._dc, "readyState", "") or "").strip().lower()
@@ -211,20 +213,20 @@ class DataChannelYjsAdapter:
                 )
                 raise RuntimeError("webrtc_yjs_outbound_buffered_amount_high")
         if len(payload) > _CHUNK_PAYLOAD_BYTES:
-            await self._send_chunked(payload)
-            return
-        await self._send_frame(payload)
+            return await self._send_chunked(payload)
+        return await self._send_frame(payload)
 
-    async def _send_frame(self, payload: bytes) -> None:
-        if not await self._admitted():
-            return
+    async def _send_frame(self, payload: bytes) -> bool:
+        if not await self._admitted() or self._closed:
+            return False
         try:
             self._dc.send(payload)
+            return True
         except Exception as exc:
             self.close()
             raise RuntimeError("webrtc_yjs_datachannel_send_failed") from exc
 
-    async def _send_chunked(self, payload: bytes) -> None:
+    async def _send_chunked(self, payload: bytes) -> bool:
         chunk_size = max(1, _CHUNK_PAYLOAD_BYTES)
         total = (len(payload) + chunk_size - 1) // chunk_size
         if total > _MAX_CHUNKS_PER_MESSAGE:
@@ -267,7 +269,9 @@ class DataChannelYjsAdapter:
             start = index * chunk_size
             chunk = payload[start : start + chunk_size]
             frame = _CHUNK_HEADER.pack(_CHUNK_MAGIC, _CHUNK_FRAME_TYPE, chunk_id, index, total) + chunk
-            await self._send_frame(frame)
+            if not await self._send_frame(frame):
+                return False
+        return True
 
     async def recv(self) -> bytes:
         if self._closed:
@@ -289,10 +293,11 @@ class DataChannelYjsAdapter:
 
     async def _admitted(self) -> bool:
         from adaos.services.desktop_access import DesktopAccessService
+        from adaos.services.personalization_access import PersonalizationAccessError
         try:
             await run_runtime_browser_control(lambda: DesktopAccessService().require(self.desktop_principal, self._path))
             return True
-        except BrowserControlBusy:
+        except (BrowserControlBusy, PersonalizationAccessError):
             await self.aclose(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON)
             return False
         except (PermissionError, ValueError, RuntimeError):

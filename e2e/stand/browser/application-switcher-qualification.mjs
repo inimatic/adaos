@@ -19,6 +19,7 @@ const cases = JSON.parse(process.env.ADAOS_E2E_PROJECTION_CASES || '[]')
 const pairs = Number(process.env.ADAOS_E2E_MEASURED_PAIRS || 20)
 const warmupPairs = Number(process.env.ADAOS_E2E_WARMUP_PAIRS || 2)
 const compact = process.env.ADAOS_E2E_COMPACT === '1'
+const transportRepublishProbe = process.env.ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE === '1'
 const viewport = compact ? {width:390,height:844} : {width:1440,height:900}
 const localHost = value => ['localhost','127.0.0.1','[::1]'].includes(new URL(value).hostname)
 assert.ok(localHost(api) && localHost(client), 'this profile is local-only')
@@ -268,6 +269,43 @@ async function switchTo(target, warmup, index) {
   }
 }
 
+async function probeCommittedTransportRepublish(target) {
+  const before=(await materialization()).convergence
+  assert.ok(before?.complete && before.generation && before.navigation_id)
+  assert.equal(before.scenario_id,target.scenario_id)
+  const started=performance.now()
+  const response=await fetch(api+'/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/materialization/repair',{
+    method:'POST',headers:{'X-AdaOS-Token':token,'Content-Type':'application/json'},
+    signal:AbortSignal.timeout(30000),
+    body:JSON.stringify({expected_scenario:target.scenario_id,generation:before.generation,
+      client_id:'e2e-rcp-'+room,request_source:'rcp.transport_republish_qualification'}),
+  })
+  assert.ok(response.ok,'repair observation HTTP '+response.status)
+  const result=await response.json()
+  const after=(await materialization()).convergence
+  const delivery=result.repair?.materialized_payload
+  report.transportRepublish={
+    elapsedMs:performance.now()-started,ok:result.ok,error:result.error||null,
+    beforeGeneration:before.generation,afterGeneration:after?.generation,
+    beforeNavigation:before.navigation_id,afterNavigation:after?.navigation_id,
+    transportRepublish:delivery?.transport_republish===true,
+    directClients:result.direct_client_broadcast_count,failedClients:result.direct_client_broadcast_failed,
+    fullStateBytes:result.full_state_update_bytes,repairBytes:result.repair?.repair_bytes,
+    repairPersisted:result.repair?.repair_persisted,fallbackRepair:result.repair?.fallback_repair,
+    applicationConfirmed:result.application_confirmed,
+  }
+  await checkpoint()
+  assert.equal(result.ok,true,'committed transport republish unavailable')
+  assert.equal(delivery?.transport_republish,true)
+  assert.ok(result.direct_client_broadcast_count>0 && result.full_state_update_bytes>0)
+  assert.equal(result.repair?.repair_bytes,0)
+  assert.equal(result.repair?.repair_persisted,false)
+  assert.equal(result.repair?.fallback_repair,false)
+  assert.equal(result.application_confirmed,false)
+  for(const field of ['generation','navigation_id','payload_hash','scenario_id']) assert.equal(after?.[field],before[field])
+  await visibleTarget(target.scenario_id,ids.get(target.scenario_id)||[])
+}
+
 try {
   await page.goto(client+'/?webspace_id='+encodeURIComponent(room)+'&scenario_id='+encodeURIComponent(initialScenario),
     {waitUntil:'domcontentloaded',timeout:60000})
@@ -279,6 +317,7 @@ try {
   for(let i=0;i<warmupPairs+pairs;i++) {
     await switchTo(first,i<warmupPairs,index++)
     await switchTo(second,i<warmupPairs,index++)
+    if(transportRepublishProbe && i===warmupPairs-1) await probeCommittedTransportRepublish(second)
   }
   // Verify that a real background notice stays reachable on a phone
   // without acknowledging/dismissing any user's update or review.

@@ -57,6 +57,8 @@ def main() -> int:
     parser.add_argument("--warmup-pairs", type=int, default=2)
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--transport-republish-probe", action="store_true",
+                        help="Verify a transport-only repair after the warmup, before measured switches")
     args = parser.parse_args()
     if urlparse(args.hub).hostname not in {"localhost", "127.0.0.1", "::1"}:
         parser.error("this qualification profile is local-only")
@@ -184,7 +186,8 @@ def main() -> int:
                "ADAOS_E2E_CLIENT_SHA": args.client_sha, "ADAOS_E2E_CLIENT_BUILD_DIGEST": report["client_entry_html_digest"],
                "ADAOS_E2E_ARTIFACT_DIR": str(output), "ADAOS_E2E_PROJECTION_CASES": json.dumps(cases),
                "ADAOS_E2E_MEASURED_PAIRS": str(args.pairs), "ADAOS_E2E_WARMUP_PAIRS": str(args.warmup_pairs),
-               "ADAOS_E2E_COMPACT": "1" if args.compact else "0"}
+               "ADAOS_E2E_COMPACT": "1" if args.compact else "0",
+               "ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE": "1" if args.transport_republish_probe else "0"}
         with (output / "browser.log").open("wb") as log:
             result = subprocess.run(["node", str(ROOT / "e2e/stand/browser/application-switcher-qualification.mjs")],
                                     cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)

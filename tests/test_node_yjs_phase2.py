@@ -363,6 +363,40 @@ def test_materialization_repair_reuses_recent_success(monkeypatch) -> None:
     assert second[1] is True
 
 
+def test_exact_navigation_repair_coalesces_only_same_inflight_receipt(monkeypatch) -> None:
+    node_api_module._YJS_MATERIALIZATION_REPAIR_INFLIGHT.clear()
+    node_api_module._YJS_MATERIALIZATION_REPAIR_RECENT.clear()
+    calls = []
+
+    async def apply(_webspace_id, *, materialized_payload, **_kwargs):
+        navigation = materialized_payload["navigation_id"]
+        calls.append(navigation)
+        await asyncio.sleep(0.01)
+        return {"ok": True, "materialized_payload_applied": True, "navigation": navigation}
+
+    monkeypatch.setattr("adaos.services.yjs.gateway.apply_materialized_payload_to_live_room", apply)
+
+    async def run():
+        def repair(navigation):
+            return node_api_module._coalesced_materialization_repair("desktop", {
+                "scenario_id": "applications", "navigation_id": navigation,
+                "runtime": {"environment": {"materialization": {
+                    "identity": {"source_fingerprint": "same-release"}
+                }}},
+            })
+        first, same, newer = await asyncio.gather(repair("nav:one"), repair("nav:one"), repair("nav:two"))
+        # A later transport may not have received the prior broadcast.
+        later = await repair("nav:two")
+        return first, same, newer, later
+
+    first, same, newer, later = asyncio.run(run())
+    assert calls == ["nav:one", "nav:two", "nav:two"]
+    assert first[0]["navigation"] == same[0]["navigation"] == "nav:one"
+    assert newer[0]["navigation"] == later[0]["navigation"] == "nav:two"
+    assert [first[1], same[1], newer[1], later[1]] == [False, True, False, False]
+    assert node_api_module._YJS_MATERIALIZATION_REPAIR_INFLIGHT == {}
+
+
 def test_node_yjs_switch_scenario_endpoint_forwards_set_home(monkeypatch) -> None:
     captured: list[tuple[str, str, bool, bool, str | None, str | None, str | None]] = []
     published: list[tuple[str, str, str | None, bool, str | None]] = []

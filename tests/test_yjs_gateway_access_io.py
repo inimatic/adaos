@@ -142,3 +142,56 @@ async def test_idle_desktop_revocation_watcher_constructs_policy_off_loop(monkey
         await task
     assert calls == [(principal, desktop_id, desktop_id is None)]
     close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,code,reason", [
+    (runtime_executor.BrowserControlBusy("browser_control_busy"), 1013,
+     runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON),
+    (desktop_access.PersonalizationAccessError("unavailable"), 1013,
+     runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON),
+    (PermissionError("revoked"), 1008, "desktop_access_revoked"),
+])
+async def test_rejected_frame_closes_actual_transport_once_and_prunes_room(monkeypatch, failure, code, reason):
+    async def unavailable(*_args):
+        raise failure
+
+    monkeypatch.setattr(desktop_access, "observe_desktop_frame_access", unavailable)
+    websocket = SimpleNamespace(close=AsyncMock(), send_bytes=AsyncMock())
+    adapter = gateway_ws.FastAPIWebsocketAdapter(websocket, "desktop")
+    adapter.desktop_principal = object()
+    monkeypatch.setattr(adapter, "_python_room_admitted", AsyncMock(return_value=True))
+    room = gateway_ws.DiagnosticYRoom()
+    healthy = object()
+    room.clients = [adapter, healthy]
+
+    await asyncio.gather(*(room._tracked_client_send(adapter, b"update", 6) for _ in range(4)))
+    websocket.send_bytes.assert_not_awaited()
+    websocket.close.assert_awaited_once_with(code=code, reason=reason)
+    assert adapter.close_code == code
+    assert adapter.close_cause == reason
+    assert room.clients == [healthy]
+    assert room._diag_pending_send_tasks == 0
+
+
+@pytest.mark.asyncio
+async def test_rejected_received_frame_is_not_returned_to_room(monkeypatch):
+    observed = 0
+
+    async def check(*_args):
+        nonlocal observed
+        observed += 1
+        if observed == 2:
+            raise runtime_executor.BrowserControlBusy("browser_control_busy")
+
+    monkeypatch.setattr(desktop_access, "observe_desktop_frame_access", check)
+    websocket = SimpleNamespace(close=AsyncMock(),
+        receive=AsyncMock(return_value={"type": "websocket.receive", "bytes": b"update"}))
+    adapter = gateway_ws.FastAPIWebsocketAdapter(websocket, "desktop")
+    adapter.desktop_principal = object()
+    with pytest.raises(RuntimeError, match="desktop_frame_access_unavailable"):
+        await adapter.recv()
+    assert observed == 2
+    websocket.close.assert_awaited_once_with(
+        code=1013, reason=runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON,
+    )

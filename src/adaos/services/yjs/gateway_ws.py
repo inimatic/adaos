@@ -1745,7 +1745,9 @@ class DiagnosticYRoom(YRoom):
                 update_bytes=update_bytes,
                 message_bytes=len(message),
             )
-            await client.send(message)
+            delivered = await client.send(message)
+            if delivered is False:
+                raise RuntimeError("yjs_transport_delivery_rejected")
         except Exception as exc:
             # A failed transport must stop participating in the room.  Keeping
             # it in ``clients`` makes every later update retry the dead
@@ -1766,10 +1768,11 @@ class DiagnosticYRoom(YRoom):
                         exc_info=True,
                     )
             self.log.warning(
-                "pruned failed YRoom client webspace=%s update_bytes=%s error=%s remaining_clients=%s",
+                "pruned failed YRoom client webspace=%s update_bytes=%s error=%s close_code=%s remaining_clients=%s",
                 self._diag_room_id(),
                 int(update_bytes or 0),
                 type(exc).__name__,
+                getattr(client, "close_code", None),
                 len(getattr(self, "clients", []) or []),
             )
         finally:
@@ -8223,6 +8226,109 @@ async def _apply_room_materialized_payload_on_owner_loop(
     return update, "direct_owner_context", result
 
 
+async def _republish_committed_navigation(
+    webspace_id: str, room: Any, *, navigation_id: str, scenario_id: str,
+) -> tuple[bytes, dict[str, Any]]:
+    """Transport-only recovery of an exact, already committed projection.
+
+    A browser missing the update must not re-execute navigation, restamp the
+    selector or publish a new semantic generation. Read the existing owner
+    document on its loop, and require the exact current convergence receipt.
+    A missing or superseded receipt needs ordinary owner reconciliation, not
+    a non-durable mutation of the live room.
+    """
+    import y_py as Y
+    from adaos.services.scenario.webspace_runtime import require_current_navigation_release
+    from adaos.services.yjs.projection_convergence import (
+        committed_navigation_contract, detach_projection_contract,
+    )
+
+    started = time.perf_counter()
+    phases: dict[str, float] = {}
+
+    def failure(code: str) -> tuple[bytes, dict[str, Any]]:
+        phases["total"] = _elapsed_ms_since(started)
+        return b"", {"ok": False, "ready": False, "error": code, "phase_timings_ms": phases,
+                     "transport_republish": True}
+
+    def current_receipt() -> dict[str, Any] | None:
+        return committed_navigation_contract(webspace_id, navigation_id, scenario_id)
+
+    try:
+        receipt = current_receipt()
+        if receipt is None:
+            return failure("committed_navigation_unavailable")
+        ydoc = getattr(room, "ydoc", None)
+        if ydoc is None:
+            return failure("missing_ydoc")
+        stage = time.perf_counter()
+        await require_current_navigation_release(webspace_id, navigation_id, scenario_id, receipt["identity"])
+        phases["current_release_check"] = _elapsed_ms_since(stage)
+        stage = time.perf_counter()
+        with navigation_commit(webspace_id, navigation_id):
+            if current_receipt() != receipt:
+                return failure("navigation_superseded")
+            raw_contract = ydoc.get_map("runtime").get("materialization")
+            if not _room_branch_is_mapping(raw_contract):
+                return failure("committed_room_projection_unavailable")
+            actual = detach_projection_contract({
+                key: _room_branch_get(raw_contract, key) for key in receipt
+            })
+            # The Yjs JSON writer omits absent optional scalar identity
+            # fields. Match exactly the canonical optional-null fields;
+            # never normalize an actual release, subject, policy digest or
+            # non-null witness into another identity.
+            for optional in ("revision", "source_fingerprint", "policy_fingerprint", "dependencies_fingerprint"):
+                if optional in receipt["identity"] and receipt["identity"][optional] is None:
+                    actual["identity"].setdefault(optional, None)
+            room_snapshot = _room_effective_branch_snapshot(ydoc)
+            if (actual != receipt or not room_snapshot.get("ready")
+                    or room_snapshot.get("current_scenario") != scenario_id):
+                return failure("committed_room_projection_mismatch")
+            clients = list(getattr(room, "clients", []) or [])
+            if not clients:
+                return failure("no_live_clients")
+            # Encoding a current YDoc is a read. It must not create another
+            # causal update, change its vector or write a store/checkpoint.
+            full_update = Y.encode_state_as_update(ydoc)
+        phases["encode_committed_state"] = _elapsed_ms_since(stage)
+    except NavigationSuperseded:
+        return failure("navigation_superseded")
+    except ApplicationReleaseChanged:
+        return failure(ApplicationReleaseChanged.code)
+    except (TypeError, ValueError, RuntimeError):
+        return failure("committed_room_projection_unavailable")
+
+    message = create_update_message(full_update)
+
+    async def send(client: Any) -> bool:
+        try:
+            return (await client.send(message)) is not False
+        except Exception:
+            return False
+
+    stage = time.perf_counter()
+    delivered = await asyncio.gather(*(send(client) for client in clients))
+    phases["direct_client_broadcast"] = _elapsed_ms_since(stage)
+    count = sum(delivered)
+    # Transport delivery is not a Client application/paint acknowledgement.
+    # If a newer navigation was admitted meanwhile, do not confirm the old
+    # generation as current, even though its causal state was transmitted.
+    still_current = current_receipt() == receipt
+    ready = bool(count) and still_current
+    phases["total"] = _elapsed_ms_since(started)
+    return b"", {
+        "ok": ready, "ready": ready, "transport_republish": True,
+        **({} if ready else {"error": "navigation_superseded" if not still_current else "client_delivery_unavailable"}),
+        "snapshot": room_snapshot, "phase_timings_ms": phases,
+        "force_full_state_update": True, "full_state_snapshot_persisted": False,
+        "full_state_update_bytes": len(full_update),
+        "direct_client_broadcast_bytes": len(full_update),
+        "direct_client_broadcast_count": count,
+        "direct_client_broadcast_failed": len(delivered) - count,
+    }
+
+
 async def _apply_room_materialized_payload(
     webspace_id: str,
     ystore: Any,
@@ -8246,6 +8352,10 @@ async def _apply_room_materialized_payload(
         return b"", {"ok": False, "ready": False, "error": "missing_materialized_payload", "phase_timings_ms": phase_timings_ms}
     payload_scenario = str(payload.get("scenario_id") or "").strip()
     navigation_id = str(payload.get("navigation_id") or "").strip()
+    if navigation_id and not persist_repair and reason == "client_materialization_repair":
+        return await _republish_committed_navigation(
+            webspace_id, room, navigation_id=navigation_id, scenario_id=payload_scenario,
+        )
     if navigation_id:
         persist_before_observers = True
     previous_authoritative_scenario = _authoritative_current_scenario(webspace_id)
@@ -8554,8 +8664,7 @@ async def _apply_room_materialized_payload(
 
                 async def _send_materialized_update(client: Any) -> bool:
                     try:
-                        await client.send(message)
-                        return True
+                        return (await client.send(message)) is not False
                     except Exception:
                         return False
 
@@ -8934,10 +9043,23 @@ async def _update_live_webspace_effective_branches(
     phase_timings_ms: dict[str, float] = {}
     key = str(webspace_id or "").strip() or "default"
     scenario_switch_boundary = "scenario_switch" in str(reason or "").lower()
+    exact_transport_repair = (
+        reason == "client_materialization_repair" and not persist_repair
+        and isinstance(materialized_payload, Mapping) and bool(materialized_payload.get("navigation_id"))
+    )
     room_created = False
     stage_started = time.perf_counter()
     room = y_server.rooms.get(key)
     phase_timings_ms["room_lookup"] = _elapsed_ms_since(stage_started)
+    if room is None and exact_transport_repair:
+        # There is no recipient to repair. Reattachment uses its usual
+        # authoritative sync, not creation of a detached semantic update.
+        phase_timings_ms["total"] = _elapsed_ms_since(total_started)
+        return _detached_live_refresh_response(
+            key, reason=reason, persist_repair=False, force_full_state_update=force_full_state_update,
+            result={"ok": False, "ready": False, "error": "live_room_unavailable", "transport_republish": True},
+            phase_timings_ms=phase_timings_ms,
+        )
     bootstrap_materialization: dict[str, Any] | None = None
     if room is None:
         room_lock = _room_locks.setdefault(key, asyncio.Lock())
@@ -9261,6 +9383,7 @@ async def _update_live_webspace_effective_branches(
             phase_timings_ms["client_sync_wait"] = 0.0
             _ylog.warning(
                 "materialized payload did not refresh live Yjs room; %s webspace=%s reason=%s result=%s",
+                "exact transport republish unavailable" if exact_transport_repair else
                 "explicit scenario switch failed" if scenario_switch_boundary else "falling back to semantic repair",
                 key,
                 reason,
@@ -9280,7 +9403,8 @@ async def _update_live_webspace_effective_branches(
     # resolve another selector. General reconciliation may repair an ordinary
     # refresh, but must not masquerade as completion of this navigation.
     switch_failed = scenario_switch_boundary and not direct_ready
-    semantic_repair = not scenario_switch_boundary and not direct_ready
+    transport_repair_failed = exact_transport_repair and not direct_ready
+    semantic_repair = not (scenario_switch_boundary or exact_transport_repair) and not direct_ready
     fallback_repair = bool(direct_result) and bool(semantic_repair)
     if semantic_repair:
         stage_started = time.perf_counter()
@@ -9318,9 +9442,10 @@ async def _update_live_webspace_effective_branches(
         json.dumps(phase_timings_ms, ensure_ascii=True, sort_keys=True),
     )
     return {
-        "ok": not switch_failed,
+        "ok": not (switch_failed or transport_repair_failed),
         **({"error": ApplicationReleaseChanged.code if (direct_result or {}).get("error") == ApplicationReleaseChanged.code
             else "scenario_materialization_commit_failed"} if switch_failed else {}),
+        **({"error": (direct_result or {}).get("error") or "client_delivery_unavailable"} if transport_repair_failed else {}),
         "webspace_id": key,
         "reason": reason,
         "room_present": True,
@@ -10118,15 +10243,20 @@ class FastAPIWebsocketAdapter:
         self.close_reason = ""
         self.close_initiator = "unknown"
         self.close_cause = "serve_completed"
+        self._close_started = False
 
     @property
     def path(self) -> str:
         return self._path
 
-    async def close(self, code: int, reason: str) -> None:
+    async def close(self, code: int = 1011, reason: str = "yjs_send_failed") -> None:
+        if self._close_started:
+            return
+        self._close_started = True
         self.close_code, self.close_reason = code, reason
         self.close_initiator, self.close_cause = "server", reason
-        await self._ws.close(code=code, reason=reason)
+        with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+            await self._ws.close(code=code, reason=reason)
 
     def __aiter__(self):
         return self
@@ -10137,31 +10267,49 @@ class FastAPIWebsocketAdapter:
         except Exception:
             raise StopAsyncIteration()
 
-    async def send(self, message: bytes) -> None:
-        if not await self._python_room_admitted():
-            return
+    async def _frame_admitted(self) -> bool:
+        if self._close_started:
+            return False
         principal = getattr(self, "desktop_principal", None)
-        if principal is not None:
-            try:
-                await _require_gateway_desktop_access(principal, self.path)
-            except PermissionError:
-                with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                    await self.close(1008, "desktop_access_revoked")
-                return
+        if principal is None:
+            return True
+        from adaos.services.desktop_access import observe_desktop_frame_access
+        from adaos.services.personalization_access import PersonalizationAccessError
+
+        try:
+            await observe_desktop_frame_access(principal, self.path)
+            return not self._close_started
+        except (BrowserControlBusy, PersonalizationAccessError):
+            # An unavailable observation is not a denial, but must not send
+            # or consume a frame. Actually close the transport with a
+            # retryable reason before the room prunes this recipient.
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await self.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON)
+            return False
+        except (PermissionError, ValueError, RuntimeError):
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await self.close(1008, "desktop_access_revoked")
+            return False
+
+    async def send(self, message: bytes) -> bool:
+        if self._close_started or not await self._python_room_admitted():
+            return False
+        if not await self._frame_admitted():
+            return False
         try:
             await self._ws.send_bytes(message)
+            return True
         except (WebSocketDisconnect, RuntimeError):
             # Client is already gone; ypy-websocket treats send failures inside
             # its room task group as fatal unless the adapter absorbs them.
-            return
+            return False
         except Exception:
             _ylog.debug("yws send ignored after client disconnect path=%s", self._path, exc_info=True)
-            return
+            return False
 
     async def recv(self) -> bytes:
-        principal = getattr(self, "desktop_principal", None)
-        if principal is not None:
-            await _require_gateway_desktop_access(principal, self.path)
+        if not await self._frame_admitted():
+            raise RuntimeError("desktop_frame_access_unavailable")
         while True:
             try:
                 if not self._first_message_received and self._first_message_timeout_s > 0:
@@ -10175,11 +10323,18 @@ class FastAPIWebsocketAdapter:
                 self.close_initiator = "server"
                 self.close_cause = "first_message_timeout"
                 raise RuntimeError("websocket first message timeout") from exc
-            if principal is not None:
-                await _require_gateway_desktop_access(principal, self.path)
+            msg_type = msg.get("type")
+            if msg_type == "websocket.disconnect":
+                if not self._close_started:
+                    self.close_code = msg.get("code")
+                    self.close_reason = str(msg.get("reason") or "")[:240]
+                    self.close_initiator = "peer"
+                    self.close_cause = "disconnect_frame"
+                raise RuntimeError("websocket disconnected")
+            if not await self._frame_admitted():
+                raise RuntimeError("desktop_frame_access_unavailable")
             if not await self._python_room_admitted():
                 raise RuntimeError("python_yjs_authority_fenced")
-            msg_type = msg.get("type")
             if msg_type == "websocket.receive":
                 if msg.get("bytes") is not None:
                     data = msg["bytes"]
@@ -10194,12 +10349,6 @@ class FastAPIWebsocketAdapter:
                         return data
                     continue
                 continue
-            if msg_type == "websocket.disconnect":
-                self.close_code = msg.get("code")
-                self.close_reason = str(msg.get("reason") or "")[:240]
-                self.close_initiator = "peer"
-                self.close_cause = "disconnect_frame"
-                raise RuntimeError("websocket disconnected")
             raise RuntimeError(f"unexpected websocket event: {msg_type}")
 
     async def _python_room_admitted(self) -> bool:
@@ -10806,11 +10955,11 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             )
         )
         async def _close_revoked_desktop():
-            await websocket.close(code=1008, reason="desktop_access_revoked")
+            await adapter.close(1008, "desktop_access_revoked")
 
         desktop_access_watch = asyncio.create_task(watch_desktop_access(
             desktop_principal, webspace_id, _close_revoked_desktop,
-            close_busy=lambda: _close_browser_control_busy(websocket, accepted=True),
+            close_busy=lambda: adapter.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON),
         ))
         attachment_projection_task = asyncio.create_task(
             _project_admitted_attachment(), name=f"yws-attach-projection:{attempt_id}",

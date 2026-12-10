@@ -314,20 +314,21 @@ class DesktopAccessService:
 
 
 @dataclass(frozen=True)
-class _RevocationCheck:
+class _DesktopAccessCheck:
     principal: DesktopPrincipal
     desktop_id: str | None
     administer: bool
 
 
-def _check_desktop_access_batch(checks: tuple[_RevocationCheck, ...]) -> dict[_RevocationCheck, Exception | None]:
-    """One current committed policy generation and one narrow catalog read.
+def _check_desktop_access_batch(checks: tuple[_DesktopAccessCheck, ...], *,
+                                require_existing: bool = True) -> dict[_DesktopAccessCheck, Exception | None]:
+    """One current committed policy generation and, for leases, one catalog read.
 
     No cached allow result escapes a batch. A request arriving after dispatch
     is never attached to the earlier observation, even for the same subject.
     """
     service = DesktopAccessService()
-    result: dict[_RevocationCheck, Exception | None] = {}
+    result: dict[_DesktopAccessCheck, Exception | None] = {}
     with service.access.read_batch():
         for check in checks:
             try:
@@ -340,7 +341,7 @@ def _check_desktop_access_batch(checks: tuple[_RevocationCheck, ...]) -> dict[_R
                 result[check] = exc
     desktops = {check.desktop_id for check, error in result.items()
                 if error is None and check.desktop_id is not None}
-    if desktops:
+    if desktops and require_existing:
         from adaos.services.workspaces.index import existing_workspace_ids
 
         try:
@@ -353,34 +354,40 @@ def _check_desktop_access_batch(checks: tuple[_RevocationCheck, ...]) -> dict[_R
     return result
 
 
-class _DesktopRevocationCoordinator:
-    """Loop-owned bounded batching; waiter deadlines stay independent.
+def _check_desktop_frame_access_batch(checks: tuple[_DesktopAccessCheck, ...]) -> dict[_DesktopAccessCheck, Exception | None]:
+    # Preserve the existing per-frame require() contract. The attachment
+    # lease's separate revocation observation also checks room existence.
+    return _check_desktop_access_batch(checks, require_existing=False)
 
-    The native revocation reserve executes one observation at a time. All
-    requests for the next observation wait here, where expired/cancelled
-    requests can be dropped before submission. No per-attachment native
-    work accumulates behind an already timed-out check.
+
+class _DesktopAccessObservationCoordinator:
+    """Loop-owned bounded batching with independent waiter deadlines.
+
+    One native observation at a time; later requests wait for a separate
+    current cut. Canceled waiters are dropped before native submission.
     """
     _MAX_CHECKS = 64
     _MAX_WAITERS = 256
-    _COALESCE_SECONDS = 0.01
+    _COALESCE_SECONDS = 0.0
+    _PRESSURE_REASON = "desktop_access_pending"
+    _WORKER_NAME = "desktop-access-observation"
 
     def __init__(self) -> None:
-        self.pending: dict[_RevocationCheck, list[asyncio.Future]] = {}
+        self.pending: dict[_DesktopAccessCheck, list[asyncio.Future]] = {}
         self.worker: asyncio.Task | None = None
         self.waiter_count = 0
 
-    async def observe(self, check: _RevocationCheck) -> None:
+    async def observe(self, check: _DesktopAccessCheck) -> None:
         from adaos.services.runtime_executor import BrowserControlBusy
 
         if (self.waiter_count >= self._MAX_WAITERS
                 or (check not in self.pending and len(self.pending) >= self._MAX_CHECKS)):
-            raise BrowserControlBusy("desktop_revocation_pending")
+            raise BrowserControlBusy(self._PRESSURE_REASON)
         future = asyncio.get_running_loop().create_future()
         self.pending.setdefault(check, []).append(future)
         self.waiter_count += 1
         if self.worker is None or self.worker.done():
-            self.worker = asyncio.create_task(self._drain(), name="desktop-revocation-observation")
+            self.worker = asyncio.create_task(self._drain(), name=self._WORKER_NAME)
         try:
             await future
         finally:
@@ -393,9 +400,13 @@ class _DesktopRevocationCoordinator:
                 if not queued:
                     self.pending.pop(check, None)
 
-    async def _drain(self) -> None:
-        from adaos.services.runtime_executor import run_runtime_revocation_control
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+        raise NotImplementedError
 
+    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool) -> None:
+        pass
+
+    async def _drain(self) -> None:
         try:
             while self.pending:
                 await asyncio.sleep(self._COALESCE_SECONDS)
@@ -406,17 +417,23 @@ class _DesktopRevocationCoordinator:
                 batch = {check: futures for check, futures in batch.items() if futures}
                 if not batch:
                     continue
+                started = time.perf_counter()
+                failed = False
                 try:
-                    results = await run_runtime_revocation_control(_check_desktop_access_batch, tuple(batch))
+                    results = await self._observe_native(tuple(batch))
                 except asyncio.CancelledError:
                     for futures in batch.values():
                         for future in futures:
                             future.cancel()
                     raise
                 except Exception as exc:
+                    failed = True
                     results = dict.fromkeys(batch, exc)
                 if not isinstance(results, dict):
+                    failed = True
                     results = dict.fromkeys(batch, RuntimeError("desktop_revocation_observation_invalid"))
+                self._record_batch(checks=len(batch), waiters=sum(map(len, batch.values())),
+                                   elapsed_ms=(time.perf_counter() - started) * 1000, failed=failed)
                 for check, futures in batch.items():
                     error = results.get(check, RuntimeError("desktop_revocation_observation_missing"))
                     for future in futures:
@@ -434,6 +451,73 @@ class _DesktopRevocationCoordinator:
             self.worker = None
 
 
+class _DesktopRevocationCoordinator(_DesktopAccessObservationCoordinator):
+    """The existing separate reserve for idle attachment/expiry observations."""
+
+    _COALESCE_SECONDS = 0.01
+    _PRESSURE_REASON = "desktop_revocation_pending"
+    _WORKER_NAME = "desktop-revocation-observation"
+
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+        from adaos.services.runtime_executor import run_runtime_revocation_control
+        return await run_runtime_revocation_control(_check_desktop_access_batch, checks)
+
+
+class _DesktopFrameAccessCoordinator(_DesktopAccessObservationCoordinator):
+    """Share a fresh admission observation for frames already awaiting it.
+
+    A burst of Yjs updates must not fill the native control executor with
+    identical policy reads. Use the existing admitted-control lane, not the
+    first-attachment or idle-revocation reserve. Nothing arriving after the
+    dispatch joins that decision, and no allow result survives a batch.
+    """
+
+    _COALESCE_SECONDS = 0.0  # only the next loop turn, not an additional lease
+    _PRESSURE_REASON = "desktop_frame_access_pending"
+    _WORKER_NAME = "desktop-frame-access-observation"
+
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+        from adaos.services.runtime_executor import run_runtime_browser_control
+        return await run_runtime_browser_control(_check_desktop_frame_access_batch, checks)
+
+    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool) -> None:
+        if waiters >= 8 or elapsed_ms >= 250 or failed:
+            logging.getLogger(__name__).info(
+                "Desktop frame access observation checks=%d waiters=%d elapsed_ms=%.3f failed=%s",
+                checks, waiters, elapsed_ms, failed,
+            )
+
+
+async def observe_desktop_frame_access(principal: DesktopPrincipal, desktop_id: str) -> None:
+    """Bounded current admission of one received/sent frame; no cached grant."""
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.runtime_executor import BrowserControlBusy
+
+    loop = asyncio.get_running_loop()
+    coordinators = getattr(loop, "_adaos_desktop_frame_access", None)
+    if coordinators is None:
+        coordinators = {}
+        setattr(loop, "_adaos_desktop_frame_access", coordinators)
+    # Native reads run in the dispatcher's captured context. Never join
+    # callers from a different AgentContext into the same policy observation.
+    context = get_ctx()
+    key = id(context)
+    for prior_key, prior in tuple(coordinators.items()):
+        if prior.worker is None and not prior.waiter_count:
+            coordinators.pop(prior_key, None)
+    coordinator = coordinators.get(key)
+    if coordinator is None:
+        if len(coordinators) >= 16:
+            raise BrowserControlBusy("desktop_frame_context_pending")
+        coordinator = _DesktopFrameAccessCoordinator()
+        coordinators[key] = coordinator
+    try:
+        await coordinator.observe(_DesktopAccessCheck(principal, desktop_id, False))
+    finally:
+        if coordinator.worker is None and not coordinator.waiter_count and coordinators.get(key) is coordinator:
+            coordinators.pop(key, None)
+
+
 async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | None,
                                  *, administer: bool = False) -> None:
     loop = asyncio.get_running_loop()
@@ -441,7 +525,7 @@ async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | 
     if coordinator is None:
         coordinator = _DesktopRevocationCoordinator()
         setattr(loop, "_adaos_desktop_revocation", coordinator)
-    await coordinator.observe(_RevocationCheck(principal, desktop_id, administer))
+    await coordinator.observe(_DesktopAccessCheck(principal, desktop_id, administer))
 
 
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,

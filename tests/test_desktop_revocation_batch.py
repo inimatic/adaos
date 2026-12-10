@@ -139,3 +139,104 @@ def test_existence_observation_does_not_normalize_or_create_catalog(monkeypatch)
     monkeypatch.setattr(index, "_ensure_schema", lambda *_: pytest.fail("read must not apply schema"))
     monkeypatch.setattr(index, "get_workspace", lambda *_: pytest.fail("read must not load a manifest"))
     assert index.existing_workspace_ids(("desktop", "absent")) == {"desktop"}
+
+
+def test_frame_burst_shares_one_admitted_control_read_not_revocation_reserve(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    original = desktop._check_desktop_frame_access_batch
+    batches = []
+
+    def measured(checks):
+        batches.append(len(checks))
+        return original(checks)
+
+    monkeypatch.setattr(desktop, "_check_desktop_frame_access_batch", measured)
+    monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control",
+                        lambda *_: pytest.fail("frames must not occupy the revocation reserve"))
+
+    async def run():
+        await asyncio.gather(*(desktop.observe_desktop_frame_access(owner, "desktop") for _ in range(100)))
+        await desktop.observe_desktop_frame_access(owner, "desktop")
+
+    asyncio.run(run())
+    assert batches == [1, 1]
+
+
+def test_frame_admission_never_reuses_an_already_dispatched_allow(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    visitor = desktop.DesktopPrincipal(SubjectRef("user", "guest"))
+    grant = policy.share(owner, "desktop", visitor.actor)
+    first_read = threading.Event()
+    release = threading.Event()
+    original = desktop._check_desktop_frame_access_batch
+    batches = []
+
+    def gated(checks):
+        result = original(checks)
+        batches.append(len(checks))
+        if len(batches) == 1:
+            first_read.set()
+            assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(desktop, "_check_desktop_frame_access_batch", gated)
+
+    async def run():
+        first = asyncio.create_task(desktop.observe_desktop_frame_access(visitor, "desktop"))
+        try:
+            assert await asyncio.to_thread(first_read.wait, 5)
+            policy.revoke(owner, "desktop", grant["grant_id"])
+            second = asyncio.create_task(desktop.observe_desktop_frame_access(visitor, "desktop"))
+            await asyncio.sleep(0)
+            release.set()
+            await first
+            with pytest.raises(CallerAccessDenied):
+                await second
+        finally:
+            release.set()
+
+    asyncio.run(run())
+    assert batches == [1, 1]
+
+
+def test_frame_batch_preserves_distinct_subject_and_room_decisions(policy):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    visitor = desktop.DesktopPrincipal(SubjectRef("user", "guest"))
+    policy.share(owner, "desktop", visitor.actor)
+
+    async def run():
+        return await asyncio.gather(
+            desktop.observe_desktop_frame_access(owner, "other"),
+            desktop.observe_desktop_frame_access(visitor, "desktop"),
+            desktop.observe_desktop_frame_access(visitor, "other"),
+            return_exceptions=True,
+        )
+
+    results = asyncio.run(run())
+    assert results[:2] == [None, None]
+    assert isinstance(results[2], CallerAccessDenied)
+
+
+def test_frame_batch_does_not_mix_authority_contexts(policy, monkeypatch):
+    from types import SimpleNamespace
+    from adaos.services.agent_context import get_ctx, use_ctx
+
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    contexts = [SimpleNamespace(marker="one"), SimpleNamespace(marker="two")]
+    observed = []
+
+    def measured(checks):
+        observed.append((get_ctx().marker, len(checks)))
+        return dict.fromkeys(checks)
+
+    monkeypatch.setattr(desktop, "_check_desktop_frame_access_batch", measured)
+
+    async def submit(context):
+        with use_ctx(context):
+            await desktop.observe_desktop_frame_access(owner, "desktop")
+
+    async def run():
+        await asyncio.gather(*(submit(context) for context in contexts for _ in range(4)))
+
+    asyncio.run(run())
+    assert sorted(observed) == [("one", 1), ("two", 1)]
