@@ -8478,7 +8478,7 @@ class WebspaceService:
           - \"dev\"       — only dev webspaces,
           - \"mixed\"     — all (default).
         """
-        rows = workspace_index.list_workspaces()
+        rows = workspace_index.list_workspaces() if validate else workspace_index.observe_catalog_manifests()
         infos: List[WebspaceInfo] = []
         local_display = _local_node_display()
         for row in rows:
@@ -8489,6 +8489,16 @@ class WebspaceService:
                 continue
             infos.append(_webspace_info_from_row(row, local_display=local_display, validate=validate))
         return infos
+
+    def observe_desktop_catalog(
+        self, *, workspace_ids: tuple[str, ...] | None = None, include_owner_version: bool = False,
+    ) -> tuple[List[WebspaceInfo], int | None]:
+        """Read the existing discoverable inventory without effects."""
+        observed = workspace_index.observe_catalog(workspace_ids, discoverable=True,
+                                                    owner_version=include_owner_version)
+        local_display = _local_node_display()
+        return ([_webspace_info_from_row(row, local_display=local_display, validate=False)
+                 for row in observed.manifests], observed.owner_version)
 
     async def _sync_listing(self, webspace_id: str | None = None) -> None:
         if webspace_id:

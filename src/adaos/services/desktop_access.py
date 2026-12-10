@@ -61,6 +61,86 @@ class DesktopPrincipal:
     expires_at: float | None = None
 
 
+def _record_matches_desktop(record: Mapping[str, Any], desktop_id: str | None) -> bool:
+    scope = record.get("scope") or {}
+    if scope.get("kind") == "webspace" and (not desktop_id or scope.get("id") != desktop_id):
+        return False
+    allowed_scopes = (record.get("constraints") or {}).get("allowed_scopes") or []
+    return not allowed_scopes or {"kind": "webspace", "id": desktop_id} in allowed_scopes
+
+
+def _record_permits(record: Mapping[str, Any], *, administer: bool = False,
+                    capability: str | None = None) -> bool:
+    role = record.get("role")
+    # Participation links never grant system administration merely because
+    # their historical preset has a privileged display name.
+    admin = role in ADMIN_ROLES and not (record.get("metadata") or {}).get("desktop_participation_only")
+    if capability:
+        return admin or capability in (record.get("capabilities") or ())
+    if administer:
+        return admin
+    return bool(role or "workspace.read" in (record.get("capabilities") or ()))
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopCatalogPolicy:
+    """One request-local committed policy observation, not an access lease."""
+
+    actor: SubjectRef
+    subjects: tuple[SubjectRef, ...]
+    owner: bool
+    limit: frozenset[str] | None
+    records: tuple[Mapping[str, Any], ...]
+
+    def permits(self, desktop_id: str | None, *, administer: bool = False,
+                capability: str | None = None) -> bool:
+        if self.owner:
+            return True
+        if self.limit is not None and (not desktop_id or desktop_id not in self.limit):
+            return False
+        records = tuple(record for record in self.records if _record_matches_desktop(record, desktop_id))
+        if capability and not any(_record_permits(record) for record in records):
+            return False
+        return any(_record_permits(record, administer=administer, capability=capability) for record in records)
+
+    def addresses(self) -> tuple[str, ...] | None:
+        """None = unrestricted read, () = no eligible Workspace addresses."""
+        if self.owner:
+            return None
+        records = tuple(record for record in self.records if _record_permits(record))
+        if not records or self.limit == frozenset():
+            return ()
+        if self.limit is None and any(
+            (record.get("scope") or {}).get("kind") == "subnet"
+            and not (record.get("constraints") or {}).get("allowed_scopes")
+            for record in records
+        ):
+            return None
+        candidates = set(self.limit or ())
+        if self.limit is None:
+            for record in records:
+                scope = record.get("scope") or {}
+                if scope.get("kind") == "webspace" and isinstance(scope.get("id"), str):
+                    candidates.add(scope["id"])
+                for allowed_scope in (record.get("constraints") or {}).get("allowed_scopes") or ():
+                    if (isinstance(allowed_scope, Mapping) and allowed_scope.get("kind") == "webspace"
+                            and isinstance(allowed_scope.get("id"), str)):
+                        candidates.add(allowed_scope["id"])
+        return tuple(sorted(desktop_id for desktop_id in candidates if desktop_id
+                            and any(_record_matches_desktop(record, desktop_id) for record in records)))
+
+    def filter_items(self, items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        scope = next((subject.ref() for subject in self.subjects if subject.kind == "user"), self.actor.ref())
+        result = []
+        for item in items:
+            target = str(item.get("id") or item.get("webspace_id") or "")
+            if self.permits(target):
+                result.append({**item, "can_administer": self.permits(target, administer=True),
+                               "permissions": {name: self.permits(target, capability=name) for name in DESKTOP_PERMISSIONS},
+                               "personalization_scope": scope})
+        return result
+
+
 class DesktopAccessService:
     def __init__(self, access: PersonalizationAccessService | None = None, *, subnet_id: str | None = None):
         if access is None:
@@ -104,7 +184,7 @@ class DesktopAccessService:
         session_id = principal.session_id or (principal.actor.id if principal.actor.kind == "session" else None)
         return subjects[-1], f"session:{session_id}" if session_id else None
 
-    def _records(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None):
+    def _records(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None, *, catalog: bool = False):
         keys = {subject.ref() for subject in subjects}
         for original in [*self.access.store.iter_grants(), *self.access.store.iter_memberships()]:
             record = dict(original)
@@ -124,10 +204,9 @@ class DesktopAccessService:
                 # A grant for another subnet must never become a wildcard.
                 if scope.get("id") != (self.subnet_id or current_subnet_id()):
                     continue
-            elif not (desktop_id and scope.get("kind") == "webspace" and scope.get("id") == desktop_id):
+            elif scope.get("kind") != "webspace":
                 continue
-            allowed_scopes = (record.get("constraints") or {}).get("allowed_scopes") or []
-            if allowed_scopes and {"kind": "webspace", "id": desktop_id} not in allowed_scopes:
+            if not catalog and not _record_matches_desktop(record, desktop_id):
                 continue
             metadata = record.get("metadata") or {}
             invite_id = metadata.get("invite_id")
@@ -138,6 +217,28 @@ class DesktopAccessService:
                 if (invite.get("scope") or {}).get("kind") == "webspace":
                     record["metadata"] = {**metadata, "desktop_participation_only": True}
             yield record
+
+    def observe_catalog_policy(self, principal: DesktopPrincipal) -> DesktopCatalogPolicy:
+        """Derive the existing read law's addresses before owner hydration.
+
+        The consumer re-observes current policy before disclosure; this
+        observation must not be used as a cached grant for a command.
+        """
+        with self.access.read_batch():
+            subjects = self._subjects(principal)
+            if self.access.owner in subjects:
+                return DesktopCatalogPolicy(principal.actor, subjects, True, None, ())
+            limit: frozenset[str] | None = None
+            for subject in subjects:
+                policy = self.access.store.get_desktop_policy(subject)
+                if policy and policy.get("allowed_desktops") is not None:
+                    values = frozenset(value for value in policy["allowed_desktops"] if isinstance(value, str))
+                    limit = values if limit is None else limit & values
+            return DesktopCatalogPolicy(principal.actor, subjects, False, limit,
+                                        tuple(self._records(subjects, None, catalog=True)))
+
+    def catalog_scope(self, principal: DesktopPrincipal) -> tuple[str, ...] | None:
+        return self.observe_catalog_policy(principal).addresses()
 
     def allowed(self, principal: DesktopPrincipal, desktop_id: str | None, *, administer: bool = False,
                 capability: str | None = None) -> bool:
@@ -153,17 +254,7 @@ class DesktopAccessService:
                     if not desktop_id or desktop_id not in limit["allowed_desktops"]:
                         return False
             for record in self._records(subjects, desktop_id):
-                role = record.get("role")
-                # A sharing invite never confers system administration, even
-                # if its historical preset has a privileged display name.
-                shared = (record.get("metadata") or {}).get("desktop_participation_only")
-                if capability:
-                    if (role in ADMIN_ROLES and not shared) or capability in (record.get("capabilities") or ()):
-                        return True
-                elif administer:
-                    if role in ADMIN_ROLES and not shared:
-                        return True
-                elif role or "workspace.read" in (record.get("capabilities") or ()):
+                if _record_permits(record, administer=administer, capability=capability):
                     return True
             return False
 
@@ -232,17 +323,7 @@ class DesktopAccessService:
         self.require_attachment(principal, desktop_id)
 
     def filter_catalog(self, principal: DesktopPrincipal, items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        with self.access.read_batch():
-            result = []
-            subjects = self._subjects(principal)
-            personalization_scope = next((subject.ref() for subject in subjects if subject.kind == 'user'), principal.actor.ref())
-            for item in items:
-                target = str(item.get("id") or item.get("webspace_id") or "")
-                if self.allowed(principal, target):
-                    result.append({**item, "can_administer": self.allowed(principal, target, administer=True),
-                                   "permissions": self.permissions(principal, target),
-                                   "personalization_scope": personalization_scope})
-            return result
+        return self.observe_catalog_policy(principal).filter_items(items)
 
     def set_allowed_desktops(self, actor: DesktopPrincipal, subject: SubjectRef,
                              desktops: list[str] | None) -> dict[str, Any]:

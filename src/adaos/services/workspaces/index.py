@@ -1092,6 +1092,85 @@ def list_workspaces() -> List[WebspaceManifest]:
     return _dedupe_manifest_rows(rows)
 
 
+@dataclass(frozen=True, slots=True)
+class WorkspaceCatalogObservation:
+    manifests: tuple[WebspaceManifest, ...]
+    # Only an unrestricted owner catalog reads its global legacy version.
+    owner_version: int | None = None
+
+
+class WorkspaceCatalogBoundExceeded(ValueError):
+    """A bounded descriptor observation cannot certify the full visible cut."""
+
+
+def _catalog_rows_in_cut(con, columns: str, workspace_ids: tuple[str, ...] | None,
+                         *, max_records: int | None = None):
+    """Addressed SQL owner rows; columns are chosen only by this module."""
+    base = f"SELECT {columns} FROM y_workspaces"
+    order = " ORDER BY created_at,workspace_id"
+    rows = []
+    if workspace_ids is None:
+        chunks = (None,)
+    else:
+        chunks = (workspace_ids[offset:offset + 128] for offset in range(0, len(workspace_ids), 128))
+    for chunk in chunks:
+        where = "" if chunk is None else " WHERE workspace_id IN (" + ",".join("?" for _ in chunk) + ")"
+        args = tuple(chunk or ())
+        bound = ""
+        if max_records is not None:
+            bound = " LIMIT ?"
+            args += (max_records - len(rows) + 1,)
+        rows.extend(con.execute(base + where + order + bound, args).fetchall())
+        if max_records is not None and len(rows) > max_records:
+            raise WorkspaceCatalogBoundExceeded("workspace_descriptor_scope_too_large")
+    if workspace_ids is not None:
+        rows.sort(key=lambda row: (row[2], row[0]))
+        # A scoped address is exact. Never hydrate a legacy alias merely
+        # because normalizing it could produce a different visible ID.
+        rows = [row for row in rows if _is_concrete_workspace_id(row[0])
+                and _normalize_workspace_id(row[0]) == row[0]]
+    return rows
+
+
+def _discoverable_catalog_rows(con, rows: Iterable[WebspaceManifest]) -> tuple[WebspaceManifest, ...]:
+    from adaos.services.workspaces.relations import WebspaceRelationshipRegistry
+
+    manifests = _dedupe_manifest_rows(rows)
+    previews = WebspaceRelationshipRegistry.preview_targets_in_cut(
+        con, tuple(row.workspace_id for row in manifests if row.is_dev),
+    )
+    return tuple(row for row in manifests if not row.is_dev or row.workspace_id in previews)
+
+
+def observe_catalog(workspace_ids: tuple[str, ...] | None = None, *, discoverable: bool = False,
+                    owner_version: bool = False) -> WorkspaceCatalogObservation:
+    """Passive current manifest catalog, scoped before SQL hydration.
+
+    None denotes unrestricted discovery and () no eligible addresses.
+    A read never initializes the default Workspace, repairs schema/defaults,
+    or opens YDocs. Discovery/preview topology and the optional legacy
+    version use the same native read transaction.
+    """
+    ids = tuple(dict.fromkeys(workspace_ids)) if workspace_ids is not None else None
+    if ids == ():
+        return WorkspaceCatalogObservation(())
+    with get_ctx().sql.connect(read_only=True) as con:
+        con.execute("BEGIN")
+        rows = _catalog_rows_in_cut(con, _ROW_SELECT, ids)
+        manifests = (_row_from_db(row, apply_defaults=False) for row in rows)
+        observed = (_discoverable_catalog_rows(con, manifests) if discoverable
+                    else tuple(_dedupe_manifest_rows(manifests)))
+        version = None
+        if owner_version and ids is None:
+            row = con.execute("SELECT version FROM workspace_catalog_state WHERE singleton=1").fetchone()
+            version = int(row[0] if row else 0)
+    return WorkspaceCatalogObservation(observed, version)
+
+
+def observe_catalog_manifests(workspace_ids: tuple[str, ...] | None = None) -> List[WebspaceManifest]:
+    return list(observe_catalog(workspace_ids).manifests)
+
+
 def normalize_workspaces() -> int:
     """
     Persist inferred manifest defaults for existing rows without changing

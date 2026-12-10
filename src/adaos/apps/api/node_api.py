@@ -6205,60 +6205,63 @@ async def node_yjs_webspaces() -> dict[str, Any]:
             "accepted": False,
             "error": "hub_role_required",
         }
-    # Inventory must not verify every desktop's Application/Trial packages or
-    # open legacy YDocs. Admission validates the selected desktop separately.
-    def discoverable_workspaces():
-        from adaos.services.workspaces.relations import WebspaceRelationshipRegistry, preview_webspace_id
-
-        entries = WebspaceService().list(mode="mixed", validate=False)
-        previews = {
-            relation.target_webspace_id
-            for relation in WebspaceRelationshipRegistry().list()
-            if relation.target_webspace_id == preview_webspace_id(relation.source_webspace_id)
-        }
-        return [entry for entry in entries if entry.kind != "dev" or entry.id in previews]
-
-    catalog = await asyncio.to_thread(discoverable_workspaces)
-    items = [
-        {
-            "id": item.id,
-            "title": item.title,
-            "created_at": item.created_at,
-            "kind": item.kind,
-            "home_scenario": item.home_scenario,
-            "home_scenario_ref": getattr(item, "home_scenario_ref", None),
-            "source_mode": item.source_mode,
-            "node_id": getattr(item, "node_id", None) or _local_node_id(),
-            "node_label": getattr(item, "node_label", None) or _local_node_label(),
-            "node_compact_label": getattr(item, "node_compact_label", None),
-            "node_index": getattr(item, "node_index", None),
-            "node_color": getattr(item, "node_color", None),
-            "current_scenario": getattr(item, "current_scenario", None),
-            "stored_home_scenario_exists": getattr(item, "stored_home_scenario_exists", None),
-            "home_scenario_exists": getattr(item, "home_scenario_exists", True),
-            "current_scenario_exists": getattr(item, "current_scenario_exists", None),
-            "degraded": getattr(item, "degraded", False),
-            "validation_reason": getattr(item, "validation_reason", None),
-            "recommended_action": getattr(item, "recommended_action", None),
-        }
-        for item in catalog
-    ]
+    import sqlite3
     from adaos.services.desktop_access import DesktopAccessService
+
     principal = current_desktop_principal()
 
     def scoped_catalog():
         policy = DesktopAccessService()
-        # Apply visibility and system rights on one facts snapshot, off the
-        # event loop; a busy access store must not stall sibling HTTP/WS.
-        with policy.access.batch():
-            visible_items = policy.filter_catalog(principal, items)
-            can_create = policy.allowed(principal, None, administer=True)
-        visible_version = int(hashlib.sha256(json.dumps(visible_items, sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
-        if can_create:
-            visible_version = workspace_index.workspace_catalog_version()
-        return visible_items, visible_version, can_create
+        # Authorize addresses before reading owner manifests/topology.
+        # Re-observe current policy before disclosing any hydrated row.
+        for _ in range(2):
+            initial = policy.observe_catalog_policy(principal)
+            scope = initial.addresses()
+            initial_admin = initial.permits(None, administer=True)
+            catalog, owner_version = WebspaceService().observe_desktop_catalog(
+                workspace_ids=scope, include_owner_version=initial_admin,
+            )
+            items = [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "created_at": item.created_at,
+                    "kind": item.kind,
+                    "home_scenario": item.home_scenario,
+                    "home_scenario_ref": getattr(item, "home_scenario_ref", None),
+                    "source_mode": item.source_mode,
+                    "node_id": getattr(item, "node_id", None) or _local_node_id(),
+                    "node_label": getattr(item, "node_label", None) or _local_node_label(),
+                    "node_compact_label": getattr(item, "node_compact_label", None),
+                    "node_index": getattr(item, "node_index", None),
+                    "node_color": getattr(item, "node_color", None),
+                    "current_scenario": getattr(item, "current_scenario", None),
+                    "stored_home_scenario_exists": getattr(item, "stored_home_scenario_exists", None),
+                    "home_scenario_exists": getattr(item, "home_scenario_exists", True),
+                    "current_scenario_exists": getattr(item, "current_scenario_exists", None),
+                    "degraded": getattr(item, "degraded", False),
+                    "validation_reason": getattr(item, "validation_reason", None),
+                    "recommended_action": getattr(item, "recommended_action", None),
+                }
+                for item in catalog
+            ]
+            current = policy.observe_catalog_policy(principal)
+            can_create = current.permits(None, administer=True)
+            if current.addresses() != scope or can_create != initial_admin:
+                continue
+            visible_items = current.filter_items(items)
+            # A finite delegated read never includes global revisions.
+            visible_version = int(hashlib.sha256(json.dumps(
+                visible_items, sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
+            if can_create and owner_version is not None:
+                visible_version = owner_version
+            return visible_items, visible_version, can_create
+        raise HTTPException(status_code=409, detail="desktop_catalog_visibility_changed")
 
-    items, visible_version, can_create = await asyncio.to_thread(scoped_catalog)
+    try:
+        items, visible_version, can_create = await asyncio.to_thread(scoped_catalog)
+    except sqlite3.DatabaseError as exc:
+        raise HTTPException(status_code=503, detail="workspace_catalog_unavailable") from exc
     return {
         "ok": True,
         "accepted": True,
