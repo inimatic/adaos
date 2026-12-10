@@ -774,11 +774,14 @@ def _workspace_schema_identity(con: sqlite3.Connection) -> str:
         raw_path = str(row[2] or "").strip()
         if raw_path:
             try:
-                resolved = Path(raw_path).resolve()
-                stat = resolved.stat()
+                # SQLite reports the actual main database address. A lexical
+                # address plus its followed file identity detects replacement
+                # without a second expensive realpath walk on Windows.
+                address = os.path.normcase(os.path.abspath(raw_path))
+                stat = os.stat(raw_path)
                 inode = int(getattr(stat, "st_ino", 0) or 0)
                 device = int(getattr(stat, "st_dev", 0) or 0)
-                return f"{resolved}::{device}:{inode}" if inode else str(resolved)
+                return f"{address}::{device}:{inode}" if inode else address
             except OSError:
                 return raw_path
     return f"connection:{id(con)}"
@@ -983,14 +986,23 @@ def workspace_catalog_version() -> int:
 
 
 def get_workspace_kind(workspace_id: str) -> str | None:
-    """Classify the current row without loading or normalizing its UI overlay."""
+    """Observe the current classification; never initialize/mutate its owner.
+
+    A missing row or not-yet-prepared legacy schema has no classification.
+    Workspace startup/manifest commands own schema admission and repair.
+    """
     workspace_id = _normalize_workspace_id(workspace_id)
-    with get_ctx().sql.connect() as con:
-        _ensure_schema(con)
-        row = con.execute(
-            "SELECT display_name, kind FROM y_workspaces WHERE workspace_id=?",
-            (workspace_id,),
-        ).fetchone()
+    with get_ctx().sql.connect(read_only=True) as con:
+        try:
+            row = con.execute(
+                "SELECT display_name, kind FROM y_workspaces WHERE workspace_id=?",
+                (workspace_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc).lower() not in {"no such table: y_workspaces", "no such column: kind",
+                                       "no such column: display_name"}:
+                raise
+            return None
     return _infer_kind(workspace_id, row[0], row[1]) if row is not None else None
 
 

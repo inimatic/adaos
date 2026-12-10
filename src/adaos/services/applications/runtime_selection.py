@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import threading
 import time
 from typing import Any, Mapping
@@ -400,10 +401,10 @@ def application_workspace_is_dev(ctx: AgentContext, webspace_id: str) -> bool | 
     try:
         with use_ctx(ctx):
             kind = get_workspace_kind(target_webspace)
-    except (AttributeError, RuntimeError):
+    except (AttributeError, RuntimeError, sqlite3.Error):
         # Bounded recovery and materialization tests may have no SQL catalog.
         return None
-    return kind == KIND_DEV
+    return kind == KIND_DEV if kind is not None else None
 
 
 def _indexed_component_candidates(
