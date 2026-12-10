@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest as digest
+from adaos.services.contract_projections import _resolve_dependency_ids
 from adaos.services.ui_component_contracts import project_component_contract
 
 _INPUT_SCOPE = ContextVar('adaos_contract_input_scope', default=None)
@@ -39,15 +40,10 @@ class ContractInputRejected(ValueError):
 
 def dependency_closure(snapshot: Mapping[str, Any], required_ids: list[str]) -> list[str]:
     units = {unit["id"]: unit for unit in snapshot["retrieval_units"]}
-    closure = set(required_ids)
-    while True:
-        missing = closure - set(units)
-        if missing:
-            raise ContractInputRejected([{"code": "contract.required_missing", "refs": sorted(missing)}])
-        expanded = closure | {ref for identity in closure for ref in units[identity]["dependencies"]}
-        if closure == expanded:
-            return sorted(closure)
-        closure = expanded
+    closure, missing = _resolve_dependency_ids(units, required_ids)
+    if missing:
+        raise ContractInputRejected([{"code": "contract.required_missing", "refs": sorted(missing)}])
+    return sorted(closure)
 
 
 def _carriers(envelope: Mapping[str, Any]) -> list[dict[str, Any]]:
