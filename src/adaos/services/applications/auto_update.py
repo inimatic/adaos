@@ -17,6 +17,7 @@ from typing import Any
 
 from adaos.domain.application import utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.application_operation_projection import automatic_update_blockers
 from adaos.services.applications.service import (
     APPLICATION_OPERATION_PLANNER_REVISION,
     ApplicationService,
@@ -31,33 +32,6 @@ AUTO_UPDATE_RUN_SCHEMA = "adaos.application.auto_update_run.v1"
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
-
-
-def automatic_update_blockers(plan: Mapping[str, Any]) -> list[str]:
-    """Return reasons that require a human-reviewed update instead."""
-
-    blockers: list[str] = []
-    conflicts = plan.get("conflicts")
-    if isinstance(conflicts, list) and conflicts:
-        blockers.append("component_conflicts")
-
-    permission_review = plan.get("permission_review")
-    if not isinstance(permission_review, Mapping):
-        blockers.append("permission_review_unavailable")
-    elif bool(permission_review.get("approval_required")):
-        blockers.append("permission_approval_required")
-
-    compatibility = plan.get("compatibility")
-    if not isinstance(compatibility, Mapping):
-        blockers.append("compatibility_unavailable")
-    else:
-        migration = compatibility.get("migration")
-        if not isinstance(migration, Mapping):
-            blockers.append("migration_assessment_unavailable")
-        elif bool(migration.get("required")):
-            blockers.append("migration_required")
-
-    return list(dict.fromkeys(blockers))
 
 
 def _retryable_terminal_operation(operation: Any) -> bool:

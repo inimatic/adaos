@@ -205,33 +205,52 @@ def _read_subscriptions(owner, state: Path):
 
 
 async def _observe(owner, state: Path):
-    from adaos.services.continuation_observation import project_events
-    from adaos.services.core_update_observation import catch_up as observe_core_updates
     from adaos.services.operation_registry import OperationRegistry, PAGE_SIZE
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+    from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
     from adaos.services.tool_continuations import _database
 
-    registry = OperationRegistry.from_context(owner)
+    registry = None
     continuation_db = _database(owner)
     core_attempt_write = None
+    last_owner_error = None
     try:
         while True:
             indexed = 0
-            if runtime_shared_state_write_authorized():
-                try:
-                    indexed = await asyncio.to_thread(registry.project_application_events)
-                except Exception:
-                    _LOG.exception("Unable to index the retained Application operation journal")
-                try:
-                    continuations = await asyncio.to_thread(project_events, registry, continuation_db, PAGE_SIZE)
-                    indexed = max(indexed, continuations)
-                except Exception:
-                    _LOG.exception("Unable to index the retained continuation journal")
-                try:
-                    core_attempt_write, count = await asyncio.to_thread(observe_core_updates, registry, core_attempt_write)
-                    indexed = max(indexed, count)
-                except Exception:
-                    _LOG.exception("Unable to index the Supervisor update history")
+            try:
+                if registry is None:
+                    registry = await asyncio.to_thread(OperationRegistry.from_context, owner)
+                if runtime_shared_state_write_authorized():
+                    try:
+                        indexed = await asyncio.to_thread(registry.project_application_events)
+                    except StorageOwnerUnavailable:
+                        raise
+                    except Exception:
+                        _LOG.exception("Unable to index the retained Application operation journal")
+                    try:
+                        continuations = await asyncio.to_thread(registry.project_continuation_events, continuation_db, PAGE_SIZE)
+                        indexed = max(indexed, continuations)
+                    except StorageOwnerUnavailable:
+                        raise
+                    except Exception:
+                        _LOG.exception("Unable to index the retained continuation journal")
+                    try:
+                        core_attempt_write, count = await asyncio.to_thread(registry.project_core_update_events, core_attempt_write)
+                        indexed = max(indexed, count)
+                    except StorageOwnerUnavailable:
+                        raise
+                    except Exception:
+                        _LOG.exception("Unable to index the Supervisor update history")
+                    last_owner_error = None
+            except StorageOwnerUnavailable as exc:
+                # A single owner outage is not three independent failures.
+                # Keep unrelated activity subscribers working, and replay
+                # retained projection pages on a later bounded iteration.
+                if last_owner_error != str(exc):
+                    _LOG.warning("Operation index temporarily unavailable: %s", exc)
+                last_owner_error = str(exc)
+                registry = None
+                indexed = 0
             await asyncio.to_thread(_read_subscriptions, owner, state)
             await asyncio.sleep(0.1 if indexed == PAGE_SIZE else 2)
     finally:

@@ -25,7 +25,8 @@ TOKEN = "isolated-supervisor-fixture-token"
 
 
 def qualify_local_carriers_under_load(*, core: int, ws: int, yws: int, read_ingress,
-                                      ingress_ready, read_sidecar_observation, seconds: float) -> dict:
+                                      ingress_ready, read_sidecar_observation, seconds: float,
+                                      storage_call=None) -> dict:
     """Real read receipts and Yjs sync alongside ordinary diagnostic traffic."""
     from concurrent.futures import ThreadPoolExecutor
     import y_py as Y
@@ -125,11 +126,23 @@ def qualify_local_carriers_under_load(*, core: int, ws: int, yws: int, read_ingr
                 time.sleep(0.2)
         return counts
 
+    def storage():
+        samples = []
+        while time.perf_counter() < deadline:
+            started = time.perf_counter()
+            storage_call(len(samples) + 1)
+            samples.append(round((time.perf_counter() - started) * 1000, 2))
+            time.sleep(0.2)
+        return summarize(samples)
+
     result = {"seconds": seconds, "started_at": started_at}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {name: pool.submit(function) for name, function in (
+    functions = [
             ("commands", commands), ("sync", sync), ("discovery", discovery), ("diagnostics", diagnostics),
-        )}
+    ]
+    if storage_call is not None:
+        functions.append(("storage", storage))
+    with ThreadPoolExecutor(max_workers=len(functions)) as pool:
+        futures = {name: pool.submit(function) for name, function in functions}
         for name, pending in futures.items():
             try:
                 result[name] = pending.result()
@@ -293,6 +306,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
     from websockets.exceptions import ConnectionClosed
     from websockets.sync.client import connect
     from adaos.services.realtime_runtime_binding import read_active_binding
+    from adaos.services.storage.owner_protocol import StorageOperationRegistry, StorageOwnerUnavailable
+
+    storage_enabled = os.getenv("ADAOS_E2E_STORAGE_OWNER") == "1"
 
     source_before = checkout_snapshot()
     assert all(source_before["entrypoints"].values())
@@ -307,6 +323,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
     base.mkdir()
     dotenv = tmp_path / "isolated.env"
     dotenv.write_text(f"ADAOS_REALTIME_IMPLEMENTATION={implementation}\n", encoding="utf-8")
+    if storage_enabled:
+        with dotenv.open("a", encoding="utf-8") as handle:
+            handle.write("ADAOS_STORAGE_OWNER_ENABLED=1\n")
     env = fixture_environment(base, ports, dotenv)
     if implementation == "go":
         # Select the implementation via the persisted shared dotenv, as an
@@ -321,6 +340,17 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                 f"ADAOS_REALTIME_RTC_CONTROL_PORT={rtc_port}\n"
             )
     _prepare_node(env, core, root)
+    if storage_enabled:
+        # Actual Core operation observation must consume this durable journal,
+        # not merely report that a separate database listener is running.
+        from adaos.services.applications.store import ApplicationStore
+        ApplicationStore(base / "state").record_development_progress({
+            "schema": "adaos.application.development_operation.v1",
+            "operation_id": "storage-qualification.1", "application_id": "applications",
+            "action": "publish_to_registry", "subnet_ref": "subnet:sn_isolated_checkout",
+            "revision": 1, "status": "applying", "stage": "publishing", "intent": {},
+            "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-01T11:00:00Z",
+        })
     assert_source_intact()
     url = f"http://127.0.0.1:{sup}/api/supervisor"
     http = requests.Session()
@@ -437,10 +467,37 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
         binding = sidecar_binding(value)
         return binding[0] if binding else None
 
+    def storage_identity(value):
+        owner = value.get("storage_owner") or {}
+        if owner.get("ready") and owner.get("generation") and fixture_owns(owner["pid"]):
+            return owner["pid"], owner["generation"]
+        return None
+
+    def storage_client(value):
+        return StorageOperationRegistry(base / "state", "sn_isolated_checkout",
+                                        "hub:isolated-supervised-checkout", token=TOKEN,
+                                        instance=value["runtime_instance_id"])
+
+    def check_storage_journal(value):
+        if not storage_enabled:
+            return
+        with_storage = storage_client(value)
+        try:
+            def read():
+                try:
+                    return with_storage.history("hub:isolated-supervised-checkout", "storage-qualification.1")
+                except StorageOwnerUnavailable:
+                    return []
+            wait_until(read, lambda rows: bool(rows and rows[0]["status"] == "running"),
+                       seconds=20, label="Core journal projected by the selected storage owner")
+        finally:
+            with_storage.close()
+
     def ready(value):
         admitted = read_active_binding(base / "state/supervisor/realtime-binding.json")
         return (value.get("runtime_state") == "ready" and value.get("managed_matches_source") is True
                 and value.get("runtime_instance_id") and sidecar_pid(value)
+                and (not storage_enabled or storage_identity(value))
                 and admitted is not None and admitted["runtime_instance_id"] == value["runtime_instance_id"])
 
     def unavailable_carrier(target):
@@ -512,7 +569,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                 "sidecar_pid": binding[0] if binding else None,
                 "sidecar_epoch": binding[1] if binding else None, "source_profile": value.get("source_profile"),
                 "runtime_state": value.get("runtime_state"), "managed_matches_source": value.get("managed_matches_source"),
-                "resource_admission": admission}
+                "resource_admission": admission, "storage_owner": value.get("storage_owner")}
 
     receipt = {"profile": "supervised_checkout", "sidecar_implementation": implementation,
                "core_revision": source_before["head"][0], "steps": []}
@@ -541,6 +598,8 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert initial["active_slot"] is None
             binding = sidecar_binding(initial)
             sidecar, epoch = binding
+            initial_storage = storage_identity(initial)
+            check_storage_journal(initial)
 
             def read_ingress():
                 # A cold/restarted Core can answer discovery before its
@@ -569,11 +628,26 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             if load_seconds > 0:
                 receipt["warm_command_ms"] = read_only_command_receipt()
                 receipt["warm_initial_sync_ms"] = initial_yws_sync_receipt()
-                receipt["latency_load"] = qualify_local_carriers_under_load(
-                    core=core, ws=ws, yws=yws, read_ingress=read_ingress,
-                    ingress_ready=ingress_ready, read_sidecar_observation=route_observation,
-                    seconds=max(5.0, min(120.0, load_seconds)),
-                )
+                client = storage_client(initial) if storage_enabled else None
+                def storage_call(seq):
+                    assert client.snapshot(limit=20)["schema"] == "adaos.operations.snapshot.v1"
+                    peer = "fixture-storage-peer"
+                    page = {"epoch": "a" * 32, "start": seq - 1, "seq": seq, "rows": [{
+                        "node_id": peer, "operation_id": "fixture.operation", "kind": "maintenance",
+                        "status": "running", "revision": seq,
+                        "started_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-01T10:01:00Z",
+                    }]}
+                    assert client.respond(peer, {"seen": {"epoch": "", "seq": 0}, "page": page})["accepted"]["seq"] == seq
+                try:
+                    receipt["latency_load"] = qualify_local_carriers_under_load(
+                        core=core, ws=ws, yws=yws, read_ingress=read_ingress,
+                        ingress_ready=ingress_ready, read_sidecar_observation=route_observation,
+                        seconds=max(5.0, min(120.0, load_seconds)),
+                        storage_call=storage_call if storage_enabled else None,
+                    )
+                finally:
+                    if client is not None:
+                        client.close()
                 load = receipt["latency_load"]
                 load["sidecar_observations"] = load_sidecar_observations(load)
                 assert all("error" not in load[kind] for kind in ("commands", "sync", "discovery", "diagnostics")), load
@@ -587,6 +661,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                 # Preserve raw p95/250ms objective evidence separately; this
                 # short isolated run is not the full RC1 latency/soak gate.
                 assert load["commands"]["max_ms"] < 2000 and load["sync"]["max_ms"] < 2000, load
+                if storage_enabled:
+                    assert "error" not in load["storage"] and load["storage"]["count"] > 0, load
+                    assert storage_identity(status()) == initial_storage
                 assert sidecar_binding(status()) == binding
             # Different control ports cannot create a second owner of this
             # base, even when both invocations select the same checkout.
@@ -620,6 +697,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                                      value["runtime_instance_id"] != previous["runtime_instance_id"],
                                      label="new Core identity")
                 assert sidecar_binding(current) == binding
+                if storage_enabled:
+                    assert storage_identity(current) == initial_storage
+                    check_storage_journal(current)
                 assert core_listener_pid() not in (None, previous_core)
                 ingress_after = wait_until(read_ingress, ingress_ready, label="verified post-restart ingress")
                 receipt["steps"].append({**evidence(current), "restart_seconds": time.monotonic() - started,
@@ -642,6 +722,13 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                        lambda value: value is None, seconds=15, label="unrenewed binding expiry")
             assert core_listener_pid() == previous_core
             assert fixture_owns(sidecar) and psutil.Process(sidecar).is_running()
+            if storage_enabled:
+                def old_storage_active():
+                    try:
+                        return psutil.Process(initial_storage[0]).status() != psutil.STATUS_ZOMBIE
+                    except psutil.NoSuchProcess:
+                        return False
+                wait_until(old_storage_active, lambda alive: not alive, seconds=15, label="storage parent-pipe EOF")
             with ThreadPoolExecutor(max_workers=2) as pool:
                 denied = list(pool.map(unavailable_carrier, [(ws, "/ws"), (yws, "/yws/default")]))
             assert core_listener_pid() == previous_core
@@ -651,6 +738,9 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert inherited["runtime_instance_id"] == previous["runtime_instance_id"]
             assert sidecar_binding(inherited) == binding
             assert core_listener_pid() == previous_core
+            if storage_enabled:
+                assert storage_identity(inherited) != initial_storage
+                check_storage_journal(inherited)
             receipt["steps"].append({**evidence(inherited), "supervisor_recovered": True,
                                      "recovered_ws_ack_ms": read_only_command_receipt(),
                                      "recovered_yws_sync_ms": initial_yws_sync_receipt()})
@@ -667,12 +757,17 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
             assert recovered["runtime_instance_id"] == previous["runtime_instance_id"]
             assert core_listener_pid() == previous_core
             assert sidecar_binding(recovered)[1] != epoch
+            if storage_enabled:
+                assert storage_identity(recovered) == storage_identity(inherited)
+                check_storage_journal(recovered)
             receipt["steps"].append(evidence(recovered))
             cli("stop")
             stopped = wait_until(status, lambda value: not value.get("desired_running") and not value.get("managed_alive"),
                                  seconds=30, label="full-node stop")
             assert not ((stopped.get("sidecar") or {}).get("process") or {}).get("managed_alive")
             assert stopped["operator_stop"]["state"] == "confirmed"
+            if storage_enabled:
+                assert not stopped["storage_owner"]["ready"] and not stopped["storage_owner"]["desired_running"]
             receipt["steps"].append(evidence(stopped))
             # OS service/checkout launcher recovery must preserve the
             # operator's acknowledged full-node stop, not resurrect children.
@@ -688,11 +783,14 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                               label="operator stop after Supervisor recovery")
             assert not held.get("managed_alive") and not core_listener_pid()
             assert not ((held.get("sidecar") or {}).get("process") or {}).get("listener_running")
+            if storage_enabled:
+                assert not held["storage_owner"]["ready"]
             receipt["steps"].append({**evidence(held), "operator_stop_recovered": True})
             cli("start")
             again = wait_until(status, ready, label="top-level CLI start on retained Supervisor")
             assert again["runtime_instance_id"] != recovered["runtime_instance_id"]
             assert again["operator_stop"] is None
+            check_storage_journal(again)
             receipt["steps"].append({**evidence(again), "root_cli_start": True})
             if implementation == "go":
                 # The CLI explicitly starting a node also works when its
@@ -732,6 +830,7 @@ def test_real_supervised_checkout_process_continuity(tmp_path, implementation):
                 assert switched["source_profile"] == restarted["source_profile"]
                 assert switched["runtime_instance_id"] != restarted["runtime_instance_id"]
                 assert switched["active_slot"] is None
+                check_storage_journal(switched)
                 receipt["steps"].append({**evidence(switched), "cold_switch_to_python": True})
             cli("stop")
             receipt["ok"] = True

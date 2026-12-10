@@ -62,33 +62,36 @@ def bind_observation(db, continuation_id, ctx, invocation):
 def project_events(registry, path, limit):
     if not path.is_file():
         return 0
+    with registry.read_connection() as reader:
+        cursor = registry.cursor(reader, "continuations")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        source.execute("BEGIN")
         if source.execute("PRAGMA user_version").fetchone()[0] < 1:
             return 0
         epoch = source.execute("SELECT epoch FROM observation_identity WHERE singleton=1").fetchone()[0]
-        with registry.connect() as index:
-            cursor = registry.cursor(index, "continuations")
-            start = cursor["seq"] if cursor["epoch"] == epoch else 0
-            rows = source.execute("""
-                SELECT e.seq,e.id,e.status,e.updated,s.started,s.webspace,s.node,s.subnet FROM observation_events e
-                JOIN observation_scopes s ON s.id=e.id
-                WHERE e.seq>? ORDER BY e.seq LIMIT ?
-            """, (start, limit)).fetchall()
-            if not rows:
-                return 0
-            with index:
-                index.execute("BEGIN IMMEDIATE")
-                if registry.cursor(index, "continuations") != cursor:
-                    return 0
-                for seq, operation_id, state, updated, started, webspace, node, subnet in rows:
-                    if (node, subnet) != (registry.node_id, registry.subnet_id):
-                        continue
-                    status, stage = _STATES.get(state, ("unknown", None))
-                    row = {"node_id": node, "operation_id": operation_id,
-                           "kind": "continuation", "webspace_id": webspace, "status": status,
-                           "revision": seq, "updated_at": updated, "started_at": started}
-                    if stage:
-                        row["stage"] = stage
-                    registry.store(index, row)
-                registry.advance(index, "continuations", epoch, rows[-1][0])
-            return len(rows)
+        start = cursor["seq"] if cursor["epoch"] == epoch else 0
+        rows = source.execute("""
+            SELECT e.seq,e.id,e.status,e.updated,s.started,s.webspace,s.node,s.subnet FROM observation_events e
+            JOIN observation_scopes s ON s.id=e.id
+            WHERE e.seq>? ORDER BY e.seq LIMIT ?
+        """, (start, limit)).fetchall()
+    if not rows:
+        return 0
+    pending = []
+    for seq, operation_id, state, updated, started, webspace, node, subnet in rows:
+        if (node, subnet) != (registry.node_id, registry.subnet_id):
+            continue
+        status, stage = _STATES.get(state, ("unknown", None))
+        row = {"node_id": node, "operation_id": operation_id,
+               "kind": "continuation", "webspace_id": webspace, "status": status,
+               "revision": seq, "updated_at": updated, "started_at": started}
+        if stage:
+            row["stage"] = stage
+        pending.append(row)
+    with registry.connect() as index, index:
+        registry.begin_write(index)
+        if registry.cursor(index, "continuations") != cursor:
+            return 0
+        registry.store_many(index, pending)
+        registry.advance(index, "continuations", epoch, rows[-1][0])
+    return len(rows)

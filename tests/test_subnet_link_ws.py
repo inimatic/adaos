@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 from types import SimpleNamespace
 
@@ -81,8 +82,8 @@ class _FakeManager:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("observe_operations", [False, True])
-async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch, tmp_path, observe_operations) -> None:
+@pytest.mark.parametrize(("observe_operations", "owner_unavailable"), [(False, False), (True, False), (True, True)])
+async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch, tmp_path, observe_operations, owner_unavailable) -> None:
     websocket = _FakeWebSocket()
     if observe_operations:
         from adaos.services.operation_registry import OperationRegistry
@@ -93,6 +94,41 @@ async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch,
                               "started_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"})
         websocket._messages[0]["operation_exchange_version"] = 1
         websocket._messages.append(member.request("hub-1"))
+        received = asyncio.Event()
+        original_send = websocket.send_json
+        original_receive = websocket.receive_json
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        async def send(payload):
+            await original_send(payload)
+            if payload.get("t") == ("pong" if owner_unavailable else "operations.exchange.ack"):
+                received.set()
+
+        async def receive():
+            if not websocket._messages:
+                # A real peer waits for its reply rather than disconnecting
+                # before the independent metadata lane has run.
+                await asyncio.wait_for(received.wait(), timeout=3)
+                if owner_unavailable:
+                    release.set()
+                    assert await asyncio.to_thread(finished.wait, 3)
+            elif owner_unavailable and websocket._messages[0]["t"] == "ping":
+                assert await asyncio.to_thread(started.wait, 3)
+            return await original_receive()
+
+        monkeypatch.setattr(websocket, "send_json", send)
+        monkeypatch.setattr(websocket, "receive_json", receive)
+        if owner_unavailable:
+            from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
+            def respond(*args):
+                started.set()
+                try:
+                    assert release.wait(3), "ping was blocked by operation storage"
+                    raise StorageOwnerUnavailable("storage_owner_unavailable")
+                finally:
+                    finished.set()
+            monkeypatch.setattr(OperationRegistry, "from_context", lambda ctx: SimpleNamespace(respond=respond))
+            websocket._messages.append({"t": "ping"})
     events: list[str] = []
     manager = _FakeManager(websocket, events)
     owner_thread = threading.get_ident()
@@ -141,9 +177,13 @@ async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch,
     if observe_operations:
         hello["operation_exchange_version"] = 1
         assert len(websocket.sent) == 2
-        member.acknowledge("hub-1", websocket.sent[1])
-        hub = OperationRegistry(tmp_path / "hub", "subnet-1", "hub-1")
-        assert hub.history("member-1","update.1")[0]["status"] == "running"
+        if owner_unavailable:
+            assert websocket.sent[1]["t"] == "pong"
+            assert not websocket.closed
+        else:
+            member.acknowledge("hub-1", websocket.sent[1])
+            hub = OperationRegistry(tmp_path / "hub", "subnet-1", "hub-1")
+            assert hub.history("member-1","update.1")[0]["status"] == "running"
     else:
         assert len(websocket.sent) == 1
     assert websocket.sent[0] == hello

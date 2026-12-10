@@ -70,10 +70,18 @@ class OperationRegistry:
 
     @classmethod
     def from_context(cls, ctx):
-        return cls(ctx.paths.state_dir(), ctx.config.subnet_id, ctx.config.node_id)
+        from adaos.services.storage.owner_protocol import registry_for_context
+
+        state, subnet, node = ctx.paths.state_dir(), ctx.config.subnet_id, ctx.config.node_id
+        remote = registry_for_context(state, subnet, node)
+        return remote if remote is not None else cls(state, subnet, node)
 
     @contextmanager
     def connect(self, *, timeout=5):
+        from adaos.services.storage.owner_protocol import selected, StorageOwnerUnavailable
+
+        if selected(self.state, self.subnet_id):
+            raise StorageOwnerUnavailable("operation_index_legacy_backend_retired")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=timeout)) as db:
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -93,6 +101,27 @@ class OperationRegistry:
                     db.execute("INSERT OR IGNORE INTO cursors VALUES ('identity',?,0)", (uuid.uuid4().hex,))
                     db.execute("PRAGMA user_version=1")
             yield db
+
+    @staticmethod
+    def begin_write(db):
+        db.execute("BEGIN IMMEDIATE")
+
+    @contextmanager
+    def read_connection(self):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            try:
+                yield db
+            finally:
+                db.rollback()
+
+    def project_continuation_events(self, path, limit=PAGE_SIZE):
+        from .continuation_observation import project_events
+        return project_events(self, path, limit)
+
+    def project_core_update_events(self, last_write):
+        from .core_update_observation import catch_up
+        return catch_up(self, last_write)
 
     @staticmethod
     def cursor(db, name):
@@ -121,8 +150,12 @@ class OperationRegistry:
                       WHERE (SELECT revision FROM operations WHERE seq=heads.seq) < ?""",
                    (*key, record.lastrowid, row["revision"]))
 
+    def store_many(self, db, rows):
+        for row in rows:
+            self.store(db, row)
+
     def snapshot(self, *, webspace_id=None, limit=50):
-        with self.connect() as db:
+        with self.read_connection() as db:
             rows = db.execute("""SELECT body FROM heads h JOIN operations o ON o.seq=h.seq
                 WHERE (? IS NULL OR webspace IS NULL OR webspace=?)
                 ORDER BY status IN (?,?,?,?,?) DESC, updated DESC, o.node, o.id LIMIT ?""",
@@ -131,56 +164,59 @@ class OperationRegistry:
                     "subnet_id": self.subnet_id, "revision": db.execute("SELECT COALESCE(MAX(seq),0) FROM operations").fetchone()[0]}
 
     def history(self, node_id, operation_id, *, webspace_id=None, after_revision=-1, limit=50):
-        with self.connect() as db:
+        with self.read_connection() as db:
             rows = db.execute("""SELECT body FROM operations WHERE node=? AND id=? AND revision>?
                 AND (? IS NULL OR webspace IS NULL OR webspace=?) ORDER BY revision LIMIT ?""",
-                (node_id, operation_id, after_revision, webspace_id, webspace_id, max(1,min(200,int(limit)))))
+                (node_id, operation_id, after_revision, webspace_id, webspace_id, max(1,min(200,int(limit))))).fetchall()
             return [json.loads(row[0]) for row in rows]
 
     def project_application_events(self, limit=PAGE_SIZE):
-        from .applications.operation_metadata import application_metadata
+        from .application_operation_projection import application_metadata
         parent = self.state / "applications" / "operation_events"
         # Older projections consumed source Trial events without indexing them.
         # Catch them up in bounded pages after current operations are visible.
         history = "applications:source-trial-history"
-        with self.connect() as db:
-            start = self.cursor(db, "applications")["seq"]
+        with self.read_connection() as db:
+            current = self.cursor(db, "applications")
             saved = self.cursor(db, history)
-            if (saved["epoch"] and saved["seq"] >= int(saved["epoch"])
-                    and not (parent / f"{start + 1:020d}.json").is_file()):
+        historical = not (parent / f"{current['seq'] + 1:020d}.json").is_file()
+        if historical and saved["epoch"] and saved["seq"] >= int(saved["epoch"]):
+            return 0
+        effective_saved = saved if saved["epoch"] else {"epoch": str(current["seq"]), "seq": 0}
+        start = current["seq"]
+        if historical:
+            start = effective_saved["seq"]
+            limit = min(limit, int(effective_saved["epoch"]) - start)
+        # Source journal I/O and pure projection do not hold a database
+        # connection or block the domain's committed sequence lock.
+        end = start
+        pending = []
+        for seq in range(start + 1, start + limit + 1):
+            try:
+                event = json.loads((parent / f"{seq:020d}.json").read_bytes())
+            except FileNotFoundError:
+                break
+            if event["sequence"] != seq:
+                raise ValueError("Application journal sequence mismatch")
+            operation = event["operation"]
+            if not historical or operation.get("action") == "create_trial":
+                row = application_metadata(operation, self.node_id, self.subnet_id)
+                if row is not None:
+                    pending.append(row)
+            end = seq
+        with self.connect() as db, db:
+            self.begin_write(db)
+            if self.cursor(db, "applications") != current or self.cursor(db, history) != saved:
                 return 0
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                start = self.cursor(db, "applications")["seq"]
-                saved = self.cursor(db, history)
-                if not saved["epoch"]:
-                    self.advance(db, history, str(start), 0)
-                    saved = {"epoch": str(start), "seq": 0}
-                historical = not (parent / f"{start + 1:020d}.json").is_file()
+            if not saved["epoch"]:
+                self.advance(db, history, effective_saved["epoch"], 0)
+            if limit > 0:
+                self.store_many(db, pending)
                 if historical:
-                    start = saved["seq"]
-                    limit = min(limit, int(saved["epoch"]) - start)
-                    if limit <= 0:
-                        return 0
-                end = start
-                for seq in range(start + 1, start + limit + 1):
-                    try:
-                        event = json.loads((parent / f"{seq:020d}.json").read_bytes())
-                    except FileNotFoundError:
-                        break
-                    if event["sequence"] != seq:
-                        raise ValueError("Application journal sequence mismatch")
-                    operation = event["operation"]
-                    if not historical or operation.get("action") == "create_trial":
-                        row = application_metadata(operation, self.node_id, self.subnet_id)
-                        if row is not None:
-                            self.store(db, row)
-                    end = seq
-                if historical:
-                    self.advance(db, history, saved["epoch"], end)
+                    self.advance(db, history, effective_saved["epoch"], end)
                 else:
                     self.advance(db, "applications", "", end)
-                return end - start
+        return end - start
 
     def _page(self, db, since, peer, *, upstream):
         epoch = self.cursor(db, "identity")["epoch"]
@@ -209,13 +245,13 @@ class OperationRegistry:
             validate_metadata(row)
             if (upstream and row["node_id"] != peer) or row["node_id"] == self.node_id:
                 raise ValueError("Operation origin differs from the admitted owner")
-            self.store(db, row)
+        self.store_many(db, page["rows"])
         if cursor != {"epoch": epoch, "seq": end}:
             self.advance(db, "read:" + peer, epoch, end)
         return {"epoch": epoch, "seq": end}
 
     def request(self, hub):
-        with self.connect() as db:
+        with self.read_connection() as db:
             return {"t": "operations.exchange", "seen": self.cursor(db, "read:" + hub),
                     "page": self.local_page(db, self.cursor(db, "sent:" + hub))}
 
@@ -224,14 +260,14 @@ class OperationRegistry:
         if not isinstance(seen, dict) or not _count(seen.get("seq")) or not isinstance(seen.get("epoch"), str):
             raise ValueError("Invalid operation acknowledgement")
         with self.connect() as db, db:
-            db.execute("BEGIN IMMEDIATE")
+            self.begin_write(db)
             ack = self._ingest(db, peer, request.get("page"), upstream=True)
             return {"t": "operations.exchange.ack", "accepted": ack,
                     "page": self._page(db, seen, peer, upstream=False)}
 
     def acknowledge(self, hub, response):
         with self.connect() as db, db:
-            db.execute("BEGIN IMMEDIATE")
+            self.begin_write(db)
             ack = response.get("accepted")
             if not isinstance(ack, dict) or not _count(ack.get("seq")):
                 raise ValueError("Invalid operation acknowledgement")

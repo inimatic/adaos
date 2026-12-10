@@ -14,6 +14,26 @@ from adaos.apps import adaosd_installation
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_go_slot_supervisor_refuses_checkout_storage_owner(tmp_path, monkeypatch):
+    base = tmp_path / "node"
+    dotenv = tmp_path / "profile.env"
+    dotenv.write_text("ADAOS_STORAGE_OWNER_ENABLED=1\n", encoding="utf-8")
+    monkeypatch.setenv("ADAOS_STORAGE_OWNER_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(base))
+    monkeypatch.setenv("ADAOS_REALTIME_IMPLEMENTATION", "go")
+    monkeypatch.setenv("ADAOS_REALTIME_GO_BINARY", sys.executable)
+    monkeypatch.setattr(adaosd_installation, "load_config", lambda: SimpleNamespace(subnet_id="sn_fixture"))
+    monkeypatch.setattr("adaos.services.realtime_profile.validate_realtime_profile", lambda *a, **k: None)
+    with pytest.raises(ValueError, match="storage_owner_requires_checkout_profile"):
+        adaosd_installation.generate_configuration(
+            base_dir=base, repo_root=REPO_ROOT, python_executable=sys.executable,
+            binary=sys.executable, service_config_path=base / "service.json",
+            dotenv_path=dotenv, serve_host="127.0.0.1", serve_port=18777,
+            control_port=18777, sidecar_implementation="go", approval_scope="m4c_canary",
+        )
+    assert not (base / "service.json").exists()
+
+
 def _node_config(base: Path) -> SimpleNamespace:
     certificates = base / "certificates"
     certificates.mkdir(parents=True, exist_ok=True)
