@@ -36,6 +36,113 @@ def _allow_core_update_reactions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_args: None)
 
 
+@pytest.fixture
+def root_promotion_handoff(monkeypatch, tmp_path):
+    """Actual transition from a pre-source-profile serving controller."""
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="fixture")
+    target = "a" * 40
+    status = {
+        "state": "succeeded", "phase": "root_promoted",
+        "target_slot": "B", "target_version": target,
+        "restart_requested_by_pid": 1230000,
+        "restart_requested_by_instance_id": "previous-supervisor",
+        "restart_requested_at": time.time() - 5,
+        "root_promotion": {"ok": True, "transaction_state": "committed"},
+    }
+    previous = {
+        "supervisor_pid": 1230000, "managed_pid": 1230001,
+        "active_slot": "B", "desired_running": True,
+        "preserve_children_on_supervisor_restart": True, "retired_runtime_drain_pending": 0,
+        "active_manifest": {"git_commit": target},
+        "runtime_instance_id": "rt-b-a-fixture",
+        "managed_runtime_api_identity": {
+            "verified": True, "runtime_instance_id": "rt-b-a-fixture", "slot": "B",
+            "transition_role": "active", "shared_state_write_authorized": True,
+        },
+        "sidecar": {"process": {"managed_pid": 1230002, "listener_pid": 1230003}},
+    }
+    live = set()
+    listeners = {"runtime": False, "sidecar": False, "sidecar_error": False}
+    monkeypatch.setattr(supervisor, "active_slot", lambda: "B")
+    monkeypatch.setattr(supervisor, "active_slot_manifest", lambda: {"git_commit": target})
+    monkeypatch.setattr(supervisor, "read_core_update_status", lambda: status)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: previous)
+    monkeypatch.setattr(supervisor, "psutil", SimpleNamespace(pid_exists=lambda pid: pid in live))
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_args: listeners["runtime"])
+    monkeypatch.setattr(supervisor, "realtime_sidecar_listener_snapshot",
+                        lambda **_kwargs: {"listener_running": listeners["sidecar"],
+                                           "snapshot_error": listeners["sidecar_error"]})
+    monkeypatch.setattr(supervisor, "_operator_stop_intent_path", lambda: tmp_path / "operator-stop.json")
+    monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: tmp_path / "yjs-owner.json")
+    monkeypatch.setattr(supervisor, "_register_core_update_status_sink", lambda *_args: None)
+    monkeypatch.setattr(manager, "_operator_stop_intent", lambda: None)
+    monkeypatch.setattr(manager._runtime_event_publisher, "start", lambda: None)
+    monkeypatch.setattr(manager, "_publish_core_update_status", lambda *_args: None)
+    monkeypatch.setattr(manager, "_persist_runtime_state", lambda: None)
+    monkeypatch.setattr(manager, "start_node", AsyncMock(return_value={"ok": True}))
+    return SimpleNamespace(manager=manager, status=status, previous=previous, live=live,
+                           listeners=listeners, tmp=tmp_path)
+
+
+def test_root_promotion_handoff_retries_only_a_clean_fenced_start(root_promotion_handoff):
+    f = root_promotion_handoff
+    f.manager.start_node.side_effect = [
+        supervisor.RuntimeOwnershipConflict("runtime_listener_owner_receipt_mismatch"),
+        {"ok": True},
+    ]
+    asyncio.run(f.manager.start())
+    assert f.manager.start_node.await_count == 2
+    assert f.manager.start_node.await_args.kwargs["reason"] == "supervisor.root_promotion.retired_handoff"
+
+
+@pytest.mark.asyncio
+async def test_root_promotion_handoff_waits_for_recorded_predecessor_retirement(root_promotion_handoff, monkeypatch):
+    f = root_promotion_handoff
+    f.live.update({1230000, 1230001, 1230002, 1230003})
+    f.listeners["runtime"] = True
+    async def retire(_delay):
+        f.manager.start_node.assert_not_awaited()
+        f.live.clear()
+        f.listeners["runtime"] = False
+    monkeypatch.setattr(supervisor.asyncio, "sleep", retire)
+    assert await f.manager._resume_retired_root_promotion_handoff(
+        supervisor.RuntimeOwnershipConflict("runtime_listener_owner_receipt_mismatch"), timeout_s=1.0,
+    )
+    f.manager.start_node.assert_awaited_once_with(reason="supervisor.root_promotion.retired_handoff")
+
+
+@pytest.mark.parametrize("blocker", ["runtime_alive", "sidecar_alive", "runtime_listener", "sidecar_listener", "sidecar_error",
+                                    "unknown_target", "wrong_predecessor", "operator_stop", "yjs_guard", "other_error"])
+@pytest.mark.asyncio
+async def test_root_promotion_handoff_never_adopts_or_replaces_unretired_owner(root_promotion_handoff, blocker):
+    f = root_promotion_handoff
+    error = "runtime_listener_owner_receipt_mismatch"
+    if blocker == "runtime_alive":
+        f.live.add(1230001)
+    elif blocker == "sidecar_alive":
+        f.live.add(1230002)
+    elif blocker == "runtime_listener":
+        f.listeners["runtime"] = True
+    elif blocker == "sidecar_listener":
+        f.listeners["sidecar"] = True
+    elif blocker == "sidecar_error":
+        f.listeners["sidecar_error"] = True
+    elif blocker == "unknown_target":
+        f.status["target_version"] = "b" * 40
+    elif blocker == "wrong_predecessor":
+        f.previous["supervisor_pid"] = 1230099
+    elif blocker == "operator_stop":
+        (f.tmp / "operator-stop.json").write_text("{}")
+    elif blocker == "yjs_guard":
+        (f.tmp / "yjs-owner.json").write_text("{}")
+    else:
+        error = "runtime_listener_instance_mismatch"
+    assert not await f.manager._resume_retired_root_promotion_handoff(
+        supervisor.RuntimeOwnershipConflict(error), timeout_s=0,
+    )
+    f.manager.start_node.assert_not_awaited()
+
+
 def test_reconcile_update_status_marks_stale_attempt_failed(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("ADAOS_SUPERVISOR_UPDATE_TIMEOUT_SEC", "60")
