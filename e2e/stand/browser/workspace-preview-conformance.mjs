@@ -11,6 +11,7 @@ const runtime = new URL(process.env.ADAOS_CW_PREVIEW_RUNTIME_AUTHORITY || 'http:
 const installed = process.env.ADAOS_CW_BUILDER_DELIVERY === '1'
 const resumeInstalled = process.env.ADAOS_CW_BUILDER_DELIVERY_RESUME === '1'
 const installedNative = process.env.ADAOS_CW_INSTALLED_NATIVE === '1'
+const automationRetry = process.env.ADAOS_CW_AUTOMATION_RETRY === '1'
 const nativeCase = process.env.ADAOS_CW_NATIVE_CASE || ''
 const authorityNative = process.env.ADAOS_CW_NATIVE_AUTHORITY === '1'
 const structuralNative = process.env.ADAOS_CW_NATIVE_STRUCTURAL === '1'
@@ -23,7 +24,7 @@ assert.ok(['','builder','pm','museum'].includes(nativeCase))
 assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
-const hostScenario = installed||installedNative?'builder':boundDecision?'pm_reference':'cw_preview_host'
+const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
 const nativeSpecs={
@@ -169,6 +170,18 @@ async function open(width,height,revision='002',options={}){
   await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
   const iframe=panel.locator('iframe');await iframe.waitFor({state:'visible',timeout:5000})
   const child=await (await iframe.elementHandle()).contentFrame()
+  // At 390px the installed host also has its own persistent command/status
+  // bands. Use the generic same-frame expansion for actual nested inspection,
+  // rather than pretend an off-screen inner pointer is visible above them.
+  // The child context and its exact owner address must not change.
+  let expandedInstalled=false
+  if(installedNative&&width<=390){
+    const original=await iframe.getAttribute('src')
+    await panel.locator('button.expand').click({timeout:15000})
+    await page.waitForFunction(()=>document.fullscreenElement?.classList.contains('preview'),null,{timeout:12000})
+    assert.equal(await iframe.getAttribute('src'),original)
+    expandedInstalled=true
+  }
   const detail=child.locator(`[data-webui-widget-id="${surface}-inspection"]`)
   await detail.waitFor({timeout:30000})
   const parentBefore=await snapshot(page),childBefore=await snapshot(child)
@@ -223,7 +236,7 @@ async function open(width,height,revision='002',options={}){
   checks.push({check:'live_exact_interactive_preview',width,parent:parentBefore,child:childBefore,owner:exact,dimensions,
     ...(authorityNative?{authority:ownerReceipt.authority_publication}:installedNative?{installedAuthority:ownerReceipt.artifact}:{})})
   console.log(JSON.stringify({check:'live_exact_interactive_preview',width,revision:childBefore.revision}))
-  return {context,page,panel,iframe,child}
+  return {context,page,panel,iframe,child,expandedInstalled}
 }
 async function nativeContinuity(witness,width,revision){
   const {page,child}=witness
@@ -378,6 +391,69 @@ async function nativeDelivery(){
     }
   }
 }
+async function installedAutomationRetry(){
+  const failed=await api('/fixture/automation-retry/receipt')
+  assert.equal(failed.status,'failed');assert.equal(failed.authoring_invocations,1)
+  assert.equal(failed.offer.model_policy,'forbid');assert.equal(failed.offer.source_task_id,failed.source_task_id)
+  assert.equal(failed.offer.timeout_seconds,60);assert.ok(failed.offer.next_timeout_seconds>60)
+  assert.ok(failed.first_report.errors.every(error=>error.includes('packaged pytest timed out')))
+  const {context,page}=await openPage(1440,960,{lang:'en',theme:'light'})
+  const args={object_type:'scenario',object_id:'cw_retry_check',webspace_id:'desktop'}
+  const displayed=await toolRead('builder_sdk_control_skill:get_automation',{...args,include_validation_retry:true})
+  assert.equal(displayed.status,'failed');assert.deepEqual(displayed.validation_retry,failed.offer)
+    await page.locator('[data-webui-widget-id="design-result-automation"]').getByText(/packaged pytest timed out/).first().waitFor({timeout:45000})
+  await page.screenshot({path:path.join(output,'automation-failed-result.png'),animations:'disabled'})
+  const command=page.locator('[data-webui-widget-id="design-primary-actions"] [data-command-id="implement"]')
+  await command.click({timeout:30000})
+  const repeat=page.locator('[data-webui-widget-id="automation-repeat-checks"] [data-command-id="repeat"]')
+  await repeat.waitFor({timeout:45000})
+  assert.match(await repeat.innerText(),/Repeat checks/i)
+  await page.screenshot({path:path.join(output,'automation-repeat-checks-offer.png'),animations:'disabled'})
+  // A changed artifact address is denied by the actual owner, not by the page.
+  const stale={...failed.offer,candidate_digest:'sha256:'+'0'.repeat(64)}
+  const result=await fetch(new URL('/api/tools/call',core),{method:'POST',
+    headers:{'X-AdaOS-Token':'fixture-workspace-preview','Content-Type':'application/json'},
+    body:JSON.stringify({tool:'builder_sdk_control_skill:retry_failed_automation',
+      arguments:{...args,expected_validation_retry:stale},context:{webspace_id:'desktop',current_scenario:'builder'},
+      intent:'mutation',dev:false,request_id:'cw-retry-stale-offer',idempotency_key:'cw-retry-stale-offer'})})
+  const rejection=await result.json()
+  assert.ok(!result.ok||rejection.ok===false||rejection.result?.ok===false)
+  const unchanged=await api('/fixture/automation-retry/receipt')
+  assert.equal(unchanged.current_task_id,failed.source_task_id);assert.equal(unchanged.authoring_invocations,1)
+  assert.deepEqual(unchanged.offer,failed.offer)
+  checks.push({check:'actual_installed_failed_result_and_exact_repeat_offer',failed,staleDenied:true})
+  await repeat.click({timeout:15000})
+  let final
+  for(let count=0;count<90;count++){
+    final=await api('/fixture/automation-retry/receipt')
+    if(final.current_task_id!==failed.source_task_id&&['completed','failed','cancelled'].includes(final.status))break
+    await new Promise(resolve=>setTimeout(resolve,3000))
+  }
+  assert.equal(final.status,'completed');assert.equal(final.task_status,'completed')
+  assert.notEqual(final.current_task_id,failed.source_task_id)
+  assert.equal(final.authoring_invocations,1);assert.equal(final.same_test_bytes,true)
+  assert.equal(final.execution_strategy,'preserved_candidate')
+  assert.equal(final.continuation_checkpoint.source_task_id,failed.source_task_id)
+  assert.equal(final.continuation_checkpoint.candidate_digest,failed.offer.candidate_digest)
+  assert.equal(final.continuation_checkpoint.model_policy,'forbid')
+    assert.equal(final.continuation_checkpoint.preflight_digest,failed.offer.preflight_digest)
+    assert.equal(final.continuation_checkpoint.source_snapshot_digest,failed.offer.source_snapshot_digest)
+    assert.equal(final.continuation_checkpoint.validation_budget.packaged_pytest_wall_seconds,failed.offer.next_timeout_seconds)
+    assert.equal(final.retry_report.ok,true)
+    assert.equal(final.validation_usage.status,'not_applicable')
+    assert.equal(final.validation_usage.model_tokens,0)
+    assert.equal(final.validation_usage.execution_strategy,'preserved_candidate')
+  assert.equal(final.retained_source_digest,failed.retained_source_digest)
+  assert.equal(final.prototype_revision,failed.prototype_revision)
+  assert.deepEqual(final.original_failure,failed.original_failure)
+  assert.equal(final.offer,null)
+  const observed=await toolRead('builder_sdk_control_skill:get_automation',{...args,include_validation_retry:true})
+  assert.equal(observed.status,'completed');assert.equal(observed.validation_retry,null)
+  await repeat.waitFor({state:'hidden',timeout:35000})
+  await page.screenshot({path:path.join(output,'automation-retained-checks-completed.png'),animations:'disabled'})
+  checks.push({check:'actual_browser_repeat_checks_reuses_candidate_without_authoring',final,owner:observed})
+  await context.close();active=undefined
+}
 async function installedNativeDelivery(){
   const owner=await api('/fixture/native-authoring/'+nativeCase)
   assert.equal(owner.status,'published_prototype')
@@ -399,6 +475,13 @@ async function installedNativeDelivery(){
       assert.equal((await snapshot(child)).revision,revision)
       await child.locator(`[data-webui-widget-id="${surface}-inspection"]`).getByText(otherReference,{exact:true}).waitFor({timeout:10000})
     }else{
+      assert.equal(witness.expandedInstalled,true)
+      const original=await witness.iframe.getAttribute('src')
+      await witness.panel.locator('button.expand').click({timeout:15000})
+      await page.waitForFunction(()=>!document.fullscreenElement,null,{timeout:12000})
+      assert.equal(await witness.iframe.getAttribute('src'),original)
+      assert.equal((await snapshot(child)).revision,revision)
+      assert.equal(await child.locator(`[data-focus-ref="${otherSelection}"]`).first().getAttribute('aria-pressed'),'true')
       await page.locator('[data-region-peer="conversation"]').click({timeout:15000})
       const draft=page.locator('[data-webui-widget-id="design-conversation-side-task"] textarea')
       await draft.fill('Unsent installed native dialogue',{timeout:15000})
@@ -718,7 +801,9 @@ async function installedDelivery(){
     owner:owner.preview_inspection,materialization:observed,unsentDraft:true})
 }
 try{
-  if(installedNative){
+  if(automationRetry){
+    await installedAutomationRetry()
+  }else if(installedNative){
     await installedNativeDelivery()
   }else if(installed){
     await installedDelivery()

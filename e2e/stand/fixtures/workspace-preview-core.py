@@ -50,7 +50,14 @@ parser.add_argument("--native-authoring-series", type=Path,
                     help="Optional managed series for actual installed SDK authoring")
 parser.add_argument("--native-authoring-run-id")
 parser.add_argument("--authorized-subscription", action="store_true")
+parser.add_argument("--resume-native-authoring", action="store_true",
+                    help="Resume the exact isolated installed runtime after a completed publication; never repeat a model turn")
+parser.add_argument("--automation-retry-witness", action="store_true",
+                    help="Use the real local worker with one deterministic authoring adapter and a timed-out packaged test")
 args = parser.parse_args()
+if args.automation_retry_witness and (not args.builder_packages_dir or args.native_authoring_series
+        or args.native_case or args.decision_witness):
+    parser.error("Automation retry requires its separate isolated installed Builder")
 if args.bound_preview_witness:
     args.bound_decision_witness = True
 if args.bound_decision_witness:
@@ -69,7 +76,21 @@ if args.native_authoring_series and not (args.builder_packages_dir and args.nati
         and args.authorized_subscription):
     parser.error("Installed native authoring requires exact packages and explicit subscription authorization")
 base = args.runtime_dir.resolve()
-if base.exists() and any(base.iterdir()):
+if args.resume_native_authoring:
+    if not (args.native_authoring_series and args.authorized_subscription
+            and args.native_authoring_run_id and args.builder_packages_dir
+            and base.is_dir() and base.is_relative_to(args.native_authoring_series.resolve().parent)
+            and (".tmp" in base.parts or "tmp" in base.parts)):
+        parser.error("Resume is restricted to an existing managed isolated authoring run")
+    if not all(part.isalnum() for part in args.native_authoring_run_id.split("-")):
+        parser.error("Use the exact bounded retained run identity")
+    retained_run=args.native_authoring_series.resolve()/"runs"/args.native_authoring_run_id
+    if not (retained_run/"receipt.json").is_file() or not (retained_run/"builder"/"authority-projection.json").is_file():
+        parser.error("Resume requires a retained completed Builder publication")
+    retained_receipt=json.loads((retained_run/"receipt.json").read_text("utf-8"))
+    if retained_receipt.get("run_id")!=args.native_authoring_run_id or retained_receipt.get("production_effects") is not False:
+        parser.error("Unexpected retained isolated run receipt")
+elif base.exists() and any(base.iterdir()):
     parser.error("Use a new isolated runtime directory")
 base.mkdir(parents=True, exist_ok=True)
 if args.native_authority_case_dir:
@@ -86,7 +107,8 @@ if args.native_authority_case_dir:
             shutil.copytree(source,base / "state" / name)
 TOKEN = "fixture-workspace-preview"
 SUBNET = "cw-preview-subnet"
-SCENARIO = "cw_native_" + args.native_case if args.native_case else "builder_reference"
+SCENARIO = ("cw_retry_check" if args.automation_retry_witness else
+            "cw_native_" + args.native_case if args.native_case else "builder_reference")
 HOST = "builder" if args.builder_packages_dir else "pm_reference" if args.bound_decision_witness else "cw_preview_host"
 # The installed-source witness must not inherit a developer's model, proxy,
 # Root or remote-registry credentials. No outbound service is necessary.
@@ -98,16 +120,28 @@ local_api = f"http://127.0.0.1:{args.port}"
 os.environ.update(ADAOS_BASE_DIR=str(base), ADAOS_TOKEN=TOKEN, ADAOS_CREDENTIAL_VAULT_BACKEND="file",
                   ENV_TYPE="dev", ADAOS_ZONE_ID="lo", ADAOS_SUBNET_ID=SUBNET, ADAOS_TESTING="1",
                   ADAOS_RUNTIME_TRANSITION_ROLE="active", ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED="1",
+                  # Explicit control override prevents the workstation's real
+                  # supervisor discovery from superseding this isolated owner.
+                  ADAOS_CONTROL_URL=local_api, ADAOS_CONTROL_BASE=local_api,
                   ADAOS_API_BASE=local_api, ADAOS_ROOT_LLM_BASE_URL=local_api, ADAOS_LLM_ROOT_BASE_URL=local_api,
                   PIP_NO_INDEX="1", UV_OFFLINE="1", NO_PROXY="127.0.0.1,localhost")
+if args.automation_retry_witness:
+    # A detached worker must fail closed rather than accidentally acquire a
+    # real model if the deterministic adapter injection is lost.
+    no_model=base/"qualification-model-execution-forbidden.exe"
+    assert not no_model.exists()
+    os.environ["ADAOS_CODEX_EXECUTABLE"]=str(no_model)
 if args.native_authoring_series:
     # Ordinary isolated private Application creation requires publisher
     # identity. Never read or reuse the workstation's actual signing key.
     key=base/"state/private_recovery/cw-qualification-signing-key"
     key.parent.mkdir(parents=True,exist_ok=True)
-    with key.open("xb") as stream:
-        key.chmod(0o600)
-        stream.write(os.urandom(32))
+    if args.resume_native_authoring:
+        assert key.is_file() and key.resolve().is_relative_to(base) and key.stat().st_size==32
+    else:
+        with key.open("xb") as stream:
+            key.chmod(0o600)
+            stream.write(os.urandom(32))
     os.environ.update(ADAOS_ARTIFACT_ATTESTATIONS_MODE="publish",
         ADAOS_ARTIFACT_SIGNING_ISSUER="cw-qualification-only",ADAOS_ARTIFACT_SIGNING_KEY_FILE=str(key),
         GIT_ALLOW_PROTOCOL="file",GIT_TERMINAL_PROMPT="0")
@@ -117,14 +151,34 @@ def loopback(value):
     try: return ipaddress.ip_address(value).is_loopback
     except ValueError: return False
 
+from urllib.parse import urlparse
+client_origin=urlparse(args.client_origin)
+assert client_origin.scheme=="http" and loopback(client_origin.hostname) and client_origin.port
+allowed_ports={args.port, client_origin.port}
+assert not allowed_ports.intersection({8777,8778,3030}),"Use isolated stand endpoints only"
+# On Windows asyncio creates its self-pipe using a private ephemeral
+# socketpair. Allow only that standard-library operation in its own thread;
+# ordinary HTTP clients still cannot connect to any other local service.
+from threading import local as thread_local
+pair_scope=thread_local()
+_socketpair=socket.socketpair
+def local_socketpair(*arguments,**keywords):
+    previous=getattr(pair_scope,"active",False)
+    pair_scope.active=True
+    try: return _socketpair(*arguments,**keywords)
+    finally: pair_scope.active=previous
+socket.socketpair=local_socketpair
 _connect, _connect_ex, _getaddrinfo = socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo
+def allow_address(address):
+    return not isinstance(address, tuple) or (loopback(address[0]) and
+        (address[1] in allowed_ports or getattr(pair_scope,"active",False)))
 def local_connect(sock, address):
-    if isinstance(address, tuple) and not loopback(address[0]):
-        raise OSError("isolated workspace stand forbids outbound sockets")
+    if not allow_address(address):
+        raise OSError("isolated workspace stand denies nonfixture socket")
     return _connect(sock, address)
 def local_connect_ex(sock, address):
-    if isinstance(address, tuple) and not loopback(address[0]):
-        raise OSError("isolated workspace stand forbids outbound sockets")
+    if not allow_address(address):
+        raise OSError("isolated workspace stand denies nonfixture socket")
     return _connect_ex(sock, address)
 def local_getaddrinfo(host, *rest, **keywords):
     if not loopback(host): raise OSError("isolated workspace stand forbids outbound DNS")
@@ -150,7 +204,10 @@ if args.native_authoring_series:
     run_id=args.native_authoring_run_id
     assert all(part.isalnum() for part in run_id.split("-"))
     native_run=series/"runs"/run_id
-    native_run.mkdir(parents=True,exist_ok=False)
+    if not args.resume_native_authoring:
+        native_run.mkdir(parents=True,exist_ok=False)
+    else:
+        assert native_run.is_dir()
     module=importlib.util.spec_from_file_location("cw_native_installed_qualification",
         Path(__file__).resolve().parents[1]/"qualify-composable-workspaces-native.py")
     native_authoring=importlib.util.module_from_spec(module)
@@ -161,16 +218,19 @@ if args.native_authoring_series:
     assert actor_state.is_relative_to(base) and owner=="user:cw-preview-owner"
     ai_service._SERVICES[(str(actor_state),owner)]=ai_service.AIService(
         actor_state/"ai"/hashlib.sha256(owner.encode()).hexdigest(),owner,provider=native_provider)
-    native_authoring.write(native_run/"receipt.json",{"schema":"adaos.e2e.installed_native_authoring.v1",
-        "run_id":run_id,"provider":"existing_subscription_qualification_only","model":"gpt-6.2-sol",
-        "production_effects":False})
+    if not args.resume_native_authoring:
+        native_authoring.write(native_run/"receipt.json",{"schema":"adaos.e2e.installed_native_authoring.v1",
+            "run_id":run_id,"provider":"existing_subscription_qualification_only","model":"gpt-6.2-sol",
+            "production_effects":False})
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from adaos.apps.api import node_api, personalization, builder
 from adaos.apps.api.auth import require_token
 from adaos.services.workspaces import index
 from adaos.services.workspaces.relations import BUILDER_PROJECT_PREVIEW
-from adaos.services.builder.workbench import BuilderWorkbenchService, _on_builder_preview_webspace_reloaded
+from adaos.services.builder.workbench import (BuilderWorkbenchService, _on_builder_preview_webspace_reloaded,
+    _on_builder_context_selected, _on_builder_source_webspace_reloaded)
+from adaos.domain.project_events import BUILDER_CONTEXT_SELECTED
 from adaos.services.scenario import webspace_runtime
 from adaos.services.yjs import gateway_ws as gateway
 from adaos.services.ui_capabilities import validate_webui_capabilities
@@ -196,12 +256,20 @@ def scenario(root, identity, webui):
 def plain_page(identity, widgets):
     return {"schema":"adaos.webui.v1", "ui":{"application":{"desktop":{"pageSchema":{
         "id": identity, "title": identity,
-        "layout":{"version":2,"pattern":"document","contentWidth":"fluid","scroll":"regions","regions":[{
+        "layout":{"version":2,"pattern":"document","density":"comfortable","contentWidth":"fluid","scroll":"regions","regions":[{
             "id":"main","role":"main","priority":100,"scroll":"region","size":{"grow":1},"presentation":{"wide":"pane","compact":"stack"}}]},
         "widgets":widgets}}}}}
 
 
 reference = json.loads((FIXTURES / "builder.compiled.webui.json").read_text(encoding="utf-8"))
+if args.automation_retry_witness:
+    reference=plain_page(SCENARIO,[{"id":"cw-retry-result","type":"static.markdown","area":"main",
+        "inputs":{"markdown":"Isolated readiness check. The exact accepted fixture remains unchanged."}}])
+    # The witness is a pure exhausted-check case, not mixed source failure.
+    # Use the same versioned raw ABI as the packaged Worker validation.
+    from jsonschema import Draft202012Validator
+    schema=json.loads((ROOT/"src/adaos/abi/webui.v1.schema.json").read_text("utf-8"))
+    Draft202012Validator(schema).validate(reference)
 native_primary = None
 native_assets = None
 authority_projection = None
@@ -312,6 +380,10 @@ if args.native_authority_case_dir:
         assert studio_experiment["base_revision"]==authority_projection["revision"]
         assert all(row["evaluation"]["passed"] for row in studio_experiment["options"])
         write_json(base / "studio-experiment.json",studio_experiment)
+elif args.resume_native_authoring:
+    target_source=Path(ctx.paths.dev_scenarios_dir())/SCENARIO
+    assert target_source.is_dir()
+    revision_sources={}
 else:
     target_source = scenario(ctx.paths.dev_scenarios_dir(), SCENARIO, reference)
     if native_assets:
@@ -324,6 +396,19 @@ else:
         write_json(target_source / "ui_revisions" / (revision + ".json"), {"schema":"adaos.builder.ui_revision.v1",
             "scenario_id":SCENARIO,"revision":revision,"after_webui":webui})
     (target_source / "ui_revisions/current.txt").write_text("002\n", encoding="utf-8")
+if args.automation_retry_witness:
+    # A typed synthetic source project, not an installed or published business.
+    import yaml
+    project_root=Path(ctx.paths.dev_projects_dir())/SCENARIO
+    project_root.mkdir(parents=True,exist_ok=False)
+    project={"schema":"adaos.project.v1","kind":"project","id":SCENARIO,"version":"0.1.0","profiles":[],
+        "components":{"owned":[{"ref":"scenario:"+SCENARIO,"role":"primary","exposure":"application",
+            "lifecycle":"bound","relations":["presents"]}],"dependencies":[]},
+        "entrypoints":[{"id":"main","presentation":"scenario:"+SCENARIO,"default":True,"bindings":{}}],
+        "catalog":{"title":"Isolated readiness check","description":"Synthetic test-only owner", "categories":[],"tags":[]},
+        "permission_profile":{"schema":"adaos.application.permission_profile.v1","required":[],"optional":[],"data_practices":{}},
+        "lifecycle":{"uninstall":{"components":"remove_if_unreferenced","runtime_data":"retain","source_artifacts":"retain"}}}
+    (project_root/"project.yaml").write_text(yaml.safe_dump(project,sort_keys=False),"utf-8")
 host_webui = plain_page(HOST,[{"id":"host-title","type":"static.markdown","area":"main","inputs":{"markdown":"# Isolated exact Preview witness"}},
     {"id":"host-preview","type":"visual.workspacePreview","area":"main","inputs":{"minHeight":640},
      "dataSource":{"kind":"api","url":"/fixture/preview-observation","method":"GET","cacheTtlMs":0}}])
@@ -336,14 +421,24 @@ if args.decision_witness:
                 "method":"GET","cacheTtlMs":0}})
 if not args.builder_packages_dir and not args.bound_decision_witness:
     scenario(ctx.paths.scenarios_workspace_dir(), HOST, host_webui)
-index.ensure_workspace("desktop")
-index.set_workspace_manifest("desktop",home_scenario=HOST)
 service = BuilderWorkbenchService.from_context()
-relation, _ = service.relationships.ensure("desktop",purpose=BUILDER_PROJECT_PREVIEW,scenario_id=SCENARIO)
-preview = relation.target_webspace_id
-index.ensure_workspace(preview)
-index.set_workspace_manifest(preview,kind="dev",source_mode="dev",home_scenario=SCENARIO)
+if args.resume_native_authoring:
+    preview=service.lookup_preview_webspace_id("desktop")
+    assert preview and index.get_workspace("desktop").home_scenario==HOST
+    assert service.relationships.require_preview_target(preview).source_webspace_id=="desktop"
+    assert index.get_workspace(preview)
+else:
+    index.ensure_workspace("desktop")
+    index.set_workspace_manifest("desktop",home_scenario=HOST)
+    relation, _ = service.relationships.ensure("desktop",purpose=BUILDER_PROJECT_PREVIEW,scenario_id=SCENARIO)
+    preview = relation.target_webspace_id
+    index.ensure_workspace(preview)
+    index.set_workspace_manifest(preview,kind="dev",source_mode="dev",home_scenario=SCENARIO)
+# The full runtime registers decorated subscribers at startup; this bounded
+# stand explicitly installs the production owner projection handlers it uses.
 ctx.bus.subscribe("builder.preview.materialized", _on_builder_preview_webspace_reloaded)
+ctx.bus.subscribe(BUILDER_CONTEXT_SELECTED, _on_builder_context_selected)
+ctx.bus.subscribe("desktop.webspace.reloaded", _on_builder_source_webspace_reloaded)
 advertised = {}
 receipts = []
 
@@ -581,7 +676,8 @@ class InstalledBuilder:
         assert self.workspace.is_relative_to(base)
         self.manager = WorkspaceActivationManager(workspace_root=self.workspace, package_store=self.store,
             state_root=ctx.paths.state_dir(), delayed_verification_seconds=0)
-        self.records = []
+        self.records = (json.loads((base/"builder-delivery-receipts.json").read_text("utf-8"))
+                        if args.resume_native_authoring else [])
         self.reloads = []
         print("Exact closures are available in the isolated Core package store", flush=True)
 
@@ -679,6 +775,138 @@ class InstalledBuilder:
 installed = InstalledBuilder(args.builder_packages_dir) if args.builder_packages_dir else None
 
 
+class AutomationRetryWitness:
+    """Use ordinary owner/worker state with only the model adapter substituted.
+
+    One deterministic authoring invocation writes a real packaged test, then
+    real pytest exhausts the initial check allowance. The UI must dispatch the
+    exact offered validation-only successor; the adapter refuses another
+    authoring invocation. No service, installation or publication is invoked.
+    """
+    def __init__(self):
+        from adaos.services.builder.automation import BuilderAutomationService
+        from adaos.services.skill_factory_worker import LocalSkillFactoryWorker
+        self.invocations=[]
+        self.before=None
+        self.first_task=None
+        real_factory=BuilderAutomationService.from_context
+        def configured(cls, *, background=True):
+            # The first authoring adapter is an in-process fixture. A detached
+            # worker cannot inherit this injection; keep this run foreground.
+            owner=real_factory(background=False)
+            assert owner.state_dir.resolve().is_relative_to(base)
+            assert owner.dev_scenarios_root.resolve().is_relative_to(base)
+            assert owner.dev_skills_root.resolve().is_relative_to(base)
+            owner.repo_root=ROOT
+            owner.workspace_service.repo_root=ROOT
+            owner.materialize_on_completion=False
+            owner.codex_usage_reporter=None
+            owner.worker_factory=lambda:LocalSkillFactoryWorker(state_dir=owner.state_dir,repo_root=owner.repo_root,
+                dev_skills_root=owner.dev_skills_root,dev_scenarios_root=owner.dev_scenarios_root,
+                runs_root=owner.runs_root,executor=self.author)
+            return owner
+        # Isolate the authoring adapter at its existing injection boundary.
+        # All SDK reads/decisions/Worker checks still enter the real owner.
+        BuilderAutomationService.from_context=classmethod(configured)
+        self.owner_type=BuilderAutomationService
+
+    def author(self, *, workspace, prompt, output_dir, **kwargs):
+        from adaos.services.skill_factory_worker import CodexRunResult
+        self.invocations.append({"workspace_ref":workspace.name,"count":len(self.invocations)+1})
+        write_json(base/"retry-authoring-invocations.json",self.invocations)
+        assert len(self.invocations)==1,"Retained validation must not call an authoring model"
+        assert workspace.resolve().is_relative_to(base)
+        test=workspace/"scenarios"/SCENARIO/"tests"/"test_readiness.py"
+        test.parent.mkdir(parents=True,exist_ok=True)
+        assert not test.exists()
+        test.write_text(
+            "import json, time\nfrom pathlib import Path\n\ndef test_retained_result():\n"
+            "    time.sleep(65)\n"
+            "    webui=json.loads((Path(__file__).parent.parent/'webui.json').read_text('utf-8'))\n"
+            "    assert webui['ui']['application']['desktop']['pageSchema']['widgets'][0]['id']=='cw-retry-result'\n",
+            "utf-8")
+        return CodexRunResult(returncode=0,final_message="Added the bounded synthetic readiness check.")
+
+    def start(self):
+        from adaos.services.builder.workflow import BuilderWorkflowService
+        from adaos.services.resources.prototype import prototype_webui_digest
+        if self.before is not None: raise HTTPException(409,detail="Already admitted; observe the original operation")
+        owner=self.owner_type.from_context()
+        workflow=BuilderWorkflowService.from_context()
+        initial=workflow.describe("scenario",SCENARIO)
+        assert initial["prototype"]["head_revision"]=="002" and not initial["prototype"]["stable"]
+        accepted=workflow.transition("scenario",SCENARIO,"stabilize_prototype",
+            actor="user:cw-preview-owner",metadata={"confirmed":True,"revision":"002"})["workflow"]
+        assert accepted["prototype"]["stable"]
+        self.before={"revision":"002","digest":prototype_webui_digest(reference),
+            "prototype":accepted["prototype"],"synthetic_acceptance":True}
+        write_json(base/"retry-before.json",self.before)
+        result=owner.start_from_execute(object_type="scenario",object_id=SCENARIO,
+            confirmed_technical_application_id=SCENARIO,
+            implementation_brief="Add a deterministic packaged test for readiness. Preserve the accepted UI.",
+            webspace_id="desktop",execution_budget={"max_wall_seconds":600,"max_tokens":20000})
+        self.first_task=result["session"]["current_task_id"]
+        write_json(base/"retry-start.json",result)
+        return {"status":result.get("status"),"source_task_id":self.first_task,"model_adapter":"deterministic_fixture"}
+
+    def receipt(self):
+        from adaos.services.builder.workflow import BuilderWorkflowService
+        from adaos.services.resources.prototype import prototype_webui_digest
+        from hashlib import sha256
+        if not self.first_task: return {"status":"not_started"}
+        owner=self.owner_type.from_context()
+        session=owner.get_session("scenario",SCENARIO)
+        session=owner.refresh_session(session)
+        first=owner.factory.read_task(self.first_task)
+        task=owner.factory.read_task(session["current_task_id"])
+        workflow=BuilderWorkflowService.from_context().describe("scenario",SCENARIO)
+        run=Path(owner.runs_root)/self.first_task
+        report=run/"output/test_report.json"
+        test=run/"workspace/scenarios"/SCENARIO/"tests/test_readiness.py"
+        # The compact task projection need not hydrate a retained request's
+        # immutable artifact. Cross-check the actual worker assignment and
+        # the Automation owner's admitted continuation history instead.
+        checkpoint=None
+        validation_usage=None
+        retry_report=None
+        if session["current_task_id"]!=self.first_task and task.get("status")=="completed":
+            matches=[row for row in session.get("continuation_history",[])
+                if row.get("resumed_by_task_id")==session["current_task_id"]]
+            assert len(matches)==1
+            checkpoint=matches[0]
+            assignment=Path(owner.runs_root)/session["current_task_id"]/"input/assignment.json"
+            admitted=json.loads(assignment.read_text("utf-8"))["realize_request"]["artifacts"]["continuation_checkpoint"]
+            for field in ("source_task_id","failure_id","candidate_digest","source_snapshot_digest",
+                          "preflight_digest","model_policy","validation_budget"):
+                assert checkpoint[field]==admitted[field]
+            validation_usage=session.get("codex_usage_accounting")
+            successor_report=Path(owner.runs_root)/session["current_task_id"]/"output/test_report.json"
+            if successor_report.is_file():
+                retry_report=json.loads(successor_report.read_text("utf-8"))
+        result=task.get("result") or {}
+        actual=prototype_webui_digest(json.loads((target_source/"webui.json").read_text("utf-8")))
+        assert actual==self.before["digest"] and workflow["prototype"]["head_revision"]==self.before["revision"]
+        row={"status":session["status"],"current_task_id":session["current_task_id"],"source_task_id":self.first_task,
+            "iteration":session["iteration"],"authoring_invocations":len(self.invocations),"retained_source_digest":actual,
+            "prototype_revision":self.before["revision"],"failure":session.get("last_failure"),
+            "offer":owner.validation_retry_offer(session),"original_failure":first.get("failure_history"),
+            "first_report":json.loads(report.read_text("utf-8")) if report.is_file() else None,
+            "test_digest":"sha256:"+sha256(test.read_bytes()).hexdigest() if test.is_file() else None,
+            "continuation_checkpoint":checkpoint,"execution_strategy":result.get("execution_strategy"),
+            "task_status":task.get("status"),"completed_validation":result.get("tests"),
+            "retry_report":retry_report,"validation_usage":validation_usage,
+            "production_publication":False}
+        if task.get("status")=="completed" and session["current_task_id"]!=self.first_task:
+            target=Path(owner.runs_root)/session["current_task_id"]/"workspace/scenarios"/SCENARIO/"tests/test_readiness.py"
+            assert target.is_file() and target.read_bytes()==test.read_bytes()
+            row["same_test_bytes"]=True
+        write_json(base/"retry-owner-observation.json",row)
+        return row
+
+
+retry_witness = AutomationRetryWitness() if args.automation_retry_witness else None
+
+
 async def materialize(revision: str, *, advertise: bool):
     if revision not in revision_sources:
         raise ValueError("Unknown fixture revision")
@@ -715,7 +943,7 @@ async def materialize(revision: str, *, advertise: bool):
 async def initialize():
     global decision, router_service
     await gateway.start_y_server()
-    if args.bound_decision_witness or native_run:
+    if args.bound_decision_witness or native_run or retry_witness:
         from adaos.services.router.service import RouterService
         router_service = RouterService(ctx.bus,base)
         await router_service.start()
@@ -726,17 +954,33 @@ async def initialize():
             decision.materialize_bound_host(preview_address)
             from adaos.services.eventbus import emit
             emit(ctx.bus,"sys.ready",{},"cw.bound-owner-witness")
-    if installed:
+    if args.resume_native_authoring:
+        from adaos.services.builder.generation_authoring import generation_publication_projection
+        from adaos.services.builder.workflow import BuilderWorkflowService
+        prior=native_authoring.read(native_run/"builder"/"authority-projection.json")
+        actual=generation_publication_projection(BuilderWorkflowService.from_context(),publication_ref=prior["publication_ref"])
+        assert actual==prior and actual["is_current"], "Resume cannot retarget the retained publication"
+        lock=installed.manager.load_lock()
+        assert any(slot.release_digest==installed.plans["current"].release.release_digest for slot in lock.slots)
+        await asyncio.to_thread(installed.check_files,lock)
+        await asyncio.to_thread(installed.check_skills,lock,activate=True)
+        host=await webspace_runtime.reload_webspace_from_scenario("desktop",scenario_id=HOST)
+        assert host.get("ok") and host.get("accepted") and host.get("scenario_id")==HOST
+        native_authoring.write(native_run/"resumed-runtime.json",{"publication_ref":prior["publication_ref"],
+            "source_scope":prior["source_scope"],"lock_digest":lock.to_dict()["lock_digest"],"host":host["materialization_identity"],
+            "new_inference":False})
+    elif installed:
         service.set_active_draft(source_webspace_id="desktop",active_draft_id=None,runtime_scenario_id=SCENARIO,persist_projection=False)
         service.set_selected_project(source_webspace_id="desktop",object_type="scenario",object_id=SCENARIO,
-                                     title="Conference translation (isolated fixture)",persist_projection=False)
-        await installed.activate("current" if native_run else "previous")
+                                     title="Isolated readiness check" if retry_witness else "Conference translation (isolated fixture)",
+                                     persist_projection=False)
+        await installed.activate("current" if native_run or retry_witness else "previous")
     else:
         host=await webspace_runtime.reload_webspace_from_scenario("desktop",scenario_id=HOST)
         if not host.get("ok") or not host.get("accepted") or host.get("scenario_id") != HOST:
             raise RuntimeError("Fixture host materialization failed: "+str(host))
         write_json(base / "host-reload-receipt.json",host)
-    if not args.bound_decision_witness:
+    if not args.bound_decision_witness and not args.resume_native_authoring:
         await materialize(authority_projection["revision"] if authority_projection else "001" if args.native_case else "002",advertise=True)
     if installed:
         await service.publish_projection("desktop")
@@ -789,6 +1033,39 @@ app.include_router(builder.router,prefix='/api/builder')
 if installed:
     from adaos.apps.api import tool_bridge
     app.include_router(tool_bridge.router,prefix='/api')
+
+@app.post('/fixture/automation-retry/start', dependencies=[Depends(require_token)])
+def start_automation_retry(request:Request):
+    if not retry_witness: raise HTTPException(404)
+    from adaos.services.policy.caller import verified_caller, SubjectRef
+    from adaos.services.policy.invocation import verified_invocation
+    actor=getattr(request.state,"adaos_verified_caller",None)
+    if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
+        raise HTTPException(403)
+    with verified_caller(actor),verified_invocation(request_id="cw-retry-start",idempotency_key="cw-retry-start",webspace_id="desktop"):
+        try: return retry_witness.start()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            raise
+
+
+@app.get('/fixture/automation-retry/receipt', dependencies=[Depends(require_token)])
+def automation_retry_receipt(request:Request):
+    if not retry_witness: raise HTTPException(404)
+    from adaos.services.policy.caller import verified_caller, SubjectRef
+    from adaos.services.policy.invocation import verified_invocation
+    actor=getattr(request.state,"adaos_verified_caller",None)
+    if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
+        raise HTTPException(403)
+    try:
+        with verified_caller(actor),verified_invocation(request_id="cw-retry-observe",idempotency_key=None,webspace_id="desktop"):
+            return retry_witness.receipt()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        raise
+
 
 @app.get('/fixture/preview-observation', dependencies=[Depends(require_token)])
 def observation(): return copy.deepcopy(advertised)
@@ -906,6 +1183,7 @@ def submit_installed_native(case:str,request:Request):
             or target.get("stage")!="prototype"):
         raise HTTPException(409,detail="Select this exact fresh project's follow-active Prototype in installed Builder")
     from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.authoring_scope import resolve_authoring_scope
     from adaos.services.policy.caller import verified_caller, SubjectRef
     from adaos.services.policy.invocation import verified_invocation
     from adaos.sdk.builder import prototype as sdk
@@ -916,10 +1194,18 @@ def submit_installed_native(case:str,request:Request):
     if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
         raise HTTPException(403,detail="Isolated node-owner credential required")
     workflow=BuilderWorkflowService.from_context()
+    # Use the actual selected logical Project, not its same-named primary
+    # Scenario. The frozen Project manifest is part of the authoring fence.
+    selected=binding.get("selection") or {}
+    assert selected.get("object_type")=="project" and selected.get("object_id")==identity
+    assert selected.get("primary_ref")=="scenario:"+identity
+    logical_ref=selected["ref"]
+    scope=resolve_authoring_scope(workflow,logical_ref)
+    assert scope["object_type"]=="scenario" and scope["object_id"]==identity and scope["manifest_digest"]
     initial=workflow.describe("scenario",identity)
     assert not initial["prototype"].get("publication_ref") and not initial["prototype"]["stable"]
     directory.mkdir(exist_ok=False)
-    intent, brief=native_authoring.reviewed_task(case,"scenario:"+identity)
+    intent, brief=native_authoring.reviewed_task(case,logical_ref)
     statement=native_authoring.TASKS[case]["instruction"].replace("Create a fixture-only","Compose this selected prototype as a fixture-only",1)
     request_id="cw-installed:"+native_run.name+":"+case
     previous=initial.get("change_set") or {}
@@ -937,8 +1223,9 @@ def submit_installed_native(case:str,request:Request):
             planned=workflow.transition("scenario",identity,"plan_change_set",metadata=plan,
                 actor="user:cw-preview-owner",expected_generation=initial["generation"])["workflow"]
             native_authoring.write(directory/"setup.json",{"before":initial,"planned":planned,"binding":binding,
-                "lock_digest":lock.to_dict()["lock_digest"],"interface_context":brief["interface_context"]})
-            metadata={"builder_selected_target":{"object_type":"scenario","object_id":identity},
+                "lock_digest":lock.to_dict()["lock_digest"],"interface_context":brief["interface_context"],
+                "frozen_authoring_scope":scope})
+            metadata={"builder_selected_target":{"object_type":selected["object_type"],"object_id":selected["object_id"]},
                 "builder_change_ref":"change:"+plan["change_set_id"],"builder_ai_resource_ref":"ai-resource:personal-chatgpt",
                 "builder_ai_expected_binding":native_provider.binding_ref(),
                 "builder_subscription_output_policy":"provider_default","builder_llm_model":"gpt-6.2-sol",
@@ -954,9 +1241,6 @@ def submit_installed_native(case:str,request:Request):
                 # invented message/acceptance or an unscoped background turn.
                 pointer=conversation_store.get_dialog_channel("desktop","builder")
                 assert pointer and pointer["owner"]=="skill:builder_skill" and pointer["conversation_id"]
-                selected=binding.get("selection") or {}
-                assert selected.get("object_id")==identity and (
-                    selected.get("object_type")=="scenario" or selected.get("primary_ref")=="scenario:"+identity)
                 ingress={"webspace_id":"desktop","io_type":"api","locale":"en",
                     "conversation_id":pointer["conversation_id"],"builder_selected_target":{
                         "object_type":selected["object_type"],"object_id":selected["object_id"]}}
@@ -972,12 +1256,36 @@ def submit_installed_native(case:str,request:Request):
                         interface_context=brief["interface_context"],metadata=metadata,source_kind="api",
                         auto_apply=True,timeout_seconds=540)
                 native_authoring.write(directory/"submission.json",result)
+                assert result["sdk"]["intent"]["scope"]["project_ref"]==logical_ref
             except Exception as exc:
                 native_authoring.write(directory/"submission-failure.json",{"error":type(exc).__name__,"detail":str(exc)})
                 raise
     return {"ok":result.get("ok"),"status":result.get("status"),"session_id":result.get("session_id"),
         "scenario_id":result.get("scenario_id"),"execution_adapter":(result.get("sdk") or {}).get("execution_adapter"),
         "message":result.get("message"),"llm_job":result.get("llm_job")}
+
+@app.post('/fixture/native-authoring/{case}/deliver', dependencies=[Depends(require_token)])
+def deliver_installed_native(case:str,request:Request):
+    if not native_run or case not in {"builder","pm"} or not (native_run/case/"authority-projection.json").is_file():
+        raise HTTPException(404)
+    from adaos.services.policy.caller import verified_caller, SubjectRef
+    from adaos.services.policy.invocation import verified_invocation
+    from adaos.sdk.builder import preview as sdk_preview
+    actor=getattr(request.state,"adaos_verified_caller",None)
+    if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
+        raise HTTPException(403,detail="Isolated node-owner credential required")
+    directory=native_run/case
+    prior=native_authoring.read(directory/"authority-projection.json")
+    request_id="cw-installed-deliver:"+case
+    try:
+        with verified_caller(actor), verified_invocation(request_id=request_id,idempotency_key=request_id,webspace_id="desktop"):
+            result=sdk_preview.deliver_generation_publication(publication_ref=prior["publication_ref"],source_webspace_id="desktop")
+    except Exception as exc:
+        native_authoring.write(directory/"delivery-retry-failure.json",{"error":type(exc).__name__,"detail":str(exc)})
+        raise
+    native_authoring.write(directory/"delivery-retry.json",result)
+    return result
+
 
 @app.get('/fixture/native-authoring/{case}', dependencies=[Depends(require_token)])
 def observe_installed_native(case:str,request:Request):
@@ -1002,7 +1310,7 @@ def observe_installed_native(case:str,request:Request):
         assert adapter=="personal_chatgpt_prototype.v1"
         try:
             with verified_caller(actor):
-                with verified_invocation(request_id="cw-installed-observe:"+case,webspace_id="desktop"):
+                with verified_invocation(request_id="cw-installed-observe:"+case,idempotency_key=None,webspace_id="desktop"):
                     attempt=sdk.candidate_status(submission["session_id"],webspace_id="desktop",
                                                  execution_adapter=adapter)
             native_authoring.write(directory/"candidate-observation.json",attempt)
@@ -1017,11 +1325,13 @@ def observe_installed_native(case:str,request:Request):
             "submission_status":submission.get("status"),"attempt":attempt}
     exact=generation_publication_projection(workflow,publication_ref=ref)
     assert exact["is_current"] and exact["project_ref"]=="scenario:"+identity
+    setup=native_authoring.read(directory/"setup.json")
+    assert exact["source_scope"]==setup["frozen_authoring_scope"]
     retained=PrototypePublications(workflow.state_dir).load(ref)
     verdict=native_authoring.oracle(case,retained["compiled"],exact["prototype_brief"])
     observation=service.preview_inspection("desktop",identity)
     result={"status":"published_prototype","artifact":{key:exact[key] for key in ("publication_ref",
-        "project_ref","revision","webui_digest","semantic_digest")},
+        "project_ref","revision","webui_digest","semantic_digest","source_scope","is_current")},
         "oracle":verdict,"preview":observation,"acceptance_required":current["prototype"]["acceptance_required"],
         "accepted":current["prototype"]["stable"],"execution_adapter":(submission.get("sdk") or {}).get("execution_adapter")}
     native_authoring.write(directory/"authority-projection.json",exact)
