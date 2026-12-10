@@ -354,15 +354,33 @@ def test_rebuild_prepares_only_exact_referenced_releases(registry, monkeypatch):
 
 def test_unsealed_epoch_requires_authority_rebuild(registry):
     r = registry
+    assert r.nav.interactive_navigation_readiness() == "ready"
     r.projection.start_epoch(runtime_instance_id="first")
+    assert r.nav.interactive_navigation_readiness() == "preparing"
     r.nav.rebuild(r.store)
+    assert r.nav.interactive_navigation_readiness() == "ready"
     assert r.nav.lookup("scenario:editor", runtime=True) == ("sample",)
     # The prior open epoch is deliberately not a reusable current view.
     r.projection.start_epoch(runtime_instance_id="crash-recovery")
     assert not r.projection.runtime_start_snapshot_trust_state()["trusted_snapshot"]
     assert r.nav.lookup("scenario:editor", runtime=True) is None
+    assert r.nav.interactive_navigation_readiness() == "preparing"
     r.nav.rebuild(r.store)
     assert r.nav.lookup("scenario:editor", runtime=True) == ("sample",)
+    assert r.nav.interactive_navigation_readiness() == "ready"
+
+
+def test_standalone_unprepared_navigation_retains_explicit_compatibility(tmp_path):
+    store = ApplicationStore(tmp_path)
+    projection = ApplicationRegistryProjection(tmp_path)
+    assert projection.navigation.interactive_navigation_readiness() == "compatibility"
+    assert projection.navigation.interactive_navigation_readiness(require_prepared=True) == "preparing"
+    store.save_application(application(), expected_revision=0)
+    assert projection.navigation.interactive_navigation_readiness() == "compatibility"
+    assert projection.navigation.interactive_navigation_readiness(require_prepared=True) == "preparing"
+    with sqlite3.connect(projection.db_path) as con:
+        con.execute("UPDATE application_navigation_state SET ready=-1 WHERE singleton=1")
+    assert projection.navigation.interactive_navigation_readiness() == "preparing"
 
 
 def test_workspace_selection_read_does_not_open_unrelated_channels(registry, monkeypatch):

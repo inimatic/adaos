@@ -494,6 +494,22 @@ def test_application_registry_start_rejects_supervisor_forced_stop_marker(
     assert marker.exists() is False
 
 
+def test_serving_core_requires_current_registry_even_if_epoch_open_fails(monkeypatch):
+    from adaos.services.agent_context import get_ctx
+
+    app = FastAPI()
+    app.state.ctx = get_ctx()
+    assert app.state.ctx.application_registry_profile_required is False
+
+    def unavailable():
+        raise OSError("controlled projection open failure")
+
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", unavailable)
+    with pytest.raises(OSError, match="controlled projection open failure"):
+        api_server._start_application_registry_projection_epoch(app)
+    assert app.state.ctx.application_registry_profile_required is True
+
+
 def test_application_registry_start_consumes_stale_forced_stop_marker_without_distrust(
     monkeypatch, tmp_path,
 ) -> None:

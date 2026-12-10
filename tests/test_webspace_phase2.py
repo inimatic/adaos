@@ -2284,6 +2284,55 @@ def _patch_switch_dependencies(monkeypatch, *, state: dict[str, _FakeMap] | None
     return fake_state
 
 
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("profile", ["preparing", "unavailable", "missing"])
+def test_open_during_registry_startup_does_not_scan_or_replace_previous_view(monkeypatch, bound, profile):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.yjs import projection_convergence as convergence
+
+    room = f"phase2-registry-{profile}-{bound}"
+    request_id = f"nav:registry-{profile}-{bound}"
+    ensure_workspace(room)
+    set_workspace_current_scenario_overlay(room, "web_desktop")
+    fake_state = _patch_switch_dependencies(monkeypatch)
+    projection = ApplicationRegistryProjection(Path(get_ctx().paths.state_dir()))
+    if profile == "missing":
+        # Serving Core requires the profile even if startup could not open
+        # an epoch at all; standalone test/migration stores remain explicit.
+        get_ctx().application_registry_profile_required = True
+    elif profile == "preparing":
+        projection.start_epoch(runtime_instance_id="fixture-starting")
+    else:
+        projection.db_path.parent.mkdir(parents=True, exist_ok=True)
+        projection.db_path.write_bytes(b"invalid sqlite projection")
+    convergence.publish(room, {"generation": "g1", "scenario_id": "web_desktop",
+        "payload_hash": "hash", "complete": True, "navigation_id": "nav:previous"})
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Registry startup must not discover or prepare an Application")
+    for name in ("list_applications", "list_runtime_selections", "list_installations",
+                 "runtime_application_ids_for_entrypoint"):
+        monkeypatch.setattr(ApplicationStore, name, forbidden)
+    monkeypatch.setattr("adaos.services.applications.runtime_placement.attach_scenario_runtime", forbidden)
+    monkeypatch.setattr(webspace_runtime_module, "_verify_expected_scenario_release", forbidden)
+    monkeypatch.setattr(webspace_runtime_module, "_scenario_exists_in_webspace", forbidden)
+    monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "resolve_materialized_payload_async", forbidden)
+    expectation = {"expected_application_id": "app", "expected_release_digest": "sha256:" + "a" * 64} if bound else {}
+    result = asyncio.run(webspace_runtime_module.switch_webspace_scenario(
+        room, "prompt_engineer_scenario", request_id=request_id, **expectation,
+    ))
+    expected_profile = "preparing" if profile == "missing" else profile
+    assert result["accepted"] is False and result["error"] == "application_registry_" + expected_profile
+    assert result["request_id"] == request_id
+    assert set(result["phase_timings_ms"]) <= {"time_to_accept"}
+    assert fake_state["_meta"]["rebuilds"] == []
+    assert get_workspace(room).current_scenario_overlay == "web_desktop"
+    assert convergence.current_navigation_projection(room) == {
+        "ready": True, "reason": "navigation_rejected_retained",
+        "request_id": request_id, "scenario_id": "web_desktop",
+    }
+
+
 @pytest.mark.parametrize("failure", ["missing", "wrong_target", "owner_rejected", "release_changed"])
 def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch, failure):
     from adaos.services.yjs import projection_convergence as convergence

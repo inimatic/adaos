@@ -1210,6 +1210,9 @@ class WebspaceOperationalState:
     degraded: bool = False
     validation_reason: str | None = None
     recommended_action: str | None = None
+    # Private navigation preflight observation, not an operational-record
+    # authority or a public claim that the catalog/target is admitted.
+    application_registry_readiness: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -7552,6 +7555,22 @@ def _read_webspace_switch_snapshot_sync(
     row = workspace_index.get_workspace(target_webspace_id) or workspace_index.ensure_workspace(
         target_webspace_id
     )
+    registry_readiness = None
+    if _scenario_loader_space(row.effective_source_mode) != "dev":
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+        try:
+            ctx = get_ctx()
+            registry_readiness = ApplicationRegistryProjection(
+                Path(ctx.paths.state_dir())
+            ).navigation.interactive_navigation_readiness(
+                require_prepared=bool(getattr(ctx, "application_registry_profile_required", False)),
+            )
+        except NavigationProjectionUnavailable as exc:
+            registry_readiness = "unavailable"
+            _log.info("navigation registry preflight unavailable webspace=%s reason=%s",
+                      target_webspace_id, exc.reason_code)
     state = WebspaceOperationalState(
         webspace_id=target_webspace_id,
         title=str(getattr(row, "title", "") or target_webspace_id),
@@ -7572,6 +7591,7 @@ def _read_webspace_switch_snapshot_sync(
         degraded=False,
         validation_reason=None,
         recommended_action=None,
+        application_registry_readiness=registry_readiness,
     )
     return state, row
 

@@ -24,7 +24,7 @@ import json
 import logging
 import sqlite3
 from threading import Lock
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 import uuid
 
 from adaos.domain.application import Application, ApplicationInstallation, ApplicationOperation, RuntimeSelection, utc_now
@@ -977,6 +977,33 @@ class ApplicationNavigationProjection:
         with self._read() as con:
             state = self._current_state(con)
             return int(state["generation"]) if state is not None else None
+
+    @observe_read("application_registry.navigation_admission")
+    def interactive_navigation_readiness(
+        self, *, require_prepared: bool = False,
+    ) -> Literal["ready", "preparing", "compatibility"]:
+        """Observe the current profile before a normal desktop Open.
+
+        A runtime epoch deliberately starts with an unprepared projection.
+        That is a transient owner state, not permission to synchronously
+        rediscover its catalog on every request. Standalone/migration stores
+        without an open runtime epoch retain their explicit compatibility
+        path. A ready profile still requires its addressed fact/owner checks.
+        """
+        with self._read() as con:
+            if con is None:
+                return "preparing" if require_prepared else "compatibility"
+            state = self._state(con)
+            if state["ready"] == 1 and state["profile_version"] == NAVIGATION_PROFILE_VERSION:
+                return "ready"
+            if require_prepared or state["ready"] not in (0, 1):
+                return "preparing"
+            if state["epoch_id"] and con.execute(
+                "SELECT 1 FROM projection_epoch WHERE epoch_id=? AND state='open'",
+                (state["epoch_id"],),
+            ).fetchone():
+                return "preparing"
+            return "compatibility"
 
     def catalog_changes(self, *, after: int, limit: int):
         """One bounded committed aggregate-catalog change slice."""

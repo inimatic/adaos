@@ -2064,6 +2064,11 @@ def _application_registry_projection_service():
 
 
 def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]:
+    # Require a current Application navigation profile even if opening the
+    # epoch fails before a database/epoch row can be established.
+    ctx = getattr(app.state, "ctx", None)
+    if ctx is not None:
+        ctx.application_registry_profile_required = True
     service = _application_registry_projection_service()
     previous_trust = service.snapshot_trust_state()
     forced_stop_marker = _read_supervisor_forced_stop_marker()

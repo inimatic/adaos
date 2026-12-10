@@ -404,6 +404,13 @@ class WebspaceScenarioSwitchingService:
                     "webspace_id": webspace_id, "scenario_id": scenario_id, "scenario_switch_mode": switch_mode,
                     "timings_ms": finalized, "phase_timings_ms": phases}
 
+        registry_readiness = getattr(state_before, "application_registry_readiness", None)
+        if registry_readiness in {"preparing", "unavailable"}:
+            # A startup/repair in progress is not a missing scenario or a
+            # changed release. Reject before placement/discovery, with no
+            # compatibility inventory scan or target selector side effect.
+            return reject_preflight("application_registry_" + registry_readiness)
+
         expectation = request.release_expectation
         if expectation is not None:
             stage_started = time.perf_counter()

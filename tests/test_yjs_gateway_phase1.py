@@ -111,6 +111,15 @@ from adaos.services.yjs.update_origin import mark_backend_room_update, reset_bac
 
 
 @pytest.fixture(autouse=True)
+def finalize_native_fixture_cycles_on_owner_thread():
+    # DiagnosticYRoom fixtures may own YDoc observer cycles. Finalize dead
+    # fixture cycles on the test's owner thread before a subsequent test
+    # allocates in an executor. Do not suppress native finalizer errors.
+    yield
+    gc.collect()
+
+
+@pytest.fixture(autouse=True)
 def admitted_transport_fixture(monkeypatch):
     # These tests isolate protocol/queue/runtime behavior. Actual identity,
     # cross-desktop denial and revocation are exercised by desktop_access_ingress.
@@ -2881,7 +2890,7 @@ def test_stop_y_server_does_not_prewarm_rooms_or_reset_route(monkeypatch) -> Non
     ]
 
 
-def test_gateway_transport_snapshot_reports_room_diagnostics() -> None:
+def test_gateway_transport_snapshot_reports_room_diagnostics(monkeypatch) -> None:
     class _FakeStatsStream:
         def __init__(self, *, buffer_used: int, waiting_send: int, waiting_receive: int) -> None:
             self._buffer_used = buffer_used
@@ -2924,8 +2933,8 @@ def test_gateway_transport_snapshot_reports_room_diagnostics() -> None:
 
     key = "gateway-room-debug"
     room = _FakeRoom()
-    gateway_module.y_server.rooms[key] = room
-    gateway_module._YROOM_LIFECYCLE.clear()
+    monkeypatch.setitem(gateway_module.y_server.rooms, key, room)
+    monkeypatch.setattr(gateway_module, "_YROOM_LIFECYCLE", {})
     gateway_module._mark_room_created(key, room)
     gateway_module._mark_room_open(
         key,
