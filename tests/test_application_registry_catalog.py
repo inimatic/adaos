@@ -69,6 +69,33 @@ def identities(rows):
     ) for value in rows]
 
 
+def test_selected_unplaced_beta_stays_in_catalog_and_sdk_model_without_host_authority(catalog):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    store, projection, service = catalog
+    channel = ApplicationRuntimeChannel(store.state_dir, "trial_app")
+    snapshot = channel.read_snapshot()
+    with channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    for summary in (False, True):
+        model = service.get_model("trial_app", summary=summary)
+        assert model["installed"] and model["local_beta_active"]
+        assert model["runtime_selections"] == []
+        assert model["selected_edition"] == snapshot.selected_edition.to_dict()
+        assert model["active_release"]["release_digest"] == snapshot.selected_edition.release_digest
+        projected = sdk._installation_summary(model, webspace_id="desktop")
+        assert projected["status"] == "beta_active" and projected["webspace_id"] is None
+        assert projected["placed_here"] is False
+        assert projected["edition_revision"] == snapshot.edition_revision
+        assert "trial_app" in {row["application"]["application_id"]
+                               for row in service.list_models(installed_only=True, summary=summary)}
+    management = service.get_management_target("trial_app", webspace_id="desktop")
+    assert management["selected_edition"] == snapshot.selected_edition.to_dict()
+    assert not management["installed"] and management["management_runtime_selection"] is None
+    assert management["active_release"] is None
+    assert sdk._active_release_for_webspace(management, webspace_id="desktop") == {}
+
+
 @pytest.mark.parametrize("filters", [
     {},
     {"installed_only": True},

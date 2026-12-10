@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from adaos.domain.application import RuntimeSelection
 from adaos.services.applications.lifecycle import ApplicationLifecycleService
+from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
 
 
 DIGEST = "sha256:" + "a" * 64
@@ -39,15 +41,15 @@ def test_review_uses_captured_source_not_the_current_installation(source, target
 def lifecycle(tmp_path, monkeypatch):
     from adaos.services.applications import lifecycle as module
     app = SimpleNamespace(application_id="sample", legacy_project_id="sample", protection={})
-    selected = SimpleNamespace(application_id="sample", webspace_id="desktop", source="local_trial",
-                               runtime_root_ref="trial:sample-trial", release_digest=DIGEST, revision=2)
-    selected.to_dict = lambda: {k: v for k, v in vars(selected).items() if k != "to_dict"}
+    selected = RuntimeSelection(application_id="sample", webspace_id="desktop", source="local_trial",
+                                runtime_root_ref="trial:sample-trial", release_digest=DIGEST, revision=2)
     candidate = SimpleNamespace(project_id="sample", release_digest=DIGEST, status="accepted",
                                 digest=DIGEST, package_digest=DIGEST)
     activation = {"status": "completed", "expires_at": "2026-10-28T21:00:00+00:00",
                   "candidate_ref": {"candidate_id": "sample-trial", "release_digest": DIGEST}}
     store = SimpleNamespace(get_application=lambda _: app, list_runtime_selections=lambda: (selected,),
         list_application_runtime_selections=lambda _: (selected,),
+        read_application_runtime_channel=lambda app_id: RuntimeChannelSnapshot.from_legacy(app_id, (selected,)),
         list_installations=lambda: (),
         get_installation=lambda _: (_ for _ in ()).throw(FileNotFoundError()),
         get_release=lambda *_: SimpleNamespace(project_release=SimpleNamespace(version="1.0.0")),
@@ -73,7 +75,7 @@ def test_beta_only_is_installed_and_observed_without_builder_workflow(lifecycle,
 
 def test_publisher_stable_candidate_is_available_without_local_installation(lifecycle):
     service, _, candidate, store = lifecycle
-    store.list_application_runtime_selections = lambda _: ()
+    store.read_application_runtime_channel = lambda app_id: RuntimeChannelSnapshot.from_legacy(app_id, ())
     store.get_channels = lambda _: {'channels': {'stable': DIGEST}}
     release = SimpleNamespace(release_digest=DIGEST, accepted_candidate_id='exact-stable',
                               project_release=SimpleNamespace(version='1.0.0'))
@@ -94,6 +96,24 @@ def test_acceptance_does_not_waive_trial_expiry(lifecycle, day, admission, reaso
     assert model["runtime"]["admission"] == admission
     assert model["runtime"]["reason"] == reason
     assert model["actions"]["open"]["eligible"] is (admission == "expiring")
+
+
+def test_unplaced_selected_beta_observes_expiry_and_edition_review_revision(lifecycle):
+    service, _, _, store = lifecycle
+    original = store.read_application_runtime_channel("sample")
+    unplaced = original.with_edition(original.selected_edition, ())
+    store.read_application_runtime_channel = lambda _: unplaced
+    observed = datetime(2026, 10, 29, tzinfo=timezone.utc)
+    model = service.snapshot("sample", now=observed)
+    assert model["runtime"]["selected"] is True
+    assert model["runtime"]["selected_edition"] == unplaced.selected_edition.to_dict()
+    assert model["runtime"]["webspace_ids"] == [] and model["runtime"]["selections"] == []
+    assert model["runtime"]["placed_here"] is False
+    assert model["runtime"]["admission"] == "expired" and not model["actions"]["open"]["eligible"]
+    reselected = unplaced.with_edition(None, ()).with_edition(unplaced.selected_edition, ())
+    store.read_application_runtime_channel = lambda _: reselected
+    assert reselected.placements == unplaced.placements
+    assert service.snapshot("sample", now=observed)["revision"] != model["revision"]
 
 
 def test_mismatched_candidate_is_not_claimed_as_selected_acceptance(lifecycle):

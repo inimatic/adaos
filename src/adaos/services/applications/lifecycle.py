@@ -15,7 +15,7 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
-from .runtime_channel import ApplicationRuntimeChannel, selected_edition
+from .runtime_channel import ApplicationRuntimeChannel
 from .runtime_transition import ApplicationRuntimeTransition
 from .store import ApplicationStore
 from .transition_observation import observe_transition, observed_finalization_task
@@ -80,10 +80,38 @@ def workspace_release_kind(store, application_id: str, digest: str) -> str:
 
 
 def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
-                              store=None) -> dict[str, Any]:
+                              store=None, transition_pending: bool | None = None) -> dict[str, Any]:
     """One cheap admission projection shared by inventory, detail and clock observer."""
     fact = _observe_selected_runtime_admission(state, selected, now=now, store=store)
-    if selected is not None and ApplicationRuntimeChannel(state, selected.application_id).pending_transitions():
+    if selected is not None and (transition_pending if transition_pending is not None
+                                 else bool(ApplicationRuntimeChannel(state, selected.application_id).pending_transitions())):
+        fact.update(admission="recovery_required", reason="RuntimeTransitionPending")
+    return fact
+
+
+def _workspace_admission(kind: str) -> dict[str, Any]:
+    return {"admission": "admitted", "reason": "StableInstallation" if kind == "stable" else "InstalledPrerelease",
+            "expires_at": None, "remaining_seconds": None,
+            "admission_kind": "stable" if kind == "stable" else "installed_prerelease", "trial_expires_at": None}
+
+
+def observe_effective_runtime_admission(state: Path, application_id: str, edition: Any, installation: Any = None,
+                                        *, now: datetime | None = None, store=None, baseline_kind: str | None = None,
+                                        transition_pending: bool | None = None) -> dict[str, Any]:
+    """Observe selection or the installed baseline without fabricating a placement."""
+    if edition is not None:
+        return observe_runtime_admission(state, edition, now=now, store=store,
+                                         transition_pending=transition_pending)
+    baseline_active = installation is not None and installation.status == "active"
+    if baseline_active:
+        kind = baseline_kind or workspace_release_kind(store or ApplicationStore(state), application_id,
+                                                       installation.installed_release_digest)
+        fact = _workspace_admission(kind)
+    else:
+        fact = _observe_selected_runtime_admission(state, None, now=now, store=store)
+    pending = (transition_pending if transition_pending is not None
+               else bool(baseline_active and ApplicationRuntimeChannel(state, application_id).pending_transitions()))
+    if pending:
         fact.update(admission="recovery_required", reason="RuntimeTransitionPending")
     return fact
 
@@ -108,8 +136,7 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
                 "remaining_seconds": None, "admission_kind": None, "trial_expires_at": None}
     if selected.source != "local_trial":
         kind = workspace_release_kind(store or ApplicationStore(state), selected.application_id, selected.release_digest)
-        return {"admission": "admitted", "reason": "StableInstallation" if kind == "stable" else "InstalledPrerelease", "expires_at": None,
-                "remaining_seconds": None, "admission_kind": "stable" if kind == "stable" else "installed_prerelease", "trial_expires_at": None}
+        return _workspace_admission(kind)
     from .local_beta_admission import read_local_beta_admission
     candidate_id = selected.runtime_root_ref.removeprefix("trial:")
     activation = TrialActivationStore(Path(state) / "artifact_pipeline/trial-activations").load(candidate_id) or {}
@@ -259,8 +286,9 @@ class ApplicationLifecycleService:
                  now: datetime | None = None) -> dict[str, Any]:
         observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         application = self.store.get_application(application_id)
-        selections = self.store.list_application_runtime_selections(application_id)
-        selected = selected_edition(selections, webspace_id)
+        runtime_channel = self.store.read_application_runtime_channel(application_id)
+        selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
+        selected = runtime_channel.selected_edition
         try:
             baseline = self.store.get_installation(application_id)
         except FileNotFoundError:
@@ -295,14 +323,13 @@ class ApplicationLifecycleService:
                               if is_beta and candidate_id else None)
         except (OSError, ValueError, KeyError):
             installed_beta = None  # Observation stays available for data-only recovery.
-        admission_fact = observe_runtime_admission(self.state, selected, now=observed, store=self.store)
-        admission, reason = admission_fact["admission"], admission_fact["reason"]
-        if digest:
-            admission, reason = "admitted", ("StableInstallation" if baseline_kind == "stable" else "InstalledPrerelease") if not is_beta else "TrialActive"
-        if is_beta:
-            admission, reason = admission_fact["admission"], admission_fact["reason"]
         channel = ApplicationRuntimeChannel(self.state, application_id)
         transition = next(iter(channel.pending_transitions()), None)
+        admission_fact = observe_effective_runtime_admission(
+            self.state, application_id, selected, baseline, now=observed, store=self.store,
+            baseline_kind=baseline_kind, transition_pending=transition is not None,
+        )
+        admission, reason = admission_fact["admission"], admission_fact["reason"]
         if transition:
             admission, reason = "recovery_required", "RuntimeTransitionPending"
         if candidate_id:
@@ -325,7 +352,7 @@ class ApplicationLifecycleService:
         if materialization_record:
             rooms = sorted(set(materialization_record.get("webspace_ids", [])) | {s.webspace_id for s in selections})
             expected_projection = _materialization_identity(application_id, selections, rooms,
-                materialization_record.get("priority_webspace_ids", []))
+                materialization_record.get("priority_webspace_ids", []), selected_edition=selected)
             if materialization_record.get("request_digest") != expected_projection:
                 materialization_status = "stale"
         materialization = {"status": materialization_status,
@@ -465,6 +492,7 @@ class ApplicationLifecycleService:
                 "stable_candidate": stable_candidate,
                 "publisher_ref": getattr(application, "publisher_ref", None),
                 "selection_revisions": {s.webspace_id: s.revision for s in selections},
+                "runtime_channel_cut": runtime_channel.review_payload(),
                 "installation_revision": baseline.revision if baseline else 0,
                 "release_digest": digest, "candidate_digest": candidate.digest if candidate else None,
                 "candidate_status": candidate.status if candidate else None,
@@ -503,9 +531,12 @@ class ApplicationLifecycleService:
                         "runtime_root_ref": selected.runtime_root_ref if selected else "workspace" if baseline_active else None,
                         "webspace_ids": sorted(s.webspace_id for s in selections),
                         "selections": [s.to_dict() for s in selections],
+                        "selected_edition": selected.to_dict() if selected else None,
+                        "edition_revision": runtime_channel.edition_revision,
+                        "placements_revision": runtime_channel.placements_revision,
+                        "placed_here": runtime_channel.placement(webspace_id) is not None,
                         "admission": admission, "reason": reason,
-                        "admission_kind": admission_fact["admission_kind"] if selected else (
-                            "stable" if baseline_kind == "stable" else "installed_prerelease") if baseline_active else None,
+                        "admission_kind": admission_fact["admission_kind"],
                         "trial_expires_at": admission_fact["trial_expires_at"],
                         "expires_at": admission_fact["expires_at"],
                         "remaining_seconds": admission_fact["remaining_seconds"],

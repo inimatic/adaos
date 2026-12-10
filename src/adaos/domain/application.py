@@ -1144,7 +1144,7 @@ def _normalize_runtime_edition(value: Any) -> None:
         raise ApplicationContractError("runtime selection source is invalid")
     object.__setattr__(value, "release_digest", _digest(value.release_digest, "release_digest"))
     root_ref = _text(value.runtime_root_ref, "runtime_root_ref", maximum=200)
-    if root_ref != "workspace" and not root_ref.startswith("trial:"):
+    if root_ref != "workspace" and not (root_ref.startswith("trial:") and len(root_ref) > len("trial:")):
         raise ApplicationContractError("runtime_root_ref must be workspace or trial:<candidate-id>")
     if value.source == "stable_installation" and root_ref != "workspace":
         raise ApplicationContractError("stable installation must select the Workspace runtime")
@@ -1227,6 +1227,8 @@ class SelectedRuntimeEdition:
     updated_at: str = field(default_factory=utc_now)
 
     def __post_init__(self) -> None:
+        if type(self.revision) is not int:
+            raise ApplicationContractError("edition revision must be an integer")
         _normalize_runtime_edition(self)
 
     @property

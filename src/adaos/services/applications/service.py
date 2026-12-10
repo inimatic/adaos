@@ -26,7 +26,7 @@ from adaos.services.artifact_pipeline.trial_activation import (
 from adaos.services.mutation_lock import mutation_lock
 
 from .store import ApplicationStore
-from .runtime_channel import ApplicationRuntimeChannel
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 from .read_observation import read_phase
 
 
@@ -122,10 +122,7 @@ class ApplicationService:
             installation = None
         if installation is not None and installation.status != "removed":
             return True
-        return any(
-            item.application_id == application_id
-            for item in self.store.list_runtime_selections()
-        )
+        return self.store.read_application_runtime_channel(application_id).selected_edition is not None
 
     def _present_managed_projects(
         self, owner_application_id: str
@@ -2618,16 +2615,13 @@ class ApplicationService:
             "data_outcome": data_policy,
         }
 
-    def _runtime_admission(self, runtime_selections, installation):
-        from types import SimpleNamespace
-        from .lifecycle import observe_runtime_admission
+    def _runtime_admission(self, application_id, selected, installation):
+        from .lifecycle import observe_effective_runtime_admission
 
-        selected = next(iter(runtime_selections), None)
-        if selected is None and installation is not None and installation.status == "active":
-            selected = SimpleNamespace(source="stable_installation", application_id=installation.application_id,
-                                       release_digest=installation.installed_release_digest)
         try:
-            return observe_runtime_admission(self.store.state_dir, selected, store=self.store)
+            return observe_effective_runtime_admission(
+                self.store.state_dir, application_id, selected, installation, store=self.store,
+            )
         except (OSError, ValueError, RuntimeError):
             return {"admission": "unavailable", "reason": "InvalidAdmissionMetadata",
                     "expires_at": None, "remaining_seconds": None}
@@ -2638,19 +2632,17 @@ class ApplicationService:
         *,
         installation: ApplicationInstallation | None,
         subscription: ApplicationSubscription | None,
-        runtime_selections: list[RuntimeSelection],
+        runtime_channel: RuntimeChannelSnapshot,
         operation: ApplicationOperation | None,
         subscriber_subnet_ref: str | None,
     ) -> dict[str, Any]:
         channels = dict(
             self.store.get_channels(application.application_id).get("channels") or {}
         )
-        local_beta = any(item.source == "local_trial" for item in runtime_selections)
-        local_beta_digests = {
-            item.release_digest
-            for item in runtime_selections
-            if item.source == "local_trial"
-        }
+        runtime_selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
+        edition = runtime_channel.selected_edition
+        local_beta = bool(edition and edition.source == "local_trial")
+        local_beta_digests = {edition.release_digest} if local_beta else set()
         effective_installed = installation is not None or local_beta
         prerelease_following = bool(
             subscription and subscription.update_track == "prerelease"
@@ -2684,14 +2676,15 @@ class ApplicationService:
         local_beta_release = (
             local_beta_releases[0] if len(local_beta_releases) == 1 else None
         )
-        active_release = local_beta_release or installed_release
+        active_release = (local_beta_release if local_beta else
+                          installed_release if edition is None or (
+                              installation is not None and installation.installed_release_digest == edition.release_digest)
+                          else release_for(edition.release_digest))
 
         return {
             "application": application.to_dict(),
-            # An active local Trial exclusively supplies this Application in at
-            # least one Webspace.  It is therefore installed from the user's
-            # perspective even though it deliberately has no Stable
-            # ApplicationInstallation record yet.
+            # An active local Trial is the selected logical edition, even
+            # if no Workspace currently presents it and no Stable is installed.
             "installed": effective_installed,
             "installation": installation.to_dict() if installation else None,
             "available": bool(channels.get("stable"))
@@ -2702,8 +2695,11 @@ class ApplicationService:
             "prerelease_following": prerelease_following,
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
-            "runtime_admission": self._runtime_admission(runtime_selections, installation),
+            "runtime_admission": self._runtime_admission(application.application_id, edition, installation),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
+            "selected_edition": edition.to_dict() if edition else None,
+            "edition_revision": runtime_channel.edition_revision,
+            "placements_revision": runtime_channel.placements_revision,
             "auto_update_enabled": bool(
                 subscription.update_policy == "auto_compatible"
                 if subscription is not None
@@ -2732,7 +2728,7 @@ class ApplicationService:
         *,
         installation: ApplicationInstallation | None,
         subscription: ApplicationSubscription | None,
-        runtime_selections: list[RuntimeSelection],
+        runtime_channel: RuntimeChannelSnapshot,
         operation: Mapping[str, Any] | None,
         subscriber_subnet_ref: str | None,
         channels: Mapping[str, Any],
@@ -2741,12 +2737,10 @@ class ApplicationService:
         """Build one bounded catalog row without expanding release closures."""
 
         channels = dict(channels)
-        local_beta = any(item.source == "local_trial" for item in runtime_selections)
-        local_beta_digests = {
-            item.release_digest
-            for item in runtime_selections
-            if item.source == "local_trial"
-        }
+        runtime_selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
+        edition = runtime_channel.selected_edition
+        local_beta = bool(edition and edition.source == "local_trial")
+        local_beta_digests = {edition.release_digest} if local_beta else set()
         effective_installed = installation is not None or local_beta
         prerelease_following = bool(
             subscription and subscription.update_track == "prerelease"
@@ -2844,8 +2838,11 @@ class ApplicationService:
             "prerelease_following": prerelease_following,
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
-            "runtime_admission": self._runtime_admission(runtime_selections, installation),
+            "runtime_admission": self._runtime_admission(application.application_id, edition, installation),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
+            "selected_edition": edition.to_dict() if edition else None,
+            "edition_revision": runtime_channel.edition_revision,
+            "placements_revision": runtime_channel.placements_revision,
             "auto_update_enabled": bool(
                 subscription.update_policy == "auto_compatible"
                 if subscription is not None
@@ -2857,7 +2854,7 @@ class ApplicationService:
             "installed_release": installed_release,
             "local_beta_release": local_beta_release,
             "local_beta_releases": local_beta_releases,
-            "active_release": local_beta_release or installed_release,
+            "active_release": release_for(edition.release_digest) if edition is not None else installed_release,
             "marketplace_release": release_for(channels.get("stable")),
             "prerelease_release": release_for(channels.get("prerelease")),
             "effective_release": effective,
@@ -2880,10 +2877,14 @@ class ApplicationService:
             except FileNotFoundError:
                 installation = None
         with read_phase("management_selection"):
-            try:
-                selection = self.store.get_runtime_selection(webspace_id, application_id)
-            except FileNotFoundError:
-                selection = None
+            native = ApplicationRuntimeChannel(self.store.state_dir, application_id).read_snapshot()
+            if native is not None:
+                selection = native.placement(webspace_id)
+            else:
+                try:
+                    selection = self.store.get_runtime_selection(webspace_id, application_id)
+                except FileNotFoundError:
+                    selection = None
         with read_phase("management_release"):
             installed_digest = installation.installed_release_digest if installation else None
             digest = selection.release_digest if selection else installed_digest
@@ -2897,6 +2898,12 @@ class ApplicationService:
             "installation": installation.to_dict() if installation else None,
             "runtime_selections": [selection.to_dict()] if selection else [],
             "management_runtime_selection": selection.to_dict() if selection else None,
+            # Separate global observation; Setup's effective release above
+            # remains bound to its actual host selection, not this header.
+            "selected_edition": native.selected_edition.to_dict() if native and native.selected_edition else None,
+            "edition_revision": native.edition_revision if native else None,
+            "placements_revision": native.placements_revision if native else None,
+            "placed_here": selection is not None,
             "active_release": release if selection or installation else None,
             "installed_release": release if digest == installed_digest else None,
             "local_beta_releases": [release] if local_beta and release else [],
@@ -2923,10 +2930,15 @@ class ApplicationService:
             subscription = self.store.get_subscription(application_id)
         except FileNotFoundError:
             subscription = None
-        addressed_selections = getattr(self.store, "list_application_runtime_selections", None)
-        runtime_selections = list(addressed_selections(application_id)) if callable(addressed_selections) else [
-            item for item in self.store.list_runtime_selections() if item.application_id == application_id
-        ]
+        read_channel = getattr(self.store, "read_application_runtime_channel", None)
+        if callable(read_channel):
+            runtime_channel = read_channel(application_id)
+        else:
+            # Explicit historical adapter, not the native selected-edition path.
+            addressed = getattr(self.store, "list_application_runtime_selections", None)
+            values = addressed(application_id) if callable(addressed) else [
+                item for item in self.store.list_runtime_selections() if item.application_id == application_id]
+            runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
         if summary and _operation_summaries is not None:
             operation = _operation_summaries.get(application_id)
         else:
@@ -2941,7 +2953,7 @@ class ApplicationService:
             application,
             installation=installation,
             subscription=subscription,
-            runtime_selections=runtime_selections,
+            runtime_channel=runtime_channel,
             operation=operation,
             subscriber_subnet_ref=subscriber_subnet_ref,
             **reader_options,
@@ -3010,9 +3022,16 @@ class ApplicationService:
         subscriptions = {
             item.application_id: item for item in self.store.list_subscriptions()
         }
-        selections: dict[str, list[RuntimeSelection]] = {}
-        for selection in self.store.list_runtime_selections():
-            selections.setdefault(selection.application_id, []).append(selection)
+        read_channels = getattr(self.store, "runtime_channel_catalog_snapshot", None)
+        if callable(read_channels):
+            snapshots, _ = read_channels(include_pending=False)
+            channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
+        else:
+            legacy: dict[str, list[RuntimeSelection]] = {}
+            for selection in self.store.list_runtime_selections():
+                legacy.setdefault(selection.application_id, []).append(selection)
+            channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
+                               for identity, values in legacy.items()}
         operations: dict[str, Any] = {}
         if summary:
             operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
@@ -3024,8 +3043,8 @@ class ApplicationService:
         if installed_only:
             # The installed view already has exact identities. Do not hydrate
             # every unrelated catalog/managed-project declaration first.
-            identities = set(installations) | {identity for identity, values in selections.items()
-                if any(item.source == "local_trial" for item in values)}
+            identities = set(installations) | {identity for identity, snapshot in channels_by_app.items()
+                if snapshot.selected_edition is not None and snapshot.selected_edition.source == "local_trial"}
             applications = []
             for identity in sorted(identities):
                 try:
@@ -3037,11 +3056,13 @@ class ApplicationService:
         for application in applications:
             installation = installations.get(application.application_id)
             subscription = subscriptions.get(application.application_id)
-            runtime_selections = selections.get(application.application_id, [])
+            runtime_channel = channels_by_app.get(application.application_id) or RuntimeChannelSnapshot.from_legacy(
+                application.application_id, (),
+            )
             if (
                 installed_only
                 and installation is None
-                and not any(item.source == "local_trial" for item in runtime_selections)
+                and not (runtime_channel.selected_edition and runtime_channel.selected_edition.source == "local_trial")
             ):
                 continue
             reader = self._read_summary_model if summary else self._read_model
@@ -3056,7 +3077,7 @@ class ApplicationService:
                     application,
                     installation=installation,
                     subscription=subscription,
-                    runtime_selections=runtime_selections,
+                    runtime_channel=runtime_channel,
                     operation=operations.get(application.application_id),
                     subscriber_subnet_ref=subscriber_subnet_ref,
                     **reader_kwargs,

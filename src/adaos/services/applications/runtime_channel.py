@@ -39,12 +39,6 @@ def same_runtime_selections(left, right) -> bool:
     return sorted(left, key=key) == sorted(right, key=key)
 
 
-def selected_edition(selections: Sequence[RuntimeSelection], webspace_id: str) -> RuntimeSelection | None:
-    """Observe the Application-wide edition, preferring its placement here."""
-    return next((item for item in selections if item.webspace_id == webspace_id),
-                selections[0] if selections else None)
-
-
 RUNTIME_CHANNEL_SCHEMA = "adaos.application.runtime_channel.v1"
 # Old placement-only readers reject this native format instead of mistaking
 # an independently selected edition for an empty retired channel.

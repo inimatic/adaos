@@ -12,9 +12,6 @@ from adaos.services.artifact_pipeline.trial_activation import load_workspace_loc
 from adaos.services.artifact_pipeline.workspace_observation import observe_workspace_lock
 from adaos.services.yaml_documents import load_safe_yaml
 
-from .runtime_channel import selected_edition
-
-
 class ManagedRuntimeConflict(RuntimeError):
     """A standalone skill switch would replace an Application-owned package."""
 
@@ -260,8 +257,13 @@ def observe_application_revisions(ctx: Any, application_id: str, *, webspace_id:
 
     store = ApplicationStore(Path(ctx.paths.state_dir()))
     app = store.get_application(application_id)
-    selections = store.list_application_runtime_selections(application_id)
-    selected = selected_edition(selections, webspace_id)
+    snapshot = store.read_application_runtime_channel(application_id)
+    selections = snapshot.placements
+    selected = snapshot.selected_edition
+    placement_here = snapshot.placement(webspace_id)
+    # Legacy field still names an actual placement, never a synthetic
+    # edition representative at zero placements.
+    placement = placement_here or (selections[0] if selections else None)
     stable = None
     try:
         installation = store.get_installation(application_id)
@@ -271,8 +273,9 @@ def observe_application_revisions(ctx: Any, application_id: str, *, webspace_id:
         stable = _release_observation(ctx, store.get_release(application_id, installation.installed_release_digest),
             root=Path(ctx.paths.workspace_dir()), runtime_root_ref="workspace", deep=deep)
     beta = []
-    for candidate_id, digest in sorted({(s.runtime_root_ref.removeprefix("trial:"), s.release_digest)
-                                       for s in selections if s.runtime_root_ref.startswith("trial:")}):
+    trial_identities = ((selected.runtime_root_ref.removeprefix("trial:"), selected.release_digest),) if (
+        selected and selected.runtime_root_ref.startswith("trial:")) else ()
+    for candidate_id, digest in trial_identities:
         release = store.get_release(application_id, digest)
         try:
             runtime = NativeTrialRuntime.resolve(ctx, candidate_id, digest)
@@ -287,7 +290,7 @@ def observe_application_revisions(ctx: Any, application_id: str, *, webspace_id:
         from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
         activation = TrialActivationStore(Path(ctx.paths.state_dir()) / "artifact_pipeline/trial-activations").load(candidate_id) or {}
         from .lifecycle import observe_runtime_admission
-        admission = observe_runtime_admission(Path(ctx.paths.state_dir()), placements[0])
+        admission = observe_runtime_admission(Path(ctx.paths.state_dir()), selected)
         row["expires_at"] = admission["expires_at"]
         row["trial_expires_at"] = activation.get("expires_at")
         row["admission_kind"] = admission["admission_kind"]
@@ -307,8 +310,10 @@ def observe_application_revisions(ctx: Any, application_id: str, *, webspace_id:
             alpha["source_revision"] == active.get("source_revision")
             if active and alpha.get("source_revision") and active.get("source_revision") else None)
     return {"schema": "adaos.application.runtime_revisions.v1", "application_id": application_id,
-            "webspace_id": webspace_id, "selection": selected.to_dict() if selected else None,
-            "placed_here": bool(selected and selected.webspace_id == webspace_id),
+            "webspace_id": webspace_id, "selection": placement.to_dict() if placement else None,
+            "selected_edition": selected.to_dict() if selected else None,
+            "edition_revision": snapshot.edition_revision, "placements_revision": snapshot.placements_revision,
+            "placed_here": placement_here is not None,
             "status": active["status"] if active else "not_selected", "alpha": alpha, "beta": beta,
             "stable": stable, "channels": channels, "read_only": True,
             "selected_components": active.get("components", []) if active else [],

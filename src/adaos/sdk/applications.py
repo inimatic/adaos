@@ -477,14 +477,11 @@ def _installation_summary(
         if isinstance(item, Mapping)
     ]
     webspace = str(webspace_id or "").strip()
-    active_runtime = next(
-        (
-            item
-            for item in selections
-            if webspace and str(item.get("webspace_id") or "") == webspace
-        ),
-        selections[0] if selections else {},
-    )
+    placement_here = next((item for item in selections
+                           if webspace and str(item.get("webspace_id") or "") == webspace), None)
+    explicit_edition = "selected_edition" in model and "management_runtime_selection" not in model
+    active_runtime = (dict(model.get("selected_edition") or {}) if explicit_edition
+                      else placement_here or (selections[0] if selections else {}))
     local_trial = str(active_runtime.get("source") or "") == "local_trial"
     active_release = _active_release_for_webspace(
         model, webspace_id=webspace_id, active_runtime=active_runtime
@@ -499,7 +496,7 @@ def _installation_summary(
     else:
         status = "not_installed"
         source = None
-    return {
+    result = {
         "schema": "adaos.application.installation_summary.v1",
         "installed": installed,
         "status": status,
@@ -507,7 +504,7 @@ def _installation_summary(
         "version": active_release.get("version"),
         "release_digest": (
             active_runtime.get("release_digest")
-            if local_trial
+            if local_trial or (explicit_edition and active_runtime)
             else installation.get("installed_release_digest")
             or installed_release.get("release_digest")
         ),
@@ -516,7 +513,8 @@ def _installation_summary(
             if local_trial
             else installation.get("updated_at")
         ),
-        "webspace_id": active_runtime.get("webspace_id") if active_runtime else None,
+        "webspace_id": (placement_here.get("webspace_id") if placement_here else None) if explicit_edition
+                       else active_runtime.get("webspace_id") if active_runtime else None,
         "runtime_root_ref": (
             active_runtime.get("runtime_root_ref") if active_runtime else None
         ),
@@ -525,6 +523,10 @@ def _installation_summary(
         "auto_update_enabled": bool(model.get("auto_update_enabled")),
         "local_beta_active": bool(model.get("local_beta_active")),
     }
+    if explicit_edition:
+        result.update(edition_revision=model.get("edition_revision"),
+                      placements_revision=model.get("placements_revision"), placed_here=placement_here is not None)
+    return result
 
 
 def _active_release_for_webspace(
@@ -541,14 +543,23 @@ def _active_release_for_webspace(
         if isinstance(item, Mapping)
     ]
     webspace = str(webspace_id or "").strip()
-    selected = dict(active_runtime or {}) or next(
-        (
-            item
-            for item in selections
-            if webspace and str(item.get("webspace_id") or "") == webspace
-        ),
-        selections[0] if selections else {},
-    )
+    if active_runtime is not None:
+        selected = dict(active_runtime)
+    elif "management_runtime_selection" in model:
+        # Setup/placement detail deliberately observes the actual host.
+        # Its separately exposed global edition is not a scoped grant.
+        selected = dict(model.get("management_runtime_selection") or {})
+    elif "selected_edition" in model:
+        selected = dict(model.get("selected_edition") or {})
+    else:
+        selected = next(
+            (
+                item
+                for item in selections
+                if webspace and str(item.get("webspace_id") or "") == webspace
+            ),
+            selections[0] if selections else {},
+        )
     selected_digest = str(selected.get("release_digest") or "").strip()
     if str(selected.get("source") or "") == "local_trial" and selected_digest:
         for release in model.get("local_beta_releases") or ():
@@ -560,6 +571,9 @@ def _active_release_for_webspace(
     for field in ("active_release", "installed_release"):
         release = model.get(field)
         if isinstance(release, Mapping):
+            if (selected_digest and ("selected_edition" in model or "management_runtime_selection" in model)
+                    and release.get("release_digest") != selected_digest):
+                continue
             return dict(release)
     return {}
 

@@ -792,6 +792,28 @@ def test_core_clock_observes_expiry_without_opening_any_application(operations):
     assert resumed["events"][0]["observation"]["reason"] == "TrialExpired"
 
 
+def test_core_clock_observes_unplaced_edition_without_reopening_channel_for_pending_fence(operations, monkeypatch):
+    ops, _, _, _ = operations
+    from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    snapshot = channel.read_snapshot()
+    with channel._connection() as con:
+        con.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(con, snapshot.with_edition(snapshot.selected_edition, ()))
+    monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions",
+                        lambda *_: pytest.fail("observer reopened an already observed native fence"))
+    assert observe_lifecycle_leases(ops.owner, now=datetime(2039, 12, 30, tzinfo=timezone.utc))["changed"] == 1
+    events = LifecycleEvents(ops.state).poll(application_id="example")
+    fact = events["events"][-1]["observation"]
+    assert fact["selected_edition"] == snapshot.selected_edition.to_dict()
+    assert fact["webspace_ids"] == [] and fact["selections"] == []
+    assert fact["admission"] == "expiring"
+    assert observe_lifecycle_leases(ops.owner, now=datetime(2039, 12, 30, 0, 1, tzinfo=timezone.utc))["changed"] == 0
+    assert observe_lifecycle_leases(ops.owner, now=datetime(2040, 1, 2, tzinfo=timezone.utc))["changed"] == 1
+    assert LifecycleEvents(ops.state).poll(application_id="example", cursor=events["cursor"])["events"][-1]["observation"]["reason"] == "TrialExpired"
+
+
 def test_candidate_acceptance_is_core_owned_and_has_no_scenario_or_root_dependency(operations):
     ops, subnet, _, candidate = operations
     from adaos.services.applications.candidate_decisions import decide_local_candidate
