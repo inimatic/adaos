@@ -27,7 +27,7 @@ from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
 if TYPE_CHECKING:
-    from .runtime_channel import RuntimeChannelSnapshot
+    from .runtime_channel import RuntimeChannelSnapshot, RuntimeChannelObservation
 
 
 _log = logging.getLogger(__name__)
@@ -1240,19 +1240,30 @@ class ApplicationStore:
         self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
     ) -> RuntimeChannelSnapshot:
         """Read the exact edition and its real placements, including retirement."""
-        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
+        return self.observe_application_runtime_channel(
+            application_id, authority_only=authority_only, require_addressed=require_addressed,
+            include_pending=False,
+        ).snapshot
+
+    def observe_application_runtime_channel(
+        self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
+        include_pending: bool = True,
+    ) -> RuntimeChannelObservation:
+        """One exact authority read, including the native transition fence."""
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot, RuntimeChannelObservation
 
         channel = ApplicationRuntimeChannel(self.state_dir, application_id)
-        snapshot = channel.read_snapshot()
-        if snapshot is not None:
-            return snapshot
+        observation = channel.observe_snapshot(include_pending=include_pending)
+        if observation.snapshot is not None:
+            return observation
         values = self._legacy_application_runtime_selections(
             application_id, authority_only=authority_only, require_addressed=require_addressed,
         )
         # An initializer may have installed a native authority while the
         # migration records were read. Its real cut takes precedence.
-        snapshot = channel.read_snapshot()
-        return snapshot if snapshot is not None else RuntimeChannelSnapshot.from_legacy(application_id, values)
+        observation = channel.observe_snapshot(include_pending=include_pending)
+        return (observation if observation.snapshot is not None else
+                RuntimeChannelObservation(RuntimeChannelSnapshot.from_legacy(application_id, values)))
 
     def runtime_selection_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,

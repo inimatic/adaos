@@ -6,7 +6,7 @@ import pytest
 
 from adaos.domain.application import RuntimeSelection
 from adaos.services.applications.lifecycle import ApplicationLifecycleService
-from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
+from adaos.services.applications.runtime_channel import RuntimeChannelObservation, RuntimeChannelSnapshot
 
 
 DIGEST = "sha256:" + "a" * 64
@@ -55,6 +55,8 @@ def lifecycle(tmp_path, monkeypatch):
         get_release=lambda *_: SimpleNamespace(project_release=SimpleNamespace(version="1.0.0")),
         list_operations=lambda *args, **kwargs: (),
         latest_application_operation=lambda *args, **kwargs: None)
+    store.observe_application_runtime_channel = lambda app_id: RuntimeChannelObservation(
+        store.read_application_runtime_channel(app_id))
     owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     monkeypatch.setattr(module.CandidateStore, "load", lambda *_: candidate)
     monkeypatch.setattr(module.TrialActivationStore, "load", lambda *_: activation)

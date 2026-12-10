@@ -169,6 +169,18 @@ class RuntimeChannelSnapshot:
         return RuntimeChannelSnapshot(self.application_id, revision, edition, values, placements_revision)
 
 
+@dataclass(frozen=True, slots=True)
+class RuntimeChannelObservation:
+    """One native read transaction over selection and persisted transition fences."""
+
+    snapshot: RuntimeChannelSnapshot | None
+    pending_transitions: tuple[dict, ...] = ()
+
+    @property
+    def transition_pending(self) -> bool:
+        return bool(self.pending_transitions)
+
+
 class ApplicationRuntimeChannel:
     def __init__(self, state_dir: Path, application_id: str):
         if not application_id:
@@ -290,17 +302,28 @@ class ApplicationRuntimeChannel:
         connection.commit()
         projection.finish_selection(intent, snapshot, descriptor)
 
-    def read_snapshot(self) -> RuntimeChannelSnapshot | None:
+    def observe_snapshot(self, *, include_pending: bool = True) -> RuntimeChannelObservation:
+        """Observe the exact channel and recovery fence in the same SQLite cut."""
         if not self.path.is_file():
-            return None
+            return RuntimeChannelObservation(None)
         with self._connection() as connection:
-            exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'").fetchone()
-            if not exists:
-                return None
+            connection.execute("BEGIN")
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('channel','transitions')"
+            )}
+            pending = (self._pending_transitions(connection)
+                       if include_pending and "transitions" in tables else ())
+            if "channel" not in tables:
+                if pending:
+                    raise RuntimeChannelConflict("Application transition has no native source channel")
+                return RuntimeChannelObservation(None)
             row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
             if row is None:
                 raise RuntimeChannelConflict("Application channel record is missing")
-            return self._decode_snapshot(row[0])
+            return RuntimeChannelObservation(self._decode_snapshot(row[0]), pending)
+
+    def read_snapshot(self) -> RuntimeChannelSnapshot | None:
+        return self.observe_snapshot(include_pending=False).snapshot
 
     def read(self) -> tuple[RuntimeSelection, ...] | None:
         snapshot = self.read_snapshot()

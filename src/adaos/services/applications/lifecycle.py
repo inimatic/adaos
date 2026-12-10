@@ -16,7 +16,6 @@ from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
 from .runtime_channel import ApplicationRuntimeChannel
-from .runtime_transition import ApplicationRuntimeTransition
 from .store import ApplicationStore
 from .transition_observation import observe_transition, observed_finalization_task
 from .publication_readiness import candidate_publication_blocker, missing_trial_package
@@ -306,7 +305,8 @@ class ApplicationLifecycleService:
                  now: datetime | None = None) -> dict[str, Any]:
         observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         application = self.store.get_application(application_id)
-        runtime_channel = self.store.read_application_runtime_channel(application_id)
+        observation = self.store.observe_application_runtime_channel(application_id)
+        runtime_channel = observation.snapshot
         selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
         selected = runtime_channel.selected_edition
         try:
@@ -343,8 +343,8 @@ class ApplicationLifecycleService:
                               if is_beta and candidate_id else None)
         except (OSError, ValueError, KeyError):
             installed_beta = None  # Observation stays available for data-only recovery.
-        channel = ApplicationRuntimeChannel(self.state, application_id)
-        transition = next(iter(channel.pending_transitions()), None)
+        pending = observation.pending_transitions
+        transition = next(iter(pending), None)
         admission_fact = observe_effective_runtime_admission(
             self.state, application_id, selected, baseline, now=observed, store=self.store,
             baseline_kind=baseline_kind, transition_pending=transition is not None,
@@ -353,10 +353,13 @@ class ApplicationLifecycleService:
         if transition:
             admission, reason = "recovery_required", "RuntimeTransitionPending"
         if candidate_id:
-            runner = ApplicationRuntimeTransition(channel)
+            # These exact operation records are already included in the same
+            # native read cut. Preserve the preference for the active
+            # Candidate's publication journal without reopening SQLite.
+            by_id = {record.get("operation_id"): record for record in pending}
             for prefix in ("application-stable", "application-beta"):
-                record = runner.get(f"{prefix}:{application_id}:{candidate_id}")
-                if record and not record.get("completed") and not record.get("aborted"):
+                record = by_id.get(f"{prefix}:{application_id}:{candidate_id}")
+                if record:
                     transition = record
                     admission, reason = "recovery_required", "RuntimeTransitionPending"
                     break

@@ -467,7 +467,7 @@ def test_catalog_failure_tracks_the_selected_release(service, monkeypatch, same_
     from adaos.services.applications.conditions import application_condition_projection
 
     monkeypatch.setattr(service, '_runtime_admission',
-        lambda *_: {'admission': 'admitted', 'reason': 'TrialActive'})
+        lambda *_, **__: {'admission': 'admitted', 'reason': 'TrialActive'})
     old = service.register_release(_release())
     newer = service.register_release(_release(version='1.1.0', package_digest=DIGEST_B))
     operation = service.plan_operation('app_recipes', 'install', release_digest=old.release_digest,

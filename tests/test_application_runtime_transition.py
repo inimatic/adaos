@@ -53,6 +53,49 @@ def test_transition_fences_both_channels_and_commits_all_webspaces(tmp_path):
     assert len(effects) == 1
 
 
+def test_native_observation_reads_selection_and_pending_in_one_transaction(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from adaos.services.applications.store import ApplicationStore
+
+    channel, stable, beta = initial(tmp_path)
+    before = channel.read_snapshot()
+    runner = ApplicationRuntimeTransition(channel)
+    attempts = []
+    def effect(key):
+        attempts.append(key)
+        if len(attempts) == 1:
+            raise RuntimeError("fixture interruption")
+        return {"ok": True}
+
+    kwargs = dict(contract_digest=DIGEST, expected=before.placements,
+                  expected_channel=before.review_payload(), target=beta,
+                  steps=[TransitionStep("apply", effect)])
+    with pytest.raises(RuntimeError, match="fixture interruption"):
+        runner.run("observed", **kwargs)
+    real_connection = ApplicationRuntimeChannel._connection
+    opens = []
+    @contextmanager
+    def counted(owner):
+        opens.append(owner.application_id)
+        with real_connection(owner) as con:
+            yield con
+    store = ApplicationStore(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(ApplicationRuntimeChannel, "_connection", counted)
+        patch.setattr(ApplicationRuntimeChannel, "pending_transitions",
+                      lambda *_: pytest.fail("second transition observation"))
+        pending = store.observe_application_runtime_channel("sample")
+        assert pending.snapshot == before
+        assert pending.transition_pending
+        assert [item["operation_id"] for item in pending.pending_transitions] == ["observed"]
+        assert opens == ["sample"]
+    result = runner.run("observed", **kwargs)
+    assert result["completed"] and attempts[0] == attempts[1]
+    observed = store.observe_application_runtime_channel("sample")
+    assert not observed.transition_pending
+    assert observed.snapshot.review_payload() == result["completed_channel"]
+
+
 def test_progress_observes_live_step_failure_and_exact_resume_without_private_error(tmp_path):
     from adaos.services.applications.transition_observation import observe_transition
 

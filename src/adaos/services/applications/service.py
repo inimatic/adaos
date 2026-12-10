@@ -2700,12 +2700,13 @@ class ApplicationService:
             "data_outcome": data_policy,
         }
 
-    def _runtime_admission(self, application_id, selected, installation):
+    def _runtime_admission(self, application_id, selected, installation, *, transition_pending=None):
         from .lifecycle import observe_effective_runtime_admission
 
         try:
             return observe_effective_runtime_admission(
                 self.store.state_dir, application_id, selected, installation, store=self.store,
+                transition_pending=transition_pending,
             )
         except (OSError, ValueError, RuntimeError):
             return {"admission": "unavailable", "reason": "InvalidAdmissionMetadata",
@@ -2720,6 +2721,7 @@ class ApplicationService:
         runtime_channel: RuntimeChannelSnapshot,
         operation: ApplicationOperation | None,
         subscriber_subnet_ref: str | None,
+        transition_pending: bool | None = None,
     ) -> dict[str, Any]:
         channels = dict(
             self.store.get_channels(application.application_id).get("channels") or {}
@@ -2780,7 +2782,8 @@ class ApplicationService:
             "prerelease_following": prerelease_following,
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
-            "runtime_admission": self._runtime_admission(application.application_id, edition, installation),
+            "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
+                                                        transition_pending=transition_pending),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
             "selected_edition": edition.to_dict() if edition else None,
             "edition_revision": runtime_channel.edition_revision,
@@ -2818,6 +2821,7 @@ class ApplicationService:
         subscriber_subnet_ref: str | None,
         channels: Mapping[str, Any],
         prepared_release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        transition_pending: bool | None = None,
     ) -> dict[str, Any]:
         """Build one bounded catalog row without expanding release closures."""
 
@@ -2923,7 +2927,8 @@ class ApplicationService:
             "prerelease_following": prerelease_following,
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
-            "runtime_admission": self._runtime_admission(application.application_id, edition, installation),
+            "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
+                                                        transition_pending=transition_pending),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
             "selected_edition": edition.to_dict() if edition else None,
             "edition_revision": runtime_channel.edition_revision,
@@ -3015,15 +3020,22 @@ class ApplicationService:
             subscription = self.store.get_subscription(application_id)
         except FileNotFoundError:
             subscription = None
-        read_channel = getattr(self.store, "read_application_runtime_channel", None)
-        if callable(read_channel):
-            runtime_channel = read_channel(application_id)
+        observe_channel = getattr(self.store, "observe_application_runtime_channel", None)
+        transition_pending = None
+        if callable(observe_channel):
+            observation = observe_channel(application_id)
+            runtime_channel = observation.snapshot
+            transition_pending = observation.transition_pending
         else:
             # Explicit historical adapter, not the native selected-edition path.
-            addressed = getattr(self.store, "list_application_runtime_selections", None)
-            values = addressed(application_id) if callable(addressed) else [
-                item for item in self.store.list_runtime_selections() if item.application_id == application_id]
-            runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
+            read_channel = getattr(self.store, "read_application_runtime_channel", None)
+            if callable(read_channel):
+                runtime_channel = read_channel(application_id)
+            else:
+                addressed = getattr(self.store, "list_application_runtime_selections", None)
+                values = addressed(application_id) if callable(addressed) else [
+                    item for item in self.store.list_runtime_selections() if item.application_id == application_id]
+                runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
         if summary and _operation_summaries is not None:
             operation = _operation_summaries.get(application_id)
         else:
@@ -3041,6 +3053,7 @@ class ApplicationService:
             runtime_channel=runtime_channel,
             operation=operation,
             subscriber_subnet_ref=subscriber_subnet_ref,
+            transition_pending=transition_pending,
             **reader_options,
         )
         if summary:
@@ -3108,8 +3121,11 @@ class ApplicationService:
             item.application_id: item for item in self.store.list_subscriptions()
         }
         read_channels = getattr(self.store, "runtime_channel_catalog_snapshot", None)
+        pending_application_ids = (set() if callable(getattr(self.store, "observe_application_runtime_channel", None))
+                                   else None)
         if callable(read_channels):
-            snapshots, _ = read_channels(include_pending=False)
+            snapshots, _ = read_channels(include_pending=False,
+                **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}))
             channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
         else:
             legacy: dict[str, list[RuntimeSelection]] = {}
@@ -3165,6 +3181,8 @@ class ApplicationService:
                     runtime_channel=runtime_channel,
                     operation=operations.get(application.application_id),
                     subscriber_subnet_ref=subscriber_subnet_ref,
+                    transition_pending=(application.application_id in pending_application_ids
+                                        if pending_application_ids is not None else None),
                     **reader_kwargs,
                 )
             )
