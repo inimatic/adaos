@@ -1,0 +1,461 @@
+{
+  "schema": "adaos.builder.semantic_prototype_candidate.v2",
+  "document_id": "cw-pm-semantic-reference",
+  "title": {
+    "en": "PM reference",
+    "ru": "?????? PM"
+  },
+  "layout": {
+    "pattern": "workbench",
+    "density": "comfortable",
+    "content_width": "fluid",
+    "scroll": "regions",
+    "regions": [
+      {
+        "id": "toolbar",
+        "role": "toolbar",
+        "priority": 60,
+        "scroll": "none",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0
+      },
+      {
+        "id": "result",
+        "role": "main",
+        "priority": 100,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": 300,
+        "preferred_px": 760,
+        "max_px": null,
+        "grow": 1
+      },
+      {
+        "id": "dialogue",
+        "role": "detail",
+        "priority": 60,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": 280,
+        "preferred_px": 340,
+        "max_px": null,
+        "grow": 0
+      },
+      {
+        "id": "goal",
+        "role": "detail",
+        "priority": 60,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": 280,
+        "preferred_px": 340,
+        "max_px": null,
+        "grow": 0
+      },
+      {
+        "id": "commands",
+        "role": "commands",
+        "priority": 60,
+        "scroll": "none",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0
+      }
+    ],
+    "workspace": {
+      "mode_switcher": {
+        "region_ref": "toolbar",
+        "initial_mode": "work",
+        "modes": [
+          {
+            "id": "work",
+            "label": {
+              "en": "Work",
+              "ru": "??????"
+            },
+            "region_refs": [
+              "toolbar",
+              "result",
+              "dialogue",
+              "commands"
+            ]
+          },
+          {
+            "id": "presentation",
+            "label": {
+              "en": "Presentation",
+              "ru": "???????????"
+            },
+            "region_refs": [
+              "toolbar",
+              "result",
+              "goal",
+              "commands"
+            ]
+          }
+        ]
+      },
+      "groups": [
+        {
+          "id": "results",
+          "region_ref": "result",
+          "title": {
+            "en": "Result review",
+            "ru": "???????? ??????????"
+          },
+          "layout": "section",
+          "gap": "sm",
+          "columns": null,
+          "expanded": null,
+          "members": [
+            {
+              "ref": "surface:executors",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:pm-operation",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:pm-site-operation",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:pm-metric",
+              "slot": "body"
+            }
+          ]
+        }
+      ],
+      "compact_peers": {
+        "id": "work-area",
+        "default_region_ref": "result",
+        "members": [
+          {
+            "region_ref": "result",
+            "label": {
+              "en": "Result",
+              "ru": "?????????"
+            }
+          },
+          {
+            "region_ref": "dialogue",
+            "label": {
+              "en": "Dialogue",
+              "ru": "??????"
+            }
+          },
+          {
+            "region_ref": "goal",
+            "label": {
+              "en": "Goal",
+              "ru": "????"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "resources": [],
+  "views": [],
+  "relationships": [],
+  "capability_surfaces": [
+    {
+      "id": "pm-dialogue",
+      "capability_ref": "ui.chat",
+      "region_role": "dialogue",
+      "title": {
+        "en": "Dialogue",
+        "ru": "??????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_conversation_fixture.v1",
+      "fixture": {
+        "conversation_id": "pm-dialogue-thread",
+        "agent_label": {
+          "en": "Fixture agent",
+          "ru": "????? ????????????"
+        },
+        "messages": [
+          {
+            "id": "question",
+            "sender": "user",
+            "text": {
+              "en": "Launch a first-customer demonstration",
+              "ru": "?????? ???????????? ??????? ???????"
+            },
+            "timestamp_ms": 1000
+          },
+          {
+            "id": "answer",
+            "sender": "assistant",
+            "text": {
+              "en": "Builder and Site Studio can run independently. Marketing is optional.",
+              "ru": "Builder ? Site Studio ??????????. ????????? ????????????."
+            },
+            "timestamp_ms": 2000
+          }
+        ]
+      },
+      "proof": {
+        "kind": "conversation_history",
+        "message_count": 2
+      }
+    },
+    {
+      "id": "pm-goal",
+      "capability_ref": "static.markdown",
+      "region_role": "goal",
+      "title": {
+        "en": "Launch goal",
+        "ru": "???? ???????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "fixture": {
+        "text": {
+          "en": "First qualified user. Demonstration only, not commercial revenue.",
+          "ru": "?????? ????????????????? ????????????. ????????????, ?? ???????."
+        }
+      },
+      "proof": {
+        "kind": "summary_present"
+      }
+    },
+    {
+      "id": "executors",
+      "capability_ref": "ui.list",
+      "region_role": "result",
+      "title": {
+        "en": "Parallel executors",
+        "ru": "???????????? ???????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_inspection_fixture.v1",
+      "fixture": {
+        "initial_selection_ref": "executor-app",
+        "items": [
+          {
+            "id": "executor-site",
+            "title": {
+              "en": "Site Studio",
+              "ru": "Site Studio"
+            },
+            "subtitle": {
+              "en": "Landing page result",
+              "ru": "????????? ?????"
+            },
+            "status": {
+              "en": "Ready for review",
+              "ru": "?????? ? ????????"
+            },
+            "current": false,
+            "eligible": true,
+            "reference": "site:landing/rev-12",
+            "evidence": {
+              "en": "Criterion: offer and contact",
+              "ru": "????????: ??????????? ? ???????"
+            }
+          },
+          {
+            "id": "executor-app",
+            "title": {
+              "en": "Builder",
+              "ru": "Builder"
+            },
+            "subtitle": {
+              "en": "Application result",
+              "ru": "????????? ??????????"
+            },
+            "status": {
+              "en": "Running",
+              "ru": "???????????"
+            },
+            "current": true,
+            "eligible": true,
+            "reference": "application:demo/rev-9",
+            "evidence": {
+              "en": "Criterion: multilingual workflow",
+              "ru": "????????: ???????????? ???????"
+            }
+          },
+          {
+            "id": "executor-video",
+            "title": {
+              "en": "Video marketing",
+              "ru": "?????-?????????"
+            },
+            "subtitle": {
+              "en": "Optional launch asset",
+              "ru": "?????????????? ????????"
+            },
+            "status": {
+              "en": "Input required",
+              "ru": "????? ??????"
+            },
+            "current": false,
+            "eligible": false,
+            "reference": "video:not-bound",
+            "evidence": null
+          }
+        ]
+      },
+      "proof": {
+        "kind": "inspection_selection",
+        "selected_ref": "executor-app",
+        "item_count": 3
+      },
+      "presentation": "cards",
+      "details_title": {
+        "en": "Inspected result",
+        "ru": "??????????????? ?????????"
+      }
+    },
+    {
+      "id": "pm-operation",
+      "capability_ref": "feedback.taskProgress",
+      "region_role": "result",
+      "title": {
+        "en": "Operation observation",
+        "ru": "?????????? ????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.task_progress.v1",
+      "fixture": {
+        "id": "operation-build-9",
+        "revision": 9,
+        "status": "running",
+        "label": {
+          "en": "Observe Builder result",
+          "ru": "????????? ????????? Builder"
+        },
+        "message": null,
+        "progress": null,
+        "stages": []
+      },
+      "proof": {
+        "kind": "operation_observation",
+        "status": "running"
+      }
+    },
+    {
+      "id": "pm-site-operation",
+      "capability_ref": "feedback.taskProgress",
+      "region_role": "result",
+      "title": {
+        "en": "Operation observation",
+        "ru": "?????????? ????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.task_progress.v1",
+      "fixture": {
+        "id": "operation-site-12",
+        "revision": 12,
+        "status": "completed",
+        "label": {
+          "en": "Observe Site result",
+          "ru": "????????? ????????? Site Studio"
+        },
+        "message": null,
+        "progress": null,
+        "stages": []
+      },
+      "proof": {
+        "kind": "operation_observation",
+        "status": "completed"
+      }
+    },
+    {
+      "id": "pm-metric",
+      "capability_ref": "visual.metricTile",
+      "region_role": "result",
+      "title": {
+        "en": "Observed executors",
+        "ru": "??????????? ???????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_metric_fixture.v1",
+      "fixture": {
+        "value": 3,
+        "label": {
+          "en": "Observed executors",
+          "ru": "??????????? ???????????"
+        },
+        "unit": null
+      },
+      "proof": {
+        "kind": "metric_value",
+        "value": 3
+      }
+    },
+    {
+      "id": "pm-next",
+      "capability_ref": "static.markdown",
+      "region_role": "commands",
+      "title": {
+        "en": "Review result",
+        "ru": "???????? ??????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "fixture": {
+        "text": {
+          "en": "Review exact result evidence; external acceptance, payment and publication are not bound.",
+          "ru": "???????? ??????? ??????????; ??????? ???????, ?????? ? ?????????? ?? ??????????."
+        }
+      },
+      "proof": {
+        "kind": "summary_present"
+      }
+    }
+  ],
+  "commands": [],
+  "representative_states": [],
+  "requirement_bindings": [
+    {
+      "requirement_ref": "residual:01",
+      "semantic_refs": [
+        {
+          "kind": "surface",
+          "id": "pm-dialogue"
+        },
+        {
+          "kind": "surface",
+          "id": "pm-goal"
+        },
+        {
+          "kind": "surface",
+          "id": "executors"
+        },
+        {
+          "kind": "surface",
+          "id": "pm-operation"
+        },
+        {
+          "kind": "surface",
+          "id": "pm-site-operation"
+        },
+        {
+          "kind": "surface",
+          "id": "pm-metric"
+        },
+        {
+          "kind": "surface",
+          "id": "pm-next"
+        }
+      ]
+    }
+  ],
+  "automation_requirements": [],
+  "capability_gaps": []
+}

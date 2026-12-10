@@ -1051,6 +1051,7 @@
         {"if": {"properties": {"type": {"const": "visual.imageCompare"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/imageCompareInputs"}}}},
         {"if": {"properties": {"type": {"const": "layout.group"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/groupInputs"}}}},
         {"if": {"properties": {"type": {"const": "feedback.taskProgress"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/taskProgressInputs"}}}},
+        {"if": {"required": ["inputs"], "properties": {"type": {"const": "ui.chat"}, "inputs": {"required": ["draftOnly"]}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/chatInputs"}}}},
         {"if": {"not": {"properties": {"type": {"const": "layout.group"}}}}, "then": {"not": {"required": ["children"]}}}
       ]
     },
@@ -1308,6 +1309,7 @@
           "items": { "$ref": "#/$defs/layoutRegion" }
         },
         "interaction": { "$ref": "#/$defs/layoutInteraction" },
+        "compactPeers": { "$ref": "#/$defs/layoutCompactPeers" },
         "variants": {
           "type": "array",
           "minItems": 1,
@@ -1343,12 +1345,27 @@
         "maxContentWidthPx": { "type": "integer", "minimum": 480, "maximum": 2400 },
         "scroll": { "enum": ["page", "regions"] },
         "regions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/layoutRegion" } },
-        "interaction": { "$ref": "#/$defs/layoutInteraction" }
+        "interaction": { "$ref": "#/$defs/layoutInteraction" },
+        "compactPeers": { "$ref": "#/$defs/layoutCompactPeers" }
       },
       "oneOf": [
         { "required": ["when"], "not": { "required": ["default"] } },
         { "properties": { "default": { "const": true } }, "required": ["default"], "not": { "required": ["when"] } }
       ]
+    },
+    "layoutCompactPeers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "regionIds", "defaultRegionId"],
+      "description": "A bounded exclusive compact peer group in a workbench. All members remain available side by side on wide surfaces; switching peers changes presentation only.",
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "regionIds": {
+          "type": "array", "minItems": 2, "maxItems": 8, "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "defaultRegionId": { "type": "string", "minLength": 1 }
+      }
     },
     "layoutRegion": {
       "type": "object",
@@ -1795,6 +1812,10 @@
           "description": "Queue interactive surface reads ahead of pending background reads while preserving the bounded single read lane."
         },
         "value": {},
+        "literal": {
+          "const": true,
+          "description": "Static value is inert literal data; do not resolve state/event/data expressions inside it."
+        },
         "resource": {
           "$ref": "#/$defs/id",
           "description": "Resource id from top-level resources when kind='resource'."
@@ -1862,6 +1883,10 @@
         {
           "if": { "properties": { "kind": { "const": "static" } } },
           "then": { "required": ["value"] }
+        },
+        {
+          "if": { "required": ["literal"] },
+          "then": { "properties": { "kind": { "const": "static" } } }
         },
         {
           "if": { "properties": { "kind": { "const": "resource" } } },
@@ -2052,6 +2077,12 @@
         "actionsPresentation": {"enum": ["inline", "autoOverflow"]},
         "variant": { "type": "string", "enum": ["list", "cards"] },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
+        "selectedStateKey": {
+          "type": "string", "minLength": 1,
+          "description": "Scoped page-state path holding the inspected record identity (or identities). Selection is changed only by a declared action, not by the marker."
+        },
+        "currentKey": { "$ref": "#/$defs/fieldPath" },
+        "disabledKey": { "$ref": "#/$defs/fieldPath" },
         "titleKey": { "$ref": "#/$defs/fieldPath" },
         "subtitleKey": { "$ref": "#/$defs/fieldPath" },
         "accentKey": { "$ref": "#/$defs/fieldPath" },
@@ -2792,6 +2823,7 @@
       "description": "Inputs for ui.chat. Multiline composers use Shift+Enter for a newline and Enter or Ctrl/Cmd+Enter for submit by default.",
       "properties": {
         "conversation": { "$ref": "#/$defs/conversationSurface" },
+        "draftOnly": { "const": true, "description": "Retain a scoped unsent draft without admitting send or a message effect." },
         "multiline": { "type": "boolean", "default": false },
         "composerRows": { "type": "integer", "minimum": 1, "maximum": 12, "default": 4 },
         "composerAutoGrow": { "type": "boolean", "default": true },
@@ -2814,6 +2846,8 @@
       "additionalProperties": true,
       "properties": {
         "selectedStateKey": { "type": "string", "minLength": 1 },
+        "selectionMatch": { "const": "exact", "description": "Resolve only the explicit scoped selection, never another row or the first keyed record." },
+        "itemIdKey": { "$ref": "#/$defs/fieldPath" },
         "stateKey": { "type": "string", "minLength": 1 },
         "fields": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
@@ -2824,7 +2858,8 @@
           "type": "string",
           "pattern": "^[0-9]+(?:\\.[0-9]+)?\\s*\\/\\s*[0-9]+(?:\\.[0-9]+)?$"
         }
-      }
+      },
+      "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } }]
     },
 
     "toggleInputs": {

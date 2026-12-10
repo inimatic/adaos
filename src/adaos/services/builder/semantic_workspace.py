@@ -1,0 +1,265 @@
+"""Bounded semantic workbench composition over the ordinary WebUI ABI.
+
+Only local presentation is constructed here. Existing view and capability
+surface owners, data sources, commands and their source refs are preserved.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+from collections.abc import Mapping
+from typing import Any
+
+from .workflow import BuilderWorkflowError
+
+
+WORKSPACE_DEFINITIONS = (
+    "workspaceId", "workspaceText", "workspaceComposition", "workspaceModeSwitcher",
+    "workspaceMode", "workspaceGroup", "workspaceMember", "workspaceCompactPeers",
+    "workspacePeerMember",
+)
+
+
+def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
+                               *, candidate_workspace: bool = False) -> None:
+    """Expose this additive grammar only for an accepted workspace design.
+
+    Existing provider requests retain their exact smaller layout vocabulary.
+    The raw/canonical schemas still admit the model-free reference witnesses.
+    """
+    layout = ((brief or {}).get("interface_context") or {}).get("layout") or {}
+    if not candidate_workspace and not isinstance(layout.get("workspace"), Mapping):
+        contract["$defs"]["layout"]["properties"].pop("workspace", None)
+        for name in WORKSPACE_DEFINITIONS:
+            contract["$defs"].pop(name, None)
+        for name in ("semanticRef", "coverageTarget"):
+            schema = contract["$defs"][name]
+            if name == "coverageTarget":
+                schema = schema["anyOf"][0]
+            kinds = schema["properties"]["kind"]["enum"]
+            schema["properties"]["kind"]["enum"] = [kind for kind in kinds if kind not in {"group", "mode"}]
+        return
+    contract["$defs"]["layout"]["required"].append("workspace")
+    # An accepted explicit design is not interchangeable with a shorthand
+    # legacy layout. Keep the provider's objects closed and fully specified.
+    contract["properties"]["layout"] = {"$ref": "#/$defs/layout"}
+    text = contract["$defs"]["workspaceText"]
+    text.pop("anyOf", None)
+    text["required"] = list(locales)
+    text["properties"] = {locale: text["properties"][locale] for locale in locales}
+
+
+def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Validate exact region/membership references, including each mode.
+
+    The accepted Brief design can be checked before source owners exist;
+    canonical admission must additionally supply their exact identities.
+    """
+    workspace = layout.get("workspace")
+    if not isinstance(workspace, Mapping):
+        return []
+    findings: list[dict[str, Any]] = []
+
+    def report(code: str, path: str, detail: str, refs: list[str] | None = None) -> None:
+        findings.append({"code": "semantic.workspace_" + code, "path": "$.layout.workspace" + path,
+                         "detail": detail, "semantic_refs": refs or []})
+
+    regions = {region["id"]: region for region in layout.get("regions") or []}
+    if not regions or layout.get("pattern") not in {"workbench", "split"}:
+        report("layout_required", "", "Workspace composition needs explicit workbench/split regions")
+        return findings
+    switcher, groups, peers = workspace["mode_switcher"], workspace["groups"], workspace["compact_peers"]
+    if not switcher and not groups and not peers:
+        report("empty", "", "An empty composition adds no admitted presentation")
+    mode_regions: list[tuple[str, set[str]]] = [("base", set(regions))]
+    if switcher:
+        nav_ref = switcher["region_ref"]
+        if regions.get(nav_ref, {}).get("role") != "toolbar":
+            report("navigation_region_invalid", ".mode_switcher.region_ref", "Mode controls need an existing toolbar region")
+        mode_ids = [mode["id"] for mode in switcher["modes"]]
+        if len(set(mode_ids)) != len(mode_ids) or switcher["initial_mode"] not in mode_ids:
+            report("mode_identity_invalid", ".mode_switcher", "Mode IDs must be unique, with an existing initial mode")
+        mode_regions = []
+        covered: set[str] = set()
+        for index, mode in enumerate(switcher["modes"]):
+            active = set(mode["region_refs"])
+            at = f".mode_switcher.modes[{index}]"
+            covered.update(active)
+            mode_regions.append((mode["id"], active))
+            if active - regions.keys() or nav_ref not in active:
+                report("mode_region_unreachable", at + ".region_refs", "Every mode must reference declared regions and retain the mode toolbar", [f"mode:{mode['id']}"])
+            primary = {ref for ref in active if regions.get(ref, {}).get("role") in {"main", "collection"}}
+            if len(primary) != 1 or (owners is not None and not any(owner.get("region_role") in primary for owner in owners.values())):
+                report("mode_primary_missing", at + ".region_refs", "Every mode needs one populated primary region", [f"mode:{mode['id']}"])
+        if set(regions) - covered:
+            report("region_never_reachable", ".mode_switcher.modes", f"Regions never reachable: {sorted(set(regions) - covered)}")
+    group_ids: set[str] = set()
+    grouped: set[str] = set()
+    for index, group in enumerate(groups):
+        at = f".groups[{index}]"
+        ref = f"group:{group['id']}"
+        if group["id"] in group_ids or group["region_ref"] not in regions:
+            report("group_identity_invalid", at, "Groups require a unique ID and declared region", [ref])
+        group_ids.add(group["id"])
+        if (group["layout"] == "grid") != (group["columns"] is not None):
+            report("group_columns_invalid", at + ".columns", "Only grid groups declare a column count", [ref])
+        if (group["layout"] == "disclosure") != (group["expanded"] is not None):
+            report("group_expansion_invalid", at + ".expanded", "Only disclosure groups declare initial expansion", [ref])
+        if not any(member["slot"] == "body" for member in group["members"]):
+            report("group_body_missing", at + ".members", "A group needs at least one body member", [ref])
+        for member_index, member in enumerate(group["members"]):
+            member_ref = member["ref"]
+            member_path = at + f".members[{member_index}].ref"
+            if member_ref in grouped:
+                report("member_duplicate", member_path, "A realization belongs to at most one group", [ref, member_ref])
+            grouped.add(member_ref)
+            if owners is not None:
+                owner = owners.get(member_ref)
+                if owner is None or owner.get("region_role") != group["region_ref"]:
+                    report("member_unresolved", member_path, "Group member must resolve to a surface/view in the same region", [ref, member_ref])
+                elif member_ref.startswith("view:") and (owner.get("surface") not in {None, "inline"} or owner.get("section")):
+                    report("member_composition_conflict", member_path, "Modal/section view ownership cannot be moved into a workspace group", [ref, member_ref])
+    if peers:
+        members = [member["region_ref"] for member in peers["members"]]
+        default = peers["default_region_ref"]
+        if len(set(members)) != len(members) or default not in members:
+            report("peer_identity_invalid", ".compact_peers", "Peer identities must be unique with a valid default")
+        for index, member in enumerate(members):
+            region = regions.get(member, {})
+            if (region.get("role") not in {"main", "collection", "detail", "inspector", "utility"}
+                    or region.get("wide") != "pane" or region.get("compact") != "stack"):
+                report("peer_region_invalid", f".compact_peers.members[{index}]", "Peer members must be body panes/compact stacks, not bands or disclosures")
+            if owners is not None and not any(owner.get("region_role") == member for owner in owners.values()):
+                report("peer_region_empty", f".compact_peers.members[{index}]", "Each peer must own content")
+        for mode_id, active in mode_regions:
+            available = active.intersection(members)
+            if (len(available) < 2 or default not in available
+                    or not any(regions.get(ref, {}).get("role") in {"main", "collection"} for ref in available)):
+                report("peer_mode_unreachable", ".compact_peers", f"Mode {mode_id!r} needs two reachable peers including the default and primary region")
+    return findings
+
+
+def workspace_refs(layout: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+    workspace = layout.get("workspace") or {}
+    return {
+        "group": {group["id"]: group["id"] for group in workspace.get("groups") or []},
+        "mode": {mode["id"]: mode["id"] for mode in (workspace.get("mode_switcher") or {}).get("modes") or []},
+    }
+
+
+def workspace_semantic_refs(layout: Mapping[str, Any]) -> set[str]:
+    return {f"{kind}:{identity}" for kind, entries in workspace_refs(layout).items() for identity in entries}
+
+
+def normalize_workspace_members(layout: Any, view_ids: Mapping[str, str], surface_ids: Mapping[str, str]) -> None:
+    if not isinstance(layout, dict):
+        return
+    for group in (layout.get("workspace") or {}).get("groups") or []:
+        for member in group["members"]:
+            kind, _, identity = member["ref"].partition(":")
+            identifiers = view_ids if kind == "view" else surface_ids
+            member["ref"] = kind + ":" + identifiers.get(identity, identity)
+
+
+def compile_workspace_layout(document: Mapping[str, Any], webui: dict[str, Any], source_map: dict[str, list[str]],
+                             dictionaries: dict[str, dict[str, str]], *, localize: Any) -> None:
+    workspace = document["layout"].get("workspace")
+    if not workspace:
+        return
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+    prefix = "ui.application.desktop.pageSchema"
+    widgets = page["widgets"]
+
+    def text(value, key):
+        return localize({"key": f"workspace.{document['document_id']}.{key}", **value}, dictionaries)
+
+    def widget_path(identifier):
+        return prefix + ".widgets.@" + identifier
+
+    def all_ids(items):
+        return {identifier for item in items for identifier in [item["id"], *all_ids(item.get("children") or [])]}
+
+    for group in workspace["groups"]:
+        group_id = "workspace-group-" + group["id"]
+        if group_id in all_ids(widgets):
+            raise BuilderWorkflowError(f"Workspace group collides with widget {group_id!r}")
+        by_id = {item["id"]: item for item in widgets}
+        child_ids: list[str] = []
+        children: list[dict[str, Any]] = []
+        for member in group["members"]:
+            kind, _, identity = member["ref"].partition(":")
+            # A view can have an owned toolbar or explicit open command. Keep
+            # those realizations with their view, rather than dropping them.
+            owned = {identity} if kind == "surface" else {identity, "queries-" + identity, "open-" + identity}
+            if identity not in by_id:
+                raise BuilderWorkflowError(f"Workspace member {member['ref']!r} has no inline realization")
+            for widget in widgets:
+                if widget["id"] not in owned:
+                    continue
+                if widget["area"] != group["region_ref"] or widget["id"] in child_ids:
+                    raise BuilderWorkflowError(f"Workspace member {member['ref']!r} has incompatible region or ownership")
+                child_ids.append(widget["id"])
+                children.append({**widget, "slot": member["slot"]})
+        index = min(i for i, widget in enumerate(widgets) if widget["id"] in child_ids)
+        title, title_i18n = text(group["title"], "group." + group["id"])
+        inputs = {"layout": group["layout"], "gap": group["gap"]}
+        if group["columns"] is not None:
+            inputs["columns"] = group["columns"]
+        if group["expanded"] is not None:
+            key = "workspace_group_" + hashlib.sha256(group["id"].encode()).hexdigest()[:16]
+            if key in page["initialState"]:
+                raise BuilderWorkflowError("Workspace group state key collides with existing local state")
+            page["initialState"][key] = group["expanded"]
+            inputs.update(expanded=group["expanded"], expandedStateKey=key)
+        parent = {"id": group_id, "type": "layout.group", "area": group["region_ref"],
+                  "title": title, "title_i18n": title_i18n, "inputs": inputs, "children": children}
+        widgets[:] = [widget for widget in widgets if widget["id"] not in child_ids]
+        widgets.insert(index, parent)
+        for child_id in child_ids:
+            old = widget_path(child_id)
+            new = widget_path(group_id) + ".children.@" + child_id
+            for references in source_map.values():
+                references[:] = [new + ref[len(old):] if ref == old or ref.startswith(old + ".") else ref for ref in references]
+        source_map["group:" + group["id"]] = [widget_path(group_id)] + [widget_path(group_id) + ".children.@" + child for child in child_ids]
+
+    layout = page["layout"]
+    peers = workspace["compact_peers"]
+    if peers:
+        labels = {member["region_ref"]: member["label"] for member in peers["members"]}
+        for region in layout["regions"]:
+            if region["id"] in labels:
+                label, localized = text(labels[region["id"]], "peer." + region["id"])
+                region.update(label=label, label_i18n=localized)
+        layout["compactPeers"] = {"id": peers["id"], "regionIds": list(labels), "defaultRegionId": peers["default_region_ref"]}
+        source_map["peer:" + peers["id"]] = [prefix + ".layout.compactPeers"]
+
+    switcher = workspace["mode_switcher"]
+    if not switcher:
+        return
+    key, identifier = "workspace_mode", "workspace-mode-switcher"
+    if key in page["initialState"] or identifier in all_ids(widgets):
+        raise BuilderWorkflowError("Workspace mode identity collides with an existing realization")
+    page["initialState"][key] = switcher["initial_mode"]
+    buttons, actions, variants = [], [], []
+    for mode in switcher["modes"]:
+        mode_id = mode["id"]
+        label, localized = text(mode["label"], "mode." + mode_id)
+        buttons.append({"id": mode_id, "label": label, "label_i18n": localized})
+        actions.append({"id": "mode-" + mode_id, "on": "click:" + mode_id,
+                        "type": "updateState", "params": {key: mode_id}})
+        active = set(mode["region_refs"])
+        variant = {name: copy.deepcopy(value) for name, value in layout.items() if name not in {"version", "variants", "regions", "compactPeers"}}
+        variant.update(id=mode_id, regions=[copy.deepcopy(region) for region in layout["regions"] if region["id"] in active])
+        if mode_id == switcher["initial_mode"]:
+            variant["default"] = True
+        else:
+            variant["when"] = f"$state.{key} === '{mode_id}'"
+        if peers:
+            variant["compactPeers"] = {**layout["compactPeers"], "regionIds": [item for item in layout["compactPeers"]["regionIds"] if item in active]}
+        variants.append(variant)
+        source_map["mode:" + mode_id] = [prefix + ".layout.variants.@" + mode_id,
+            widget_path(identifier) + ".inputs.buttons.@" + mode_id,
+            widget_path(identifier) + ".actions.@mode-" + mode_id]
+    layout["variants"] = variants
+    widgets.insert(0, {"id": identifier, "type": "ui.actions", "area": switcher["region_ref"],
+                       "inputs": {"variant": "tabs", "selectedStateKey": key, "buttons": buttons}, "actions": actions})

@@ -299,7 +299,7 @@ def task_candidate_findings(document, brief, *, previous=None):
                     constraint,owner='display_grammar')
             elif not any(view.get('resource_ref')==resource['id'] and field['id'] in view.get('field_refs', []) for view in views.values()):
                 add('task.field_display_meaning_not_visible','The source-owned field meaning has no visible field projection',constraint)
-        elif kind == "forbid_external" and document.get("capability_surfaces"):
+        elif kind == "forbid_external" and any(surface.get("binding_mode") != "fixture" for surface in document.get("capability_surfaces") or []):
             add("task.external_dependency_forbidden", "This source forbids external surfaces and dependencies", constraint)
         elif kind == "section_title":
             names = [text for view in views.values() for text in shown(view.get("section") or {})]

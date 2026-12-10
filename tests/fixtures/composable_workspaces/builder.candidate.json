@@ -1,0 +1,480 @@
+{
+  "schema": "adaos.builder.semantic_prototype_candidate.v2",
+  "document_id": "cw-builder-semantic-reference",
+  "title": {
+    "en": "Builder reference",
+    "ru": "?????? Builder"
+  },
+  "layout": {
+    "pattern": "workbench",
+    "density": "comfortable",
+    "content_width": "fluid",
+    "scroll": "regions",
+    "regions": [
+      {
+        "id": "toolbar",
+        "role": "toolbar",
+        "priority": 60,
+        "scroll": "none",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0
+      },
+      {
+        "id": "result",
+        "role": "main",
+        "priority": 100,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": 300,
+        "preferred_px": 760,
+        "max_px": null,
+        "grow": 1
+      },
+      {
+        "id": "dialogue",
+        "role": "detail",
+        "priority": 60,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": 280,
+        "preferred_px": 340,
+        "max_px": null,
+        "grow": 0
+      },
+      {
+        "id": "inspector",
+        "role": "inspector",
+        "priority": 60,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "sheet",
+        "min_px": 240,
+        "preferred_px": 300,
+        "max_px": null,
+        "grow": 0
+      },
+      {
+        "id": "commands",
+        "role": "commands",
+        "priority": 60,
+        "scroll": "none",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0
+      }
+    ],
+    "workspace": {
+      "mode_switcher": {
+        "region_ref": "toolbar",
+        "initial_mode": "basic",
+        "modes": [
+          {
+            "id": "basic",
+            "label": {
+              "en": "Basic",
+              "ru": "????????"
+            },
+            "region_refs": [
+              "toolbar",
+              "result",
+              "dialogue",
+              "commands"
+            ]
+          },
+          {
+            "id": "pro",
+            "label": {
+              "en": "Pro",
+              "ru": "????????????????"
+            },
+            "region_refs": [
+              "toolbar",
+              "result",
+              "dialogue",
+              "inspector",
+              "commands"
+            ]
+          }
+        ]
+      },
+      "groups": [
+        {
+          "id": "results",
+          "region_ref": "result",
+          "title": {
+            "en": "Result review",
+            "ru": "???????? ??????????"
+          },
+          "layout": "section",
+          "gap": "sm",
+          "columns": null,
+          "expanded": null,
+          "members": [
+            {
+              "ref": "surface:builder-authority",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:editions",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:builder-operation",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:builder-metric",
+              "slot": "body"
+            }
+          ]
+        }
+      ],
+      "compact_peers": {
+        "id": "work-area",
+        "default_region_ref": "result",
+        "members": [
+          {
+            "region_ref": "result",
+            "label": {
+              "en": "Result",
+              "ru": "?????????"
+            }
+          },
+          {
+            "region_ref": "dialogue",
+            "label": {
+              "en": "Dialogue",
+              "ru": "??????"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "resources": [],
+  "views": [],
+  "relationships": [],
+  "capability_surfaces": [
+    {
+      "id": "builder-dialogue",
+      "capability_ref": "ui.chat",
+      "region_role": "dialogue",
+      "title": {
+        "en": "Dialogue",
+        "ru": "??????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_conversation_fixture.v1",
+      "fixture": {
+        "conversation_id": "builder-dialogue-thread",
+        "agent_label": {
+          "en": "Fixture agent",
+          "ru": "????? ????????????"
+        },
+        "messages": [
+          {
+            "id": "question",
+            "sender": "user",
+            "text": {
+              "en": "Build a conference interpretation prototype",
+              "ru": "??????? ???????? ??????????? ????????"
+            },
+            "timestamp_ms": 1000
+          },
+          {
+            "id": "answer",
+            "sender": "assistant",
+            "text": {
+              "en": "The private Alpha is being checked. No release has been made.",
+              "ru": "??????????? ????????? alpha. ?????????? ?? ????."
+            },
+            "timestamp_ms": 2000
+          }
+        ]
+      },
+      "proof": {
+        "kind": "conversation_history",
+        "message_count": 2
+      }
+    },
+    {
+      "id": "builder-authority",
+      "capability_ref": "static.markdown",
+      "region_role": "result",
+      "title": {
+        "en": "Independent edition facts",
+        "ru": "??????????? ????? ? ???????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "fixture": {
+        "text": {
+          "en": "Working: revision:work-r2. Desktop: revision:old-r1. Public Beta v0.1.0; Public Stable v0.1.1.",
+          "ru": "???????: revision:work-r2. ??????? ????: revision:old-r1. ????????? beta v0.1.0; ????????? stable v0.1.1."
+        }
+      },
+      "proof": {
+        "kind": "summary_present"
+      }
+    },
+    {
+      "id": "editions",
+      "capability_ref": "ui.list",
+      "region_role": "result",
+      "title": {
+        "en": "Editions",
+        "ru": "??????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_inspection_fixture.v1",
+      "fixture": {
+        "initial_selection_ref": "artifact-work-r2",
+        "items": [
+          {
+            "id": "artifact-old-r1",
+            "title": {
+              "en": "Private Beta v0.1.0",
+              "ru": "????????? beta v0.1.0"
+            },
+            "subtitle": {
+              "en": "On your Desktop",
+              "ru": "?? ??????? ?????"
+            },
+            "status": {
+              "en": "Trial completed",
+              "ru": "??????? ???????? ?????????"
+            },
+            "current": false,
+            "eligible": true,
+            "reference": "revision:old-r1",
+            "evidence": {
+              "en": "Trial verdict for old-r1",
+              "ru": "??????? ??? old-r1"
+            }
+          },
+          {
+            "id": "artifact-work-r2",
+            "title": {
+              "en": "Private Alpha v0.2.0",
+              "ru": "????????? alpha v0.2.0"
+            },
+            "subtitle": {
+              "en": "Current working artifact",
+              "ru": "??????? ??????? ?????????"
+            },
+            "status": {
+              "en": "Verification in progress",
+              "ru": "???? ????????"
+            },
+            "current": true,
+            "eligible": true,
+            "reference": "revision:work-r2",
+            "evidence": {
+              "en": "Check receipt for work-r2",
+              "ru": "???????? ??? work-r2"
+            }
+          },
+          {
+            "id": "artifact-future-r3",
+            "title": {
+              "en": "Private Stable (unavailable)",
+              "ru": "????????? stable ??????????"
+            },
+            "subtitle": {
+              "en": "No decision made",
+              "ru": "??? ???????"
+            },
+            "status": {
+              "en": "Not available",
+              "ru": "??????????"
+            },
+            "current": false,
+            "eligible": false,
+            "reference": "revision:future-r3",
+            "evidence": null
+          }
+        ]
+      },
+      "proof": {
+        "kind": "inspection_selection",
+        "selected_ref": "artifact-work-r2",
+        "item_count": 3
+      },
+      "presentation": "list",
+      "details_title": {
+        "en": "Inspected result",
+        "ru": "??????????????? ?????????"
+      }
+    },
+    {
+      "id": "builder-operation",
+      "capability_ref": "feedback.taskProgress",
+      "region_role": "result",
+      "title": {
+        "en": "Operation observation",
+        "ru": "?????????? ????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.task_progress.v1",
+      "fixture": {
+        "id": "operation-work-r2",
+        "revision": 2,
+        "status": "running",
+        "label": {
+          "en": "Validate work-r2",
+          "ru": "????????? work-r2"
+        },
+        "message": null,
+        "progress": {
+          "completed": 1,
+          "total": 3,
+          "unit": null
+        },
+        "stages": [
+          {
+            "id": "compile",
+            "label": {
+              "en": "Compile",
+              "ru": "??????????"
+            },
+            "status": "completed"
+          },
+          {
+            "id": "verify",
+            "label": {
+              "en": "Verify",
+              "ru": "????????"
+            },
+            "status": "running"
+          },
+          {
+            "id": "review",
+            "label": {
+              "en": "Review",
+              "ru": "???????"
+            },
+            "status": "pending"
+          }
+        ]
+      },
+      "proof": {
+        "kind": "operation_observation",
+        "status": "running"
+      }
+    },
+    {
+      "id": "builder-metric",
+      "capability_ref": "visual.metricTile",
+      "region_role": "result",
+      "title": {
+        "en": "Checks completed",
+        "ru": "??????????? ????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_metric_fixture.v1",
+      "fixture": {
+        "value": 1,
+        "label": {
+          "en": "Checks completed",
+          "ru": "??????????? ????????"
+        },
+        "unit": {
+          "en": "of 3",
+          "ru": "?? 3"
+        }
+      },
+      "proof": {
+        "kind": "metric_value",
+        "value": 1
+      }
+    },
+    {
+      "id": "builder-pro",
+      "capability_ref": "static.markdown",
+      "region_role": "inspector",
+      "title": {
+        "en": "Pro inspector",
+        "ru": "???????????????? ?????????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "fixture": {
+        "text": {
+          "en": "Source and permission evidence. Actual Preview and Trial are not bound.",
+          "ru": "???????? ??? ? ??????????. ???????? Preview ? ??????? ????? ?? ??????????."
+        }
+      },
+      "proof": {
+        "kind": "summary_present"
+      }
+    },
+    {
+      "id": "builder-next",
+      "capability_ref": "static.markdown",
+      "region_role": "commands",
+      "title": {
+        "en": "Next decision",
+        "ru": "????????? ???????"
+      },
+      "binding_mode": "fixture",
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "fixture": {
+        "text": {
+          "en": "Pending acceptance is unavailable: no real owner decision or invitation is bound.",
+          "ru": "??????? ??????????: ??? ????????? ??????? ????????? ??? ???????????."
+        }
+      },
+      "proof": {
+        "kind": "summary_present"
+      }
+    }
+  ],
+  "commands": [],
+  "representative_states": [],
+  "requirement_bindings": [
+    {
+      "requirement_ref": "residual:01",
+      "semantic_refs": [
+        {
+          "kind": "surface",
+          "id": "builder-dialogue"
+        },
+        {
+          "kind": "surface",
+          "id": "builder-authority"
+        },
+        {
+          "kind": "surface",
+          "id": "editions"
+        },
+        {
+          "kind": "surface",
+          "id": "builder-operation"
+        },
+        {
+          "kind": "surface",
+          "id": "builder-metric"
+        },
+        {
+          "kind": "surface",
+          "id": "builder-pro"
+        },
+        {
+          "kind": "surface",
+          "id": "builder-next"
+        }
+      ]
+    }
+  ],
+  "automation_requirements": [],
+  "capability_gaps": []
+}

@@ -299,15 +299,301 @@
     "interfaceLayout": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["pattern", "density", "content_width", "scroll", "regions"],
+      "required": [
+        "pattern",
+        "density",
+        "content_width",
+        "scroll",
+        "regions"
+      ],
       "properties": {
-        "pattern": { "enum": ["flow", "split", "grid", "focus_detail", "workbench"] },
-        "density": { "enum": ["compact", "comfortable"] },
-        "content_width": { "enum": ["fluid", "reading", "wide"] },
-        "scroll": { "enum": ["page", "regions"] },
+        "pattern": {
+          "enum": [
+            "flow",
+            "split",
+            "grid",
+            "focus_detail",
+            "workbench"
+          ]
+        },
+        "density": {
+          "enum": [
+            "compact",
+            "comfortable"
+          ]
+        },
+        "content_width": {
+          "enum": [
+            "fluid",
+            "reading",
+            "wide"
+          ]
+        },
+        "scroll": {
+          "enum": [
+            "page",
+            "regions"
+          ]
+        },
         "regions": {
-          "type": "array", "minItems": 1, "maxItems": 8,
-          "items": { "$ref": "#/$defs/interfaceRegion" }
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/interfaceRegion"
+          }
+        },
+        "workspace": {
+          "$ref": "#/$defs/workspaceComposition"
+        }
+      }
+    },
+    "workspaceId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "workspaceText": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "en"
+          ]
+        },
+        {
+          "required": [
+            "ru"
+          ]
+        }
+      ],
+      "properties": {
+        "en": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ru": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      }
+    },
+    "workspaceComposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode_switcher",
+        "groups",
+        "compact_peers"
+      ],
+      "properties": {
+        "mode_switcher": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/workspaceModeSwitcher"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "groups": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/workspaceGroup"
+          }
+        },
+        "compact_peers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/workspaceCompactPeers"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "workspaceModeSwitcher": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "region_ref",
+        "initial_mode",
+        "modes"
+      ],
+      "properties": {
+        "region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "initial_mode": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "modes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/$defs/workspaceMode"
+          }
+        }
+      }
+    },
+    "workspaceMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "region_refs"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "label": {
+          "$ref": "#/$defs/workspaceText"
+        },
+        "region_refs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/interfaceId"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "workspaceGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "region_ref",
+        "title",
+        "layout",
+        "gap",
+        "columns",
+        "expanded",
+        "members"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "title": {
+          "$ref": "#/$defs/workspaceText"
+        },
+        "layout": {
+          "enum": [
+            "stack",
+            "section",
+            "row",
+            "grid",
+            "disclosure"
+          ]
+        },
+        "gap": {
+          "enum": [
+            "none",
+            "xs",
+            "sm",
+            "md",
+            "lg"
+          ]
+        },
+        "columns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 6
+        },
+        "expanded": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/workspaceMember"
+          }
+        }
+      }
+    },
+    "workspaceMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "slot"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "pattern": "^(view|surface):[A-Za-z][A-Za-z0-9_.-]*$"
+        },
+        "slot": {
+          "enum": [
+            "header",
+            "body",
+            "footer"
+          ]
+        }
+      }
+    },
+    "workspaceCompactPeers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "default_region_ref",
+        "members"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "default_region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "members": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/workspacePeerMember"
+          }
+        }
+      }
+    },
+    "workspacePeerMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "region_ref",
+        "label"
+      ],
+      "properties": {
+        "region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "label": {
+          "$ref": "#/$defs/workspaceText"
         }
       }
     },

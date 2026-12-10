@@ -583,9 +583,10 @@ def get_descriptor_item(
     item_mapping = dict(item) if isinstance(item, Mapping) else {"value": item}
     if expected_source_digest is not None:
         observed = (item_mapping.get("component_contract") or {}).get("provenance", {}).get("source_digest")
+        semantic_surface = (item_mapping.get("semantic_surface_contract") or {}).get("provenance", {}).get("source_digest")
         if token == 'sdk_metadata':
             observed = _fingerprint(item_mapping)
-        if observed != expected_source_digest:
+        if expected_source_digest not in {observed, semantic_surface}:
             raise ValueError("descriptor.contract_snapshot_incompatible")
     contract = (
         dict(item_mapping.get("contract") or {})
@@ -635,6 +636,8 @@ def get_descriptor_item(
         "description": _fingerprint({"description": str(item_mapping.get("description") or "")}),
         "component_declaration": (item_mapping.get("component_contract") or {}).get("provenance", {}).get("source_digest"),
     }
+    if item_mapping.get("semantic_surface_contract"):
+        source_digests["semantic_surface_declaration"] = item_mapping["semantic_surface_contract"]["provenance"]["source_digest"]
     receipt = {
         "schema": "adaos.descriptor.item_receipt.v1",
         "descriptor_id": token,

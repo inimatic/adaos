@@ -41,12 +41,14 @@ def compiler_digest():
         'prototype_additive_evolution.py'))
     paths.extend(abi / name for name in ('builder.prototype_brief.v1.schema.json', 'builder.task_interpretation.v1.schema.json',
         'builder.semantic_prototype_candidate.v1.schema.json', 'builder.semantic_prototype_candidate.v2.schema.json'))
-    paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.component_contract.v1.schema.json',
+    paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.workspace_observation.contract.v1.json',
+                  abi / 'ui.component_contract.v1.schema.json', abi / 'webui.v1.schema.json', abi / 'ui.task_progress.v1.schema.json',
                   source.parent / 'ui_component_contracts.py'])
-    from adaos.services.ui_component_contracts import project_component_contract
+    from adaos.services.ui_component_contracts import project_component_contract, project_workspace_component_contract
     from adaos.services.webui_interaction import webui_interaction_policy
     return digest({**{str(path.relative_to(source.parents[1])): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths},
         'selected_component_declaration': project_component_contract()['provenance']['source_digest'],
+        'selected_workspace_declaration': project_workspace_component_contract()['provenance'],
         'webui_interaction_policy': webui_interaction_policy()['source_digest']})
 
 

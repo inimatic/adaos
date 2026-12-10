@@ -18,6 +18,7 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.webui_interaction import webui_interaction_identity
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "abi" / "ui.collection_editor.contract.v1.json"
+WORKSPACE_CONTRACT_PATH = CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.json")
 _DECLARATION_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar("component_declaration_scope", default=None)
 
 
@@ -28,6 +29,63 @@ def load_component_contract() -> dict[str, Any]:
     content = CONTRACT_PATH.read_text(encoding="utf-8")
     schema_content = CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json").read_text(encoding="utf-8")
     return copy.deepcopy(_validated_source(content, schema_content))
+
+
+def load_workspace_component_contract() -> dict[str, Any]:
+    """The separately owned, bounded functional-surface/composition family."""
+    return copy.deepcopy(_validated_source(
+        WORKSPACE_CONTRACT_PATH.read_text(encoding="utf-8"),
+        CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json").read_text(encoding="utf-8"),
+    ))
+
+
+def _surface_grammar(contract: Mapping[str, Any]) -> dict[str, Any]:
+    mappings = contract.get("surface_mappings") or {}
+    if not mappings:
+        return {}
+    texts = tuple(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8")
+                  for name in ("webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json"))
+    return copy.deepcopy(_surface_grammar_cached(json.dumps(mappings, sort_keys=True), *texts))
+
+
+@lru_cache(maxsize=8)
+def _surface_grammar_cached(mappings_json: str, canonical_schema: str, candidate_schema: str) -> dict[str, Any]:
+    mappings = json.loads(mappings_json)
+    schemas = {"webui.semantic.v2.schema.json": json.loads(canonical_schema),
+               "builder.semantic_prototype_candidate.v2.schema.json": json.loads(candidate_schema)}
+    result = {}
+    for capability, mapping in mappings.items():
+        closures = {}
+        for name, schema in schemas.items():
+            definitions = schema["$defs"]
+            definition = definitions.get(mapping["definition"], {})
+            props = definition.get("properties", {})
+            if (props.get("capability_ref", {}).get("const") != capability
+                    or props.get("binding_contract", {}).get("const") != mapping["binding_contract"]
+                    or props.get("binding_mode", {}).get("const") not in mapping["binding_modes"]
+                    or props.get("fixture", {}).get("$ref") != "#/$defs/" + mapping["fixture_shape"]
+                    or props.get("proof", {}).get("$ref") != "#/$defs/" + mapping["proof_shape"]):
+                raise ValueError("component_contract.surface_schema_incompatible:" + capability)
+            closure = {}
+            def visit(value):
+                if isinstance(value, Mapping):
+                    ref = value.get("$ref")
+                    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                        target = ref.removeprefix("#/$defs/")
+                        if target not in definitions:
+                            raise ValueError("component_contract.surface_schema_unresolved:" + target)
+                        if target not in closure:
+                            closure[target] = definitions[target]
+                            visit(definitions[target])
+                    for child in value.values():
+                        visit(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        visit(child)
+            visit({"$ref": "#/$defs/" + mapping["definition"]})
+            closures[name] = closure
+        result[capability] = copy.deepcopy({**mapping, "grammar_digest": canonical_payload_digest(closures)})
+    return result
 
 
 @contextmanager
@@ -90,6 +148,10 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("component_contract.alternative_mismatch")
         if "choice" in mapping and mapping["choice"]["default"] not in mapping["alternatives"]:
             raise ValueError("component_contract.choice_default_unavailable")
+    for capability, surface in (result.get("surface_mappings") or {}).items():
+        if capability not in set(ids) | set(result["realizations"]) or surface["mapping_id"] not in mapping_ids:
+            raise ValueError("component_contract.surface_realization_unresolved")
+    _surface_grammar(result)
     return result
 
 
@@ -100,6 +162,9 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                   "version": contract["version"], "source_digest": source_digest,
                   "projection_version": contract["projection_version"],
                   "applicability": contract["applicability"]}
+    surface_contracts = _surface_grammar(contract)
+    if surface_contracts:
+        provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -111,6 +176,9 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
         realization_refs = {ref for mapping in content["mappings"] for ref in mapping["required"]}
         content["realizations"] = {ref: item for ref, item in contract["realizations"].items() if ref in realization_refs}
         content["input_shapes"] = {name: contract["input_shapes"][ref] for name, ref in contract["shape_refs"].get(identity, {}).items()}
+        if surface_contracts:
+            content["semantic_surfaces"] = {capability: surface for capability, surface in surface_contracts.items()
+                if any(mapping["id"] == surface["mapping_id"] for mapping in content["mappings"])}
         locator = {"descriptor_id": "ui_capability_catalog", "item_id": identity,
                    "expected_source_digest": source_digest}
         units.append({"id": identity, "provenance": copy.deepcopy(provenance), "locator": locator,
@@ -119,7 +187,29 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
     return {"schema": "adaos.ui.component_projections.v1", "provenance": provenance,
             "field_types": contract["field_types"], "validation_index": {unit["id"]: unit["content"] for unit in units},
             "retrieval_units": units, "mappings": contract["mappings"], "fixtures": contract["fixtures"],
-            "discovery_policy": contract["discovery_policy"]}
+            "discovery_policy": contract["discovery_policy"],
+            **({"semantic_surfaces": surface_contracts} if surface_contracts else {})}
+
+
+def project_workspace_component_contract() -> dict[str, Any]:
+    paths = (WORKSPACE_CONTRACT_PATH, CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json"),
+             CONTRACT_PATH.with_name("webui.semantic.v2.schema.json"), CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json"))
+    return copy.deepcopy(_workspace_projection_cached(*(path.read_text(encoding="utf-8") for path in paths)))
+
+
+@lru_cache(maxsize=8)
+def _workspace_projection_cached(content: str, schema: str, canonical_schema: str, candidate_schema: str) -> dict[str, Any]:
+    # Schema texts are part of the key, not merely the declaration's version.
+    return project_component_contract(_validated_source(content, schema))
+
+
+def component_family_projections() -> list[dict[str, Any]]:
+    """No duplicate component IDs: cross-family mappings reference realizations."""
+    projections = [project_component_contract(), project_workspace_component_contract()]
+    ids = [unit["id"] for projection in projections for unit in projection["retrieval_units"]]
+    if len(ids) != len(set(ids)):
+        raise ValueError("component_contract.family_component_duplicate")
+    return projections
 
 
 def semantic_realization_choices() -> dict[str, Any]:
@@ -174,7 +264,7 @@ def component_registration_types(value: Mapping[str, Any] | None = None) -> str:
                   "export type ContractWidgetType = " + " | ".join(repr(item["id"]) for item in components),
                   "export type ContractWidgetInputs = {"])
     for item in components:
-        types = {"array": "readonly unknown[]", "boolean": "boolean", "string": "string", "number": "number"}
+        types = {"array": "readonly unknown[]", "boolean": "boolean", "string": "string", "number": "number", "object": "Record<string, unknown>"}
         refs = contract["shape_refs"].get(item["id"], {})
         props = "; ".join(f"{name}{'' if name in item['required_inputs'] else '?'}: {('readonly ' + refs[name] + '[]') if name in refs else types[kind]}" for name, kind in item["properties"].items())
         lines.append(f"  '{item['id']}': {{ {props} }}")
@@ -184,7 +274,23 @@ def component_registration_types(value: Mapping[str, Any] | None = None) -> str:
     lines.extend(["}", "", "export const CONTRACT_WIDGET_REGISTRY: Record<ContractWidgetType, WidgetRegistryEntry> = {"])
     for item in components:
         lines.append(f"  '{item['id']}': {{ component: {item['implementation']} }},")
-    return "\n".join([*lines, "}", ""])
+    lines.append("}")
+    if value is None:
+        # Some renderers are registered by an existing generic/compatibility
+        # owner. Verify their registration and expose typed family inputs,
+        # rather than creating duplicate registry entries or eager imports.
+        workspace = project_workspace_component_contract()
+        entries = list(workspace["validation_index"].values())
+        lines.extend(["", "export const WORKSPACE_COMPONENT_CONTRACT_PROVENANCE = " + json.dumps(workspace["provenance"], separators=(",", ":")) + " as const",
+                      "export const WORKSPACE_CONTRACT_REGISTRATION = " + json.dumps({item["id"]: {
+                          key: item[key] for key in ("implementation", "module", "loading", "registration")
+                      } for item in entries}, separators=(",", ":")) + " as const",
+                      "export type WorkspaceContractWidgetInputs = {"])
+        for item in entries:
+            props = "; ".join(f"{name}?: {types[kind]}" for name, kind in item["properties"].items())
+            lines.append(f"  '{item['id']}': {{ {props} }}")
+        lines.append("}")
+    return "\n".join([*lines, ""])
 
 
 def discovery_policy_text(*, available: bool | None) -> str:
@@ -206,6 +312,12 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
     declared = builder.get("component_contract")
     if declared is not None and declared != project_component_contract()["provenance"]:
         findings.append({"code": "component.projection_snapshot_incompatible", "severity": "error", "path": "$.ui.application.desktop.pageSchema.meta.builder.component_contract", "message": "Rebuild this projection under a new explicit admission; retain the running snapshot."})
+    declared_workspace = builder.get("workspace_component_contract")
+    if declared_workspace is not None:
+        workspace = project_workspace_component_contract()
+        if declared_workspace != workspace["provenance"]:
+            findings.append({"code": "component.workspace_snapshot_incompatible", "severity": "error", "path": "$.ui.application.desktop.pageSchema.meta.builder.workspace_component_contract", "message": "Rebuild under the explicitly admitted workspace family; retain old snapshots."})
+        index = {**index, **workspace["validation_index"]}
     interaction = builder.get("interaction_contract")
     if interaction is not None and interaction != webui_interaction_identity():
         findings.append({
@@ -241,9 +353,10 @@ def lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any]) -> d
     """Retain source/member relations; lowering is not behavioral certification."""
     projection = project_component_contract()
     application = webui["ui"]["application"]
-    widgets = application["desktop"]["pageSchema"]["widgets"]
+    from adaos.services.ui_widget_inputs import flatten_widgets
+    widgets = flatten_widgets(application["desktop"]["pageSchema"]["widgets"])
     widgets = [*widgets, *[widget for modal in (application.get("modals") or {}).values()
-                          for widget in (modal.get("schema") or {}).get("widgets", [])]]
+                          for widget in flatten_widgets((modal.get("schema") or {}).get("widgets", []))]]
     by_id = {widget["id"]: widget for widget in widgets}
     mappings = {mapping["id"]: mapping for mapping in projection["mappings"]}
     rows = []
@@ -382,7 +495,86 @@ def lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any]) -> d
             record('command.collection_opener', ['command:' + command['id'], 'view:' + expected,
                    'view:' + editor_view['id']], [{'ref': 'ui.table', 'widget_id': expected},
                    {'ref': 'ui.form', 'widget_id': editor_view['id']}])
-    return {"schema": "adaos.ui.contract_lowering_receipt.v1", "source": projection["provenance"], "relations": rows}
+    result = {"schema": "adaos.ui.contract_lowering_receipt.v1", "source": projection["provenance"], "relations": rows}
+    workspace = _workspace_lowering_receipt(document, webui, by_id)
+    if workspace is not None:
+        result["workspace_family"] = workspace
+    return result
+
+
+def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
+    surfaces = [surface for surface in document.get("capability_surfaces") or [] if surface.get("capability_ref") != "visual.sitePreview"]
+    composition = (document.get("layout") or {}).get("workspace")
+    if not surfaces and not composition:
+        return None
+    projection = project_workspace_component_contract()
+    mappings = {item["id"]: item for item in projection["mappings"]}
+    relations = []
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+
+    def record(mapping_id, refs, members):
+        declaration = mappings[mapping_id]
+        if not set(declaration["required"]) <= {member["ref"] for member in members}:
+            raise ValueError("component.workspace_required_realization_missing:" + mapping_id)
+        relations.append({"mapping_id": mapping_id, "source_refs": refs, "required_members": members,
+                          "observable_obligations": declaration["obligations"], "status": "lowered_requires_independent_conformance"})
+
+    def widget_member(identifier, kind):
+        widget = by_id.get(identifier)
+        if not widget or widget.get("type") != kind:
+            raise ValueError("component.workspace_widget_missing:" + identifier)
+        return {"ref": kind, "widget_id": identifier}
+
+    for surface in surfaces:
+        identity, capability = surface["id"], surface["capability_ref"]
+        contract = projection["semantic_surfaces"][capability]
+        if surface.get("binding_mode") != "fixture" or surface.get("binding_contract") != contract["binding_contract"]:
+            raise ValueError("component.workspace_binding_incompatible:" + identity)
+        if capability == "ui.list":
+            members = [widget_member(identity, "layout.group"), widget_member(identity + "-collection", "ui.list"),
+                       widget_member(identity + "-inspection", "item.details"), {"ref": "client.local_state"}]
+            collection, details = by_id[identity + "-collection"], by_id[identity + "-inspection"]
+            cursor = collection.get("inputs", {}).get("selectedStateKey")
+            if (not cursor or details.get("inputs", {}).get("selectedStateKey") != cursor
+                    or details.get("inputs", {}).get("selectionMatch") != "exact"
+                    or collection.get("actions") != [{"on": "select", "type": "updateState", "params": {cursor: "$event.id"}}]
+                    or details.get("actions")):
+                raise ValueError("component.workspace_inspection_authority_changed:" + identity)
+            realized = [collection, details]
+        else:
+            members = [widget_member(identity, capability)]
+            realized = [by_id[identity]]
+            if realized[0].get("actions"):
+                raise ValueError("component.workspace_fixture_effect_not_admitted:" + identity)
+        for widget in realized:
+            source = widget.get("dataSource") or {}
+            if source.get("kind") != "static" or source.get("literal") is not True:
+                raise ValueError("component.workspace_fixture_not_literal:" + identity)
+        record(contract["mapping_id"], ["surface:" + identity], members)
+
+    if composition:
+        for group in composition["groups"]:
+            identifier = "workspace-group-" + group["id"]
+            parent = widget_member(identifier, "layout.group")
+            children = {widget["id"] for widget in by_id[identifier].get("children") or []}
+            if not {item["ref"].partition(":")[2] for item in group["members"]} <= children:
+                raise ValueError("component.workspace_group_membership_changed:" + group["id"])
+            record("workspace.group", ["group:" + group["id"], *[item["ref"] for item in group["members"]]], [parent])
+        if composition["mode_switcher"]:
+            modes = composition["mode_switcher"]["modes"]
+            control = widget_member("workspace-mode-switcher", "ui.actions")
+            actions = by_id["workspace-mode-switcher"].get("actions") or []
+            expected = {mode["id"] for mode in modes}
+            if ({variant["id"] for variant in page["layout"].get("variants") or []} != expected
+                    or {action.get("params", {}).get("workspace_mode") for action in actions} != expected
+                    or any(action.get("type") != "updateState" or set(action.get("params", {})) != {"workspace_mode"} for action in actions)):
+                raise ValueError("component.workspace_mode_realization_changed")
+            record("workspace.mode", ["mode:" + mode["id"] for mode in modes], [control, {"ref": "client.local_state"}])
+        if composition["compact_peers"]:
+            if page["layout"].get("compactPeers", {}).get("id") != composition["compact_peers"]["id"]:
+                raise ValueError("component.workspace_peer_realization_missing")
+            record("workspace.compact_peers", ["peer:" + composition["compact_peers"]["id"]], [{"ref": "client.workspace_layout"}])
+    return {"source": projection["provenance"], "relations": relations}
 
 
 def command_obligations(command: Mapping[str, Any]) -> dict[str, Any]:

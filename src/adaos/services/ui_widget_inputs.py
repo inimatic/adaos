@@ -64,7 +64,7 @@ def static_widget_data_findings(document: Mapping[str, Any]) -> list[dict[str, A
                     break
                 source = widget.get('dataSource') or {}
                 if (widget.get('type') != 'feedback.taskProgress' or not isinstance(source, Mapping)
-                        or source.get('kind') != 'static' or dynamic(source.get('value'))):
+                        or source.get('kind') != 'static' or (source.get('literal') is not True and dynamic(source.get('value')))):
                     continue
                 record = source.get('value')
                 rows = record if isinstance(record, list) else record.get('items') if isinstance(record, Mapping) else None

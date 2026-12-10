@@ -36,6 +36,52 @@ LAYOUT_PRESENTATIONS = frozenset(
 )
 
 
+def compact_peer_findings(config: Mapping[str, Any], widgets: list[Any], *, report, path: str = "") -> None:
+    """Check the cross-references of an explicitly opted-in compact group.
+
+    A group can hide only existing body peers and never a toolbar/status/
+    command band. Legacy layouts without the declaration retain their behavior.
+    """
+    if "compactPeers" not in config:
+        return
+    prefix = path + ".compactPeers"
+    peers = config.get("compactPeers")
+    if not isinstance(peers, Mapping):
+        report("ui.layout.compact_peers_invalid", prefix, "Compact peers must be an object")
+        return
+    if config.get("pattern") not in {"workbench", "master-detail", "collection-detail"}:
+        report("ui.layout.compact_peers_pattern", prefix, "Compact peers require a shared split/workbench layout")
+    members = peers.get("regionIds")
+    if (not isinstance(members, list) or not 2 <= len(members) <= 8
+            or any(not isinstance(member, str) or not member for member in members)
+            or len(set(members)) != len(members)):
+        report("ui.layout.compact_peers_invalid", prefix + ".regionIds", "Declare 2–8 distinct region identities")
+        return
+    if peers.get("defaultRegionId") not in members:
+        report("ui.layout.compact_peer_default_unknown", prefix + ".defaultRegionId", "Default must be a group member")
+    regions = {region.get("id"): region for region in config.get("regions") or []
+               if isinstance(region, Mapping) and isinstance(region.get("id"), str)}
+    populated = {widget.get("area") for widget in widgets
+                 if isinstance(widget, Mapping) and isinstance(widget.get("area"), str)}
+    has_primary = False
+    for index, member in enumerate(members):
+        region = regions.get(member)
+        at = f"{prefix}.regionIds[{index}]"
+        if region is None or member not in populated:
+            report("ui.layout.compact_peer_unreachable", at, f"Compact peer {member!r} must be a populated region of this layout")
+            continue
+        role = region.get("role")
+        has_primary |= role in {"main", "collection"}
+        presentation = region.get("presentation") if isinstance(region.get("presentation"), Mapping) else {}
+        if (role not in {"main", "collection", "detail", "inspector", "utility"}
+                or presentation.get("wide") != "pane" or presentation.get("compact") != "stack"):
+            report("ui.layout.compact_peer_not_body", at, "Peer members must be wide panes/compact stacks in the body, not bands or disclosures")
+        if not region.get("label") and not region.get("label_i18n"):
+            report("ui.layout.compact_peer_label_missing", at, "Compact peer navigation requires a declared label")
+    if not has_primary:
+        report("ui.layout.compact_peer_primary_missing", prefix, "Compact peers must include the primary content region")
+
+
 def layout_v2_findings(
     page: Mapping[str, Any], *, schema_path: str
 ) -> list[dict[str, Any]]:
@@ -175,6 +221,10 @@ def layout_v2_findings(
             if isinstance(region, Mapping)
         )
     widgets = page.get("widgets") if isinstance(page.get("widgets"), list) else []
+    compact_peer_findings(layout, widgets, report=report)
+    for index, variant in enumerate(layout.get("variants") or []):
+        if isinstance(variant, Mapping):
+            compact_peer_findings(variant, widgets, report=report, path=f".variants[{index}]")
     for index, widget in enumerate(widgets):
         if not isinstance(widget, Mapping):
             continue

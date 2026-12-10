@@ -35,8 +35,14 @@ def task_realization_context(brief):
         common={'constraint_ref':f'task_acceptance.constraints[{index}]',
             'constraint_digest':digest(constraint),'kind':constraint['kind']}
         if constraint['kind']=='forbid_external':
-            forbidden.append('capability_surfaces')
-            rules.append({**common,'provider_rule':'capability_surfaces has maxItems=0; surface evidence refs are unavailable'})
+            from .semantic_surfaces import admitted_fixture_surface_refs
+            local_surfaces = admitted_fixture_surface_refs(brief)
+            if local_surfaces:
+                rules.append({**common, 'provider_rule': 'Only admitted fixture-only functional surfaces are available; no site preview, external owner binding or owner effects.',
+                              'fixture_surface_refs': sorted(local_surfaces)})
+            else:
+                forbidden.append('capability_surfaces')
+                rules.append({**common,'provider_rule':'capability_surfaces has maxItems=0; surface evidence refs are unavailable'})
         elif constraint['kind']=='visible_text':
             rules.append({**common,'visible_locations':['views[].title','views[].section.title'],
                 'not_visible_evidence':['document.title','representative_states[].label','requirement_bindings'],
@@ -83,4 +89,8 @@ def constrain_task_provider_contract(contract,brief):
         contract['properties']['capability_surfaces']['maxItems']=0
         kinds=contract['$defs']['semanticRef']['properties']['kind']['enum']
         contract['$defs']['semanticRef']['properties']['kind']['enum']=[kind for kind in kinds if kind!='surface']
+    elif realization and any(rule.get('fixture_surface_refs') for rule in realization['constraint_rules']):
+        surface = contract['$defs']['capabilitySurface']
+        if 'anyOf' in surface:
+            surface['anyOf'] = [item for item in surface['anyOf'] if item.get('$ref') != '#/$defs/sitePreviewSurface']
     return contract

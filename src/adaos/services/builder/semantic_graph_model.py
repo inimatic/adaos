@@ -86,6 +86,10 @@ def _node_contract(kind: str) -> str:
         "document": "document",
         "layout": "layout",
         "layout_region": "layoutRegion",
+        "workspace_composition": "workspaceComposition",
+        "workspace_group": "workspaceGroup",
+        "workspace_mode": "workspaceMode",
+        "workspace_compact_peers": "workspaceCompactPeers",
         "resource": "resource",
         "field": "field",
         "identity_field": "implicitIdentityField",
@@ -187,6 +191,7 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
 
     layout = copy.deepcopy(dict(source["layout"]))
     regions = list(layout.pop("regions", []))
+    workspace = layout.pop("workspace", None)
     layout_ref = f"layout:{document_id}"
     add_node(layout_ref, "layout", layout, "$.layout")
     add_edge(root_ref, "document.layout", layout_ref, dependency=False, ordinal=0, path="$.layout")
@@ -201,6 +206,28 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             ordinal=ordinal,
             path=f"$.regions[{ordinal}]",
         )
+
+    workspace_ref = f"workspace:{document_id}"
+    if workspace is not None:
+        payload = copy.deepcopy(workspace)
+        groups = payload.pop("groups")
+        switcher = payload["mode_switcher"]
+        modes = switcher.pop("modes") if switcher is not None else []
+        peers = payload.pop("compact_peers")
+        add_node(workspace_ref, "workspace_composition", payload, "$.layout.workspace")
+        add_edge(layout_ref, "layout.workspace", workspace_ref, dependency=False, ordinal=0, path="$.workspace")
+        for ordinal, group in enumerate(groups):
+            ref = f"group:{group['id']}"
+            add_node(ref, "workspace_group", group, f"$.layout.workspace.groups[{ordinal}]")
+            add_edge(workspace_ref, "workspace.group", ref, dependency=False, ordinal=ordinal, path=f"$.groups[{ordinal}]")
+        for ordinal, mode in enumerate(modes):
+            ref = f"mode:{mode['id']}"
+            add_node(ref, "workspace_mode", mode, f"$.layout.workspace.mode_switcher.modes[{ordinal}]")
+            add_edge(workspace_ref, "workspace.mode", ref, dependency=False, ordinal=ordinal, path=f"$.mode_switcher.modes[{ordinal}]")
+        if peers is not None:
+            ref = f"peer:{peers['id']}"
+            add_node(ref, "workspace_compact_peers", peers, "$.layout.workspace.compact_peers")
+            add_edge(workspace_ref, "workspace.compact_peers", ref, dependency=False, ordinal=0, path="$.compact_peers")
 
     # Source nodes are created before reference edges so all dependencies can
     # be checked as closed graph references.
@@ -313,6 +340,26 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
                 ordinal=ordinal,
                 path=path,
             )
+
+    if workspace is not None:
+        for group in workspace["groups"]:
+            ref = f"group:{group['id']}"
+            add_known_dependency(ref, "group.region", f"region:{group['region_ref']}", "$.region_ref")
+            for ordinal, member in enumerate(group["members"]):
+                add_known_dependency(ref, "group.member", member["ref"], f"$.members[{ordinal}].ref", ordinal)
+        switcher = workspace["mode_switcher"]
+        if switcher is not None:
+            add_known_dependency(workspace_ref, "workspace.mode_toolbar", f"region:{switcher['region_ref']}", "$.mode_switcher.region_ref")
+            add_known_dependency(workspace_ref, "workspace.initial_mode", f"mode:{switcher['initial_mode']}", "$.mode_switcher.initial_mode")
+            for mode in switcher["modes"]:
+                for ordinal, region in enumerate(mode["region_refs"]):
+                    add_known_dependency(f"mode:{mode['id']}", "mode.region", f"region:{region}", f"$.region_refs[{ordinal}]", ordinal)
+        peers = workspace["compact_peers"]
+        if peers is not None:
+            ref = f"peer:{peers['id']}"
+            add_known_dependency(ref, "peer.default_region", f"region:{peers['default_region_ref']}", "$.default_region_ref")
+            for ordinal, member in enumerate(peers["members"]):
+                add_known_dependency(ref, "peer.region", f"region:{member['region_ref']}", f"$.members[{ordinal}].region_ref", ordinal)
 
     # Preserve the dependency semantics already used by bounded semantic
     # admission.  Containment answers where a field is serialized; these
@@ -588,6 +635,20 @@ def _graph_to_document_unchecked(graph: Mapping[str, Any]) -> dict[str, Any]:
     region_refs = _children(graph, layout_ref, "layout.region")
     if region_refs:
         layout["regions"] = [copy.deepcopy(index[ref]["payload"]) for ref in region_refs]
+    workspace_refs = _children(graph, layout_ref, "layout.workspace")
+    if workspace_refs:
+        if len(workspace_refs) != 1:
+            raise SemanticGraphError("semantic graph requires at most one workspace composition")
+        workspace_ref = workspace_refs[0]
+        workspace = copy.deepcopy(index[workspace_ref]["payload"])
+        workspace["groups"] = [copy.deepcopy(index[ref]["payload"]) for ref in _children(graph, workspace_ref, "workspace.group")]
+        if workspace["mode_switcher"] is not None:
+            workspace["mode_switcher"]["modes"] = [copy.deepcopy(index[ref]["payload"]) for ref in _children(graph, workspace_ref, "workspace.mode")]
+        peers = _children(graph, workspace_ref, "workspace.compact_peers")
+        if len(peers) > 1:
+            raise SemanticGraphError("semantic graph requires at most one compact peer group")
+        workspace["compact_peers"] = copy.deepcopy(index[peers[0]]["payload"]) if peers else None
+        layout["workspace"] = workspace
     document["layout"] = layout
 
     for collection, _prefix, _kind, relation in _COLLECTIONS:

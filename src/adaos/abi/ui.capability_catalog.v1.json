@@ -1,6 +1,6 @@
 {
   "schema": "adaos.ui.capability_catalog.v1",
-  "catalog_version": "3.13.1",
+  "catalog_version": "3.14.0",
   "webui_schema": "adaos.webui.v1",
   "navigation_contracts": {
     "local_modal_close": {
@@ -346,6 +346,7 @@
       "manifest": {
         "pattern": "workbench",
         "panel_contract": "Shared workspace panels use the same renderer in desktop and schema modals. Region size.minPx/preferredPx/maxPx/grow are honored. size.resizable=true enables pointer and keyboard resizing; size.remember=true persists only presentation width, isolated by subnet/surface/page/variant/region. Arrow keys resize, Shift accelerates, Home/double-click reset, Escape cancels a drag. Compact presentation is chosen from actual container width and declared minima; drawer/sheet/route/overflow regions use accessible local disclosure. Declare widget.sizing=fill to consume remaining panel height. No application-specific names or CSS are required.",
+        "compact_peer_contract": "Optional layout.compactPeers={id,regionIds,defaultRegionId} groups 2–8 labelled, populated body regions declared as wide panes and compact stacks, including the primary region. On compact surfaces exactly one peer is visible; keyboard-accessible controls switch peers without unmounting their widgets or dispatching owner actions. Wide panes, selected result and operations remain independent. Toolbar/status/command bands cannot be group members. A layout variant declares its own group; stable group identity preserves compatible choices.",
         "primary_role": "main",
         "supporting_roles": [
           "navigation",
@@ -359,7 +360,7 @@
       },
       "responsive": {
         "wide": "role-aware panes",
-        "compact": "declared drawer, sheet, route and overflow disclosure"
+        "compact": "declared disclosure or explicitly grouped exclusive body peers"
       },
       "postconditions": [
         "Each region has explicit ownership, scroll and compact presentation."
@@ -645,6 +646,10 @@
           "cards"
         ],
         "optional_inputs": [
+          "itemIdKey",
+          "selectedStateKey",
+          "currentKey",
+          "disabledKey",
           "titleKey",
           "subtitleKey",
           "accentKey",
@@ -674,7 +679,7 @@
         "meta_shape": "inputs.meta entries require key and may declare label, kind=text|badge|boolean|icon|relative_time, overflow=wrap|truncate and align=start|center|end. relative_time renders an ISO timestamp as a localized age with the exact local date in a tooltip; missing/invalid dates are hidden. Icon metadata may bind titleKey and colorKey for accessible text and semantic Ionic color. inputs.accentKey may bind a semantic Ionic color to a compact row/card border; arbitrary CSS values are rejected by the Client.",
         "button_shape": "inputs.buttons entries require id and may declare label, itemLabelKey, icon, whenKey and whenEquals. Every such button is repeated for each visible row or card. inputs.headerActions holds compact collection commands beside the heading; an entry may have items:[{id,label,icon}] for a dropdown menu. Opening the parent menu does not dispatch an action; choosing a leaf dispatches click:<leaf-id>. Legacy primaryAction/secondaryAction inputs normalize into headerActions. Bind commands with top-level widget.actions on=click:<buttonId>. itemLabelKey reads a per-record label and falls back to label.",
         "query_binding": "inputs.search is boolean, never an object. To share a ui.queryToolbar value with this static collection, use inputs.filters entries shaped {key,stateKey,operator}; stateKey is the bare page-state key without a $state. prefix. A fixed filter instead supplies value. Use operator=contains for text substring search and equals for exact scalar filters. Use operator=includes for exact case-insensitive membership when the record field is an array: {key:'channels',value:'prerelease',operator:'includes'} matches ['stable','prerelease'] but not ['prerelease-other']. For scalar text includes is substring search. operator=in tests the scalar record field against the selected array. For equals, each non-All select option value must equal the corresponding record field value; keep user-facing meaning in the option label. Filter definitions do not contain options or equalsField; options belong to ui.queryToolbar controls.",
-        "row_state": "For flat list rows, inputs.disabledKey names a boolean field that disables activation; inputs.currentKey names a separate boolean field that bolds the title and marks aria-current=step. Current work is independent of selected detail. Selection and row-button events expose row fields directly as $event.<field>, not $event.item.<field>. updateState params accept direct references or structured expressions such as {kind:'expression',op:'equals',args:['$event.status','ready']}; binary expressions use args and never left/right. A string such as $event.status === 'ready' is not evaluated. Prefer exposing the required boolean on the row and binding $event.<booleanField>.",
+        "row_state": "For list rows and cards, inputs.disabledKey names a boolean field that disables activation; inputs.currentKey is an independent boolean field for the current marker and aria-current=step. inputs.selectedStateKey names the scoped inspection cursor (scalar or array of stable record identities from itemIdKey); a declared select action changes it. The selection marker is read-only, distinct from current or eligibility. Legacy card selected fields remain compatible when no selectedStateKey is declared. Selection and row-button events expose row fields directly as $event.<field>, not $event.item.<field>. updateState params accept direct references or structured expressions such as {kind:'expression',op:'equals',args:['$event.status','ready']}; binary expressions use args and never left/right. A string such as $event.status === 'ready' is not evaluated. Prefer exposing the required boolean on the row and binding $event.<booleanField>.",
         "canonical_value_i18n": [
           "titleI18nPrefix",
           "subtitleI18nPrefix",

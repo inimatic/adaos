@@ -488,6 +488,10 @@ export interface WebUiActionsInputs {
 
 export interface WebUiListInputs {
   variant?: 'list' | 'cards'
+  itemIdKey?: string
+  selectedStateKey?: string
+  currentKey?: string
+  disabledKey?: string
   titleKey?: string
   subtitleKey?: string
   previewKey?: string
@@ -540,6 +544,8 @@ export interface WebUiOutlineInputs {
 
 export interface WebUiDetailsInputs {
   selectedStateKey?: string
+  selectionMatch?: 'exact'
+  itemIdKey?: string
   stateKey?: string
   fields?: readonly Record<string, unknown>[]
   imageKey?: string
@@ -618,6 +624,11 @@ export interface WebUiLayout {
   maxContentWidthPx?: number
   scroll?: 'page' | 'regions'
   regions: readonly WebUiLayoutRegion[]
+  compactPeers?: {
+    id: string
+    regionIds: readonly string[]
+    defaultRegionId: string
+  }
   interaction?: {
     selection?: 'none' | 'single' | 'multiple'
     rowActivation?: 'none' | 'select' | 'open-detail'
@@ -647,6 +658,7 @@ export interface WebUiConversationSurface {
 
 export interface WebUiChatInputs {
   conversation?: WebUiConversationSurface
+  draftOnly?: true
   invalidateOnMessages?: string[]
   multiline?: boolean
   composerRows?: number

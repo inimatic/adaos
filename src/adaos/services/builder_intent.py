@@ -1002,6 +1002,12 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
             )
 
     region_by_id = {str(region["id"]): region for region in regions}
+    workspace = context["layout"].get("workspace")
+    if workspace is not None:
+        from adaos.services.builder.semantic_workspace import workspace_layout_findings
+        findings = workspace_layout_findings(context["layout"])
+        if findings:
+            raise ValueError("Prototype interface composition is invalid: " + findings[0]["detail"])
     budgets = context.get("region_content_budgets") or []
     budget_refs = [str(item["region_ref"]) for item in budgets]
     if len(budget_refs) != len(set(budget_refs)):
@@ -1031,15 +1037,21 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
 
     wide = viewports.get("wide")
     if wide is not None:
-        pane_regions = [region for region in regions if region["wide"] == "pane"]
-        required_width = sum(
-            int(
-                region.get("min_px")
-                if float(region.get("grow") or 0) > 0
-                else region.get("preferred_px") or region.get("min_px") or 0
-            )
-            for region in pane_regions
-        ) + max(0, len(pane_regions) - 1) * int(wide["region_gap_px"])
+        mode_sets = [set(region_ids)]
+        if workspace and workspace["mode_switcher"]:
+            mode_sets = [set(mode["region_refs"]) for mode in workspace["mode_switcher"]["modes"]]
+        required_width = 0
+        for active in mode_sets:
+            pane_regions = [region for region in regions if region["wide"] == "pane" and region["id"] in active
+                            and (workspace is None or region["role"] not in {"toolbar", "status", "commands"})]
+            required_width = max(required_width, sum(
+                int(
+                    region.get("min_px")
+                    if float(region.get("grow") or 0) > 0
+                    else region.get("preferred_px") or region.get("min_px") or 0
+                )
+                for region in pane_regions
+            ) + max(0, len(pane_regions) - 1) * int(wide["region_gap_px"]))
         if required_width > int(wide["usable_width_px"]):
             raise ValueError(
                 "Prototype interface region budget exceeds the wide viewport: "

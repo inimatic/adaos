@@ -14,7 +14,9 @@ from jsonschema import Draft202012Validator
 from .prototype_context import prototype_model_requirement_inventory
 
 OWNER_SCHEMAS = ('resource', 'relationship', 'field', 'view', 'queryControl',
-                 'command', 'sourceTransitionCommand', 'representativeState', 'sitePreviewSurface')
+                 'command', 'sourceTransitionCommand', 'representativeState', 'sitePreviewSurface',
+                 'workspaceConversationSurface', 'workspaceOperationSurface', 'workspaceInspectionSurface',
+                 'workspaceSummarySurface', 'workspaceMetricSurface')
 
 
 def source_transition_guidance():
