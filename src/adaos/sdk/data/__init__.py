@@ -85,6 +85,7 @@ __all__ = [
     "upload_model",
     "publish_pending_action",
     "get_pending_interaction",
+    "get_task_review_reference",
     "list_pending_interactions",
     "list_pending_actions",
     "get_tts_backend",
@@ -193,6 +194,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "upload_model": ("adaos.sdk.data.models", "upload_model"),
     "publish_pending_action": ("adaos.sdk.data.pending_actions", "publish_pending_action"),
     "get_pending_interaction": ("adaos.sdk.data.pending_actions", "get_pending_interaction"),
+    "get_task_review_reference": ("adaos.sdk.data.pending_actions", "get_task_review_reference"),
     "list_pending_interactions": ("adaos.sdk.data.pending_actions", "list_pending_interactions"),
     "list_pending_actions": ("adaos.sdk.data.pending_actions", "list_pending_actions"),
 }

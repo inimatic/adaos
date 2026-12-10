@@ -1681,6 +1681,14 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "observationOnly": {
+          "const": true,
+          "description": "Show owner observations without cancel or next-action controls, including renderer fallback."
+        },
+        "observedTaskId": {
+          "type": "string", "minLength": 1, "maxLength": 300,
+          "description": "Observe only this exact task identity from the source; missing or ambiguous never selects another row."
+        },
         "collection": {
           "type": "boolean",
           "description": "Render the task entries from a subscribed activity feed."

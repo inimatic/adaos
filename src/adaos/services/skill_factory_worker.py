@@ -14466,6 +14466,13 @@ Summarize behavior and checks. The worker records results, provenance and commit
             checks,
             errors,
         )
+        try:
+            observed = self._verify_workspace_observation_sources(assignment, workspace)
+            for receipt_path in observed:
+                checks.append({"kind": "webui.workspace_observation.exact", "path": receipt_path, "ok": True})
+        except Exception as exc:
+            checks.append({"kind": "webui.workspace_observation.exact", "ok": False})
+            errors.append(str(exc))
         if workflow_transition != "return_to_prototype":
             self._validate_automation_webui_authority(
                 workspace,
@@ -16882,7 +16889,16 @@ Summarize behavior and checks. The worker records results, provenance and commit
             if Path(path).name in names
         ]
 
+    def _verify_workspace_observation_sources(self, assignment: Mapping[str, Any], workspace: Path) -> list[str]:
+        from adaos.services.builder.workspace_owner_bindings import verify_snapshot_observations
+
+        return verify_snapshot_observations(state_dir=self.state_dir,
+            reference=dict((assignment.get("forge") or {}).get("source_snapshot") or {}), workspace=workspace)
+
     def _sync_artifacts(self, assignment: Mapping[str, Any], workspace: Path) -> None:
+        # Recheck even during preserved-result recovery, before any mutable
+        # DEV source is replaced. The candidate cannot certify its own receipt.
+        self._verify_workspace_observation_sources(assignment, workspace)
         target = dict(assignment.get("target") or {})
         target_id = _safe_token(target.get("id"), fallback="generated_skill")
         sources: list[tuple[Path, Path]] = []

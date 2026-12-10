@@ -4084,6 +4084,10 @@ class BuilderAutomationService:
                 raise ValueError(
                     "Automation is already the active process; submit a new Automation iteration instead"
                 )
+            from .workspace_owner_bindings import selected_observation_profile, current_observation_owner_scope
+            workspace_observation_profile = selected_observation_profile(workflow_before)
+            workspace_observation_scope = (current_observation_owner_scope(self.state_dir)
+                                           if workspace_observation_profile is not None else None)
             portable_cbs_artifacts = self._ensure_portable_cbs_dependencies(
                 kind=kind,
                 project_id=project_id,
@@ -4165,6 +4169,9 @@ class BuilderAutomationService:
                     kind, project_id
                 ),
                 "prototype_acceptance": prototype_acceptance,
+                **({"workspace_observation_profile": copy.deepcopy(workspace_observation_profile),
+                    "workspace_observation_scope": {key: getattr(workspace_observation_scope, key) for key in
+                        ("actor_ref", "subnet_ref", "webspace_id", "node_id")}} if workspace_observation_scope else {}),
                 "cbs_compilation": cbs_compilation,
                 "prototype_handoff": admitted_handoff,
                 "development_session_id": admitted_development_session_id,
@@ -12845,6 +12852,10 @@ class BuilderAutomationService:
             state_dir=self.state_dir, runs_root=self.runs_root, factory=self.factory,
             object_type=kind, object_id=project_id, acceptance=session.get('prototype_acceptance'))
 
+        from .workspace_owner_bindings import ObservationOwnerScope
+        observation_profile = session.get("workspace_observation_profile")
+        observation_scope = (ObservationOwnerScope(**session["workspace_observation_scope"])
+                             if observation_profile is not None else None)
         source_snapshot = capture_automation_sources(
             workflow=self._workflow(), object_type=kind, object_id=project_id,
             acceptance=session.get("prototype_acceptance"),
@@ -12853,8 +12864,9 @@ class BuilderAutomationService:
             attachments=attachments,
             created_at=_now_iso(),
             preserve_materialized_source=preserve_materialized_source,
+            observation_profile=observation_profile, observation_scope=observation_scope,
         )
-        accepted_prototype_validation = _accepted_prototype_validation_brief(
+        accepted_prototype_validation = {} if observation_profile is not None else _accepted_prototype_validation_brief(
             kind=kind,
             object_id=project_id,
             source_root=(

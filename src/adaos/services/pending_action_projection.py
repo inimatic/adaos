@@ -244,6 +244,28 @@ def project_pending_action(
     return _validate(record)
 
 
+def task_review_reference(projection: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Project an exact, navigation-only reference from an authorized PA view.
+
+    The existing Interaction/response and WorkflowCommand remain the only
+    decision and effect owners. A stale/terminal/unavailable presentation
+    supplies no button, and no response token is copied into the task feed.
+    """
+    value = _validate(projection)
+    ref = value["interaction_ref"]
+    if (value["status"] != "awaiting_decision"
+            or ref["generation"] != ref["presentation_generation"]
+            or ref["generation"] != value["lineage"]["current_interaction_generation"]
+            or not any(choice["available"] and choice["action_token"] for choice in value["choices"])):
+        return None
+    result = {"type": "review_pending_action", "address": {
+        "projection_id": value["projection_id"], "interaction_ref": copy.deepcopy(ref),
+        "subject_digest": value["subject_digest"], "plan_digest": value["plan_digest"]}}
+    schema_path = _SCHEMA_PATH.with_name("ui.task_next_action.v1.schema.json")
+    Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(result)
+    return result
+
+
 def project_pending_action_from_store(
     interaction_id: str,
     *,

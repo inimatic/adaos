@@ -6,6 +6,8 @@ from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator
 
+from adaos.domain.artifact_release import canonical_payload_digest
+
 BINDING_PROFILE_SCHEMA = "adaos.builder.binding_profile.v1"
 _MODES = {"mock", "fixture", "sandbox", "live_readonly", "live"}
 
@@ -81,6 +83,9 @@ def normalize_binding_state(value: Any, *, project_ref: str) -> dict[str, Any]:
         "schema": "adaos.builder.binding_state.v1",
         "selected_profile_id": selected,
         "selected_mode": profiles[selected]["mode"],
+        **({"selected_observation_profile_digest": raw["selected_observation_profile_digest"]}
+           if profiles[selected].get("workspace_observation_bindings")
+           and raw.get("selected_observation_profile_digest") == canonical_payload_digest(profiles[selected]) else {}),
         "profiles": list(profiles.values())[:100],
         "generation": max(0, int(raw.get("generation") or 0)),
         "updated_at": str(raw.get("updated_at") or _now()),
@@ -101,6 +106,11 @@ def put_profile(state: Mapping[str, Any], value: Mapping[str, Any], *, now: str 
         existing.clear()
         existing.update(profile)
     result["profiles"] = profiles[:100]
+    if result.get("selected_profile_id") == profile["profile_id"] and (
+        not profile.get("workspace_observation_bindings")
+        or result.get("selected_observation_profile_digest") != canonical_payload_digest(profile)
+    ):
+        result.pop("selected_observation_profile_digest", None)
     result["generation"] = int(result.get("generation") or 0) + 1
     result["updated_at"] = now or _now()
     return result
@@ -128,6 +138,10 @@ def select_profile(
         raise BuilderDataModeError(f"{mode} Preview requires explicit confirmation")
     result["selected_profile_id"] = profile_id
     result["selected_mode"] = mode
+    if target.get("workspace_observation_bindings"):
+        result["selected_observation_profile_digest"] = canonical_payload_digest(target)
+    else:
+        result.pop("selected_observation_profile_digest", None)
     result["generation"] = int(result.get("generation") or 0) + 1
     result["updated_at"] = now or _now()
     return result

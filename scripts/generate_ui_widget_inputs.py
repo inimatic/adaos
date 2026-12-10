@@ -22,6 +22,7 @@ def render() -> str:
     data_contracts = {name: json.loads((SOURCE.parent / filename).read_text(encoding="utf-8")) for name, filename in {
         "adaos.image_annotations.v1": "image.annotations.v1.schema.json",
         "adaos.ui.task_progress.v1": "ui.task_progress.v1.schema.json",
+        "adaos.ui.task_next_action.v1": "ui.task_next_action.v1.schema.json",
     }.items()}
     canonical = json.dumps([contracts, data_contracts], sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode()).hexdigest()

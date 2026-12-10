@@ -126,6 +126,27 @@ def test_projection_is_a_bounded_typed_view_of_interaction_and_plan() -> None:
     assert projection["plan_digest"].startswith("sha256:")
 
 
+def test_task_review_reference_retains_exact_decision_address_without_execution_authority() -> None:
+    from adaos.services.pending_action_projection import task_review_reference
+    interaction, presentation = _projection_fixture()
+    projection = project_pending_action(interaction, presentation)
+    action = task_review_reference(projection)
+    assert action == {"type": "review_pending_action", "address": {
+        "projection_id": projection["projection_id"], "interaction_ref": projection["interaction_ref"],
+        "subject_digest": projection["subject_digest"], "plan_digest": projection["plan_digest"]}}
+    assert "action_token" not in json.dumps(action) and "command" not in json.dumps(action)
+    stale = copy.deepcopy(projection)
+    stale["lineage"]["current_interaction_generation"] += 1
+    assert task_review_reference(stale) is None
+    completed = copy.deepcopy(projection)
+    completed["status"] = "succeeded"
+    assert task_review_reference(completed) is None
+    denied = copy.deepcopy(projection)
+    for choice in denied["choices"]:
+        choice.update(available=False, action_token=None)
+    assert task_review_reference(denied) is None
+
+
 def test_projection_rebuilds_decision_dispatch_and_outcome_without_live_tokens() -> None:
     interaction = conversation_interactions.create_interaction(
         interaction_id="interaction.pa.lifecycle",
@@ -156,6 +177,11 @@ def test_projection_rebuilds_decision_dispatch_and_outcome_without_live_tokens()
         conversation_interactions.standard_capability_profile("web"),
         now="2026-10-07T00:00:01+00:00",
     )
+    from adaos.services.pending_action_projection import task_review_reference
+    principal = {"kind": "user", "id": "local", "actor_id": "user:local"}
+    before = project_pending_action_from_store(interaction["interaction_id"], principal=principal)
+    reference = task_review_reference(before)
+    assert reference["address"]["interaction_ref"]["presentation_id"] == presentation["presentation_id"]
     answered = conversation_interactions.submit_action_token(
         presentation["actions"][0]["token"],
         actor_id="user:local",
@@ -169,6 +195,7 @@ def test_projection_rebuilds_decision_dispatch_and_outcome_without_live_tokens()
         principal=principal,
     )
     assert pending["status"] == "dispatch_pending"
+    assert task_review_reference(pending) is None  # A decision is not a second invitation or execution.
     assert pending["receipts"]["decision"]["response_id"] == answered["response"]["response_id"]
     assert pending["receipts"]["execution"]["dispatch_id"] == answered["dispatch"]["dispatch_id"]
     assert pending["choices"][0]["available"] is False
