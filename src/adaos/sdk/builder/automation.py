@@ -375,8 +375,24 @@ def get_state(
     elif result.get("ok"):
         result.setdefault("session_present", True)
     if include_validation_retry:
-        session = result.get("session")
-        result["validation_retry"] = service.validation_retry_offer(session) if isinstance(session, Mapping) else None
+        result["validation_retry"] = None
+        shown = result.get("session")
+        # Routine reads may return the owner's compact status, which
+        # intentionally omits the retained validation inputs and budget.
+        # Hydrate only the exact failed session explicitly being reviewed.
+        if (isinstance(shown, Mapping) and shown.get("status") == "failed"
+                and all(shown.get(key) for key in (
+                    "object_type", "object_id", "session_id", "current_task_id"
+                ))):
+            retained = service.get_session(shown["object_type"], shown["object_id"])
+            address = ("object_type", "object_id", "session_id", "current_task_id",
+                       "iteration", "status")
+            shown_failure = shown.get("last_failure") or shown.get("failure") or {}
+            current_failure = (retained or {}).get("last_failure") or {}
+            if (isinstance(retained, Mapping) and all(
+                    retained.get(key) == shown.get(key) for key in address)
+                    and shown_failure.get("failure_id") == current_failure.get("failure_id")):
+                result["validation_retry"] = service.validation_retry_offer(retained)
     return result
 
 

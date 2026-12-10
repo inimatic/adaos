@@ -92,6 +92,52 @@ def test_preserved_validation_forwards_guarded_repair_without_model(monkeypatch)
                         "source_task_id": "task.retained", "repair_brief": brief}
 
 
+def test_validation_retry_review_hydrates_only_the_exact_compact_failed_session(monkeypatch):
+    shown = {
+        "schema": "adaos.builder.automation_session_summary.v1",
+        "object_type": "scenario", "object_id": "photos",
+        "session_id": "automation.photos", "current_task_id": "task.retained",
+        "status": "failed", "iteration": 2, "failure": {"failure_id": "failure.2"},
+    }
+    retained = {**shown, "last_failure": {"failure_id": "failure.2"},
+                "execution_budget": {"max_wall_seconds": 600}}
+    calls = []
+
+    class Service:
+        def projection(self, **kwargs):
+            return {"ok": True, "session": shown, "automation": {"status": "failed"}}
+
+        def get_session(self, kind, identity):
+            calls.append(("retained", kind, identity))
+            return retained
+
+        def validation_retry_offer(self, session):
+            assert session is retained
+            assert session["execution_budget"]["max_wall_seconds"] == 600
+            calls.append(("offer", session["current_task_id"]))
+            return {"model_policy": "forbid"}
+
+    monkeypatch.setattr(automation, "_service", lambda: Service())
+    args = {"object_type": "scenario", "object_id": "photos"}
+    assert "validation_retry" not in automation.get_state(**args)
+    assert not calls
+    reviewed = automation.get_state(**args, include_validation_retry=True)
+    assert reviewed["validation_retry"] == {"model_policy": "forbid"}
+    assert reviewed["session"] is shown
+    assert calls == [("retained", "scenario", "photos"), ("offer", "task.retained")]
+
+    for field, value in (
+        ("current_task_id", "task.new"), ("iteration", 3),
+        ("session_id", "automation.other"), ("status", "running"),
+        ("last_failure", {"failure_id": "failure.replaced"}),
+    ):
+        prior = retained[field]
+        retained[field] = value
+        assert automation.get_state(**args, include_validation_retry=True)["validation_retry"] is None
+        retained[field] = prior
+    assert len([call for call in calls if call[0] == "offer"]) == 1
+
+
 def test_start_forwards_explicit_initial_maintenance_scopes(monkeypatch):
     captured = {}
     class Service:
