@@ -44,14 +44,14 @@ def registry_read_profile_schema() -> dict[str, object]:
         "read_modes": {"type": "array", "items": {"enum": list(CURRENT_REGISTRY_READ_MODES)},
                        "minItems": 1, "maxItems": len(CURRENT_REGISTRY_READ_MODES), "uniqueItems": True},
         "exact": {"const": "current_cut_only"},
-        "at_least": {"const": "same_epoch_current_or_later"},
+        "at_least": {"enum": ["same_epoch_current_or_later", "unsupported"]},
         "retained_snapshots": {"const": False},
         "cut_binding": {"type": "string"},
         "page": schema_object(properties={
             "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_PAGE_ITEMS},
             "cursor": {"const": "current_cut_opaque"},
         }, required=["collection_ref", "maximum_items", "cursor"]),
-        "changes": schema_object(properties={
+        "changes": {"anyOf": [schema_object(properties={
             "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
             "filtered": {"const": False}, "semantics": {"const": "invalidation"},
             "snapshot_query": schema_object(properties={
@@ -61,12 +61,20 @@ def registry_read_profile_schema() -> dict[str, object]:
             }, additional_properties=True),
             "resume": {"const": "complete_snapshot_cut"},
         }, required=["collection_ref", "maximum_items", "filtered", "semantics", "snapshot_query", "resume"]),
+            schema_object(properties={
+                "supported": {"const": False},
+                "reason_code": {"const": "registry_changes_unsupported"},
+            }, required=["supported", "reason_code"])]},
         "cut_covers": names,
         "cut_excludes": names,
         "policy": {"const": "verified_ingress_and_current_scope_recheck"},
         "entitlement": {"const": False},
+        "visibility": {"const": "filtered_before_owner_read"},
+        "maximum_observed_addresses": {"type": "integer", "minimum": 1},
     }
-    return schema_object(properties=properties, required=list(properties))
+    return schema_object(properties=properties, required=[
+        key for key in properties if key not in {"visibility", "maximum_observed_addresses"}
+    ])
 
 
 def registry_cut_schema() -> dict[str, object]:

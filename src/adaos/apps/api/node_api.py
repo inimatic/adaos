@@ -33,6 +33,10 @@ from adaos.domain import (
     has_invocation_ref_claim,
 )
 from adaos.adapters.db import SqliteSkillRegistry
+from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CURSOR_LENGTH,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
+)
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
 from adaos.apps.api.desktop_access import current_desktop_principal, require_desktop_caller
 from adaos.apps.api.invocation_context import (
@@ -6269,6 +6273,53 @@ async def node_yjs_webspaces() -> dict[str, Any]:
         "can_create": can_create,
         "items": items,
     }
+
+
+@router.get("/yjs/workspace-registry", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_workspace_registry(
+    resource_ref: str | None = Query(default=None, max_length=MAX_REGISTRY_RESOURCE_REF_LENGTH),
+    view: str = Query(default="summary", max_length=32),
+    limit: int = Query(default=DEFAULT_REGISTRY_PAGE_ITEMS, ge=1, le=MAX_REGISTRY_PAGE_ITEMS),
+    cursor: str | None = Query(default=None, max_length=MAX_REGISTRY_CURSOR_LENGTH),
+    read: str = Query(default="{}", max_length=5000),
+) -> JSONResponse:
+    """Stable, filtered current descriptors on the existing Desktop ingress."""
+    from dataclasses import asdict
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.ports.resource_registry import RegistryCursorCodec, RegistryReadConstraint
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.personalization_runtime import current_subnet_id
+    from adaos.services.root_mcp.opaque_cursor import encode_opaque_cursor, decode_opaque_cursor
+    from adaos.services.workspaces.registry_read import WorkspaceRegistryReadProvider, workspace_registry_read_profile
+
+    if str(getattr(load_config(), "role", "") or "").strip().lower() != "hub":
+        raise HTTPException(status_code=409, detail="hub_role_required")
+    try:
+        constraint = RegistryReadConstraint.from_mapping(json.loads(read))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="invalid_registry_read") from exc
+    if resource_ref is not None and cursor:
+        raise HTTPException(status_code=422, detail="registry_get_cursor_conflict")
+    principal = current_desktop_principal()
+
+    def observe():
+        # The HTTP dependency establishes the caller. No query/body argument
+        # can assert identity, another subnet, or an authorization profile.
+        scope = ScopeRef("subnet", current_subnet_id())
+        provider = WorkspaceRegistryReadProvider(
+            principal=principal, scope=scope, policy=DesktopAccessService(subnet_id=scope.id),
+            cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor),
+        )
+        kwargs = {"actor": provider.actor, "scope": scope, "read": constraint}
+        if resource_ref is not None:
+            result = provider.get(resource_ref, view=view, **kwargs)
+        else:
+            result = provider.query({"view": view, "limit": limit, "cursor": cursor}, **kwargs)
+        return {"schema": "adaos.workspace.registry.page.v1", "profile": workspace_registry_read_profile(),
+                **asdict(result)}
+
+    result = await asyncio.to_thread(observe)
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/yjs/webspaces/{webspace_id}/access", dependencies=[Depends(require_desktop_caller)])

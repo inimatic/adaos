@@ -1099,6 +1099,18 @@ class WorkspaceCatalogObservation:
     owner_version: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class WorkspaceDescriptor:
+    """Stable public catalog fields, not a full manifest or runtime state."""
+
+    id: str
+    title: str
+    created_at: int
+    kind: str
+    home_scenario: str
+    source_mode: str
+
+
 class WorkspaceCatalogBoundExceeded(ValueError):
     """A bounded descriptor observation cannot certify the full visible cut."""
 
@@ -1169,6 +1181,37 @@ def observe_catalog(workspace_ids: tuple[str, ...] | None = None, *, discoverabl
 
 def observe_catalog_manifests(workspace_ids: tuple[str, ...] | None = None) -> List[WebspaceManifest]:
     return list(observe_catalog(workspace_ids).manifests)
+
+
+def observe_catalog_descriptors(workspace_ids: tuple[str, ...] | None, *,
+                                max_records: int) -> tuple[WorkspaceDescriptor, ...]:
+    """Bounded stable descriptor view of the same current Workspace owner.
+
+    The storage field mask excludes physical paths, profile/device bindings
+    and UI overlay bodies. Preview membership is observed in the same cut.
+    The consumer supplies current authorized addresses, then rechecks policy.
+    """
+    if type(max_records) is not int or max_records < 1:
+        raise ValueError("a positive descriptor observation bound is required")
+    ids = tuple(dict.fromkeys(workspace_ids)) if workspace_ids is not None else None
+    if ids == ():
+        return ()
+    if ids is not None and len(ids) > max_records:
+        raise WorkspaceCatalogBoundExceeded("workspace_descriptor_scope_too_large")
+    with get_ctx().sql.connect(read_only=True) as con:
+        con.execute("BEGIN")
+        # Compatible shape for the same manifest normalization/classification
+        # helpers, but none of the excluded owner fields are read from SQL.
+        rows = _catalog_rows_in_cut(
+            con, "workspace_id,'' AS path,created_at,display_name,kind,home_scenario,source_mode,"
+                 "NULL AS owner_scope,NULL AS profile_scope,NULL AS device_binding,NULL AS ui_overlay_json",
+            ids, max_records=max_records,
+        )
+        manifests = _discoverable_catalog_rows(con, (_row_from_db(row, apply_defaults=False) for row in rows))
+        descriptors = tuple(WorkspaceDescriptor(row.workspace_id, row.title, row.created_at,
+                            row.effective_kind, row.effective_home_scenario, row.effective_source_mode)
+                            for row in manifests)
+    return tuple(sorted(descriptors, key=lambda row: row.id))
 
 
 def normalize_workspaces() -> int:
