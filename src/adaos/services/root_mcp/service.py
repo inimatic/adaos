@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 from adaos.build_info import BUILD_INFO
 from adaos.services.agent_context import get_ctx
 from adaos.services.id_gen import new_id
+from adaos.services.builder.ticket_progress import work_progress_schema
 
 from .audit import (
     append_audit_event,
@@ -1115,12 +1116,16 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             id="dev_ticket.show",
             title="Show Dev Ticket",
             surface=RootMcpSurface.DEVELOPMENT,
-            summary="Return one Dev Ticket with its evidence refs, relations, comments, and linked Builder work refs.",
+            summary="Return one Dev Ticket, or its bounded current/retained linked Builder attempt without DEV or task output hydration.",
             input_schema=schema_object(
-                properties={"ticket_id": {"type": "string"}},
+                properties={"ticket_id": {"type": "string"},
+                            "projection": {"type": "string", "enum": ["full", "work_progress"], "default": "full"}},
                 required=["ticket_id"],
             ),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=root_mcp_response_schema({"oneOf": [
+                schema_object(properties={"ticket": {"type": "object"}}, required=["ticket"]),
+                work_progress_schema(),
+            ]}),
             required_capability="development.read.tickets",
             metadata={"published_by": "plane:adaos_dev", "handler": "dev_ticket_show"},
         ),
@@ -5394,6 +5399,14 @@ def _handle_dev_ticket_show(
     ticket_id = str(arguments.get("ticket_id") or "").strip()
     if not ticket_id:
         raise ValueError("ticket_id is required")
+    projection = arguments.get("projection", "full")
+    if projection == "work_progress":
+        observed = _development_ticket_sdk().get_ticket_work_progress(ticket_id)
+        if observed is None:
+            raise KeyError(ticket_id)
+        return observed
+    if projection != "full":
+        raise ValueError("Unknown Dev Ticket projection")
     ticket = _development_ticket_sdk().get_ticket(ticket_id)
     if ticket is None:
         raise KeyError(ticket_id)

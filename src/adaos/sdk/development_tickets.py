@@ -37,6 +37,13 @@ def get_ticket(ticket_id: str) -> dict[str, Any] | None:
     return _service().get_ticket(ticket_id)
 
 
+def get_ticket_work_progress(ticket_id: str) -> dict[str, Any] | None:
+    """Bounded current/retained attempt observation, independent of DEV or UI."""
+    from adaos.services.builder.ticket_progress import observe_ticket_work_progress
+
+    return observe_ticket_work_progress(_service(), ticket_id)
+
+
 def _publisher_plans(capability: str):
     from adaos.sdk.applications import _admit_active_skill_capability, _local_subnet_ref
     from adaos.services.builder.work_plans import BuilderWorkPlans
@@ -309,6 +316,7 @@ __all__ = [
     "create_ticket",
     "get_artifact",
     "get_ticket",
+    "get_ticket_work_progress",
     "get_work_plan",
     "list_planning_applications",
     "compare_editions",
